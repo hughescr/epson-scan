@@ -1,24 +1,10 @@
 use super::*;
 
-// ---------------------------------------------------------------------------
-// Recorded fixtures: real replies from the ES-C320W, transcribed from the
-// task brief. Non-printable bytes are written as \xNN.
-// ---------------------------------------------------------------------------
-
-/// `STAT` reply head (64 bytes requested): 12-byte head plus 13 `#---`.
-const STAT_HEAD: &[u8] = b"STATx000000C#---#---#---#---#---#---#---#---#---#---#---#---#---";
-/// `STAT` data (12 bytes).
-const STAT_DATA: &[u8] = b"#ERRADF PE  ";
-/// `INFO` reply head.
-const INFO_HEAD: &[u8] = b"INFOx0000130#---#---#---#---#---#---#---#---#---#---#---#---#---";
-/// `INFO` data (304 bytes).
-const INFO_DATA: &[u8] = b"#ADFTYPEFEED#ADFDPLX1SCN#ADFFORDPF1N#ADFPREF#ADFALGNCNTR#ADFASCN#ADFAREAd850i0001550#ADFAMINd200d200#ADFAMAXd850i0012000#ADFRESOd600#ADFRCVR#ADFOVSNd000d000#ADFCRST#ADFCARD#IMXi0065535i0065535#PRDh008ES-C320W#VERh008ADF 05PB#PRVh01108.10.GF05PB.FY22\x00\x00\x00#DSZi0001536#S/Nh010ZZZZ123456\x00\x00\x02\x00\x00\x00#AFM#DFMd100#EXI";
-/// `CAPA` reply head.
-const CAPA_HEAD: &[u8] = b"CAPAx000016C#---#---#---#---#---#---#---#---#---#---#---#---#---";
-/// `CAPA` data (364 bytes).
-const CAPA_DATA: &[u8] = b"#ADFDPLX#ADFPEDT#ADFLDF #ADFNSDF#ADFEJCT#ADFCRP #ADFSKEW#ADFOVSN#ADFRSMSLISTd200d300d600#COLLISTC024M008R008G008B008#FMTLISTJPG #JPGRANGd001d100#GMMLISTUG10UG18#GMTLISTRED GRN BLU MONO#CMXLISTUNITUM08#RSMLISTd050d075d100d150d200d240d300d360d400d600#RSSLISTd050d075d100d150d200d240d300d360d400d600#CR2RANGi-000200d200#LAMLISTON  OFF #eDCLISTON  OFF #APLLISTNONEESP ";
-/// `FIN ` reply head.
-const FIN_HEAD: &[u8] = b"FIN x0000000#---#---#---#---#---#---#---#---#---#---#---#---#---";
+// Recorded fixtures (real replies from the ES-C320W) live in
+// `crate::esci2::fixtures`, shared with the session and probe tests.
+use crate::esci2::fixtures::{
+    CAPA_DATA, CAPA_HEAD, FIN_HEAD, INFO_DATA, INFO_HEAD, STAT_DATA, STAT_HEAD,
+};
 
 #[test]
 fn fixture_byte_counts_match_the_recorded_lengths() {
