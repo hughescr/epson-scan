@@ -14,6 +14,14 @@ path = "src/main.rs"
 
 [dependencies]
 pdf-writer = "0.15"
+# Apple Vision text recognition (src/vision.rs). Feature lists are trimmed to
+# what the module calls; the objc2 crates only build on macOS.
+objc2 = "0.6.5"
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFData"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGImage"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSError", "NSString", "NSRange", "NSEnumerator"] }
+objc2-image-io = { version = "0.3.2", default-features = false, features = ["std", "CGImageSource", "objc2-core-graphics"] }
+objc2-vision = { version = "0.3.2", default-features = false, features = ["std", "VNRecognizeTextRequest", "VNRequestHandler", "VNObservation", "VNRequest", "objc2-core-foundation"] }
 
 [dev-dependencies]
 # Independent PDF reader for the round-trip test of the PDF writer.

@@ -4,9 +4,11 @@
 //! protocol codec, and the streaming PDF writer. The binary wires them to the
 //! network, the OCR pipeline, and the filesystem. See `DESIGN.md` for the full
 //! design. The pure text-correction core that merges model readings into
-//! Vision's words is in [`correct`].
+//! Vision's words is in [`correct`]. Apple Vision text recognition (macOS
+//! only) is in [`vision`].
 
 pub mod correct;
 pub mod esci2;
 pub mod pdf;
 pub mod trigger;
+pub mod vision;
