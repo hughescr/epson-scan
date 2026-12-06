@@ -234,11 +234,12 @@ In Stage 1 the Vision text is the text layer.
 
 ### Haiku correction (Stage 2)
 
-1. **Sliding windows.** Group Vision's lines into columns, then cut windows of
-   8 lines with a stride of 4, so every line is read twice with different
-   neighbours and no line is only ever seen at a window edge. Windows give
-   Haiku paragraph context; the crop stays near full resolution (prototype:
-   window height capped at 900 px, 12 px padding).
+1. **Sliding windows.** Group Vision's lines into columns, then cut overlapping
+   windows so that every line is read at least twice with different neighbours
+   and no line is only ever seen at a window edge. Window size and overlap are
+   parameters (the prototype used 8 lines with a stride of 4, height capped at
+   900 px, 12 px padding). Windows give Haiku paragraph context; band-sized
+   windows keep the crop at full resolution.
 2. **Blind Haiku reads, in parallel.** Haiku never sees Vision's text.
    (Tested: when shown Vision's draft, Haiku copied the "B-l" error on the PNG;
    blind reads got "B-1" every time.) The prompt asks for the printed text
@@ -260,11 +261,16 @@ In Stage 1 the Vision text is the text layer.
    no Vision line; add it only if Vision's top candidates in that area support
    it.
 
-Request granularity: one request per window, one CLI process per request.
-That is about 12 requests per page side, about 500 for a 20-sheet duplex
-document. At about 1.4 s per call and 8 in parallel, that is roughly 90 s
-(an estimate from the measurement under Language-model access). Separate
-processes keep every read independent, which the blind-read rule needs.
+Request granularity is a parameter, not fixed at 8 lines. Measured on the test
+letter (see Language-model access): one request for the whole page side gave the
+same 207 words on every run, including the two places that Vision gets wrong, in
+2.7 s. So the starting point for Stage 2 is two independent reads per side: one
+of the whole side, and one of two or three overlapping bands at full resolution.
+Each read is its own CLI process, which keeps reads independent as the
+blind-read rule needs. That is roughly 3 to 4 requests per side instead of 12.
+The ground-truth tests decide the final sizes: the whole-side image is
+downscaled by the API (4,668 input tokens for an 8.5-megapixel scan), so small
+print is the case to test before trusting large windows.
 
 Model input: send grayscale PNG crops. Cost depends on pixel count, not file
 size.
@@ -305,17 +311,51 @@ Do not use `--bare`: it never reads the subscription sign-in, only an API key.
 A long-lived CLI process is not used for window reads: its messages share one
 conversation, so later reads would see earlier ones.
 
+### Measured: whole page side in one request
+
+Test letter front, 2545 × 3328 px JPEG, one request, stripped-down CLI, three
+runs per model. All nine transcripts were word-for-word identical (207 words)
+and include "B-1" and the logo heading, the two places Vision gets wrong. The
+transcript was compared against Vision's text, not against a hand-checked
+one.
+
+| Model | Wall-clock | Input tokens | Output tokens |
+|---|---|---|---|
+| Haiku | 2.7 s | 4,668 | 474 |
+| `luna` (OpenAI, via the local proxy) | 7.5–7.8 s | 4,099 | 342 |
+| `deepseek-flash` (via the local proxy) | 5.3–12.9 s | 1,480 | 953–3,085 |
+
+One typed page is not evidence about small print, forms or handwriting.
+
+### Measured: parallelism
+
+64 single-line Haiku requests, stripped-down CLI, one process each, through
+the local proxy. No request was refused at any level, so the subscription's
+rate limit was not reached.
+
+| In parallel | Time for 64 | Requests per second |
+|---|---|---|
+| 8 | 22.1 s | 2.9 |
+| 16 | 16.0 s | 4.0 |
+| 32 | 9.0 s | 7.1 |
+| 64 | 6.3 s | 10.2 |
+
+Parallelism is a setting; back off when a request is refused.
+
 ### Open
 
 - Whether `claude -p` finds its sign-in when spawned from a LaunchAgent. The
   measurement ran in a shell that had `ANTHROPIC_BASE_URL` set to a local
   proxy; a LaunchAgent does not inherit that.
 - How cached input tokens count against subscription limits.
+- The subscription's actual rate limit, and behaviour without the local proxy.
 
 ### Privacy
 
-Page images and text go to the model provider. Vision-only mode is the offline
-option.
+Page images and text go to whichever model provider is configured. Haiku through
+the Claude subscription is the default. Other models through the local proxy
+send the page to their own providers (OpenAI for `luna`, DeepSeek for
+`deepseek-flash`). Vision-only mode is the offline option.
 
 ## PDF output
 
