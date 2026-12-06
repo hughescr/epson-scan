@@ -6,11 +6,12 @@ use crate::esci2::fixtures::{
     CAPA_DATA, CAPA_HEAD, FIN_HEAD, INFO_DATA, INFO_HEAD, STAT_DATA, STAT_HEAD,
 };
 use crate::esci2::frame::{TYPE_LOCK, TYPE_PASSTHROUGH, TYPE_UNLOCK};
+use crate::esci2::session::Query;
 use crate::esci2::testutil::{Fake, Handle, Step, ack, head64, hex, lock_granted, reply};
 use crate::esci2::transcript::Replay;
 
-fn strings(args: &[&str]) -> Vec<String> {
-    args.iter().map(|s| (*s).to_string()).collect()
+fn strings(args: &[&str]) -> Vec<OsString> {
+    args.iter().map(OsString::from).collect()
 }
 
 fn text(out: &[u8]) -> &str {
@@ -63,10 +64,61 @@ fn parse_args_rejects_bad_usage() {
         &["a", "--record", "x", "--record", "y"],
         &["--record="],
         &[""],
+        // A flag where the file name belongs.
+        &["--record", "--bogus", "h"],
+        &["h", "--record", "--record", "x"],
     ] {
         let err = parse_args(&strings(bad)).unwrap_err();
         assert!(err.contains("usage"), "{bad:?}: {err}");
     }
+}
+
+#[test]
+fn parse_args_lets_the_equals_form_name_a_file_that_starts_with_dashes() {
+    let parsed = parse_args(&strings(&["h", "--record=--odd"])).unwrap();
+    assert_eq!(parsed.record, Some(PathBuf::from("--odd")));
+}
+
+#[cfg(unix)]
+#[test]
+fn parse_args_reports_a_non_utf8_host_as_a_usage_error() {
+    use std::os::unix::ffi::OsStringExt;
+    let host = OsString::from_vec(vec![b'h', 0xff, b'x']);
+    let err = parse_args(&[host]).unwrap_err();
+    assert!(err.contains("UTF-8") && err.contains("usage"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn parse_args_accepts_a_non_utf8_record_path_in_both_forms() {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let path = OsString::from_vec(vec![b't', 0xff, b'.', b't']);
+    let separate = parse_args(&[
+        OsString::from("h"),
+        OsString::from("--record"),
+        path.clone(),
+    ]);
+    assert_eq!(separate.unwrap().record, Some(PathBuf::from(&path)));
+    let mut joined = b"--record=".to_vec();
+    joined.extend_from_slice(path.as_bytes());
+    let equals = parse_args(&[OsString::from("h"), OsString::from_vec(joined)]);
+    assert_eq!(equals.unwrap().record, Some(PathBuf::from(&path)));
+}
+
+#[cfg(unix)]
+#[test]
+fn run_with_a_non_utf8_host_exits_two_without_connecting() {
+    use std::os::unix::ffi::OsStringExt;
+    let args = [
+        OsString::from("probe"),
+        OsString::from_vec(vec![0xff, 0xfe]),
+    ];
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(&args, &mut out, &mut err, |_| -> io::Result<Fake> {
+        panic!("must not connect")
+    });
+    assert_eq!(code, 2);
+    assert!(text(&err).contains("UTF-8"), "{}", text(&err));
 }
 
 // ---------------------------------------------------------------------------
@@ -194,10 +246,31 @@ fn probe_prints_info_capa_and_stat_sections() {
     run_probe(fake, &mut out).unwrap();
     let t = text(&out);
     let at = |s: &str| t.find(s).unwrap_or_else(|| panic!("no {s:?} in\n{t}"));
-    assert!(at("INFO (304 bytes)\n") < at("CAPA (364 bytes)\n"));
-    assert!(at("CAPA (364 bytes)\n") < at("STAT (12 bytes)\n"));
-    assert!(t.ends_with("STAT (12 bytes)\n  ERR 'ADF ' 'PE  '\n"), "{t}");
+    assert!(at("INFO data (304 bytes)\n") < at("CAPA data (364 bytes)\n"));
+    assert!(at("CAPA data (364 bytes)\n") < at("STAT data (12 bytes)\n"));
+    assert!(
+        t.ends_with("STAT data (12 bytes)\n  ERR 'ADF ' 'PE  '\n"),
+        "{t}"
+    );
     assert!(t.contains("\n  ADF 'AREA' 850 1550\n"), "{t}");
+    // The replies' own token regions are only filler: no section for them.
+    assert!(!t.contains("reply tokens"), "{t}");
+}
+
+#[test]
+fn probe_prints_the_tokens_of_both_regions_labelled() {
+    let stat_head = head64("STAT", 12, b"#ERRADF PJ  ");
+    let (fake, _) = Fake::new(probe_script(&stat_head, STAT_DATA));
+    let mut out = Vec::new();
+    run_probe(fake, &mut out).unwrap();
+    assert!(
+        text(&out).ends_with(
+            "STAT reply tokens (52 bytes)\n  ERR 'ADF ' 'PJ  '\n\
+             STAT data (12 bytes)\n  ERR 'ADF ' 'PE  '\n"
+        ),
+        "{}",
+        text(&out)
+    );
 }
 
 #[test]
@@ -228,7 +301,7 @@ fn probe_with_a_clean_stat_prints_no_tokens() {
     let mut out = Vec::new();
     run_probe(fake, &mut out).unwrap();
     assert!(
-        text(&out).ends_with("STAT (0 bytes)\n  (no tokens)\n"),
+        text(&out).ends_with("STAT data (0 bytes)\n  (no tokens)\n"),
         "{}",
         text(&out)
     );
@@ -319,7 +392,7 @@ fn run_probe_command_succeeds_with_exit_zero() {
     );
     assert_eq!(code, 0, "{}", text(&err));
     assert!(err.is_empty());
-    assert!(text(&out).contains("INFO (304 bytes)"));
+    assert!(text(&out).contains("INFO data (304 bytes)"));
 }
 
 #[test]
@@ -334,7 +407,7 @@ fn run_exits_one_when_the_session_fails() {
 
 #[test]
 fn run_with_record_writes_a_transcript_that_replays_to_the_same_output() {
-    let path = std::env::temp_dir().join(format!("scand-probe-{}.txt", std::process::id()));
+    let path = temp_path("record");
     let (fake, _) = probe_fake();
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let args = strings(&["probe", "scanner.local", "--record", path.to_str().unwrap()]);
@@ -351,17 +424,182 @@ fn run_with_record_writes_a_transcript_that_replays_to_the_same_output() {
     assert_eq!(again, out);
 }
 
+/// A path in the temp directory that does not exist yet.
+fn temp_path(name: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!("scand-probe-{}-{name}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    path
+}
+
 #[test]
-fn run_with_an_unwritable_record_path_fails_before_connecting() {
+fn run_with_record_refuses_to_overwrite_an_existing_file() {
+    let path = temp_path("exists");
+    std::fs::write(&path, "keep me").unwrap();
+    let (fake, handle) = probe_fake();
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let args = strings(&["probe", "h", "--record", "/nonexistent-dir/x/y.txt"]);
-    let code = run(&args, &mut out, &mut err, |_| -> io::Result<Fake> {
-        panic!("must not connect")
+    let args = strings(&["probe", "h", "--record", path.to_str().unwrap()]);
+    let code = run(&args, &mut out, &mut err, |_| Ok(fake));
+    let kept = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(code, 1);
+    assert_eq!(kept, "keep me");
+    assert!(text(&err).contains("already exists"), "{}", text(&err));
+    assert!(
+        text(&err).contains(path.to_str().unwrap()),
+        "{}",
+        text(&err)
+    );
+    // Nothing was sent to the scanner and nothing printed.
+    assert!(handle.written().is_empty());
+    assert!(out.is_empty());
+}
+
+#[test]
+fn run_with_record_creates_the_file_only_after_the_connection_succeeds() {
+    let path = temp_path("noconnect");
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let args = strings(&["probe", "h", "--record", path.to_str().unwrap()]);
+    let code = run(&args, &mut out, &mut err, |_| {
+        Err::<Fake, _>(io::Error::from(io::ErrorKind::ConnectionRefused))
     });
     assert_eq!(code, 1);
+    assert!(!path.exists(), "the transcript must not exist");
+}
+
+#[test]
+fn run_with_an_unwritable_record_path_fails_after_connecting_and_sends_nothing() {
+    let (fake, handle) = probe_fake();
+    let connected = std::cell::Cell::new(false);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let args = strings(&["probe", "h", "--record", "/nonexistent-dir/x/y.txt"]);
+    let code = run(&args, &mut out, &mut err, |_| {
+        connected.set(true);
+        Ok(fake)
+    });
+    assert_eq!(code, 1);
+    assert!(connected.get());
     assert!(
         text(&err).contains("/nonexistent-dir/x/y.txt"),
         "{}",
         text(&err)
     );
+    assert!(handle.written().is_empty());
+}
+
+/// A log that takes `room` bytes and then fails every write.
+struct RunsOut {
+    room: usize,
+}
+
+impl Write for RunsOut {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() > self.room {
+            return Err(io::Error::other("no space left on device"));
+        }
+        self.room -= buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn record_args() -> ProbeArgs {
+    ProbeArgs {
+        host: "h".into(),
+        record: Some(PathBuf::from("transcript.txt")),
+    }
+}
+
+#[test]
+fn a_transcript_that_fills_up_fails_the_command_after_the_probe_closed_cleanly() {
+    let (fake, handle) = probe_fake();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    // Room for the header comment and a little more, then the log fails.
+    let code = probe_command(
+        &record_args(),
+        &mut out,
+        &mut err,
+        |_| Ok(fake),
+        |_| Ok(RunsOut { room: 200 }),
+    );
+    assert_eq!(code, 1);
+    // The probe itself ran to the end and printed everything ...
+    assert!(
+        text(&out).contains("CAPA data (364 bytes)"),
+        "{}",
+        text(&out)
+    );
+    assert!(
+        text(&out).ends_with("  ERR 'ADF ' 'PE  '\n"),
+        "{}",
+        text(&out)
+    );
+    // ... and closed the session: every scripted step was used, FIN and
+    // unlock last.
+    assert_eq!(handle.steps_left(), 0);
+    assert!(
+        handle
+            .written()
+            .ends_with(&hex("49 53 21 01 00 0c 00000000 0000"))
+    );
+    // The log error is reported with the file's name.
+    assert!(text(&err).contains("transcript.txt"), "{}", text(&err));
+    assert!(text(&err).contains("no space left"), "{}", text(&err));
+}
+
+#[test]
+fn a_transcript_that_cannot_even_take_its_header_fails_before_the_session() {
+    let (fake, handle) = probe_fake();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = probe_command(
+        &record_args(),
+        &mut out,
+        &mut err,
+        |_| Ok(fake),
+        |_| Ok(RunsOut { room: 0 }),
+    );
+    assert_eq!(code, 1);
+    assert!(handle.written().is_empty());
+    assert!(text(&err).contains("transcript.txt"), "{}", text(&err));
+}
+
+// ---------------------------------------------------------------------------
+// The real capture
+// ---------------------------------------------------------------------------
+
+/// Recorded by `scand probe` against a real ES-C320W: welcome frame `0x8000`,
+/// lock reply `0xa100`, passthrough replies `0xa000`, scanner headers with
+/// `38 0c` in bytes 4 to 6.
+const REAL_CAPTURE: &str = include_str!("../fixtures/probe-es-c320w.transcript");
+
+#[test]
+fn the_real_capture_replays_through_the_probe() {
+    let mut replay = Replay::parse(REAL_CAPTURE).unwrap();
+    let mut out = Vec::new();
+    run_probe(&mut replay, &mut out).expect("probe");
+    replay.finish().expect("the whole capture was consumed");
+    let t = text(&out);
+    assert!(t.contains("INFO data (304 bytes)\n"), "{t}");
+    assert!(t.contains("CAPA data (364 bytes)\n"), "{t}");
+    assert!(t.contains("  PRD blob[8] 45 53 2d 43 33 32 30 57\n"), "{t}");
+    assert!(
+        t.ends_with("STAT data (12 bytes)\n  ERR 'ADF ' 'PE  '\n"),
+        "{t}"
+    );
+}
+
+#[test]
+fn the_real_capture_replays_through_a_session_with_every_reply_type_checked() {
+    let mut replay = Replay::parse(REAL_CAPTURE).unwrap();
+    let mut session = Session::open(&mut replay).expect("open");
+    session.info().expect("info");
+    session.capa().expect("capa");
+    let stat = session.query(Query::Stat).expect("stat");
+    // The 64-byte reply carries only filler; the error is in the data block.
+    assert_eq!(stat.body.len(), 52);
+    assert!(stat.body.starts_with(b"#---"));
+    assert_eq!(stat.data, b"#ERRADF PE  ");
+    session.close().expect("close");
+    replay.finish().expect("the whole capture was consumed");
 }

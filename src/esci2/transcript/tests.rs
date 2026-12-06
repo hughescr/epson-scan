@@ -2,7 +2,7 @@ use std::io::Cursor;
 
 use super::*;
 use crate::esci2::fixtures::{CAPA_DATA, CAPA_HEAD, FIN_HEAD, INFO_DATA, INFO_HEAD};
-use crate::esci2::session::{ScanSink, Session};
+use crate::esci2::session::{ScanLimits, ScanSink, Session};
 use crate::esci2::testutil::{Fake, Step, ack, empty_ack, head64, hex, lock_granted, reply};
 use crate::esci2::token::{ImageFormat, PageEnd, PageStart, ParaParams, Side};
 
@@ -132,20 +132,80 @@ fn recording_notes_transport_errors_as_comments_and_passes_them_on() {
     assert_eq!(text.lines().count(), 2, "{text}");
 }
 
+/// A log that fails every write and flush, numbering its errors.
+struct BadLog(usize);
+
+impl Write for BadLog {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        self.0 += 1;
+        Err(io::Error::other(format!("log full {}", self.0)))
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Err(io::Error::other("log flush failed"))
+    }
+}
+
 #[test]
-fn a_failing_log_fails_the_io_call() {
-    struct BadLog;
-    impl Write for BadLog {
-        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-            Err(io::Error::other("log full"))
+fn a_failing_log_never_changes_what_the_io_calls_return() {
+    let mut rec = Recording::new(pipe(b"abc"), BadLog(0));
+    let mut buf = [0u8; 3];
+    assert_eq!(rec.read(&mut buf).unwrap(), 3);
+    assert_eq!(buf, *b"abc");
+    assert_eq!(rec.write(&[1, 2]).unwrap(), 2);
+    rec.flush().unwrap();
+    let (inner, _) = rec.into_parts();
+    assert_eq!(inner.output, [1, 2]);
+}
+
+#[test]
+fn the_first_log_error_is_remembered_and_exposed() {
+    let mut rec = Recording::new(pipe(b"abc"), BadLog(0));
+    assert!(rec.log_error().is_none());
+    let mut buf = [0u8; 3];
+    rec.read_exact(&mut buf).unwrap();
+    rec.write_all(&[1]).unwrap();
+    rec.flush().unwrap();
+    // The first failure is kept; later I/O is not logged at all.
+    assert_eq!(rec.log_error().unwrap().to_string(), "log full 1");
+    let taken = rec.take_log_error().unwrap();
+    assert_eq!(taken.to_string(), "log full 1");
+    assert!(rec.log_error().is_none());
+}
+
+#[test]
+fn a_good_log_leaves_no_error() {
+    let mut log = Vec::new();
+    let mut rec = Recording::new(pipe(b"abc"), &mut log);
+    rec.read_exact(&mut [0u8; 3]).unwrap();
+    rec.comment("hello").unwrap();
+    assert!(rec.log_error().is_none());
+}
+
+#[test]
+fn a_failing_comment_is_returned_and_remembered() {
+    let mut rec = Recording::new(pipe(b""), BadLog(0));
+    assert!(rec.comment("x").is_err());
+    assert!(rec.log_error().is_some());
+}
+
+#[test]
+fn a_log_flush_error_is_remembered_but_the_inner_flush_result_is_returned() {
+    struct FlushFails(&'static str);
+    impl Write for FlushFails {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
         }
         fn flush(&mut self) -> io::Result<()> {
-            Ok(())
+            Err(io::Error::other(self.0))
         }
     }
-    let mut rec = Recording::new(pipe(b"abc"), BadLog);
-    assert!(rec.read(&mut [0u8; 3]).is_err());
-    assert!(rec.write(&[1]).is_err());
+    // The transport's own flush error is returned unchanged.
+    let mut rec = Recording::new(
+        FlushFails("inner flush failed"),
+        FlushFails("log flush failed"),
+    );
+    assert_eq!(rec.flush().unwrap_err().to_string(), "inner flush failed");
+    assert_eq!(rec.log_error().unwrap().to_string(), "log flush failed");
 }
 
 // ---------------------------------------------------------------------------
@@ -178,6 +238,29 @@ fn replay_parse_rejects_bad_lines_with_the_line_number() {
         assert!(msg.contains(&format!("line {line}")), "{msg}");
         assert!(msg.contains(what), "{msg}");
     }
+}
+
+#[test]
+fn replay_parse_rejects_whitespace_inside_a_hex_byte() {
+    for text in ["> 0 1\n", "< 01 2\n", "< 4 953\n", ">\t0\t1\n"] {
+        let err = Replay::parse(text).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{text:?}");
+        assert!(err.to_string().contains("line 1"), "{err}");
+    }
+    // Whole bytes separated by whitespace are fine.
+    Replay::parse("> 01 02\t03\n< 0a  ff\n").unwrap();
+}
+
+#[test]
+fn replay_parse_rejects_scanner_bytes_after_an_end_of_stream_marker() {
+    for text in ["< 01\n<\n< 02\n", "<\n> 01\n< 02\n", "<\n<\n< 03\n"] {
+        let err = Replay::parse(text).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{text:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("end of the stream"), "{msg}");
+    }
+    // Writes after it (the session's goodbye) and repeated markers are fine.
+    Replay::parse("< 01\n<\n> 02\n<\n").unwrap();
 }
 
 #[test]
@@ -289,7 +372,63 @@ fn replay_read_past_the_end_is_an_error_but_an_eof_marker_reads_zero() {
         replay.read(&mut [0u8]).unwrap_err().kind(),
         io::ErrorKind::UnexpectedEof
     );
+    // Everything was consumed, but a read was rejected on the way.
+    assert!(replay.finish().is_err());
+
+    // Without a rejected read the same transcript finishes cleanly.
+    let mut replay = Replay::parse("< 01\n<\n<\n").unwrap();
+    replay.read_exact(&mut [0u8]).unwrap();
+    assert_eq!(replay.read(&mut [0u8]).unwrap(), 0);
+    assert_eq!(replay.read(&mut [0u8]).unwrap(), 0);
     replay.finish().unwrap();
+}
+
+#[test]
+fn replay_rejected_write_consumes_nothing() {
+    // Mismatch in the middle of a write: the matching prefix is not taken.
+    let mut replay = Replay::parse("> 0102030405\n").unwrap();
+    assert!(replay.write(&[1, 2, 0xff]).is_err());
+    replay.write_all(&[1, 2, 3, 4, 5]).unwrap();
+
+    // A write that runs past the end of the transcript.
+    let mut replay = Replay::parse("> 01\n").unwrap();
+    assert!(replay.write(&[1, 2]).is_err());
+    replay.write_all(&[1]).unwrap();
+
+    // A write that spans a segment boundary and then mismatches.
+    let mut replay = Replay::parse("> 01\n< 02\n> 03\n").unwrap();
+    assert!(replay.write(&[1, 9]).is_err());
+    replay.write_all(&[1]).unwrap();
+    let mut one = [0u8];
+    replay.read_exact(&mut one).unwrap();
+    assert_eq!(one, [2]);
+    replay.write_all(&[3]).unwrap();
+}
+
+#[test]
+fn replay_error_offsets_ignore_rejected_writes() {
+    let mut replay = Replay::parse("> 0102030405\n").unwrap();
+    assert!(replay.write(&[1, 2, 0xff]).is_err());
+    replay.write_all(&[1, 2]).unwrap();
+    let err = replay.write(&[9]).unwrap_err();
+    assert!(err.to_string().contains("offset 2"), "{err}");
+}
+
+#[test]
+fn replay_finish_fails_after_any_rejected_call_even_if_all_was_consumed() {
+    // A rejected write that is later retried correctly.
+    let mut replay = Replay::parse("> 01\n").unwrap();
+    assert!(replay.write(&[2]).is_err());
+    replay.write_all(&[1]).unwrap();
+    let err = replay.finish().unwrap_err();
+    assert!(err.to_string().contains("rejected"), "{err}");
+
+    // A rejected read.
+    let mut replay = Replay::parse("> 01\n< 02\n").unwrap();
+    assert!(replay.read(&mut [0u8]).is_err());
+    replay.write_all(&[1]).unwrap();
+    replay.read_exact(&mut [0u8]).unwrap();
+    assert!(replay.finish().is_err());
 }
 
 #[test]
@@ -385,7 +524,7 @@ fn drive<T: Read + Write>(io: T) -> Outcome {
     let mut sink = Collect::default();
     let mut idles = 0;
     let summary = session
-        .scan(&params, &mut sink, || idles += 1)
+        .scan(&params, ScanLimits::default(), &mut sink, || idles += 1)
         .expect("scan");
     session.close().expect("close");
     Outcome {
@@ -415,7 +554,8 @@ fn a_recorded_session_replays_to_the_same_results() {
                 .concat()
                 .replace(' ', "")
         };
-        assert!(joined("< ").starts_with("4953800000"), "{text}");
+        // The scanner's headers carry `38 0c` where the client sends `00 0c`.
+        assert!(joined("< ").starts_with("49538000380c"), "{text}");
         assert!(joined("> ").starts_with("4953210000"), "{text}");
         assert_eq!(recorded.completed, [Side::A, Side::B]);
         assert_eq!(recorded.idles, 1);

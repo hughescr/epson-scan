@@ -4,27 +4,40 @@
 //! `STAT`, prints each token of the replies with its items, and closes. It
 //! never sends `PARA` or `TRDT`, so it cannot feed paper or start a scan.
 //!
-//! Printed form, one token per line, two spaces of indent:
+//! Printed form, one token per line, two spaces of indent. Each reply has two
+//! regions: the token region of the 64-byte reply (printed, labelled `reply
+//! tokens`, only if it holds any token besides `#---` filler) and the data
+//! block (always printed, labelled `data`):
 //!
 //! ```text
-//! INFO (304 bytes)
+//! INFO data (304 bytes)
 //!   ADF 'TYPE' 'FEED'          codes in single quotes (spaces matter)
 //!   ADF 'AREA' 850 1550        numbers in decimal; hex items as 0x1f
 //!   PRD blob[8] 45 53 2d ...   blobs: length, first eight bytes in hex
 //!   AFM                        a token with no value
 //! ```
 //!
+//! # `--record`
+//!
+//! `--record <file>` writes a transcript (see [`super::transcript`]) of the
+//! session. The file is created only after the connection succeeded and only
+//! if it does not exist (create-new): an existing file is never overwritten.
+//! A transcript write failure never disturbs the probe: the probe finishes and
+//! closes the session first, then the failure is reported on stderr and the
+//! exit code is 1.
+//!
 //! This module holds all the logic so it can be tested; `main` only passes
 //! the command line in.
 
+use std::ffi::{OsStr, OsString};
 use std::fmt::{self, Write as _};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::session::{Session, SessionError};
+use super::session::{Query, Response, Session, SessionError};
 use super::token::{Item, TokenError, Tokens};
 use super::transcript::Recording;
 
@@ -46,25 +59,49 @@ pub struct ProbeArgs {
     pub record: Option<PathBuf>,
 }
 
+/// `arg` without `prefix`, as an `OsStr` (the rest may be non-UTF-8).
+fn strip_prefix_os<'a>(arg: &'a OsStr, prefix: &str) -> Option<&'a OsStr> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        arg.as_bytes()
+            .strip_prefix(prefix.as_bytes())
+            .map(OsStr::from_bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        arg.to_str()?.strip_prefix(prefix).map(OsStr::new)
+    }
+}
+
 /// Parse the arguments after `probe`: one host, and `--record <file>` (or
 /// `--record=<file>`) before or after it.
 ///
+/// The arguments are taken as the operating system gave them: the host must
+/// be valid UTF-8 (it is a name to resolve), the record path may be anything.
+/// The value after a separate `--record` may not start with `--`, which is
+/// far more likely a forgotten file name than a file; `--record=--odd` names
+/// such a file explicitly.
+///
 /// # Errors
-/// A message ending with the usage line, for a missing or extra host, a
-/// missing or repeated `--record` value, or an unknown flag.
-pub fn parse_args(args: &[String]) -> Result<ProbeArgs, String> {
+/// A message ending with the usage line, for a missing, extra or non-UTF-8
+/// host, a missing or repeated `--record` value, or an unknown flag.
+pub fn parse_args(args: &[OsString]) -> Result<ProbeArgs, String> {
     let fail = |why: &str| Err(format!("scand: {why}\n{USAGE}"));
     let mut host: Option<String> = None;
     let mut record: Option<PathBuf> = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
-        let value = if arg == "--record" {
+        let value: Option<&OsStr> = if arg == "--record" {
             match it.next() {
-                Some(v) => Some(v.as_str()),
+                Some(v) if v.as_encoded_bytes().starts_with(b"--") => {
+                    return fail("--record needs a file name, not an option");
+                }
+                Some(v) => Some(v.as_os_str()),
                 None => return fail("--record needs a file name"),
             }
         } else {
-            arg.strip_prefix("--record=")
+            strip_prefix_os(arg, "--record=")
         };
         if let Some(value) = value {
             if value.is_empty() {
@@ -73,10 +110,15 @@ pub fn parse_args(args: &[String]) -> Result<ProbeArgs, String> {
             if record.replace(PathBuf::from(value)).is_some() {
                 return fail("--record given twice");
             }
-        } else if arg.starts_with('-') {
-            return fail(&format!("unknown option {arg:?}"));
-        } else if arg.is_empty() || host.replace(arg.clone()).is_some() {
-            return fail("expected exactly one host");
+        } else if arg.as_encoded_bytes().starts_with(b"-") {
+            return fail(&format!("unknown option '{}'", arg.display()));
+        } else {
+            let Some(name) = arg.to_str() else {
+                return fail("the host name is not valid UTF-8");
+            };
+            if name.is_empty() || host.replace(name.to_string()).is_some() {
+                return fail("expected exactly one host");
+            }
         }
     }
     match host {
@@ -215,16 +257,23 @@ fn print_block(label: &str, data: &[u8], out: &mut dyn Write) -> Result<(), Prob
     write_tokens(data, out)
 }
 
+/// Print both regions of a reply: the token region of the 64-byte reply if it
+/// holds any token (it is normally all filler), then the data block.
+fn print_response(name: &str, response: &Response, out: &mut dyn Write) -> Result<(), ProbeError> {
+    if Tokens::new(&response.body).next().is_some() {
+        print_block(&format!("{name} reply tokens"), &response.body, out)?;
+    }
+    print_block(&format!("{name} data"), &response.data, out)
+}
+
 fn probe_session<T: Read + Write>(
     session: &mut Session<T>,
     out: &mut dyn Write,
 ) -> Result<(), ProbeError> {
-    let info = session.info()?;
-    print_block("INFO", &info, out)?;
-    let capa = session.capa()?;
-    print_block("CAPA", &capa, out)?;
-    let stat = session.stat_data()?;
-    print_block("STAT", &stat, out)?;
+    for query in [Query::Info, Query::Capa, Query::Stat] {
+        let response = session.query(query)?;
+        print_response(query.name(), &response, out)?;
+    }
     out.flush()?;
     Ok(())
 }
@@ -267,24 +316,22 @@ pub fn connect_tcp(host: &str) -> io::Result<TcpStream> {
     }))
 }
 
-fn probe_command<C, T>(args: &ProbeArgs, out: &mut dyn Write, err: &mut dyn Write, connect: C) -> u8
+fn probe_command<C, T, L, W>(
+    args: &ProbeArgs,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    connect: C,
+    open_log: L,
+) -> u8
 where
     C: FnOnce(&str) -> io::Result<T>,
     T: Read + Write,
+    L: FnOnce(&Path) -> io::Result<W>,
+    W: Write,
 {
     let host = args.host.as_str();
-    // Open the transcript first: a bad path should fail before touching the
-    // scanner.
-    let log = match &args.record {
-        None => None,
-        Some(path) => match File::create(path) {
-            Ok(file) => Some(file),
-            Err(e) => {
-                let _ = writeln!(err, "scand: cannot create {}: {e}", path.display());
-                return 1;
-            }
-        },
-    };
+    // Connect first: the transcript file exists only if there is a session to
+    // record. A failure below this point has not sent anything to the scanner.
     let io = match connect(host) {
         Ok(io) => io,
         Err(e) => {
@@ -292,41 +339,76 @@ where
             return 1;
         }
     };
-    let result = match log {
-        None => run_probe(io, out),
-        Some(file) => {
-            let mut recording = Recording::new(io, file);
-            let header = recording.comment("scand probe transcript (see esci2::transcript)");
-            match header {
-                Ok(()) => run_probe(recording, out),
-                Err(e) => Err(ProbeError::Output(e)),
+    let Some(path) = &args.record else {
+        return match run_probe(io, out) {
+            Ok(()) => 0,
+            Err(e) => {
+                let _ = writeln!(err, "scand: probe of {host} failed: {e}");
+                1
             }
+        };
+    };
+    let log = match open_log(path) {
+        Ok(log) => log,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let _ = writeln!(
+                err,
+                "scand: {} already exists; not overwriting it (remove it or pick another file)",
+                path.display()
+            );
+            return 1;
+        }
+        Err(e) => {
+            let _ = writeln!(err, "scand: cannot create {}: {e}", path.display());
+            return 1;
         }
     };
-    match result {
-        Ok(()) => 0,
-        Err(e) => {
-            let _ = writeln!(err, "scand: probe of {host} failed: {e}");
-            1
-        }
+    let mut recording = Recording::new(io, log);
+    if let Err(e) = recording.comment("scand probe transcript (see esci2::transcript)") {
+        let _ = writeln!(err, "scand: cannot write {}: {e}", path.display());
+        return 1;
     }
+    // The recording is borrowed, so its log error survives the session.
+    let result = run_probe(&mut recording, out);
+    let log_error = recording.take_log_error();
+    let mut code = 0;
+    if let Err(e) = result {
+        let _ = writeln!(err, "scand: probe of {host} failed: {e}");
+        code = 1;
+    }
+    if let Some(e) = log_error {
+        let _ = writeln!(
+            err,
+            "scand: the transcript {} is incomplete: {e}",
+            path.display()
+        );
+        code = 1;
+    }
+    code
+}
+
+/// Open a transcript file for writing, failing if it already exists.
+fn create_new(path: &Path) -> io::Result<File> {
+    OpenOptions::new().write(true).create_new(true).open(path)
 }
 
 /// The `scand` command line (everything after the program name, which must
 /// not be empty): `probe <host> [--record <file>]`. Returns the exit code:
-/// 0 success, 1 failure, 2 usage error. `connect` opens the transport to a
-/// host; production passes [`connect_tcp`].
-pub fn run<C, T>(args: &[String], out: &mut dyn Write, err: &mut dyn Write, connect: C) -> u8
+/// 0 success, 1 failure (including a transcript that could not be written in
+/// full, even if the probe itself succeeded), 2 usage error. `connect` opens
+/// the transport to a host; production passes [`connect_tcp`]. The arguments
+/// are `OsString`s as the operating system gave them (see [`parse_args`]).
+pub fn run<C, T>(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write, connect: C) -> u8
 where
     C: FnOnce(&str) -> io::Result<T>,
     T: Read + Write,
 {
-    if args.first().map(String::as_str) != Some("probe") {
+    if args.first().map(OsString::as_os_str) != Some(OsStr::new("probe")) {
         let _ = writeln!(err, "{USAGE}");
         return 2;
     }
     match parse_args(&args[1..]) {
-        Ok(parsed) => probe_command(&parsed, out, err, connect),
+        Ok(parsed) => probe_command(&parsed, out, err, connect, create_new),
         Err(message) => {
             let _ = writeln!(err, "{message}");
             2

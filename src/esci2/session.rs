@@ -6,47 +6,73 @@
 //! transcript module records and replays byte streams. Framing and token
 //! parsing are the codec's ([`super::frame`], [`super::token`]); this module
 //! only decides the order of exchanges, which follows the working prototype
-//! (`scan.ts`, `probe.ts`).
+//! (`scan.ts`, `probe.ts`) and the capture of a real ES-C320W.
+//!
+//! The peer is untrusted input, and a scanner left locked blocks every other
+//! client until it is power-cycled, so cleanup matters most (see below).
 //!
 //! # Exchanges
 //!
-//! * **Open.** Read the welcome frame (a read timeout here is tolerated, as in
-//!   the prototype, and its type is not checked), send the lock frame and
-//!   require [`ACK`] as the first byte of the reply, send `FS X` through a
-//!   passthrough (expected reply length 1) and require [`ACK`].
+//! Every scanner frame has a type, and the session checks it: a mismatch is a
+//! [`SessionError::Protocol`] naming the type. (Bytes 4 to 6 of a scanner
+//! header, `38 0c` on the real device where the client sends `00 0c`, are
+//! ignored by the codec.)
+//!
+//! * **Open.** Read the welcome frame (type `0x8000`; a read timeout here is
+//!   tolerated, as in the prototype), send the lock frame and require a
+//!   `0xa100` reply with [`ACK`] as its first byte, send `FS X` through a
+//!   passthrough (expected reply length 1) and require a `0xa000` reply
+//!   starting with [`ACK`].
 //! * **Command without payload.** One passthrough carrying the 12-byte head,
-//!   expected reply length 64.
+//!   expected reply length 64; the reply is a `0xa000` frame.
 //! * **Command with payload.** Two passthroughs: the head with expected reply
-//!   length 0 (the scanner answers with an empty frame, which is read and
-//!   dropped), then the payload with expected reply length 64.
+//!   length 0 (the scanner answers with an empty `0xa000` frame, which must
+//!   be empty, else the payload is not sent), then the payload with expected
+//!   reply length 64.
 //! * **Reply data.** If the reply head declares a data length, read it with a
 //!   passthrough of empty payload whose expected reply length is that
-//!   length, concatenating reply frames until the length is met.
+//!   length, concatenating `0xa000` reply frames until the length is met.
+//!   Control replies (`INFO`, `CAPA`, `RESA`, `STAT`, `PARA`, `TRDT`, `FIN `)
+//!   may declare at most 64 KiB; image data up to [`MAX_PAYLOAD_LEN`].
 //! * **Close.** `FIN `, then the unlock frame (which has no reply).
 //!
 //! # Errors close the session
 //!
-//! When an operation fails, the session sends `FIN ` and the unlock frame
-//! itself, best effort, before returning the error: secondary errors are
-//! ignored and the first one is kept. Afterwards every operation returns
-//! [`SessionError::Closed`]. [`Session::close`] does the same cleanup
-//! explicitly and reports its errors; dropping an open session also runs it
-//! (best effort, no error reporting), but callers should not rely on `Drop`.
+//! Once the lock request has been written, even partly, the scanner may hold
+//! our lock and be in ESC/I-2 mode, whatever happened to the reply. So when an
+//! operation fails (including the open itself), unless the scanner definitely
+//! refused the lock (a well-formed lock reply whose first byte is not
+//! [`ACK`]; nothing more is sent then), the session sends `FIN ` and then the
+//! unlock frame, each attempted exactly once, even if `FS X` was refused or
+//! lost and even if `FIN ` fails. Secondary errors are ignored and the first
+//! one is kept. Afterwards every operation returns [`SessionError::Closed`].
+//! [`Session::close`] does the same cleanup explicitly and reports its errors.
+//!
+//! Dropping an open session also runs the cleanup (best effort, no error
+//! reporting), but callers should not rely on `Drop`: it is a backstop only.
+//! Transports, sinks and idle callbacks must not panic; a panic unwinds past
+//! the cleanup of the exchange in progress and nothing isolates it.
 //!
 //! # Memory
 //!
 //! One receive buffer is reused for every frame. Image data reaches the
 //! [`ScanSink`] as borrowed slices of that buffer, so no side is ever held in
 //! memory whole. Every length a peer declares is checked against
-//! [`MAX_PAYLOAD_LEN`] before anything is allocated or read.
+//! [`MAX_PAYLOAD_LEN`] (or the smaller control budget) before anything is
+//! allocated or read. The buffer starts at 64 KiB, grows by exactly what the
+//! frame in progress needs (never beyond [`MAX_PAYLOAD_LEN`] plus one frame
+//! header), consumes frames with a cursor and moves the unread tail to the
+//! front only when it needs the room.
 //!
-//! # Timeouts
+//! # Timeouts and limits
 //!
-//! The transport's read timeout bounds every wait. `IMG ` replies can be slow
-//! (the prototype allows 60 s), so a production transport for a scan needs a
-//! read timeout well above the 5 s the probe uses. The session does not bound
-//! the number of idle polls: it relies on the scanner to end the job, report
-//! an error, or stop answering.
+//! The transport's read and write timeouts bound every wait. `IMG ` replies
+//! can be slow (the prototype allows 60 s), so a production transport for a
+//! scan needs a read timeout well above the 5 s the probe uses. There is no
+//! overall wall-clock deadline in the session: a scan is bounded by the
+//! transport timeouts and by [`ScanLimits`] (consecutive idle polls, sides
+//! per job). `Interrupted` errors are retried a small fixed number of times
+//! in a row, then reported.
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -54,12 +80,13 @@ use std::ops::Range;
 use std::time::Duration;
 
 use super::frame::{
-    ACK, Decoded, FS_X, FrameError, HEADER_LEN, MAX_PAYLOAD_LEN, decode_frame, encode_lock_frame,
+    ACK, Decoded, FS_X, FrameError, HEADER_LEN, MAX_PAYLOAD_LEN, TYPE_LOCK_REPLY,
+    TYPE_PASSTHROUGH_REPLY, TYPE_WELCOME, decode_frame, encode_lock_frame,
     encode_passthrough_frame, encode_unlock_frame,
 };
 use super::token::{
-    DeviceError, HEAD_LEN, ImgEvent, PageEnd, PageStart, ParaParams, Side, TokenError, build_para,
-    encode_command_head, first_stat_error, parse_head, parse_img_reply, stat_errors,
+    DeviceError, HEAD_LEN, ImgEvent, Item, PageEnd, PageStart, ParaParams, Side, Token, TokenError,
+    Tokens, build_para, encode_command_head, parse_head, parse_img_reply, parse_reply,
 };
 
 /// How long the prototype waits before polling `IMG ` again when a reply
@@ -73,12 +100,16 @@ pub fn sleep_idle() {
 
 /// Expected reply length for a command's head or payload passthrough.
 const REPLY_LEN: u32 = 64;
-/// Receive buffer size to start with, and the smallest read it makes room for.
+/// Receive buffer size to start with.
 const MIN_READ: usize = 64 * 1024;
+/// Most data a control reply (everything but `IMG `) may declare.
+const CONTROL_DATA_LIMIT: usize = 64 * 1024;
 /// Most consecutive empty frames tolerated while reading reply data.
 const MAX_EMPTY_DATA_FRAMES: usize = 8;
 /// Most bytes of a refused reply kept in [`SessionError::LockRefused`].
 const MAX_REFUSAL_BYTES: usize = 16;
+/// Most `Interrupted` errors in a row one read or write helper retries.
+const MAX_INTERRUPTS: usize = 16;
 
 /// Everything that can go wrong in a session.
 #[derive(Debug)]
@@ -98,16 +129,17 @@ pub enum SessionError {
     LockRefused { reply: Vec<u8> },
     /// The scanner broke the protocol; the text says how.
     Protocol(String),
-    /// The scanner reported a device error (before the scan, from `STAT`; or
-    /// during it, in an `IMG ` reply). `completed` lists the sides that had
-    /// completed (had a page end delivered to the sink), in order.
-    Device {
-        error: DeviceError,
-        completed: Vec<Side>,
-    },
+    /// The scanner reported a device error (before the scan, from `STAT` or
+    /// the `TRDT` reply; or during it, in an `IMG ` reply).
+    Device { error: DeviceError },
     /// The scan was cancelled at the scanner (`atn` starting with `CAN`).
-    /// `completed` is as for [`SessionError::Device`].
-    Cancelled { completed: Vec<Side> },
+    Cancelled,
+    /// The scan stopped making progress: more than the limit's number of
+    /// consecutive polls brought no data and no page event. `open` lists the
+    /// sides with a page still open.
+    Stalled { idle_polls: usize, open: Vec<Side> },
+    /// The job started more pages than [`ScanLimits::max_sides`] allows.
+    TooManySides { limit: usize },
     /// The session was already closed, by an earlier error or by `close`.
     Closed,
 }
@@ -131,7 +163,7 @@ impl fmt::Display for SessionError {
                 write!(f, ")")
             }
             Self::Protocol(why) => write!(f, "scanner protocol violation: {why}"),
-            Self::Device { error, completed } => {
+            Self::Device { error } => {
                 let hint = if error.is_paper_empty() {
                     " (paper empty)"
                 } else if error.is_paper_jam() {
@@ -141,17 +173,25 @@ impl fmt::Display for SessionError {
                 };
                 write!(
                     f,
-                    "scanner error {}/{}{hint}; {} side(s) completed",
+                    "scanner error {}/{}{hint}",
                     show_code(error.part),
                     show_code(error.reason),
-                    completed.len()
                 )
             }
-            Self::Cancelled { completed } => write!(
-                f,
-                "scan cancelled at the scanner; {} side(s) completed",
-                completed.len()
-            ),
+            Self::Cancelled => write!(f, "scan cancelled at the scanner"),
+            Self::Stalled { idle_polls, open } => {
+                write!(
+                    f,
+                    "scanner made no progress for {idle_polls} polls in a row"
+                )?;
+                if !open.is_empty() {
+                    write!(f, " with a page still open on side {open:?}")?;
+                }
+                Ok(())
+            }
+            Self::TooManySides { limit } => {
+                write!(f, "scan started more than {limit} pages; giving up")
+            }
             Self::Closed => write!(f, "session is closed"),
         }
     }
@@ -196,7 +236,14 @@ fn protocol(why: impl Into<String>) -> SessionError {
 /// For one page the calls come in this order: [`side_started`], zero or more
 /// [`data`] calls, [`side_ended`]. Two sides can be open at once if the
 /// scanner interleaves them. An error from any method aborts the scan (as
-/// [`SessionError::Sink`]) after the session has closed itself.
+/// [`SessionError::Sink`]) after the session has closed itself; the session
+/// may still deliver `side_ended` for pages that were already complete before
+/// the failure, and ignores any error from those calls.
+///
+/// The session passes the scanner's image data through unexamined: the sink
+/// must verify that each side's data starts with the JPEG marker `FF D8`.
+///
+/// The sink must not panic (see the module documentation).
 ///
 /// [`side_started`]: ScanSink::side_started
 /// [`data`]: ScanSink::data
@@ -231,12 +278,73 @@ pub struct ScanSummary {
     pub completed: Vec<Side>,
 }
 
-/// The reusable receive buffer. Bytes `consumed..filled` are unread; the
-/// frame just returned occupies the front until the next read drops it.
+/// Bounds on one scan, so a scanner that never finishes (or a peer that
+/// feeds pages forever) cannot hold the session for ever.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanLimits {
+    /// Most consecutive `IMG ` polls that bring no data and no page event
+    /// (`pst` or `pen`) before the scan ends with [`SessionError::Stalled`].
+    pub max_idle_polls: usize,
+    /// Most pages (`pst`) one job may start before the scan ends with
+    /// [`SessionError::TooManySides`].
+    pub max_sides: usize,
+}
+
+impl Default for ScanLimits {
+    /// 2400 idle polls (two minutes at [`IDLE_POLL`]) and 2000 sides.
+    fn default() -> Self {
+        ScanLimits {
+            max_idle_polls: 2400,
+            max_sides: 2000,
+        }
+    }
+}
+
+/// A failed [`Session::scan`]: what went wrong, and the sides that had
+/// completed (had a page end delivered to the sink) before it, in order. Every
+/// way a scan can end badly carries them, so the caller can keep what was
+/// written.
+#[derive(Debug)]
+pub struct ScanError {
+    pub error: SessionError,
+    pub completed: Vec<Side>,
+}
+
+impl fmt::Display for ScanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}; {} side(s) completed",
+            self.error,
+            self.completed.len()
+        )
+    }
+}
+
+impl std::error::Error for ScanError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+impl From<SessionError> for ScanError {
+    fn from(error: SessionError) -> Self {
+        ScanError {
+            error,
+            completed: Vec::new(),
+        }
+    }
+}
+
+/// The reusable receive buffer. Bytes `start..filled` are unread; `start` is
+/// the cursor: a frame is consumed by moving it past the frame. The bytes of
+/// the frame just returned stay valid until the next read.
 struct Rx {
     buf: Vec<u8>,
     filled: usize,
-    consumed: usize,
+    start: usize,
+    /// How many times the unread bytes were moved to the front of the buffer.
+    shifts: usize,
 }
 
 impl Rx {
@@ -244,13 +352,19 @@ impl Rx {
         Rx {
             buf: vec![0; MIN_READ],
             filled: 0,
-            consumed: 0,
+            start: 0,
+            shifts: 0,
         }
+    }
+
+    /// Unread bytes.
+    fn pending(&self) -> usize {
+        self.filled - self.start
     }
 
     fn clear(&mut self) {
         self.filled = 0;
-        self.consumed = 0;
+        self.start = 0;
     }
 }
 
@@ -262,21 +376,85 @@ struct Head {
 }
 
 /// A command's reply as owned bytes.
-pub(crate) struct Response {
-    /// The token region after the 12-byte head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Response {
+    /// The token region after the 12-byte head (for the 64-byte replies seen
+    /// so far, 52 bytes, mostly `#---` filler).
     pub body: Vec<u8>,
     /// The data the head declared, read in full.
     pub data: Vec<u8>,
+}
+
+/// The read-only commands [`Session::query`] can run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Query {
+    Info,
+    Capa,
+    Resa,
+    Stat,
+}
+
+impl Query {
+    /// The command name as printed.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Query::Info => "INFO",
+            Query::Capa => "CAPA",
+            Query::Resa => "RESA",
+            Query::Stat => "STAT",
+        }
+    }
+}
+
+/// Write all of `bytes` and flush, retrying `Interrupted` a bounded number of
+/// times in a row.
+fn write_frame<W: Write + ?Sized>(io: &mut W, mut bytes: &[u8]) -> io::Result<()> {
+    let mut interrupts = 0;
+    while !bytes.is_empty() {
+        match io.write(bytes) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "the transport accepted no bytes of a frame",
+                ));
+            }
+            Ok(n) => {
+                bytes = &bytes[n..];
+                interrupts = 0;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                interrupts += 1;
+                if interrupts > MAX_INTERRUPTS {
+                    return Err(e);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    interrupts = 0;
+    loop {
+        match io.flush() {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                interrupts += 1;
+                if interrupts > MAX_INTERRUPTS {
+                    return Err(e);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// A blocking ESC/I-2 session. See the module documentation.
 pub struct Session<T: Read + Write> {
     io: T,
     rx: Rx,
-    /// The job lock is held.
-    locked: bool,
-    /// `FS X` was acknowledged: the scanner speaks ESC/I-2 and wants `FIN `.
-    in_esci: bool,
+    /// The lock request has been written (even partly) and the scanner has
+    /// not definitely refused it: the scanner may hold our lock and be in
+    /// ESC/I-2 mode, so `FIN ` and unlock are due.
+    cleanup_due: bool,
     closed: bool,
 }
 
@@ -293,16 +471,16 @@ impl<T: Read + Write> Session<T> {
     /// ESC/I-2 mode.
     ///
     /// # Errors
-    /// [`SessionError::LockRefused`] if the lock is not granted (nothing more
-    /// is sent); [`SessionError::Protocol`] if `FS X` is not acknowledged (the
-    /// lock is released); I/O and frame errors. On any error the session
-    /// does not exist.
+    /// [`SessionError::LockRefused`] if the lock is definitely refused
+    /// (nothing more is sent); [`SessionError::Protocol`] for a frame of the
+    /// wrong type or an `FS X` that is not acknowledged; I/O and frame
+    /// errors. On any error the session does not exist, and if the lock
+    /// request had been written, `FIN ` and unlock have been attempted.
     pub fn open(io: T) -> Result<Self, SessionError> {
         let mut session = Session {
             io,
             rx: Rx::new(),
-            locked: false,
-            in_esci: false,
+            cleanup_due: false,
             closed: false,
         };
         match session.handshake() {
@@ -316,29 +494,36 @@ impl<T: Read + Write> Session<T> {
 
     fn handshake(&mut self) -> Result<(), SessionError> {
         match self.next_frame() {
-            Ok(_) => {}
+            Ok((frame_type, _)) => {
+                if frame_type != TYPE_WELCOME {
+                    return Err(wrong_type(frame_type, TYPE_WELCOME, "the welcome frame"));
+                }
+            }
             // The prototype carries on without a welcome frame.
             Err(SessionError::Io(e))
                 if matches!(
                     e.kind(),
                     io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                ) && self.rx.filled == 0 => {}
+                ) && self.rx.pending() == 0 => {}
             Err(e) => return Err(e),
         }
 
+        // From the first byte of the lock request on, the scanner may be
+        // locked by us, whatever comes back.
+        self.cleanup_due = true;
         self.send(&encode_lock_frame())?;
-        let (_, reply) = self.next_frame()?;
+        let reply = self.next_frame_of(TYPE_LOCK_REPLY, "the lock reply")?;
         let reply = &self.rx.buf[reply];
         if reply.first() != Some(&ACK) {
             let kept = reply.len().min(MAX_REFUSAL_BYTES);
-            return Err(SessionError::LockRefused {
-                reply: reply[..kept].to_vec(),
-            });
+            let reply = reply[..kept].to_vec();
+            // A well-formed refusal: we hold nothing, send nothing more.
+            self.cleanup_due = false;
+            return Err(SessionError::LockRefused { reply });
         }
-        self.locked = true;
 
         self.send_passthrough(&FS_X, 1)?;
-        let (_, reply) = self.next_frame()?;
+        let reply = self.next_reply("the reply to FS X")?;
         let reply = &self.rx.buf[reply];
         if reply.first() != Some(&ACK) {
             return Err(protocol(format!(
@@ -346,8 +531,15 @@ impl<T: Read + Write> Session<T> {
                 printable(reply)
             )));
         }
-        self.in_esci = true;
         Ok(())
+    }
+
+    /// Run a read-only command and return both regions of its reply.
+    ///
+    /// # Errors
+    /// See [`SessionError`]; any error closes the session.
+    pub fn query(&mut self, query: Query) -> Result<Response, SessionError> {
+        self.guarded(|s| s.command_inner(query.name(), &[]))
     }
 
     /// The raw data block of `STAT`.
@@ -358,18 +550,17 @@ impl<T: Read + Write> Session<T> {
         self.guarded(|s| Ok(s.command_inner("STAT", &[])?.data))
     }
 
-    /// The device errors `STAT` reports: every `#ERR` token in its data
-    /// block, via the codec. Empty means the scanner is ready.
+    /// The device errors `STAT` reports: every `ERR` or `err` token in the
+    /// token region of its 64-byte reply and in its data block, each distinct
+    /// error once, region first. Empty means the scanner is ready.
     ///
     /// # Errors
     /// See [`SessionError`]; any error closes the session. Device errors are
     /// the return value, not an error.
     pub fn stat(&mut self) -> Result<Vec<DeviceError>, SessionError> {
         self.guarded(|s| {
-            let data = s.command_inner("STAT", &[])?.data;
-            stat_errors(&data)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(SessionError::from)
+            let reply = s.command_inner("STAT", &[])?;
+            device_errors(&reply, true)
         })
     }
 
@@ -408,12 +599,14 @@ impl<T: Read + Write> Session<T> {
 
     /// Scan every sheet in the feeder and deliver it to `sink` as it arrives.
     ///
-    /// Sequence, as the prototype does it: `STAT` (refuse to start on any
-    /// device error: [`SessionError::Device`] with no completed sides);
+    /// Sequence, as the prototype does it: `STAT` (refuse to start on a
+    /// device error in either region of its reply: [`SessionError::Device`]);
     /// `PARA` built by the codec, whose reply is checked as the prototype
-    /// does ([`SessionError::Protocol`] if rejected, and `TRDT` is not sent);
-    /// `TRDT`; then `IMG ` polls until the job ends. The session is closed on
-    /// error but not on success: call [`Session::close`] afterwards.
+    /// does, in both regions ([`SessionError::Protocol`] if rejected, and
+    /// `TRDT` is not sent); `TRDT`, whose reply is checked for a device error
+    /// and for the same rejection patterns; then `IMG ` polls until the job
+    /// ends. The session is closed on error but not on success: call
+    /// [`Session::close`] afterwards.
     ///
     /// `idle` is called when an `IMG ` reply has no data and the job is not
     /// done, before polling again; production passes [`sleep_idle`], tests
@@ -425,47 +618,79 @@ impl<T: Read + Write> Session<T> {
     /// whole `IMG ` reply, wherever it stands in the reply.**
     ///
     /// 1. Before a reply's tokens are acted on, the last `typ` in the reply
-    ///    (if any) becomes the current side. The current side starts as
-    ///    `A` and carries over from reply to reply, so a reply with no `typ`
-    ///    keeps the previous side.
+    ///    (up to the first tokenizer error, if there is one) becomes the
+    ///    current side. This pass looks at `typ` tokens only and judges no
+    ///    other token. The current side starts as `A` and carries over from
+    ///    reply to reply, so a reply with no `typ` keeps the previous side.
     /// 2. The tokens are then walked in wire order; each `typ` sets the
     ///    current side again from that point, so a `pst` or `pen` takes the
     ///    latest `typ` before it, and one with no `typ` before it takes the
     ///    reply's last `typ`.
-    /// 3. The reply's image data goes to the current side after the walk:
-    ///    the reply's last `typ`.
+    /// 3. The reply's image data goes to the side of rule 1.
     ///
     /// Two further rules keep the sink's call order sane: `pen` is delivered
     /// after the data of the same reply (the last block of a page can arrive
     /// together with its `pen`), and `side_started` for a page that starts in
     /// a reply is delivered before that reply's data.
     ///
+    /// # Same-side rollover
+    ///
+    /// A `pen` followed by a `pst` for the same side in one reply ends the
+    /// page and starts the next (a multi-sheet job). The end is delivered at
+    /// the `pst`, before the new page starts. **Assumption awaiting a real
+    /// capture:** if such a reply also declares data, the data belongs to the
+    /// newly started page.
+    ///
     /// # Job end
     ///
-    /// The first `lft` of zero in a reply latches the end of the job; a later
-    /// non-zero `lft` cannot undo it. The data of that reply is still
-    /// delivered. A page still open when the job ends is a protocol error.
+    /// The first `lft` of zero in a reply latches that no sheets are left; a
+    /// later non-zero `lft` cannot undo it. The job is done when that has
+    /// been seen and no side has an open page. An `lft` of zero with a page
+    /// still open is not an error: polling goes on until the page ends (or
+    /// [`ScanLimits::max_idle_polls`] runs out, which then says a page is
+    /// open).
     ///
     /// # Failures
     ///
     /// `err` (device error) and `atn` starting with `CAN` (cancel) end the
-    /// scan at once: the reply's data is not read. The error lists the sides
-    /// that had completed, that is, whose page end had been delivered to the
-    /// sink; a `pen` in the failing reply counts only if that reply has no
-    /// data to read (otherwise its last block is missing).
+    /// scan at once: the reply's data is not read. Whatever ends the scan
+    /// (those, a later token problem, a failed data read, a sink error), the
+    /// page ends already seen in that reply are delivered and counted as
+    /// completed for every side that owes no further data in it; only the
+    /// side the reply's data was for, when the data was not delivered, is
+    /// withheld. A sink error while delivering those ends is dropped: the
+    /// error that ended the scan wins.
     ///
     /// # Errors
-    /// See [`SessionError`]; any error closes the session. A sink error is
-    /// [`SessionError::Sink`]. Image data for a side with no open page, a page
-    /// end with no start, a second start on an open side, and an `IMG ` data
-    /// length over [`MAX_PAYLOAD_LEN`] are protocol errors.
+    /// [`ScanError`]: a [`SessionError`] (any error closes the session) and
+    /// the sides that had completed (had a page end delivered to the sink),
+    /// in order. A sink error is [`SessionError::Sink`]. Image data for a
+    /// side with no open page, a page end with no open page, a second start
+    /// on an open side without a page end between, and an `IMG ` data length
+    /// over [`MAX_PAYLOAD_LEN`] are protocol errors.
     pub fn scan<S: ScanSink + ?Sized, I: FnMut()>(
         &mut self,
         params: &ParaParams,
+        limits: ScanLimits,
         sink: &mut S,
         idle: I,
-    ) -> Result<ScanSummary, SessionError> {
-        self.guarded(|s| s.scan_inner(params, sink, idle))
+    ) -> Result<ScanSummary, ScanError> {
+        if self.closed {
+            return Err(SessionError::Closed.into());
+        }
+        let mut state = ScanState::default();
+        match self.scan_inner(params, limits, sink, idle, &mut state) {
+            Ok(()) => Ok(ScanSummary {
+                completed: state.completed,
+            }),
+            Err(error) => {
+                self.shutdown_after_error();
+                Err(ScanError {
+                    error,
+                    completed: state.completed,
+                })
+            }
+        }
     }
 
     /// Finish the session: `FIN `, then unlock. Both are always attempted;
@@ -483,22 +708,17 @@ impl<T: Read + Write> Session<T> {
 
     // -- cleanup -----------------------------------------------------------
 
-    /// `FIN ` (if ESC/I-2 mode was entered), then unlock (if locked). Both
-    /// are attempted whatever happens; the first error is returned.
+    /// `FIN `, then unlock, each once, if the lock may be held (see
+    /// [`Session`]'s `cleanup_due`). Both are attempted whatever happens; the
+    /// first error is returned.
     fn shutdown(&mut self) -> Result<(), SessionError> {
         self.closed = true;
-        let mut first = None;
-        if std::mem::take(&mut self.in_esci)
-            && let Err(e) = self.fin()
-        {
-            first = Some(e);
+        if !std::mem::take(&mut self.cleanup_due) {
+            return Ok(());
         }
-        if std::mem::take(&mut self.locked)
-            && let Err(e) = self.send(&encode_unlock_frame())
-        {
-            first.get_or_insert(e);
-        }
-        first.map_or(Ok(()), Err)
+        let fin = self.fin();
+        let unlock = self.send(&encode_unlock_frame());
+        fin.and(unlock)
     }
 
     /// The error-path cleanup: forget unread bytes (they belong to the
@@ -510,7 +730,7 @@ impl<T: Read + Write> Session<T> {
 
     fn fin(&mut self) -> Result<(), SessionError> {
         let head = self.exchange_head("FIN ", &[])?;
-        self.read_data(head.data_len, |_| Ok(()))
+        self.read_data(head.data_len, CONTROL_DATA_LIMIT, |_| Ok(()))
     }
 
     /// Run `op` unless the session is closed; close the session if it fails.
@@ -531,8 +751,7 @@ impl<T: Read + Write> Session<T> {
     // -- frames ------------------------------------------------------------
 
     fn send(&mut self, bytes: &[u8]) -> Result<(), SessionError> {
-        self.io.write_all(bytes)?;
-        self.io.flush()?;
+        write_frame(&mut self.io, bytes)?;
         Ok(())
     }
 
@@ -545,45 +764,77 @@ impl<T: Read + Write> Session<T> {
     /// the range of its payload; the bytes stay valid until the next call.
     fn next_frame(&mut self) -> Result<(u16, Range<usize>), SessionError> {
         let Self { io, rx, .. } = self;
-        if rx.consumed > 0 {
-            rx.buf.copy_within(rx.consumed..rx.filled, 0);
-            rx.filled -= rx.consumed;
-            rx.consumed = 0;
+        if rx.start == rx.filled {
+            rx.clear();
         }
+        let mut interrupts = 0;
         loop {
-            let need = match decode_frame(&rx.buf[..rx.filled])? {
+            let need = match decode_frame(&rx.buf[rx.start..rx.filled])? {
                 Decoded::Frame(frame) => {
-                    rx.consumed = frame.consumed;
-                    return Ok((
-                        frame.frame_type,
-                        HEADER_LEN..HEADER_LEN + frame.payload.len(),
-                    ));
+                    let from = rx.start + HEADER_LEN;
+                    let range = from..from + frame.payload.len();
+                    rx.start += frame.consumed;
+                    return Ok((frame.frame_type, range));
                 }
                 Decoded::NeedMore(n) => n,
             };
             // The codec has already checked the declared size against the
-            // budget, so `need` is bounded.
-            let wanted = rx.filled + need;
-            if rx.buf.len() < wanted {
-                rx.buf.resize(wanted, 0);
+            // budget, so `need` is bounded, and the unread bytes are the
+            // front of one frame of at most a header plus MAX_PAYLOAD_LEN.
+            let unread = rx.pending();
+            if rx.filled + need > rx.buf.len() {
+                if rx.start > 0 {
+                    rx.buf.copy_within(rx.start..rx.filled, 0);
+                    rx.filled = unread;
+                    rx.start = 0;
+                    rx.shifts += 1;
+                }
+                let wanted = unread + need;
+                if rx.buf.len() < wanted {
+                    rx.buf.reserve_exact(wanted - rx.buf.len());
+                    rx.buf.resize(wanted, 0);
+                }
             }
             match io.read(&mut rx.buf[rx.filled..]) {
                 Ok(0) => {
-                    let what = if rx.filled == 0 {
+                    let what = if unread == 0 {
                         "scanner closed the connection".to_string()
                     } else {
                         format!(
-                            "scanner closed the connection mid-frame ({} bytes in, {need} more needed)",
-                            rx.filled
+                            "scanner closed the connection mid-frame ({unread} bytes in, {need} more needed)"
                         )
                     };
                     return Err(io::Error::new(io::ErrorKind::UnexpectedEof, what).into());
                 }
-                Ok(n) => rx.filled += n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Ok(n) => {
+                    rx.filled += n;
+                    interrupts = 0;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                    interrupts += 1;
+                    if interrupts > MAX_INTERRUPTS {
+                        return Err(e.into());
+                    }
+                }
                 Err(e) => return Err(e.into()),
             }
         }
+    }
+
+    /// As [`Session::next_frame`], requiring frame type `want`; `what` names
+    /// the frame in the error.
+    fn next_frame_of(&mut self, want: u16, what: &str) -> Result<Range<usize>, SessionError> {
+        let (got, range) = self.next_frame()?;
+        if got == want {
+            Ok(range)
+        } else {
+            Err(wrong_type(got, want, what))
+        }
+    }
+
+    /// The next frame, which must be a passthrough reply (type `0xa000`).
+    fn next_reply(&mut self, what: &str) -> Result<Range<usize>, SessionError> {
+        self.next_frame_of(TYPE_PASSTHROUGH_REPLY, what)
     }
 
     // -- commands ----------------------------------------------------------
@@ -597,11 +848,20 @@ impl<T: Read + Write> Session<T> {
             self.send_passthrough(&head, REPLY_LEN)?;
         } else {
             self.send_passthrough(&head, 0)?;
-            // The scanner's empty acknowledgement of the head.
-            self.next_frame()?;
+            // The scanner's empty acknowledgement of the head; anything else
+            // means the exchange is not what we think, so the payload stays
+            // unsent.
+            let ack = self.next_reply("the acknowledgement of a command head")?;
+            if !ack.is_empty() {
+                return Err(protocol(format!(
+                    "the scanner answered the {} head with {} bytes instead of an empty acknowledgement",
+                    name.trim_end(),
+                    ack.len()
+                )));
+            }
             self.send_passthrough(payload, REPLY_LEN)?;
         }
-        let (_, reply) = self.next_frame()?;
+        let reply = self.next_reply("a command reply")?;
         let parsed = parse_head(&self.rx.buf[reply.clone()])?;
         let expected = [head[0], head[1], head[2], head[3]];
         if parsed.name != expected {
@@ -617,24 +877,26 @@ impl<T: Read + Write> Session<T> {
         })
     }
 
-    /// Check a declared data length against the budget.
-    fn data_budget(declared: u32) -> Result<usize, SessionError> {
+    /// Check a declared data length against a budget.
+    fn data_budget(declared: u32, limit: usize) -> Result<usize, SessionError> {
         match usize::try_from(declared) {
-            Ok(n) if n <= MAX_PAYLOAD_LEN => Ok(n),
+            Ok(n) if n <= limit => Ok(n),
             _ => Err(protocol(format!(
-                "scanner declared {declared} bytes of reply data, over the {MAX_PAYLOAD_LEN}-byte limit"
+                "scanner declared {declared} bytes of reply data, over the {limit}-byte limit"
             ))),
         }
     }
 
-    /// Read `declared` bytes of reply data with a passthrough of empty
-    /// payload, handing each frame's bytes to `on_chunk` as it arrives.
+    /// Read `declared` bytes of reply data (at most `limit`) with a
+    /// passthrough of empty payload, handing each frame's bytes to `on_chunk`
+    /// as it arrives.
     fn read_data(
         &mut self,
         declared: u32,
+        limit: usize,
         mut on_chunk: impl FnMut(&[u8]) -> Result<(), SessionError>,
     ) -> Result<(), SessionError> {
-        let total = Self::data_budget(declared)?;
+        let total = Self::data_budget(declared, limit)?;
         if total == 0 {
             return Ok(());
         }
@@ -642,7 +904,7 @@ impl<T: Read + Write> Session<T> {
         let mut got = 0usize;
         let mut empty_run = 0usize;
         while got < total {
-            let (_, range) = self.next_frame()?;
+            let range = self.next_reply("a data frame")?;
             let n = range.len();
             if n == 0 {
                 empty_run += 1;
@@ -666,11 +928,14 @@ impl<T: Read + Write> Session<T> {
         Ok(())
     }
 
+    /// A control command: its reply (data within the control budget) as
+    /// owned bytes.
     fn command_inner(&mut self, name: &str, payload: &[u8]) -> Result<Response, SessionError> {
         let head = self.exchange_head(name, payload)?;
         let body = self.rx.buf[head.reply.start + HEAD_LEN..head.reply.end].to_vec();
-        let mut data = Vec::with_capacity(Self::data_budget(head.data_len)?.min(MIN_READ * 16));
-        self.read_data(head.data_len, |chunk| {
+        let total = Self::data_budget(head.data_len, CONTROL_DATA_LIMIT)?;
+        let mut data = Vec::with_capacity(total);
+        self.read_data(head.data_len, CONTROL_DATA_LIMIT, |chunk| {
             data.extend_from_slice(chunk);
             Ok(())
         })?;
@@ -682,69 +947,129 @@ impl<T: Read + Write> Session<T> {
     fn scan_inner<S: ScanSink + ?Sized, I: FnMut()>(
         &mut self,
         params: &ParaParams,
+        limits: ScanLimits,
         sink: &mut S,
         mut idle: I,
-    ) -> Result<ScanSummary, SessionError> {
+        state: &mut ScanState,
+    ) -> Result<(), SessionError> {
         let stat = self.command_inner("STAT", &[])?;
-        if let Some(error) = first_stat_error(&stat.data)? {
-            return Err(SessionError::Device {
-                error,
-                completed: Vec::new(),
-            });
+        if let Some(&error) = device_errors(&stat, true)?.first() {
+            return Err(SessionError::Device { error });
         }
 
         let para = build_para(params)?;
         let reply = self.command_inner("PARA", &para)?;
-        if para_reply_rejected(&reply.body) || para_reply_rejected(&reply.data) {
+        if let Some((region, bytes)) = rejected_region(&reply) {
             return Err(protocol(format!(
-                "PARA rejected: {}",
-                printable(&reply.body)
+                "PARA rejected: {region}: {}",
+                printable(bytes)
             )));
         }
 
-        self.command_inner("TRDT", &[])?;
+        let reply = self.command_inner("TRDT", &[])?;
+        // The shape of the TRDT reply is not known from a capture: a device
+        // error is recognised wherever the tokenizer gets to, and the
+        // rejection patterns catch the rest.
+        if let Some(&error) = device_errors(&reply, false)?.first() {
+            return Err(SessionError::Device { error });
+        }
+        if let Some((region, bytes)) = rejected_region(&reply) {
+            return Err(protocol(format!(
+                "TRDT rejected: {region}: {}",
+                printable(bytes)
+            )));
+        }
 
-        let mut state = ScanState::default();
+        let mut idle_run = 0usize;
         loop {
-            let head = self.exchange_head("IMG ", &[])?;
-            // Budget first: nothing of a reply with an absurd length is acted on.
-            Self::data_budget(head.data_len)?;
-            let has_data = head.data_len > 0;
-            let outcome = {
-                let reply = &self.rx.buf[head.reply.clone()];
-                state.apply_reply(reply, has_data, sink)?
-            };
-            if has_data {
-                let side = state.current;
-                if !state.open[side_index(side)] {
-                    return Err(protocol(format!(
-                        "image data for side {side:?} outside an open page"
-                    )));
+            let progress = self.poll_img(state, limits, sink)?;
+            if state.lft_zero && !state.any_open() {
+                return Ok(());
+            }
+            if progress.data || progress.page_event {
+                idle_run = 0;
+            } else {
+                idle_run += 1;
+                if idle_run > limits.max_idle_polls {
+                    return Err(SessionError::Stalled {
+                        idle_polls: limits.max_idle_polls,
+                        open: state.open_sides(),
+                    });
                 }
-                self.read_data(head.data_len, |chunk| {
-                    sink.data(side, chunk).map_err(SessionError::Sink)
-                })?;
             }
-            state.deliver_ends(outcome.ends, sink)?;
-            if outcome.done {
-                break;
-            }
-            if !has_data {
+            if !progress.data {
                 idle();
             }
         }
-        if let Some(side) = [Side::A, Side::B]
-            .into_iter()
-            .find(|s| state.open[side_index(*s)])
-        {
-            return Err(protocol(format!(
-                "the job ended with a page still open on side {side:?}"
-            )));
+    }
+
+    /// One `IMG ` poll: act on the reply's tokens, then read and deliver its
+    /// data, then deliver its page ends.
+    fn poll_img<S: ScanSink + ?Sized>(
+        &mut self,
+        state: &mut ScanState,
+        limits: ScanLimits,
+        sink: &mut S,
+    ) -> Result<Progress, SessionError> {
+        let head = self.exchange_head("IMG ", &[])?;
+        // Budget first: nothing of a reply with an absurd length is acted on.
+        Self::data_budget(head.data_len, MAX_PAYLOAD_LEN)?;
+        let has_data = head.data_len > 0;
+        let reply = &self.rx.buf[head.reply.clone()];
+        let data_side = reply_side(reply, state.current)?;
+        // The side whose data was not delivered cannot have its page end
+        // delivered either.
+        let withheld = has_data.then_some(data_side);
+
+        let mut pending = Vec::new();
+        let mut page_event = false;
+        if let Err(e) = state.walk(
+            reply,
+            data_side,
+            limits,
+            sink,
+            &mut pending,
+            &mut page_event,
+        ) {
+            state.flush_on_failure(&mut pending, withheld, sink);
+            return Err(e);
         }
-        Ok(ScanSummary {
-            completed: state.completed,
+
+        if has_data {
+            if !state.open[side_index(data_side)] {
+                state.flush_on_failure(&mut pending, withheld, sink);
+                return Err(protocol(format!(
+                    "image data for side {data_side:?} outside an open page"
+                )));
+            }
+            let read = self.read_data(head.data_len, MAX_PAYLOAD_LEN, |chunk| {
+                sink.data(data_side, chunk).map_err(SessionError::Sink)
+            });
+            if let Err(e) = read {
+                state.flush_on_failure(&mut pending, withheld, sink);
+                return Err(e);
+            }
+        }
+        state.deliver_ends(pending, sink)?;
+        Ok(Progress {
+            data: has_data,
+            page_event,
         })
     }
+}
+
+/// What one `IMG ` poll brought.
+struct Progress {
+    /// The reply carried image data.
+    data: bool,
+    /// The reply carried a `pst` or `pen`.
+    page_event: bool,
+}
+
+fn wrong_type(got: u16, want: u16, what: &str) -> SessionError {
+    protocol(format!(
+        "{what} has frame type {got:#06x}, expected {want:#06x}"
+    ))
 }
 
 fn side_index(side: Side) -> usize {
@@ -754,14 +1079,39 @@ fn side_index(side: Side) -> usize {
     }
 }
 
+/// The side an `IMG ` reply's data belongs to: its last `typ` up to the first
+/// tokenizer error, else `default`. Looks at `typ` tokens only; a `typ` of
+/// the wrong shape is skipped here and reported, at its position, by the walk.
+fn reply_side(reply: &[u8], default: Side) -> Result<Side, SessionError> {
+    let reply = parse_reply(reply)?;
+    let mut side = default;
+    for token in reply.tokens() {
+        let Ok(token) = token else { break };
+        if token.name == *b"typ"
+            && let Some(Ok(Item::Code([_, _, _, last]))) = token.value.items().next()
+        {
+            match last {
+                b'A' => side = Side::A,
+                b'B' => side = Side::B,
+                _ => {}
+            }
+        }
+    }
+    Ok(side)
+}
+
 /// What a scan has seen so far.
 struct ScanState {
     /// The side the latest `typ` named; `A` until one is seen (the
     /// prototype's initial value).
     current: Side,
-    /// Per side: a `pst` has been delivered and its `pen` has not.
+    /// Per side: a `pst` has been delivered and its page end has not.
     open: [bool; 2],
     completed: Vec<Side>,
+    /// Pages started so far.
+    started: usize,
+    /// An `lft` of zero has been seen.
+    lft_zero: bool,
 }
 
 impl Default for ScanState {
@@ -770,113 +1120,178 @@ impl Default for ScanState {
             current: Side::A,
             open: [false; 2],
             completed: Vec::new(),
+            started: 0,
+            lft_zero: false,
         }
     }
 }
 
-/// What the tokens of one `IMG ` reply asked for beyond what was already
-/// delivered.
-struct ReplyOutcome {
-    /// An `lft` of zero was seen.
-    done: bool,
-    /// Page ends to deliver once the reply's data has been.
-    ends: Vec<(Side, PageEnd)>,
-}
-
 impl ScanState {
-    /// Walk the tokens of one `IMG ` reply (see [`Session::scan`] for the
-    /// side rule): update the current side, deliver page starts, queue page
-    /// ends, latch the end of the job, and turn errors and cancels into
-    /// errors.
-    fn apply_reply<S: ScanSink + ?Sized>(
+    fn any_open(&self) -> bool {
+        self.open.iter().any(|&o| o)
+    }
+
+    fn open_sides(&self) -> Vec<Side> {
+        [Side::A, Side::B]
+            .into_iter()
+            .filter(|&s| self.open[side_index(s)])
+            .collect()
+    }
+
+    /// Walk the tokens of one `IMG ` reply in wire order (see
+    /// [`Session::scan`] for the side rule): update the current side, deliver
+    /// page starts, queue page ends in `pending`, latch the end of the job,
+    /// and turn the first problem into an error at its position.
+    fn walk<S: ScanSink + ?Sized>(
         &mut self,
         reply: &[u8],
-        has_data: bool,
+        data_side: Side,
+        limits: ScanLimits,
         sink: &mut S,
-    ) -> Result<ReplyOutcome, SessionError> {
+        pending: &mut Vec<(Side, PageEnd)>,
+        page_event: &mut bool,
+    ) -> Result<(), SessionError> {
         let img = parse_img_reply(reply)?;
-        // First pass: the reply's last `typ` names the side for all of it.
-        for event in img.events() {
-            if let ImgEvent::Side(side) = event? {
-                self.current = side;
-            }
-        }
-        let mut outcome = ReplyOutcome {
-            done: false,
-            ends: Vec::new(),
-        };
-        // Second pass: in wire order, with `typ` taking effect where it stands.
+        self.current = data_side;
         for event in img.events() {
             let event = event?;
             if event.is_cancel() {
-                self.flush_ends_before_failure(&mut outcome, has_data, sink)?;
-                return Err(SessionError::Cancelled {
-                    completed: self.completed.clone(),
-                });
+                return Err(SessionError::Cancelled);
             }
             match event {
                 ImgEvent::Side(side) => self.current = side,
                 ImgEvent::PageStart(page) => {
                     let side = self.current;
-                    if self.open[side_index(side)] {
+                    *page_event = true;
+                    if let Some(at) = pending.iter().position(|(s, _)| *s == side) {
+                        // Rollover: the page ends where the next one starts.
+                        let (_, end) = pending.remove(at);
+                        self.end_page(side, end, sink)?;
+                    } else if self.open[side_index(side)] {
                         return Err(protocol(format!(
                             "page start on side {side:?} while its page is still open"
                         )));
                     }
+                    if self.started >= limits.max_sides {
+                        return Err(SessionError::TooManySides {
+                            limit: limits.max_sides,
+                        });
+                    }
+                    self.started += 1;
                     self.open[side_index(side)] = true;
                     sink.side_started(side, page).map_err(SessionError::Sink)?;
                 }
                 ImgEvent::PageEnd(page) => {
                     let side = self.current;
-                    if !self.open[side_index(side)] || outcome.ends.iter().any(|(s, _)| *s == side)
-                    {
+                    *page_event = true;
+                    if !self.open[side_index(side)] || pending.iter().any(|(s, _)| *s == side) {
                         return Err(protocol(format!(
                             "page end on side {side:?} with no open page"
                         )));
                     }
-                    outcome.ends.push((side, page));
+                    pending.push((side, page));
                 }
-                ImgEvent::Error(error) => {
-                    self.flush_ends_before_failure(&mut outcome, has_data, sink)?;
-                    return Err(SessionError::Device {
-                        error,
-                        completed: self.completed.clone(),
-                    });
-                }
-                // The first zero latches; nothing later can clear `done`.
-                ImgEvent::SheetsLeft(0) => outcome.done = true,
+                ImgEvent::Error(error) => return Err(SessionError::Device { error }),
+                // The first zero latches; nothing later clears it.
+                ImgEvent::SheetsLeft(0) => self.lft_zero = true,
                 ImgEvent::SheetsLeft(_) | ImgEvent::Attention(_) => {}
             }
         }
-        Ok(outcome)
+        Ok(())
     }
 
-    /// Before failing on a reply: its page ends count as completed only if
-    /// the reply has no data left to read.
-    fn flush_ends_before_failure<S: ScanSink + ?Sized>(
+    /// Deliver a page end; only a delivered end completes the page.
+    fn end_page<S: ScanSink + ?Sized>(
         &mut self,
-        outcome: &mut ReplyOutcome,
-        has_data: bool,
+        side: Side,
+        page: PageEnd,
         sink: &mut S,
     ) -> Result<(), SessionError> {
-        if has_data {
-            return Ok(());
-        }
-        self.deliver_ends(std::mem::take(&mut outcome.ends), sink)
+        sink.side_ended(side, page).map_err(SessionError::Sink)?;
+        self.open[side_index(side)] = false;
+        self.completed.push(side);
+        Ok(())
     }
 
+    /// The reply went well: deliver its queued page ends in order.
     fn deliver_ends<S: ScanSink + ?Sized>(
         &mut self,
         ends: Vec<(Side, PageEnd)>,
         sink: &mut S,
     ) -> Result<(), SessionError> {
         for (side, page) in ends {
-            sink.side_ended(side, page).map_err(SessionError::Sink)?;
-            self.open[side_index(side)] = false;
-            self.completed.push(side);
+            self.end_page(side, page, sink)?;
         }
         Ok(())
     }
+
+    /// The reply failed: deliver the queued page ends of every side that owes
+    /// no further data in it (all of them, or all but `withheld`). Best
+    /// effort: the first sink error stops the delivery and is dropped, so the
+    /// error that ended the scan stays the one reported.
+    fn flush_on_failure<S: ScanSink + ?Sized>(
+        &mut self,
+        pending: &mut Vec<(Side, PageEnd)>,
+        withheld: Option<Side>,
+        sink: &mut S,
+    ) {
+        for (side, page) in std::mem::take(pending) {
+            if Some(side) == withheld {
+                continue;
+            }
+            if self.end_page(side, page, sink).is_err() {
+                break;
+            }
+        }
+    }
+}
+
+/// The device error a token reports: the first two items of its value must
+/// both be codes (part, reason).
+fn device_error(token: &Token<'_>) -> Result<DeviceError, TokenError> {
+    let mut codes = [[0u8; 4]; 2];
+    let mut items = token.value.items();
+    for slot in &mut codes {
+        match items.next() {
+            Some(Ok(Item::Code(code))) => *slot = code,
+            Some(Err(e)) => return Err(e),
+            _ => return Err(TokenError::BadValue { token: token.name }),
+        }
+    }
+    let [part, reason] = codes;
+    Ok(DeviceError { part, reason })
+}
+
+/// Every distinct device error (`ERR` or `err` token) in the token region
+/// and then the data block of a reply.
+///
+/// `strict` makes a tokenizing error or a malformed error token a
+/// [`TokenError`]; otherwise the walk of a region just stops at a tokenizing
+/// error and skips a malformed error token.
+fn device_errors(reply: &Response, strict: bool) -> Result<Vec<DeviceError>, SessionError> {
+    let mut found: Vec<DeviceError> = Vec::new();
+    for region in [&reply.body, &reply.data] {
+        for token in Tokens::new(region) {
+            let token = match token {
+                Ok(token) => token,
+                Err(e) if strict => return Err(e.into()),
+                Err(_) => break,
+            };
+            if !matches!(&token.name, b"ERR" | b"err") {
+                continue;
+            }
+            match device_error(&token) {
+                Ok(error) => {
+                    if !found.contains(&error) {
+                        found.push(error);
+                    }
+                }
+                Err(e) if strict => return Err(e.into()),
+                Err(_) => {}
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Printable ASCII of `bytes`, other bytes as `.`, trailing dots trimmed.
@@ -898,6 +1313,19 @@ fn contains_ci(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .windows(needle.len())
         .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// The region of a `PARA` or `TRDT` reply the prototype's check rejects, if
+/// any: its name and its bytes. The token region is checked first, then the
+/// data block.
+fn rejected_region(reply: &Response) -> Option<(&'static str, &[u8])> {
+    if para_reply_rejected(&reply.body) {
+        Some(("reply token region", &reply.body))
+    } else if para_reply_rejected(&reply.data) {
+        Some(("data block", &reply.data))
+    } else {
+        None
+    }
 }
 
 /// The prototype's check of a `PARA` reply, byte for byte in effect:

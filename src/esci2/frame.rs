@@ -55,6 +55,9 @@ pub const TYPE_UNLOCK: u16 = 0x2101;
 pub const TYPE_WELCOME: u16 = 0x8000;
 /// Reply to a lock request; its first payload byte is [`ACK`] when granted.
 pub const TYPE_LOCK_REPLY: u16 = 0xa100;
+/// Reply to a passthrough frame: the type of every scanner frame that
+/// answers [`TYPE_PASSTHROUGH`] (ACKs, command heads, data, empty acks).
+pub const TYPE_PASSTHROUGH_REPLY: u16 = 0xa000;
 
 /// Payload of the lock request, the same bytes SANE sends.
 pub const LOCK_PAYLOAD: [u8; 7] = [0x01, 0xa0, 0x04, 0x00, 0x00, 0x01, 0x2c];
