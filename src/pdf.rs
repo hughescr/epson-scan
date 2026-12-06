@@ -2,9 +2,25 @@
 //!
 //! Each scanned page becomes one PDF page whose size is the image size at the
 //! scan resolution. The scanner's JPEG is embedded untouched as a `DCTDecode`
-//! image that fills the page, and the OCR words are drawn on top as invisible
-//! text (rendering mode 3), one run per word, so that search and selection in
-//! a viewer land on the printed word.
+//! image that fills the page, and the OCR text is drawn on top as invisible
+//! text (rendering mode 3) so that search and selection in a viewer land on the
+//! printed words.
+//!
+//! # Lines
+//!
+//! The text layer is built from [`Line`]s, not loose words. A viewer rebuilds
+//! lines and reading order from the geometry of the text, so words of one
+//! printed line must share a baseline and a size, or it cannot tell they belong
+//! together and orders their fragments by height across the whole page. For
+//! each line the writer emits one text object in which every word has the
+//! line's font size and sits on the line's baseline (rotated to follow it when
+//! the line is skewed); each word is stretched (`Tz`) so that it starts at the
+//! left edge and ends at the right edge of its own box; and a real space
+//! character, stretched across the gap, separates consecutive words, so text
+//! extraction yields `word word word`. Lines are written in the order given.
+//! [`Line::from_boxes`] derives a line's baseline and height from the word
+//! boxes ([`baseline`]); a caller that knows better (the corners of the line
+//! from the OCR engine) builds the line with [`Line::new`].
 //!
 //! The writer is a stream: [`PdfWriter::add_page`] writes the page's objects to
 //! the output immediately and keeps only a few integers per page, so a long
@@ -25,6 +41,7 @@
 //! content stream, plus `O(pages)` bookkeeping. The JPEG bytes are written
 //! straight from the caller's slice and never copied.
 
+pub mod baseline;
 pub mod font;
 pub mod jpeg;
 pub mod layout;
@@ -69,16 +86,75 @@ impl Word {
     }
 }
 
+/// The line along the foot of a line of text, in image pixels (origin
+/// top-left): the line on which the bottoms of the line's words rest, ignoring
+/// descenders and punctuation that hang below it.
+///
+/// `start` is the left end and `end` the right end; the text runs from `start`
+/// to `end`. If the points are not level the line is skewed and the text is
+/// rotated to follow it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Baseline {
+    /// Left end, `(x, y)`.
+    pub start: (f64, f64),
+    /// Right end, `(x, y)`.
+    pub end: (f64, f64),
+}
+
+/// One line of text: its words in reading order and the geometry they share.
+///
+/// The writer sets every word at the same font size on the same baseline
+/// (see [`layout`]), so the viewer sees one line of text and not a heap of
+/// unrelated fragments. A word's own box supplies only its left and right
+/// edges; its top and bottom are ignored.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Line {
+    /// The words, in reading order (right to left for a right-to-left line;
+    /// the space between two words is the gap between their boxes on either
+    /// side).
+    pub words: Vec<Word>,
+    /// The line's baseline.
+    pub baseline: Baseline,
+    /// The height of the line's text box in pixels, measured perpendicular to
+    /// the baseline, up from it. The glyphless font's em box (the viewer's
+    /// selection rectangle) is [`layout::BOX_FILL`] of it, centred on it.
+    pub height: f64,
+}
+
+impl Line {
+    /// A line with caller-supplied geometry (for example the corners of the
+    /// line's quadrilateral from Vision).
+    #[must_use]
+    pub fn new(words: Vec<Word>, baseline: Baseline, height: f64) -> Self {
+        Self {
+            words,
+            baseline,
+            height,
+        }
+    }
+
+    /// A line whose geometry is derived from its words' boxes: the baseline
+    /// and text height from [`baseline::fit`], with a tilt of less than
+    /// [`baseline::LEVEL_SLOPE`] (about 2 degrees) flattened, because `PDFKit`
+    /// cannot select along a rotated line (see there). `None` if no word has a
+    /// usable box. To keep any tilt, call [`baseline::fit`] and [`Line::new`].
+    #[must_use]
+    pub fn from_boxes(words: Vec<Word>) -> Option<Self> {
+        let fit = baseline::fit(&words)?.levelled();
+        Some(Self::new(words, fit.baseline, fit.height))
+    }
+}
+
 /// One page to add: the scanner's JPEG exactly as received, its resolution,
-/// and the words found on it.
+/// and the lines of text found on it.
 #[derive(Debug, Clone, Copy)]
 pub struct Page<'a> {
     /// The JPEG file bytes (embedded as-is).
     pub jpeg: &'a [u8],
     /// Scan resolution in dots per inch.
     pub dpi: f64,
-    /// Recognised words, in reading order (the text layer keeps this order).
-    pub words: &'a [Word],
+    /// Recognised lines, in reading order (the text layer keeps this order).
+    pub lines: &'a [Line],
 }
 
 /// What [`PdfWriter::add_page`] did with a page.
@@ -88,10 +164,16 @@ pub struct PageReport {
     pub width_pt: f64,
     /// Page height in points.
     pub height_pt: f64,
+    /// Lines written to the text layer (each has at least one word written).
+    pub lines_written: usize,
+    /// Lines left out because their baseline or height was unusable (not
+    /// finite, not positive, or not running rightwards within 60 degrees of
+    /// the horizontal) or none of their words could be placed.
+    pub lines_skipped: usize,
     /// Words written to the text layer.
     pub words_written: usize,
-    /// Words left out because they were empty or their box was empty,
-    /// negative or not finite.
+    /// Words left out: empty, with a horizontal extent that is empty,
+    /// negative or not finite, or in a skipped line.
     pub words_skipped: usize,
 }
 
@@ -282,7 +364,7 @@ impl<W: Write> PdfWriter<W> {
             (Ref::new(page_id), Ref::new(page_id + 1), Ref::new(last_id));
 
         let (width_pt, height_pt) = layout::page_size(info.width, info.height, page.dpi);
-        let (words_written, words_skipped) = self.build_content(page, width_pt, height_pt);
+        let counts = self.build_content(page, width_pt, height_pt);
 
         // Page object.
         let mut chunk = Chunk::new();
@@ -311,47 +393,65 @@ impl<W: Write> PdfWriter<W> {
         Ok(PageReport {
             width_pt,
             height_pt,
-            words_written,
-            words_skipped,
+            lines_written: counts.lines_written,
+            lines_skipped: counts.lines_skipped,
+            words_written: counts.words_written,
+            words_skipped: counts.words_skipped,
         })
     }
 
     /// Fill `self.content` with the page's content stream: the image, then
-    /// every word as invisible text. Returns (written, skipped) word counts.
-    fn build_content(&mut self, page: &Page<'_>, width_pt: f64, height_pt: f64) -> (usize, usize) {
+    /// one text object of invisible text per line.
+    fn build_content(&mut self, page: &Page<'_>, width_pt: f64, height_pt: f64) -> Counts {
         let buf = &mut self.content;
         buf.clear();
         buf.extend_from_slice(b"q\n");
         push_num(buf, width_pt);
         buf.extend_from_slice(b" 0 0 ");
         push_num(buf, height_pt);
-        buf.extend_from_slice(b" 0 0 cm\n/Im0 Do\nQ\nBT\n3 Tr\n");
-        let (mut written, mut skipped) = (0, 0);
-        for word in page.words {
-            self.glyphs.clear();
-            let glyphs = self.codec.encode(&word.text, &mut self.glyphs);
-            let box_ = (word.x, word.y, word.width, word.height);
-            let Some(p) = layout::place(box_, glyphs, page.dpi, height_pt) else {
-                skipped += 1;
+        buf.extend_from_slice(b" 0 0 cm\n/Im0 Do\nQ\n");
+        let mut counts = Counts::default();
+        for line in page.lines {
+            let frame = layout::LineFrame::new(line.baseline, line.height, page.dpi, height_pt);
+            let placed = frame.map(|f| (f, line.words.iter().filter_map(word_extent).count()));
+            let Some((frame, usable)) = placed.filter(|(_, usable)| *usable > 0) else {
+                counts.lines_skipped += 1;
+                counts.words_skipped += line.words.len();
                 continue;
             };
-            buf.extend_from_slice(b"/F0 ");
-            push_num(buf, p.font_size);
-            buf.extend_from_slice(b" Tf ");
-            push_num(buf, p.h_scale);
-            buf.extend_from_slice(b" Tz 1 0 0 1 ");
-            push_num(buf, p.x);
-            buf.push(b' ');
-            push_num(buf, p.y);
-            buf.extend_from_slice(b" Tm <");
-            for byte in &self.glyphs {
-                buf.extend_from_slice(&hex_pair(*byte));
+            counts.lines_written += 1;
+            counts.words_written += usable;
+            counts.words_skipped += line.words.len() - usable;
+
+            buf.extend_from_slice(b"BT\n3 Tr\n/F0 ");
+            push_num(buf, frame.font_size);
+            buf.extend_from_slice(b" Tf\n");
+            let matrix = frame.matrix();
+            let mut prev: Option<(f64, f64)> = None;
+            for word in &line.words {
+                let Some((left, right)) = word_extent(word) else {
+                    continue;
+                };
+                if let Some(prev) = prev {
+                    // A real space, stretched across the gap, so extraction
+                    // gives "a b" and the gap belongs to the text.
+                    let (from, to) = frame.space_extent(prev, (left, right));
+                    self.glyphs.clear();
+                    let glyphs = self.codec.encode(" ", &mut self.glyphs);
+                    if let Some(run) = frame.run(from, to, glyphs) {
+                        push_run(buf, &run, matrix, &self.glyphs);
+                    }
+                }
+                self.glyphs.clear();
+                let glyphs = self.codec.encode(&word.text, &mut self.glyphs);
+                if let Some(run) = frame.run(left, right, glyphs) {
+                    push_run(buf, &run, matrix, &self.glyphs);
+                }
+                prev = Some((left, right));
             }
-            buf.extend_from_slice(b"> Tj\n");
-            written += 1;
+            buf.extend_from_slice(b"ET\n");
         }
-        buf.extend_from_slice(b"ET\n");
-        (written, skipped)
+        counts
     }
 
     /// Write the font, the page tree, the cross-reference table and the
@@ -463,6 +563,41 @@ impl<W: Write> PdfWriter<W> {
     }
 }
 
+/// What `build_content` wrote and left out.
+#[derive(Default)]
+struct Counts {
+    lines_written: usize,
+    lines_skipped: usize,
+    words_written: usize,
+    words_skipped: usize,
+}
+
+/// The horizontal extent `(left, right)` of a word that can be placed: it has
+/// text and its box has a finite, positive width.
+fn word_extent(word: &Word) -> Option<(f64, f64)> {
+    let right = word.x + word.width;
+    (!word.text.is_empty() && word.x.is_finite() && right.is_finite() && word.width > 0.0)
+        .then_some((word.x, right))
+}
+
+/// Append one run: `Tz`, the text matrix and the encoded string.
+fn push_run(buf: &mut Vec<u8>, run: &layout::Run, matrix: [f64; 4], glyphs: &[u8]) {
+    push_num(buf, run.h_scale);
+    buf.extend_from_slice(b" Tz ");
+    for component in matrix {
+        push_fixed(buf, component, 6);
+        buf.push(b' ');
+    }
+    push_num(buf, run.x);
+    buf.push(b' ');
+    push_num(buf, run.y);
+    buf.extend_from_slice(b" Tm <");
+    for byte in glyphs {
+        buf.extend_from_slice(&hex_pair(*byte));
+    }
+    buf.extend_from_slice(b"> Tj\n");
+}
+
 /// A glyph-space metric (1/1000 em, a small integer) as the `f32` that
 /// `pdf-writer` takes.
 fn font_units(value: i32) -> f32 {
@@ -478,9 +613,14 @@ fn to_f32(value: f64) -> f32 {
 
 /// Append `value` with at most three decimals and no trailing zeros.
 fn push_num(buf: &mut Vec<u8>, value: f64) {
+    push_fixed(buf, value, 3);
+}
+
+/// Append `value` with at most `decimals` decimals and no trailing zeros.
+fn push_fixed(buf: &mut Vec<u8>, value: f64, decimals: usize) {
     let start = buf.len();
     // Writing to a Vec cannot fail.
-    let _ = write!(buf, "{value:.3}");
+    let _ = write!(buf, "{value:.decimals$}");
     while buf.last() == Some(&b'0') {
         buf.pop();
     }
@@ -542,23 +682,88 @@ mod tests {
             .collect()
     }
 
+    /// A level line whose words rest on `bottom`, each given as
+    /// `(text, left, width)`; the text height is `height`.
+    fn level_line(words: &[(&str, f64, f64)], bottom: f64, height: f64) -> Line {
+        let boxes: Vec<Word> = words
+            .iter()
+            .map(|&(text, x, width)| Word::new(text, x, bottom - height, width, height))
+            .collect();
+        let (first, last) = (&boxes[0], &boxes[boxes.len() - 1]);
+        let baseline = Baseline {
+            start: (first.x, bottom),
+            end: (last.x + last.width, bottom),
+        };
+        Line::new(boxes, baseline, height)
+    }
+
+    /// A one-page document on the 40 x 30 px fixture (30 pt tall at 72 dpi).
+    fn pdf_with(lines: &[Line], dpi: f64) -> Vec<u8> {
+        let mut w = PdfWriter::new(Vec::new()).unwrap();
+        w.add_page(&Page {
+            jpeg: BASELINE,
+            dpi,
+            lines,
+        })
+        .unwrap();
+        w.finish().unwrap()
+    }
+
+    /// The strings shown by each text object, in order, one `String` per
+    /// object, decoded from the two-byte codes (BMP text only).
+    fn shown_text(pdf: &[u8]) -> Vec<String> {
+        let text = String::from_utf8_lossy(pdf);
+        text.split("BT\n")
+            .skip(1)
+            .map(|block| {
+                let block = block.split("ET\n").next().unwrap();
+                let mut line = String::new();
+                for part in block.split("> Tj\n") {
+                    let Some((_, hex)) = part.rsplit_once('<') else {
+                        continue;
+                    };
+                    for pair in hex.as_bytes().chunks(4) {
+                        let code = u32::from_str_radix(std::str::from_utf8(pair).unwrap(), 16);
+                        line.push(char::from_u32(code.unwrap()).unwrap());
+                    }
+                }
+                line
+            })
+            .collect()
+    }
+
+    /// Every `Tz` and `Tm` of a page's text, in order:
+    /// `(tz, [a, b, c, d, e, f])` per shown string.
+    fn runs(pdf: &[u8]) -> Vec<(f64, [f64; 6])> {
+        let text = String::from_utf8_lossy(pdf);
+        let mut out = Vec::new();
+        for l in text.lines().filter(|l| l.ends_with("> Tj")) {
+            let (tz, rest) = l.split_once(" Tz ").unwrap();
+            let (tm, _) = rest.split_once(" Tm ").unwrap();
+            let n: Vec<f64> = tm.split(' ').map(|v| v.parse().unwrap()).collect();
+            out.push((tz.parse().unwrap(), n.try_into().unwrap()));
+        }
+        out
+    }
+
     fn two_page_pdf() -> Vec<u8> {
-        let words_a = [
-            Word::new("Hello", 10.0, 2.0, 12.0, 6.0),
-            Word::new("world", 24.0, 2.0, 12.0, 6.0),
-        ];
-        let words_b = [Word::new("Page2", 4.0, 4.0, 10.0, 5.0)];
+        let lines_a = [level_line(
+            &[("Hello", 10.0, 12.0), ("world", 24.0, 12.0)],
+            8.0,
+            6.0,
+        )];
+        let lines_b = [level_line(&[("Page2", 4.0, 10.0)], 9.0, 5.0)];
         let mut w = PdfWriter::new(Vec::new()).unwrap();
         w.add_page(&Page {
             jpeg: BASELINE,
             dpi: 144.0,
-            words: &words_a,
+            lines: &lines_a,
         })
         .unwrap();
         w.add_page(&Page {
             jpeg: GRAY,
             dpi: 72.0,
-            words: &words_b,
+            lines: &lines_b,
         })
         .unwrap();
         w.finish().unwrap()
@@ -616,37 +821,200 @@ mod tests {
     }
 
     #[test]
-    fn the_content_stream_draws_the_image_then_invisible_words() {
+    fn the_content_stream_draws_the_image_then_one_invisible_text_object_per_line() {
         let pdf = two_page_pdf();
         let text = String::from_utf8_lossy(&pdf);
         assert!(
-            text.contains("q\n20 0 0 15 0 0 cm\n/Im0 Do\nQ\nBT\n3 Tr\n"),
+            text.contains("q\n20 0 0 15 0 0 cm\n/Im0 Do\nQ\nBT\n3 Tr\n/F0 "),
             "{text}"
         );
-        assert!(text.contains("ET\n"));
-        assert_eq!(count(&pdf, b" Tj\n"), 3);
-        assert_eq!(count(&pdf, b" Tz "), 3);
+        assert_eq!(count(&pdf, b"BT\n"), 2, "one text object per line");
+        assert_eq!(count(&pdf, b"ET\n"), 2);
+        // Page 1: "Hello", a space, "world"; page 2: "Page2".
+        assert_eq!(count(&pdf, b" Tj\n"), 4);
+        assert_eq!(count(&pdf, b" Tz "), 4);
+        assert_eq!(count(&pdf, b" Tf\n"), 2, "one font setting per line");
     }
 
     #[test]
-    fn the_word_run_is_formatted_from_the_hand_computed_placement() {
-        // 72 dpi => 1 pt/px, page 16 pt tall: "Hi" at (4, 4) 10 x 5.
-        //   font size 5; bottom = 16 - 9 = 7; baseline = 7 + 1 = 8;
-        //   natural advance = 2 * 0.5 * 5 = 5; Tz = 100 * 10 / 5 = 200.
-        let words = [Word::new("Hi", 4.0, 4.0, 10.0, 5.0)];
-        let mut w = PdfWriter::new(Vec::new()).unwrap();
-        w.add_page(&Page {
-            jpeg: GRAY,
-            dpi: 72.0,
-            words: &words,
-        })
-        .unwrap();
-        let one = w.finish().unwrap();
+    fn the_run_is_formatted_from_the_hand_computed_placement() {
+        // 72 dpi => 1 pt/px, page 30 pt tall: "Hi" over px 4..14, text bottom
+        // at y = 9, height 5.
+        //   font size 0.75 * 5 = 3.75; bottom = 30 - 9 = 21;
+        //   baseline = 21 + (5 - 3.75) / 2 + 0.2 * 3.75 = 21 + 0.625 + 0.75
+        //   = 22.375;
+        //   natural advance = 2 * 0.5 * 3.75 = 3.75; Tz = 100 * 10 / 3.75
+        //   = 266.667.
+        let one = pdf_with(&[level_line(&[("Hi", 4.0, 10.0)], 9.0, 5.0)], 72.0);
         let text = String::from_utf8_lossy(&one);
         assert!(
-            text.contains("/F0 5 Tf 200 Tz 1 0 0 1 4 8 Tm <00480069> Tj\n"),
+            text.contains(
+                "BT\n3 Tr\n/F0 3.75 Tf\n266.667 Tz 1 0 0 1 4 22.375 Tm <00480069> Tj\nET\n"
+            ),
             "{text}"
         );
+    }
+
+    #[test]
+    fn words_share_the_lines_size_and_baseline_whatever_their_own_boxes_say() {
+        // Three words whose own boxes have different heights and bottoms (the
+        // middle one has a comma) on a line with baseline y = 40 and height
+        // 10: every run has the same y (page 30 pt tall: 30 - 20 = 10, plus
+        // (10 - 7.5) / 2 + 0.2 * 7.5 = 2.75, so 12.75) and the same font
+        // size 0.75 * 10 = 7.5; the words start at their own left edges.
+        let boxes = vec![
+            Word::new("one", 0.0, 9.0, 20.0, 11.0),
+            Word::new("two,", 25.0, 10.0, 24.0, 14.0),
+            Word::new("three", 55.0, 11.0, 30.0, 9.0),
+        ];
+        let baseline = Baseline {
+            start: (0.0, 20.0),
+            end: (85.0, 20.0),
+        };
+        let pdf = pdf_with(&[Line::new(boxes, baseline, 10.0)], 72.0);
+        let runs = runs(&pdf);
+        // word, space, word, space, word
+        assert_eq!(runs.len(), 5);
+        assert!(
+            runs.iter().all(|(_, m)| (m[5] - 12.75).abs() < 1e-9),
+            "{runs:?}"
+        );
+        assert!(runs.iter().all(|(_, m)| m[..4] == [1.0, 0.0, 0.0, 1.0]));
+        let xs: Vec<f64> = runs.iter().map(|(_, m)| m[4]).collect();
+        assert_eq!(xs, [0.0, 20.0, 25.0, 49.0, 55.0]);
+        let text = String::from_utf8_lossy(&pdf);
+        assert_eq!(count(text.as_bytes(), b" Tf\n"), 1);
+        assert!(text.contains("/F0 7.5 Tf\n"), "{text}");
+        // Tz = 100 * width / (glyphs * 0.5 * 7.5): "one" 20/11.25, space
+        // 5/3.75, "two," 24/15, space 6/3.75, "three" 30/18.75.
+        let tz: Vec<f64> = runs.iter().map(|(t, _)| *t).collect();
+        let want = [177.778, 133.333, 160.0, 160.0, 160.0];
+        for (got, want) in tz.iter().zip(want) {
+            assert!((got - want).abs() < 1e-3, "{tz:?}");
+        }
+    }
+
+    #[test]
+    fn words_are_separated_by_one_space_and_lines_come_out_in_the_order_given() {
+        // The second line is given first although it is higher on the page:
+        // the writer keeps the caller's order.
+        let low = level_line(&[("alpha", 10.0, 30.0), ("beta", 50.0, 24.0)], 90.0, 8.0);
+        let high = level_line(
+            &[
+                ("gamma", 10.0, 30.0),
+                ("delta", 50.0, 30.0),
+                ("eps", 90.0, 18.0),
+            ],
+            30.0,
+            8.0,
+        );
+        let pdf = pdf_with(&[low, high], 72.0);
+        assert_eq!(shown_text(&pdf), ["alpha beta", "gamma delta eps"]);
+    }
+
+    #[test]
+    fn touching_and_overlapping_words_still_get_a_positive_space() {
+        // "ab" ends at 30; "cd" starts at 30 (touching), "ef" at 50 where
+        // "cd" (30..60) is still running (overlap).
+        let line = level_line(
+            &[("ab", 10.0, 20.0), ("cd", 30.0, 30.0), ("ef", 50.0, 20.0)],
+            50.0,
+            10.0,
+        );
+        let pdf = pdf_with(&[line], 72.0);
+        assert_eq!(shown_text(&pdf), ["ab cd ef"]);
+        let runs = runs(&pdf);
+        assert_eq!(runs.len(), 5);
+        // The spaces: minimum width 0.05 * 10 = 0.5 pt over a natural
+        // 0.5 * 7.5 = 3.75 pt.
+        for space in [&runs[1], &runs[3]] {
+            assert!((space.0 - 13.333).abs() < 1e-3, "{runs:?}");
+        }
+        assert!(runs.iter().all(|(tz, _)| *tz > 0.0), "{runs:?}");
+        // The first space starts where "ab" ends; the second where "cd" ends.
+        assert_eq!(runs[1].1[4], 30.0);
+        assert_eq!(runs[3].1[4], 60.0);
+    }
+
+    #[test]
+    fn a_right_to_left_line_keeps_reading_order_with_the_space_in_the_gap() {
+        // Reading order is right to left: "ab" at px 60..80 first, then "cd"
+        // at 20..50. The space is the gap 50..60, between them.
+        let boxes = vec![
+            Word::new("ab", 60.0, 10.0, 20.0, 10.0),
+            Word::new("cd", 20.0, 10.0, 30.0, 10.0),
+        ];
+        let baseline = Baseline {
+            start: (20.0, 20.0),
+            end: (80.0, 20.0),
+        };
+        let pdf = pdf_with(&[Line::new(boxes, baseline, 10.0)], 72.0);
+        assert_eq!(shown_text(&pdf), ["ab cd"]);
+        let xs: Vec<f64> = runs(&pdf).iter().map(|(_, m)| m[4]).collect();
+        assert_eq!(xs, [60.0, 50.0, 20.0]);
+    }
+
+    #[test]
+    fn a_skewed_line_is_written_with_a_rotated_text_matrix() {
+        // Baseline falls 5 px over 50 px (slope 0.1) at 72 dpi.
+        let boxes = vec![
+            Word::new("up", 10.0, 0.0, 20.0, 10.0),
+            Word::new("down", 35.0, 0.0, 25.0, 10.0),
+        ];
+        let baseline = Baseline {
+            start: (10.0, 20.0),
+            end: (60.0, 25.0),
+        };
+        let pdf = pdf_with(&[Line::new(boxes, baseline, 10.0)], 72.0);
+        assert_eq!(shown_text(&pdf), ["up down"]);
+        let runs = runs(&pdf);
+        assert_eq!(runs.len(), 3);
+        for (_, m) in &runs {
+            // cos = 1 / sqrt(1.01) = 0.995037, sin = -0.099504 (the baseline
+            // falls to the right, so the text turns clockwise).
+            assert!((m[0] - 0.995_037).abs() < 1e-6, "{m:?}");
+            assert!((m[1] + 0.099_504).abs() < 1e-6, "{m:?}");
+            assert_eq!(m[2], -m[1]);
+            assert_eq!(m[3], m[0]);
+        }
+        // The words sit on one sloped baseline: "down" starts 25 px to the
+        // right of "up", so 2.5 pt lower.
+        let drop = runs[0].1[5] - runs[2].1[5];
+        assert!((drop - 2.5).abs() < 1e-3, "{drop}");
+    }
+
+    #[test]
+    fn lines_from_boxes_are_level_for_a_slight_tilt_and_sloped_for_a_clear_one() {
+        // Five boxes 120 px apart whose bottoms follow the given slope.
+        let boxes = |slope: f64| -> Vec<Word> {
+            (0..5)
+                .map(|n| {
+                    let x = 100.0 + 120.0 * f64::from(n);
+                    Word::new("w", x, 170.0 + slope * (x - 100.0), 100.0, 30.0)
+                })
+                .collect()
+        };
+        let slight = Line::from_boxes(boxes(0.02)).unwrap();
+        assert_eq!(slight.baseline.start.1, slight.baseline.end.1);
+        let clear = Line::from_boxes(boxes(0.1)).unwrap();
+        assert!(clear.baseline.end.1 - clear.baseline.start.1 > 50.0);
+        assert!(Line::from_boxes(Vec::new()).is_none());
+    }
+
+    #[test]
+    fn non_bmp_and_non_latin_words_keep_one_code_per_character() {
+        let line = level_line(
+            &[
+                ("x\u{1F600}y", 10.0, 30.0),
+                ("\u{4e2d}\u{6587}", 50.0, 20.0),
+            ],
+            40.0,
+            8.0,
+        );
+        let pdf = pdf_with(&[line], 72.0);
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("<0078D8000079> Tj\n"), "{text}");
+        assert!(text.contains("<4E2D6587> Tj\n"), "{text}");
     }
 
     #[test]
@@ -677,30 +1045,62 @@ mod tests {
             .add_page(&Page {
                 jpeg: PROGRESSIVE,
                 dpi: 300.0,
-                words: &[],
+                lines: &[],
             })
             .unwrap();
+        assert_eq!((r.lines_written, r.lines_skipped), (0, 0));
         assert_eq!((r.words_written, r.words_skipped), (0, 0));
     }
 
     #[test]
-    fn unplaceable_words_are_skipped_and_counted() {
-        let words = [
-            Word::new("ok", 1.0, 1.0, 5.0, 5.0),
-            Word::new("", 1.0, 1.0, 5.0, 5.0),
-            Word::new("flat", 1.0, 1.0, 0.0, 5.0),
-            Word::new("nan", f64::NAN, 1.0, 5.0, 5.0),
+    fn unplaceable_words_and_lines_are_skipped_and_counted() {
+        let level = Baseline {
+            start: (0.0, 20.0),
+            end: (30.0, 20.0),
+        };
+        let lines = [
+            // Three of four words unplaceable; the line is still written.
+            Line::new(
+                vec![
+                    Word::new("ok", 1.0, 1.0, 5.0, 5.0),
+                    Word::new("", 8.0, 1.0, 5.0, 5.0),
+                    Word::new("flat", 14.0, 1.0, 0.0, 5.0),
+                    Word::new("nan", f64::NAN, 1.0, 5.0, 5.0),
+                ],
+                level,
+                5.0,
+            ),
+            // No word can be placed: the line is skipped.
+            Line::new(vec![Word::new("", 1.0, 1.0, 5.0, 5.0)], level, 5.0),
+            // Unusable geometry: the line and its words are skipped.
+            Line::new(vec![Word::new("a", 1.0, 1.0, 5.0, 5.0)], level, 0.0),
+            Line::new(
+                vec![
+                    Word::new("b", 1.0, 1.0, 5.0, 5.0),
+                    Word::new("c", 8.0, 1.0, 5.0, 5.0),
+                ],
+                Baseline {
+                    start: (30.0, 20.0),
+                    end: (0.0, 20.0),
+                },
+                5.0,
+            ),
+            // A line with no words at all.
+            Line::new(Vec::new(), level, 5.0),
         ];
         let mut w = PdfWriter::new(Vec::new()).unwrap();
         let r = w
             .add_page(&Page {
                 jpeg: BASELINE,
                 dpi: 72.0,
-                words: &words,
+                lines: &lines,
             })
             .unwrap();
-        assert_eq!((r.words_written, r.words_skipped), (1, 3));
+        assert_eq!((r.lines_written, r.lines_skipped), (1, 4));
+        assert_eq!((r.words_written, r.words_skipped), (1, 7));
         assert_eq!((r.width_pt, r.height_pt), (40.0, 30.0));
+        let pdf = w.finish().unwrap();
+        assert_eq!(shown_text(&pdf), ["ok"]);
     }
 
     #[test]
@@ -711,7 +1111,7 @@ mod tests {
             w.add_page(&Page {
                 jpeg,
                 dpi,
-                words: &[],
+                lines: &[],
             })
         };
         assert!(matches!(
@@ -780,7 +1180,7 @@ mod tests {
             w.add_page(&Page {
                 jpeg: BASELINE,
                 dpi: 300.0,
-                words: &[],
+                lines: &[],
             })
             .unwrap();
             assert!(

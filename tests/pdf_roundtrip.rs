@@ -1,62 +1,117 @@
 //! Round trip: write a PDF with `scand::pdf`, read it back with `lopdf` (an
 //! independent PDF parser and font decoder), and check that the text layer
-//! says the same words, in the same order, in the same places.
+//! says the same lines and words, in the same order, in the same places.
 //!
 //! `lopdf` decodes each string through the font's `ToUnicode` map, so a pass
 //! here shows the font, encoding and `ToUnicode` objects are consistent and
 //! readable by a second implementation. The positions are rebuilt from the
-//! content stream's `Tf`, `Tz` and `Tm` operands plus the font's own
-//! `DW`, `Ascent` and `Descent`, without using the writer's layout code.
+//! content stream's `Tf`, `Tz` and `Tm` operands plus the font's own `DW`,
+//! `Ascent` and `Descent`, without using the writer's layout code: each run's
+//! em box is mapped through the text matrix, and its bottom-left and
+//! bottom-right corners (on the line's baseline, before the writer's raise by
+//! the descent) are compared with the word's box.
 //!
-//! Tolerance: every edge of every word's rebuilt box is within 0.01 pt of the
-//! requested box (the writer rounds to 0.001 pt).
+//! What is checked, per line of each page:
+//!
+//! * one text object per line, in the order the lines were given;
+//! * the extracted text is the line's words in order, each pair separated by
+//!   exactly one space run (a real space character), nothing else. `lopdf`
+//!   joins the runs of a text object and ends the object with `\n`, so the
+//!   page text it extracts is every line followed by `\n`;
+//! * every run of a line has the line's font size (75% of its text height);
+//! * each word starts at its box's left edge and its advance ends at its
+//!   box's right edge, both on the line's baseline (which is sloped for the
+//!   skewed line; the em box is centred on the text box, so its foot is lifted
+//!   by an eighth of the text height), and a space spans exactly the gap
+//!   between its neighbours (or the writer's minimum width when the boxes
+//!   touch).
+//!
+//! Tolerance: every compared coordinate is within 0.01 pt (the writer rounds
+//! positions to 0.001 pt and the matrix to 1e-6).
 
 use lopdf::{Document, Object, ObjectId};
-use scand::pdf::{Page, PdfWriter, Word};
+use scand::pdf::{Baseline, Line, Page, PdfWriter, Word};
 
 const BASELINE: &[u8] = include_bytes!("fixtures/tiny-baseline.jpg");
 const GRAY: &[u8] = include_bytes!("fixtures/tiny-gray.jpg");
 
 const TOLERANCE_PT: f64 = 0.01;
+/// The writer's least space width, as a fraction of the text height.
+const MIN_SPACE_EM: f64 = 0.05;
+/// The part of a line's text height that the em box covers, centred.
+const BOX_FILL: f64 = 0.75;
 
-fn page_one_words() -> Vec<Word> {
+fn page_one_lines() -> Vec<Line> {
+    // Word boxes differ in height and bottom edge within a line, as OCR
+    // boxes do; the fitted baseline and height are what the writer uses.
+    let from_boxes = |words: Vec<Word>| Line::from_boxes(words).expect("a usable line");
     vec![
-        Word::new("Hello", 2.0, 3.0, 14.0, 6.0),
-        Word::new("w\u{f6}rld", 18.0, 3.0, 16.0, 6.0),
-        Word::new(
-            "\u{41f}\u{440}\u{438}\u{432}\u{435}\u{442}",
-            2.0,
-            12.0,
-            18.0,
-            6.0,
+        from_boxes(vec![
+            Word::new("Hello", 2.0, 3.0, 14.0, 6.0),
+            Word::new("w\u{f6}rld", 18.0, 3.0, 16.0, 6.0),
+        ]),
+        from_boxes(vec![
+            Word::new(
+                "\u{41f}\u{440}\u{438}\u{432}\u{435}\u{442}",
+                2.0,
+                12.0,
+                18.0,
+                6.0,
+            ),
+            Word::new("\u{65e5}\u{672c}\u{8a9e}", 22.0, 12.0, 12.0, 6.0),
+        ]),
+        from_boxes(vec![
+            Word::new("x\u{1F600}y", 2.0, 20.0, 12.0, 6.0),
+            // Touching the previous word, and a taller box than its neighbour.
+            Word::new("(a)\\b", 14.0, 20.0, 12.5, 6.25),
+            // Overlapping the previous word.
+            Word::new("end", 24.0, 20.0, 10.0, 6.0),
+        ]),
+        // A skewed line given with its own baseline: it rises 2 px over 36.
+        Line::new(
+            vec![
+                Word::new("rises", 2.0, 24.0, 18.0, 5.0),
+                Word::new("up", 24.0, 24.0, 14.0, 5.0),
+            ],
+            Baseline {
+                start: (2.0, 29.0),
+                end: (38.0, 27.0),
+            },
+            5.0,
         ),
-        Word::new("\u{65e5}\u{672c}\u{8a9e}", 22.0, 12.0, 12.0, 6.0),
-        Word::new("x\u{1F600}y", 2.0, 21.0, 12.0, 6.0),
-        Word::new("(a)\\b", 16.0, 21.0, 12.5, 6.25),
     ]
 }
 
-fn page_two_words() -> Vec<Word> {
+fn page_two_lines() -> Vec<Line> {
+    let from_boxes = |words: Vec<Word>| Line::from_boxes(words).expect("a usable line");
     vec![
-        Word::new("Page", 1.0, 1.0, 8.0, 4.0),
-        Word::new("two", 10.0, 1.0, 6.0, 4.0),
-        Word::new("\u{645}\u{631}\u{62d}\u{628}\u{627}", 1.0, 8.0, 10.0, 5.0),
+        from_boxes(vec![
+            Word::new("Page", 1.0, 1.0, 8.0, 4.0),
+            Word::new("two", 10.0, 1.0, 6.0, 4.0),
+        ]),
+        from_boxes(vec![Word::new(
+            "\u{645}\u{631}\u{62d}\u{628}\u{627}",
+            1.0,
+            8.0,
+            10.0,
+            5.0,
+        )]),
     ]
 }
 
 fn build() -> Vec<u8> {
-    let (one, two) = (page_one_words(), page_two_words());
+    let (one, two) = (page_one_lines(), page_two_lines());
     let mut w = PdfWriter::new(Vec::new()).unwrap();
     w.add_page(&Page {
         jpeg: BASELINE,
         dpi: 72.0,
-        words: &one,
+        lines: &one,
     })
     .unwrap();
     w.add_page(&Page {
         jpeg: GRAY,
         dpi: 36.0,
-        words: &two,
+        lines: &two,
     })
     .unwrap();
     w.finish().unwrap()
@@ -74,14 +129,18 @@ fn dict_number(doc: &Document, dict: &lopdf::Dictionary, key: &[u8]) -> f64 {
     number(doc.dereference(dict.get(key).unwrap()).unwrap().1)
 }
 
-/// One run read back from the content stream.
+/// One run (a word or a space) read back from the content stream.
 struct Run {
     text: String,
-    /// (left, bottom, right, top) in points, from the font's metrics.
-    rect: (f64, f64, f64, f64),
+    size: f64,
+    /// Bottom-left and bottom-right of the em-box's baseline edge, in
+    /// points, from the text matrix and the font's metrics.
+    bottom_left: (f64, f64),
+    bottom_right: (f64, f64),
 }
 
-fn read_runs(doc: &Document, page_id: ObjectId) -> Vec<Run> {
+/// The runs of each text object (one per line), in order.
+fn read_lines(doc: &Document, page_id: ObjectId) -> Vec<Vec<Run>> {
     let fonts = doc.get_page_fonts(page_id).unwrap();
     let font = fonts.get(b"F0".as_slice()).expect("font F0");
     let encoding = font.get_font_encoding(doc).unwrap();
@@ -105,15 +164,20 @@ fn read_runs(doc: &Document, page_id: ObjectId) -> Vec<Run> {
         .1
         .as_dict()
         .unwrap();
-    let ascent = dict_number(doc, descriptor, b"Ascent");
     let descent = dict_number(doc, descriptor, b"Descent");
 
     let content = doc.get_and_decode_page_content(page_id).unwrap();
     let (mut size, mut tz, mut tm) = (0.0, 100.0, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
     let mut mode = 0.0;
-    let mut runs = Vec::new();
+    let mut in_text = false;
+    let mut lines: Vec<Vec<Run>> = Vec::new();
     for op in &content.operations {
         match op.operator.as_str() {
+            "BT" => {
+                in_text = true;
+                lines.push(Vec::new());
+            }
+            "ET" => in_text = false,
             "Tr" => mode = number(&op.operands[0]),
             "Tf" => size = number(&op.operands[1]),
             "Tz" => tz = number(&op.operands[0]),
@@ -123,6 +187,7 @@ fn read_runs(doc: &Document, page_id: ObjectId) -> Vec<Run> {
                 }
             }
             "Tj" => {
+                assert!(in_text, "text is shown inside a text object");
                 assert!((mode - 3.0).abs() < 1e-9, "text must be invisible (Tr 3)");
                 let Object::String(bytes, _) = &op.operands[0] else {
                     panic!("Tj operand is not a string");
@@ -130,28 +195,23 @@ fn read_runs(doc: &Document, page_id: ObjectId) -> Vec<Run> {
                 let text = Document::decode_text(&encoding, bytes).unwrap();
                 let codes = f64::from(u32::try_from(bytes.len() / 2).unwrap());
                 let width = codes * dw / 1000.0 * size * tz / 100.0;
-                let identity = [1.0, 0.0, 0.0, 1.0];
-                assert!(
-                    tm[..4]
-                        .iter()
-                        .zip(identity)
-                        .all(|(got, want)| (got - want).abs() < 1e-9),
-                    "word runs use an unrotated, unskewed text matrix"
-                );
-                runs.push(Run {
+                // The text x axis is (a, b), the y axis (c, d). The
+                // baseline edge of the em box runs from the point at depth
+                // `descent` below the text origin along the x axis.
+                let (a, b, c, d) = (tm[0], tm[1], tm[2], tm[3]);
+                let drop = descent / 1000.0 * size;
+                let bottom_left = (tm[4] + c * drop, tm[5] + d * drop);
+                lines.last_mut().expect("inside BT").push(Run {
                     text,
-                    rect: (
-                        tm[4],
-                        tm[5] + descent / 1000.0 * size,
-                        tm[4] + width,
-                        tm[5] + ascent / 1000.0 * size,
-                    ),
+                    size,
+                    bottom_left,
+                    bottom_right: (bottom_left.0 + a * width, bottom_left.1 + b * width),
                 });
             }
             _ => {}
         }
     }
-    runs
+    lines
 }
 
 fn media_height(doc: &Document, page_id: ObjectId) -> f64 {
@@ -160,28 +220,50 @@ fn media_height(doc: &Document, page_id: ObjectId) -> f64 {
     number(&media_box[3])
 }
 
-fn check_page(doc: &Document, page_no: u32, words: &[Word], dpi: f64) -> f64 {
+/// Compare every run of one page with the lines that were written, and return
+/// the largest coordinate difference in points.
+fn check_page(doc: &Document, page_no: u32, lines: &[Line], dpi: f64) -> f64 {
     let page_id = doc.get_pages()[&page_no];
-    let runs = read_runs(doc, page_id);
-    assert_eq!(runs.len(), words.len(), "page {page_no}: word count");
-    let height = media_height(doc, page_id);
+    let read = read_lines(doc, page_id);
+    assert_eq!(read.len(), lines.len(), "page {page_no}: line count");
+    let page_height = media_height(doc, page_id);
     let s = 72.0 / dpi;
     let mut worst: f64 = 0.0;
-    for (run, word) in runs.iter().zip(words) {
-        assert_eq!(run.text, word.text, "page {page_no}: word text/order");
-        let want = (
-            word.x * s,
-            height - (word.y + word.height) * s,
-            (word.x + word.width) * s,
-            height - word.y * s,
-        );
-        for (got, want) in [
-            (run.rect.0, want.0),
-            (run.rect.1, want.1),
-            (run.rect.2, want.2),
-            (run.rect.3, want.3),
-        ] {
-            worst = worst.max((got - want).abs());
+    let mut note = |got: f64, want: f64| worst = worst.max((got - want).abs());
+
+    for (n, (runs, line)) in read.iter().zip(lines).enumerate() {
+        let who = format!("page {page_no} line {n}");
+        // Words and single spaces alternate, starting and ending with a word.
+        assert_eq!(runs.len(), 2 * line.words.len() - 1, "{who}: run count");
+        let (b0, b1) = (line.baseline.start, line.baseline.end);
+        let slope = (b1.1 - b0.1) / (b1.0 - b0.0);
+        // The foot of the text box at pixel column x: the baseline's point,
+        // as PDF points, lifted along the line's normal (slope, 1) / |.| by
+        // half the height the em box leaves unused.
+        let lift = (1.0 - BOX_FILL) / 2.0 * line.height * s;
+        let norm = slope.hypot(1.0);
+        let foot = |x: f64| {
+            let y = page_height - (b0.1 + (x - b0.0) * slope) * s;
+            (x * s + lift * slope / norm, y + lift / norm)
+        };
+        for (i, run) in runs.iter().enumerate() {
+            note(run.size, BOX_FILL * line.height * s);
+            let (from, to) = if i % 2 == 1 {
+                assert_eq!(run.text, " ", "{who}: run {i} is a space");
+                let prev = &line.words[i / 2];
+                let next = &line.words[i / 2 + 1];
+                let (from, to) = (prev.x + prev.width, next.x);
+                (from, to.max(from + MIN_SPACE_EM * line.height))
+            } else {
+                let word = &line.words[i / 2];
+                assert_eq!(run.text, word.text, "{who}: word text/order");
+                (word.x, word.x + word.width)
+            };
+            let (want_left, want_right) = (foot(from), foot(to));
+            note(run.bottom_left.0, want_left.0);
+            note(run.bottom_left.1, want_left.1);
+            note(run.bottom_right.0, want_right.0);
+            note(run.bottom_right.1, want_right.1);
         }
     }
     worst
@@ -193,21 +275,27 @@ fn text_layer_round_trips_through_an_independent_reader() {
     let doc = Document::load_mem(&pdf).unwrap();
     assert_eq!(doc.get_pages().len(), 2);
 
-    let first = check_page(&doc, 1, &page_one_words(), 72.0);
-    let second = check_page(&doc, 2, &page_two_words(), 36.0);
+    let first = check_page(&doc, 1, &page_one_lines(), 72.0);
+    let second = check_page(&doc, 2, &page_two_lines(), 36.0);
     let worst = first.max(second);
     eprintln!("maximum position error: {worst:.6} pt over both pages");
     assert!(worst <= TOLERANCE_PT, "max error {worst} pt");
 }
 
 #[test]
-fn lopdf_text_extraction_returns_each_pages_words_in_order() {
+fn lopdf_text_extraction_returns_each_pages_lines_with_single_spaced_words() {
     let pdf = build();
     let doc = Document::load_mem(&pdf).unwrap();
-    for (page_no, words) in [(1, page_one_words()), (2, page_two_words())] {
-        // lopdf glues the runs of one text object together and ends it with
-        // a newline.
-        let want: String = words.iter().map(|w| w.text.as_str()).collect::<String>() + "\n";
+    for (page_no, lines) in [(1, page_one_lines()), (2, page_two_lines())] {
+        // lopdf glues the runs of one text object together and ends each
+        // text object (one per line) with a newline.
+        let want: String = lines
+            .iter()
+            .map(|l| {
+                let words: Vec<&str> = l.words.iter().map(|w| w.text.as_str()).collect();
+                words.join(" ") + "\n"
+            })
+            .collect();
         assert_eq!(
             doc.extract_text(&[page_no]).unwrap(),
             want,
