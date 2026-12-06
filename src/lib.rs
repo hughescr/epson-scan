@@ -3,8 +3,10 @@
 //! testable pieces: the pure trigger state machine, the ESC/I-2 wire
 //! protocol codec, and the streaming PDF writer. The binary wires them to the
 //! network, the OCR pipeline, and the filesystem. See `DESIGN.md` for the full
-//! design.
+//! design. The pure text-correction core that merges model readings into
+//! Vision's words is in [`correct`].
 
+pub mod correct;
 pub mod esci2;
 pub mod pdf;
 pub mod trigger;
