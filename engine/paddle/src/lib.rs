@@ -1,0 +1,92 @@
+//! PaddleOCR-VL 1.8 inference engine: Rust + hand-written Metal kernels,
+//! built for one job: OCR of many block crops with the fixed prompt `OCR:`,
+//! greedy decoding, whole batch at once. See ARCHITECTURE.md.
+//!
+//! Licence: GPL-3.0-or-later (techniques and wrapper shape adapted from
+//! erisinky, https://github.com/Eriskii/erisinky, GPL-3.0-or-later).
+
+pub mod config;
+pub mod num;
+pub mod preprocess;
+pub mod reference;
+pub mod sys;
+pub mod text;
+pub mod tokenizer;
+pub mod vision;
+pub mod weights;
+
+use std::path::{Path, PathBuf};
+
+pub const KERNEL_SRC: &str = concat!(include_str!("kernels.metal"), include_str!("text.metal"));
+pub const KERNELS: &[&str] = &[
+    "gemm_q8",
+    "gemm_bf16",
+    "layernorm",
+    "rope_vision",
+    "attn_vision",
+    "add_pos_embed",
+    "merge2x2",
+    "embed_tokens",
+    "rmsnorm",
+    "rope_text",
+    "attn_text_prefill",
+    "attn_decode_part",
+    "attn_decode_merge",
+    "swiglu",
+    "qmv1_1",
+    "qmv2_1",
+    "qmv4_1",
+    "qmv8_1",
+    "qmv16_1",
+    "qmv32_1",
+    "argmax_rows",
+];
+
+/// Default model location (LM Studio's store; read-only).
+pub fn default_model_dir() -> PathBuf {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    std::env::var_os("PADDLE_MODEL_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".lmstudio/models/mlx-community/PaddleOCR-VL-1.8-8bit"))
+}
+
+pub struct Engine {
+    pub cfg: config::Config,
+    pub gpu: sys::Gpu,
+    pub weights: weights::Weights,
+    pub vision: vision::Vision,
+    pub text: text::Text,
+}
+
+impl Engine {
+    pub fn load(model_dir: &Path) -> Result<Engine, Box<dyn std::error::Error>> {
+        let cfg = config::Config::load(model_dir)?;
+        let gpu = sys::Gpu::new(KERNEL_SRC, KERNELS)?;
+        let weights = weights::Weights::open(&gpu, &model_dir.join("model.safetensors"))?;
+        let vision = vision::Vision::new(&gpu, &weights, &cfg)?;
+        let text = text::Text::new(&weights, &cfg)?;
+        Ok(Engine { cfg, gpu, weights, vision, text })
+    }
+
+    /// Greedy OCR of a batch of preprocessed crops: vision + projector, then
+    /// batched prefill and decode. Returns the vision output and the generation.
+    pub fn ocr(
+        &self,
+        crops: &[preprocess::Patches],
+        max_new: usize,
+        want_first_logits: bool,
+    ) -> Result<(vision::VisionOutput, text::Generation), vision::EngineError> {
+        let vis = self.vision.encode(&self.gpu, &self.weights, crops, None)?;
+        let grids: Vec<preprocess::Grid> = crops.iter().map(|c| c.grid).collect();
+        let gen_out = self.text.generate(&self.gpu, &self.weights, &grids, &vis.tokens, max_new, want_first_logits)?;
+        Ok((vis, gen_out))
+    }
+
+    pub fn encode_images(
+        &self,
+        crops: &[preprocess::Patches],
+        taps: Option<&mut vision::Taps>,
+    ) -> Result<vision::VisionOutput, vision::EngineError> {
+        self.vision.encode(&self.gpu, &self.weights, crops, taps)
+    }
+}
