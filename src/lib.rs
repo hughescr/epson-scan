@@ -5,10 +5,13 @@
 //! network, the OCR pipeline, and the filesystem. See `DESIGN.md` for the full
 //! design. The pure text-correction core that merges model readings into
 //! Vision's words is in [`correct`]. Apple Vision text recognition (macOS
-//! only) is in [`vision`].
+//! only) is in [`vision`]. The pure grouping of a page's lines into blocks in
+//! reading order, for the PDF text layer and for cutting correction regions,
+//! is in [`layout`].
 
 pub mod correct;
 pub mod esci2;
+pub mod layout;
 pub mod pdf;
 pub mod trigger;
 pub mod vision;
