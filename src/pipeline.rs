@@ -66,6 +66,7 @@ pub mod rows;
 
 use std::fmt;
 use std::io::Write;
+use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::thread;
@@ -91,6 +92,21 @@ pub const DEFAULT_WORKERS: usize = 8;
 /// Default scan resolution, in dots per inch.
 pub const DEFAULT_DPI: f64 = 300.0;
 
+/// The lowest resolution `scand process --dpi` accepts.
+pub const MIN_DPI: f64 = 50.0;
+
+/// The highest resolution `scand process --dpi` accepts.
+pub const MAX_DPI: f64 = 2400.0;
+
+/// Whether `jpeg` ends with an end-of-image marker (`FF D9`), allowing zero
+/// padding after it. A scan cut short by a failed transfer does not, and
+/// embedding it would put a half-decodable image in a PDF that looks fine.
+#[must_use]
+pub fn jpeg_is_complete(jpeg: &[u8]) -> bool {
+    let end = jpeg.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    jpeg[..end].ends_with(&[0xFF, 0xD9])
+}
+
 /// Settings for a run.
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -106,6 +122,11 @@ pub struct Options {
     /// The margin around a block crop, as a multiple of the page's median
     /// line height. Default [`crop::DEFAULT_MARGIN_FACTOR`].
     pub crop_margin: f64,
+    /// Keep what every reader returned in [`PreparedPage::readings`] (for
+    /// `--dump-readings`). Off by default: raw readings are the page's text,
+    /// and a run that does not write them out has no reason to hold them
+    /// after the page is corrected.
+    pub keep_readings: bool,
 }
 
 impl Default for Options {
@@ -116,6 +137,7 @@ impl Default for Options {
             params: Params::default(),
             layout: layout::Options::default(),
             crop_margin: crop::DEFAULT_MARGIN_FACTOR,
+            keep_readings: false,
         }
     }
 }
@@ -150,9 +172,10 @@ impl ReaderInfo {
     pub fn of(readers: &[Box<dyn Reader>]) -> Vec<Self> {
         readers
             .iter()
-            .map(|r| Self {
-                name: r.name().to_owned(),
-                scope: r.scope(),
+            .enumerate()
+            .map(|(i, r)| Self {
+                name: pool::safe_name(r.as_ref(), i),
+                scope: pool::safe_scope(r.as_ref()),
             })
             .collect()
     }
@@ -198,8 +221,13 @@ pub struct DiscardedReading {
     pub reader: String,
     /// The layout block of a block reading, `None` for a page reading.
     pub block: Option<usize>,
-    /// Why: the reader failed, or the guardrail dropped the reading.
+    /// Why: the reader failed, or the guardrail dropped the reading. Safe to
+    /// print: a classified error kind, or counts.
     pub reason: String,
+    /// The same reason with the raw detail of a failure (an error body, a
+    /// diagnostic), which can hold document text; only
+    /// [`PageSummary::with_text`] prints it.
+    pub private_reason: Option<String>,
 }
 
 /// What one reader did on one page.
@@ -268,25 +296,66 @@ pub struct PageSummary {
     pub warnings: Vec<String>,
 }
 
-/// One line of the summary for a replacement, applied or held.
+/// One line of the summary for a replacement, applied or held. The words
+/// are printed only with `show_text`.
 fn write_replacement(
     f: &mut fmt::Formatter<'_>,
     verb: &str,
     r: &Replacement,
     note: &str,
+    show_text: bool,
 ) -> fmt::Result {
-    write!(
-        f,
-        "\n  {verb} word {}: {} -> {} ({}){note}",
-        r.word,
-        r.vision,
-        r.text,
-        r.readers.join(", ")
-    )
+    if show_text {
+        write!(
+            f,
+            "\n  {verb} word {}: {} -> {} ({}){note}",
+            r.word,
+            r.vision,
+            r.text,
+            r.readers.join(", ")
+        )
+    } else {
+        write!(
+            f,
+            "\n  {verb} word {} ({}){note}",
+            r.word,
+            r.readers.join(", ")
+        )
+    }
 }
 
+/// A page summary with its document text: the words that were replaced,
+/// held or disputed, and the raw detail of every failure. Made by
+/// [`PageSummary::with_text`]; print it only when the user asked to see text
+/// (`--show-text`).
+#[derive(Debug, Clone, Copy)]
+pub struct SummaryWithText<'a>(&'a PageSummary);
+
+impl fmt::Display for SummaryWithText<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.write(f, true)
+    }
+}
+
+impl PageSummary {
+    /// The summary with the document text it holds (see
+    /// [`SummaryWithText`]). Its [`Display`](fmt::Display) has none.
+    #[must_use]
+    pub fn with_text(&self) -> SummaryWithText<'_> {
+        SummaryWithText(self)
+    }
+}
+
+/// Safe to print anywhere: counts, word and block indices, reader names,
+/// timings and classified error kinds, and no word of the document.
 impl fmt::Display for PageSummary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write(f, false)
+    }
+}
+
+impl PageSummary {
+    fn write(&self, f: &mut fmt::Formatter<'_>, show_text: bool) -> fmt::Result {
         write!(
             f,
             "{} words in {} lines, {} blocks; {} replaced, {} disputed",
@@ -308,38 +377,53 @@ impl fmt::Display for PageSummary {
             self.regroups, self.insertions
         )?;
         for r in &self.replaced {
-            write_replacement(f, "replaced", r, "")?;
+            write_replacement(f, "replaced", r, "", show_text)?;
         }
         for r in &self.held {
-            write_replacement(f, "held", r, "; digits need two readers")?;
+            write_replacement(f, "held", r, "; digits need two readers", show_text)?;
         }
         for r in &self.held_dissimilar {
-            write_replacement(f, "held", r, "; not similar to Vision's word")?;
+            write_replacement(f, "held", r, "; not similar to Vision's word", show_text)?;
         }
         for d in &self.disputed {
             let alternatives: Vec<String> = d
                 .alternatives
                 .iter()
                 .map(|a| {
-                    format!(
-                        "{} ({})",
-                        a.text.as_deref().unwrap_or("<missing>"),
-                        a.readers.join(", ")
-                    )
+                    let readers = a.readers.join(", ");
+                    match (&a.text, show_text) {
+                        (Some(text), true) => format!("{text} ({readers})"),
+                        (None, true) => format!("<missing> ({readers})"),
+                        (_, false) => format!("({readers})"),
+                    }
                 })
                 .collect();
-            write!(
-                f,
-                "\n  disputed word {}: {} vs {}",
-                d.word,
-                d.vision,
-                alternatives.join(" | ")
-            )?;
+            if show_text {
+                write!(
+                    f,
+                    "\n  disputed word {}: {} vs {}",
+                    d.word,
+                    d.vision,
+                    alternatives.join(" | ")
+                )?;
+            } else {
+                write!(
+                    f,
+                    "\n  disputed word {}: {} alternative(s) {}",
+                    d.word,
+                    d.alternatives.len(),
+                    alternatives.join(" | ")
+                )?;
+            }
         }
         for d in &self.discarded {
+            let reason = match (&d.private_reason, show_text) {
+                (Some(private), true) => private,
+                _ => &d.reason,
+            };
             match d.block {
-                Some(b) => write!(f, "\n  discarded {} (block {b}): {}", d.reader, d.reason)?,
-                None => write!(f, "\n  discarded {}: {}", d.reader, d.reason)?,
+                Some(b) => write!(f, "\n  discarded {} (block {b}): {reason}", d.reader)?,
+                None => write!(f, "\n  discarded {}: {reason}", d.reader)?,
             }
         }
         for w in &self.warnings {
@@ -426,6 +510,30 @@ impl fmt::Display for PipelineError {
 }
 
 impl std::error::Error for PipelineError {}
+
+/// A [`PipelineError`] with the document text its cause may carry. Made by
+/// [`PipelineError::reveal`]; print it only when the user asked to see text.
+#[derive(Debug, Clone, Copy)]
+pub struct ErrorWithText<'a>(&'a PipelineError);
+
+impl fmt::Display for ErrorWithText<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            PipelineError::Vision { page, error } => {
+                write!(f, "page {}: {}", page + 1, error.reveal())
+            }
+            other => write!(f, "{other}"),
+        }
+    }
+}
+
+impl PipelineError {
+    /// This error with the recognised text its cause may carry.
+    #[must_use]
+    pub fn reveal(&self) -> ErrorWithText<'_> {
+        ErrorWithText(self)
+    }
+}
 
 // ---- decisions ------------------------------------------------------------
 
@@ -675,6 +783,7 @@ fn apply_outcome(
             reader: context.reader_names[d.reading].to_owned(),
             block: context.reading_blocks[d.reading],
             reason: guardrail_reason(d, context.limit),
+            private_reason: None,
         });
     }
 }
@@ -708,6 +817,102 @@ fn reader_stats(
         .collect()
 }
 
+/// The readings of one page that can be aligned, with who gave them.
+struct Gathered<'a> {
+    /// One reading per call that gave usable text: the whole page for a page
+    /// call, the block's words for a block call.
+    readings: Vec<Reading>,
+    /// The reader of each reading.
+    names: Vec<&'a str>,
+    /// The layout block of each reading (`None` for a page reading).
+    blocks: Vec<Option<usize>>,
+    /// The readers of readings that were set aside, one entry each, for the
+    /// per-reader counts: a failed call is counted as failed, these as
+    /// discarded.
+    dropped: Vec<&'a str>,
+}
+
+/// Turn the outcomes of a page's reader calls into readings, setting aside
+/// (and listing in `summary.discarded`) each call that failed, named a block
+/// the page lacks, or gave a reading that is unusable. One bad reading costs
+/// only itself: not the other readings of the page, and not the page.
+fn gather_readings<'a>(
+    outcomes: &'a [ReadOutcome],
+    word_count: usize,
+    spans: &[Range<usize>],
+    block_count: usize,
+    summary: &mut PageSummary,
+) -> Gathered<'a> {
+    let mut gathered = Gathered {
+        readings: Vec::new(),
+        names: Vec::new(),
+        blocks: Vec::new(),
+        dropped: Vec::new(),
+    };
+    for outcome in outcomes {
+        let mut discard = |reason: String, private: Option<String>| {
+            summary.discarded.push(DiscardedReading {
+                reader: outcome.reader.clone(),
+                block: outcome.block,
+                reason,
+                private_reason: private,
+            });
+        };
+        let text = match &outcome.result {
+            Ok(text) => text,
+            Err(e) => {
+                discard(
+                    format!("failed: {e}"),
+                    Some(format!("failed: {}", e.reveal())),
+                );
+                continue;
+            }
+        };
+        let (label, span) = match outcome.block {
+            None => (outcome.reader.clone(), Some(0..word_count)),
+            Some(b) => (
+                format!("{}#block{b}", outcome.reader),
+                spans.get(b).cloned().filter(|s| !s.is_empty()),
+            ),
+        };
+        let Some(span) = span else {
+            discard(
+                format!(
+                    "block {} has no words on this page ({block_count} blocks)",
+                    outcome.block.unwrap_or_default(),
+                ),
+                None,
+            );
+            continue;
+        };
+        let cleaned = match sanitise(text) {
+            Ok(cleaned) => cleaned,
+            Err(e) => {
+                discard(format!("unusable reading: {e}"), None);
+                gathered.dropped.push(&outcome.reader);
+                continue;
+            }
+        };
+        let reading = Reading::new(label, &cleaned, span);
+        if !correct::fits(reading.span().len(), reading.words().len()) {
+            discard(
+                format!(
+                    "too large to align ({} words against {} of Vision's)",
+                    reading.words().len(),
+                    reading.span().len()
+                ),
+                None,
+            );
+            gathered.dropped.push(&outcome.reader);
+            continue;
+        }
+        gathered.readings.push(reading);
+        gathered.names.push(&outcome.reader);
+        gathered.blocks.push(outcome.block);
+    }
+    gathered
+}
+
 /// Everything between Vision and the PDF writer for one page: layout, words
 /// in layout order, one reading per successful outcome (sanitised), the
 /// correction, the decisions, and the PDF lines.
@@ -737,56 +942,24 @@ pub fn prepare_page(
         ..PageSummary::default()
     };
 
-    // One reading per call that gave text: the whole page for a page call,
-    // the block's words for a block call.
-    let mut readings = Vec::new();
-    let mut names: Vec<&str> = Vec::new();
-    let mut blocks: Vec<Option<usize>> = Vec::new();
-    for outcome in outcomes {
-        let discard = |summary: &mut PageSummary, reason: String| {
-            summary.discarded.push(DiscardedReading {
-                reader: outcome.reader.clone(),
-                block: outcome.block,
-                reason,
-            });
-        };
-        let text = match &outcome.result {
-            Ok(text) => text,
-            Err(e) => {
-                discard(&mut summary, format!("failed: {e}"));
-                continue;
-            }
-        };
-        let (label, span) = match outcome.block {
-            None => (outcome.reader.clone(), Some(0..words.len())),
-            Some(b) => (
-                format!("{}#block{b}", outcome.reader),
-                spans.get(b).cloned().filter(|s| !s.is_empty()),
-            ),
-        };
-        match span {
-            Some(span) => {
-                readings.push(Reading::new(label, &sanitise(text), span));
-                names.push(&outcome.reader);
-                blocks.push(outcome.block);
-            }
-            None => discard(
-                &mut summary,
-                format!(
-                    "block {} has no words on this page ({} blocks)",
-                    outcome.block.unwrap_or_default(),
-                    layout.blocks.len()
-                ),
-            ),
-        }
-    }
+    let Gathered {
+        readings,
+        names,
+        blocks,
+        mut dropped,
+    } = gather_readings(
+        outcomes,
+        words.len(),
+        &spans,
+        layout.blocks.len(),
+        &mut summary,
+    );
 
     let mut final_text: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
-    let mut dropped: Vec<&str> = Vec::new();
     if !readings.is_empty() {
         match correct::correct(&words, &readings, &options.params) {
             Ok(outcome) => {
-                dropped = outcome.discarded.iter().map(|d| names[d.reading]).collect();
+                dropped.extend(outcome.discarded.iter().map(|d| names[d.reading]));
                 apply_outcome(
                     &outcome,
                     &Context {
@@ -818,7 +991,11 @@ pub fn prepare_page(
     PreparedPage {
         lines,
         summary,
-        readings: outcomes.to_vec(),
+        readings: if options.keep_readings {
+            outcomes.to_vec()
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -927,7 +1104,7 @@ fn queue_blocks<'a, B: AsRef<[u8]>>(
                         page,
                         reader,
                         outcome: ReadOutcome {
-                            reader: readers[reader].name().to_owned(),
+                            reader: pool::safe_name(readers[reader].as_ref(), reader),
                             block: Some(block),
                             started: run.t0.elapsed(),
                             elapsed: Duration::ZERO,
@@ -970,10 +1147,10 @@ where
 {
     let infos = ReaderInfo::of(readers);
     let page_readers: Vec<usize> = (0..readers.len())
-        .filter(|&r| readers[r].scope() == Scope::Page)
+        .filter(|&r| infos[r].scope == Scope::Page)
         .collect();
     let block_readers: Vec<usize> = (0..readers.len())
-        .filter(|&r| readers[r].scope() == Scope::Block)
+        .filter(|&r| infos[r].scope == Scope::Block)
         .collect();
     let t0 = Instant::now();
     let queue = Queue::new();
@@ -1104,6 +1281,39 @@ where
     }
     let sink = writer.finish().map_err(whole)?;
     Ok((sink, reports))
+}
+
+/// Words of one page that did not reach the PDF's text layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Omission {
+    /// The page, from 0.
+    pub page: usize,
+    /// Vision's words minus the words the writer wrote: every word that is
+    /// missing, whether a line was never built (no usable geometry) or the
+    /// writer refused it.
+    pub words: usize,
+    /// Lines the writer refused ([`PageReport::lines_skipped`]).
+    pub lines_skipped: usize,
+}
+
+/// The pages that lost words between Vision and the PDF's text layer, given
+/// the pages as prepared and what the writer reported for each. A page with
+/// nothing missing is not listed.
+#[must_use]
+pub fn omissions(pages: &[PreparedPage], reports: &[PageReport]) -> Vec<Omission> {
+    pages
+        .iter()
+        .zip(reports)
+        .enumerate()
+        .filter_map(|(page, (prepared, report))| {
+            let words = prepared.summary.words.saturating_sub(report.words_written);
+            (words > 0 || report.lines_skipped > 0).then_some(Omission {
+                page,
+                words,
+                lines_skipped: report.lines_skipped,
+            })
+        })
+        .collect()
 }
 
 /// The lines, words and page sizes a PDF should report, in the JSON format of

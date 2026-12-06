@@ -10,7 +10,9 @@
 //! is in [`layout`]. The language-model readers that transcribe a page image
 //! blind, whole pages or cropped blocks, are in [`reader`]; the `ImageIO` wrapper
 //! that decodes a page and cuts the crops is in [`imageio`]. The end-to-end run from page JPEGs to a corrected
-//! searchable PDF, and the `scand process` command, are in [`pipeline`].
+//! searchable PDF, and the `scand process` command, are in [`pipeline`]. How
+//! output files are staged and published without replacing anything is in
+//! [`publish`].
 
 pub mod correct;
 pub mod esci2;
@@ -18,6 +20,7 @@ pub mod imageio;
 pub mod layout;
 pub mod pdf;
 pub mod pipeline;
+pub mod publish;
 pub mod reader;
 pub mod trigger;
 pub mod vision;

@@ -601,13 +601,64 @@ fn correct_guardrail_threshold_is_strictly_greater_than() {
     let r = [Reading::new("r", four, 0..10)];
     let loose = Params {
         max_change_fraction: 1.0,
+        ..Params::default()
     };
     none(&correct(&vw, &r, &loose).unwrap().discarded);
     let r = [Reading::new("r", three, 0..10)];
     let strict = Params {
         max_change_fraction: 0.2,
+        ..Params::default()
     };
     assert_eq!(correct(&vw, &r, &strict).unwrap().discarded.len(), 1);
+}
+
+#[test]
+fn b2_a_short_span_is_discarded_only_when_more_than_min_changed_words_differ() {
+    // One fix in a three-word span is 33 %, over the 30 % limit, but it is
+    // one word: a short heading must not lose a good correction to the
+    // percentage.
+    let o = page("Complete Template B-l", &["Complete Template B-1"]);
+    none(&o.discarded);
+    assert_eq!(changed(&o).len(), 1);
+    // Two words differing: still within the default of 2.
+    let o = page("Complete Template B-l", &["Complete Templatc B-1"]);
+    none(&o.discarded);
+
+    // Three of eight words (37 %) is both over the fraction and over the
+    // count: discarded.
+    let vision = "a1 b2 c3 d4 e5 f6 g7 h8";
+    let o = page(vision, &["a1 b2 c3 d4 e5 ZZ1 ZZ2 ZZ3"]);
+    assert_eq!(o.discarded.len(), 1);
+    assert_eq!((o.discarded[0].differing, o.discarded[0].total), (3, 8));
+
+    // Three of twenty (15 %) is over the count but not the fraction: kept.
+    let long: Vec<String> = (0..20).map(|i| format!("w{i}x")).collect();
+    let vision = long.join(" ");
+    let mut read = long.clone();
+    read[3] = "QQ1".into();
+    read[8] = "QQ2".into();
+    read[15] = "QQ3".into();
+    none(&page(&vision, &[&read.join(" ")]).discarded);
+}
+
+#[test]
+fn b2_min_changed_words_is_a_parameter_and_zero_restores_the_pure_fraction() {
+    let vw = words("Complete Template B-l");
+    let r = [Reading::new("r", "Complete Template B-1", 0..3)];
+    let pure = Params {
+        min_changed_words: 0,
+        ..Params::default()
+    };
+    assert_eq!(correct(&vw, &r, &pure).unwrap().discarded.len(), 1);
+    assert_eq!(Params::default().min_changed_words, 2);
+}
+
+#[test]
+fn b2_a_reading_with_no_words_is_discarded_however_short_the_span() {
+    let vw = words("Hello world");
+    let r = [Reading::new("r", "  ", 0..2)];
+    let o = correct(&vw, &r, &Params::default()).unwrap();
+    assert_eq!(o.discarded.len(), 1);
 }
 
 #[test]
@@ -636,6 +687,7 @@ fn correct_rejects_bad_thresholds_and_spans() {
     for bad in [f64::NAN, -0.1, 1.5, f64::INFINITY] {
         let p = Params {
             max_change_fraction: bad,
+            ..Params::default()
         };
         assert_eq!(correct(&vw, &r, &p), Err(CorrectError::BadThreshold));
     }

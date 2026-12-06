@@ -47,7 +47,8 @@ slightly rotated line).
 
 ```sh
 scand process --out FILE.pdf [--reader SPEC]... [--workers N] [--dpi N] \
-    [--expected FILE.json] [--dump-readings DIR] PAGE.jpg...
+    [--expected FILE.json] [--dump-readings DIR] [--reader-timeout SECS] \
+    [--allow-remote-readers] [--show-text] [--strict] PAGE.jpg...
 ```
 
 Runs the whole OCR pipeline on scanner JPEGs and writes one searchable PDF
@@ -65,13 +66,91 @@ readings and why, the crops cut, and per reader the scope, calls made, calls
 failed, readings the guardrail dropped, and wall time. Details are in the module
 docs of `src/pipeline.rs`.
 
+The guardrail drops a reading only if it differs from Vision's words in more
+than 30 % of them **and** in more than 2 words, so one good fix in a short
+heading survives. Lines that are stacked in one row (each overlapping the one
+before by more than half of the narrower line) are read top first, whatever
+their left edges.
+
+### Privacy
+
+The scans are private mail, so the program's own messages hold none of their
+text. The summaries and error messages hold counts, word and block indices,
+reader names, timings, HTTP status codes and classified error kinds, and not
+the words that were replaced or disputed, a reader's error body, or a CLI
+diagnostic. `--show-text` adds them (replaced and disputed words, raw reader
+diagnostics, the word and line of a Vision error) for debugging. Raw readings
+are held in memory only with `--dump-readings`.
+
+### What is written, and where
+
+Nothing is replaced, ever. Before any OCR or upload the command reads every
+page image and checks it (a JPEG without its end-of-image marker is a cut-off
+transfer and is refused; `--dpi` must be 50 to 2400), resolves `--out`,
+`--expected`, `--dump-readings` and the inputs to real files and refuses any
+two that are the same file (by relative path, `..`, symlink or hard link),
+refuses an `--out` or `--expected` that exists, and proves that each destination
+directory is writable.
+
+- The PDF and the `--expected` JSON are first written to a new, uniquely named,
+  owner-only (mode 0600) file in the destination directory, `.NAME.PID-...part`,
+  which is removed on every failure path and never touches a file the run did
+  not create.
+- The JSON is published first and the PDF last: publishing the PDF is the point
+  of success, and a failed run leaves neither. Publishing is an atomic rename
+  that fails if the name exists (`renamex_np` with `RENAME_EXCL`; a hard link
+  where the volume cannot do that). The library function
+  `scand::publish::Staging::publish_numbered` tries `NAME (2).pdf`,
+  `NAME (3).pdf` for a caller (the daemon) that must not fail on a name clash;
+  the command does not use it.
+- `--dump-readings DIR` needs a directory that does not exist or is empty, and
+  makes it owner-only (0700). Each reading is an owner-only file
+  `page-N-rK-READER.txt` (a block reading `page-N-rK-READER-block-B.txt`), where
+  `N` is the page and `K` the reader's position, so two readers whose names
+  differ only in characters that a file name cannot hold do not collide.
+- Words that Vision found and the PDF's text layer lacks (a line with no usable
+  geometry, a word with no width) are counted per page and reported, and the
+  PDF is still published. `--strict` makes any such word an error: nothing is
+  published and the exit status is 1.
+
+Exit status: 0 on success, 1 on a failed run, 2 on a usage error.
+
 Readers (`SPEC`):
 
 - `claude:<model>` (for example `claude:haiku`): one Claude Code CLI process per
   call, in the stripped-down setup from DESIGN.md. The program is `claude`, or
-  `$SCAND_CLAUDE_BIN`.
+  `$SCAND_CLAUDE_BIN`. The process runs in its own process group; on a
+  timeout, a failure or an early return the whole group is killed and the child
+  reaped, so no grandchild survives. Its output is capped at 32 MiB a line and
+  64 MiB a call, and its stderr is drained to the end, keeping the last 4 KiB.
 - `lmstudio:<model>`: an OpenAI-compatible server at `http://127.0.0.1:1234/v1`.
-- `openai:<base-url>#<model>`: the same at another plain-HTTP base URL.
+- `openai:<base-url>#<model>`: the same at another plain-HTTP base URL. The
+  spec is split at the first `#`, so a model id may hold more of them. The URL
+  must be `http://HOST[:PORT][/PATH]` with a host name, IPv4 or bracketed IPv6
+  address, a port from 1 to 65535, and no user name, password, query, fragment,
+  percent escape or `.`/`..` segment; the path is extended by segments
+  (`/chat/completions`), never by string joining. Redirects are never followed.
+  A host other than this machine (`localhost`, `127.0.0.0/8`, `::1`) is refused
+  unless `--allow-remote-readers` is given, because the page image goes to it.
+- The same reader may not be listed twice, however it is spelled:
+  `lmstudio:X`, `openai:http://127.0.0.1:1234/v1#X` and
+  `openai:http://localhost:1234/v1/#X` are one reader, and one reader's answer
+  would otherwise count as two agreeing votes. The scope prefix is not part of
+  the identity.
+- An OpenAI-compatible reply is accepted only if its `finish_reason` is `stop`
+  (or absent), its content is a string or an array of text parts, it is valid
+  UTF-8, and it is under 16 MiB. An error status is reported before its body is
+  read, and only a 500-byte excerpt of the body is kept.
+
+A reading is cleaned before alignment, removing only markup that the OCR models
+emit and nothing that could be printed: Markdown images, the HTML tags `img`,
+`table`, `thead`, `tbody`, `tr`, `td`, `th`, `br`, `p`, `div`, `span`, `b`, `i`,
+`u`, `sup`, `sub` (a table keeps one row to a line), code fence lines, and
+paired `**bold**` / `__bold__` wrappers. `<account number>`, a leading `#`,
+`-`, `*` or `+`, single `*` and `_`, and `***-**-1234` stay. The cleaning is
+idempotent and linear in the reading, and a reading over 1 MiB is a failed
+call. A reading that is too large for the aligner (16 million table cells) is
+dropped alone, with a reason in the summary.
 
 Scope: a reader reads either whole pages (`page`) or one cropped image per
 layout block (`block`). A model id that contains `paddleocr` reads blocks (the
@@ -88,12 +167,12 @@ as lossless PNG. Each page is decoded once (ImageIO), and every block of it is
 cut from that one decode. A block with no words is not cut or read. A block that
 cannot be cut, or a failed block call, costs only that block's reading.
 
-Each call has a 120 s timeout. `--workers` (default 8) bounds reader calls in
-flight, page and block calls together. `--dpi` (default 300) is the scan
-resolution. `--expected` also writes the JSON for `tools/pdf-text-check.swift`;
-`--dump-readings` writes each reader's raw text per page into a directory (a
-block reading goes to `page-N-READER-block-K.txt`). The page image or a crop of
-it goes to each configured reader and nowhere else.
+Each call has a timeout, 120 s unless `--reader-timeout SECS` (5 to 1800) says
+otherwise; it covers a whole `claude` call and a whole HTTP request, both
+backends. `--workers` (default 8) bounds reader calls in flight, page and block
+calls together. `--dpi` (default 300) is the scan resolution. `--expected` also
+writes the JSON for `tools/pdf-text-check.swift`. The page image or a crop of it
+goes to each configured reader and nowhere else.
 
 ## Development gate
 

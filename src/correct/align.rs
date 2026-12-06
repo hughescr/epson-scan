@@ -36,6 +36,25 @@ const MAX_REGROUP: usize = 3;
 /// 9 bytes a cell), so hostile or buggy input cannot exhaust memory.
 const MAX_CELLS: usize = 16_000_000;
 
+/// The cells of the cost table for `vision_words` by `reading_words` words,
+/// or `None` if that is over the limit.
+fn table_cells(vision_words: usize, reading_words: usize) -> Option<usize> {
+    vision_words
+        .checked_add(1)
+        .and_then(|a| reading_words.checked_add(1).and_then(|b| a.checked_mul(b)))
+        .filter(|&c| c <= MAX_CELLS)
+}
+
+/// Whether [`Aligner::align`] accepts a Vision span of `vision_words` words
+/// against a reading of `reading_words` words, or refuses it as too large.
+/// A caller can use this to set aside one reading that is too large before
+/// [`correct`](crate::correct::correct), which fails as a whole for any
+/// reading that is.
+#[must_use]
+pub fn fits(vision_words: usize, reading_words: usize) -> bool {
+    table_cells(vision_words, reading_words).is_some()
+}
+
 /// One step of an alignment. Indices are positions in the Vision span and in
 /// the reading's words, both counted from 0.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,13 +222,9 @@ impl Aligner {
         reading: &[B],
     ) -> Result<&[Op], CorrectError> {
         let (nv, nh) = (vision.len(), reading.len());
-        let cells = nv
-            .checked_add(1)
-            .and_then(|a| nh.checked_add(1).and_then(|b| a.checked_mul(b)))
-            .filter(|&c| c <= MAX_CELLS)
-            .ok_or(CorrectError::TooLarge {
-                cells: nv.saturating_add(1).saturating_mul(nh.saturating_add(1)),
-            })?;
+        let cells = table_cells(nv, nh).ok_or(CorrectError::TooLarge {
+            cells: nv.saturating_add(1).saturating_mul(nh.saturating_add(1)),
+        })?;
         self.vision.fill(vision);
         self.reading.fill(reading);
         self.fill_table(nv, nh, cells);

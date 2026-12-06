@@ -150,6 +150,61 @@ fn layout_three_column_row() {
 }
 
 #[test]
+fn b1_stacked_lines_in_one_row_are_listed_top_first_whatever_their_left_edges() {
+    // Index 0 is the lower line and starts further left (90 against 100);
+    // they share 190 of the narrower's 200 px, and 12 of 20 px of height, so
+    // they sit on one row and are stacked, not side by side.
+    let lines = [
+        Rect::new(90.0, 108.0, 300.0, 20.0),
+        Rect::new(100.0, 100.0, 200.0, 20.0),
+    ];
+    let layout = run(&lines);
+    assert_eq!(block_lines(&layout), vec![vec![1, 0]]);
+    assert_eq!(layout.order, vec![1, 0]);
+}
+
+#[test]
+fn b1_a_column_of_three_stacked_lines_is_read_top_to_bottom() {
+    let lines = [
+        Rect::new(80.0, 114.0, 300.0, 20.0),
+        Rect::new(100.0, 100.0, 260.0, 20.0),
+        Rect::new(90.0, 107.0, 280.0, 20.0),
+    ];
+    let layout = run(&lines);
+    assert_eq!(layout.order, vec![1, 2, 0]);
+}
+
+#[test]
+fn b1_lines_side_by_side_stay_left_to_right_even_when_the_right_one_is_higher() {
+    // Same row, no horizontal overlap: not stacked.
+    let lines = [
+        Rect::new(100.0, 108.0, 100.0, 20.0),
+        Rect::new(220.0, 100.0, 100.0, 20.0),
+    ];
+    let layout = run(&lines);
+    assert_eq!(layout.order, vec![0, 1]);
+}
+
+#[test]
+fn b1_an_overlap_of_exactly_half_the_narrower_is_not_stacked() {
+    // The narrower line (100 px) overlaps the other by 50 px: not more than
+    // half, so the order is by left edge.
+    let lines = [
+        Rect::new(100.0, 108.0, 150.0, 20.0),
+        Rect::new(200.0, 100.0, 100.0, 20.0),
+    ];
+    let layout = run(&lines);
+    assert_eq!(layout.order, vec![0, 1]);
+    // A pixel more is stacked, and the higher line comes first.
+    let lines = [
+        Rect::new(100.0, 108.0, 151.0, 20.0),
+        Rect::new(200.0, 100.0, 100.0, 20.0),
+    ];
+    let layout = run(&lines);
+    assert_eq!(layout.order, vec![1, 0]);
+}
+
+#[test]
 fn layout_right_aligned_block_with_ragged_left_edge() {
     let widths = [300.0, 120.0, 250.0, 40.0, 200.0];
     let mut lines: Vec<Rect> = widths

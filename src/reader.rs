@@ -36,6 +36,21 @@
 //! | `openai:<base-url>#<model>` | [`openai::OpenAiReader`]: `POST <base-url>/chat/completions`, plain HTTP only |
 //! | `lmstudio:<model>` | the same, at `http://127.0.0.1:1234/v1` |
 //!
+//! The spec is parsed ([`parse_spec`]) into a [`ReaderSpec`] before anything
+//! connects: for `openai:` the text is split at the **first** `#` (the model
+//! may contain more), the model may not be empty, and the base URL goes
+//! through [`endpoint::Endpoint::parse`], which refuses user information,
+//! queries, fragments, `..` segments, bad hosts and ports, and anything but
+//! `http`. A host that is not this machine (`localhost`, `127.0.0.0/8`,
+//! `[::1]`) is refused unless [`SpecOptions::allow_remote`] is set
+//! (`--allow-remote-readers`), because the page image would leave the Mac.
+//! The HTTP client follows no redirects.
+//!
+//! Two specs for the same reader ([`ReaderSpec::identity`]: same backend,
+//! endpoint and model, with `lmstudio:X` equal to
+//! `openai:http://127.0.0.1:1234/v1#X` and `localhost` equal to `127.0.0.1`)
+//! would cast two votes from one voice, so [`distinct`] rejects the list.
+//!
 //! Whatever a reader returns is cleaned by [`sanitise::sanitise`] before it is
 //! aligned to Vision's words; the readers return the model's text as it came.
 //!
@@ -44,9 +59,14 @@
 //! The page image (for a `block` reader, crops of the page's blocks, which
 //! together cover all of its text) goes to the model behind each configured
 //! reader and nowhere else. The HTTP client does not use proxy environment variables, so
-//! a local server stays local.
+//! a local server stays local. Errors are safe to print by default: the
+//! [`Display`](fmt::Display) of a [`ReadError`] names only its kind and
+//! non-private facts (a status code, a timeout); the model's text, an error
+//! body, a CLI diagnostic and the like are in [`ReadError::reveal`], which
+//! callers print only when the user asked for text.
 
 pub mod claude;
+pub mod endpoint;
 pub mod openai;
 pub mod sanitise;
 
@@ -55,9 +75,17 @@ use std::ffi::OsString;
 use std::fmt;
 use std::time::Duration;
 
+use endpoint::{Endpoint, EndpointError};
+
 /// How long one call may take before it is abandoned. Default for both
 /// readers.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The shortest per-call timeout `--reader-timeout` accepts, in seconds.
+pub const MIN_TIMEOUT_SECS: u64 = 5;
+
+/// The longest per-call timeout `--reader-timeout` accepts, in seconds.
+pub const MAX_TIMEOUT_SECS: u64 = 1800;
 
 /// The environment variable that names the `claude` program.
 pub const CLAUDE_BIN_VAR: &str = "SCAND_CLAUDE_BIN";
@@ -148,6 +176,13 @@ pub trait Reader: Send + Sync {
         Scope::Page
     }
 
+    /// What makes this reader the same voice as another: two readers with
+    /// equal identities are one reader listed twice. The default is the
+    /// [`name`](Self::name).
+    fn identity(&self) -> String {
+        self.name().to_owned()
+    }
+
     /// Transcribe the image (`media_type` is its MIME type, such as
     /// `image/jpeg`) into plain text.
     ///
@@ -183,20 +218,62 @@ pub enum ReadError {
     /// The image for the call could not be made (a block crop that could not
     /// be cut); no call was sent.
     Image(String),
+    /// The server stopped before the model finished (`finish_reason` other
+    /// than `stop`, such as `length`): the text is cut off, so none of it is
+    /// used.
+    Truncated(String),
+    /// The reply is larger than the reader accepts, in bytes.
+    TooLarge(u64),
 }
 
+/// Safe to print anywhere: the kind of failure and facts that are not
+/// document text (a status code, a limit, a timeout). The raw detail, which
+/// can hold the model's text, an error body or a CLI diagnostic, is in
+/// [`ReadError::reveal`].
 impl fmt::Display for ReadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Image(m) => write!(f, "no image to send: {m}"),
-            Self::Spawn(m) => write!(f, "cannot start the command: {m}"),
+            Self::Image(_) => f.write_str("no image to send (a block crop could not be made)"),
+            Self::Spawn(_) => f.write_str("cannot start the command"),
             Self::Timeout(d) => write!(f, "timed out after {:.0} s", d.as_secs_f64()),
-            Self::Protocol(m) => write!(f, "{m}"),
-            Self::Http { status, body } => write!(f, "HTTP status {status}: {body}"),
-            Self::Transport(m) => write!(f, "connection failed: {m}"),
-            Self::Malformed(m) => write!(f, "malformed reply: {m}"),
+            Self::Protocol(_) => f.write_str("the command gave no usable answer"),
+            Self::Http { status, .. } => write!(f, "HTTP status {status}"),
+            Self::Transport(_) => f.write_str("connection failed"),
+            Self::Malformed(_) => f.write_str("malformed reply"),
             Self::Panicked => f.write_str("the reader panicked"),
+            Self::Truncated(_) => f.write_str("the reply was cut off before the model finished"),
+            Self::TooLarge(limit) => write!(f, "the reply is larger than {limit} bytes"),
         }
+    }
+}
+
+/// The text-revealing form of a [`ReadError`]: its kind and its raw detail.
+/// Print it only when the user asked to see document text.
+#[derive(Debug, Clone, Copy)]
+pub struct Revealed<'a>(&'a ReadError);
+
+impl fmt::Display for Revealed<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            ReadError::Image(m) => write!(f, "no image to send: {m}"),
+            ReadError::Spawn(m) => write!(f, "cannot start the command: {m}"),
+            ReadError::Protocol(m) => write!(f, "{m}"),
+            ReadError::Http { status, body } => write!(f, "HTTP status {status}: {body}"),
+            ReadError::Transport(m) => write!(f, "connection failed: {m}"),
+            ReadError::Malformed(m) => write!(f, "malformed reply: {m}"),
+            ReadError::Truncated(reason) => write!(f, "the reply was cut off ({reason})"),
+            ReadError::Timeout(_) | ReadError::Panicked | ReadError::TooLarge(_) => {
+                write!(f, "{}", self.0)
+            }
+        }
+    }
+}
+
+impl ReadError {
+    /// This error with its raw detail (see [`Revealed`]).
+    #[must_use]
+    pub fn reveal(&self) -> Revealed<'_> {
+        Revealed(self)
     }
 }
 
@@ -211,6 +288,15 @@ pub enum SpecError {
     MissingModel(String),
     /// An `openai:` base URL that is not plain `http://`.
     NotHttp(String),
+    /// An `openai:` base URL that breaks the URL rules of
+    /// [`endpoint::Endpoint::parse`].
+    BadUrl(EndpointError),
+    /// An `openai:` base URL whose host is not this machine, and remote
+    /// readers were not allowed. Holds the host.
+    Remote(String),
+    /// Two readers are the same reader ([`ReaderSpec::identity`]); holds the
+    /// two labels.
+    Duplicate(String, String),
 }
 
 impl fmt::Display for SpecError {
@@ -220,16 +306,150 @@ impl fmt::Display for SpecError {
                 f,
                 "unknown reader {spec:?} (use claude:<model>, openai:<base-url>#<model> or lmstudio:<model>)"
             ),
-            Self::MissingModel(spec) => write!(f, "reader {spec:?} names no model"),
-            Self::NotHttp(spec) => write!(
+            Self::MissingModel(_) => write!(f, "the reader names no model"),
+            Self::NotHttp(_) => write!(
                 f,
-                "reader {spec:?}: only plain http:// base URLs are supported (a local server)"
+                "only plain http:// base URLs are supported (a local server)"
+            ),
+            Self::BadUrl(e) => write!(f, "{e}"),
+            Self::Remote(host) => write!(
+                f,
+                "host {host:?} is not this machine, so page images would leave the Mac; \
+                 add --allow-remote-readers to send them there"
+            ),
+            Self::Duplicate(first, second) => write!(
+                f,
+                "{second} is the same reader as {first}: listing it twice would count one reader's answer as two votes"
             ),
         }
     }
 }
 
 impl Error for SpecError {}
+
+/// How a reader spec is turned into a reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpecOptions {
+    /// The deadline of one call (both backends).
+    pub timeout: Duration,
+    /// Whether an `openai:` host other than this machine is allowed.
+    pub allow_remote: bool,
+}
+
+impl Default for SpecOptions {
+    fn default() -> Self {
+        Self {
+            timeout: DEFAULT_TIMEOUT,
+            allow_remote: false,
+        }
+    }
+}
+
+/// Which model service a spec names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Backend {
+    /// The Claude Code CLI with this model.
+    Claude {
+        /// The model id.
+        model: String,
+    },
+    /// An OpenAI-compatible server.
+    OpenAi {
+        /// Where it is.
+        endpoint: Endpoint,
+        /// The model id sent in the request.
+        model: String,
+        /// How the spec was written: `lmstudio` for `lmstudio:<model>`,
+        /// `openai` otherwise. The report label follows it.
+        written_as: Written,
+    },
+}
+
+/// How an OpenAI-compatible spec was written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Written {
+    /// `lmstudio:<model>`.
+    LmStudio,
+    /// `openai:<base-url>#<model>`.
+    OpenAi,
+}
+
+/// A reader spec, parsed and checked, not yet built.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReaderSpec {
+    /// The service and model.
+    pub backend: Backend,
+    /// What one call reads.
+    pub scope: Scope,
+    /// The deadline of one call.
+    pub timeout: Duration,
+}
+
+impl ReaderSpec {
+    /// The label used in reports: `claude:<model>`, `lmstudio:<model>`, or
+    /// `openai:<base-url>#<model>`.
+    #[must_use]
+    pub fn label(&self) -> String {
+        match &self.backend {
+            Backend::Claude { model } => format!("claude:{model}"),
+            Backend::OpenAi {
+                model,
+                written_as: Written::LmStudio,
+                ..
+            } => format!("lmstudio:{model}"),
+            Backend::OpenAi {
+                endpoint, model, ..
+            } => format!("openai:{endpoint}#{model}"),
+        }
+    }
+
+    /// What makes two specs the same reader: the backend, the server (host,
+    /// port and path, with `localhost` equal to `127.0.0.1` and no port equal
+    /// to port 80) and the model. `lmstudio:X` equals
+    /// `openai:http://127.0.0.1:1234/v1#X`. Scope and timeout do not count.
+    #[must_use]
+    pub fn identity(&self) -> String {
+        match &self.backend {
+            Backend::Claude { model } => format!("claude:{model}"),
+            Backend::OpenAi {
+                endpoint, model, ..
+            } => format!("openai:{}#{model}", endpoint.identity()),
+        }
+    }
+
+    /// The reader this spec describes. The Claude program is `claude`, or
+    /// `$SCAND_CLAUDE_BIN`.
+    #[must_use]
+    pub fn build(&self) -> Box<dyn Reader> {
+        match &self.backend {
+            Backend::Claude { model } => {
+                let program = program_from_env(std::env::var_os(CLAUDE_BIN_VAR));
+                Box::new(
+                    claude::ClaudeReader::new(model.clone(), program)
+                        .with_scope(self.scope)
+                        .with_timeout(self.timeout),
+                )
+            }
+            Backend::OpenAi {
+                endpoint, model, ..
+            } => Box::new(
+                openai::OpenAiReader::new(endpoint.clone(), model.clone())
+                    .with_name(self.label())
+                    .with_scope(self.scope)
+                    .with_timeout(self.timeout),
+            ),
+        }
+    }
+}
+
+/// The endpoint `lmstudio:<model>` talks to ([`LMSTUDIO_BASE_URL`]).
+fn lmstudio_endpoint() -> Endpoint {
+    Endpoint {
+        host: "127.0.0.1".to_owned(),
+        port: Some(1234),
+        segments: vec!["v1".to_owned()],
+    }
+}
 
 /// Build a reader from its spec (see the module docs).
 ///
@@ -238,9 +458,30 @@ impl Error for SpecError {}
 /// not change.
 ///
 /// # Errors
-/// [`SpecError`] for an unknown kind, a missing model, or a base URL that is
-/// not plain `http://`.
+/// [`SpecError`] for an unknown kind, a missing model, a base URL that is not
+/// acceptable, or a host that is not this machine.
 pub fn from_spec(spec: &str) -> Result<Box<dyn Reader>, SpecError> {
+    from_spec_with(spec, &SpecOptions::default())
+}
+
+/// [`from_spec`] with other [`SpecOptions`].
+///
+/// # Errors
+/// As [`parse_spec`].
+pub fn from_spec_with(spec: &str, options: &SpecOptions) -> Result<Box<dyn Reader>, SpecError> {
+    parse_spec(spec, options).map(|s| s.build())
+}
+
+/// Parse and check a spec without building the reader or connecting to
+/// anything. See the module docs for the rules.
+///
+/// # Errors
+/// [`SpecError::Unknown`] for an unknown kind or scope prefix,
+/// [`SpecError::MissingModel`], [`SpecError::NotHttp`] and
+/// [`SpecError::BadUrl`] for an `openai:` base URL the rules refuse, and
+/// [`SpecError::Remote`] for a host other than this machine unless
+/// [`SpecOptions::allow_remote`].
+pub fn parse_spec(spec: &str, options: &SpecOptions) -> Result<ReaderSpec, SpecError> {
     let (explicit, plain) = Scope::split_prefix(spec);
     let model_of = |rest: &str| {
         if rest.is_empty() {
@@ -249,36 +490,68 @@ pub fn from_spec(spec: &str) -> Result<Box<dyn Reader>, SpecError> {
             Ok(rest.to_owned())
         }
     };
-    if let Some(model) = plain.strip_prefix("claude:") {
-        let program = program_from_env(std::env::var_os(CLAUDE_BIN_VAR));
-        let reader = claude::ClaudeReader::new(model_of(model)?, program);
-        Ok(Box::new(match explicit {
-            Some(scope) => reader.with_scope(scope),
-            None => reader,
-        }))
+    let (backend, model) = if let Some(model) = plain.strip_prefix("claude:") {
+        let model = model_of(model)?;
+        (
+            Backend::Claude {
+                model: model.clone(),
+            },
+            model,
+        )
     } else if let Some(model) = plain.strip_prefix("lmstudio:") {
         let model = model_of(model)?;
-        let label = format!("lmstudio:{model}");
-        let reader = openai::OpenAiReader::new(LMSTUDIO_BASE_URL, model).with_name(label);
-        Ok(Box::new(match explicit {
-            Some(scope) => reader.with_scope(scope),
-            None => reader,
-        }))
+        (
+            Backend::OpenAi {
+                endpoint: lmstudio_endpoint(),
+                model: model.clone(),
+                written_as: Written::LmStudio,
+            },
+            model,
+        )
     } else if let Some(rest) = plain.strip_prefix("openai:") {
+        // The first `#` ends the base URL; a model id may hold more of them.
         let (base, model) = rest
-            .rsplit_once('#')
+            .split_once('#')
             .ok_or_else(|| SpecError::MissingModel(spec.to_owned()))?;
-        if !base.starts_with("http://") || base.len() == "http://".len() {
-            return Err(SpecError::NotHttp(spec.to_owned()));
+        let model = model_of(model)?;
+        let endpoint = Endpoint::parse(base).map_err(|e| match e {
+            EndpointError::NotHttp => SpecError::NotHttp(spec.to_owned()),
+            bad @ EndpointError::Bad(_) => SpecError::BadUrl(bad),
+        })?;
+        if !endpoint.is_loopback() && !options.allow_remote {
+            return Err(SpecError::Remote(endpoint.host));
         }
-        let reader = openai::OpenAiReader::new(base, model_of(model)?);
-        Ok(Box::new(match explicit {
-            Some(scope) => reader.with_scope(scope),
-            None => reader,
-        }))
+        (
+            Backend::OpenAi {
+                endpoint,
+                model: model.clone(),
+                written_as: Written::OpenAi,
+            },
+            model,
+        )
     } else {
-        Err(SpecError::Unknown(spec.to_owned()))
+        return Err(SpecError::Unknown(spec.to_owned()));
+    };
+    let scope = explicit.unwrap_or_else(|| Scope::default_for_model(&model));
+    Ok(ReaderSpec {
+        backend,
+        scope,
+        timeout: options.timeout,
+    })
+}
+
+/// Check that no two specs are the same reader ([`ReaderSpec::identity`]).
+///
+/// # Errors
+/// [`SpecError::Duplicate`] naming the first repeated pair.
+pub fn distinct(specs: &[ReaderSpec]) -> Result<(), SpecError> {
+    for (i, later) in specs.iter().enumerate() {
+        let identity = later.identity();
+        if let Some(first) = specs[..i].iter().find(|s| s.identity() == identity) {
+            return Err(SpecError::Duplicate(first.label(), later.label()));
+        }
     }
+    Ok(())
 }
 
 /// The program for the Claude reader: `value` of [`CLAUDE_BIN_VAR`] if it is

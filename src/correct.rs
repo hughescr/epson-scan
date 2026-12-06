@@ -62,7 +62,10 @@
 //! The fraction is `(Vision words not matched + reading words not matched) /
 //! max(Vision words, reading words)` over the span, counting substitutions,
 //! deletions, and insertions; regroups do not count. A reading is discarded
-//! when the fraction is strictly greater than the threshold (default 30 %).
+//! when the fraction is strictly greater than the threshold (default 30 %)
+//! **and** more than [`Params::min_changed_words`] (default 2) words differ:
+//! one good fix in a three-word heading is 33 %, and the percentage alone
+//! would throw it away.
 //! The prototype only applied this when Vision's line confidence was above
 //! 0.8. Measurement showed Vision's confidence is always exactly 1.0 at the
 //! accurate recognition setting, so the confidence carries no information and
@@ -121,20 +124,30 @@ use std::ops::Range;
 
 mod align;
 
-pub use align::{Aligner, Op, char_distance, line_change_ratio, tokens};
+pub use align::{Aligner, Op, char_distance, fits, line_change_ratio, tokens};
 
 /// Tunable parameters.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Params {
     /// A reading that differs from Vision in strictly more than this fraction
-    /// of its words is discarded. From 0 to 1; default 0.30.
+    /// of its words, **and** in more than [`min_changed_words`] words, is
+    /// discarded. From 0 to 1; default 0.30.
+    ///
+    /// [`min_changed_words`]: Params::min_changed_words
     pub max_change_fraction: f64,
+    /// A reading is discarded only if more than this many words differ (a
+    /// substitution, a deletion or an insertion each count one), however
+    /// large the fraction: in a heading of three words one good correction
+    /// is 33 %, and the percentage alone would throw it away. Default 2; 0
+    /// is the fraction alone. A reading with no words is always discarded.
+    pub min_changed_words: usize,
 }
 
 impl Default for Params {
     fn default() -> Self {
         Self {
             max_change_fraction: 0.30,
+            min_changed_words: 2,
         }
     }
 }
@@ -395,7 +408,12 @@ pub fn correct<S: AsRef<str>>(
 
         let (differing, total) = difference(ops, r.span.len(), r.words.len());
         let fraction = align::ratio(differing, total.max(1));
-        if fraction > params.max_change_fraction {
+        // Both limits must be exceeded. A reading with no words over a span
+        // that has some never passes, however short the span: it says
+        // nothing, and the count would otherwise let it through.
+        if (r.words.is_empty() && !r.span.is_empty())
+            || (fraction > params.max_change_fraction && differing > params.min_changed_words)
+        {
             discarded.push(Discarded {
                 reading,
                 differing,

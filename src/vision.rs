@@ -144,16 +144,43 @@ pub enum VisionError {
     MissingWordBox { word: String, line: String },
 }
 
+/// Safe to print anywhere: it never holds recognised text. Which word, in
+/// which line, and the system's own description are in
+/// [`VisionError::reveal`].
 impl fmt::Display for VisionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptyInput => f.write_str("empty image input"),
             Self::UndecodableImage => f.write_str("bytes are not a decodable image"),
-            Self::Request(desc) => write!(f, "Vision request failed: {desc}"),
-            Self::MissingWordBox { word, line } => {
+            Self::Request(_) => f.write_str("Vision request failed"),
+            Self::MissingWordBox { .. } => f.write_str("Vision gave no box for a word"),
+        }
+    }
+}
+
+/// The text-revealing form of a [`VisionError`]: the recognised word and
+/// line, and the system's description. Print it only when the user asked to
+/// see document text.
+#[derive(Debug, Clone, Copy)]
+pub struct Revealed<'a>(&'a VisionError);
+
+impl fmt::Display for Revealed<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            VisionError::Request(desc) => write!(f, "Vision request failed: {desc}"),
+            VisionError::MissingWordBox { word, line } => {
                 write!(f, "Vision gave no box for word {word:?} in line {line:?}")
             }
+            other => write!(f, "{other}"),
         }
+    }
+}
+
+impl VisionError {
+    /// This error with the recognised text it carries (see [`Revealed`]).
+    #[must_use]
+    pub fn reveal(&self) -> Revealed<'_> {
+        Revealed(self)
     }
 }
 

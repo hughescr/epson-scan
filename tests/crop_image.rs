@@ -15,6 +15,7 @@
 use std::fs;
 use std::io::Read;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use flate2::read::ZlibDecoder;
 use scand::imageio::{DecodedImage, ImageError, PixelRect};
@@ -37,8 +38,24 @@ fn rect(x: u32, y: u32, width: u32, height: u32) -> PixelRect {
     }
 }
 
-/// `true` if `ImageIO` works here; `false` (with a message) in the sandbox.
+/// `true` if `ImageIO` works here. When it does not, every call prints a
+/// distinct `SKIPPED:` line naming the test (the thread is named after it)
+/// and how many tests have been skipped so far, so that a run that proved
+/// nothing cannot pass for one that did: `grep SKIPPED` finds them.
 fn decoder_available() -> bool {
+    static SKIPPED: AtomicUsize = AtomicUsize::new(0);
+    let available = probe_decoder();
+    if !available {
+        let n = SKIPPED.fetch_add(1, Ordering::SeqCst) + 1;
+        eprintln!(
+            "SKIPPED: {} did not run: ImageIO is unavailable in this sandbox ({n} skipped so far in this binary)",
+            std::thread::current().name().unwrap_or("(unnamed)")
+        );
+    }
+    available
+}
+
+fn probe_decoder() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| {
         let probe = DecodedImage::decode(&fixture("upright.jpg"))

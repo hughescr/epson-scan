@@ -1,0 +1,204 @@
+//! The default text of every report is free of document text.
+//!
+//! A scan of private mail must not leak into a terminal, a log or a pasted bug
+//! report through the program's own messages. The `Display` of the summary
+//! and of each error holds counts, indices, reader names, timings and error
+//! kinds only. The words themselves, an error body, a CLI diagnostic or a
+//! recognised line are available from separate, explicit formatters.
+
+use std::time::Duration;
+
+use scand::pipeline::{Options, ReadOutcome, ReaderInfo, prepare_page};
+use scand::reader::{ReadError, Scope};
+use scand::vision::{self, Point, Rect, VisionError};
+
+/// A word nobody would write by accident; any report that holds it leaks.
+const SECRET: &str = "ZEBRAFISH";
+
+fn corners(r: Rect) -> [Point; 4] {
+    [
+        Point { x: r.x, y: r.y },
+        Point {
+            x: r.x + r.width,
+            y: r.y,
+        },
+        Point {
+            x: r.x + r.width,
+            y: r.y + r.height,
+        },
+        Point {
+            x: r.x,
+            y: r.y + r.height,
+        },
+    ]
+}
+
+/// A small count as a coordinate multiplier.
+fn f(n: usize) -> f64 {
+    f64::from(u32::try_from(n).unwrap_or(0))
+}
+
+fn text_line(text: &str, y: f64) -> vision::Line {
+    let words = text
+        .split(' ')
+        .enumerate()
+        .map(|(i, w)| {
+            let bounds = Rect {
+                x: 20.0 + 100.0 * f(i),
+                y,
+                width: 90.0,
+                height: 30.0,
+            };
+            vision::Word {
+                text: w.to_owned(),
+                bounds,
+                corners: corners(bounds),
+            }
+        })
+        .collect();
+    let bounds = Rect {
+        x: 20.0,
+        y,
+        width: 100.0 * f(text.split(' ').count()),
+        height: 30.0,
+    };
+    vision::Line {
+        text: text.to_owned(),
+        candidates: vec![text.to_owned()],
+        bounds,
+        corners: corners(bounds),
+        words,
+    }
+}
+
+fn outcome(reader: &str, result: Result<String, ReadError>) -> ReadOutcome {
+    ReadOutcome {
+        reader: reader.to_owned(),
+        block: None,
+        started: Duration::ZERO,
+        elapsed: Duration::from_millis(5),
+        result,
+    }
+}
+
+/// A page whose words all carry [`SECRET`] material, read by readers that
+/// replace one word, dispute another, fail with private diagnostics, and one
+/// that is garbage (dropped by the guardrail).
+fn busy_summary() -> scand::pipeline::PageSummary {
+    let vision =
+        "Dear ZEBRAFISHA customer your ZEBRAFISHB balance is ZEBRAFISHC today and we thank you";
+    let page = vision::Page {
+        width: 2000,
+        height: 2000,
+        lines: vec![text_line(vision, 100.0)],
+    };
+    // Two readers agree on three changes: one replaces, one is a dispute (a
+    // third reader keeps Vision's word), one is not similar (held, disputed).
+    let agree =
+        "Dear ZEBRAFISHA QQQQQQQQ your ZEBRAFISHQ balance is ZEBRAFISHD today and we thank you";
+    let third =
+        "Dear ZEBRAFISHA QQQQQQQQ your ZEBRAFISHZ balance is ZEBRAFISHC today and we thank you";
+    let names = [
+        "r-one", "r-two", "r-three", "r-four", "r-five", "r-six", "r-seven",
+    ];
+    let readers: Vec<ReaderInfo> = names
+        .iter()
+        .map(|n| ReaderInfo {
+            name: (*n).to_owned(),
+            scope: Scope::Page,
+        })
+        .collect();
+    let outcomes = vec![
+        outcome("r-one", Ok(agree.to_owned())),
+        outcome("r-two", Ok(agree.to_owned())),
+        outcome(
+            "r-three",
+            Err(ReadError::Http {
+                status: 500,
+                body: format!("{SECRET} body"),
+            }),
+        ),
+        outcome(
+            "r-four",
+            Err(ReadError::Protocol(format!("{SECRET} diagnostic"))),
+        ),
+        outcome(
+            "r-five",
+            Err(ReadError::Malformed(format!("{SECRET} json"))),
+        ),
+        outcome("r-six", Ok(format!("{SECRET} {SECRET} {SECRET} {SECRET}"))),
+        outcome("r-seven", Ok(third.to_owned())),
+    ];
+    prepare_page(&page, &readers, &outcomes, &Options::default()).summary
+}
+
+#[test]
+fn a05_the_default_summary_holds_no_document_text() {
+    let summary = busy_summary();
+    assert!(
+        !summary.replaced.is_empty()
+            && !summary.disputed.is_empty()
+            && !summary.held_dissimilar.is_empty(),
+        "the fixture must exercise replacements, disputes and holds: {summary:?}"
+    );
+    assert_ne!(summary.discarded.len(), 0);
+    let text = summary.to_string();
+    assert!(!text.contains(SECRET), "{text}");
+    for word in ["Dear", "customer", "balance", "today", "your"] {
+        assert!(!text.contains(word), "{word} leaked: {text}");
+    }
+    // What it does hold: counts, indices, reader names, kinds.
+    assert!(text.contains("r-one") && text.contains("r-three"), "{text}");
+    assert!(text.contains("500"), "{text}");
+    assert!(text.contains("replaced"), "{text}");
+}
+
+#[test]
+fn a05_read_errors_name_their_kind_and_never_their_payload() {
+    let payload = format!("{SECRET} payload");
+    let errors = [
+        ReadError::Spawn(payload.clone()),
+        ReadError::Protocol(payload.clone()),
+        ReadError::Http {
+            status: 503,
+            body: payload.clone(),
+        },
+        ReadError::Transport(payload.clone()),
+        ReadError::Malformed(payload.clone()),
+        ReadError::Image(payload.clone()),
+        ReadError::Truncated(payload.clone()),
+    ];
+    for error in &errors {
+        let text = error.to_string();
+        assert!(!text.contains(SECRET), "{error:?} leaks: {text}");
+        assert_ne!(text.len(), 0);
+    }
+    assert!(
+        ReadError::Http {
+            status: 503,
+            body: String::new()
+        }
+        .to_string()
+        .contains("503")
+    );
+    assert!(
+        ReadError::Timeout(Duration::from_secs(7))
+            .to_string()
+            .contains('7')
+    );
+}
+
+#[test]
+fn a05_vision_errors_never_carry_a_recognised_line() {
+    let errors = [
+        VisionError::MissingWordBox {
+            word: SECRET.to_owned(),
+            line: format!("a whole line with {SECRET} in it"),
+        },
+        VisionError::Request(format!("{SECRET} description")),
+    ];
+    for error in &errors {
+        let text = error.to_string();
+        assert!(!text.contains(SECRET), "{error:?} leaks: {text}");
+    }
+}

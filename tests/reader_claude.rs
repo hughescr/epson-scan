@@ -80,3 +80,175 @@ fn a_child_that_outlasts_the_timeout_is_killed_and_reported() {
     // The script sleeps for 30 s; returning promptly shows the wait was cut.
     assert!(started.elapsed() < Duration::from_secs(10));
 }
+
+// ---- the process group and the deadline (A4, A10, A11, A19) -----------------
+
+/// Run `reader.read` on its own thread and give up waiting after `limit`, so
+/// that a reader that hangs fails the test instead of hanging it.
+fn read_within(reader: ClaudeReader, limit: Duration) -> Option<Result<String, ReadError>> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(reader.read(IMAGE, "image/jpeg"));
+    });
+    receiver.recv_timeout(limit).ok()
+}
+
+/// A file name for the script to write its process ids to.
+fn pid_file(tag: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!("scand-fake-claude-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    path
+}
+
+/// The script's pid and its grandchild's, from the file it wrote.
+fn pids(file: &std::path::Path) -> Vec<u32> {
+    std::fs::read_to_string(file)
+        .unwrap_or_else(|e| panic!("{}: {e}", file.display()))
+        .lines()
+        .map(|l| l.trim().parse().expect("a pid"))
+        .collect()
+}
+
+/// Whether a process still exists (`kill -0`).
+fn alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Every pid in `file` is gone within a few seconds (a killed process takes
+/// a moment to be reaped).
+fn all_gone(file: &std::path::Path) -> bool {
+    let list = pids(file);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if !list.iter().any(|&p| alive(p)) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+/// Kill leftovers so a failing test does not leave sleepers behind.
+fn reap(file: &std::path::Path) {
+    for pid in pids(file) {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
+#[test]
+fn a04_a_timeout_kills_the_child_and_a_grandchild_sharing_its_pipes() {
+    let file = pid_file("slow-tree");
+    let result = read_within(
+        reader(&format!("slow-tree:{}", file.display())).with_timeout(Duration::from_millis(500)),
+        Duration::from_secs(10),
+    );
+    let gone = all_gone(&file);
+    reap(&file);
+    assert!(
+        matches!(result, Some(Err(ReadError::Timeout(_)))),
+        "expected a timeout, got {result:?}"
+    );
+    assert_eq!(pids(&file).len(), 2, "the script started a grandchild");
+    assert!(gone, "the child and its grandchild must both be gone");
+}
+
+#[test]
+fn a04_an_answer_does_not_leave_descendants_behind() {
+    let file = pid_file("result-tree");
+    let result = read_within(
+        reader(&format!("result-tree:{}", file.display())).with_timeout(Duration::from_secs(20)),
+        Duration::from_secs(10),
+    );
+    let gone = all_gone(&file);
+    reap(&file);
+    assert_eq!(
+        result.map(|r| r.unwrap_or_else(|e| format!("error: {e:?}"))),
+        Some("Complete Template B-1\nsecond line".to_owned())
+    );
+    assert!(gone, "the child and its grandchild must both be gone");
+}
+
+#[test]
+fn a04_end_of_output_does_not_wait_for_the_child_without_a_deadline() {
+    let file = pid_file("eof-hang");
+    let result = read_within(
+        reader(&format!("eof-hang:{}", file.display())).with_timeout(Duration::from_secs(2)),
+        Duration::from_secs(8),
+    );
+    let gone = all_gone(&file);
+    reap(&file);
+    assert!(
+        matches!(result, Some(Err(_))),
+        "the call must end by its own deadline, got {result:?}"
+    );
+    assert!(gone, "the child must be gone");
+}
+
+#[test]
+fn a04_a_child_that_exits_while_a_grandchild_holds_the_pipes_ends_the_call_at_once() {
+    let file = pid_file("leaky-exit");
+    let started = Instant::now();
+    let result = read_within(
+        reader(&format!("leaky-exit:{}", file.display())).with_timeout(Duration::from_secs(20)),
+        Duration::from_secs(5),
+    );
+    let gone = all_gone(&file);
+    reap(&file);
+    assert!(
+        matches!(result, Some(Err(ReadError::Protocol(_)))),
+        "the child ended without a result: {result:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "no waiting for the deadline"
+    );
+    assert!(gone, "the grandchild must be gone");
+}
+
+#[test]
+fn a10_a_child_that_writes_a_lot_to_stderr_still_gets_its_result_through() {
+    let result = read_within(
+        reader("chatty:300000").with_timeout(Duration::from_secs(20)),
+        Duration::from_secs(15),
+    );
+    assert_eq!(
+        result.map(|r| r.unwrap_or_else(|e| format!("error: {e:?}"))),
+        Some("Complete Template B-1\nsecond line".to_owned())
+    );
+}
+
+#[test]
+fn a11_a_stdout_line_over_32_mib_is_an_error_not_a_buffer() {
+    let result = read_within(
+        reader("huge-line").with_timeout(Duration::from_secs(60)),
+        Duration::from_secs(60),
+    );
+    assert!(
+        matches!(
+            result,
+            Some(Err(ReadError::TooLarge(32_000_000..=33_554_432)))
+        ),
+        "a 33 MiB line must be refused, got {:?}",
+        result.map(|r| r.map(|t| t.len()))
+    );
+}
+
+#[test]
+fn a11_more_than_64_mib_of_stdout_in_one_call_is_an_error() {
+    let result = read_within(
+        reader("huge-total").with_timeout(Duration::from_secs(60)),
+        Duration::from_secs(60),
+    );
+    assert!(
+        matches!(result, Some(Err(ReadError::TooLarge(67_108_864)))),
+        "70 MiB of output must be refused, got {:?}",
+        result.map(|r| r.map(|t| t.len()))
+    );
+}

@@ -6,6 +6,21 @@ use super::{dump_readings, parse_args, run};
 use crate::pipeline::{DEFAULT_WORKERS, PageSummary, PreparedPage, ReadOutcome};
 use crate::reader::{ReadError, Scope};
 
+mod run;
+
+#[test]
+fn a14_dpi_is_accepted_from_50_to_2400_only() {
+    for ok in ["50", "300", "2400", "72.5"] {
+        assert!(
+            parse_args(&args(&["--out", "o.pdf", "--dpi", ok, "a.jpg"])).is_ok(),
+            "{ok}"
+        );
+    }
+    for bad in ["49.9", "0", "2400.5", "99999", "1e9", "inf"] {
+        assert!(error(&["--out", "o.pdf", "--dpi", bad, "a.jpg"]).contains("--dpi"));
+    }
+}
+
 fn args(list: &[&str]) -> Vec<OsString> {
     list.iter().map(OsString::from).collect()
 }
@@ -80,8 +95,8 @@ fn dumped_readings_are_one_file_per_page_and_successful_reader() {
     ];
     dump_readings(&dir, &pages).unwrap();
     let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
-    assert_eq!(read("page-1-claude_haiku.txt"), "raw **text**");
-    assert_eq!(read("page-2-claude_haiku.txt"), "second");
+    assert_eq!(read("page-1-r1-claude_haiku.txt"), "raw **text**");
+    assert_eq!(read("page-2-r1-claude_haiku.txt"), "second");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -122,16 +137,61 @@ fn dumped_block_readings_carry_their_block_index() {
     dump_readings(&dir, &pages).unwrap();
     let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
     assert_eq!(
-        read("page-1-lmstudio_paddleocr-vl-1.8-block-0.txt"),
+        read("page-1-r1-lmstudio_paddleocr-vl-1.8-block-0.txt"),
         "block zero"
     );
     assert_eq!(
-        read("page-1-lmstudio_paddleocr-vl-1.8-block-12.txt"),
+        read("page-1-r1-lmstudio_paddleocr-vl-1.8-block-12.txt"),
         "block twelve"
     );
-    assert_eq!(read("page-1-lmstudio_ovisocr2-mlx.txt"), "whole page");
+    assert_eq!(read("page-1-r2-lmstudio_ovisocr2-mlx.txt"), "whole page");
     // The failed block call has no text and no file.
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a16_dump_files_are_owner_only_in_an_owner_only_directory_and_never_collide() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("scand-dump-private-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let outcome = |reader: &str, text: &str| ReadOutcome {
+        reader: reader.to_owned(),
+        block: None,
+        started: Duration::ZERO,
+        elapsed: Duration::ZERO,
+        result: Ok(text.to_owned()),
+    };
+    // Two labels the file name cannot tell apart.
+    let pages = [PreparedPage {
+        lines: Vec::new(),
+        summary: PageSummary::default(),
+        readings: vec![
+            outcome("lmstudio:a/b", "first"),
+            outcome("lmstudio:a_b", "second"),
+        ],
+    }];
+    dump_readings(&dir, &pages).unwrap();
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&dir), 0o700);
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        ["page-1-r1-lmstudio_a_b.txt", "page-1-r2-lmstudio_a_b.txt"]
+    );
+    for name in &names {
+        assert_eq!(mode(&dir.join(name)), 0o600);
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.join("page-1-r1-lmstudio_a_b.txt")).unwrap(),
+        "first"
+    );
+    // A second dump into the same (now non-empty) directory is refused.
+    assert!(dump_readings(&dir, &pages).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -147,7 +207,7 @@ fn a_reader_spec_may_carry_a_scope_and_paddleocr_reads_blocks_by_default() {
         "--reader",
         "block=claude:haiku",
         "--reader",
-        "page=lmstudio:paddleocr-vl-1.8",
+        "page=openai:http://127.0.0.1:1235/v1#paddleocr-vl-1.8",
         "a.jpg",
     ]))
     .unwrap();
@@ -163,7 +223,7 @@ fn a_reader_spec_may_carry_a_scope_and_paddleocr_reads_blocks_by_default() {
             "lmstudio:paddleocr-vl-1.8",
             "lmstudio:ovisocr2-mlx",
             "claude:haiku",
-            "lmstudio:paddleocr-vl-1.8"
+            "openai:http://127.0.0.1:1235/v1#paddleocr-vl-1.8"
         ]
     );
 }

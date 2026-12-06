@@ -216,8 +216,36 @@ fn two_readers_agreeing_replace_the_word_and_nothing_else() {
 #[test]
 fn the_prepared_page_keeps_every_reader_outcome_for_diagnosis() {
     let outcomes = [ok("a", READING_PARAGRAPH), failed("down")];
-    let prepared = prepare_one(&paragraph(), &outcomes);
+    let prepared = prepare_page(
+        &paragraph(),
+        &infos(&outcomes),
+        &outcomes,
+        &Options {
+            keep_readings: true,
+            ..Options::default()
+        },
+    );
     assert_eq!(prepared.readings, outcomes);
+}
+
+#[test]
+fn a17_raw_readings_are_not_held_unless_asked_for() {
+    let outcomes = [ok("a", READING_PARAGRAPH), failed("down")];
+    let infos = infos(&outcomes);
+    let default = prepare_page(&paragraph(), &infos, &outcomes, &Options::default());
+    assert!(default.readings.is_empty(), "{:?}", default.readings);
+    // The summary is the same either way.
+    let kept = prepare_page(
+        &paragraph(),
+        &infos,
+        &outcomes,
+        &Options {
+            keep_readings: true,
+            ..Options::default()
+        },
+    );
+    assert_eq!(kept.readings, outcomes);
+    assert_eq!(kept.summary, default.summary);
 }
 
 #[test]
@@ -355,10 +383,16 @@ fn a_failing_reader_costs_only_its_own_reading() {
     assert_eq!(s.replaced.len(), 1);
     assert_eq!(s.discarded.len(), 1);
     assert_eq!(s.discarded[0].reader, "down");
+    // The reason that is safe to print has the kind; the raw detail is kept
+    // apart for `--show-text`.
+    assert_eq!(s.discarded[0].reason, "failed: connection failed");
     assert!(
-        s.discarded[0].reason.contains("connection refused"),
-        "{}",
-        s.discarded[0].reason
+        s.discarded[0]
+            .private_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("connection refused")),
+        "{:?}",
+        s.discarded[0].private_reason
     );
     // The per-reader stats cover every reader, failed or not.
     let names: Vec<&str> = s.readers.iter().map(|t| t.reader.as_str()).collect();
@@ -695,6 +729,131 @@ fn a_line_with_unusable_corners_falls_back_to_its_word_boxes() {
     assert!((prepared.lines[0].baseline.start.1 - 540.0).abs() < 1.5);
 }
 
+/// A line whose corners give the baseline `start` to `end` and whose word
+/// boxes are level (the words sit where the line is read).
+fn line_with_corner_baseline(start: (f64, f64), end: (f64, f64)) -> vision::Line {
+    let mut line = text_line("steep but readable text", 100.0, 500.0);
+    line.corners = [
+        Point {
+            x: start.0,
+            y: start.1 - 40.0,
+        },
+        Point {
+            x: end.0,
+            y: end.1 - 40.0,
+        },
+        Point { x: end.0, y: end.1 },
+        Point {
+            x: start.0,
+            y: start.1,
+        },
+    ];
+    line
+}
+
+#[test]
+fn a12_one_reading_too_large_to_align_costs_only_itself() {
+    const FILLER: &str = "lorem ipsum dolor sit amet lorem ipsum dolor";
+    let mut lines = paragraph().lines;
+    for i in 0..5_u8 {
+        lines.push(text_line(FILLER, 100.0, 300.0 + 50.0 * f64::from(i)));
+    }
+    let full = format!("{READING_PARAGRAPH}\n{}", [FILLER; 5].join("\n"));
+    // 500 000 words in under 1 MiB: with the page's 50 words the alignment
+    // table would have 25 million cells, over the aligner's 16 million.
+    let huge = "a ".repeat(500_000);
+    let prepared = prepare_one(
+        &page(lines),
+        &[ok("a", &full), ok("b", &full), ok("huge", &huge)],
+    );
+    let s = &prepared.summary;
+    assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+    assert_eq!(s.replaced.len(), 1, "the two good readings still replace");
+    assert_eq!(texts(&prepared)[0], "Complete Template B-1 to");
+    assert_eq!(s.discarded.len(), 1, "{:?}", s.discarded);
+    assert_eq!(s.discarded[0].reader, "huge");
+    assert!(
+        s.discarded[0].reason.contains("too large to align"),
+        "{}",
+        s.discarded[0].reason
+    );
+    // The other readers are counted as read and kept.
+    assert_eq!(s.readers.iter().map(|r| r.discarded).sum::<usize>(), 1);
+}
+
+#[test]
+fn a8_a_corner_baseline_the_writer_would_refuse_falls_back_to_the_word_boxes() {
+    // 70 degrees, leftwards, and a zero-length baseline: the writer takes
+    // none of them (it wants rightwards, within 60 degrees of level).
+    for (start, end) in [
+        ((100.0, 540.0), (250.0, 940.0)),
+        ((500.0, 540.0), (100.0, 540.0)),
+        ((100.0, 540.0), (100.0, 540.0)),
+    ] {
+        let prepared = prepare_one(&page(vec![line_with_corner_baseline(start, end)]), &[]);
+        assert_eq!(
+            texts(&prepared),
+            ["steep but readable text"],
+            "{start:?} {end:?}"
+        );
+        assert!(
+            prepared.lines.iter().all(pdf::Line::is_placeable),
+            "{start:?} {end:?}: {:?}",
+            prepared.lines
+        );
+        // The word boxes' baseline: the bottom of the level words.
+        assert!((prepared.lines[0].baseline.start.1 - 540.0).abs() < 1.5);
+    }
+}
+
+#[test]
+fn a8_a_corner_baseline_the_writer_accepts_is_kept_even_when_steep() {
+    // 59 degrees: steep, but the writer takes it, so it is kept.
+    let line = line_with_corner_baseline((100.0, 540.0), (300.0, 540.0 + 200.0 * 1.66));
+    let prepared = prepare_one(&page(vec![line]), &[]);
+    assert!(prepared.lines[0].is_placeable());
+    assert_eq!(prepared.lines[0].baseline.start, (100.0, 540.0));
+}
+
+#[test]
+fn a8_words_the_text_layer_lacks_are_counted_per_page() {
+    use crate::pdf::PageReport;
+
+    let kept = text_line("kept words here", 100.0, 100.0);
+    // No usable word box and no usable corners: the whole line has no place.
+    let mut lost = text_line("lost one", 100.0, 200.0);
+    for w in &mut lost.words {
+        w.bounds.width = 0.0;
+    }
+    lost.corners = [Point {
+        x: f64::NAN,
+        y: 0.0,
+    }; 4];
+    let prepared = prepare_one(&page(vec![kept, lost]), &[]);
+    assert_eq!(prepared.summary.words, 5);
+    let report = |words_written, lines_skipped| PageReport {
+        width_pt: 1.0,
+        height_pt: 1.0,
+        lines_written: 1,
+        lines_skipped,
+        words_written,
+        words_skipped: 0,
+    };
+    // The writer saw only the kept line: 2 of 5 words are missing.
+    let found = omissions(std::slice::from_ref(&prepared), &[report(3, 0)]);
+    assert_eq!(
+        found,
+        [Omission {
+            page: 0,
+            words: 2,
+            lines_skipped: 0
+        }]
+    );
+    // Nothing missing: nothing reported.
+    let none = omissions(&[prepared], &[report(5, 0)]);
+    assert!(none.is_empty(), "{none:?}");
+}
+
 #[test]
 fn a_vision_line_without_words_is_skipped() {
     let mut empty = text_line("x", 100.0, 100.0);
@@ -746,6 +905,7 @@ fn read_pages(
 ) -> Vec<Vec<ReadOutcome>> {
     let options = Options {
         workers,
+        keep_readings: true,
         ..Options::default()
     };
     prepare_with(
@@ -979,7 +1139,7 @@ fn the_summary_lists_counts_replacements_disputes_discards_and_timings() {
             failed("d"),
         ],
     );
-    let text = prepared.summary.to_string();
+    let text = prepared.summary.with_text().to_string();
     for needle in [
         "10 words",
         "1 replaced",
@@ -992,6 +1152,18 @@ fn the_summary_lists_counts_replacements_disputes_discards_and_timings() {
     ] {
         assert!(text.contains(needle), "summary lacks {needle:?}:\n{text}");
     }
+    // The default form has the same facts without the words.
+    let safe = prepared.summary.to_string();
+    for needle in [
+        "1 replaced",
+        "replaced word 2 (a, b)",
+        "discarded d: failed: connection failed",
+    ] {
+        assert!(safe.contains(needle), "summary lacks {needle:?}:\n{safe}");
+    }
+    for word in ["B-l", "B-1", "connection refused"] {
+        assert!(!safe.contains(word), "summary leaks {word:?}:\n{safe}");
+    }
 }
 
 #[test]
@@ -1003,8 +1175,14 @@ fn the_summary_names_a_dispute_with_its_alternatives() {
             ok("b", &VISION_PARAGRAPH.join("\n")),
         ],
     );
-    let text = prepared.summary.to_string();
+    let text = prepared.summary.with_text().to_string();
     assert!(text.contains("1 disputed"), "{text}");
     assert!(text.contains("B-l"), "{text}");
     assert!(text.contains("B-1 (a)"), "{text}");
+    let safe = prepared.summary.to_string();
+    assert!(
+        safe.contains("disputed word 2: 1 alternative(s) (a)"),
+        "{safe}"
+    );
+    assert!(!safe.contains("B-l") && !safe.contains("B-1"), "{safe}");
 }

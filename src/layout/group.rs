@@ -193,7 +193,12 @@ pub(super) fn components(boxes: &[Bounds], median: f64, options: &Options) -> Ve
 }
 
 /// Lines of one block in reading order: rows from top to bottom, each row
-/// left to right. `members` are indices into `boxes`, in sorted-position
+/// left to right, except that lines **stacked** in a row (each overlapping
+/// the line before it by more than half of the narrower one's width) are
+/// listed top first, by vertical centre. One row can hold two lines that
+/// only look level because their heights overlap, a small line above a
+/// larger one that starts further left; read left to right they come out
+/// bottom first. `members` are indices into `boxes`, in sorted-position
 /// order (as [`components`] returns them).
 pub(super) fn reading_lines(members: &[usize], boxes: &[Bounds], options: &Options) -> Vec<usize> {
     let mut rows: Vec<(Bounds, Vec<usize>)> = Vec::new();
@@ -215,7 +220,41 @@ pub(super) fn reading_lines(members: &[usize], boxes: &[Bounds], options: &Optio
                 .zip(boxes.get(b))
                 .map_or(Ordering::Equal, |(x, y)| x.left.total_cmp(&y.left))
         });
-        out.extend(row);
+        out.extend(stacks_top_first(&row, boxes));
     }
     out
+}
+
+/// A row, already ordered by left edge, with each stack of lines put top
+/// first. A line joins the stack before it if it overlaps horizontally any
+/// line of that stack by more than half of the narrower of the two; stacks
+/// keep their order, and inside one the lines go by vertical centre (ties by
+/// left edge, which the sort keeps). Comparing with the last stack only keeps
+/// the order total and the work linear in the row.
+fn stacks_top_first(row: &[usize], boxes: &[Bounds]) -> Vec<usize> {
+    let mut stacks: Vec<Vec<usize>> = Vec::new();
+    for &m in row {
+        let Some(b) = boxes.get(m) else { continue };
+        let joins = stacks.last().is_some_and(|stack| {
+            stack.iter().any(|&s| {
+                boxes.get(s).is_some_and(|other| {
+                    let across = overlap(b.left, b.right, other.left, other.right);
+                    across > 0.0 && across > 0.5 * b.width().min(other.width())
+                })
+            })
+        });
+        match stacks.last_mut() {
+            Some(stack) if joins => stack.push(m),
+            _ => stacks.push(vec![m]),
+        }
+    }
+    let centre = |m: &usize| {
+        boxes
+            .get(*m)
+            .map_or(0.0, |b| f64::midpoint(b.top, b.bottom))
+    };
+    for stack in &mut stacks {
+        stack.sort_by(|a, b| centre(a).total_cmp(&centre(b)));
+    }
+    stacks.into_iter().flatten().collect()
 }

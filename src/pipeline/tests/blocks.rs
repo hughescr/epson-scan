@@ -185,9 +185,12 @@ fn a_failed_block_call_costs_only_that_blocks_reading() {
     assert_eq!(s.discarded.len(), 1);
     assert_eq!(s.discarded[0].block, Some(1));
     assert!(
-        s.discarded[0].reason.contains("connection refused"),
-        "{}",
-        s.discarded[0].reason
+        s.discarded[0]
+            .private_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("connection refused")),
+        "{:?}",
+        s.discarded[0]
     );
     let stats: Vec<(&str, usize, usize)> = s
         .readers
@@ -362,8 +365,9 @@ fn boxed_line(text: &str, (x, y, width, height): (f64, f64, f64, f64)) -> vision
 
 const BODY: &str = "Dear borrower we are writing to you about your renewal for the year\nbecause we need more information from you about the items you borrowed\non your account today so please reply as soon as you are able to do so";
 
-/// The heading as the layout sees it (the logo line first, the sender line
-/// second) and a paragraph far below.
+/// The heading as Vision lists it (the logo line first, the sender line
+/// second; the layout puts the sender line, which is higher, first) and a
+/// paragraph far below.
 fn heading_page() -> vision::Page {
     let [small, logo] = heading_boxes();
     let mut lines = vec![
@@ -382,13 +386,14 @@ fn heading_page() -> vision::Page {
 }
 
 #[test]
-fn the_layout_lists_overlapping_heading_lines_bottom_then_top() {
+fn the_layout_lists_overlapping_heading_lines_top_then_bottom() {
     // The committed geometry: the small line (y 118..149) and the logo line
     // (y 131..191). They overlap vertically by 18 px, 58 % of the smaller
     // height, so the row rule puts them in one row; they overlap
     // horizontally by 377 of the smaller's 380 px, so they are stacked, not
-    // side by side. Inside a row the layout sorts by left edge (226 before
-    // 352), so the lower, larger line is listed first.
+    // side by side. Stacked lines are listed top first by vertical centre
+    // (133.5 before 161), whatever their left edges (the logo line starts
+    // at 226, the small line at 352).
     let [small, logo] = heading_boxes();
     assert_eq!(small, (352.0, 118.0, 380.0, 31.0));
     assert_eq!(logo, (226.0, 131.0, 503.0, 60.0));
@@ -400,28 +405,46 @@ fn the_layout_lists_overlapping_heading_lines_bottom_then_top() {
     let page = heading_page();
     let layout = layout::group_page(&page, &layout::Options::default());
     // Line 0 is the logo line (lower), line 1 the sender line (upper).
-    assert_eq!(layout.blocks[0].lines, [0, 1]);
+    assert_eq!(layout.blocks[0].lines, [1, 0]);
     assert!(page.lines[0].bounds.y > page.lines[1].bounds.y);
     let words = flat_words(&page, &layout);
     assert_eq!(
         &words[..6],
         [
-            "Regional",
-            "Library",
-            "Network",
             "Department",
             "of",
-            "Archives"
+            "Archives",
+            "Regional",
+            "Library",
+            "Network"
         ]
     );
 }
 
+/// The heading as a model reads it top to bottom: the layout's order.
 const HEADING_TOP_TO_BOTTOM: &str = "Department of Archives Regional Library Network";
+/// The heading with the logo line first, as Vision lists it: the layout's
+/// order reversed.
+const HEADING_LOGO_FIRST: &str = "Regional Library Network Department of Archives";
 
 #[test]
-fn a_heading_read_top_to_bottom_cannot_replace_words_with_unrelated_ones() {
+fn a_heading_read_top_to_bottom_agrees_with_the_layout_and_changes_nothing() {
     let page = heading_page();
     let reading = format!("{HEADING_TOP_TO_BOTTOM}\n{BODY}");
+    let prepared = prepare_one(&page, &[ok("a", &reading), ok("b", &reading)]);
+    let s = &prepared.summary;
+    assert_eq!(s.replaced, Vec::new());
+    assert_eq!(s.held_dissimilar, Vec::new());
+    assert_eq!(s.disputed, Vec::new());
+    assert_eq!(s.discarded, Vec::new());
+    assert_eq!(texts(&prepared)[0], "Department of Archives");
+    assert_eq!(texts(&prepared)[1], "Regional Library Network");
+}
+
+#[test]
+fn a_heading_read_logo_first_cannot_replace_words_with_unrelated_ones() {
+    let page = heading_page();
+    let reading = format!("{HEADING_LOGO_FIRST}\n{BODY}");
     let prepared = prepare_one(&page, &[ok("a", &reading), ok("b", &reading)]);
     let s = &prepared.summary;
     // The aligner pairs the swapped lines word for word and both readers
@@ -437,8 +460,8 @@ fn a_heading_read_top_to_bottom_cannot_replace_words_with_unrelated_ones() {
             s.held_dissimilar[0].readers.clone()
         ),
         (
-            "Regional",
             "Department",
+            "Regional",
             vec!["a".to_owned(), "b".to_owned()]
         )
     );
@@ -446,30 +469,30 @@ fn a_heading_read_top_to_bottom_cannot_replace_words_with_unrelated_ones() {
     assert_eq!(
         s.disputed[0].alternatives,
         [Alternative {
-            text: Some("Department".into()),
+            text: Some("Regional".into()),
             readers: vec!["a".to_owned(), "b".to_owned()]
         }]
     );
-    assert_eq!(texts(&prepared)[0], "Regional Library Network");
-    assert_eq!(texts(&prepared)[1], "Department of Archives");
+    assert_eq!(texts(&prepared)[0], "Department of Archives");
+    assert_eq!(texts(&prepared)[1], "Regional Library Network");
 }
 
 #[test]
-fn the_heading_swapped_but_a_block_reader_agreeing_with_vision_changes_nothing() {
-    // A block reader that reads the heading block the way Vision lists it
-    // breaks the "agreement": one reading for, one against.
+fn the_heading_swapped_but_a_block_reader_agreeing_with_the_layout_changes_nothing() {
+    // A block reader that reads the heading block the way the layout lists
+    // it breaks the "agreement": one reading for, one against.
     let page = heading_page();
-    let swapped = format!("{HEADING_TOP_TO_BOTTOM}\n{BODY}");
+    let swapped = format!("{HEADING_LOGO_FIRST}\n{BODY}");
     let prepared = prepare_one(
         &page,
         &[
             ok("page", &swapped),
-            block_ok("blk", 0, "Regional Library Network\nDepartment of Archives"),
+            block_ok("blk", 0, "Department of Archives\nRegional Library Network"),
         ],
     );
     assert_eq!(prepared.summary.replaced, Vec::new());
     assert_eq!(prepared.summary.held_dissimilar, Vec::new());
-    assert_eq!(texts(&prepared)[0], "Regional Library Network");
+    assert_eq!(texts(&prepared)[0], "Department of Archives");
 }
 
 // ---- the similarity guard ---------------------------------------------------
@@ -605,7 +628,10 @@ fn run_columns(
         &images,
         || (0..pages).map(|_| Ok(flawed_columns())).collect(),
         readers,
-        &Options::default(),
+        &Options {
+            keep_readings: true,
+            ..Options::default()
+        },
         cutter,
     )
     .unwrap()
@@ -729,7 +755,10 @@ fn a_crop_that_cannot_be_cut_costs_only_that_blocks_reading() {
     assert_eq!(failed, [("a", Some(1)), ("b", Some(1))]);
     assert_eq!(s.discarded.len(), 2);
     assert!(
-        s.discarded[0].reason.contains("no pixels"),
+        s.discarded[0]
+            .private_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("no pixels")),
         "{:?}",
         s.discarded
     );
@@ -750,7 +779,10 @@ fn a_block_with_no_words_is_not_cut_and_not_read() {
         &[vec![1u8]],
         || vec![Ok(p)],
         &readers,
-        &Options::default(),
+        &Options {
+            keep_readings: true,
+            ..Options::default()
+        },
         &cutter,
     )
     .unwrap();
@@ -798,6 +830,7 @@ fn the_worker_bound_holds_across_page_and_block_calls_together() {
     let images: Vec<Vec<u8>> = vec![vec![1], vec![2], vec![3]];
     let options = Options {
         workers: 4,
+        keep_readings: true,
         ..Options::default()
     };
     let cutter = FakeCutter::default();
@@ -859,6 +892,80 @@ fn a_panicking_reader_costs_only_its_own_call_in_the_block_pool() {
     );
 }
 
+#[test]
+fn a17_a_reader_whose_name_or_scope_panics_costs_only_itself() {
+    struct NameBoom;
+    impl Reader for NameBoom {
+        fn name(&self) -> &'static str {
+            panic!("a bug in name()");
+        }
+        fn scope(&self) -> Scope {
+            Scope::Block
+        }
+        fn read(&self, _image: &[u8], _media_type: &str) -> Result<String, ReadError> {
+            Ok("never used".to_owned())
+        }
+    }
+    struct ScopeBoom;
+    impl Reader for ScopeBoom {
+        fn name(&self) -> &'static str {
+            "scope-boom"
+        }
+        fn scope(&self) -> Scope {
+            panic!("a bug in scope()");
+        }
+        fn read(&self, _image: &[u8], _media_type: &str) -> Result<String, ReadError> {
+            Ok("never used".to_owned())
+        }
+    }
+    let cutter = FakeCutter::default();
+    let readers: Vec<Box<dyn Reader>> =
+        vec![Box::new(NameBoom), Box::new(ScopeBoom), Columns::boxed("a")];
+    let pages = run_columns(1, &readers, &cutter);
+    let s = &pages[0].summary;
+    // The good reader is unaffected.
+    assert_eq!(s.readers.len(), 3);
+    assert_eq!(s.readers[2].reader, "a");
+    assert_eq!(s.readers[2].failed, 0);
+    assert!(
+        s.readers[0].reader.contains("name() panicked"),
+        "{:?}",
+        s.readers[0]
+    );
+    assert_eq!(s.readers[1].reader, "scope-boom");
+    assert_eq!(s.readers[1].calls, 1, "a reader with no scope reads pages");
+}
+
+#[test]
+fn a11_a_reading_over_a_mebibyte_is_a_failed_call_not_a_reading() {
+    struct Rambler;
+    impl Reader for Rambler {
+        fn name(&self) -> &'static str {
+            "rambler"
+        }
+        fn scope(&self) -> Scope {
+            Scope::Block
+        }
+        fn read(&self, _image: &[u8], _media_type: &str) -> Result<String, ReadError> {
+            Ok("word ".repeat(300_000))
+        }
+    }
+    let cutter = FakeCutter::default();
+    let readers: Vec<Box<dyn Reader>> = vec![Box::new(Rambler), Columns::boxed("a")];
+    let pages = run_columns(1, &readers, &cutter);
+    let page = &pages[0];
+    assert_eq!(page.summary.readers[0].failed, 2, "both block calls failed");
+    assert!(
+        page.readings
+            .iter()
+            .filter(|o| o.reader == "rambler")
+            .all(|o| matches!(o.result, Err(ReadError::TooLarge(n)) if n == 1 << 20)),
+        "{:?}",
+        page.readings
+    );
+    assert_eq!(page.summary.readers[1].failed, 0);
+}
+
 // ---- the summary text ---------------------------------------------------------
 
 #[test]
@@ -874,8 +981,7 @@ fn the_summary_reports_scope_calls_failures_discards_and_wall_time_per_reader() 
     for needle in [
         "reader p (page): calls 1, failed 0, discarded 0, wall 0.04s",
         "reader b (block): calls 2, failed 1, discarded 0, wall 0.04s",
-        "discarded b (block 1): failed: ",
-        "connection refused",
+        "discarded b (block 1): failed: connection failed",
     ] {
         assert!(text.contains(needle), "summary lacks {needle:?}:\n{text}");
     }
@@ -883,17 +989,26 @@ fn the_summary_reports_scope_calls_failures_discards_and_wall_time_per_reader() 
 
 #[test]
 fn the_summary_counts_held_dissimilar_replacements_separately() {
-    let reading = format!("{HEADING_TOP_TO_BOTTOM}\n{BODY}");
+    let reading = format!("{HEADING_LOGO_FIRST}\n{BODY}");
     let prepared = prepare_one(&heading_page(), &[ok("a", &reading), ok("b", &reading)]);
-    let text = prepared.summary.to_string();
+    let text = prepared.summary.with_text().to_string();
     for needle in [
         "0 replaced",
         "6 disputed",
         "6 held: dissimilar",
-        "held word 0: Regional -> Department (a, b); not similar to Vision's word",
+        "held word 0: Department -> Regional (a, b); not similar to Vision's word",
     ] {
         assert!(text.contains(needle), "summary lacks {needle:?}:\n{text}");
     }
+    let safe = prepared.summary.to_string();
+    assert!(
+        safe.contains("held word 0 (a, b); not similar to Vision's word"),
+        "{safe}"
+    );
+    assert!(
+        !safe.contains("Regional") && !safe.contains("Department"),
+        "{safe}"
+    );
 }
 
 #[test]

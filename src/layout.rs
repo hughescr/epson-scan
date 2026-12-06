@@ -53,8 +53,11 @@
 //! # Reading order
 //!
 //! Blocks are ordered by a recursive XY-cut on their bounding rectangles; see
-//! [`order`]. Inside a block, lines are listed row by row from top to bottom,
-//! and left to right within a row.
+//! `order` (a private module). Inside a block, lines are listed row by row from top to bottom,
+//! and left to right within a row. Lines that are stacked within a row (each
+//! overlapping the one before it horizontally by more than half of the
+//! narrower line) are listed top first, by vertical centre, however far left
+//! the lower one starts.
 //!
 //! # Odd input
 //!
@@ -208,7 +211,8 @@ impl Default for Options {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Block {
     /// Indices of the block's lines (positions in the input), in reading
-    /// order: rows top to bottom, left to right within a row.
+    /// order: rows top to bottom, left to right within a row, stacked lines
+    /// top first.
     pub lines: Vec<usize>,
     /// Bounding rectangle of the block's lines; for an unplaceable line (see
     /// the module docs) the line's own box, as given.

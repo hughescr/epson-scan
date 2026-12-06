@@ -28,7 +28,24 @@ fn is_sandbox_failure(error: &VisionError) -> bool {
         && std::env::var_os("SANDBOX_RUNTIME").is_some()
 }
 
+/// `true` if Vision works here. When it does not, every call prints a
+/// distinct `SKIPPED:` line naming the test (the thread is named after it)
+/// and how many tests have been skipped so far, so that a run that proved
+/// nothing cannot pass for one that did: `grep SKIPPED` finds them.
 fn vision_available() -> bool {
+    static SKIPPED: AtomicUsize = AtomicUsize::new(0);
+    let available = probe_vision();
+    if !available {
+        let n = SKIPPED.fetch_add(1, Ordering::SeqCst) + 1;
+        eprintln!(
+            "SKIPPED: {} did not run: Vision is unavailable in this sandbox ({n} skipped so far in this binary)",
+            std::thread::current().name().unwrap_or("(unnamed)")
+        );
+    }
+    available
+}
+
+fn probe_vision() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| {
         match TextRecognizer::new(&vision::Options::default()).recognize(&fixture("upright.png")) {

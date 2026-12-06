@@ -1,7 +1,8 @@
 use std::ffi::OsString;
 
 use super::{
-    OVISOCR2_PROMPT, Scope, SpecError, from_spec, media_type, program_from_env, prompt_for,
+    Backend, OVISOCR2_PROMPT, Scope, SpecError, SpecOptions, distinct, from_spec, from_spec_with,
+    media_type, parse_spec, program_from_env, prompt_for,
 };
 
 /// The `OvisOCR2` prompt as documented, copied independently of the constant
@@ -21,10 +22,16 @@ fn scope(spec: &str) -> Scope {
 fn a_paddleocr_model_reads_blocks_and_every_other_model_reads_pages_by_default() {
     assert_eq!(scope("lmstudio:paddleocr-vl-1.8"), Scope::Block);
     assert_eq!(scope("lmstudio:PaddleOCR-VL"), Scope::Block);
-    assert_eq!(scope("openai:http://h:1/v1#org/paddleocr-vl"), Scope::Block);
+    assert_eq!(
+        scope("openai:http://127.0.0.1:1/v1#org/paddleocr-vl"),
+        Scope::Block
+    );
     assert_eq!(scope("lmstudio:ovisocr2-mlx"), Scope::Page);
     assert_eq!(scope("claude:haiku"), Scope::Page);
-    assert_eq!(scope("openai:http://h:1/v1#qwen2.5-vl"), Scope::Page);
+    assert_eq!(
+        scope("openai:http://127.0.0.1:1/v1#qwen2.5-vl"),
+        Scope::Page
+    );
     assert_eq!(Scope::default_for_model("paddleocr-vl"), Scope::Block);
     assert_eq!(Scope::default_for_model("ovisocr2"), Scope::Page);
 }
@@ -35,7 +42,7 @@ fn a_scope_prefix_overrides_the_default_and_leaves_the_label_alone() {
     assert_eq!(scope("block=lmstudio:ovisocr2-mlx"), Scope::Block);
     assert_eq!(scope("page=lmstudio:paddleocr-vl-1.8"), Scope::Page);
     assert_eq!(scope("page=claude:haiku"), Scope::Page);
-    assert_eq!(scope("block=openai:http://h:1/v1#m"), Scope::Block);
+    assert_eq!(scope("block=openai:http://127.0.0.1:1/v1#m"), Scope::Block);
     assert_eq!(name("block=claude:haiku"), "claude:haiku");
     assert_eq!(
         name("page=lmstudio:paddleocr-vl-1.8"),
@@ -100,17 +107,131 @@ fn specs_name_their_readers() {
         "lmstudio:paddleocr-vl-1.8"
     );
     assert_eq!(
-        name("openai:http://10.0.0.5:8080/v1#my-model"),
+        name("openai:http://127.0.0.1:8080/v1#my-model"),
+        "openai:http://127.0.0.1:8080/v1#my-model"
+    );
+    // A host that is not this machine, once allowed.
+    let remote = SpecOptions {
+        allow_remote: true,
+        ..SpecOptions::default()
+    };
+    assert_eq!(
+        from_spec_with("openai:http://10.0.0.5:8080/v1#my-model", &remote)
+            .unwrap()
+            .name(),
         "openai:http://10.0.0.5:8080/v1#my-model"
     );
 }
 
 #[test]
-fn an_openai_model_is_everything_after_the_last_hash() {
+fn an_openai_spec_is_split_at_the_first_hash_so_the_model_may_hold_more() {
+    let parsed = parse_spec(
+        "openai:http://127.0.0.1:1234/v1#org/model#2",
+        &SpecOptions::default(),
+    )
+    .unwrap();
+    let Backend::OpenAi {
+        endpoint, model, ..
+    } = parsed.backend
+    else {
+        panic!("an OpenAI backend");
+    };
+    assert_eq!(model, "org/model#2");
     assert_eq!(
-        name("openai:http://h/v1#org/model#2"),
-        "openai:http://h/v1#org/model#2"
+        (endpoint.host.as_str(), endpoint.port, endpoint.segments),
+        ("127.0.0.1", Some(1234), vec!["v1".to_owned()])
     );
+}
+
+fn parsed(spec: &str) -> super::ReaderSpec {
+    parse_spec(spec, &SpecOptions::default()).unwrap_or_else(|e| panic!("{spec}: {e}"))
+}
+
+#[test]
+fn a19_specs_are_checked_by_their_parsed_fields() {
+    let claude = parsed("block=claude:haiku");
+    assert_eq!(
+        claude.backend,
+        Backend::Claude {
+            model: "haiku".to_owned()
+        }
+    );
+    assert_eq!(claude.scope, Scope::Block);
+
+    let lm = parsed("lmstudio:paddleocr-vl-1.8");
+    let Backend::OpenAi {
+        endpoint,
+        model,
+        written_as,
+    } = lm.backend
+    else {
+        panic!("an OpenAI backend");
+    };
+    assert_eq!(
+        (
+            endpoint.host.as_str(),
+            endpoint.port,
+            endpoint.segments.as_slice()
+        ),
+        ("127.0.0.1", Some(1234), ["v1".to_owned()].as_slice())
+    );
+    assert_eq!(model, "paddleocr-vl-1.8");
+    assert_eq!(written_as, super::Written::LmStudio);
+    assert_eq!(lm.scope, Scope::Block);
+
+    let timeout = SpecOptions {
+        timeout: std::time::Duration::from_secs(300),
+        ..SpecOptions::default()
+    };
+    let spec = parse_spec("openai:http://localhost:8080/api/v1#some/model", &timeout).unwrap();
+    assert_eq!(spec.timeout, std::time::Duration::from_secs(300));
+    let Backend::OpenAi {
+        endpoint, model, ..
+    } = spec.backend
+    else {
+        panic!("an OpenAI backend");
+    };
+    assert_eq!(endpoint.host, "localhost");
+    assert_eq!(endpoint.port, Some(8080));
+    assert_eq!(endpoint.segments, ["api", "v1"]);
+    assert_eq!(model, "some/model");
+}
+
+#[test]
+fn identities_ignore_scope_and_spelling_but_not_the_server_or_model() {
+    let id = |s: &str| parsed(s).identity();
+    assert_eq!(id("lmstudio:m"), id("openai:http://127.0.0.1:1234/v1#m"));
+    assert_eq!(
+        id("lmstudio:m"),
+        id("page=openai:http://LOCALHOST:1234/v1/#m")
+    );
+    assert_eq!(id("claude:m"), id("block=claude:m"));
+    assert_ne!(id("claude:m"), id("lmstudio:m"));
+    assert_ne!(id("lmstudio:m"), id("lmstudio:n"));
+    let remote = SpecOptions {
+        allow_remote: true,
+        ..SpecOptions::default()
+    };
+    let other = parse_spec("openai:http://10.0.0.5:1234/v1#m", &remote).unwrap();
+    assert_ne!(id("lmstudio:m"), other.identity());
+}
+
+#[test]
+fn distinct_names_the_repeated_pair() {
+    let specs = [
+        parsed("lmstudio:a"),
+        parsed("claude:a"),
+        parsed("openai:http://localhost:1234/v1#a"),
+    ];
+    match distinct(&specs) {
+        Err(SpecError::Duplicate(first, second)) => {
+            assert_eq!(first, "lmstudio:a");
+            assert_eq!(second, "openai:http://localhost:1234/v1#a");
+        }
+        other => panic!("expected a duplicate, got {other:?}"),
+    }
+    assert!(distinct(&specs[..2]).is_ok());
+    assert!(distinct(&[]).is_ok());
 }
 
 #[test]

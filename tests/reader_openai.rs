@@ -6,9 +6,14 @@ use std::net::{TcpListener, TcpStream};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use scand::reader::openai::OpenAiReader;
+use scand::reader::openai::OpenAiReader as Real;
 use scand::reader::{INSTRUCTION, ReadError, Reader};
 use serde_json::{Value, json};
+
+/// An `OpenAiReader` for the stub's base URL, which the tests have as text.
+fn reader_at(base: impl AsRef<str>, model: &str) -> Real {
+    Real::new(base.as_ref().parse().expect("a base URL"), model)
+}
 
 /// Five bytes that start like a JPEG; their base64 is `/9hhYmM=`.
 const IMAGE: &[u8] = b"\xff\xd8abc";
@@ -77,6 +82,35 @@ fn serve(status: &str, body: Option<String>) -> (String, JoinHandle<Request>) {
     (base, handle)
 }
 
+/// Like [`serve`], with raw body bytes and extra header lines (each ending
+/// in `\r\n`).
+fn serve_raw(status: &str, extra_headers: &str, body: Vec<u8>) -> (String, JoinHandle<Request>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let head = format!(
+        "HTTP/1.1 {status}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let request = read_request(&mut stream);
+        // The client may stop reading a body it has no use for.
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(&body);
+        request
+    });
+    (base, handle)
+}
+
+/// A completion with a `finish_reason` (`None` leaves the key out).
+fn completion_finishing(content: &Value, finish: Option<Value>) -> String {
+    let mut choice = json!({"index": 0, "message": {"role": "assistant", "content": content}});
+    if let Some(finish) = finish {
+        choice["finish_reason"] = finish;
+    }
+    json!({ "choices": [choice] }).to_string()
+}
+
 fn completion(content: &str) -> String {
     json!({"choices": [{"index": 0, "message": {"role": "assistant", "content": content}}]})
         .to_string()
@@ -85,7 +119,7 @@ fn completion(content: &str) -> String {
 #[test]
 fn posts_the_documented_request_and_returns_the_message_text() {
     let (base, stub) = serve("200 OK", Some(completion("Template B-1\nsecond line")));
-    let reader = OpenAiReader::new(base, "some-model");
+    let reader = reader_at(base, "some-model");
     let text = reader.read(IMAGE, "image/jpeg").unwrap();
     assert_eq!(text, "Template B-1\nsecond line");
 
@@ -119,7 +153,7 @@ fn posts_the_documented_request_and_returns_the_message_text() {
 #[test]
 fn a_paddleocr_model_gets_the_bare_ocr_prompt() {
     let (base, stub) = serve("200 OK", Some(completion("text")));
-    OpenAiReader::new(base, "PaddleOCR-VL-1.8")
+    reader_at(base, "PaddleOCR-VL-1.8")
         .read(IMAGE, "image/jpeg")
         .unwrap();
     let body: Value = serde_json::from_slice(&stub.join().unwrap().body).unwrap();
@@ -129,7 +163,7 @@ fn a_paddleocr_model_gets_the_bare_ocr_prompt() {
 #[test]
 fn an_ovisocr_model_gets_its_documented_prompt() {
     let (base, stub) = serve("200 OK", Some(completion("text")));
-    OpenAiReader::new(base, "ovisocr2-mlx")
+    reader_at(base, "ovisocr2-mlx")
         .read(IMAGE, "image/jpeg")
         .unwrap();
     let body: Value = serde_json::from_slice(&stub.join().unwrap().body).unwrap();
@@ -144,9 +178,7 @@ fn an_ovisocr_model_gets_its_documented_prompt() {
 #[test]
 fn the_media_type_of_the_image_goes_into_the_data_url() {
     let (base, stub) = serve("200 OK", Some(completion("text")));
-    OpenAiReader::new(base, "m")
-        .read(IMAGE, "image/png")
-        .unwrap();
+    reader_at(base, "m").read(IMAGE, "image/png").unwrap();
     let body: Value = serde_json::from_slice(&stub.join().unwrap().body).unwrap();
     assert_eq!(
         body["messages"][0]["content"][0]["image_url"]["url"],
@@ -160,7 +192,7 @@ fn a_non_200_status_is_an_http_error_with_the_status_and_body() {
         "500 Internal Server Error",
         Some(r#"{"error":"model crashed"}"#.to_owned()),
     );
-    let result = OpenAiReader::new(base, "m").read(IMAGE, "image/jpeg");
+    let result = reader_at(base, "m").read(IMAGE, "image/jpeg");
     stub.join().unwrap();
     match result {
         Err(ReadError::Http { status, body }) => {
@@ -174,7 +206,7 @@ fn a_non_200_status_is_an_http_error_with_the_status_and_body() {
 #[test]
 fn a_body_that_is_not_json_is_a_malformed_error() {
     let (base, stub) = serve("200 OK", Some("this is not json".to_owned()));
-    let result = OpenAiReader::new(base, "m").read(IMAGE, "image/jpeg");
+    let result = reader_at(base, "m").read(IMAGE, "image/jpeg");
     stub.join().unwrap();
     assert!(matches!(result, Err(ReadError::Malformed(_))), "{result:?}");
 }
@@ -183,7 +215,7 @@ fn a_body_that_is_not_json_is_a_malformed_error() {
 fn json_without_a_message_is_a_malformed_error() {
     for body in [r#"{"choices":[]}"#, r#"{"foo":1}"#, r#"{"choices":[{}]}"#] {
         let (base, stub) = serve("200 OK", Some(body.to_owned()));
-        let result = OpenAiReader::new(base, "m").read(IMAGE, "image/jpeg");
+        let result = reader_at(base, "m").read(IMAGE, "image/jpeg");
         stub.join().unwrap();
         assert!(
             matches!(result, Err(ReadError::Malformed(_))),
@@ -196,7 +228,7 @@ fn json_without_a_message_is_a_malformed_error() {
 fn a_server_that_never_answers_times_out() {
     let (base, stub) = serve("200 OK", None);
     let started = Instant::now();
-    let reader = OpenAiReader::new(base, "m").with_timeout(Duration::from_millis(400));
+    let reader = reader_at(base, "m").with_timeout(Duration::from_millis(400));
     let result = reader.read(IMAGE, "image/jpeg");
     assert!(
         matches!(result, Err(ReadError::Timeout(_))),
@@ -214,16 +246,162 @@ fn a_server_that_is_not_there_is_a_transport_error() {
         .local_addr()
         .unwrap()
         .port();
-    let reader = OpenAiReader::new(format!("http://127.0.0.1:{port}/v1"), "m");
+    let reader = reader_at(format!("http://127.0.0.1:{port}/v1"), "m");
     assert!(matches!(
         reader.read(IMAGE, "image/jpeg"),
         Err(ReadError::Transport(_))
     ));
 }
 
+// ---- A9: strict replies ----------------------------------------------------
+
+fn read_reply(body: String) -> Result<String, ReadError> {
+    let (base, stub) = serve("200 OK", Some(body));
+    let result = reader_at(base, "m").read(IMAGE, "image/jpeg");
+    stub.join().unwrap();
+    result
+}
+
+#[test]
+fn a09_a_reply_cut_off_by_the_length_limit_is_an_error_not_a_reading() {
+    let body = completion_finishing(&json!("Template B-1 to supp"), Some(json!("length")));
+    let result = read_reply(body);
+    assert!(matches!(result, Err(ReadError::Truncated(_))), "{result:?}");
+}
+
+#[test]
+fn a09_any_finish_reason_but_stop_or_none_is_an_error() {
+    for reason in ["content_filter", "tool_calls", "function_call", "", "STOP"] {
+        let body = completion_finishing(&json!("text"), Some(json!(reason)));
+        let result = read_reply(body);
+        assert!(
+            matches!(result, Err(ReadError::Truncated(_))),
+            "{reason:?}: {result:?}"
+        );
+    }
+    for finish in [Some(json!("stop")), Some(Value::Null), None] {
+        let body = completion_finishing(&json!("text"), finish.clone());
+        assert_eq!(read_reply(body).unwrap(), "text", "{finish:?}");
+    }
+}
+
+#[test]
+fn a09_a_content_array_with_no_text_is_malformed() {
+    for content in [
+        json!([]),
+        json!([{"type": "image_url", "image_url": {"url": "x"}}]),
+        json!([{"type": "text"}]),
+        json!([{"type": "text", "text": 5}]),
+    ] {
+        let result = read_reply(completion_finishing(&content, None));
+        assert!(
+            matches!(result, Err(ReadError::Malformed(_))),
+            "{content}: {result:?}"
+        );
+    }
+    let parts = json!([{"type": "text", "text": "one"}, {"type": "text", "text": "two"}]);
+    assert_eq!(
+        read_reply(completion_finishing(&parts, None)).unwrap(),
+        "one\ntwo"
+    );
+}
+
+#[test]
+fn a09_an_empty_transcription_needs_a_present_empty_string() {
+    assert_eq!(
+        read_reply(completion_finishing(&json!(""), Some(json!("stop")))).unwrap(),
+        ""
+    );
+    for content in [Value::Null, json!(5), json!({"text": "x"})] {
+        let result = read_reply(completion_finishing(&content, None));
+        assert!(
+            matches!(result, Err(ReadError::Malformed(_))),
+            "{content}: {result:?}"
+        );
+    }
+    let result = read_reply(r#"{"choices":[{"message":{"role":"assistant"}}]}"#.to_owned());
+    assert!(matches!(result, Err(ReadError::Malformed(_))), "{result:?}");
+}
+
+#[test]
+fn a09_a_body_that_is_not_utf8_is_malformed_not_repaired() {
+    let mut body = br#"{"choices":[{"message":{"content":"caf"#.to_vec();
+    body.extend_from_slice(b"\xe9\xff");
+    body.extend_from_slice(br#""}}]}"#);
+    let (base, stub) = serve_raw("200 OK", "Content-Type: application/json\r\n", body);
+    let result = reader_at(base, "m").read(IMAGE, "image/jpeg");
+    stub.join().unwrap();
+    assert!(matches!(result, Err(ReadError::Malformed(_))), "{result:?}");
+}
+
+#[test]
+fn a09_an_error_status_is_read_first_and_only_a_bounded_excerpt_of_its_body() {
+    // 12 MB of body that is not even UTF-8: the status must still be reported.
+    let body = vec![0xFF_u8; 12 * 1024 * 1024];
+    let (base, stub) = serve_raw("500 Internal Server Error", "", body);
+    let result = reader_at(base, "m").read(IMAGE, "image/jpeg");
+    let _ = stub.join();
+    match result {
+        Err(ReadError::Http { status, body }) => {
+            assert_eq!(status, 500);
+            // 500 source bytes; each bad byte decodes to one 3-byte U+FFFD.
+            assert!(
+                body.chars().count() <= 500,
+                "the excerpt is bounded: {}",
+                body.chars().count()
+            );
+        }
+        other => panic!("expected an HTTP error, got {other:?}"),
+    }
+}
+
+#[test]
+fn a09_a_success_body_over_the_cap_is_an_error() {
+    let mut body = br#"{"choices":[{"message":{"content":""#.to_vec();
+    body.resize(body.len() + 20 * 1024 * 1024, b'a');
+    body.extend_from_slice(br#""}}]}"#);
+    let (base, stub) = serve_raw("200 OK", "", body);
+    let result = reader_at(base, "m").read(IMAGE, "image/jpeg");
+    let _ = stub.join();
+    assert!(
+        matches!(result, Err(ReadError::TooLarge(_))),
+        "a 20 MiB reply is refused: {:?}",
+        result.map(|t| t.len())
+    );
+}
+
+#[test]
+fn a06_a_redirect_is_not_followed() {
+    let (elsewhere, other) = serve("200 OK", Some(completion("from elsewhere")));
+    let (base, stub) = serve_raw(
+        "302 Found",
+        &format!("Location: {elsewhere}/chat/completions\r\n"),
+        Vec::new(),
+    );
+    let result = reader_at(base, "m").read(IMAGE, "image/jpeg");
+    stub.join().unwrap();
+    assert!(
+        matches!(result, Err(ReadError::Http { status: 302, .. })),
+        "{result:?}"
+    );
+    // The second server never saw a connection: connect to it ourselves so its
+    // thread can finish, and check it received only that.
+    let address = elsewhere
+        .trim_start_matches("http://")
+        .trim_end_matches("/v1")
+        .to_owned();
+    let _ = TcpStream::connect(&address)
+        .and_then(|mut s| s.write_all(b"POST /x HTTP/1.1\r\nContent-Length: 0\r\n\r\n"));
+    let seen = other.join().unwrap();
+    assert!(
+        seen.body.is_empty(),
+        "nothing was posted to the redirect target"
+    );
+}
+
 #[test]
 fn names_itself_after_its_spec() {
-    let reader = OpenAiReader::new("http://127.0.0.1:1234/v1", "paddleocr-vl-1.8");
+    let reader = reader_at("http://127.0.0.1:1234/v1", "paddleocr-vl-1.8");
     assert_eq!(
         reader.name(),
         "openai:http://127.0.0.1:1234/v1#paddleocr-vl-1.8"

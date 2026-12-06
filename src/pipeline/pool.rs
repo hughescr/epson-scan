@@ -15,7 +15,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::ReadOutcome;
-use crate::reader::{ReadError, Reader, media_type};
+use crate::reader::sanitise::MAX_READING;
+use crate::reader::{ReadError, Reader, Scope, media_type};
 
 /// The image of one call.
 pub(super) enum Payload<'a> {
@@ -120,7 +121,7 @@ impl<'a> Queue<'a> {
                 continue;
             };
             let started = t0.elapsed();
-            let mut outcome = read_once(reader.as_ref(), job.image.bytes());
+            let mut outcome = read_once(reader.as_ref(), job.reader, job.image.bytes());
             outcome.block = job.block;
             outcome.started = started;
             done.push(Done {
@@ -143,13 +144,35 @@ impl Drop for CloseOnDrop<'_, '_> {
     }
 }
 
+/// The label of `readers[index]`, under the same panic isolation as its
+/// calls. A reader whose `name()` panics gets a label that says so and names
+/// its position, so the run goes on and the summary shows which one it was.
+pub(super) fn safe_name(reader: &dyn Reader, index: usize) -> String {
+    catch_unwind(AssertUnwindSafe(|| reader.name().to_owned()))
+        .unwrap_or_else(|_| format!("reader {} (name() panicked)", index + 1))
+}
+
+/// The scope of a reader, with a panic in `scope()` taken as a page reader.
+pub(super) fn safe_scope(reader: &dyn Reader) -> Scope {
+    catch_unwind(AssertUnwindSafe(|| reader.scope())).unwrap_or(Scope::Page)
+}
+
 /// One timed call, with a panic turned into an error.
-fn read_once(reader: &dyn Reader, image: &[u8]) -> ReadOutcome {
+fn read_once(reader: &dyn Reader, index: usize, image: &[u8]) -> ReadOutcome {
     let started = Instant::now();
     let result = catch_unwind(AssertUnwindSafe(|| reader.read(image, media_type(image))))
-        .unwrap_or(Err(ReadError::Panicked));
+        .unwrap_or(Err(ReadError::Panicked))
+        // A reading this long is a model that ran away, not a transcription;
+        // it is a failed call, whatever the reader thought of it.
+        .and_then(|text| {
+            if text.len() > MAX_READING {
+                Err(ReadError::TooLarge(MAX_READING as u64))
+            } else {
+                Ok(text)
+            }
+        });
     ReadOutcome {
-        reader: reader.name().to_owned(),
+        reader: safe_name(reader, index),
         block: None,
         started: Duration::ZERO,
         elapsed: started.elapsed(),

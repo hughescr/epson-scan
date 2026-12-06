@@ -143,6 +143,19 @@ impl Line {
         let fit = baseline::fit(&words)?.levelled();
         Some(Self::new(words, fit.baseline, fit.height))
     }
+
+    /// Whether the writer accepts this line's geometry: finite numbers, a
+    /// positive height, and a baseline that runs rightwards within 60 degrees
+    /// of the horizontal. It is the writer's own test
+    /// ([`layout::LineFrame::new`], which does not depend on the resolution
+    /// or the page size for this verdict), so a caller can find out before
+    /// writing that a line would be skipped. Whether any word of the line has
+    /// a usable box is a separate matter, which the writer reports in
+    /// [`PageReport::words_skipped`].
+    #[must_use]
+    pub fn is_placeable(&self) -> bool {
+        layout::LineFrame::new(self.baseline, self.height, 72.0, 1.0).is_some()
+    }
 }
 
 /// One page to add: the scanner's JPEG exactly as received, its resolution,

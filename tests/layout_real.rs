@@ -39,8 +39,11 @@ fn layout_real_letter_blocks_and_reading_order() {
 
     let expected: Vec<(&str, Vec<usize>)> = vec![
         // Sender heading at the top left: a small line and the logo line,
-        // which share a row (left to right: logo line, then the small line).
-        ("sender heading", vec![1, 0]),
+        // which share a row but are stacked (they overlap horizontally by
+        // 377 of the small line's 380 px): the small line, which is higher,
+        // first, then the logo line, although the logo line starts further
+        // left.
+        ("sender heading", vec![0, 1]),
         // The one-row address fragment at the left, in two OCR fragments.
         ("left address fragment", vec![2, 3]),
         // Reference block at the top right: five OCR lines in three rows.

@@ -1,101 +1,201 @@
 //! Clean a model's reading before it is aligned to Vision's words.
 //!
-//! A model asked for a plain transcription still sometimes answers in
-//! Markdown or HTML (a vision-language OCR model emits `<br>` and image tags
-//! freely). Those tokens are not printed text; left in, each is an insertion
-//! the aligner has to explain and pushes the reading toward the guardrail.
-//! [`sanitise`] removes what is certainly markup and keeps everything else:
+//! A model asked for a plain transcription sometimes answers with markup: a
+//! vision-language OCR model emits `<br>`, `<td>` and image tags freely. Each
+//! such token is an insertion the aligner has to explain, and it pushes the
+//! reading toward the guardrail. [`sanitise`] removes the markup that the OCR
+//! models are known to emit, and **nothing else**: everything that could be
+//! printed text stays, because the aligner already copes with a stray token
+//! (it is one more difference), while deleting a printed word would make the
+//! reading disagree with the page.
 //!
-//! - HTML-style tags (`<br>`, `</p>`, `<img src="...">`, `<!-- ... -->`):
-//!   a `<` followed by a letter, `/` or `!`, up to the next `>` with no `<` in
-//!   between. The tag becomes a space so `a<br>b` stays two words. Anything
-//!   without whitespace that holds `@` or `://` is an address in angle
-//!   brackets (`<jo@example.com>`), which may be printed, and stays. A `<`
-//!   with no closing `>` stays, as does `<` before a digit or space.
-//! - Markdown images, `![alt](target)`, whole.
-//! - Code fence lines (a line starting with three backticks).
-//! - Heading markers: one to six `#` followed by a space at the start of a
-//!   line.
-//! - `*` and `+` list markers at the start of a line (followed by a space).
-//!   A `-` marker is **left alone**: whether it is Markdown or a printed dash
-//!   depends on Vision's text, which the sanitiser does not see, so the
-//!   aligner treats a stray dash like any other extra word.
-//! - Emphasis: runs of one to three `*` or `_` that open a span (at the start
-//!   of a line or after whitespace or an opening bracket, before a
-//!   non-space) and the run of the same length that closes it later on the
-//!   line (after a non-space, before the end, whitespace or punctuation).
-//!   A `*` that has no partner (`Note*`), a ` * ` between spaces, and long
-//!   runs such as a `________` fill-in line are printed text and stay.
+//! Removed:
 //!
-//! Finally whitespace is collapsed: each line is trimmed and its runs of
-//! whitespace (including no-break spaces) become one space, and empty lines
-//! are dropped. The result has one line per non-empty line of input. The
-//! function is idempotent.
+//! - **Markdown images**, `![alt](target)`, on one line, whole.
+//! - **HTML tags** whose name is one of [`TAGS`] (`img`, `table`, `thead`,
+//!   `tbody`, `tr`, `td`, `th`, `br`, `p`, `div`, `span`, `b`, `i`, `u`,
+//!   `sup`, `sub`), opening, closing or self-closing, in any case, with any
+//!   attributes. A tag becomes a space, so `a<br>b` stays two words; `<tr>`
+//!   and `</tr>` become a line break, so a table keeps one row to a line and
+//!   a space between its cells.
+//! - **Code fence lines**: a line that starts with three backticks.
+//! - **Paired bold wrappers**: `**text**` and `__text__` on one line around
+//!   non-empty text. The markers go and the text stays. A `**` opens only at
+//!   the start of the line, after whitespace or after `(`, `[`, `{`, `"` or
+//!   `'`, before text; it closes only after text, before the end of the line,
+//!   whitespace or punctuation.
+//!
+//! Left alone: any other `<...>` (`<account number>`, an address in angle
+//! brackets, a comment), leading `#`, `-`, `*` and `+`, single `*` and `_`,
+//! longer or shorter runs of them (`***-**-1234`, `____`, `_ABC_`), and
+//! unpaired `**`.
+//!
+//! Finally each line is trimmed, its runs of whitespace (including no-break
+//! spaces) become one space, and empty lines are dropped: the result has one
+//! line per non-empty line.
+//!
+//! # Guarantees
+//!
+//! - **Idempotent**: `sanitise(sanitise(x)) == sanitise(x)`. A pass that
+//!   removes one layer of markup can expose another (`**a **b** c**`), so
+//!   passes repeat until one changes nothing; the result is then a fixed
+//!   point by construction. Input that still changes after [`MAX_PASSES`]
+//!   passes is refused ([`SanitiseError::NotSettled`]).
+//! - **Linear time**: each pass scans the text a constant number of times
+//!   (no marker searches the rest of the text for a partner more than once),
+//!   and there are at most [`MAX_PASSES`] passes.
+//! - **Bounded input**: a reading over [`MAX_READING`] bytes is refused
+//!   ([`SanitiseError::TooLarge`]) before it is scanned.
+
+use std::error::Error;
+use std::fmt;
+
+/// The longest reading, in bytes, that is accepted. A page of dense text is
+/// a few thousand bytes; a reading of a megabyte is a model that ran away.
+pub const MAX_READING: usize = 1 << 20;
+
+/// The most passes before input is called unsettled.
+pub const MAX_PASSES: usize = 8;
 
 /// The longest tag, in bytes, that is removed; a `<` that is not closed within
 /// this many bytes is text.
 const MAX_TAG: usize = 1000;
 
+/// The names of the tags that are removed.
+pub const TAGS: [&str; 16] = [
+    "img", "table", "thead", "tbody", "tr", "td", "th", "br", "p", "div", "span", "b", "i", "u",
+    "sup", "sub",
+];
+
+/// Why a reading was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SanitiseError {
+    /// The reading is longer than the limit.
+    TooLarge {
+        /// Its length in bytes.
+        len: usize,
+        /// [`MAX_READING`].
+        limit: usize,
+    },
+    /// The markup nests deeper than [`MAX_PASSES`] passes can remove.
+    NotSettled,
+}
+
+impl fmt::Display for SanitiseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooLarge { len, limit } => {
+                write!(f, "the reading is {len} bytes, over the {limit}-byte limit")
+            }
+            Self::NotSettled => write!(
+                f,
+                "the reading's markup is nested more than {MAX_PASSES} deep"
+            ),
+        }
+    }
+}
+
+impl Error for SanitiseError {}
+
 /// Remove markup from a reading and collapse its whitespace. See the module
-/// docs for the rules.
-#[must_use]
-pub fn sanitise(text: &str) -> String {
-    let text = strip_markdown_images(text);
-    let text = strip_tags(&text);
+/// docs for the rules and guarantees.
+///
+/// # Errors
+/// [`SanitiseError::TooLarge`] for a reading over [`MAX_READING`] bytes;
+/// [`SanitiseError::NotSettled`] for markup nested too deeply.
+pub fn sanitise(text: &str) -> Result<String, SanitiseError> {
+    if text.len() > MAX_READING {
+        return Err(SanitiseError::TooLarge {
+            len: text.len(),
+            limit: MAX_READING,
+        });
+    }
+    let mut current = pass(text);
+    for _ in 1..MAX_PASSES {
+        let next = pass(&current);
+        if next == current {
+            return Ok(current);
+        }
+        current = next;
+    }
+    // Settled only if one more pass changes nothing.
+    if pass(&current) == current {
+        Ok(current)
+    } else {
+        Err(SanitiseError::NotSettled)
+    }
+}
+
+/// One pass of every rule, in order. Never longer than its input.
+fn pass(text: &str) -> String {
+    let text = strip_tags(text);
     let mut out = String::with_capacity(text.len());
     for raw in text.lines() {
-        let line = line_text(raw);
-        if line.is_empty() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("```") {
             continue;
         }
+        let line = strip_bold(&strip_images(trimmed));
+        let mut words = line.split_whitespace();
+        let Some(first) = words.next() else {
+            continue;
+        };
         if !out.is_empty() {
             out.push('\n');
         }
-        out.push_str(&line);
+        out.push_str(first);
+        for word in words {
+            out.push(' ');
+            out.push_str(word);
+        }
     }
     out
 }
 
-/// One line without fences, heading and list markers, or emphasis, with its
-/// whitespace collapsed; empty if nothing is left.
-fn line_text(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.starts_with("```") {
-        return String::new();
+/// `![alt](target)` on one line becomes a space.
+///
+/// Linear: a `![` that has no `](` after it, or a `](` with no `)` after it,
+/// means no later `![` can have one either, so the scan stops there.
+fn strip_images(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(start) = rest.find("![") {
+        let after = &rest[start + 2..];
+        let Some(alt) = after.find("](") else {
+            break;
+        };
+        let target = &after[alt + 2..];
+        let Some(close) = target.find(')') else {
+            break;
+        };
+        out.push_str(&rest[..start]);
+        out.push(' ');
+        rest = &target[close + 1..];
     }
-    let trimmed = strip_heading(trimmed);
-    let trimmed = strip_bullet(trimmed);
-    let emphasised = strip_emphasis(trimmed);
-    let collapsed = emphasised.split_whitespace().collect::<Vec<_>>().join(" ");
-    // A line of nothing but emphasis markers (an empty bold span).
-    if (2..=3).contains(&collapsed.len()) && collapsed.chars().all(|c| c == '*' || c == '_') {
-        return String::new();
-    }
-    collapsed
+    out.push_str(rest);
+    out
 }
 
-/// `![alt](target)` becomes a space.
-fn strip_markdown_images(text: &str) -> String {
+/// Tags from [`TAGS`] become a space, or a line break for `<tr>`/`</tr>`.
+fn strip_tags(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(start) = rest.find("![") {
+    while let Some(start) = rest.find('<') {
         out.push_str(&rest[..start]);
-        let after = &rest[start + 2..];
-        let end = after
-            .find("](")
-            .filter(|&alt| !after[..alt].contains('\n'))
-            .and_then(|alt| {
-                let target = &after[alt + 2..];
-                target
-                    .find(')')
-                    .filter(|&t| !target[..t].contains('\n'))
-                    .map(|t| alt + 2 + t + 1)
-            });
-        if let Some(end) = end {
-            out.push(' ');
-            rest = &after[end..];
+        let after = &rest[start + 1..];
+        // The tag ends at the first `>`; a `<` before it means this one is
+        // text. Looking no further than the limit keeps this linear.
+        let window = &after.as_bytes()[..after.len().min(MAX_TAG)];
+        let close = window
+            .iter()
+            .position(|&b| b == b'<' || b == b'>')
+            .filter(|&at| window[at] == b'>');
+        if let Some((at, name)) = close.and_then(|at| tag_name(&after[..at]).map(|name| (at, name)))
+        {
+            out.push(if name == "tr" { '\n' } else { ' ' });
+            rest = &after[at + 1..];
         } else {
-            out.push_str("![");
+            out.push('<');
             rest = after;
         }
     }
@@ -103,77 +203,33 @@ fn strip_markdown_images(text: &str) -> String {
     out
 }
 
-/// HTML-style tags become a space.
-fn strip_tags(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find('<') {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 1..];
-        let starts_like_tag = after
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '/' || c == '!');
-        let close = after
-            .find(['<', '>'])
-            .filter(|&at| at < MAX_TAG && after.as_bytes()[at] == b'>');
-        match close {
-            Some(at) if starts_like_tag && !is_address(&after[..at]) => {
-                out.push(' ');
-                rest = &after[at + 1..];
-            }
-            _ => {
-                out.push('<');
-                rest = after;
-            }
-        }
-    }
-    out.push_str(rest);
-    out
+/// The name of the listed tag that `inside` (the text between `<` and `>`)
+/// is, in lower case, or `None`.
+fn tag_name(inside: &str) -> Option<&'static str> {
+    let body = inside.strip_prefix('/').unwrap_or(inside);
+    let end = body
+        .find(|c: char| c.is_whitespace() || c == '/')
+        .unwrap_or(body.len());
+    let name = &body[..end];
+    TAGS.iter().find(|t| t.eq_ignore_ascii_case(name)).copied()
 }
 
-/// Whether the inside of `<...>` is an e-mail address or a URL.
-fn is_address(inside: &str) -> bool {
-    !inside.contains(char::is_whitespace) && (inside.contains('@') || inside.contains("://"))
-}
-
-/// `#`..`######` followed by a space.
-fn strip_heading(line: &str) -> &str {
-    let hashes = line.bytes().take_while(|&b| b == b'#').count();
-    if (1..=6).contains(&hashes) && line[hashes..].starts_with(' ') {
-        line[hashes..].trim_start()
-    } else {
-        line
-    }
-}
-
-/// A `*` or `+` marker followed by a space and more text.
-fn strip_bullet(line: &str) -> &str {
-    for marker in ["* ", "+ "] {
-        if let Some(rest) = line.strip_prefix(marker)
-            && !rest.trim().is_empty()
-        {
-            return rest.trim_start();
-        }
-    }
-    line
-}
-
-/// A run of one to three identical `*` or `_` characters.
-#[derive(Clone, Copy)]
-struct Run {
-    /// Byte offset of the run in the line.
-    start: usize,
-    len: usize,
+/// One run of exactly two identical `*` or `_` characters.
+struct Pair {
+    /// Byte offset of the run.
+    at: usize,
     mark: u8,
     can_open: bool,
     can_close: bool,
 }
 
-/// Remove emphasis markers that open and close a span on this line.
-fn strip_emphasis(line: &str) -> String {
+/// Remove `**x**` and `__x__` markers that pair up on this line.
+///
+/// One left-to-right scan: each mark keeps at most one opener waiting; the
+/// next run of that mark that can close takes it.
+fn strip_bold(line: &str) -> String {
     let bytes = line.as_bytes();
-    let mut runs = Vec::new();
+    let mut pairs: Vec<Pair> = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
         let mark = bytes[i];
@@ -182,44 +238,41 @@ fn strip_emphasis(line: &str) -> String {
             continue;
         }
         let len = bytes[i..].iter().take_while(|&&b| b == mark).count();
-        if len <= 3 {
+        if len == 2 {
             let before = line[..i].chars().next_back();
-            let after = line[i + len..].chars().next();
-            runs.push(Run {
-                start: i,
-                len,
+            let after = line[i + 2..].chars().next();
+            pairs.push(Pair {
+                at: i,
                 mark,
                 can_open: before.is_none_or(|c| c.is_whitespace() || "([{\"'".contains(c))
                     && after.is_some_and(|c| !c.is_whitespace()),
                 can_close: before.is_some_and(|c| !c.is_whitespace())
-                    && after.is_none_or(|c| !c.is_alphanumeric()),
+                    && after.is_none_or(|c| c.is_whitespace() || c.is_ascii_punctuation()),
             });
         }
         i += len;
     }
 
-    let mut drop = vec![false; runs.len()];
-    for open in 0..runs.len() {
-        if drop[open] || !runs[open].can_open {
-            continue;
-        }
-        let partner = (open + 1..runs.len()).find(|&close| {
-            !drop[close]
-                && runs[close].can_close
-                && runs[close].mark == runs[open].mark
-                && runs[close].len == runs[open].len
-        });
-        if let Some(close) = partner {
-            drop[open] = true;
-            drop[close] = true;
+    let mut waiting: [Option<usize>; 2] = [None, None];
+    let mut drop = vec![false; pairs.len()];
+    for (n, run) in pairs.iter().enumerate() {
+        let slot = usize::from(run.mark == b'_');
+        match waiting[slot] {
+            Some(open) if run.can_close => {
+                drop[open] = true;
+                drop[n] = true;
+                waiting[slot] = None;
+            }
+            None if run.can_open => waiting[slot] = Some(n),
+            _ => {}
         }
     }
 
     let mut out = String::with_capacity(line.len());
     let mut at = 0;
-    for (run, _) in runs.iter().zip(&drop).filter(|(_, d)| **d) {
-        out.push_str(&line[at..run.start]);
-        at = run.start + run.len;
+    for (run, _) in pairs.iter().zip(&drop).filter(|(_, d)| **d) {
+        out.push_str(&line[at..run.at]);
+        at = run.at + 2;
     }
     out.push_str(&line[at..]);
     out

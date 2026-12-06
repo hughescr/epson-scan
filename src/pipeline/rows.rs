@@ -52,17 +52,25 @@ impl LineGroup {
     /// The PDF line: with the OCR engine's geometry if the group has it, else
     /// fitted to the word boxes ([`Line::from_boxes`]). Either way a tilt under
     /// [`LEVEL_SLOPE`](crate::pdf::baseline::LEVEL_SLOPE) is written level,
-    /// because `PDFKit` cannot select along a slightly rotated line. `None`
-    /// if the group has no usable word box and no geometry.
+    /// because `PDFKit` cannot select along a slightly rotated line. The
+    /// engine's geometry is used only if the writer would accept it
+    /// ([`Line::is_placeable`]); otherwise the word boxes are used, so a
+    /// line is not lost to a bad baseline. `None` if the group has no usable
+    /// word box and no acceptable geometry.
     #[must_use]
     pub fn into_line(self) -> Option<Line> {
-        match self.geometry {
-            Some(fit) if !self.words.is_empty() => {
-                let fit = fit.levelled();
-                Some(Line::new(self.words, fit.baseline, fit.height))
+        if let Some(fit) = self.geometry.filter(|_| !self.words.is_empty()) {
+            let fit = fit.levelled();
+            let line = Line::new(self.words, fit.baseline, fit.height);
+            // The writer refuses a baseline that is not finite, runs
+            // leftwards or is steeper than 60 degrees; it would drop the
+            // line's words. The word boxes still give a baseline it takes.
+            if line.is_placeable() {
+                return Some(line);
             }
-            _ => Line::from_boxes(self.words),
+            return Line::from_boxes(line.words);
         }
+        Line::from_boxes(self.words)
     }
 }
 

@@ -2,34 +2,76 @@
 //!
 //! ```text
 //! scand process --out FILE.pdf [--reader SPEC]... [--workers N] [--dpi N]
-//!               [--expected FILE.json] PAGE.jpg...
+//!               [--expected FILE.json] [--dump-readings DIR]
+//!               [--reader-timeout SECS] [--allow-remote-readers]
+//!               [--show-text] [--strict] PAGE.jpg...
 //! ```
+//!
+//! Words that Vision found but that the PDF's text layer lacks (a line with
+//! no usable geometry, a word with no width) are counted per page and
+//! reported on stderr; the PDF is still published. With `--strict` a run
+//! with any such word fails, and nothing is published.
+//!
+//! By default nothing that was read from a page is printed: the summaries
+//! and errors hold counts, indices, reader names and error kinds. `--show-text`
+//! adds the replaced and disputed words and the raw reader diagnostics.
 //!
 //! See [`pipeline`](crate::pipeline) for what a run does and
 //! [`reader`](crate::reader) for the reader specs. With no `--reader` the PDF
 //! holds Vision's uncorrected text, in block order. A per-page summary goes to
-//! stderr. The PDF is written to `FILE.pdf.part` and renamed when complete, so
-//! a failed run leaves no partial output; nothing is written if any page
-//! cannot be read or recognized.
+//! stderr.
+//!
+//! # What a run does to the filesystem
+//!
+//! Nothing is replaced, ever (see [`publish`] for how):
+//!
+//! 1. **Before any OCR or upload** the command reads and checks every page
+//!    image (a JPEG that does not end with an end-of-image marker is a cut-off
+//!    transfer and is refused), resolves `--out`, `--expected`,
+//!    `--dump-readings` and the inputs to real files and refuses any two that
+//!    are the same file (however spelled: relative, through `..`, a symlink or
+//!    a hard link), refuses an `--out` or `--expected` that already exists,
+//!    and proves each destination directory is writable by creating and
+//!    removing a staging file there.
+//! 2. The PDF is written to a new, uniquely named, owner-only staging file in
+//!    the destination directory; it is removed on every failure path.
+//! 3. The `--expected` JSON is staged and published the same way, **before**
+//!    the PDF, so that publishing the PDF is the last step and the point of
+//!    success: a run that fails never leaves a PDF without its sidecar.
+//! 4. The PDF is published with an atomic rename that refuses to replace an
+//!    existing file; if the name was taken meanwhile the run fails with
+//!    "already exists" and the other file is untouched.
+//!
+//! `--dump-readings DIR` needs a directory that does not exist or is empty;
+//! it is created owner-only, and each reading goes to its own file created
+//! exclusively.
 //!
 //! `--expected` also writes the JSON that `tools/pdf-text-check.swift` takes
 //! as its second argument.
 //!
 //! Exit status: 0 on success, 1 if the run failed, 2 on a usage error.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{BufWriter, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::{
-    DEFAULT_DPI, DEFAULT_WORKERS, Options, PreparedPage, expected_json, prepare, write_pdf,
+    DEFAULT_DPI, DEFAULT_WORKERS, MAX_DPI, MIN_DPI, Options, PreparedPage, expected_json,
+    jpeg_is_complete, omissions, prepare, write_pdf,
 };
-use crate::reader::{Reader, from_spec};
+use crate::publish::{self, Staging};
+use crate::reader::{
+    DEFAULT_TIMEOUT, MAX_TIMEOUT_SECS, MIN_TIMEOUT_SECS, Reader, ReaderSpec, SpecOptions, distinct,
+    parse_spec,
+};
 use crate::vision;
 
-const USAGE: &str = "usage: scand process --out FILE.pdf [--reader SPEC]... [--workers N] [--dpi N] [--expected FILE.json] [--dump-readings DIR] PAGE.jpg...\n  \
+const USAGE: &str = "usage: scand process --out FILE.pdf [--reader SPEC]... [--workers N] [--dpi N] [--expected FILE.json] [--dump-readings DIR]\n  \
+[--reader-timeout SECS] [--allow-remote-readers] [--show-text] [--strict] PAGE.jpg...\n  \
 SPEC is claude:<model>, openai:<base-url>#<model> or lmstudio:<model>,\n  \
 optionally prefixed page= (one call per page image) or block= (one call per\n  \
 layout block crop); a model with paddleocr in its id reads blocks, any other pages";
@@ -40,6 +82,10 @@ pub struct Args {
     pub out: PathBuf,
     /// The readers, in the order given.
     pub readers: Vec<Box<dyn Reader>>,
+    /// The deadline of one reader call, both backends.
+    pub reader_timeout: Duration,
+    /// Whether a reader may send images to a host other than this machine.
+    pub allow_remote_readers: bool,
     /// The page images, in page order.
     pub pages: Vec<PathBuf>,
     /// Reader calls in flight at once.
@@ -50,6 +96,13 @@ pub struct Args {
     pub expected: Option<PathBuf>,
     /// Where to write every reader's raw text, if asked.
     pub dump_readings: Option<PathBuf>,
+    /// Print document text (replaced words, raw reader diagnostics) in the
+    /// per-page summaries and error messages. Off by default: a scan of
+    /// private mail must not reach a log through the program's own output.
+    pub show_text: bool,
+    /// Refuse to publish a PDF whose text layer lacks any of Vision's words.
+    /// Off: the PDF is published and the missing words are reported.
+    pub strict: bool,
 }
 
 /// The value after an option.
@@ -60,13 +113,33 @@ fn next_value<'a>(
     rest.next().ok_or_else(|| format!("{name} needs a value"))
 }
 
+/// The value of `--reader-timeout`: whole seconds, from
+/// [`MIN_TIMEOUT_SECS`] to [`MAX_TIMEOUT_SECS`].
+fn parse_timeout(text: &str) -> Result<Duration, String> {
+    text.parse::<u64>()
+        .ok()
+        .filter(|s| (MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(s))
+        .map(Duration::from_secs)
+        .ok_or_else(|| {
+            format!(
+                "--reader-timeout needs a whole number of seconds from {MIN_TIMEOUT_SECS} to {MAX_TIMEOUT_SECS}, got {text:?}"
+            )
+        })
+}
+
 /// Parse the arguments after `process`.
 ///
 /// # Errors
 /// A message naming the offending option or value.
 pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
     let mut out = None;
-    let mut readers = Vec::new();
+    // Reader specs are kept as text until every option has been seen: their
+    // timeout and the remote opt-in may come after them.
+    let mut specs: Vec<String> = Vec::new();
+    let mut reader_timeout = DEFAULT_TIMEOUT;
+    let mut allow_remote_readers = false;
+    let mut show_text = false;
+    let mut strict = false;
     let mut pages = Vec::new();
     let mut workers = DEFAULT_WORKERS;
     let mut dpi = DEFAULT_DPI;
@@ -79,11 +152,19 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
         match &*text {
             "--out" => out = Some(PathBuf::from(next_value(&mut rest, "--out")?)),
             "--reader" => {
-                let spec = next_value(&mut rest, "--reader")?
-                    .to_string_lossy()
-                    .into_owned();
-                readers.push(from_spec(&spec).map_err(|e| format!("--reader: {e}"))?);
+                specs.push(
+                    next_value(&mut rest, "--reader")?
+                        .to_string_lossy()
+                        .into_owned(),
+                );
             }
+            "--reader-timeout" => {
+                reader_timeout =
+                    parse_timeout(&next_value(&mut rest, "--reader-timeout")?.to_string_lossy())?;
+            }
+            "--allow-remote-readers" => allow_remote_readers = true,
+            "--show-text" => show_text = true,
+            "--strict" => strict = true,
             "--workers" => {
                 let n = next_value(&mut rest, "--workers")?
                     .to_string_lossy()
@@ -99,8 +180,10 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
                 dpi = n
                     .parse::<f64>()
                     .ok()
-                    .filter(|d| d.is_finite() && *d > 0.0)
-                    .ok_or_else(|| format!("--dpi needs a positive number, got {n:?}"))?;
+                    .filter(|d| d.is_finite() && (MIN_DPI..=MAX_DPI).contains(d))
+                    .ok_or_else(|| {
+                        format!("--dpi needs a number from {MIN_DPI} to {MAX_DPI}, got {n:?}")
+                    })?;
             }
             "--expected" => expected = Some(PathBuf::from(next_value(&mut rest, "--expected")?)),
             "--dump-readings" => {
@@ -119,20 +202,49 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
     if pages.is_empty() {
         return Err("no page images given".to_owned());
     }
+    let options = SpecOptions {
+        timeout: reader_timeout,
+        allow_remote: allow_remote_readers,
+    };
+    let specs = specs
+        .iter()
+        .map(|spec| parse_spec(spec, &options).map_err(|e| format!("--reader: {e}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    distinct(&specs).map_err(|e| format!("--reader: {e}"))?;
+    let readers = specs.iter().map(ReaderSpec::build).collect();
     Ok(Args {
         out,
         readers,
+        reader_timeout,
+        allow_remote_readers,
         pages,
         workers,
         dpi,
         expected,
         dump_readings,
+        show_text,
+        strict,
     })
+}
+
+/// What recognises a run's page images: one Vision result per image, in
+/// order. [`run`] passes the real one; tests pass hand-built pages, which is
+/// how the command is tested inside the sandbox (Vision does not run there).
+pub type Recognize<'a> = &'a dyn Fn(&[Vec<u8>]) -> Vec<Result<vision::Page, vision::VisionError>>;
+
+/// The real recogniser: Apple Vision.
+fn vision_recognize(images: &[Vec<u8>]) -> Vec<Result<vision::Page, vision::VisionError>> {
+    vision::recognize_pages(images, &vision::Options::default(), vision::DEFAULT_WORKERS)
 }
 
 /// Run `scand process` with the arguments after `process`, reporting on `err`.
 /// Returns the exit status.
 pub fn run(args: &[OsString], err: &mut dyn Write) -> u8 {
+    run_with(args, err, &vision_recognize)
+}
+
+/// [`run`] with another recogniser.
+pub fn run_with(args: &[OsString], err: &mut dyn Write, recognize: Recognize<'_>) -> u8 {
     let parsed = match parse_args(args) {
         Ok(parsed) => parsed,
         Err(message) => {
@@ -140,7 +252,7 @@ pub fn run(args: &[OsString], err: &mut dyn Write) -> u8 {
             return 2;
         }
     };
-    match process(&parsed, err) {
+    match process(&parsed, err, recognize) {
         Ok(()) => 0,
         Err(message) => {
             let _ = writeln!(err, "scand process: {message}");
@@ -149,58 +261,251 @@ pub fn run(args: &[OsString], err: &mut dyn Write) -> u8 {
     }
 }
 
-fn process(args: &Args, err: &mut dyn Write) -> Result<(), String> {
-    let started = Instant::now();
+// ---- checks before any work ---------------------------------------------------
+
+/// Which file a path is, for deciding whether two paths are the same one.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Identity {
+    /// An existing file or directory: device and inode, which sees through
+    /// symlinks, hard links and any spelling of the path.
+    Existing(u64, u64),
+    /// A file that does not exist yet: its directory's real path and name.
+    Future(PathBuf),
+}
+
+/// The identity of `path`.
+fn identity(path: &Path) -> Result<Identity, String> {
+    let shown = path.display();
+    match fs::metadata(path) {
+        Ok(meta) => Ok(Identity::Existing(meta.dev(), meta.ino())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if fs::symlink_metadata(path).is_ok() {
+                return Err(format!("{shown}: a symlink to nothing"));
+            }
+            let name = path
+                .file_name()
+                .ok_or_else(|| format!("{shown}: not a file name"))?;
+            let directory = match path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            let real = directory
+                .canonicalize()
+                .map_err(|e| format!("{shown}: its directory: {e}"))?;
+            Ok(Identity::Future(real.join(name)))
+        }
+        Err(e) => Err(format!("{shown}: {e}")),
+    }
+}
+
+/// The checks that must pass before any page is recognised or sent anywhere.
+struct Preflight {
+    /// The dump directory, created and empty, if one was asked for.
+    dump: Option<PathBuf>,
+}
+
+/// Read and validate the inputs, resolve and compare every path, and prove
+/// the destinations writable.
+fn preflight(args: &Args) -> Result<(Vec<Vec<u8>>, Preflight), String> {
     let images: Vec<Vec<u8>> = args
         .pages
         .iter()
-        .map(|p| fs::read(p).map_err(|e| format!("{}: {e}", p.display())))
+        .map(|p| {
+            let bytes = fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+            if jpeg_is_complete(&bytes) {
+                Ok(bytes)
+            } else {
+                Err(format!(
+                    "{}: not a complete JPEG (it does not end with an end-of-image marker; was the transfer cut short?)",
+                    p.display()
+                ))
+            }
+        })
         .collect::<Result<_, _>>()?;
+
+    // Every path this run reads or writes, named by its role.
+    let mut roles: Vec<(String, &Path)> = args
+        .pages
+        .iter()
+        .map(|p| (format!("page image {}", p.display()), p.as_path()))
+        .collect();
+    roles.push(("--out".to_owned(), &args.out));
+    if let Some(path) = &args.expected {
+        roles.push(("--expected".to_owned(), path));
+    }
+    if let Some(path) = &args.dump_readings {
+        roles.push(("--dump-readings".to_owned(), path));
+    }
+    let mut seen: HashMap<Identity, &str> = HashMap::new();
+    for (role, path) in &roles {
+        let id = identity(path)?;
+        if let Some(earlier) = seen.insert(id, role) {
+            return Err(format!(
+                "{role} ({}) is the same file as {earlier}",
+                path.display()
+            ));
+        }
+    }
+    // A sidecar or PDF inside the dump directory would be mixed into it.
+    if let Some(dump) = &args.dump_readings
+        && let Identity::Existing(dev, ino) = identity(dump)?
+    {
+        for path in [Some(&args.out), args.expected.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            let directory = match path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            if identity(directory)? == Identity::Existing(dev, ino) {
+                return Err(format!(
+                    "{} is inside the --dump-readings directory",
+                    path.display()
+                ));
+            }
+        }
+    }
+
+    for (name, path) in [
+        ("--out", Some(&args.out)),
+        ("--expected", args.expected.as_ref()),
+    ]
+    .into_iter()
+    .filter_map(|(n, p)| Some((n, p?)))
+    {
+        if fs::symlink_metadata(path).is_ok() {
+            return Err(format!(
+                "{name} {}: already exists (never replaced)",
+                path.display()
+            ));
+        }
+        Staging::create_beside(path)
+            .map(drop)
+            .map_err(|e| format!("{name} {}: cannot write there: {e}", path.display()))?;
+    }
+
+    let dump = match &args.dump_readings {
+        Some(dir) => {
+            publish::create_fresh_private_dir(dir).map_err(|e| {
+                format!(
+                    "--dump-readings {}: {e} (it must not exist, or be an empty directory)",
+                    dir.display()
+                )
+            })?;
+            Some(dir.clone())
+        }
+        None => None,
+    };
+    Ok((images, Preflight { dump }))
+}
+
+// ---- the run -------------------------------------------------------------------
+
+fn process(args: &Args, err: &mut dyn Write, recognize: Recognize<'_>) -> Result<(), String> {
+    let started = Instant::now();
+    let (images, checked) = preflight(args)?;
+    let result = run_checked(args, err, recognize, &images, started);
+    if result.is_err()
+        && let Some(dir) = &checked.dump
+    {
+        // Only succeeds on an empty directory: nothing was dumped.
+        let _ = fs::remove_dir(dir);
+    }
+    result
+}
+
+fn run_checked(
+    args: &Args,
+    err: &mut dyn Write,
+    recognize: Recognize<'_>,
+    images: &[Vec<u8>],
+    started: Instant,
+) -> Result<(), String> {
     let options = Options {
         workers: args.workers,
         dpi: args.dpi,
+        // Raw readings are held only to be written out.
+        keep_readings: args.dump_readings.is_some(),
         ..Options::default()
     };
-    let pages = prepare(
-        &images,
-        || {
-            vision::recognize_pages(
-                &images,
-                &vision::Options::default(),
-                vision::DEFAULT_WORKERS,
-            )
-        },
-        &args.readers,
-        &options,
-    )
-    .map_err(|e| e.to_string())?;
+    let pages = prepare(images, || recognize(images), &args.readers, &options).map_err(|e| {
+        if args.show_text {
+            e.reveal().to_string()
+        } else {
+            e.to_string()
+        }
+    })?;
 
     for (path, page) in args.pages.iter().zip(&pages) {
-        let _ = writeln!(err, "{}: {}", path.display(), page.summary);
+        if args.show_text {
+            let _ = writeln!(err, "{}: {}", path.display(), page.summary.with_text());
+        } else {
+            let _ = writeln!(err, "{}: {}", path.display(), page.summary);
+        }
     }
 
     if let Some(dir) = &args.dump_readings {
         dump_readings(dir, &pages)?;
     }
 
-    let part = part_path(&args.out);
-    let written = write_file(&part, &images, &pages, args.dpi);
-    let reports = match written {
-        Ok(reports) => reports,
-        Err(message) => {
-            let _ = fs::remove_file(&part);
-            return Err(message);
-        }
-    };
-    fs::rename(&part, &args.out).map_err(|e| {
-        let _ = fs::remove_file(&part);
-        format!("{}: {e}", args.out.display())
-    })?;
-    if let Some(path) = &args.expected {
-        let doc = expected_json(&pages, &reports, args.dpi);
-        let bytes = serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?;
-        fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut staged =
+        Staging::create_beside(&args.out).map_err(|e| format!("{}: {e}", args.out.display()))?;
+    let reports = write_file(&mut staged, images, &pages, args.dpi)?;
+
+    // Words Vision found that the text layer lacks are said so, never
+    // silently dropped. `--strict` makes them an error, before anything is
+    // published (the staging file goes away with `staged`).
+    let missing = omissions(&pages, &reports);
+    for o in &missing {
+        let _ = writeln!(
+            err,
+            "{}: page {}: {} {} the text layer ({} lines refused by the writer)",
+            args.out.display(),
+            o.page + 1,
+            o.words,
+            if o.words == 1 {
+                "word is missing from"
+            } else {
+                "words are missing from"
+            },
+            o.lines_skipped
+        );
     }
+    let total: usize = missing.iter().map(|o| o.words).sum();
+    if args.strict && total > 0 {
+        return Err(format!(
+            "--strict: {total} {} the text layer; nothing was published",
+            if total == 1 {
+                "word is missing from"
+            } else {
+                "words are missing from"
+            }
+        ));
+    }
+
+    // The sidecar first: publishing the PDF is the last step.
+    let sidecar = match &args.expected {
+        Some(path) => {
+            let doc = expected_json(&pages, &reports, args.dpi);
+            let bytes = serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?;
+            let mut file =
+                Staging::create_beside(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            file.file()
+                .write_all(&bytes)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            file.publish(path).map_err(|e| e.to_string())?;
+            Some(path)
+        }
+        None => None,
+    };
+    staged.publish(&args.out).map_err(|e| {
+        if let Some(path) = sidecar {
+            // The sidecar is this run's own file; without its PDF it is litter.
+            let _ = fs::remove_file(path);
+        }
+        e.to_string()
+    })?;
     let _ = writeln!(
         err,
         "{}: {} pages in {:.1} s",
@@ -211,59 +516,83 @@ fn process(args: &Args, err: &mut dyn Write) -> Result<(), String> {
     Ok(())
 }
 
-/// Write each successful reading's raw text to `DIR/page-N-READER.txt` for a
-/// whole-page reading, and to `DIR/page-N-READER-block-K.txt` for the reading
-/// of layout block `K` (`N` from 1, `K` the block's position in layout order
+/// The reader's label as it appears in a dump file name: characters other
+/// than letters, digits, `-` and `.` become `_`.
+fn file_label(label: &str) -> String {
+    label
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Write each successful reading's raw text to
+/// `DIR/page-N-rK-READER.txt` for a whole-page reading, and to
+/// `DIR/page-N-rK-READER-block-B.txt` for the reading of layout block `B`
+/// (`N` from 1; `K` from 1, the reader's position among the `--reader`
+/// options, so two readers whose labels differ only in characters the file
+/// name replaces cannot collide; `B` the block's position in layout order
 /// from 0, as in the summary; characters of the reader's label other than
-/// letters, digits, `-` and `.` become `_`), creating `DIR` if needed.
+/// letters, digits, `-` and `.` become `_`).
+///
+/// `DIR` is created owner-only if it does not exist and must otherwise be an
+/// empty directory; every file is created exclusively with mode 0600, so a
+/// stale or foreign file is never overwritten or followed.
 ///
 /// # Errors
 /// A message naming the path that could not be written.
 pub fn dump_readings(dir: &Path, pages: &[PreparedPage]) -> Result<(), String> {
-    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    publish::create_fresh_private_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for (n, page) in pages.iter().enumerate() {
+        // Readers in the order of the summary; any not listed there follow in
+        // order of first appearance.
+        let mut order: Vec<&str> = page
+            .summary
+            .readers
+            .iter()
+            .map(|r| r.reader.as_str())
+            .collect();
+        for outcome in &page.readings {
+            if !order.contains(&outcome.reader.as_str()) {
+                order.push(&outcome.reader);
+            }
+        }
         for outcome in &page.readings {
             let Ok(text) = &outcome.result else { continue };
-            let label: String = outcome
-                .reader
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
-                        c
-                    } else {
-                        '_'
-                    }
-                })
-                .collect();
+            let index = order
+                .iter()
+                .position(|r| *r == outcome.reader)
+                .map_or(0, |i| i + 1);
+            let label = file_label(&outcome.reader);
             let name = match outcome.block {
-                Some(block) => format!("page-{}-{label}-block-{block}.txt", n + 1),
-                None => format!("page-{}-{label}.txt", n + 1),
+                Some(block) => format!("page-{}-r{index}-{label}-block-{block}.txt", n + 1),
+                None => format!("page-{}-r{index}-{label}.txt", n + 1),
             };
             let path = dir.join(name);
-            fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+            publish::create_private_file(&path)
+                .and_then(|mut file| file.write_all(text.as_bytes()))
+                .map_err(|e| format!("{}: {e}", path.display()))?;
         }
     }
     Ok(())
 }
 
-/// `FILE.pdf` becomes `FILE.pdf.part`.
-fn part_path(out: &Path) -> PathBuf {
-    let mut name = out.as_os_str().to_owned();
-    name.push(".part");
-    PathBuf::from(name)
-}
-
+/// Write the PDF into the staging file and return the writer's reports.
 fn write_file(
-    path: &Path,
+    staged: &mut Staging,
     images: &[Vec<u8>],
     pages: &[PreparedPage],
     dpi: f64,
 ) -> Result<Vec<crate::pdf::PageReport>, String> {
-    let file = File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let shown = staged.path().display().to_string();
     let (mut sink, reports) =
-        write_pdf(BufWriter::new(file), images, pages, dpi).map_err(|e| e.to_string())?;
-    sink.flush()
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+        write_pdf(BufWriter::new(staged.file()), images, pages, dpi).map_err(|e| e.to_string())?;
+    sink.flush().map_err(|e| format!("{shown}: {e}"))?;
     Ok(reports)
 }
 
