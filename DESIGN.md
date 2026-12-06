@@ -162,11 +162,16 @@ without a scanner.
 | Settling | feeder empty again | Waiting | cancel timer |
 | Settling | timer expires, still loaded | Scanning | start a job |
 | Scanning | job done, feeder empty | Waiting | — |
+| Scanning | job done, paper still in feeder | Settling | start settle timer |
 | Scanning | job failed, paper still in feeder | Blocked | notify |
+| Scanning | job done, scanner gone | Absent | — |
+| Scanning | job failed, scanner gone | Absent | notify |
 | Blocked | feeder empty (or status leaves its error state) | Waiting | — |
-| any | scanner disappears | Absent | a running job handles its own errors |
+| not Scanning | scanner disappears | Absent | cancel timer if Settling |
+| Scanning | scanner disappears | Scanning | none; the job reports its own outcome |
 
-Blocked stops a jam from causing a scan loop. The eSCL values for a jam or an
+Blocked stops a jam from causing a scan loop. Only the job ends Scanning, so a
+scanner that drops off and re-announces mid-job cannot start a second job. The eSCL values for a jam or an
 open cover are not yet observed (trigger spike).
 
 ## Document flow

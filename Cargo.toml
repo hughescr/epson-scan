@@ -1,0 +1,26 @@
+[package]
+name = "scand"
+version = "0.1.0"
+edition = "2024"
+description = "Background program that scans from an Epson ES-C320W and writes searchable PDFs"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "scand"
+path = "src/main.rs"
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
