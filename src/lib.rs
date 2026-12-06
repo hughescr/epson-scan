@@ -7,11 +7,15 @@
 //! Vision's words is in [`correct`]. Apple Vision text recognition (macOS
 //! only) is in [`vision`]. The pure grouping of a page's lines into blocks in
 //! reading order, for the PDF text layer and for cutting correction regions,
-//! is in [`layout`].
+//! is in [`layout`]. The language-model readers that transcribe a page image
+//! blind are in [`reader`]. The end-to-end run from page JPEGs to a corrected
+//! searchable PDF, and the `scand process` command, are in [`pipeline`].
 
 pub mod correct;
 pub mod esci2;
 pub mod layout;
 pub mod pdf;
+pub mod pipeline;
+pub mod reader;
 pub mod trigger;
 pub mod vision;

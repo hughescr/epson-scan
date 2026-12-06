@@ -29,6 +29,7 @@ use std::io::{self, BufWriter, Write};
 use std::process::ExitCode;
 
 use scand::pdf::{Line, Page, PdfWriter, Word};
+use scand::pipeline::rows::{LineGroup, merge_rows};
 use serde_json::Value;
 
 /// Counts the bytes that pass through it.
@@ -77,67 +78,17 @@ fn read_groups(path: &str) -> Result<Vec<Vec<Word>>, String> {
         .collect()
 }
 
-/// The box `(left, top, right, bottom)` around some words.
-fn extent(words: &[Word]) -> (f64, f64, f64, f64) {
-    words.iter().fold(
-        (
-            f64::INFINITY,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            f64::NEG_INFINITY,
-        ),
-        |(l, t, r, b), w| {
-            (
-                l.min(w.x),
-                t.min(w.y),
-                r.max(w.x + w.width),
-                b.max(w.y + w.height),
-            )
-        },
-    )
-}
-
-/// Whether two word groups are fragments of one printed row: their boxes
-/// overlap vertically by at least half of the shorter one, and the left one
-/// ends before the right one starts, or overlaps it by less than a quarter of
-/// a text height, and the gap is less than three text heights. (Vision reports
-/// "PHILADELPHIA PA" and "0 19255" as two lines.)
-fn same_row(a: &[Word], b: &[Word]) -> bool {
-    let ((al, at, ar, ab), (bl, bt, br, bb)) = (extent(a), extent(b));
-    let overlap = ab.min(bb) - at.max(bt);
-    let shorter = (ab - at).min(bb - bt);
-    let taller = (ab - at).max(bb - bt);
-    let gap = if al <= bl { bl - ar } else { al - br };
-    overlap >= shorter / 2.0 && (-0.25 * taller..3.0 * taller).contains(&gap)
-}
-
-/// Merge fragments of one printed row into one group, words in left-to-right
-/// order; the groups keep the order of their first fragment.
-fn merge_rows(mut groups: Vec<Vec<Word>>) -> Vec<Vec<Word>> {
-    'again: loop {
-        for i in 0..groups.len() {
-            for j in i + 1..groups.len() {
-                if same_row(&groups[i], &groups[j]) {
-                    let mut tail = groups.remove(j);
-                    groups[i].append(&mut tail);
-                    groups[i].sort_by(|p, q| p.x.total_cmp(&q.x));
-                    continue 'again;
-                }
-            }
-        }
-        return groups;
-    }
-}
-
 /// The lines of a `vision-words.swift` file, each fitted from its word boxes.
-/// With `merge`, fragments of one printed row become one line. A group with no
-/// usable word box is dropped (with a note).
+/// With `merge`, fragments of one printed row become one line
+/// ([`scand::pipeline::rows::merge_rows`]; the whole page counts as one
+/// layout block here). A group with no usable word box is dropped (with a
+/// note).
 fn read_lines(path: &str, merge: bool) -> Result<Vec<Line>, String> {
-    let groups = read_groups(path)?;
+    let groups: Vec<LineGroup> = read_groups(path)?.into_iter().map(LineGroup::new).collect();
     let groups = if merge { merge_rows(groups) } else { groups };
     let mut out = Vec::new();
-    for words in groups {
-        match Line::from_boxes(words) {
+    for group in groups {
+        match group.into_line() {
             Some(line) => out.push(line),
             None => eprintln!("{path}: a line without a usable word box was dropped"),
         }

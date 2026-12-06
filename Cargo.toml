@@ -23,13 +23,20 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 objc2-image-io = { version = "0.3.2", default-features = false, features = ["std", "CGImageSource", "objc2-core-graphics"] }
 objc2-vision = { version = "0.3.2", default-features = false, features = ["std", "VNRecognizeTextRequest", "VNRequestHandler", "VNObservation", "VNRequest", "objc2-core-foundation"] }
 
+# JSON for the model readers' requests and replies (src/reader) and the OCR
+# word-box file read by examples/sample_pdf.rs.
+serde_json = "1"
+# Base64 of the page image for the model readers' requests.
+base64 = "0.23"
+# Small blocking HTTP client for the OpenAI-compatible reader (local server,
+# plain HTTP). No TLS, compression or JSON features: nothing leaves the Mac.
+ureq = { version = "3", default-features = false }
+
 [dev-dependencies]
 # Independent PDF reader for the round-trip test of the PDF writer.
 lopdf = { version = "0.48", default-features = false }
 # Inflates the writer's hand-made zlib streams in tests.
 flate2 = "1"
-# Reads the OCR word-box JSON in examples/sample_pdf.rs.
-serde_json = "1"
 
 [lints.rust]
 unsafe_code = "deny"

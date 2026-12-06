@@ -1,0 +1,890 @@
+//! Pipeline logic on hand-built Vision pages and fake readers. No Vision, no
+//! model, no network.
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use super::*;
+use crate::correct::{Candidate, Source};
+use crate::pdf;
+use crate::vision::{self, Point, Rect};
+
+const TINY_JPEG: &[u8] = include_bytes!("../../tests/fixtures/tiny-baseline.jpg");
+
+// ---- builders ------------------------------------------------------------
+
+const CHAR_W: f64 = 20.0;
+const HEIGHT: f64 = 40.0;
+const SPACE: f64 = 20.0;
+
+fn corners(r: Rect) -> [Point; 4] {
+    [
+        Point { x: r.x, y: r.y },
+        Point {
+            x: r.x + r.width,
+            y: r.y,
+        },
+        Point {
+            x: r.x + r.width,
+            y: r.y + r.height,
+        },
+        Point {
+            x: r.x,
+            y: r.y + r.height,
+        },
+    ]
+}
+
+fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
+    Rect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+fn vword(text: &str, x: f64, y: f64, width: f64) -> vision::Word {
+    let bounds = rect(x, y, width, HEIGHT);
+    vision::Word {
+        text: text.to_owned(),
+        bounds,
+        corners: corners(bounds),
+    }
+}
+
+/// A line of words at `(x, y)`, each as wide as its characters, with its
+/// corners equal to its box.
+fn text_line(text: &str, x: f64, y: f64) -> vision::Line {
+    let mut at = x;
+    let mut words = Vec::new();
+    for w in text.split_whitespace() {
+        #[allow(clippy::cast_precision_loss)]
+        let width = CHAR_W * w.chars().count() as f64;
+        words.push(vword(w, at, y, width));
+        at += width + SPACE;
+    }
+    let bounds = rect(x, y, at - SPACE - x, HEIGHT);
+    vision::Line {
+        text: text.to_owned(),
+        candidates: vec![text.to_owned()],
+        bounds,
+        corners: corners(bounds),
+        words,
+    }
+}
+
+fn page(lines: Vec<vision::Line>) -> vision::Page {
+    vision::Page {
+        width: 3000,
+        height: 3000,
+        lines,
+    }
+}
+
+fn ok(name: &str, text: &str) -> ReadOutcome {
+    ReadOutcome {
+        reader: name.to_owned(),
+        elapsed: Duration::from_millis(10),
+        result: Ok(text.to_owned()),
+    }
+}
+
+fn failed(name: &str) -> ReadOutcome {
+    ReadOutcome {
+        reader: name.to_owned(),
+        elapsed: Duration::from_millis(5),
+        result: Err(ReadError::Transport("connection refused".to_owned())),
+    }
+}
+
+/// Each line's words joined with spaces, in written order.
+fn texts(prepared: &PreparedPage) -> Vec<String> {
+    prepared
+        .lines
+        .iter()
+        .map(|l| {
+            l.words
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect()
+}
+
+fn prepare_one(page: &vision::Page, outcomes: &[ReadOutcome]) -> PreparedPage {
+    prepare_page(page, outcomes, &Options::default())
+}
+
+// ---- one block: a short paragraph ------------------------------------------
+
+const VISION_PARAGRAPH: [&str; 3] = [
+    "Complete Template B-l to",
+    "support the changes",
+    "you made today",
+];
+const READING_PARAGRAPH: &str = "Complete Template B-1 to\nsupport the changes\nyou made today";
+
+fn paragraph() -> vision::Page {
+    page(
+        VISION_PARAGRAPH
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                #[allow(clippy::cast_precision_loss)]
+                text_line(t, 100.0, 100.0 + 50.0 * i as f64)
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn two_readers_agreeing_replace_the_word_and_nothing_else() {
+    let prepared = prepare_one(
+        &paragraph(),
+        &[ok("a", READING_PARAGRAPH), ok("b", READING_PARAGRAPH)],
+    );
+    assert_eq!(
+        texts(&prepared),
+        [
+            "Complete Template B-1 to",
+            "support the changes",
+            "you made today"
+        ]
+    );
+    let s = &prepared.summary;
+    assert_eq!(s.words, 10);
+    assert_eq!(
+        s.replaced,
+        [Replacement {
+            word: 2,
+            vision: "B-l".into(),
+            text: "B-1".into(),
+            readers: vec!["a".into(), "b".into()],
+        }]
+    );
+    assert!(s.disputed.is_empty() && s.held.is_empty() && s.discarded.is_empty());
+}
+
+#[test]
+fn the_prepared_page_keeps_every_reader_outcome_for_diagnosis() {
+    let outcomes = [ok("a", READING_PARAGRAPH), failed("down")];
+    let prepared = prepare_one(&paragraph(), &outcomes);
+    assert_eq!(prepared.readings, outcomes);
+}
+
+#[test]
+fn a_replacement_keeps_the_position_of_vision_s_word() {
+    let prepared = prepare_one(
+        &paragraph(),
+        &[ok("a", READING_PARAGRAPH), ok("b", READING_PARAGRAPH)],
+    );
+    let vision_box = &paragraph().lines[0].words[2].bounds;
+    let word = &prepared.lines[0].words[2];
+    assert_eq!(word.text, "B-1");
+    assert_eq!(
+        (word.x, word.y, word.width, word.height),
+        (
+            vision_box.x,
+            vision_box.y,
+            vision_box.width,
+            vision_box.height
+        )
+    );
+}
+
+#[test]
+fn a_dispute_keeps_vision_s_word_and_is_reported() {
+    // One reader agrees with Vision, one differs: neither wins.
+    let prepared = prepare_one(
+        &paragraph(),
+        &[
+            ok("a", READING_PARAGRAPH),
+            ok("b", &VISION_PARAGRAPH.join("\n")),
+        ],
+    );
+    assert_eq!(texts(&prepared)[0], "Complete Template B-l to");
+    let s = &prepared.summary;
+    assert_eq!(s.replaced, Vec::new());
+    assert_eq!(s.disputed.len(), 1);
+    assert_eq!(s.disputed[0].word, 2);
+    assert_eq!(s.disputed[0].vision, "B-l");
+    assert_eq!(
+        s.disputed[0].alternatives,
+        [Alternative {
+            text: Some("B-1".into()),
+            readers: vec!["a".into()]
+        }]
+    );
+}
+
+#[test]
+fn a_single_reader_that_differs_only_disputes() {
+    let prepared = prepare_one(
+        &paragraph(),
+        &[ok("a", &READING_PARAGRAPH.replace("changes", "chances"))],
+    );
+    // "B-1" and "chances" both differ from Vision, and one reading cannot
+    // outvote Vision.
+    assert_eq!(texts(&prepared)[0], "Complete Template B-l to");
+    assert_eq!(texts(&prepared)[1], "support the changes");
+    assert_eq!(prepared.summary.disputed.len(), 2);
+    assert_eq!(prepared.summary.replaced, Vec::new());
+}
+
+#[test]
+fn the_digit_rule_one_reader_two_agreeing_two_disagreeing() {
+    // One reader: never replaced.
+    let one = prepare_one(&paragraph(), &[ok("a", READING_PARAGRAPH)]);
+    assert_eq!(texts(&one)[0], "Complete Template B-l to");
+    assert_eq!(one.summary.disputed.len(), 1);
+
+    // Two agreeing: replaced.
+    let agree = prepare_one(
+        &paragraph(),
+        &[ok("a", READING_PARAGRAPH), ok("b", READING_PARAGRAPH)],
+    );
+    assert_eq!(texts(&agree)[0], "Complete Template B-1 to");
+
+    // Two disagreeing about the digit word: Vision stays.
+    let disagree = prepare_one(
+        &paragraph(),
+        &[
+            ok("a", READING_PARAGRAPH),
+            ok("b", &READING_PARAGRAPH.replace("B-1", "B-I")),
+        ],
+    );
+    assert_eq!(texts(&disagree)[0], "Complete Template B-l to");
+    assert_eq!(disagree.summary.disputed.len(), 1);
+    assert_eq!(disagree.summary.replaced, Vec::new());
+}
+
+#[test]
+fn apply_decision_holds_digit_words_unless_two_readers_agree() {
+    let replace = |text: &str, readings: Vec<usize>| Decision::Replace {
+        text: text.to_owned(),
+        readings,
+    };
+    // A digit in the replacement or in Vision's word: two readers needed.
+    assert_eq!(
+        apply_decision("B-l", &replace("B-1", vec![0])),
+        Applied::Held("B-1".into())
+    );
+    assert_eq!(
+        apply_decision("4O", &replace("forty", vec![1])),
+        Applied::Held("forty".into())
+    );
+    assert_eq!(
+        apply_decision("B-l", &replace("B-1", vec![0, 1])),
+        Applied::Replace("B-1".into())
+    );
+    // No digit anywhere: the decision stands on its own.
+    assert_eq!(
+        apply_decision("chance", &replace("change", vec![0])),
+        Applied::Replace("change".into())
+    );
+    assert_eq!(apply_decision("x", &Decision::Keep), Applied::Keep);
+    let dispute = Decision::Dispute {
+        candidates: vec![Candidate {
+            text: Some("x".into()),
+            sources: vec![Source::Vision],
+        }],
+    };
+    assert_eq!(apply_decision("x", &dispute), Applied::Dispute);
+}
+
+#[test]
+fn a_failing_reader_costs_only_its_own_reading() {
+    let prepared = prepare_one(
+        &paragraph(),
+        &[
+            failed("down"),
+            ok("a", READING_PARAGRAPH),
+            ok("b", READING_PARAGRAPH),
+        ],
+    );
+    assert_eq!(texts(&prepared)[0], "Complete Template B-1 to");
+    let s = &prepared.summary;
+    assert_eq!(s.replaced.len(), 1);
+    assert_eq!(s.discarded.len(), 1);
+    assert_eq!(s.discarded[0].reader, "down");
+    assert!(
+        s.discarded[0].reason.contains("connection refused"),
+        "{}",
+        s.discarded[0].reason
+    );
+    // Timings cover every reader, failed or not.
+    let names: Vec<&str> = s.timings.iter().map(|t| t.reader.as_str()).collect();
+    assert_eq!(names, ["down", "a", "b"]);
+    assert!(!s.timings[0].succeeded && s.timings[1].succeeded);
+    assert_eq!(s.timings[1].elapsed, Duration::from_millis(10));
+}
+
+#[test]
+fn every_reader_failing_leaves_vision_s_text() {
+    let prepared = prepare_one(&paragraph(), &[failed("a"), failed("b")]);
+    assert_eq!(texts(&prepared), VISION_PARAGRAPH);
+    assert_eq!(prepared.summary.discarded.len(), 2);
+}
+
+#[test]
+fn no_readers_gives_vision_s_text_in_block_order() {
+    let prepared = prepare_one(&paragraph(), &[]);
+    assert_eq!(texts(&prepared), VISION_PARAGRAPH);
+    let s = &prepared.summary;
+    assert_eq!((s.words, s.blocks), (10, 1));
+    assert!(s.replaced.is_empty() && s.disputed.is_empty() && s.timings.is_empty());
+}
+
+#[test]
+fn a_page_with_no_text_gives_no_lines() {
+    let prepared = prepare_one(&page(Vec::new()), &[ok("a", "stray words")]);
+    assert_eq!(prepared.lines, Vec::new());
+    assert_eq!(prepared.summary.words, 0);
+}
+
+#[test]
+fn a_garbage_reading_is_discarded_with_its_reason_and_changes_nothing() {
+    let prepared = prepare_one(
+        &paragraph(),
+        &[
+            ok("good", READING_PARAGRAPH),
+            ok(
+                "garbage",
+                "completely unrelated words that share nothing here",
+            ),
+        ],
+    );
+    assert_eq!(texts(&prepared), VISION_PARAGRAPH);
+    let d = &prepared.summary.discarded;
+    assert_eq!(d.len(), 1);
+    assert_eq!(d[0].reader, "garbage");
+    assert!(d[0].reason.contains('%'), "{}", d[0].reason);
+}
+
+#[test]
+fn readings_are_sanitised_before_alignment() {
+    let marked_up =
+        "**Complete** Template B-1 to<br>support the changes\n![x](y.png)\nyou made today";
+    let prepared = prepare_one(&paragraph(), &[ok("a", marked_up), ok("b", marked_up)]);
+    assert_eq!(texts(&prepared)[0], "Complete Template B-1 to");
+    assert_eq!(prepared.summary.discarded, Vec::new());
+    assert_eq!(prepared.summary.insertions, 0);
+}
+
+#[test]
+fn regroups_and_insertions_are_counted_and_never_applied() {
+    // "supportthe" joins two Vision words (a regroup: same text); "extra" is a
+    // word Vision does not have (an insertion: never placed). They are apart
+    // so that the aligner cannot trade one for the other.
+    let reading = "Complete Template B-1 to\nsupportthe changes extra\nyou made today";
+    let prepared = prepare_one(&paragraph(), &[ok("a", reading), ok("b", reading)]);
+    assert_eq!(
+        texts(&prepared),
+        [
+            "Complete Template B-1 to",
+            "support the changes",
+            "you made today"
+        ]
+    );
+    assert_eq!(prepared.summary.regroups, 2);
+    assert_eq!(prepared.summary.insertions, 2);
+}
+
+// ---- two columns -------------------------------------------------------------
+
+const ROWS: usize = 6;
+
+fn letter(i: usize) -> char {
+    char::from(b'a' + u8::try_from(i).unwrap())
+}
+
+/// The text of one cell: three words, the last of the bottom-left cell being
+/// Vision's "B-l".
+fn cell(column: char, row: usize) -> String {
+    let words: Vec<String> = (0..3)
+        .map(|k| {
+            if column == 'L' && row == ROWS - 1 && k == 2 {
+                "B-l".to_owned()
+            } else {
+                format!("{column}{}{}", letter(row), letter(k))
+            }
+        })
+        .collect();
+    words.join(" ")
+}
+
+/// Two columns far apart, rows of 50 px pitch. Vision lists them row by row,
+/// left cell then right cell.
+fn two_columns() -> vision::Page {
+    let mut lines = Vec::new();
+    for row in 0..ROWS {
+        #[allow(clippy::cast_precision_loss)]
+        let y = 100.0 + 50.0 * row as f64;
+        lines.push(text_line(&cell('L', row), 100.0, y));
+        lines.push(text_line(&cell('R', row), 1500.0, y));
+    }
+    page(lines)
+}
+
+fn left_then_right(fix: bool) -> String {
+    let column = |c: char| (0..ROWS).map(|r| cell(c, r)).collect::<Vec<_>>().join("\n");
+    let text = format!("{}\n{}", column('L'), column('R'));
+    if fix {
+        text.replace("B-l", "B-1")
+    } else {
+        text
+    }
+}
+
+fn straight_across(fix: bool) -> String {
+    let text = (0..ROWS)
+        .map(|r| format!("{} {}", cell('L', r), cell('R', r)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if fix {
+        text.replace("B-l", "B-1")
+    } else {
+        text
+    }
+}
+
+#[test]
+fn words_are_numbered_in_layout_order_so_a_column_by_column_reading_aligns() {
+    let vision_page = two_columns();
+    let layout = layout::group_page(&vision_page, &layout::Options::default());
+    assert_eq!(layout.blocks.len(), 2, "two columns are two blocks");
+    let words = flat_words(&vision_page, &layout);
+    assert_eq!(words.len(), ROWS * 6);
+    // All of the left block, then all of the right block.
+    assert_eq!(words[0], "Laa");
+    assert_eq!(words[ROWS * 3 - 1], "B-l");
+    assert_eq!(words[ROWS * 3], "Raa");
+
+    let prepared = prepare_one(
+        &vision_page,
+        &[
+            ok("a", &left_then_right(true)),
+            ok("b", &left_then_right(true)),
+        ],
+    );
+    assert_eq!(prepared.summary.discarded, Vec::new());
+    assert_eq!(prepared.summary.replaced.len(), 1);
+    assert_eq!(prepared.summary.replaced[0].word, ROWS * 3 - 1);
+    assert_eq!(
+        texts(&prepared)[ROWS - 1],
+        cell('L', ROWS - 1).replace("B-l", "B-1")
+    );
+}
+
+#[test]
+fn a_reading_straight_across_the_columns_is_discarded_not_applied() {
+    let vision_page = two_columns();
+    let prepared = prepare_one(
+        &vision_page,
+        &[
+            ok("col-a", &left_then_right(true)),
+            ok("col-b", &left_then_right(true)),
+            ok("across", &straight_across(true)),
+        ],
+    );
+    let discarded: Vec<&str> = prepared
+        .summary
+        .discarded
+        .iter()
+        .map(|d| d.reader.as_str())
+        .collect();
+    assert_eq!(discarded, ["across"]);
+    // The two column readers still carry the fix.
+    assert_eq!(
+        prepared
+            .summary
+            .replaced
+            .iter()
+            .map(|r| r.readers.clone())
+            .collect::<Vec<_>>(),
+        [vec!["col-a".to_owned(), "col-b".to_owned()]]
+    );
+}
+
+#[test]
+fn the_across_reader_cannot_corrupt_text_even_when_it_is_the_only_help() {
+    let vision_page = two_columns();
+    let prepared = prepare_one(
+        &vision_page,
+        &[
+            ok("col", &left_then_right(true)),
+            ok("across", &straight_across(true)),
+        ],
+    );
+    assert_eq!(prepared.summary.discarded.len(), 1);
+    // The surviving column reading is one reader, so the digit word is only
+    // disputed; every word is Vision's.
+    let vision_texts: Vec<String> = prepare_one(&vision_page, &[])
+        .lines
+        .iter()
+        .map(line_text)
+        .collect();
+    assert_eq!(texts(&prepared), vision_texts);
+    assert_eq!(prepared.summary.disputed.len(), 1);
+}
+
+fn line_text(l: &pdf::Line) -> String {
+    l.words
+        .iter()
+        .map(|w| w.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn lines_are_written_block_by_block_in_layout_order() {
+    let prepared = prepare_one(&two_columns(), &[]);
+    let expected: Vec<String> = ['L', 'R']
+        .iter()
+        .flat_map(|&c| (0..ROWS).map(move |r| cell(c, r)))
+        .collect();
+    assert_eq!(texts(&prepared), expected);
+    assert_eq!(prepared.summary.blocks, 2);
+}
+
+// ---- rows and baselines ------------------------------------------------------
+
+/// A fragment whose word boxes end at `y + HEIGHT` but whose line corners
+/// reach `drop` pixels lower, so the two baselines can be told apart.
+fn fragment(text: &str, x: f64, y: f64, drop: f64) -> vision::Line {
+    let mut line = text_line(text, x, y);
+    let mut deep = line.bounds;
+    deep.height += drop;
+    line.corners = corners(deep);
+    line
+}
+
+#[test]
+fn fragments_of_one_row_in_one_block_merge_into_one_line() {
+    // Gap 30 px: same block (limit 2 x 40) and same printed row.
+    let left = fragment("PHILADELPHIA PA", 100.0, 500.0, 8.0);
+    let right_x = left.bounds.x + left.bounds.width + 30.0;
+    let right = fragment("0 19255", right_x, 500.0, 8.0);
+    let prepared = prepare_one(&page(vec![left, right]), &[]);
+    assert_eq!(texts(&prepared), ["PHILADELPHIA PA 0 19255"]);
+    // A merged line is fitted to its word boxes, not to the corners.
+    let base = prepared.lines[0].baseline;
+    assert!((base.start.1 - 540.0).abs() < 1.5, "{base:?}");
+}
+
+#[test]
+fn fragments_on_one_row_in_different_blocks_stay_separate_lines() {
+    // Gap 100 px: wider than the block limit (80 px), narrower than the old
+    // merge limit (3 x 40 = 120 px).
+    let left = fragment("PHILADELPHIA PA", 100.0, 500.0, 8.0);
+    let right_x = left.bounds.x + left.bounds.width + 100.0;
+    let right = fragment("0 19255", right_x, 500.0, 8.0);
+    let vision_page = page(vec![left, right]);
+    let layout = layout::group_page(&vision_page, &layout::Options::default());
+    assert_eq!(layout.blocks.len(), 2);
+    let prepared = prepare_one(&vision_page, &[]);
+    assert_eq!(texts(&prepared), ["PHILADELPHIA PA", "0 19255"]);
+    // An unmerged line takes its baseline from Vision's corner points.
+    for line in &prepared.lines {
+        assert!(
+            (line.baseline.start.1 - 548.0).abs() < 1e-9,
+            "{:?}",
+            line.baseline
+        );
+        assert!((line.height - 48.0).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn the_baseline_follows_the_corners_with_a_real_tilt_kept() {
+    // The text itself is rotated by slope 0.1: bottom-left (100, 540),
+    // bottom-right (500, 580), top edge 40 px above, perpendicular-ish.
+    let mut line = text_line("tilted text", 100.0, 500.0);
+    line.corners = [
+        Point { x: 100.0, y: 500.0 },
+        Point { x: 500.0, y: 540.0 },
+        Point { x: 500.0, y: 580.0 },
+        Point { x: 100.0, y: 540.0 },
+    ];
+    let prepared = prepare_one(&page(vec![line]), &[]);
+    let base = prepared.lines[0].baseline;
+    assert_eq!(base.start, (100.0, 540.0));
+    assert_eq!(base.end, (500.0, 580.0));
+    assert!((prepared.lines[0].height - 40.0).abs() < 1e-9);
+}
+
+#[test]
+fn a_slope_under_the_levelling_limit_is_written_level() {
+    let mut line = text_line("nearly level", 100.0, 500.0);
+    let rise = 400.0 * pdf::baseline::LEVEL_SLOPE / 2.0;
+    line.corners = [
+        Point { x: 100.0, y: 500.0 },
+        Point {
+            x: 500.0,
+            y: 500.0 + rise,
+        },
+        Point {
+            x: 500.0,
+            y: 540.0 + rise,
+        },
+        Point { x: 100.0, y: 540.0 },
+    ];
+    let prepared = prepare_one(&page(vec![line]), &[]);
+    let base = prepared.lines[0].baseline;
+    assert_eq!(base.start.1, base.end.1);
+}
+
+#[test]
+fn a_line_with_unusable_corners_falls_back_to_its_word_boxes() {
+    let mut line = text_line("odd corners", 100.0, 500.0);
+    line.corners = [Point {
+        x: f64::NAN,
+        y: 0.0,
+    }; 4];
+    let prepared = prepare_one(&page(vec![line]), &[]);
+    assert_eq!(texts(&prepared), ["odd corners"]);
+    assert!((prepared.lines[0].baseline.start.1 - 540.0).abs() < 1.5);
+}
+
+#[test]
+fn a_vision_line_without_words_is_skipped() {
+    let mut empty = text_line("x", 100.0, 100.0);
+    empty.words.clear();
+    let prepared = prepare_one(&page(vec![empty, text_line("kept", 100.0, 150.0)]), &[]);
+    assert_eq!(texts(&prepared), ["kept"]);
+}
+
+// ---- readers in parallel -------------------------------------------------------
+
+/// Echoes `name:first-byte`, counting how many calls overlap.
+struct Echo {
+    name: String,
+    running: Arc<AtomicUsize>,
+    peak: Arc<AtomicUsize>,
+    seen: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Reader for Echo {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn read(&self, image: &[u8], _media_type: &str) -> Result<String, ReadError> {
+        let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(now, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(30));
+        self.running.fetch_sub(1, Ordering::SeqCst);
+        let reply = format!("{}:{}", self.name, image[0]);
+        self.seen.lock().unwrap().insert(reply.clone());
+        if image[0] == 99 {
+            return Err(ReadError::Protocol("boom".into()));
+        }
+        Ok(reply)
+    }
+}
+
+#[test]
+fn read_pages_runs_every_page_and_reader_with_bounded_workers_in_input_order() {
+    let running = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(Mutex::new(HashSet::new()));
+    let readers: Vec<Box<dyn Reader>> = ["r0", "r1"]
+        .iter()
+        .map(|n| {
+            Box::new(Echo {
+                name: (*n).to_owned(),
+                running: Arc::clone(&running),
+                peak: Arc::clone(&peak),
+                seen: Arc::clone(&seen),
+            }) as Box<dyn Reader>
+        })
+        .collect();
+    let images: Vec<Vec<u8>> = vec![vec![1], vec![2], vec![99], vec![4], vec![5]];
+    let outcomes = read_pages(&images, &readers, 3);
+
+    assert_eq!(outcomes.len(), 5);
+    for (p, per_page) in outcomes.iter().enumerate() {
+        assert_eq!(per_page.len(), 2);
+        for (r, outcome) in per_page.iter().enumerate() {
+            assert_eq!(outcome.reader, format!("r{r}"));
+            if images[p][0] == 99 {
+                assert!(matches!(outcome.result, Err(ReadError::Protocol(_))));
+            } else {
+                assert_eq!(
+                    outcome.result.as_ref().unwrap(),
+                    &format!("r{r}:{}", images[p][0])
+                );
+            }
+            assert!(outcome.elapsed >= Duration::from_millis(30));
+        }
+    }
+    let peak = peak.load(Ordering::SeqCst);
+    assert!((2..=3).contains(&peak), "peak concurrency {peak}");
+    assert_eq!(seen.lock().unwrap().len(), 10);
+}
+
+#[test]
+fn read_pages_with_no_readers_or_no_pages_is_empty_per_page() {
+    let images: Vec<Vec<u8>> = vec![vec![1], vec![2]];
+    let none: Vec<Box<dyn Reader>> = Vec::new();
+    assert_eq!(read_pages(&images, &none, 8), vec![Vec::new(), Vec::new()]);
+    assert_eq!(
+        read_pages(&Vec::<Vec<u8>>::new(), &none, 8),
+        Vec::<Vec<ReadOutcome>>::new()
+    );
+}
+
+/// Replies with the paragraph text (or fails) whatever the image.
+struct Fixed(&'static str, Option<&'static str>);
+
+impl Reader for Fixed {
+    fn name(&self) -> &str {
+        self.0
+    }
+    fn read(&self, _image: &[u8], _media_type: &str) -> Result<String, ReadError> {
+        self.1
+            .map(str::to_owned)
+            .ok_or_else(|| ReadError::Protocol("no reply".into()))
+    }
+}
+
+#[test]
+fn prepare_runs_vision_and_readers_and_returns_one_prepared_page_per_image() {
+    let readers: Vec<Box<dyn Reader>> = vec![
+        Box::new(Fixed("a", Some(READING_PARAGRAPH))),
+        Box::new(Fixed("b", Some(READING_PARAGRAPH))),
+        Box::new(Fixed("c", None)),
+    ];
+    let images = vec![TINY_JPEG.to_vec(), TINY_JPEG.to_vec()];
+    let pages = prepare(
+        &images,
+        || vec![Ok(paragraph()), Ok(page(Vec::new()))],
+        &readers,
+        &Options::default(),
+    )
+    .unwrap();
+    assert_eq!(pages.len(), 2);
+    assert_eq!(texts(&pages[0])[0], "Complete Template B-1 to");
+    assert_eq!(pages[0].summary.discarded.len(), 1);
+    assert_eq!(pages[1].lines, Vec::new());
+}
+
+#[test]
+fn a_vision_failure_fails_the_run_naming_the_page() {
+    let images = vec![TINY_JPEG.to_vec(), TINY_JPEG.to_vec()];
+    let result = prepare(
+        &images,
+        || vec![Ok(paragraph()), Err(vision::VisionError::UndecodableImage)],
+        &[],
+        &Options::default(),
+    );
+    match result {
+        Err(PipelineError::Vision { page, error }) => {
+            assert_eq!(page, 1);
+            assert_eq!(error, vision::VisionError::UndecodableImage);
+        }
+        other => panic!("expected a Vision error, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_recognizer_that_returns_the_wrong_number_of_pages_is_an_error_not_a_panic() {
+    let images = vec![TINY_JPEG.to_vec()];
+    let result = prepare(&images, Vec::new, &[], &Options::default());
+    assert!(
+        matches!(result, Err(PipelineError::PageCount { .. })),
+        "{result:?}"
+    );
+}
+
+// ---- PDF -----------------------------------------------------------------------
+
+#[test]
+fn write_pdf_streams_pages_whose_text_layer_has_the_corrected_words() {
+    let prepared = vec![
+        prepare_one(
+            &paragraph(),
+            &[ok("a", READING_PARAGRAPH), ok("b", READING_PARAGRAPH)],
+        ),
+        prepare_one(&page(Vec::new()), &[]),
+    ];
+    let images = vec![TINY_JPEG.to_vec(), TINY_JPEG.to_vec()];
+    let (bytes, reports) = write_pdf(Vec::new(), &images, &prepared, 72.0).unwrap();
+    assert_eq!(reports.len(), 2);
+    assert_eq!(reports[0].lines_written, 3);
+    assert_eq!(reports[0].words_written, 10);
+    let doc = lopdf::Document::load_mem(&bytes).unwrap();
+    assert_eq!(doc.get_pages().len(), 2);
+    let text = doc.extract_text(&[1]).unwrap();
+    assert!(text.contains("Template B-1 to"), "{text:?}");
+    assert!(!text.contains("B-l"));
+}
+
+#[test]
+fn write_pdf_refuses_a_page_count_mismatch() {
+    let prepared = vec![prepare_one(&page(Vec::new()), &[])];
+    let images: Vec<Vec<u8>> = Vec::new();
+    assert!(write_pdf(Vec::new(), &images, &prepared, 72.0).is_err());
+}
+
+#[test]
+fn expected_json_lists_pages_lines_and_words_for_the_pdf_checker() {
+    let prepared = vec![prepare_one(&paragraph(), &[])];
+    let images = vec![TINY_JPEG.to_vec()];
+    let (_, reports) = write_pdf(Vec::new(), &images, &prepared, 72.0).unwrap();
+    let json = expected_json(&prepared, &reports, 72.0);
+    let page = &json["pages"][0];
+    assert_eq!(page["dpi"], 72.0);
+    assert_eq!(page["lines"].as_array().unwrap().len(), 3);
+    assert_eq!(page["lines"][0]["words"][2]["text"], "B-l");
+    assert_eq!(page["lines"][0]["words"][0]["x"], 100.0);
+    assert!(page["lines"][0]["baseline"][0][0].is_number());
+    assert!(page["width_pt"].is_number());
+}
+
+// ---- summary text ----------------------------------------------------------------
+
+#[test]
+fn the_summary_lists_counts_replacements_disputes_discards_and_timings() {
+    let prepared = prepare_one(
+        &paragraph(),
+        &[
+            ok("a", READING_PARAGRAPH),
+            ok("b", READING_PARAGRAPH),
+            ok("c", "unrelated nonsense words only"),
+            failed("d"),
+        ],
+    );
+    let text = prepared.summary.to_string();
+    for needle in [
+        "10 words",
+        "1 replaced",
+        "0 disputed",
+        "B-l -> B-1",
+        "discarded c",
+        "discarded d",
+        "connection refused",
+        "a 0.01s",
+    ] {
+        assert!(text.contains(needle), "summary lacks {needle:?}:\n{text}");
+    }
+}
+
+#[test]
+fn the_summary_names_a_dispute_with_its_alternatives() {
+    let prepared = prepare_one(
+        &paragraph(),
+        &[
+            ok("a", READING_PARAGRAPH),
+            ok("b", &VISION_PARAGRAPH.join("\n")),
+        ],
+    );
+    let text = prepared.summary.to_string();
+    assert!(text.contains("1 disputed"), "{text}");
+    assert!(text.contains("B-l"), "{text}");
+    assert!(text.contains("B-1 (a)"), "{text}");
+}

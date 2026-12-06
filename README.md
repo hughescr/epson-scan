@@ -43,6 +43,39 @@ slightly rotated line).
   requires exactly that line's words, single-spaced, with no words leaking
   between columns. Manual tool, not part of `cargo test`.
 
+## Process pages into a corrected PDF
+
+```sh
+scand process --out FILE.pdf [--reader SPEC]... [--workers N] [--dpi N] \
+    [--expected FILE.json] [--dump-readings DIR] PAGE.jpg...
+```
+
+Runs the whole OCR pipeline on scanner JPEGs and writes one searchable PDF
+(macOS only: it uses Apple Vision). Per page, Vision reads the words, the
+layout step orders them into blocks, each `--reader` transcribes the whole page
+image blind, and `correct` merges the readings into Vision's words: a word is
+replaced only where two readers agree; a disagreement is a dispute and keeps
+Vision's word (the dispute-resolution step is not built yet); a word with an
+ASCII digit needs two agreeing readers. With no `--reader` the text layer is
+Vision's own, in block order. A per-page summary (words, replaced, disputed,
+discarded readings and why, reader timings) goes to stderr. Details are in the
+module docs of `src/pipeline.rs`.
+
+Readers (`SPEC`):
+
+- `claude:<model>` (for example `claude:haiku`): one Claude Code CLI process per
+  call, in the stripped-down setup from DESIGN.md. The program is `claude`, or
+  `$SCAND_CLAUDE_BIN`.
+- `lmstudio:<model>`: an OpenAI-compatible server at `http://127.0.0.1:1234/v1`.
+- `openai:<base-url>#<model>`: the same at another plain-HTTP base URL. A model
+  whose id contains `paddleocr` gets the prompt `OCR:`.
+
+Each call has a 120 s timeout. `--workers` (default 8) bounds reader calls in
+flight. `--dpi` (default 300) is the scan resolution. `--expected` also writes
+the JSON for `tools/pdf-text-check.swift`; `--dump-readings` writes each
+reader's raw text per page into a directory. The page image goes to each
+configured reader and nowhere else.
+
 ## Development gate
 
 All four must pass before a change is done:
