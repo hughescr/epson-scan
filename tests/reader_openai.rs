@@ -127,6 +127,21 @@ fn a_paddleocr_model_gets_the_bare_ocr_prompt() {
 }
 
 #[test]
+fn an_ovisocr_model_gets_its_documented_prompt() {
+    let (base, stub) = serve("200 OK", Some(completion("text")));
+    OpenAiReader::new(base, "ovisocr2-mlx")
+        .read(IMAGE, "image/jpeg")
+        .unwrap();
+    let body: Value = serde_json::from_slice(&stub.join().unwrap().body).unwrap();
+    let text = body["messages"][0]["content"][1]["text"].as_str().unwrap();
+    assert_eq!(text, scand::reader::OVISOCR2_PROMPT);
+    assert!(
+        text.starts_with("Extract all readable content from the image"),
+        "{text}"
+    );
+}
+
+#[test]
 fn the_media_type_of_the_image_goes_into_the_data_url() {
     let (base, stub) = serve("200 OK", Some(completion("text")));
     OpenAiReader::new(base, "m")

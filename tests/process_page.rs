@@ -9,9 +9,10 @@
 
 use std::fs;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use scand::pipeline::{self, Options};
-use scand::reader::{ReadError, Reader};
+use scand::pipeline::{self, Options, crop};
+use scand::reader::{ReadError, Reader, Scope};
 use scand::vision::{self, TextRecognizer, VisionError};
 
 fn fixture(name: &str) -> Vec<u8> {
@@ -119,6 +120,105 @@ fn two_agreeing_readers_correct_the_text_layer_of_a_real_vision_page() {
     );
     assert_eq!(summary.discarded.len(), 1);
     assert_eq!(summary.discarded[0].reader, "fake-down");
+}
+
+/// A block reader: it checks that it was sent a lossless crop (a PNG) and
+/// answers with the corrected text of the block whose crop has that size.
+struct BlockFake {
+    name: &'static str,
+    /// The crop size (width, height) of each block, and its corrected text.
+    answers: Vec<((u32, u32), String)>,
+    calls: AtomicUsize,
+}
+
+impl Reader for BlockFake {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn scope(&self) -> Scope {
+        Scope::Block
+    }
+    fn read(&self, image: &[u8], media_type: &str) -> Result<String, ReadError> {
+        assert_eq!(media_type, "image/png");
+        assert!(image.starts_with(b"\x89PNG\r\n\x1a\n"));
+        // IHDR: width and height, big-endian, at bytes 16..24.
+        let width = u32::from_be_bytes(image[16..20].try_into().unwrap());
+        let height = u32::from_be_bytes(image[20..24].try_into().unwrap());
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.answers
+            .iter()
+            .find(|(size, _)| *size == (width, height))
+            .map(|(_, text)| text.clone())
+            .ok_or_else(|| ReadError::Protocol(format!("no block has a {width}x{height} crop")))
+    }
+}
+
+/// The crop size and corrected text of each block of the fixture, found with
+/// the layout and crop rules on Vision's own result.
+fn block_answers() -> Vec<((u32, u32), String)> {
+    let images = vec![fixture("upright.jpg")];
+    let page = vision::recognize_pages(&images, &vision::Options::default(), 1)
+        .remove(0)
+        .expect("vision");
+    let layout = scand::layout::group_page(&page, &scand::layout::Options::default());
+    let rects = crop::block_rects(&page, &layout, crop::DEFAULT_MARGIN_FACTOR);
+    let corrected: Vec<&str> = CORRECTED.lines().collect();
+    assert_eq!(page.lines.len(), corrected.len());
+    layout
+        .blocks
+        .iter()
+        .zip(rects)
+        .map(|(block, rect)| {
+            let rect = rect.expect("every block has words");
+            // One line per block in this fixture; its corrected text is the
+            // line of the same position.
+            assert_eq!(block.lines.len(), 1);
+            (
+                (rect.width, rect.height),
+                corrected[block.lines[0]].to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn two_block_readers_correct_a_real_vision_page_from_real_crops() {
+    if !vision_available() {
+        eprintln!("skipped: Vision unavailable (sandbox)");
+        return;
+    }
+    let answers = block_answers();
+    assert_eq!(
+        answers.len(),
+        3,
+        "the fixture's three lines are three blocks"
+    );
+    let readers: Vec<Box<dyn Reader>> = ["block-a", "block-b"]
+        .into_iter()
+        .map(|name| {
+            Box::new(BlockFake {
+                name,
+                answers: answers.clone(),
+                calls: AtomicUsize::new(0),
+            }) as Box<dyn Reader>
+        })
+        .collect();
+    let (text, summary) = pdf_text(&readers);
+    assert_eq!(summary.blocks, 3);
+    assert!(text.contains("Caf\u{e9} Rome"), "{text:?}");
+    assert!(!text.contains("Roma"), "{text:?}");
+    assert_eq!(summary.replaced.len(), 1);
+    assert_eq!(summary.replaced[0].readers, ["block-a", "block-b"]);
+    assert_eq!(summary.discarded, Vec::new());
+    assert_eq!(summary.readers.len(), 2);
+    for stats in &summary.readers {
+        assert_eq!(
+            (stats.scope, stats.calls, stats.failed),
+            (Scope::Block, 3, 0)
+        );
+    }
+    assert_eq!((summary.crops.cut, summary.crops.failed), (3, 0));
+    assert_eq!(summary.crops.oversize, 0);
 }
 
 #[test]

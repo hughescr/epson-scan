@@ -52,14 +52,18 @@ scand process --out FILE.pdf [--reader SPEC]... [--workers N] [--dpi N] \
 
 Runs the whole OCR pipeline on scanner JPEGs and writes one searchable PDF
 (macOS only: it uses Apple Vision). Per page, Vision reads the words, the
-layout step orders them into blocks, each `--reader` transcribes the whole page
-image blind, and `correct` merges the readings into Vision's words: a word is
-replaced only where two readers agree; a disagreement is a dispute and keeps
+layout step orders them into blocks, each `--reader` transcribes the page or
+its blocks blind (see scope below), and `correct` merges the readings into
+Vision's words: a word is replaced only where two readers agree and the new text
+is similar to Vision's (normalised edit distance of at most 0.5); a
+disagreement, or an agreement on a dissimilar text, is a dispute and keeps
 Vision's word (the dispute-resolution step is not built yet); a word with an
 ASCII digit needs two agreeing readers. With no `--reader` the text layer is
-Vision's own, in block order. A per-page summary (words, replaced, disputed,
-discarded readings and why, reader timings) goes to stderr. Details are in the
-module docs of `src/pipeline.rs`.
+Vision's own, in block order. A per-page summary goes to stderr: words,
+replaced, disputed, held (by the digit rule, or as dissimilar), discarded
+readings and why, the crops cut, and per reader the scope, calls made, calls
+failed, readings the guardrail dropped, and wall time. Details are in the module
+docs of `src/pipeline.rs`.
 
 Readers (`SPEC`):
 
@@ -67,14 +71,29 @@ Readers (`SPEC`):
   call, in the stripped-down setup from DESIGN.md. The program is `claude`, or
   `$SCAND_CLAUDE_BIN`.
 - `lmstudio:<model>`: an OpenAI-compatible server at `http://127.0.0.1:1234/v1`.
-- `openai:<base-url>#<model>`: the same at another plain-HTTP base URL. A model
-  whose id contains `paddleocr` gets the prompt `OCR:`.
+- `openai:<base-url>#<model>`: the same at another plain-HTTP base URL.
+
+Scope: a reader reads either whole pages (`page`) or one cropped image per
+layout block (`block`). A model id that contains `paddleocr` reads blocks (the
+model is documented for one region per call); every other model reads pages.
+A prefix overrides the default: `block=lmstudio:ovisocr2-mlx`,
+`page=lmstudio:paddleocr-vl-1.8`; the prefix is not part of the reader's label.
+Prompts: `paddleocr` gets `OCR:`; `ovisocr` gets the prompt documented at
+<https://huggingface.co/ATH-MaaS/OvisOCR2>, verbatim; any other model gets the
+transcription instruction in `src/reader.rs`.
+
+Block crops are the block's bounds padded by half the page's median line height
+and clamped to the page, cut from the original JPEG at full resolution and sent
+as lossless PNG. Each page is decoded once (ImageIO), and every block of it is
+cut from that one decode. A block with no words is not cut or read. A block that
+cannot be cut, or a failed block call, costs only that block's reading.
 
 Each call has a 120 s timeout. `--workers` (default 8) bounds reader calls in
-flight. `--dpi` (default 300) is the scan resolution. `--expected` also writes
-the JSON for `tools/pdf-text-check.swift`; `--dump-readings` writes each
-reader's raw text per page into a directory. The page image goes to each
-configured reader and nowhere else.
+flight, page and block calls together. `--dpi` (default 300) is the scan
+resolution. `--expected` also writes the JSON for `tools/pdf-text-check.swift`;
+`--dump-readings` writes each reader's raw text per page into a directory (a
+block reading goes to `page-N-READER-block-K.txt`). The page image or a crop of
+it goes to each configured reader and nowhere else.
 
 ## Development gate
 

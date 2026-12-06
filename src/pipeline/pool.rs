@@ -1,0 +1,158 @@
+//! The bounded pool of reader calls.
+//!
+//! One queue of [`Job`]s and a fixed number of worker threads serve every
+//! reader call of a run, whatever its scope: the page calls are queued before
+//! Vision has answered, and the block calls are queued page by page as their
+//! crops are cut. The number of calls in flight at once therefore never
+//! exceeds the worker count, for page and block calls together.
+//!
+//! The queue is closed when the producer has queued everything (or panics);
+//! workers finish what is queued and exit.
+
+use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use super::ReadOutcome;
+use crate::reader::{ReadError, Reader, media_type};
+
+/// The image of one call.
+pub(super) enum Payload<'a> {
+    /// A page image as received from the scanner.
+    Page(&'a [u8]),
+    /// A block crop, shared by every reader that reads that block.
+    Crop(Arc<Vec<u8>>),
+}
+
+impl Payload<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Page(bytes) => bytes,
+            Self::Crop(bytes) => bytes,
+        }
+    }
+}
+
+/// One reader call to make.
+pub(super) struct Job<'a> {
+    /// The page the call belongs to.
+    pub page: usize,
+    /// The reader's position in the reader list.
+    pub reader: usize,
+    /// The layout block of a block call.
+    pub block: Option<usize>,
+    /// What to send.
+    pub image: Payload<'a>,
+}
+
+/// One finished call, with the page and reader it belongs to.
+pub(super) struct Done {
+    pub page: usize,
+    pub reader: usize,
+    pub outcome: ReadOutcome,
+}
+
+struct State<'a> {
+    jobs: VecDeque<Job<'a>>,
+    closed: bool,
+}
+
+/// A queue of jobs that workers wait on until it is closed and empty.
+pub(super) struct Queue<'a> {
+    state: Mutex<State<'a>>,
+    ready: Condvar,
+}
+
+/// A poisoned lock is still a usable lock here: the state is a plain queue
+/// that no panic leaves half-updated.
+fn lock<'m, 'a>(state: &'m Mutex<State<'a>>) -> MutexGuard<'m, State<'a>> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl<'a> Queue<'a> {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(State {
+                jobs: VecDeque::new(),
+                closed: false,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    /// Queue a job for the next free worker.
+    pub fn push(&self, job: Job<'a>) {
+        lock(&self.state).jobs.push_back(job);
+        self.ready.notify_one();
+    }
+
+    /// No more jobs will come: workers exit once the queue is empty.
+    pub fn close(&self) {
+        lock(&self.state).closed = true;
+        self.ready.notify_all();
+    }
+
+    /// The next job, waiting for one if the queue is open and empty; `None`
+    /// once it is closed and empty.
+    fn next(&self) -> Option<Job<'a>> {
+        let mut state = lock(&self.state);
+        loop {
+            if let Some(job) = state.jobs.pop_front() {
+                return Some(job);
+            }
+            if state.closed {
+                return None;
+            }
+            state = self
+                .ready
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// The body of one worker thread: make calls until the queue is closed
+    /// and empty. `t0` is the start of the run, for the calls' start times.
+    pub fn work(&self, readers: &[Box<dyn Reader>], t0: Instant) -> Vec<Done> {
+        let mut done = Vec::new();
+        while let Some(job) = self.next() {
+            let Some(reader) = readers.get(job.reader) else {
+                continue;
+            };
+            let started = t0.elapsed();
+            let mut outcome = read_once(reader.as_ref(), job.image.bytes());
+            outcome.block = job.block;
+            outcome.started = started;
+            done.push(Done {
+                page: job.page,
+                reader: job.reader,
+                outcome,
+            });
+        }
+        done
+    }
+}
+
+/// Closes the queue when dropped, so that a producer that panics cannot leave
+/// workers waiting for jobs forever.
+pub(super) struct CloseOnDrop<'q, 'a>(pub &'q Queue<'a>);
+
+impl Drop for CloseOnDrop<'_, '_> {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// One timed call, with a panic turned into an error.
+fn read_once(reader: &dyn Reader, image: &[u8]) -> ReadOutcome {
+    let started = Instant::now();
+    let result = catch_unwind(AssertUnwindSafe(|| reader.read(image, media_type(image))))
+        .unwrap_or(Err(ReadError::Panicked));
+    ReadOutcome {
+        reader: reader.name().to_owned(),
+        block: None,
+        started: Duration::ZERO,
+        elapsed: started.elapsed(),
+        result,
+    }
+}

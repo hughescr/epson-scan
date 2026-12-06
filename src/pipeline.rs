@@ -8,15 +8,27 @@
 //!    the first block, then of the second, and so on. That is the order in
 //!    which a model reads a column-aware page, and the order
 //!    [`correct::correct`] expects the reading to follow.
-//! 3. **Readers** each transcribe the whole page image blind ([`reader`]), in
-//!    parallel across readers and pages on a bounded number of threads
-//!    ([`read_pages`]), concurrently with Vision. Each reading is cleaned by
-//!    [`sanitise`] and becomes a [`correct::Reading`] whose span is the whole
-//!    page. A reader that fails costs its own reading only.
+//! 3. **Readers** transcribe blind ([`crate::reader`]) at their [`Scope`]. A `page`
+//!    reader gets the whole page image, concurrently with Vision. A `block`
+//!    reader gets one lossless crop per layout block ([`crop`]): the block's
+//!    bounds plus a margin of half the page's median line height, cut from the
+//!    original JPEG at full resolution, all of a page's crops from one decode.
+//!    Every call of both kinds goes through one pool of [`Options::workers`]
+//!    threads (see [`prepare`]). Each reading is cleaned by [`sanitise`] and
+//!    becomes a [`correct::Reading`]: a page reading spans every word, a block
+//!    reading only its block's words. A call that fails (or a crop that cannot
+//!    be cut) costs its own reading only.
 //! 4. **Correction** ([`correct::correct`]) decides for each word; the
 //!    decisions are applied by [`apply_decision`]:
 //!    - `Keep`: Vision's word.
-//!    - `Replace`: the replacement, except under the digit rule below.
+//!    - `Replace`: the replacement, except under the digit rule and the
+//!      similarity guard below.
+//!    - **Similarity guard.** A replacement is applied only if the character
+//!      edit distance between Vision's word and the replacement, divided by
+//!      the longer length (case-sensitive, after trimming), is at most
+//!      0.5 ([`is_similar`]). Otherwise it is downgraded to a dispute
+//!      and counted as *held: dissimilar*. Two readers that agree on an
+//!      unrelated word are most likely both misaligned, not both right.
 //!    - `Dispute`: Vision's word, counted and reported. Resolving disputes is
 //!      not built yet.
 //!    - **Digit rule.** A word whose Vision text or replacement contains an
@@ -48,24 +60,29 @@
 //! [`sanitise`]: crate::reader::sanitise::sanitise
 
 pub mod cli;
+pub mod crop;
+mod pool;
 pub mod rows;
 
 use std::fmt;
 use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use crate::correct::{self, Decision, Outcome, Params, Reading, Source};
+use crate::imageio::PixelRect;
 use crate::layout::{self, Layout};
 use crate::pdf::baseline::Fit;
 use crate::pdf::{self, Baseline, PageReport, PdfError, PdfWriter};
 use crate::reader::sanitise::sanitise;
-use crate::reader::{ReadError, Reader, media_type};
+use crate::reader::{PADDLEOCR_MAX_PIXELS, ReadError, Reader, Scope};
 use crate::vision::{self, Point, VisionError};
+use crop::{Cutter, ImageIoCutter};
+use pool::{CloseOnDrop, Done, Job, Payload, Queue};
 use rows::{LineGroup, merge_rows};
 
 /// Default number of reader calls in flight at once.
@@ -86,6 +103,9 @@ pub struct Options {
     pub params: Params,
     /// Layout grouping constants.
     pub layout: layout::Options,
+    /// The margin around a block crop, as a multiple of the page's median
+    /// line height. Default [`crop::DEFAULT_MARGIN_FACTOR`].
+    pub crop_margin: f64,
 }
 
 impl Default for Options {
@@ -95,19 +115,47 @@ impl Default for Options {
             dpi: DEFAULT_DPI,
             params: Params::default(),
             layout: layout::Options::default(),
+            crop_margin: crop::DEFAULT_MARGIN_FACTOR,
         }
     }
 }
 
-/// What one reader did with one page.
+/// One reader call on one page: the whole page, or one block's crop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadOutcome {
     /// The reader's label.
     pub reader: String,
+    /// The layout block this call read, or `None` for a whole-page call.
+    pub block: Option<usize>,
+    /// When the call started, as an offset from the start of the run.
+    pub started: Duration,
     /// How long the call took.
     pub elapsed: Duration,
     /// The reader's text as returned (not yet sanitised), or why it has none.
     pub result: Result<String, ReadError>,
+}
+
+/// A configured reader as the page summary names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReaderInfo {
+    /// The reader's label.
+    pub name: String,
+    /// What one of its calls reads.
+    pub scope: Scope,
+}
+
+impl ReaderInfo {
+    /// The labels and scopes of `readers`, in order.
+    #[must_use]
+    pub fn of(readers: &[Box<dyn Reader>]) -> Vec<Self> {
+        readers
+            .iter()
+            .map(|r| Self {
+                name: r.name().to_owned(),
+                scope: r.scope(),
+            })
+            .collect()
+    }
 }
 
 /// A word that was replaced.
@@ -148,19 +196,44 @@ pub struct Dispute {
 pub struct DiscardedReading {
     /// The reader's label.
     pub reader: String,
+    /// The layout block of a block reading, `None` for a page reading.
+    pub block: Option<usize>,
     /// Why: the reader failed, or the guardrail dropped the reading.
     pub reason: String,
 }
 
-/// One reader's time on one page.
+/// What one reader did on one page.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReaderTiming {
+pub struct ReaderStats {
     /// The reader's label.
     pub reader: String,
-    /// How long the call took.
+    /// What one of its calls reads.
+    pub scope: Scope,
+    /// Calls made (a block whose crop could not be cut counts as a failed
+    /// call: its reading is lost all the same).
+    pub calls: usize,
+    /// Calls that gave no text.
+    pub failed: usize,
+    /// Readings the guardrail dropped.
+    pub discarded: usize,
+    /// Wall time from the first call's start to the last call's end (for a
+    /// page reader, the one call's time; for a block reader the calls
+    /// overlap).
+    pub wall: Duration,
+}
+
+/// What cutting a page's block crops cost.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CropStats {
+    /// Crops made.
+    pub cut: usize,
+    /// Crops that could not be made.
+    pub failed: usize,
+    /// Crops with more pixels than `PaddleOCR-VL` takes without downsizing
+    /// ([`PADDLEOCR_MAX_PIXELS`]).
+    pub oversize: usize,
+    /// Time for the page: one decode and every crop.
     pub elapsed: Duration,
-    /// Whether it returned text.
-    pub succeeded: bool,
 }
 
 /// What happened to one page.
@@ -178,16 +251,38 @@ pub struct PageSummary {
     pub disputed: Vec<Dispute>,
     /// Replacements withheld by the digit rule (Vision's text kept).
     pub held: Vec<Replacement>,
+    /// Replacements withheld because the new text is not similar to Vision's
+    /// (Vision's text kept; each is also in `disputed`).
+    pub held_dissimilar: Vec<Replacement>,
     /// Readings that failed or were dropped by the guardrail.
     pub discarded: Vec<DiscardedReading>,
     /// Merges and splits that counted as the same text (not applied).
     pub regroups: usize,
     /// Reading words with no Vision word (not applied).
     pub insertions: usize,
-    /// Every reader's time, in reader order.
-    pub timings: Vec<ReaderTiming>,
+    /// Every reader's calls on this page, in reader order.
+    pub readers: Vec<ReaderStats>,
+    /// The block crops cut for this page.
+    pub crops: CropStats,
     /// Anything else worth saying (a correction that could not run).
     pub warnings: Vec<String>,
+}
+
+/// One line of the summary for a replacement, applied or held.
+fn write_replacement(
+    f: &mut fmt::Formatter<'_>,
+    verb: &str,
+    r: &Replacement,
+    note: &str,
+) -> fmt::Result {
+    write!(
+        f,
+        "\n  {verb} word {}: {} -> {} ({}){note}",
+        r.word,
+        r.vision,
+        r.text,
+        r.readers.join(", ")
+    )
 }
 
 impl fmt::Display for PageSummary {
@@ -204,30 +299,22 @@ impl fmt::Display for PageSummary {
         if !self.held.is_empty() {
             write!(f, ", {} held by the digit rule", self.held.len())?;
         }
+        if !self.held_dissimilar.is_empty() {
+            write!(f, ", {} held: dissimilar", self.held_dissimilar.len())?;
+        }
         write!(
             f,
             "; {} regroups and {} insertions (not applied)",
             self.regroups, self.insertions
         )?;
         for r in &self.replaced {
-            write!(
-                f,
-                "\n  replaced word {}: {} -> {} ({})",
-                r.word,
-                r.vision,
-                r.text,
-                r.readers.join(", ")
-            )?;
+            write_replacement(f, "replaced", r, "")?;
         }
         for r in &self.held {
-            write!(
-                f,
-                "\n  held word {}: {} -> {} ({}); digits need two readers",
-                r.word,
-                r.vision,
-                r.text,
-                r.readers.join(", ")
-            )?;
+            write_replacement(f, "held", r, "; digits need two readers")?;
+        }
+        for r in &self.held_dissimilar {
+            write_replacement(f, "held", r, "; not similar to Vision's word")?;
         }
         for d in &self.disputed {
             let alternatives: Vec<String> = d
@@ -250,25 +337,36 @@ impl fmt::Display for PageSummary {
             )?;
         }
         for d in &self.discarded {
-            write!(f, "\n  discarded {}: {}", d.reader, d.reason)?;
+            match d.block {
+                Some(b) => write!(f, "\n  discarded {} (block {b}): {}", d.reader, d.reason)?,
+                None => write!(f, "\n  discarded {}: {}", d.reader, d.reason)?,
+            }
         }
         for w in &self.warnings {
             write!(f, "\n  warning: {w}")?;
         }
-        if !self.timings.is_empty() {
-            let timings: Vec<String> = self
-                .timings
-                .iter()
-                .map(|t| {
-                    format!(
-                        "{} {:.2}s{}",
-                        t.reader,
-                        t.elapsed.as_secs_f64(),
-                        if t.succeeded { "" } else { " (failed)" }
-                    )
-                })
-                .collect();
-            write!(f, "\n  readers: {}", timings.join(", "))?;
+        if self.crops.cut + self.crops.failed > 0 {
+            write!(
+                f,
+                "\n  crops: {} cut, {} failed, {} over {} px in {:.2}s",
+                self.crops.cut,
+                self.crops.failed,
+                self.crops.oversize,
+                PADDLEOCR_MAX_PIXELS,
+                self.crops.elapsed.as_secs_f64()
+            )?;
+        }
+        for r in &self.readers {
+            write!(
+                f,
+                "\n  reader {} ({}): calls {}, failed {}, discarded {}, wall {:.2}s",
+                r.reader,
+                r.scope,
+                r.calls,
+                r.failed,
+                r.discarded,
+                r.wall.as_secs_f64()
+            )?;
         }
         Ok(())
     }
@@ -340,11 +438,34 @@ pub enum Applied {
     Replace(String),
     /// A replacement the digit rule withheld; Vision's word is kept.
     Held(String),
+    /// A replacement that is not similar to Vision's word; Vision's word is
+    /// kept and the word is disputed.
+    Dissimilar(String),
     /// Conflicting evidence; Vision's word is kept.
     Dispute,
 }
 
-/// Apply the digit rule to one decision for the Vision word `vision`.
+/// Whether a replacement `b` is similar enough to Vision's word `a` to be
+/// applied: the character edit distance of the two, after trimming
+/// surrounding whitespace and comparing case-sensitively, divided by the
+/// length (in characters) of the longer, is at most 0.5. Symmetric. Two empty
+/// words are similar; an empty and a non-empty word are not.
+///
+/// A one-character word that changes at all is wholly different (1 / 1), so
+/// a single-character replacement such as `l` for `1` is never similar.
+#[must_use]
+pub fn is_similar(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim(), b.trim());
+    let longer = a.chars().count().max(b.chars().count());
+    // distance / longer <= 1 / 2, without a float.
+    correct::char_distance(a, b) * 2 <= longer
+}
+
+/// Apply the guards to one decision for the Vision word `vision`: a
+/// replacement with a digit in either word needs two agreeing readers (else
+/// it is [`Applied::Held`]), and a replacement that is not [`is_similar`] to
+/// Vision's word is [`Applied::Dissimilar`], whatever the number of readers.
+/// The digit rule is checked first.
 #[must_use]
 pub fn apply_decision(vision: &str, decision: &Decision) -> Applied {
     match decision {
@@ -354,80 +475,12 @@ pub fn apply_decision(vision: &str, decision: &Decision) -> Applied {
             let has_digit = |s: &str| s.bytes().any(|b| b.is_ascii_digit());
             if (has_digit(vision) || has_digit(text)) && readings.len() < 2 {
                 Applied::Held(text.clone())
+            } else if !is_similar(vision, text) {
+                Applied::Dissimilar(text.clone())
             } else {
                 Applied::Replace(text.clone())
             }
         }
-    }
-}
-
-// ---- readers ----------------------------------------------------------------
-
-/// Run every reader on every image with at most `workers` calls in flight.
-/// The result has one entry per image, each with one [`ReadOutcome`] per
-/// reader, both in input order. A reader that panics gives
-/// [`ReadError::Panicked`].
-#[must_use]
-pub fn read_pages<B>(
-    images: &[B],
-    readers: &[Box<dyn Reader>],
-    workers: usize,
-) -> Vec<Vec<ReadOutcome>>
-where
-    B: AsRef<[u8]> + Sync,
-{
-    let jobs = images.len() * readers.len();
-    let mut slots: Vec<Option<ReadOutcome>> = (0..jobs).map(|_| None).collect();
-    if jobs > 0 {
-        let next = AtomicUsize::new(0);
-        thread::scope(|scope| {
-            let handles: Vec<_> = (0..workers.clamp(1, jobs))
-                .map(|_| {
-                    scope.spawn(|| {
-                        let mut done = Vec::new();
-                        loop {
-                            let job = next.fetch_add(1, Ordering::Relaxed);
-                            if job >= jobs {
-                                break;
-                            }
-                            let image = images[job / readers.len()].as_ref();
-                            done.push((
-                                job,
-                                read_once(readers[job % readers.len()].as_ref(), image),
-                            ));
-                        }
-                        done
-                    })
-                })
-                .collect();
-            for handle in handles {
-                match handle.join() {
-                    Ok(done) => {
-                        for (job, outcome) in done {
-                            slots[job] = Some(outcome);
-                        }
-                    }
-                    Err(panic) => std::panic::resume_unwind(panic),
-                }
-            }
-        });
-    }
-    let mut outcomes = slots.into_iter().flatten();
-    images
-        .iter()
-        .map(|_| outcomes.by_ref().take(readers.len()).collect())
-        .collect()
-}
-
-/// One timed call, with a panic turned into an error.
-fn read_once(reader: &dyn Reader, image: &[u8]) -> ReadOutcome {
-    let started = Instant::now();
-    let result = catch_unwind(AssertUnwindSafe(|| reader.read(image, media_type(image))))
-        .unwrap_or(Err(ReadError::Panicked));
-    ReadOutcome {
-        reader: reader.name().to_owned(),
-        elapsed: started.elapsed(),
-        result,
     }
 }
 
@@ -528,6 +581,9 @@ struct Context<'a> {
     words: &'a [&'a str],
     /// The label of each reading, by reading index.
     reader_names: &'a [&'a str],
+    /// The layout block of each reading (`None` for a page reading), by
+    /// reading index.
+    reading_blocks: &'a [Option<usize>],
     /// The guardrail's change fraction, for the reasons.
     limit: f64,
 }
@@ -568,6 +624,24 @@ fn apply_outcome(
                 text,
                 readers: supporters,
             }),
+            Applied::Dissimilar(text) => {
+                // Downgraded to a dispute: Vision's word stays, the readers'
+                // text is the one alternative, and the hold is counted apart.
+                summary.disputed.push(Dispute {
+                    word: n,
+                    vision: vision.to_owned(),
+                    alternatives: vec![Alternative {
+                        text: Some(text.clone()),
+                        readers: supporters.clone(),
+                    }],
+                });
+                summary.held_dissimilar.push(Replacement {
+                    word: n,
+                    vision: vision.to_owned(),
+                    text,
+                    readers: supporters,
+                });
+            }
             Applied::Dispute => {
                 if let Decision::Dispute { candidates } = decision {
                     summary.disputed.push(Dispute {
@@ -599,74 +673,136 @@ fn apply_outcome(
     for d in &outcome.discarded {
         summary.discarded.push(DiscardedReading {
             reader: context.reader_names[d.reading].to_owned(),
+            block: context.reading_blocks[d.reading],
             reason: guardrail_reason(d, context.limit),
         });
     }
+}
+
+/// The per-reader line of the summary: calls, failures, guardrail drops, and
+/// the wall time from the first call's start to the last call's end.
+/// `dropped` holds the label of every reading the guardrail discarded.
+fn reader_stats(
+    readers: &[ReaderInfo],
+    outcomes: &[ReadOutcome],
+    dropped: &[&str],
+) -> Vec<ReaderStats> {
+    readers
+        .iter()
+        .map(|info| {
+            let mine: Vec<&ReadOutcome> =
+                outcomes.iter().filter(|o| o.reader == info.name).collect();
+            let first = mine.iter().map(|o| o.started).min();
+            let last = mine.iter().map(|o| o.started + o.elapsed).max();
+            ReaderStats {
+                reader: info.name.clone(),
+                scope: info.scope,
+                calls: mine.len(),
+                failed: mine.iter().filter(|o| o.result.is_err()).count(),
+                discarded: dropped.iter().filter(|n| **n == info.name).count(),
+                wall: first
+                    .zip(last)
+                    .map_or(Duration::ZERO, |(first, last)| last.saturating_sub(first)),
+            }
+        })
+        .collect()
 }
 
 /// Everything between Vision and the PDF writer for one page: layout, words
 /// in layout order, one reading per successful outcome (sanitised), the
 /// correction, the decisions, and the PDF lines.
 ///
+/// A page-scope outcome (`block` of `None`) is a reading of the whole page,
+/// whose span is every word. A block outcome is a reading of one layout block
+/// and its span is that block's word range ([`Layout::word_spans`]); an
+/// outcome that names a block the page does not have, or one without words,
+/// is discarded. `readers` lists every configured reader, so that the summary
+/// names one that made no call on this page.
+///
 /// No readings gives Vision's own text, still block-ordered.
 #[must_use]
 pub fn prepare_page(
     page: &vision::Page,
+    readers: &[ReaderInfo],
     outcomes: &[ReadOutcome],
     options: &Options,
 ) -> PreparedPage {
     let layout = layout::group_page(page, &options.layout);
     let words = flat_words(page, &layout);
+    let counts: Vec<usize> = page.lines.iter().map(|l| l.words.len()).collect();
+    let spans = layout.word_spans(&counts);
     let mut summary = PageSummary {
         words: words.len(),
         blocks: layout.blocks.len(),
-        timings: outcomes
-            .iter()
-            .map(|o| ReaderTiming {
-                reader: o.reader.clone(),
-                elapsed: o.elapsed,
-                succeeded: o.result.is_ok(),
-            })
-            .collect(),
         ..PageSummary::default()
     };
 
-    // One reading per reader that gave text, whole page.
+    // One reading per call that gave text: the whole page for a page call,
+    // the block's words for a block call.
     let mut readings = Vec::new();
     let mut names: Vec<&str> = Vec::new();
+    let mut blocks: Vec<Option<usize>> = Vec::new();
     for outcome in outcomes {
-        match &outcome.result {
-            Ok(text) => {
-                readings.push(Reading::new(
-                    outcome.reader.as_str(),
-                    &sanitise(text),
-                    0..words.len(),
-                ));
-                names.push(&outcome.reader);
-            }
-            Err(e) => summary.discarded.push(DiscardedReading {
+        let discard = |summary: &mut PageSummary, reason: String| {
+            summary.discarded.push(DiscardedReading {
                 reader: outcome.reader.clone(),
-                reason: format!("failed: {e}"),
-            }),
+                block: outcome.block,
+                reason,
+            });
+        };
+        let text = match &outcome.result {
+            Ok(text) => text,
+            Err(e) => {
+                discard(&mut summary, format!("failed: {e}"));
+                continue;
+            }
+        };
+        let (label, span) = match outcome.block {
+            None => (outcome.reader.clone(), Some(0..words.len())),
+            Some(b) => (
+                format!("{}#block{b}", outcome.reader),
+                spans.get(b).cloned().filter(|s| !s.is_empty()),
+            ),
+        };
+        match span {
+            Some(span) => {
+                readings.push(Reading::new(label, &sanitise(text), span));
+                names.push(&outcome.reader);
+                blocks.push(outcome.block);
+            }
+            None => discard(
+                &mut summary,
+                format!(
+                    "block {} has no words on this page ({} blocks)",
+                    outcome.block.unwrap_or_default(),
+                    layout.blocks.len()
+                ),
+            ),
         }
     }
 
     let mut final_text: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
+    let mut dropped: Vec<&str> = Vec::new();
     if !readings.is_empty() {
         match correct::correct(&words, &readings, &options.params) {
-            Ok(outcome) => apply_outcome(
-                &outcome,
-                &Context {
-                    words: &words,
-                    reader_names: &names,
-                    limit: options.params.max_change_fraction,
-                },
-                &mut final_text,
-                &mut summary,
-            ),
+            Ok(outcome) => {
+                dropped = outcome.discarded.iter().map(|d| names[d.reading]).collect();
+                apply_outcome(
+                    &outcome,
+                    &Context {
+                        words: &words,
+                        reader_names: &names,
+                        reading_blocks: &blocks,
+                        limit: options.params.max_change_fraction,
+                    },
+                    &mut final_text,
+                    &mut summary,
+                );
+            }
             Err(e) => summary.warnings.push(format!("correction skipped: {e}")),
         }
     }
+    summary.readers = reader_stats(readers, outcomes, &dropped);
 
     // Hand the final texts back to their lines, in the order they were numbered.
     let mut texts: Vec<Vec<String>> = vec![Vec::new(); page.lines.len()];
@@ -690,11 +826,26 @@ pub fn prepare_page(
 
 /// Run Vision and the readers on every image, then [`prepare_page`] on each.
 ///
-/// `recognize` is called once, on the calling thread, while the readers run on
-/// others, and must return one Vision result per image in order (the normal
-/// value is `|| vision::recognize_pages(&images, &vision::Options::default(),
-/// vision::DEFAULT_WORKERS)`; tests pass hand-built pages). The readers do not
-/// wait for Vision, so a Vision failure still costs their calls.
+/// All reader calls, of both scopes, go through one pool of
+/// [`Options::workers`] threads, so at most that many calls are in flight at
+/// once:
+///
+/// 1. The calls of every `page`-scope reader are queued at once, one per
+///    page.
+/// 2. `recognize` is called once, on the calling thread, while those run, and
+///    must return one Vision result per image in order (the normal value is
+///    `|| vision::recognize_pages(&images, &vision::Options::default(),
+///    vision::DEFAULT_WORKERS)`; tests pass hand-built pages). The page calls
+///    do not wait for Vision, so a Vision failure still costs them.
+/// 3. If any reader has `block` scope, then for each page Vision read: the
+///    layout gives the blocks, [`crop::block_rects`] their crop rectangles,
+///    the [`Cutter`] cuts all of the page's crops in one call (one decode of
+///    the page), and one call per block and block-scope reader is queued. A
+///    block with no words is neither cut nor read. A crop that cannot be cut
+///    costs the readers' calls on that block only: each gets a failed outcome
+///    ([`ReadError::Image`]) and nothing is sent.
+///
+/// A reader that panics gives [`ReadError::Panicked`] for that call.
 ///
 /// # Errors
 /// [`PipelineError::PageCount`] if `recognize` returns the wrong number of
@@ -712,13 +863,172 @@ where
     B: AsRef<[u8]> + Sync,
     F: FnOnce() -> Vec<Result<vision::Page, VisionError>>,
 {
-    let (recognized, outcomes) = thread::scope(|scope| {
-        let reading = scope.spawn(|| read_pages(images, readers, options.workers));
-        let recognized = recognize();
-        match reading.join() {
-            Ok(outcomes) => (recognized, outcomes),
-            Err(panic) => std::panic::resume_unwind(panic),
+    prepare_with(images, recognize, readers, options, &ImageIoCutter)
+}
+
+/// The block calls of one page: cut the page's crops in one call and queue
+/// one job per block and block reader. Returns what the cutting cost, and
+/// the outcomes of the calls that could not be made because a crop could not
+/// be cut.
+fn queue_blocks<'a, B: AsRef<[u8]>>(
+    page: usize,
+    image: &'a B,
+    vision: &vision::Page,
+    block_readers: &[usize],
+    readers: &[Box<dyn Reader>],
+    run: &Run<'_, 'a>,
+) -> (CropStats, Vec<Done>) {
+    let layout = layout::group_page(vision, &run.options.layout);
+    let wanted: Vec<(usize, PixelRect)> =
+        crop::block_rects(vision, &layout, run.options.crop_margin)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(block, rect)| Some((block, rect?)))
+            .collect();
+    let mut stats = CropStats::default();
+    let mut failed_calls = Vec::new();
+    if wanted.is_empty() {
+        return (stats, failed_calls);
+    }
+    let rects: Vec<PixelRect> = wanted.iter().map(|(_, r)| *r).collect();
+    let started = Instant::now();
+    let mut cuts = catch_unwind(AssertUnwindSafe(|| run.cutter.cut(image.as_ref(), &rects)))
+        .unwrap_or_else(|_| {
+            rects
+                .iter()
+                .map(|_| Err("the cutter panicked".to_owned()))
+                .collect()
+        });
+    cuts.resize_with(rects.len(), || {
+        Err("the cutter returned too few crops".to_owned())
+    });
+    stats.elapsed = started.elapsed();
+    for ((block, rect), cut) in wanted.into_iter().zip(cuts) {
+        match cut {
+            Ok(bytes) => {
+                stats.cut += 1;
+                if u64::from(rect.width) * u64::from(rect.height) > PADDLEOCR_MAX_PIXELS {
+                    stats.oversize += 1;
+                }
+                let shared = Arc::new(bytes);
+                for &reader in block_readers {
+                    run.queue.push(Job {
+                        page,
+                        reader,
+                        block: Some(block),
+                        image: Payload::Crop(Arc::clone(&shared)),
+                    });
+                }
+            }
+            Err(message) => {
+                stats.failed += 1;
+                for &reader in block_readers {
+                    failed_calls.push(Done {
+                        page,
+                        reader,
+                        outcome: ReadOutcome {
+                            reader: readers[reader].name().to_owned(),
+                            block: Some(block),
+                            started: run.t0.elapsed(),
+                            elapsed: Duration::ZERO,
+                            result: Err(ReadError::Image(message.clone())),
+                        },
+                    });
+                }
+            }
         }
+    }
+    (stats, failed_calls)
+}
+
+/// What the producer of a run shares with its pool.
+struct Run<'q, 'a> {
+    queue: &'q Queue<'a>,
+    cutter: &'q dyn Cutter,
+    options: &'q Options,
+    /// The start of the run, for the calls' start offsets.
+    t0: Instant,
+}
+
+/// [`prepare`] with another [`Cutter`] (tests pass a fake one).
+///
+/// # Errors
+/// As [`prepare`].
+///
+/// # Panics
+/// Only if a worker thread panics, which is a bug.
+pub fn prepare_with<B, F>(
+    images: &[B],
+    recognize: F,
+    readers: &[Box<dyn Reader>],
+    options: &Options,
+    cutter: &dyn Cutter,
+) -> Result<Vec<PreparedPage>, PipelineError>
+where
+    B: AsRef<[u8]> + Sync,
+    F: FnOnce() -> Vec<Result<vision::Page, VisionError>>,
+{
+    let infos = ReaderInfo::of(readers);
+    let page_readers: Vec<usize> = (0..readers.len())
+        .filter(|&r| readers[r].scope() == Scope::Page)
+        .collect();
+    let block_readers: Vec<usize> = (0..readers.len())
+        .filter(|&r| readers[r].scope() == Scope::Block)
+        .collect();
+    let t0 = Instant::now();
+    let queue = Queue::new();
+    let workers = if readers.is_empty() {
+        0
+    } else {
+        options.workers.max(1)
+    };
+
+    let (recognized, mut done, crops) = thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| scope.spawn(|| queue.work(readers, t0)))
+            .collect();
+        // However the producer ends, the workers are told to finish.
+        let closer = CloseOnDrop(&queue);
+
+        for (page, image) in images.iter().enumerate() {
+            for &reader in &page_readers {
+                queue.push(Job {
+                    page,
+                    reader,
+                    block: None,
+                    image: Payload::Page(image.as_ref()),
+                });
+            }
+        }
+        let recognized = recognize();
+
+        let mut done: Vec<Done> = Vec::new();
+        let mut crops = vec![CropStats::default(); images.len()];
+        if !block_readers.is_empty() && recognized.len() == images.len() {
+            let run = Run {
+                queue: &queue,
+                cutter,
+                options,
+                t0,
+            };
+            for (page, (image, result)) in images.iter().zip(&recognized).enumerate() {
+                if let Ok(vision) = result {
+                    let (stats, failed_calls) =
+                        queue_blocks(page, image, vision, &block_readers, readers, &run);
+                    crops[page] = stats;
+                    done.extend(failed_calls);
+                }
+            }
+        }
+        drop(closer);
+
+        for handle in handles {
+            match handle.join() {
+                Ok(finished) => done.extend(finished),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        (recognized, done, crops)
     });
     if recognized.len() != images.len() {
         return Err(PipelineError::PageCount {
@@ -726,13 +1036,28 @@ where
             got: recognized.len(),
         });
     }
+
+    // Each page's calls in reader order, then block order.
+    let mut per_page: Vec<Vec<(usize, ReadOutcome)>> = vec![Vec::new(); images.len()];
+    for d in done.drain(..) {
+        per_page[d.page].push((d.reader, d.outcome));
+    }
     recognized
         .into_iter()
-        .zip(&outcomes)
+        .zip(per_page)
+        .zip(crops)
         .enumerate()
-        .map(|(page, (vision, outcomes))| match vision {
-            Ok(vision) => Ok(prepare_page(&vision, outcomes, options)),
-            Err(error) => Err(PipelineError::Vision { page, error }),
+        .map(|(page, ((vision, mut calls), crops))| {
+            calls.sort_by_key(|(reader, o)| (*reader, o.block.map_or(0, |b| b + 1)));
+            let outcomes: Vec<ReadOutcome> = calls.into_iter().map(|(_, o)| o).collect();
+            match vision {
+                Ok(vision) => {
+                    let mut prepared = prepare_page(&vision, &infos, &outcomes, options);
+                    prepared.summary.crops = crops;
+                    Ok(prepared)
+                }
+                Err(error) => Err(PipelineError::Vision { page, error }),
+            }
         })
         .collect()
 }

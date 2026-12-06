@@ -30,7 +30,9 @@ use crate::reader::{Reader, from_spec};
 use crate::vision;
 
 const USAGE: &str = "usage: scand process --out FILE.pdf [--reader SPEC]... [--workers N] [--dpi N] [--expected FILE.json] [--dump-readings DIR] PAGE.jpg...\n  \
-SPEC is claude:<model>, openai:<base-url>#<model> or lmstudio:<model>";
+SPEC is claude:<model>, openai:<base-url>#<model> or lmstudio:<model>,\n  \
+optionally prefixed page= (one call per page image) or block= (one call per\n  \
+layout block crop); a model with paddleocr in its id reads blocks, any other pages";
 
 /// A parsed command line.
 pub struct Args {
@@ -209,9 +211,11 @@ fn process(args: &Args, err: &mut dyn Write) -> Result<(), String> {
     Ok(())
 }
 
-/// Write each successful reader's raw text to `DIR/page-N-READER.txt`
-/// (`N` from 1; characters of the reader's label other than letters, digits,
-/// `-` and `.` become `_`), creating `DIR` if needed.
+/// Write each successful reading's raw text to `DIR/page-N-READER.txt` for a
+/// whole-page reading, and to `DIR/page-N-READER-block-K.txt` for the reading
+/// of layout block `K` (`N` from 1, `K` the block's position in layout order
+/// from 0, as in the summary; characters of the reader's label other than
+/// letters, digits, `-` and `.` become `_`), creating `DIR` if needed.
 ///
 /// # Errors
 /// A message naming the path that could not be written.
@@ -231,7 +235,11 @@ pub fn dump_readings(dir: &Path, pages: &[PreparedPage]) -> Result<(), String> {
                     }
                 })
                 .collect();
-            let path = dir.join(format!("page-{}-{label}.txt", n + 1));
+            let name = match outcome.block {
+                Some(block) => format!("page-{}-{label}-block-{block}.txt", n + 1),
+                None => format!("page-{}-{label}.txt", n + 1),
+            };
+            let path = dir.join(name);
             fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
         }
     }

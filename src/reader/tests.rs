@@ -1,6 +1,89 @@
 use std::ffi::OsString;
 
-use super::{SpecError, from_spec, media_type, program_from_env, prompt_for};
+use super::{
+    OVISOCR2_PROMPT, Scope, SpecError, from_spec, media_type, program_from_env, prompt_for,
+};
+
+/// The `OvisOCR2` prompt as documented, copied independently of the constant
+/// so that an accidental edit of the constant fails a test. Source: the
+/// inference example on <https://huggingface.co/ATH-MaaS/OvisOCR2> (without
+/// the example's leading newline, which only separates it from the image
+/// placeholder in a raw prompt string).
+const OVISOCR2_DOCUMENTED: &str = r#"Extract all readable content from the image in natural human reading order and output the result as a single Markdown document. For charts or images, represent them using an HTML image tag: <img src="images/bbox_{left}_{top}_{right}_{bottom}.jpg" />, where left, top, right, bottom are bounding box coordinates scaled to [0, 1000). Format formulas as LaTeX. Format tables as HTML: <table>...</table>. Transcribe all other text as standard Markdown. Preserve the original text without translation or paraphrasing."#;
+
+fn scope(spec: &str) -> Scope {
+    from_spec(spec)
+        .unwrap_or_else(|e| panic!("{spec}: {e}"))
+        .scope()
+}
+
+#[test]
+fn a_paddleocr_model_reads_blocks_and_every_other_model_reads_pages_by_default() {
+    assert_eq!(scope("lmstudio:paddleocr-vl-1.8"), Scope::Block);
+    assert_eq!(scope("lmstudio:PaddleOCR-VL"), Scope::Block);
+    assert_eq!(scope("openai:http://h:1/v1#org/paddleocr-vl"), Scope::Block);
+    assert_eq!(scope("lmstudio:ovisocr2-mlx"), Scope::Page);
+    assert_eq!(scope("claude:haiku"), Scope::Page);
+    assert_eq!(scope("openai:http://h:1/v1#qwen2.5-vl"), Scope::Page);
+    assert_eq!(Scope::default_for_model("paddleocr-vl"), Scope::Block);
+    assert_eq!(Scope::default_for_model("ovisocr2"), Scope::Page);
+}
+
+#[test]
+fn a_scope_prefix_overrides_the_default_and_leaves_the_label_alone() {
+    assert_eq!(scope("block=claude:haiku"), Scope::Block);
+    assert_eq!(scope("block=lmstudio:ovisocr2-mlx"), Scope::Block);
+    assert_eq!(scope("page=lmstudio:paddleocr-vl-1.8"), Scope::Page);
+    assert_eq!(scope("page=claude:haiku"), Scope::Page);
+    assert_eq!(scope("block=openai:http://h:1/v1#m"), Scope::Block);
+    assert_eq!(name("block=claude:haiku"), "claude:haiku");
+    assert_eq!(
+        name("page=lmstudio:paddleocr-vl-1.8"),
+        "lmstudio:paddleocr-vl-1.8"
+    );
+}
+
+#[test]
+fn a_bad_scope_prefix_is_rejected() {
+    for spec in [
+        "block=",
+        "page=",
+        "block=nonsense",
+        "line=claude:haiku",
+        "block=block=claude:haiku",
+        "block=claude:",
+        "=claude:haiku",
+    ] {
+        assert!(from_spec(spec).is_err(), "{spec:?} should be rejected");
+    }
+}
+
+#[test]
+fn scopes_have_names() {
+    assert_eq!(Scope::Page.to_string(), "page");
+    assert_eq!(Scope::Block.to_string(), "block");
+}
+
+#[test]
+fn ovisocr2_gets_its_documented_prompt_verbatim() {
+    assert_eq!(OVISOCR2_PROMPT, OVISOCR2_DOCUMENTED);
+    assert_eq!(prompt_for("ovisocr2-mlx"), OVISOCR2_DOCUMENTED);
+    assert_eq!(prompt_for("ATH-MaaS/OvisOCR2"), OVISOCR2_DOCUMENTED);
+    assert_eq!(prompt_for("tokimoa/ovisocr2-mlx-8bit"), OVISOCR2_DOCUMENTED);
+    assert!(
+        OVISOCR2_PROMPT.starts_with(
+            "Extract all readable content from the image in natural human reading order"
+        )
+    );
+    for needle in [
+        "Markdown",
+        "<table>...</table>",
+        "LaTeX",
+        r#"<img src="images/bbox_{left}_{top}_{right}_{bottom}.jpg" />"#,
+    ] {
+        assert!(OVISOCR2_PROMPT.contains(needle), "{needle}");
+    }
+}
 
 fn name(spec: &str) -> String {
     from_spec(spec)

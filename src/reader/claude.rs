@@ -36,7 +36,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 
-use super::{DEFAULT_TIMEOUT, INSTRUCTION, ReadError, Reader};
+use super::{DEFAULT_TIMEOUT, INSTRUCTION, ReadError, Reader, Scope};
 
 /// The system prompt of every call.
 const SYSTEM_PROMPT: &str = "You transcribe scanned text exactly.";
@@ -51,19 +51,29 @@ pub struct ClaudeReader {
     program: OsString,
     timeout: Duration,
     name: String,
+    scope: Scope,
 }
 
 impl ClaudeReader {
     /// A reader for `model` (`haiku`, `sonnet`, ...) that runs `program`
-    /// (normally `claude`) with [`DEFAULT_TIMEOUT`].
+    /// (normally `claude`) with [`DEFAULT_TIMEOUT`] and the model's default
+    /// [`Scope`].
     pub fn new(model: impl Into<String>, program: impl Into<OsString>) -> Self {
         let model = model.into();
         Self {
             name: format!("claude:{model}"),
+            scope: Scope::default_for_model(&model),
             model,
             program: program.into(),
             timeout: DEFAULT_TIMEOUT,
         }
+    }
+
+    /// The same reader with another scope.
+    #[must_use]
+    pub fn with_scope(mut self, scope: Scope) -> Self {
+        self.scope = scope;
+        self
     }
 
     /// The same reader with another timeout.
@@ -160,6 +170,10 @@ fn kill(child: &mut Child) {
 impl Reader for ClaudeReader {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn scope(&self) -> Scope {
+        self.scope
     }
 
     fn read(&self, image: &[u8], media_type: &str) -> Result<String, ReadError> {

@@ -9,8 +9,11 @@ use std::time::Duration;
 
 use super::*;
 use crate::correct::{Candidate, Source};
+use crate::imageio::PixelRect;
 use crate::pdf;
 use crate::vision::{self, Point, Rect};
+
+mod blocks;
 
 const TINY_JPEG: &[u8] = include_bytes!("../../tests/fixtures/tiny-baseline.jpg");
 
@@ -85,19 +88,40 @@ fn page(lines: Vec<vision::Line>) -> vision::Page {
     }
 }
 
+/// A whole-page reading.
 fn ok(name: &str, text: &str) -> ReadOutcome {
     ReadOutcome {
         reader: name.to_owned(),
+        block: None,
+        started: Duration::ZERO,
         elapsed: Duration::from_millis(10),
         result: Ok(text.to_owned()),
+    }
+}
+
+/// A reading of one layout block.
+fn block_ok(name: &str, block: usize, text: &str) -> ReadOutcome {
+    ReadOutcome {
+        block: Some(block),
+        ..ok(name, text)
     }
 }
 
 fn failed(name: &str) -> ReadOutcome {
     ReadOutcome {
         reader: name.to_owned(),
+        block: None,
+        started: Duration::ZERO,
         elapsed: Duration::from_millis(5),
         result: Err(ReadError::Transport("connection refused".to_owned())),
+    }
+}
+
+/// A failed call on one layout block.
+fn block_failed(name: &str, block: usize) -> ReadOutcome {
+    ReadOutcome {
+        block: Some(block),
+        ..failed(name)
     }
 }
 
@@ -116,8 +140,27 @@ fn texts(prepared: &PreparedPage) -> Vec<String> {
         .collect()
 }
 
+/// The readers behind `outcomes`: each label once, in order of first
+/// appearance, with the scope of its calls.
+fn infos(outcomes: &[ReadOutcome]) -> Vec<ReaderInfo> {
+    let mut found: Vec<ReaderInfo> = Vec::new();
+    for o in outcomes {
+        if found.iter().all(|i| i.name != o.reader) {
+            found.push(ReaderInfo {
+                name: o.reader.clone(),
+                scope: if o.block.is_some() {
+                    Scope::Block
+                } else {
+                    Scope::Page
+                },
+            });
+        }
+    }
+    found
+}
+
 fn prepare_one(page: &vision::Page, outcomes: &[ReadOutcome]) -> PreparedPage {
-    prepare_page(page, outcomes, &Options::default())
+    prepare_page(page, &infos(outcomes), outcomes, &Options::default())
 }
 
 // ---- one block: a short paragraph ------------------------------------------
@@ -317,11 +360,12 @@ fn a_failing_reader_costs_only_its_own_reading() {
         "{}",
         s.discarded[0].reason
     );
-    // Timings cover every reader, failed or not.
-    let names: Vec<&str> = s.timings.iter().map(|t| t.reader.as_str()).collect();
+    // The per-reader stats cover every reader, failed or not.
+    let names: Vec<&str> = s.readers.iter().map(|t| t.reader.as_str()).collect();
     assert_eq!(names, ["down", "a", "b"]);
-    assert!(!s.timings[0].succeeded && s.timings[1].succeeded);
-    assert_eq!(s.timings[1].elapsed, Duration::from_millis(10));
+    assert_eq!((s.readers[0].calls, s.readers[0].failed), (1, 1));
+    assert_eq!((s.readers[1].calls, s.readers[1].failed), (1, 0));
+    assert_eq!(s.readers[1].wall, Duration::from_millis(10));
 }
 
 #[test]
@@ -337,7 +381,7 @@ fn no_readers_gives_vision_s_text_in_block_order() {
     assert_eq!(texts(&prepared), VISION_PARAGRAPH);
     let s = &prepared.summary;
     assert_eq!((s.words, s.blocks), (10, 1));
-    assert!(s.replaced.is_empty() && s.disputed.is_empty() && s.timings.is_empty());
+    assert!(s.replaced.is_empty() && s.disputed.is_empty() && s.readers.is_empty());
 }
 
 #[test]
@@ -659,28 +703,111 @@ fn a_vision_line_without_words_is_skipped() {
     assert_eq!(texts(&prepared), ["kept"]);
 }
 
-// ---- readers in parallel -------------------------------------------------------
+// ---- the run: page and block calls on one bounded pool ---------------------------
+
+/// Cuts nothing: every crop is the text `crop:PAGE-BYTE:x:y:w:h`, and every
+/// call is recorded.
+#[derive(Default)]
+struct FakeCutter {
+    calls: AtomicUsize,
+    /// The rectangles of each call, in call order.
+    seen: Mutex<Vec<Vec<PixelRect>>>,
+    /// The index of a rectangle that cannot be cut.
+    fail: Option<usize>,
+}
+
+impl Cutter for FakeCutter {
+    fn cut(&self, image: &[u8], rects: &[PixelRect]) -> Vec<Result<Vec<u8>, String>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.seen.lock().unwrap().push(rects.to_vec());
+        rects
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                if self.fail == Some(i) {
+                    Err("no pixels".to_owned())
+                } else {
+                    Ok(
+                        format!("crop:{}:{}:{}:{}:{}", image[0], r.x, r.y, r.width, r.height)
+                            .into_bytes(),
+                    )
+                }
+            })
+            .collect()
+    }
+}
+
+/// The pages' readings, as `prepare_with` makes them on empty pages (so only
+/// the calls themselves matter), per page in reader order.
+fn read_pages(
+    images: &[Vec<u8>],
+    readers: &[Box<dyn Reader>],
+    workers: usize,
+) -> Vec<Vec<ReadOutcome>> {
+    let options = Options {
+        workers,
+        ..Options::default()
+    };
+    prepare_with(
+        images,
+        || images.iter().map(|_| Ok(page(Vec::new()))).collect(),
+        readers,
+        &options,
+        &FakeCutter::default(),
+    )
+    .unwrap()
+    .into_iter()
+    .map(|p| p.readings)
+    .collect()
+}
+
+/// Shared by every [`Echo`]: how many calls overlap, and which replies were
+/// made.
+#[derive(Clone, Default)]
+struct Counters {
+    running: Arc<AtomicUsize>,
+    peak: Arc<AtomicUsize>,
+    seen: Arc<Mutex<HashSet<String>>>,
+}
 
 /// Echoes `name:first-byte`, counting how many calls overlap.
 struct Echo {
     name: String,
-    running: Arc<AtomicUsize>,
-    peak: Arc<AtomicUsize>,
-    seen: Arc<Mutex<HashSet<String>>>,
+    scope: Scope,
+    nap: Duration,
+    counters: Counters,
+}
+
+impl Echo {
+    fn new(name: &str, counters: &Counters) -> Self {
+        Self {
+            name: name.to_owned(),
+            scope: Scope::Page,
+            nap: Duration::from_millis(30),
+            counters: counters.clone(),
+        }
+    }
 }
 
 impl Reader for Echo {
     fn name(&self) -> &str {
         &self.name
     }
+    fn scope(&self) -> Scope {
+        self.scope
+    }
     fn read(&self, image: &[u8], _media_type: &str) -> Result<String, ReadError> {
-        let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
-        self.peak.fetch_max(now, Ordering::SeqCst);
-        thread::sleep(Duration::from_millis(30));
-        self.running.fetch_sub(1, Ordering::SeqCst);
-        let reply = format!("{}:{}", self.name, image[0]);
-        self.seen.lock().unwrap().insert(reply.clone());
-        if image[0] == 99 {
+        let c = &self.counters;
+        let now = c.running.fetch_add(1, Ordering::SeqCst) + 1;
+        c.peak.fetch_max(now, Ordering::SeqCst);
+        thread::sleep(self.nap);
+        c.running.fetch_sub(1, Ordering::SeqCst);
+        let reply = match self.scope {
+            Scope::Page => format!("{}:{}", self.name, image[0]),
+            Scope::Block => format!("{}:{}", self.name, String::from_utf8_lossy(image)),
+        };
+        c.seen.lock().unwrap().insert(reply.clone());
+        if image[0] == 250 {
             return Err(ReadError::Protocol("boom".into()));
         }
         Ok(reply)
@@ -689,29 +816,22 @@ impl Reader for Echo {
 
 #[test]
 fn read_pages_runs_every_page_and_reader_with_bounded_workers_in_input_order() {
-    let running = Arc::new(AtomicUsize::new(0));
-    let peak = Arc::new(AtomicUsize::new(0));
-    let seen = Arc::new(Mutex::new(HashSet::new()));
+    let counters = Counters::default();
     let readers: Vec<Box<dyn Reader>> = ["r0", "r1"]
         .iter()
-        .map(|n| {
-            Box::new(Echo {
-                name: (*n).to_owned(),
-                running: Arc::clone(&running),
-                peak: Arc::clone(&peak),
-                seen: Arc::clone(&seen),
-            }) as Box<dyn Reader>
-        })
+        .map(|n| Box::new(Echo::new(n, &counters)) as Box<dyn Reader>)
         .collect();
-    let images: Vec<Vec<u8>> = vec![vec![1], vec![2], vec![99], vec![4], vec![5]];
+    let images: Vec<Vec<u8>> = vec![vec![1], vec![2], vec![250], vec![4], vec![5]];
     let outcomes = read_pages(&images, &readers, 3);
+    let (peak, seen) = (&counters.peak, &counters.seen);
 
     assert_eq!(outcomes.len(), 5);
     for (p, per_page) in outcomes.iter().enumerate() {
         assert_eq!(per_page.len(), 2);
         for (r, outcome) in per_page.iter().enumerate() {
             assert_eq!(outcome.reader, format!("r{r}"));
-            if images[p][0] == 99 {
+            assert_eq!(outcome.block, None);
+            if images[p][0] == 250 {
                 assert!(matches!(outcome.result, Err(ReadError::Protocol(_))));
             } else {
                 assert_eq!(
@@ -868,7 +988,7 @@ fn the_summary_lists_counts_replacements_disputes_discards_and_timings() {
         "discarded c",
         "discarded d",
         "connection refused",
-        "a 0.01s",
+        "reader a (page): calls 1, failed 0, discarded 0, wall 0.01s",
     ] {
         assert!(text.contains(needle), "summary lacks {needle:?}:\n{text}");
     }

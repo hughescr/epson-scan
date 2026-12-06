@@ -3,8 +3,9 @@
 //! One call is one `POST <base-url>/chat/completions` with `temperature: 0`
 //! and one user message holding two parts: the page image as an `image_url`
 //! data URL, and the text prompt ([`prompt_for`]: the bare `OCR:` for a model
-//! whose id contains `paddleocr`, the [`INSTRUCTION`](super::INSTRUCTION)
-//! otherwise). The reply's `choices[0].message.content` is the transcription.
+//! whose id contains `paddleocr`, the documented
+//! [`OVISOCR2_PROMPT`](super::OVISOCR2_PROMPT) for `ovisocr`, the
+//! [`INSTRUCTION`](super::INSTRUCTION) otherwise). The reply's `choices[0].message.content` is the transcription.
 //!
 //! Plain HTTP only: the client is built without TLS (see `Cargo.toml`), and
 //! it ignores proxy environment variables so that a request to a local server
@@ -18,7 +19,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 
-use super::{DEFAULT_TIMEOUT, ReadError, Reader, prompt_for};
+use super::{DEFAULT_TIMEOUT, ReadError, Reader, Scope, prompt_for};
 
 /// How much of an error response's body is kept in [`ReadError::Http`].
 const BODY_EXCERPT: usize = 500;
@@ -30,20 +31,30 @@ pub struct OpenAiReader {
     model: String,
     timeout: Duration,
     name: String,
+    scope: Scope,
 }
 
 impl OpenAiReader {
     /// A reader for `model` at `base_url` (such as `http://127.0.0.1:1234/v1`,
-    /// without a trailing `/chat/completions`) with [`DEFAULT_TIMEOUT`].
+    /// without a trailing `/chat/completions`) with [`DEFAULT_TIMEOUT`] and
+    /// the model's default [`Scope`].
     pub fn new(base_url: impl Into<String>, model: impl Into<String>) -> Self {
         let base_url = base_url.into();
         let model = model.into();
         Self {
             name: format!("openai:{base_url}#{model}"),
+            scope: Scope::default_for_model(&model),
             base_url,
             model,
             timeout: DEFAULT_TIMEOUT,
         }
+    }
+
+    /// The same reader with another scope.
+    #[must_use]
+    pub fn with_scope(mut self, scope: Scope) -> Self {
+        self.scope = scope;
+        self
     }
 
     /// The same reader with another timeout.
@@ -125,6 +136,10 @@ fn excerpt(body: &str) -> String {
 impl Reader for OpenAiReader {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn scope(&self) -> Scope {
+        self.scope
     }
 
     fn read(&self, image: &[u8], media_type: &str) -> Result<String, ReadError> {

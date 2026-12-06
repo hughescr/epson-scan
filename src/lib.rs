@@ -8,11 +8,13 @@
 //! only) is in [`vision`]. The pure grouping of a page's lines into blocks in
 //! reading order, for the PDF text layer and for cutting correction regions,
 //! is in [`layout`]. The language-model readers that transcribe a page image
-//! blind are in [`reader`]. The end-to-end run from page JPEGs to a corrected
+//! blind, whole pages or cropped blocks, are in [`reader`]; the `ImageIO` wrapper
+//! that decodes a page and cuts the crops is in [`imageio`]. The end-to-end run from page JPEGs to a corrected
 //! searchable PDF, and the `scand process` command, are in [`pipeline`].
 
 pub mod correct;
 pub mod esci2;
+pub mod imageio;
 pub mod layout;
 pub mod pdf;
 pub mod pipeline;
