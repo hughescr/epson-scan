@@ -37,6 +37,8 @@
 //! | `min_free_mib` | the least free space on the spool's disk, checked before and during a scan | 1024 |
 //! | `engine_dir` | `--engine-dir`: the directory of `paddle-serve` and `ovis-serve` for `engine:` readers (absolute) | beside `scand` |
 //! | `paddle_max_dpi` | `--paddle-max-dpi`: `engine:paddle` reads crops scaled down to at most this resolution, 50 to 2400 | 200 |
+//! | `paddle_min_pixels` | `--paddle-min-pixels`: the minimum input size of `engine:paddle` in pixels, 56448 to 112896 | 112896 (the model's own) |
+//! | `paddle_strip_lines` | `--paddle-strip-lines`: `engine:paddle` reads each block as strips of about this many text lines, 0 (off) or 3 to 6; needs `paddle_min_pixels` of at most 56448 | 0 (off) |
 //! | `ovis_max_pixels` | `--ovis-max-pixels`: `engine:ovis` reads pages scaled down to at most this many pixels, 200704 to 16777216 | 4194304 |
 //!
 //! # Trust
@@ -65,8 +67,10 @@ use crate::pipeline::DEFAULT_WORKERS;
 use crate::pipeline::cli::{MAX_WORKERS, parse_tiebreaks};
 use crate::publish::{check_private_dir, current_uid, read_regular_nofollow};
 use crate::reader::engine::{
-    DEFAULT_OVIS_MAX_PIXELS, DEFAULT_PADDLE_MAX_DPI, EngineOptions, MAX_OVIS_MAX_PIXELS,
-    MAX_PADDLE_MAX_DPI, MIN_OVIS_MAX_PIXELS, MIN_PADDLE_MAX_DPI,
+    DEFAULT_OVIS_MAX_PIXELS, DEFAULT_PADDLE_MAX_DPI, DEFAULT_PADDLE_MIN_PIXELS,
+    DEFAULT_PADDLE_STRIP_LINES, EngineOptions, MAX_OVIS_MAX_PIXELS, MAX_PADDLE_MAX_DPI,
+    MAX_PADDLE_MIN_PIXELS, MAX_PADDLE_STRIP_LINES, MIN_OVIS_MAX_PIXELS, MIN_PADDLE_MAX_DPI,
+    MIN_PADDLE_MIN_PIXELS, MIN_PADDLE_STRIP_LINES,
 };
 use crate::reader::{
     DEFAULT_TIMEOUT, MAX_TIMEOUT_SECS, MIN_TIMEOUT_SECS, Reader, ReaderSpec, SpecOptions, distinct,
@@ -184,11 +188,13 @@ pub struct Raw {
     pub min_free_mib: Option<u64>,
     pub engine_dir: Option<PathBuf>,
     pub paddle_max_dpi: Option<u64>,
+    pub paddle_min_pixels: Option<u64>,
+    pub paddle_strip_lines: Option<u64>,
     pub ovis_max_pixels: Option<u64>,
 }
 
 /// Every key the file knows, in the order the printed form lists them.
-const KNOWN_KEYS: [&str; 34] = [
+const KNOWN_KEYS: [&str; 36] = [
     "readers",
     "tiebreaks",
     "tiebreak_context",
@@ -222,6 +228,8 @@ const KNOWN_KEYS: [&str; 34] = [
     "min_free_mib",
     "engine_dir",
     "paddle_max_dpi",
+    "paddle_min_pixels",
+    "paddle_strip_lines",
     "ovis_max_pixels",
 ];
 
@@ -332,6 +340,8 @@ impl Raw {
                 "min_free_mib" => raw.min_free_mib = Some(as_uint(key, v)?),
                 "engine_dir" => raw.engine_dir = Some(PathBuf::from(as_string(key, v)?)),
                 "paddle_max_dpi" => raw.paddle_max_dpi = Some(as_uint(key, v)?),
+                "paddle_min_pixels" => raw.paddle_min_pixels = Some(as_uint(key, v)?),
+                "paddle_strip_lines" => raw.paddle_strip_lines = Some(as_uint(key, v)?),
                 "ovis_max_pixels" => raw.ovis_max_pixels = Some(as_uint(key, v)?),
                 _ => return Err(ConfigError::UnknownKey(key.to_owned())),
             }
@@ -376,6 +386,8 @@ impl Raw {
             min_free_mib: over.min_free_mib.or(self.min_free_mib),
             engine_dir: over.engine_dir.or(self.engine_dir),
             paddle_max_dpi: over.paddle_max_dpi.or(self.paddle_max_dpi),
+            paddle_min_pixels: over.paddle_min_pixels.or(self.paddle_min_pixels),
+            paddle_strip_lines: over.paddle_strip_lines.or(self.paddle_strip_lines),
             ovis_max_pixels: over.ovis_max_pixels.or(self.ovis_max_pixels),
         }
     }
@@ -500,6 +512,8 @@ pub fn parse_flags(args: &[OsString]) -> Result<DaemonArgs, ConfigError> {
             "--strict" => f.strict = Some(true),
             "--engine-dir" => once(&mut f.engine_dir, option, PathBuf::from(value()?))?,
             "--paddle-max-dpi" => once(&mut f.paddle_max_dpi, option, whole(&value()?)?)?,
+            "--paddle-min-pixels" => once(&mut f.paddle_min_pixels, option, whole(&value()?)?)?,
+            "--paddle-strip-lines" => once(&mut f.paddle_strip_lines, option, whole(&value()?)?)?,
             "--ovis-max-pixels" => once(&mut f.ovis_max_pixels, option, whole(&value()?)?)?,
             other => return Err(flag(format!("unknown option {other}"))),
         }
@@ -576,6 +590,11 @@ pub struct Config {
     pub engine_dir: Option<PathBuf>,
     /// The resolution cap of `engine:paddle`, in dots per inch.
     pub paddle_max_dpi: u32,
+    /// The minimum input size of `engine:paddle`, in pixels.
+    pub paddle_min_pixels: u32,
+    /// The target number of text lines in one strip of an `engine:paddle`
+    /// block; 0: no strips.
+    pub paddle_strip_lines: u32,
     /// The pixel budget of one `engine:ovis` page.
     pub ovis_max_pixels: u64,
 }
@@ -783,6 +802,28 @@ impl Config {
                     format!("must be from {MIN_PADDLE_MAX_DPI} to {MAX_PADDLE_MAX_DPI}"),
                 )
             })?;
+        let paddle_min_pixels = raw
+            .paddle_min_pixels
+            .map_or(Some(DEFAULT_PADDLE_MIN_PIXELS), |p| u32::try_from(p).ok())
+            .filter(|p| (MIN_PADDLE_MIN_PIXELS..=MAX_PADDLE_MIN_PIXELS).contains(p))
+            .ok_or_else(|| {
+                bad(
+                    "paddle_min_pixels",
+                    format!("must be from {MIN_PADDLE_MIN_PIXELS} to {MAX_PADDLE_MIN_PIXELS}"),
+                )
+            })?;
+        let paddle_strip_lines = raw
+            .paddle_strip_lines
+            .map_or(Some(DEFAULT_PADDLE_STRIP_LINES), |n| u32::try_from(n).ok())
+            .filter(|n| *n == 0 || (MIN_PADDLE_STRIP_LINES..=MAX_PADDLE_STRIP_LINES).contains(n))
+            .ok_or_else(|| {
+                bad(
+                    "paddle_strip_lines",
+                    format!(
+                        "must be 0 (off) or from {MIN_PADDLE_STRIP_LINES} to {MAX_PADDLE_STRIP_LINES}"
+                    ),
+                )
+            })?;
         let ovis_max_pixels = raw.ovis_max_pixels.unwrap_or(DEFAULT_OVIS_MAX_PIXELS);
         if !(MIN_OVIS_MAX_PIXELS..=MAX_OVIS_MAX_PIXELS).contains(&ovis_max_pixels) {
             return Err(bad(
@@ -821,8 +862,14 @@ impl Config {
             limits,
             engine_dir,
             paddle_max_dpi,
+            paddle_min_pixels,
+            paddle_strip_lines,
             ovis_max_pixels,
         };
+        config
+            .engine_options()
+            .check()
+            .map_err(|why| bad("paddle_strip_lines", why))?;
         // The reader specs are checked now, so a bad one is found at start-up
         // and not at the first scan.
         config.reader_lists()?;
@@ -854,6 +901,8 @@ impl Config {
         EngineOptions {
             dir: self.engine_dir.clone(),
             paddle_max_dpi: self.paddle_max_dpi,
+            paddle_min_pixels: self.paddle_min_pixels,
+            paddle_strip_lines: self.paddle_strip_lines,
             ovis_max_pixels: self.ovis_max_pixels,
         }
     }
@@ -918,6 +967,8 @@ impl Config {
             "min_free_mib": self.limits.min_free_bytes >> 20,
             "engine_dir": self.engine_dir.as_deref().map(path),
             "paddle_max_dpi": self.paddle_max_dpi,
+            "paddle_min_pixels": self.paddle_min_pixels,
+            "paddle_strip_lines": self.paddle_strip_lines,
             "ovis_max_pixels": self.ovis_max_pixels,
         });
         let mut text = serde_json::to_string_pretty(&object).unwrap_or_default();

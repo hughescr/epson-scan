@@ -229,6 +229,30 @@ fn a_hello_must_name_the_engine_the_protocol_and_the_model() {
 }
 
 #[test]
+fn a_hello_lists_the_optional_options_the_server_accepts() {
+    let hash = "fnv1a64:0000000000000001";
+    // A server from before the list: none, and its hello is still a hello.
+    let old = hello("paddle", 1, hash);
+    assert_eq!(hello_options(&old), Vec::<String>::new());
+    assert!(check_hello(&old, EngineKind::Paddle, Some(hash), 48).is_ok());
+    let mut new = hello("paddle", 1, hash);
+    new["options"] = json!(["min_pixels"]);
+    assert_eq!(hello_options(&new), ["min_pixels"]);
+    assert!(check_hello(&new, EngineKind::Paddle, Some(hash), 48).is_ok());
+    // Anything else in the field names nothing.
+    for bad in [
+        json!(null),
+        json!("min_pixels"),
+        json!({"min_pixels": true}),
+    ] {
+        new["options"] = bad;
+        assert!(hello_options(&new).is_empty());
+    }
+    new["options"] = json!([1, null, "min_pixels"]);
+    assert_eq!(hello_options(&new), ["min_pixels"]);
+}
+
+#[test]
 fn a_hello_must_carry_every_limit_and_its_lower_limits_are_kept() {
     let hash = "fnv1a64:0000000000000001";
     for name in ["max_items", "max_item_bytes", "max_request_bytes"] {
@@ -474,6 +498,7 @@ fn a_poisoned_reader_discards_its_server() {
             item_bytes: 1,
             request_bytes: 1,
         },
+        options: Vec::new(),
     });
     // A panic while the state is held, as a bug in a batch would.
     let holder = Arc::clone(&reader);

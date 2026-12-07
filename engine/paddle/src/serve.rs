@@ -33,7 +33,21 @@ pub const MAX_SAFETENSORS_HEADER: u64 = 100 << 20;
 pub struct Options {
     /// `ReadOptions::pixel_scale`, in (0, 1].
     pub pixel_scale: Option<f64>,
+    /// `ReadOptions::min_pixels`, in 1..=[`MAX_MIN_PIXELS`] (absent: the
+    /// model's own floor).
+    pub min_pixels: Option<usize>,
 }
+
+/// The largest `min_pixels` a request may set: the model's own floor (144 x
+/// 28 x 28), which is also the default. A request can only lower the floor, so
+/// the area ceiling rounding gives a target stays well below `max_pixels`.
+pub const MAX_MIN_PIXELS: u64 = 112_896;
+
+/// The optional request options this server accepts, listed in its hello as
+/// `options` (a server from before the list existed has none). A client that
+/// relies on one checks for it, so that an older server is not sent a request
+/// it would refuse.
+pub const HELLO_OPTIONS: &[&str] = &["min_pixels"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
@@ -186,6 +200,11 @@ fn parse_options(v: Option<&Value>) -> Result<Options, String> {
                 let x = val.as_f64().filter(|x| *x > 0.0 && *x <= 1.0);
                 o.pixel_scale = Some(x.ok_or("pixel_scale must be a number with 0 < x <= 1")?);
             }
+            "min_pixels" => {
+                let x = val.as_u64().filter(|x| (1..=MAX_MIN_PIXELS).contains(x));
+                let x = x.ok_or(format!("min_pixels must be an integer with 1 <= x <= {MAX_MIN_PIXELS}"))?;
+                o.min_pixels = Some(usize::try_from(x).map_err(|_| "min_pixels is too large")?);
+            }
             other => return Err(format!("unknown option {}", clip(other))),
         }
     }
@@ -306,6 +325,7 @@ pub fn hello_json(h: &Hello) -> Vec<u8> {
         "engine": ENGINE,
         "model": {"dir": h.dir, "hash": h.hash},
         "limits": {"max_items": MAX_ITEMS, "max_item_bytes": MAX_ITEM_BYTES, "max_request_bytes": MAX_REQUEST_BYTES},
+        "options": HELLO_OPTIONS,
     }))
 }
 

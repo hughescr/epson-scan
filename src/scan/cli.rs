@@ -9,6 +9,7 @@
 //!            [--allow-remote-readers] [--show-text] [--strict]
 //!            [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]
 //!            [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]
+//!            [--paddle-min-pixels N] [--paddle-strip-lines N]
 //!            [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS]
 //! ```
 //!
@@ -58,11 +59,14 @@ use crate::esci2::transcript::Recording;
 use crate::namegen::{self, NameContext, NameModel};
 use crate::pipeline::DEFAULT_WORKERS;
 use crate::pipeline::cli::{
-    Recognize, next_value, parse_ovis_max_pixels, parse_paddle_max_dpi, parse_tiebreaks,
-    parse_timeout, parse_workers, vision_recognize,
+    Recognize, next_value, parse_ovis_max_pixels, parse_paddle_max_dpi, parse_paddle_min_pixels,
+    parse_paddle_strip_lines, parse_tiebreaks, parse_timeout, parse_workers, vision_recognize,
 };
 use crate::publish::{Staging, create_private_file};
-use crate::reader::engine::{DEFAULT_OVIS_MAX_PIXELS, DEFAULT_PADDLE_MAX_DPI, EngineOptions};
+use crate::reader::engine::{
+    DEFAULT_OVIS_MAX_PIXELS, DEFAULT_PADDLE_MAX_DPI, DEFAULT_PADDLE_MIN_PIXELS,
+    DEFAULT_PADDLE_STRIP_LINES, EngineOptions,
+};
 use crate::reader::{
     DEFAULT_TIMEOUT, Reader, ReaderSpec, SpecOptions, distinct, parse_spec_with_engines,
 };
@@ -99,6 +103,7 @@ const USAGE: &str = "usage: scand scan <host> [--port 1865] [--dpi 300] [--out-d
 [--reader SPEC]... [--workers N] [--reader-timeout SECS] [--allow-remote-readers]\n  \
 [--show-text] [--strict] [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]\n  \
 [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]\n  \
+[--paddle-min-pixels N] [--paddle-strip-lines N]\n  \
 [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS]";
 
 /// A parsed command line. One field per option, so the flags are separate
@@ -161,6 +166,8 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
     let mut workers = None;
     let mut engine_dir = None;
     let mut paddle_max_dpi = None;
+    let mut paddle_min_pixels = None;
+    let mut paddle_strip_lines = None;
     let mut ovis_max_pixels = None;
     let mut allow_remote_readers = false;
     let mut show_text = false;
@@ -232,6 +239,20 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
                     parse_paddle_max_dpi(&value(text)?)?,
                 )?;
             }
+            "--paddle-min-pixels" => {
+                once(
+                    &mut paddle_min_pixels,
+                    text,
+                    parse_paddle_min_pixels(&value(text)?)?,
+                )?;
+            }
+            "--paddle-strip-lines" => {
+                once(
+                    &mut paddle_strip_lines,
+                    text,
+                    parse_paddle_strip_lines(&value(text)?)?,
+                )?;
+            }
             "--ovis-max-pixels" => {
                 once(
                     &mut ovis_max_pixels,
@@ -257,8 +278,11 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
     let engines = EngineOptions {
         dir: engine_dir,
         paddle_max_dpi: paddle_max_dpi.unwrap_or(DEFAULT_PADDLE_MAX_DPI),
+        paddle_min_pixels: paddle_min_pixels.unwrap_or(DEFAULT_PADDLE_MIN_PIXELS),
+        paddle_strip_lines: paddle_strip_lines.unwrap_or(DEFAULT_PADDLE_STRIP_LINES),
         ovis_max_pixels: ovis_max_pixels.unwrap_or(DEFAULT_OVIS_MAX_PIXELS),
     };
+    engines.check()?;
     let reader_specs = specs
         .iter()
         .map(|spec| {

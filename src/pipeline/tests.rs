@@ -15,6 +15,7 @@ use crate::vision::{self, Point, Rect};
 
 mod batch;
 mod blocks;
+mod strips;
 mod textlayer;
 
 const TINY_JPEG: &[u8] = include_bytes!("../../tests/fixtures/tiny-baseline.jpg");

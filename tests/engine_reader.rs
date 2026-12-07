@@ -108,20 +108,21 @@ fn write_frame(out: &mut impl Write, value: &Value) {
     out.flush().unwrap();
 }
 
-/// One request: its header and the item images.
-fn read_request(input: &mut impl Read) -> Option<(Value, Vec<Vec<u8>>)> {
+/// One request: its header (parsed, and as the bytes received) and the item
+/// images.
+fn read_request(input: &mut impl Read) -> Option<(Value, String, Vec<Vec<u8>>)> {
     let mut length = [0u8; 4];
     input.read_exact(&mut length).ok()?;
-    let mut header = vec![0u8; u32::from_be_bytes(length) as usize];
-    input.read_exact(&mut header).ok()?;
-    let header: Value = serde_json::from_slice(&header).ok()?;
+    let mut raw = vec![0u8; u32::from_be_bytes(length) as usize];
+    input.read_exact(&mut raw).ok()?;
+    let header: Value = serde_json::from_slice(&raw).ok()?;
     let mut images = Vec::new();
     for item in header["items"].as_array()? {
         let mut image = vec![0u8; usize::try_from(item["len"].as_u64()?).ok()?];
         input.read_exact(&mut image).ok()?;
         images.push(image);
     }
-    Some((header, images))
+    Some((header, String::from_utf8_lossy(&raw).into_owned(), images))
 }
 
 /// The answer of the `echo` mode to one image: its bytes as text, or the
@@ -170,14 +171,16 @@ fn fake_server(engine: &str, model: &Path) -> ExitCode {
         json!({"max_items": 256, "max_item_bytes": 67_108_864_u64,
                "max_request_bytes": 1_073_741_824_u64})
     };
-    write_frame(
-        &mut out,
-        &json!({
-            "type": "hello", "protocol": protocol, "engine": engine,
-            "model": {"dir": model.to_string_lossy(), "hash": hash},
-            "limits": limits,
-        }),
-    );
+    let mut hello = json!({
+        "type": "hello", "protocol": protocol, "engine": engine,
+        "model": {"dir": model.to_string_lossy(), "hash": hash},
+        "limits": limits,
+    });
+    // A server from before `min_pixels` has no `options` list.
+    if mode != "old-hello" {
+        hello["options"] = json!(["min_pixels"]);
+    }
+    write_frame(&mut out, &hello);
     match mode {
         // Answers as soon as it has the header, and never reads the images.
         "early-reply" => {
@@ -204,13 +207,26 @@ fn fake_server(engine: &str, model: &Path) -> ExitCode {
         }
         _ => {}
     }
-    while let Some((header, images)) = read_request(&mut input) {
+    while let Some((header, raw, images)) = read_request(&mut input) {
         log(
             model,
             &format!(
                 "{engine} request {} {}",
                 images.len(),
                 header.get("options").cloned().unwrap_or(json!({}))
+            ),
+        );
+        // The header exactly as it came, and the image bytes as text.
+        log(model, &format!("{engine} header {raw}"));
+        log(
+            model,
+            &format!(
+                "{engine} images {}",
+                images
+                    .iter()
+                    .map(|i| String::from_utf8_lossy(i).replace('\n', "\\n"))
+                    .collect::<Vec<_>>()
+                    .join("|")
             ),
         );
         let id = header["id"].clone();
@@ -1214,7 +1230,7 @@ fn run(
     images: &[Vec<u8>],
     pages: &dyn Fn() -> Vec<vision::Page>,
     readers: &[Box<dyn Reader>],
-    cutter: &TextCutter,
+    cutter: &dyn Cutter,
 ) -> Vec<PreparedPage> {
     prepare_with(
         images,
@@ -1291,6 +1307,316 @@ fn one_request_per_engine_per_document_chunk() {
         let crops = of("engine:paddle").filter(|o| o.result.is_ok()).count();
         assert_eq!(crops, 2);
     }
+}
+
+/// What the server saw of a document with no strip options: the request
+/// header exactly as written and the images in it. This is the request the
+/// reader sent before the strip options existed.
+fn default_options_send_the_requests_of_before() {
+    let f = Fixture::new("echo");
+    let readers: Vec<Box<dyn Reader>> = vec![Box::new(f.reader(EngineKind::Paddle))];
+    let cutter = TextCutter {
+        text: None,
+        n: AtomicUsize::new(0),
+    };
+    let images = [b"page".to_vec()];
+    let _ = run(&images, &|| vec![paragraph(true)], &readers, &cutter);
+    let log = f.log();
+    let headers: Vec<&str> = log
+        .iter()
+        .filter_map(|l| l.strip_prefix("paddle header "))
+        .collect();
+    // Captured from the reader before the strip options were added.
+    let golden = "{\"id\":0,\"items\":[{\"id\":0,\"len\":6},{\"id\":1,\"len\":6}],\
+                  \"options\":{\"pixel_scale\":0.6666666666666666},\"type\":\"read\"}";
+    assert_eq!(headers, [golden]);
+    let sent: Vec<&str> = log
+        .iter()
+        .filter_map(|l| l.strip_prefix("paddle images "))
+        .collect();
+    assert_eq!(sent, ["crop:0|crop:1"]);
+}
+
+// ---- strips and the input floor ------------------------------------------------
+
+/// Twelve lines of one block at 50 px pitch (boxes 100..140, 150..190, ...).
+fn tall_block() -> vision::Page {
+    let lines = (0..12)
+        .map(|i| {
+            line(
+                "Complete Template B-l to support",
+                100.0,
+                100.0 + 50.0 * f64::from(i),
+            )
+        })
+        .collect();
+    vision::Page {
+        width: 3000,
+        height: 3000,
+        lines,
+    }
+}
+
+/// Cuts a crop as the text `strip:y:height`, and gives the pixels of the
+/// lines of [`tall_block`]: ink in the rows of each line's box, a few columns
+/// of its own per line.
+struct StripCutter;
+
+impl Cutter for StripCutter {
+    fn cut(&self, _image: &[u8], rects: &[PixelRect]) -> Vec<Result<Vec<u8>, String>> {
+        rects
+            .iter()
+            .map(|r| Ok(format!("strip:{}:{}", r.y, r.height).into_bytes()))
+            .collect()
+    }
+
+    fn cut_gray(
+        &self,
+        _image: &[u8],
+        rects: &[PixelRect],
+    ) -> Vec<Result<scand::imageio::GrayImage, String>> {
+        rects
+            .iter()
+            .map(|r| {
+                let width = r.width as usize;
+                let mut pixels = vec![255_u8; width * r.height as usize];
+                for line in 0..12_u32 {
+                    let top = 100 + 50 * line;
+                    for y in top.max(r.y)..(top + 40).min(r.y + r.height) {
+                        let at = (y - r.y) as usize * width + 10 + 8 * (line as usize % 10);
+                        pixels[at..at + 6].fill(0);
+                    }
+                }
+                Ok(scand::imageio::GrayImage::new(r.width, r.height, pixels).unwrap())
+            })
+            .collect()
+    }
+}
+
+/// The strips of [`tall_block`] at 3 lines each: the block is rows 80 to 710,
+/// cut at 245, 395 and 545.
+const STRIPS: [&str; 4] = [
+    "strip:80:165",
+    "strip:245:150",
+    "strip:395:150",
+    "strip:545:165",
+];
+
+/// A reader that cuts strips: no resolution cap, so the whole block counts.
+fn striping(f: &Fixture) -> EngineReader {
+    f.reader(EngineKind::Paddle)
+        .with_paddle_max_dpi(2400)
+        .with_paddle_min_pixels(56_448)
+        .with_paddle_strip_lines(3)
+}
+
+fn requests_of(f: &Fixture) -> Vec<String> {
+    f.log()
+        .into_iter()
+        .filter_map(|l| l.strip_prefix("paddle request ").map(str::to_owned))
+        .collect()
+}
+
+fn strips_are_one_item_each_and_the_block_reads_as_its_strips_in_order() {
+    let f = Fixture::new("echo");
+    let readers: Vec<Box<dyn Reader>> = vec![Box::new(striping(&f))];
+    let images = [b"page".to_vec()];
+    let pages = run(&images, &|| vec![tall_block()], &readers, &StripCutter);
+    // One request of four strips, in order, with the smaller floor.
+    assert_eq!(requests_of(&f), ["4 {\"min_pixels\":56448}"]);
+    let sent: Vec<String> = f
+        .log()
+        .into_iter()
+        .filter_map(|l| l.strip_prefix("paddle images ").map(str::to_owned))
+        .collect();
+    assert_eq!(sent, [STRIPS.join("|")]);
+    // One reading for the block, the strips' texts in order.
+    let readings: Vec<_> = pages[0]
+        .readings
+        .iter()
+        .filter(|o| o.reader == "engine:paddle")
+        .collect();
+    assert_eq!(readings.len(), 1);
+    assert_eq!(readings[0].block, Some(0));
+    assert_eq!(
+        readings[0].result.as_deref(),
+        Ok(STRIPS.join("\n").as_str())
+    );
+    assert_eq!(f.count("paddle start"), 1);
+}
+
+fn strips_count_against_the_engines_batch_limit() {
+    let f = Fixture::new("echo");
+    let readers: Vec<Box<dyn Reader>> = vec![Box::new(striping(&f).with_batch_limit(3))];
+    let images = [b"page".to_vec()];
+    let pages = run(&images, &|| vec![tall_block()], &readers, &StripCutter);
+    // Four strips, three to a request; the block is whole all the same.
+    assert_eq!(
+        requests_of(&f),
+        ["3 {\"min_pixels\":56448}", "1 {\"min_pixels\":56448}"]
+    );
+    let reading = pages[0]
+        .readings
+        .iter()
+        .find(|o| o.reader == "engine:paddle")
+        .unwrap();
+    assert_eq!(reading.result.as_deref(), Ok(STRIPS.join("\n").as_str()));
+}
+
+/// A [`StripCutter`] whose third crop of a page is not an image the engine
+/// can read.
+struct Poisoned;
+
+impl Cutter for Poisoned {
+    fn cut(&self, image: &[u8], rects: &[PixelRect]) -> Vec<Result<Vec<u8>, String>> {
+        let mut cuts = StripCutter.cut(image, rects);
+        if let Some(cut) = cuts.get_mut(2) {
+            *cut = Ok(b"ERR:not a PNG".to_vec());
+        }
+        cuts
+    }
+
+    fn cut_gray(
+        &self,
+        image: &[u8],
+        rects: &[PixelRect],
+    ) -> Vec<Result<scand::imageio::GrayImage, String>> {
+        StripCutter.cut_gray(image, rects)
+    }
+}
+
+fn a_failed_strip_fails_its_block_and_the_server_lives_on() {
+    let f = Fixture::new("echo");
+    let readers: Vec<Box<dyn Reader>> = vec![Box::new(striping(&f))];
+    let images = [b"page".to_vec(), b"page".to_vec()];
+    let pages = run(
+        &images,
+        &|| vec![tall_block(), tall_block()],
+        &readers,
+        &Poisoned,
+    );
+    // The third strip of each page's block is poisoned: each block has one
+    // outcome, a failed one with the engine's error. One request read all
+    // eight strips, and the server lives on.
+    for page in &pages {
+        let readings: Vec<_> = page
+            .readings
+            .iter()
+            .filter(|o| o.reader == "engine:paddle")
+            .collect();
+        assert_eq!(readings.len(), 1);
+        assert!(
+            matches!(readings[0].result, Err(ReadError::Engine(_))),
+            "{:?}",
+            readings[0]
+        );
+    }
+    assert_eq!(requests_of(&f), ["8 {\"min_pixels\":56448}"]);
+    assert_eq!(f.count("paddle start"), 1);
+}
+
+fn the_input_floor_is_sent_only_below_the_models_own() {
+    let f = Fixture::new("echo");
+    let at = |dpi: f64| BatchItem {
+        image: b"x",
+        media_type: "image/png",
+        dpi,
+    };
+    // The model's own floor is the server's default: not sent, so the
+    // request is the old one.
+    let default = f.reader(EngineKind::Paddle).with_paddle_min_pixels(112_896);
+    assert_eq!(default.read_batch(&[at(300.0)]).len(), 1);
+    // Lower floors are, with and without the resolution cap.
+    let low = f.reader(EngineKind::Paddle).with_paddle_min_pixels(56_448);
+    assert_eq!(low.read_batch(&[at(300.0)]).len(), 1);
+    assert_eq!(low.read_batch(&[at(150.0)]).len(), 1);
+    let ovis = f.reader(EngineKind::Ovis).with_paddle_min_pixels(56_448);
+    assert_eq!(ovis.read_batch(&[at(300.0)]).len(), 1);
+    let log = f.log();
+    let options: Vec<&str> = log
+        .iter()
+        .filter(|l| l.contains(" request "))
+        .map(|l| l.splitn(4, ' ').nth(3).unwrap())
+        .collect();
+    let expected = [
+        "{\"pixel_scale\":0.6666666666666666}",
+        "{\"min_pixels\":56448,\"pixel_scale\":0.6666666666666666}",
+        "{\"min_pixels\":56448}",
+        // Ovis has its own option and no floor.
+        "{\"max_pixels\":4194304}",
+    ];
+    assert_eq!(options, expected);
+}
+
+fn an_old_server_is_refused_a_lowered_floor_before_any_page_is_sent() {
+    let f = Fixture::new("old-hello");
+    let reader = f.reader(EngineKind::Paddle).with_paddle_min_pixels(56_448);
+    reader.begin_document();
+    for _ in 0..3 {
+        let results = reader.read_batch(&items(&[b"a"]));
+        assert!(
+            matches!(results[0], Err(ReadError::EngineTooOld)),
+            "{results:?}"
+        );
+    }
+    let shown = ReadError::EngineTooOld.to_string();
+    assert!(
+        shown.contains("rebuild and reinstall paddle-serve"),
+        "{shown}"
+    );
+    // No request was ever sent, and after the first the server is not even
+    // started again: the refusal uses no restart.
+    assert_eq!(f.count("paddle request"), 0, "{:?}", f.log());
+    assert_eq!(f.count("paddle start"), 1, "{:?}", f.log());
+    let pid = pids(&f, "paddle start ")[0];
+    assert!(gone(pid), "the old server still runs");
+    // The same server serves a default reader, whose requests never carry
+    // the option, so the hello's lack of it does not matter.
+    let default = f.reader(EngineKind::Paddle);
+    assert_eq!(default.read_batch(&items(&[b"a"])), ok(&["a"]));
+    // And an ovis reader ignores a paddle floor altogether.
+    let ovis = f.reader(EngineKind::Ovis).with_paddle_min_pixels(56_448);
+    assert_eq!(ovis.read_batch(&items(&[b"a"])), ok(&["a"]));
+}
+
+fn strips_are_asked_for_only_by_a_paddle_block_reader_with_the_small_floor() {
+    let f = Fixture::new("echo");
+    let asks = |reader: EngineReader| reader.strip_policy();
+    assert_eq!(asks(f.reader(EngineKind::Paddle)), None);
+    assert_eq!(
+        asks(f.reader(EngineKind::Paddle).with_paddle_strip_lines(4)),
+        None,
+        "the model's own floor"
+    );
+    assert_eq!(
+        asks(
+            f.reader(EngineKind::Paddle)
+                .with_paddle_min_pixels(56_448)
+                .with_paddle_strip_lines(4)
+        ),
+        Some(scand::reader::StripPolicy {
+            max_lines: 4,
+            floor_pixels: 56_448,
+            max_dpi: 200
+        })
+    );
+    assert_eq!(
+        asks(
+            f.reader(EngineKind::Paddle)
+                .with_paddle_min_pixels(56_448)
+                .with_paddle_strip_lines(4)
+                .with_scope(Scope::Page)
+        ),
+        None
+    );
+    assert_eq!(
+        asks(
+            f.reader(EngineKind::Ovis)
+                .with_paddle_min_pixels(56_448)
+                .with_paddle_strip_lines(4)
+        ),
+        None
+    );
 }
 
 fn engine_readings_are_sanitised_and_vote() {
@@ -1395,6 +1721,13 @@ const TESTS: &[(&str, fn())] = tests![
     the_same_engine_or_model_twice_is_one_voice,
     an_engine_cannot_be_a_tiebreak_tier,
     one_request_per_engine_per_document_chunk,
+    default_options_send_the_requests_of_before,
+    strips_are_one_item_each_and_the_block_reads_as_its_strips_in_order,
+    strips_count_against_the_engines_batch_limit,
+    a_failed_strip_fails_its_block_and_the_server_lives_on,
+    the_input_floor_is_sent_only_below_the_models_own,
+    an_old_server_is_refused_a_lowered_floor_before_any_page_is_sent,
+    strips_are_asked_for_only_by_a_paddle_block_reader_with_the_small_floor,
     engine_readings_are_sanitised_and_vote,
     a_failing_engine_still_publishes_the_document,
     // Last: it closes the process's registry of servers.

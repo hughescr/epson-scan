@@ -9,7 +9,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use scand::config::{Config, Raw, parse_flags};
-use scand::reader::engine::{DEFAULT_OVIS_MAX_PIXELS, DEFAULT_PADDLE_MAX_DPI};
+use scand::reader::StripPolicy;
+use scand::reader::engine::{
+    DEFAULT_OVIS_MAX_PIXELS, DEFAULT_PADDLE_MAX_DPI, DEFAULT_PADDLE_MIN_PIXELS,
+    DEFAULT_PADDLE_STRIP_LINES,
+};
 use serde_json::Value;
 
 static SERIAL: AtomicUsize = AtomicUsize::new(0);
@@ -220,4 +224,230 @@ fn scand_scan_takes_the_engine_options() {
         .err()
         .expect("out of range");
     assert!(error.contains("--paddle-max-dpi"), "{error}");
+}
+
+// ---- the strip options (off by default) --------------------------------------
+
+#[test]
+fn the_strip_options_default_to_off_and_the_models_floor() {
+    let dirs = Dirs::new();
+    let c = resolve("{}", &dirs.home()).unwrap();
+    assert_eq!(c.paddle_min_pixels, DEFAULT_PADDLE_MIN_PIXELS);
+    assert_eq!(c.paddle_strip_lines, DEFAULT_PADDLE_STRIP_LINES);
+    assert_eq!((c.paddle_min_pixels, c.paddle_strip_lines), (112_896, 0));
+    let printed: Value = serde_json::from_str(&c.to_json()).unwrap();
+    assert_eq!(printed["paddle_min_pixels"], 112_896);
+    assert_eq!(printed["paddle_strip_lines"], 0);
+    assert_eq!(resolve(&c.to_json(), &dirs.home()).unwrap(), c);
+    // A paddle reader with the defaults reads blocks whole.
+    let json = format!(
+        r#"{{"engine_dir": "{}", "readers": ["engine:paddle#{}"]}}"#,
+        dirs.engines().display(),
+        dirs.model()
+    );
+    let settings = resolve(&json, &dirs.home())
+        .unwrap()
+        .job_settings()
+        .unwrap();
+    assert_eq!(settings.readers[0].strip_policy(), None);
+}
+
+#[test]
+fn the_file_sets_the_strip_options_and_the_reader_asks_for_strips() {
+    let dirs = Dirs::new();
+    let json = format!(
+        r#"{{"engine_dir": "{}", "paddle_max_dpi": 150, "paddle_min_pixels": 56448,
+            "paddle_strip_lines": 4, "readers": ["engine:paddle#{}"]}}"#,
+        dirs.engines().display(),
+        dirs.model()
+    );
+    let c = resolve(&json, &dirs.home()).unwrap();
+    assert_eq!((c.paddle_min_pixels, c.paddle_strip_lines), (56_448, 4));
+    let settings = c.job_settings().unwrap();
+    assert_eq!(
+        settings.readers[0].strip_policy(),
+        Some(StripPolicy {
+            max_lines: 4,
+            floor_pixels: 56_448,
+            max_dpi: 150
+        })
+    );
+    assert_eq!(resolve(&c.to_json(), &dirs.home()).unwrap(), c);
+    // A floor alone changes the floor, not the blocks.
+    let json = r#"{"paddle_min_pixels": 70000}"#;
+    assert_eq!(
+        resolve(json, &dirs.home()).unwrap().paddle_min_pixels,
+        70_000
+    );
+}
+
+#[test]
+fn bad_strip_values_name_their_key_and_strips_need_the_small_floor() {
+    let dirs = Dirs::new();
+    for (json, key) in [
+        (r#"{"paddle_min_pixels": 56447}"#, "paddle_min_pixels"),
+        (r#"{"paddle_min_pixels": 112897}"#, "paddle_min_pixels"),
+        (r#"{"paddle_min_pixels": 60000.5}"#, "paddle_min_pixels"),
+        (r#"{"paddle_min_pixels": "small"}"#, "paddle_min_pixels"),
+        (r#"{"paddle_strip_lines": 1}"#, "paddle_strip_lines"),
+        (r#"{"paddle_strip_lines": 2}"#, "paddle_strip_lines"),
+        (r#"{"paddle_strip_lines": 7}"#, "paddle_strip_lines"),
+        (r#"{"paddle_strip_lines": -1}"#, "paddle_strip_lines"),
+        (r#"{"paddle_strip_lines": 4.5}"#, "paddle_strip_lines"),
+        // Strips with the model's own floor (the default or given): refused.
+        (r#"{"paddle_strip_lines": 4}"#, "paddle_strip_lines"),
+        (
+            r#"{"paddle_strip_lines": 4, "paddle_min_pixels": 112896}"#,
+            "paddle_strip_lines",
+        ),
+        (
+            r#"{"paddle_strip_lines": 3, "paddle_min_pixels": 56449}"#,
+            "paddle_strip_lines",
+        ),
+    ] {
+        let error = resolve(json, &dirs.home()).expect_err(json);
+        assert!(error.contains(key), "{json}: {error}");
+    }
+    let error = resolve(r#"{"paddle_strip_lines": 4}"#, &dirs.home()).unwrap_err();
+    assert!(error.contains("paddle_min_pixels"), "{error}");
+    assert!(error.contains("56448"), "{error}");
+    // 0 is off, with any floor.
+    resolve(r#"{"paddle_strip_lines": 0}"#, &dirs.home()).unwrap();
+    resolve(
+        r#"{"paddle_strip_lines": 6, "paddle_min_pixels": 56448}"#,
+        &dirs.home(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn the_daemon_flags_set_the_strip_options() {
+    let dirs = Dirs::new();
+    let args = parse_flags(&os(&[
+        "--paddle-min-pixels",
+        "56448",
+        "--paddle-strip-lines",
+        "5",
+    ]))
+    .unwrap();
+    assert_eq!(args.flags.paddle_min_pixels, Some(56_448));
+    assert_eq!(args.flags.paddle_strip_lines, Some(5));
+    let c = Config::resolve(args.flags, Some(&dirs.home())).unwrap();
+    assert_eq!((c.paddle_min_pixels, c.paddle_strip_lines), (56_448, 5));
+    for twice in ["--paddle-min-pixels", "--paddle-strip-lines"] {
+        let value = if twice == "--paddle-min-pixels" {
+            "56448"
+        } else {
+            "4"
+        };
+        assert!(
+            parse_flags(&os(&[twice, value, twice, value])).is_err(),
+            "{twice} twice"
+        );
+    }
+    // The flags alone are not checked against each other: the configuration is.
+    let args = parse_flags(&os(&["--paddle-strip-lines", "4"])).unwrap();
+    let error = Config::resolve(args.flags, Some(&dirs.home())).unwrap_err();
+    assert!(error.to_string().contains("paddle_strip_lines"), "{error}");
+}
+
+/// What `scand scan` and `scand process` say to the strip options.
+#[test]
+fn the_command_lines_take_the_strip_options_and_refuse_strips_with_the_default_floor() {
+    let dirs = Dirs::new();
+    let engines = dirs.engines().display().to_string();
+    let spec = format!("engine:paddle#{}", dirs.model());
+    let process = |extra: &[&str]| {
+        let mut args = vec![
+            "--out",
+            "o.pdf",
+            "--engine-dir",
+            &engines,
+            "--reader",
+            &spec,
+        ];
+        args.extend_from_slice(extra);
+        args.push("page.jpg");
+        scand::pipeline::cli::parse_args(&os(&args))
+    };
+    let scan = |extra: &[&str]| {
+        let mut args = vec!["10.0.0.2", "--engine-dir", &engines, "--reader", &spec];
+        args.extend_from_slice(extra);
+        scand::scan::cli::parse_args(&os(&args))
+    };
+    // Both without options: whole blocks.
+    assert_eq!(process(&[]).unwrap().readers[0].strip_policy(), None);
+    assert_eq!(scan(&[]).unwrap().readers[0].strip_policy(), None);
+    // Both with: strips, in either order of the flags.
+    for order in [
+        ["--paddle-min-pixels", "56448", "--paddle-strip-lines", "4"],
+        ["--paddle-strip-lines", "4", "--paddle-min-pixels", "56448"],
+    ] {
+        let policy = |readers: &[Box<dyn scand::reader::Reader>]| readers[0].strip_policy();
+        let want = Some(StripPolicy {
+            max_lines: 4,
+            floor_pixels: 56_448,
+            max_dpi: 200,
+        });
+        assert_eq!(policy(&process(&order).unwrap().readers), want);
+        assert_eq!(policy(&scan(&order).unwrap().readers), want);
+    }
+    // Strips with the model's floor, given or not: a usage error that says
+    // what to do.
+    for extra in [
+        &["--paddle-strip-lines", "4"][..],
+        &["--paddle-strip-lines", "4", "--paddle-min-pixels", "112896"],
+        &["--paddle-strip-lines", "4", "--paddle-min-pixels", "60000"],
+    ] {
+        for error in [
+            process(extra).err().expect("process refuses"),
+            scan(extra).err().expect("scan refuses"),
+        ] {
+            assert!(error.contains("--paddle-strip-lines"), "{extra:?}: {error}");
+            assert!(error.contains("--paddle-min-pixels"), "{extra:?}: {error}");
+            assert!(error.contains("56448"), "{extra:?}: {error}");
+        }
+    }
+    // Even with no engine reader named: the options contradict each other.
+    let plain = scand::pipeline::cli::parse_args(&os(&[
+        "--out",
+        "o.pdf",
+        "--paddle-strip-lines",
+        "4",
+        "page.jpg",
+    ]))
+    .err()
+    .expect("refused");
+    assert!(plain.contains("--paddle-min-pixels"), "{plain}");
+    // The ranges.
+    for (option, value) in [
+        ("--paddle-min-pixels", "56447"),
+        ("--paddle-min-pixels", "112897"),
+        ("--paddle-min-pixels", "many"),
+        ("--paddle-strip-lines", "1"),
+        ("--paddle-strip-lines", "2"),
+        ("--paddle-strip-lines", "7"),
+        ("--paddle-strip-lines", "-1"),
+    ] {
+        let extra = [option, value];
+        let error = process(&extra).err().expect(value);
+        assert!(error.contains(option), "{option} {value}: {error}");
+        let error = scan(&extra).err().expect(value);
+        assert!(error.contains(option), "{option} {value}: {error}");
+    }
+    // 0 is off.
+    process(&["--paddle-strip-lines", "0"]).unwrap();
+    scan(&["--paddle-strip-lines", "0"]).unwrap();
+    // Given twice to `scan`.
+    assert!(
+        scan(&[
+            "--paddle-strip-lines",
+            "4",
+            "--paddle-strip-lines",
+            "4",
+            "--paddle-min-pixels",
+            "56448"
+        ])
+        .is_err()
+    );
 }

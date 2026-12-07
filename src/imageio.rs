@@ -400,6 +400,46 @@ impl DecodedImage {
         GrayImage::new(width, height, pixels).ok_or(ImageError::Encode)
     }
 
+    /// The pixels of `rect` at their own size (no scaling) as 8-bit
+    /// grayscale, for code that looks at the ink in a crop (the strip cutter,
+    /// [`crate::pipeline::crop::strips`]). `CoreGraphics` converts the colour;
+    /// nothing is sharpened or thresholded.
+    ///
+    /// # Errors
+    /// [`ImageError::BadRect`] if the rectangle has no area or is not wholly
+    /// inside the image, [`ImageError::Encode`] if `CoreGraphics` fails.
+    pub fn crop_gray(&self, rect: PixelRect) -> Result<GrayImage, ImageError> {
+        let crop = self.crop(rect)?;
+        let columns = usize::try_from(rect.width).map_err(|_| ImageError::Encode)?;
+        let rows = usize::try_from(rect.height).map_err(|_| ImageError::Encode)?;
+        let mut pixels = vec![0_u8; columns * rows];
+        let space = CGColorSpace::new_device_gray().ok_or(ImageError::Encode)?;
+        // SAFETY: `pixels` holds `columns * rows` bytes, 8 bits of one gray
+        // component per pixel and `columns` bytes a row, as passed; the
+        // context is the only user of the buffer and is dropped (end of the
+        // block) before `pixels` is read or moved; the bitmap info is
+        // `kCGImageAlphaNone`, which DeviceGray at 8 bits supports.
+        let context = unsafe {
+            CGBitmapContextCreate(
+                pixels.as_mut_ptr().cast(),
+                columns,
+                rows,
+                8,
+                columns,
+                Some(&space),
+                CGImageAlphaInfo::None.0,
+            )
+        }
+        .ok_or(ImageError::Encode)?;
+        let target = CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(f64::from(rect.width), f64::from(rect.height)),
+        );
+        CGContext::draw_image(Some(&context), target, Some(&crop));
+        drop(context);
+        GrayImage::new(rect.width, rect.height, pixels).ok_or(ImageError::Encode)
+    }
+
     /// The pixels of `rect` as a PNG file.
     ///
     /// # Errors

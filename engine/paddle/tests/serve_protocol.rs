@@ -93,7 +93,7 @@ fn write_frame_layout_and_round_trip() {
     let Next::Request(req) = read_request(&mut Cursor::new(input)).unwrap() else { panic!("not a request") };
     assert_eq!(req.id, 17);
     assert_eq!(req.items, vec![Item { id: 0, data: b"abc".to_vec() }, Item { id: 1, data: b"de".to_vec() }]);
-    assert_eq!(req.options, Options { pixel_scale: Some(0.6667) });
+    assert_eq!(req.options, Options { pixel_scale: Some(0.6667), min_pixels: None });
 }
 
 #[test]
@@ -123,6 +123,9 @@ fn hello_frame_content() {
     assert_eq!(h["limits"]["max_items"], 256);
     assert_eq!(h["limits"]["max_item_bytes"], 67_108_864);
     assert_eq!(h["limits"]["max_request_bytes"], 1_073_741_824u64);
+    // The options this server accepts besides pixel_scale: a client that
+    // needs min_pixels refuses a server whose hello lacks it.
+    assert_eq!(h["options"], json!(["min_pixels"]));
 }
 
 fn assert_stream_error(input: Vec<u8>, want_kind: &str) {
@@ -294,11 +297,47 @@ fn options_are_typed() {
         };
         r.options
     };
-    assert_eq!(one(None), Options { pixel_scale: None });
-    assert_eq!(one(Some(json!({}))), Options { pixel_scale: None });
-    assert_eq!(one(Some(json!({"pixel_scale": 0.6667}))), Options { pixel_scale: Some(0.6667) });
-    assert_eq!(one(Some(json!({"pixel_scale": 1}))), Options { pixel_scale: Some(1.0) });
-    assert_eq!(one(Some(json!({"pixel_scale": 0.0001}))), Options { pixel_scale: Some(0.0001) });
+    assert_eq!(one(None), Options::default());
+    assert_eq!(one(Some(json!({}))), Options::default());
+    let scale = |s: f64| Options { pixel_scale: Some(s), ..Options::default() };
+    assert_eq!(one(Some(json!({"pixel_scale": 0.6667}))), scale(0.6667));
+    assert_eq!(one(Some(json!({"pixel_scale": 1}))), scale(1.0));
+    assert_eq!(one(Some(json!({"pixel_scale": 0.0001}))), scale(0.0001));
+}
+
+#[test]
+fn min_pixels_is_an_optional_integer_option() {
+    let one = |o: Option<Value>| -> Options {
+        let Next::Request(r) = read_request(&mut Cursor::new(read_req(1, &[(0, b"x")], o))).unwrap() else {
+            panic!("not a request")
+        };
+        r.options
+    };
+    // Absent: the model's floor; the old requests are unchanged.
+    assert_eq!(one(Some(json!({"pixel_scale": 0.5}))).min_pixels, None);
+    assert_eq!(one(Some(json!({"min_pixels": 56448}))), Options { pixel_scale: None, min_pixels: Some(56448) });
+    assert_eq!(one(Some(json!({"pixel_scale": 0.5, "min_pixels": 1}))), Options { pixel_scale: Some(0.5), min_pixels: Some(1) });
+    // The model's own floor is the most a request may set.
+    assert_eq!(one(Some(json!({"min_pixels": 112_896}))).min_pixels, Some(112_896));
+    for (name, value) in [
+        ("zero", json!(0)),
+        ("negative", json!(-1)),
+        ("float", json!(56448.0)),
+        ("fraction", json!(100.5)),
+        ("string", json!("56448")),
+        ("null", json!(null)),
+        ("above the model's floor", json!(112_897)),
+        ("the model's max_pixels", json!(1_003_520)),
+        ("huge", json!(u64::MAX)),
+    ] {
+        let header = json!({"type": "read", "id": 1, "items": [{"id": 0, "len": 3}], "options": {"min_pixels": value}});
+        let mut input = request(&header, &[b"abc"]);
+        input.extend(read_req(77, &[(5, b"hello")], None));
+        let (exit, out, calls) = run(input);
+        assert_eq!(exit, Exit::Clean, "{name}");
+        assert_eq!(calls, vec![(77, vec![5], Options::default())], "{name}");
+        assert_eq!(kind(&out[1]), "bad-request", "{name}");
+    }
 }
 
 // --------------------------------------------------------- reply and handler
@@ -360,7 +399,7 @@ fn handler_is_called_once_per_request_with_every_item() {
     assert_eq!(
         calls,
         vec![
-            (1, vec![10, 11, 12, 13], Options { pixel_scale: Some(0.5) }),
+            (1, vec![10, 11, 12, 13], Options { pixel_scale: Some(0.5), min_pixels: None }),
             (2, vec![0], Options::default()),
             (3, vec![5, 6], Options::default()),
         ]

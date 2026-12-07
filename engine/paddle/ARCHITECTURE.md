@@ -56,7 +56,9 @@ parity target is mlx-vlm's greedy output.
    refused (`aspect ratio above 200:1`). Within 200:1 and with
    `max_pixels >= 200*28^2 = 156800` the cap never needs the one-cell floor,
    so the target never exceeds `max_pixels`; a `pixel_scale` cap may be
-   raised back towards `min_pixels` but never above the model's 1003520.
+   raised back towards `min_pixels`; each side is rounded up to a cell, so
+   the target can exceed `min_pixels` by about 28 px times the sum of its
+   sides, which with `min_pixels <= 112896` stays far below 1003520.
    Unit tests sweep sizes around 200:1 against a port of the processor and
    check every accepted target against `max_pixels`.
 3. Resize with Pillow 13 BICUBIC on 8-bit RGB (`Image.resize`, reducing_gap
@@ -650,8 +652,10 @@ this protocol is the whole contract. Version 1.
   framing error), 256 items per request, 64 MiB per item, 1 GiB payload per
   request. An item buffer is allocated only after its length passed the limits.
 - **Hello** (first frame, once, after the model loaded):
-  `{"type":"hello","protocol":1,"engine":"paddle","model":{"dir":"<canonical dir>","hash":"fnv1a64:<16 hex>"},"limits":{"max_items":256,"max_item_bytes":67108864,"max_request_bytes":1073741824}}`.
-  If the model cannot be loaded the server writes
+  `{"type":"hello","protocol":1,"engine":"paddle","model":{"dir":"<canonical dir>","hash":"fnv1a64:<16 hex>"},"limits":{"max_items":256,"max_item_bytes":67108864,"max_request_bytes":1073741824},"options":["min_pixels"]}`.
+  `options` lists the optional request options this server accepts besides
+  `pixel_scale`; a server from before `min_pixels` has no such key, and a client
+  that wants the option refuses to start with one. If the model cannot be loaded the server writes
   `{"type":"error","id":null,"kind":"load","message":"..."}` instead and exits 1.
 - **Model hash.** FNV-1a 64 (basis `0xcbf29ce484222325`, prime
   `0x100000001b3`) over every byte of `<dir>/config.json`, then the first
@@ -662,10 +666,16 @@ this protocol is the whole contract. Version 1.
 - **Request.** `{"type":"read","id":17,"items":[{"id":0,"len":12345},{"id":1,"len":999}],"options":{"pixel_scale":0.6667}}`.
   `id`: u64 chosen by the parent. `items`: 1..=256 entries, each `id` a u64
   unique within the request and each `len` a u64 in 1..=64 MiB. `options` is
-  optional (`null` is not accepted); the only key is `pixel_scale`, a number
+  optional (`null` is not accepted); the keys are `pixel_scale`, a number
   with 0 < x <= 1, which becomes `ReadOptions::pixel_scale = Some(x)` (absent:
-  `None`); an unknown key is a bad request. Items are PNG or JPEG bytes
-  (`CropImage::Encoded`, `max_tokens: None`).
+  `None`), and `min_pixels`, an integer with 1 <= x <= 112896, which becomes
+  `ReadOptions::min_pixels = Some(x)` (absent: `None`, the model's own floor,
+  112896, so a request can only lower it); a float, a string, `null`, zero or a value above 112896 is a bad
+  request, and so is an unknown key. A request without `min_pixels` is
+  byte for byte what protocol 1 always was, so the version is unchanged; a
+  server from before the key existed answers a request that has it with
+  `bad-request`. Items are PNG or JPEG bytes (`CropImage::Encoded`,
+  `max_tokens: None`).
 - **Per-item image limits.** Checked from each item's header before its
   pixels are decoded or any buffer is sized from it (section 1.1): no side
   above 40,000 px, at most 250,000,000 pixels, aspect ratio at most 200:1
@@ -676,7 +686,7 @@ this protocol is the whole contract. Version 1.
 - **One library call per request.** The handler owns the request: the item
   bytes move into `CropImage::Encoded` without a copy. The server calls
   `Engine::read_crops` once with all the items of the request and
-  `ReadOptions { pixel_scale, ..ReadOptions::default() }`, never per item, so
+  `ReadOptions { pixel_scale, min_pixels, ..ReadOptions::default() }`, never per item, so
   the engine batches the whole request.
 - **Engine panic.** `serve::serve` catches a panic of the handler call. It
   still writes that request's reply, with every item

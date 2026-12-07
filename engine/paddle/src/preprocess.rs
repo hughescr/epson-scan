@@ -143,8 +143,11 @@ pub fn smart_resize(height: usize, width: usize, min_pixels: usize, max_pixels: 
 /// `max(h, w) / min(h, w) > 200`. Within that ratio the `max_pixels` cap
 /// never needs the one-cell floor when `max_pixels >= 200 * 28^2 = 156,800`
 /// (the model's 1,003,520 included), so the target stays within it; a
-/// lowered cap (`pixel_scale`) may be raised back towards `min_pixels`, never
-/// above the model's own `max_pixels`.
+/// lowered cap (`pixel_scale`) may be raised back towards `min_pixels`. The
+/// raise rounds each side up to a cell, so the target can be a little above
+/// `min_pixels` (by about 28 px times the sum of its sides); with the serve
+/// bound `min_pixels <= 112,896` and a ratio within 200:1 that is at most
+/// about 250,000 pixels, far below the model's own `max_pixels`.
 pub fn target_size(height: usize, width: usize, min_pixels: usize, max_pixels: usize) -> Result<(usize, usize), String> {
     check_source_dims(width, height)?;
     let (sh, sw) = stretched(height, width);

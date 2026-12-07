@@ -209,6 +209,25 @@ pub struct BatchItem<'a> {
     pub dpi: f64,
 }
 
+/// How a batch reader of `block` scope wants its crops cut into strips
+/// (see [`crate::pipeline::crop::strips`]): the pipeline cuts each block into
+/// full-width strips of about `max_lines` text lines (a strip may hold one
+/// more where a cut had to move, and more where a block has no place to cut)
+/// and sends the strips, not the block, as items; the strips' readings are
+/// joined with newlines into the block's one reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StripPolicy {
+    /// The target number of text lines in one strip, at least 1.
+    pub max_lines: u32,
+    /// The reader's minimum input size in pixels: a strip is never
+    /// enlarged to it, so a block is cut into no more strips than its
+    /// area (after the resolution cap) holds floors.
+    pub floor_pixels: u32,
+    /// The reader's resolution cap in dots per inch, as for
+    /// [`BatchItem::dpi`]: the strips' area counts at this resolution.
+    pub max_dpi: u32,
+}
+
 /// A model that transcribes one page image.
 pub trait Reader: Send + Sync {
     /// The spec-like label used in reports, such as `claude:haiku`.
@@ -241,6 +260,13 @@ pub trait Reader: Send + Sync {
     /// `Some(n)`: the pipeline hands it all of a document's items, `n` at a
     /// time, one batch at a time, off the pool (the local model engines).
     fn batch_limit(&self) -> Option<usize> {
+        None
+    }
+
+    /// Whether this batch reader of `block` scope reads strips of a block
+    /// instead of the block (an opt-in input policy of `engine:paddle`).
+    /// `None` (the default): one item per block crop, as always.
+    fn strip_policy(&self) -> Option<StripPolicy> {
         None
     }
 
@@ -315,7 +341,18 @@ pub enum ReadError {
     Engine(String),
     /// The run was stopping, so the call was not made.
     Stopped,
+    /// A strip of a block was read as empty or only whitespace. Every strip
+    /// holds at least one text line, so the model dropped it, and the block's
+    /// reading would be missing text.
+    EmptyStrip,
+    /// The engine server is older than this `scand`: its hello does not list
+    /// `min_pixels`, which the configured input floor needs. Nothing was sent.
+    EngineTooOld,
 }
+
+/// What [`ReadError::EngineTooOld`] says (no document text in it).
+const ENGINE_TOO_OLD: &str = "the engine server is older than scand: it does not accept the \
+     lowered input floor (--paddle-min-pixels); rebuild and reinstall paddle-serve to match scand";
 
 /// Safe to print anywhere: the kind of failure and facts that are not
 /// document text (a status code, a limit, a timeout). The raw detail, which
@@ -336,6 +373,8 @@ impl fmt::Display for ReadError {
             Self::TooLarge(limit) => write!(f, "the reply is larger than {limit} bytes"),
             Self::Engine(_) => f.write_str("the engine could not read this item"),
             Self::Stopped => f.write_str("not read: the run was stopping"),
+            Self::EmptyStrip => f.write_str("a strip of the block was read as empty"),
+            Self::EngineTooOld => f.write_str(ENGINE_TOO_OLD),
         }
     }
 }
@@ -359,6 +398,8 @@ impl fmt::Display for Revealed<'_> {
             ReadError::Timeout(_)
             | ReadError::Panicked
             | ReadError::TooLarge(_)
+            | ReadError::EmptyStrip
+            | ReadError::EngineTooOld
             | ReadError::Stopped => {
                 write!(f, "{}", self.0)
             }
@@ -419,6 +460,9 @@ pub enum SpecError {
         /// What is wrong with it (a missing or unreadable file).
         why: String,
     },
+    /// The engine settings contradict each other
+    /// ([`engine::EngineOptions::check`]); holds what is wrong.
+    EngineOptions(String),
 }
 
 impl fmt::Display for SpecError {
@@ -455,6 +499,7 @@ impl fmt::Display for SpecError {
                 "the model directory {} cannot be used: {why}",
                 path.display()
             ),
+            Self::EngineOptions(why) => write!(f, "{why}"),
             Self::MissingModel(_) => write!(f, "the reader names no model"),
             Self::NotHttp(_) => write!(
                 f,

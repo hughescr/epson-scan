@@ -86,15 +86,16 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::correct::{self, Decision, Outcome, Params, Reading, Source, Vote, WordVote};
-use crate::imageio::PixelRect;
+use crate::imageio::{GrayImage, PixelRect};
 use crate::layout::{self, Layout};
 use crate::pdf::baseline::Fit;
 use crate::pdf::{self, Baseline, PageReport, PdfError, PdfWriter};
+use crate::reader::engine::pixel_scale;
 use crate::reader::sanitise::sanitise;
-use crate::reader::{PADDLEOCR_MAX_PIXELS, ReadError, Reader, Scope};
+use crate::reader::{PADDLEOCR_MAX_PIXELS, ReadError, Reader, Scope, StripPolicy};
 use crate::tiebreak::{self, TierStats};
 use crate::vision::{self, Point, VisionError};
-use crop::{Cutter, ImageIoCutter};
+use crop::{Cutter, ImageIoCutter, strips};
 use pool::{CloseOnDrop, Crop, CropBudget, Done, Job, Payload, Queue};
 pub use textlayer::{TextLayer, WordEdit};
 
@@ -1128,6 +1129,17 @@ fn queue_blocks<'a, B: AsRef<[u8]>>(
     if wanted.is_empty() {
         return (stats, failed_calls);
     }
+    let strippers = run.strippers();
+    if !strippers.is_empty() {
+        let block = Blocks {
+            page,
+            image,
+            vision,
+            layout: &layout,
+            wanted: &wanted,
+        };
+        return queue_striped_blocks(&block, readers, &strippers, run, feed);
+    }
     let rects: Vec<PixelRect> = wanted.iter().map(|(_, r)| *r).collect();
     let started = Instant::now();
     let mut cuts = catch_unwind(AssertUnwindSafe(|| run.cutter.cut(image.as_ref(), &rects)))
@@ -1165,6 +1177,7 @@ fn queue_blocks<'a, B: AsRef<[u8]>>(
                             page,
                             block: Some(block),
                             image: Payload::Crop(Arc::clone(&shared)),
+                            part: None,
                         },
                     );
                 }
@@ -1172,18 +1185,326 @@ fn queue_blocks<'a, B: AsRef<[u8]>>(
             Err(message) => {
                 stats.failed += 1;
                 for &reader in block_readers.iter().chain(run.block_batchers) {
-                    failed_calls.push(Done {
+                    failed_calls.push(image_failed(page, reader, block, readers, run, &message));
+                }
+            }
+        }
+    }
+    (stats, failed_calls)
+}
+
+/// The outcome of a block call that could not be made because a crop of the
+/// block could not be cut (`message`).
+fn image_failed(
+    page: usize,
+    reader: usize,
+    block: usize,
+    readers: &[Box<dyn Reader>],
+    run: &Run<'_, '_>,
+    message: &str,
+) -> Done {
+    Done {
+        page,
+        reader,
+        outcome: ReadOutcome {
+            reader: pool::safe_name(readers[reader].as_ref(), reader),
+            block: Some(block),
+            started: run.t0.elapsed(),
+            elapsed: Duration::ZERO,
+            result: Err(ReadError::Image(message.to_owned())),
+        },
+    }
+}
+
+/// One page's blocks to cut: what [`queue_striped_blocks`] works on.
+struct Blocks<'p, 'a, B> {
+    page: usize,
+    image: &'a B,
+    vision: &'p vision::Page,
+    layout: &'p Layout,
+    /// The blocks that have a crop, with its rectangle.
+    wanted: &'p [(usize, PixelRect)],
+}
+
+/// The rectangles each strip reader (of `strippers`) reads for each of the
+/// page's blocks (`wanted`, in order): the block's strips, or its one
+/// rectangle if it is not cut. The pixels of a block are looked at only if
+/// some reader could cut it (it has more text lines than the reader's limit
+/// and room for two strips, and no more than [`strips::MAX_GRAY_BYTES`] of
+/// pixels), in one call for the page. Every strip is checked against the
+/// reader's floor and aspect limit ([`strips::strip_fits`]).
+fn plan_strips<B: AsRef<[u8]>>(
+    blocks: &Blocks<'_, '_, B>,
+    strippers: &[(usize, StripPolicy)],
+    run: &Run<'_, '_>,
+) -> Vec<Vec<Vec<PixelRect>>> {
+    let limits: Vec<(usize, f64)> = strippers
+        .iter()
+        .map(|(_, policy)| {
+            let scale = pixel_scale(policy.max_dpi, run.options.dpi).unwrap_or(1.0);
+            (policy.max_lines as usize, scale)
+        })
+        .collect();
+    let max_strips = |rect: &PixelRect, n: usize| {
+        let area = u64::from(rect.width) * u64::from(rect.height);
+        strips::max_strips(area, limits[n].1, strippers[n].1.floor_pixels)
+    };
+    // Per wanted block: its line extents, and whether any reader could cut it.
+    let bands: Vec<Vec<strips::Band>> = blocks
+        .wanted
+        .iter()
+        .map(|(block, rect)| {
+            blocks.layout.blocks.get(*block).map_or_else(Vec::new, |b| {
+                strips::block_bands(blocks.vision, &b.lines, *rect)
+            })
+        })
+        .collect();
+    let rows: Vec<usize> = bands.iter().map(|b| strips::line_rows(b).len()).collect();
+    // A block whose pixels would be over the memory bound is read whole.
+    let small =
+        |rect: &PixelRect| u64::from(rect.width) * u64::from(rect.height) <= strips::MAX_GRAY_BYTES;
+    let cuttable: Vec<usize> = (0..blocks.wanted.len())
+        .filter(|&i| {
+            small(&blocks.wanted[i].1)
+                && (0..strippers.len())
+                    .any(|n| rows[i] > limits[n].0 && max_strips(&blocks.wanted[i].1, n) >= 2)
+        })
+        .collect();
+    let mut grays: Vec<Option<GrayImage>> = vec![None; blocks.wanted.len()];
+    if !cuttable.is_empty() {
+        let rects: Vec<PixelRect> = cuttable.iter().map(|&i| blocks.wanted[i].1).collect();
+        let cut = catch_unwind(AssertUnwindSafe(|| {
+            run.cutter.cut_gray(blocks.image.as_ref(), &rects)
+        }))
+        .unwrap_or_default();
+        for (&i, gray) in cuttable.iter().zip(cut) {
+            grays[i] = gray.ok();
+        }
+    }
+    blocks
+        .wanted
+        .iter()
+        .zip(&bands)
+        .zip(&grays)
+        .map(|(((_, rect), bands), gray)| {
+            (0..strippers.len())
+                .map(|n| {
+                    strips::strip_rects(
+                        *rect,
+                        gray.as_ref(),
+                        bands,
+                        &strips::StripLimits {
+                            max_lines: limits[n].0,
+                            max_strips: max_strips(rect, n),
+                            scale: limits[n].1,
+                            floor_pixels: strippers[n].1.floor_pixels,
+                        },
+                    )
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Where the crops of one block are in the page's list of crops to cut.
+struct CropAt {
+    /// The block's whole crop, if anything reads it.
+    whole: Option<usize>,
+    /// Per strip reader, the positions of the block's strips; `None`: the
+    /// block was not cut for that reader, which reads the whole crop.
+    strips: Vec<Option<Vec<usize>>>,
+}
+
+/// The rectangles to cut for `wanted` blocks with the strip readers' `plans`
+/// ([`plan_strips`]), and where each block's crops are among them. A block's
+/// whole rectangle is cut if `whole_wanted` (other readers read it) or if a
+/// strip reader reads it because the block was not cut for it.
+fn crop_list(
+    wanted: &[(usize, PixelRect)],
+    plans: &[Vec<Vec<PixelRect>>],
+    whole_wanted: bool,
+) -> (Vec<PixelRect>, Vec<CropAt>) {
+    let mut rects: Vec<PixelRect> = Vec::new();
+    let mut at = Vec::with_capacity(wanted.len());
+    for ((_, rect), plan) in wanted.iter().zip(plans) {
+        let whole = (whole_wanted || plan.iter().any(|p| p.len() < 2)).then(|| {
+            rects.push(*rect);
+            rects.len() - 1
+        });
+        let strips = plan
+            .iter()
+            .map(|p| {
+                (p.len() >= 2).then(|| {
+                    p.iter()
+                        .map(|r| {
+                            rects.push(*r);
+                            rects.len() - 1
+                        })
+                        .collect()
+                })
+            })
+            .collect();
+        at.push(CropAt { whole, strips });
+    }
+    (rects, at)
+}
+
+/// Every rectangle of `rects` cut from `image` in one call; each result can
+/// be taken once.
+fn cut_crops(
+    image: &[u8],
+    rects: &[PixelRect],
+    run: &Run<'_, '_>,
+) -> Vec<Option<Result<Vec<u8>, String>>> {
+    let mut cuts =
+        catch_unwind(AssertUnwindSafe(|| run.cutter.cut(image, rects))).unwrap_or_else(|_| {
+            rects
+                .iter()
+                .map(|_| Err("the cutter panicked".to_owned()))
+                .collect()
+        });
+    cuts.resize_with(rects.len(), || {
+        Err("the cutter returned too few crops".to_owned())
+    });
+    cuts.into_iter().map(Some).collect()
+}
+
+/// [`queue_blocks`] when a batch reader wants strips ([`StripPolicy`]): each
+/// such reader gets a block as its strips, one batch item each (so they count
+/// against its batch limit, the crop budget and the batch's deadline like
+/// any other crop), and the block's reading is made from their readings by
+/// the lane ([`lane::Part`]). Every other reader gets the block's one crop,
+/// as ever. The page is decoded once for the blocks' pixels (only if a
+/// block could be cut) and once for all the crops.
+#[allow(clippy::too_many_lines)] // one block at a time: whole crop, then strips
+fn queue_striped_blocks<'a, B: AsRef<[u8]>>(
+    blocks: &Blocks<'_, 'a, B>,
+    readers: &[Box<dyn Reader>],
+    strippers: &[(usize, StripPolicy)],
+    run: &Run<'_, 'a>,
+    feed: &mut LaneFeed<'a, '_>,
+) -> (CropStats, Vec<Done>) {
+    let page = blocks.page;
+    let started = Instant::now();
+    let plans = plan_strips(blocks, strippers, run);
+    // A reader that reads blocks whole besides the strip readers wants every
+    // block's whole crop; else only the blocks that were not cut want it.
+    let whole_wanted =
+        !(run.block_readers.is_empty() && run.block_batchers.len() == strippers.len());
+    let (rects, at) = crop_list(blocks.wanted, &plans, whole_wanted);
+    let mut cuts = cut_crops(blocks.image.as_ref(), &rects, run);
+    let mut stats = CropStats {
+        elapsed: started.elapsed(),
+        ..CropStats::default()
+    };
+    // The crops are what was cut (the strips, not the rectangle of the
+    // block they came from), so these count what is sent.
+    for (rect, cut) in rects.iter().zip(&cuts) {
+        match cut {
+            Some(Ok(_)) => {
+                stats.cut += 1;
+                if u64::from(rect.width) * u64::from(rect.height) > PADDLEOCR_MAX_PIXELS {
+                    stats.oversize += 1;
+                }
+            }
+            Some(Err(_)) => stats.failed += 1,
+            None => {}
+        }
+    }
+    let mut failed_calls = Vec::new();
+    let plain: Vec<usize> = run
+        .block_batchers
+        .iter()
+        .copied()
+        .filter(|r| strippers.iter().all(|(s, _)| s != r))
+        .collect();
+    for ((block, _), at) in blocks.wanted.iter().zip(&at) {
+        let (block, strip_at) = (*block, &at.strips);
+        // The whole crop: for the pool's readers, the batch readers that do
+        // not cut strips, and the strip readers for which this block was not
+        // cut.
+        let mut crop = None;
+        let mut whole_failed = None;
+        if let Some(i) = at.whole {
+            match cuts[i].take() {
+                Some(Ok(bytes)) => {
+                    run.budget.take(bytes.len(), || feed.flush());
+                    crop = Some(Arc::new(Crop::new(bytes, run.budget)));
+                }
+                Some(Err(message)) => whole_failed = Some(message),
+                None => {}
+            }
+        }
+        let whole_batchers: Vec<usize> = plain
+            .iter()
+            .copied()
+            .chain(
+                strippers
+                    .iter()
+                    .zip(strip_at)
+                    .filter(|(_, indices)| indices.is_none())
+                    .map(|((reader, _), _)| *reader),
+            )
+            .collect();
+        match (&crop, &whole_failed) {
+            (Some(shared), _) => {
+                for &reader in run.block_readers {
+                    run.queue.push(Job {
                         page,
                         reader,
-                        outcome: ReadOutcome {
-                            reader: pool::safe_name(readers[reader].as_ref(), reader),
-                            block: Some(block),
-                            started: run.t0.elapsed(),
-                            elapsed: Duration::ZERO,
-                            result: Err(ReadError::Image(message.clone())),
-                        },
+                        block: Some(block),
+                        image: Payload::Crop(Arc::clone(shared)),
                     });
                 }
+                for &reader in &whole_batchers {
+                    feed.push(
+                        reader,
+                        lane::Item {
+                            page,
+                            block: Some(block),
+                            image: Payload::Crop(Arc::clone(shared)),
+                            part: None,
+                        },
+                    );
+                }
+            }
+            (None, Some(message)) => {
+                for &reader in run.block_readers.iter().chain(&whole_batchers) {
+                    failed_calls.push(image_failed(page, reader, block, readers, run, message));
+                }
+            }
+            (None, None) => {}
+        }
+        // Not held while the strips wait for room in the crop budget.
+        drop(crop);
+        for (&(reader, _), indices) in strippers.iter().zip(strip_at) {
+            let Some(indices) = indices else {
+                continue;
+            };
+            let pieces: Vec<Result<Vec<u8>, String>> = indices
+                .iter()
+                .map(|&i| {
+                    cuts[i]
+                        .take()
+                        .unwrap_or_else(|| Err("the crop was already used".to_owned()))
+                })
+                .collect();
+            if let Some(message) = pieces.iter().find_map(|p| p.as_ref().err()) {
+                failed_calls.push(image_failed(page, reader, block, readers, run, message));
+                continue;
+            }
+            let count = pieces.len();
+            for (index, bytes) in pieces.into_iter().flatten().enumerate() {
+                run.budget.take(bytes.len(), || feed.flush());
+                feed.push(
+                    reader,
+                    lane::Item {
+                        page,
+                        block: Some(block),
+                        image: Payload::Crop(Arc::new(Crop::new(bytes, run.budget))),
+                        part: Some(lane::Part { index, count }),
+                    },
+                );
             }
         }
     }
@@ -1203,6 +1524,20 @@ struct Run<'q, 'a> {
     block_batchers: &'q [usize],
     /// The bytes of crops cut and not yet read.
     budget: &'q Arc<CropBudget>,
+    /// Per reader position, how the reader wants its blocks cut into strips
+    /// (`None`: whole, the default).
+    strips: &'q [Option<StripPolicy>],
+}
+
+impl Run<'_, '_> {
+    /// The `block` readers that take batches and want strips, with their
+    /// policies.
+    fn strippers(&self) -> Vec<(usize, StripPolicy)> {
+        self.block_batchers
+            .iter()
+            .filter_map(|&reader| Some((reader, (*self.strips.get(reader)?)?)))
+            .collect()
+    }
 }
 
 /// The producer's side of the batch lane: the items of each batch reader
@@ -1248,8 +1583,14 @@ impl<'a, 's> LaneFeed<'a, 's> {
 
     fn send(&mut self, reader: usize) {
         let items = std::mem::take(&mut self.pending[reader]);
-        self.given
-            .extend(items.iter().map(|item| (item.page, reader, item.block)));
+        // One entry per block, however many strips it was cut into (a lane
+        // that fails gives one failed outcome for each entry).
+        self.given.extend(
+            items
+                .iter()
+                .filter(|item| item.part.is_none_or(|part| part.index == 0))
+                .map(|item| (item.page, reader, item.block)),
+        );
         // A lane that did not start or that panicked has dropped its end:
         // the items come back here and are dropped (freeing their crops);
         // they fail when the lane is joined.
@@ -1268,6 +1609,27 @@ fn batch_limits(readers: &[Box<dyn Reader>]) -> Vec<Option<usize>> {
                 .ok()
                 .flatten()
                 .map(|n| n.max(1))
+        })
+        .collect()
+}
+
+/// What each reader wants of its blocks: its [`StripPolicy`], if it takes
+/// batches (the policy is a batch reader's); a panic in `strip_policy`
+/// counts as `None`.
+fn strip_policies(
+    readers: &[Box<dyn Reader>],
+    limits: &[Option<usize>],
+) -> Vec<Option<StripPolicy>> {
+    readers
+        .iter()
+        .zip(limits)
+        .map(|(reader, limit)| {
+            limit.and_then(|_| {
+                catch_unwind(AssertUnwindSafe(|| reader.strip_policy()))
+                    .ok()
+                    .flatten()
+                    .filter(|policy| policy.max_lines > 0)
+            })
         })
         .collect()
 }
@@ -1389,6 +1751,7 @@ where
 {
     let infos = ReaderInfo::of(readers);
     let limits = batch_limits(readers);
+    let strips = strip_policies(readers, &limits);
     let [page_readers, block_readers, page_batchers, block_batchers] =
         reader_kinds(&infos, &limits);
     for reader in readers {
@@ -1462,6 +1825,7 @@ where
             block_readers: &block_readers,
             block_batchers: &block_batchers,
             budget: &budget,
+            strips: &strips,
         };
         let (crops, mut done) = cut_blocks(images, &recognized, readers, &run, &mut feed);
         let given = std::mem::take(&mut feed.given);
@@ -1519,6 +1883,7 @@ fn queue_pages<'a, B: AsRef<[u8]>>(
                     page,
                     block: None,
                     image: Payload::Page(image.as_ref()),
+                    part: None,
                 },
             );
         }

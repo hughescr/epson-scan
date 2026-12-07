@@ -60,7 +60,8 @@ fn main() -> ExitCode {
     // the request with `"exiting": true` and ends the loop (status 3): a
     // panicked engine is not trusted with another request.
     let handler = |req: Request| -> Vec<ItemResult> {
-        let opts = ReadOptions { pixel_scale: req.options.pixel_scale, ..ReadOptions::default() };
+        let opts =
+            ReadOptions { pixel_scale: req.options.pixel_scale, min_pixels: req.options.min_pixels, ..ReadOptions::default() };
         let crops: Vec<Crop> =
             req.items.into_iter().map(|i| Crop { image: CropImage::Encoded(i.data), max_tokens: None }).collect();
         serve::map_read_results(engine.read_crops(&crops, &opts))

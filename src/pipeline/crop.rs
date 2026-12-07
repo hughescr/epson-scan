@@ -15,10 +15,17 @@
 //! the original scanner JPEG at full resolution, never from a downscaled copy.
 //! A cutter that is asked for a page's rectangles in one call cannot decode the
 //! page per block. Tests pass a fake cutter.
+//!
+//! [`strips`] cuts a block's rectangle into full-width strips of a few text
+//! lines for the readers that ask for them ([`crate::reader::StripPolicy`]).
+//! It is pure code on the block's pixels, which come from
+//! [`Cutter::cut_gray`].
 
-use crate::imageio::{DecodedImage, Mark, PixelRect};
+use crate::imageio::{DecodedImage, GrayImage, Mark, PixelRect};
 use crate::layout::{self, Layout};
 use crate::vision;
+
+pub mod strips;
 
 /// The default crop margin, as a multiple of the page's median line height.
 pub const DEFAULT_MARGIN_FACTOR: f64 = 0.5;
@@ -141,6 +148,18 @@ pub trait Cutter: Sync {
     /// come in one call so that the page is decoded once.
     fn cut(&self, image: &[u8], rects: &[PixelRect]) -> Vec<Result<Vec<u8>, String>>;
 
+    /// Like [`cut`](Self::cut), but each crop as 8-bit grayscale pixels at
+    /// its own size, for the strip cutter ([`strips`]), which looks for the
+    /// blank scanlines between text lines. The default cannot, and fails
+    /// every crop: a block whose pixels are not available is read whole.
+    fn cut_gray(&self, image: &[u8], rects: &[PixelRect]) -> Vec<Result<GrayImage, String>> {
+        let _ = image;
+        rects
+            .iter()
+            .map(|_| Err("this cutter cannot read pixels".to_owned()))
+            .collect()
+    }
+
     /// Like [`cut`](Self::cut), enlarging each crop by its own integer factor
     /// and encoding it as a grayscale PNG (the dispute tiebreaker's crops).
     /// The default cuts unscaled crops through [`cut`](Self::cut) and refuses
@@ -172,6 +191,16 @@ impl Cutter for ImageIoCutter {
             Ok(decoded) => rects
                 .iter()
                 .map(|&r| decoded.crop_png(r).map_err(|e| e.to_string()))
+                .collect(),
+            Err(e) => rects.iter().map(|_| Err(e.to_string())).collect(),
+        })
+    }
+
+    fn cut_gray(&self, image: &[u8], rects: &[PixelRect]) -> Vec<Result<GrayImage, String>> {
+        objc2::rc::autoreleasepool(|_| match DecodedImage::decode(image) {
+            Ok(decoded) => rects
+                .iter()
+                .map(|&r| decoded.crop_gray(r).map_err(|e| e.to_string()))
                 .collect(),
             Err(e) => rects.iter().map(|_| Err(e.to_string())).collect(),
         })

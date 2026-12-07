@@ -634,11 +634,15 @@ fn the_printed_configuration_is_json_in_the_files_own_format_and_loads_back_the_
         "min_free_mib",
         "engine_dir",
         "paddle_max_dpi",
+        "paddle_min_pixels",
+        "paddle_strip_lines",
         "ovis_max_pixels",
     ] {
         assert!(object.contains_key(key), "{key} missing from {text}");
     }
-    assert_eq!(object.len(), 34, "{text}");
+    assert_eq!(object.len(), 36, "{text}");
+    assert_eq!(object["paddle_min_pixels"], serde_json::json!(112_896));
+    assert_eq!(object["paddle_strip_lines"], serde_json::json!(0));
     assert_eq!(object["name_model"], serde_json::Value::Null);
     assert_eq!(object["name_context"], serde_json::json!("first-page"));
     assert_eq!(object["name_timeout_seconds"], serde_json::json!(30));

@@ -28,7 +28,21 @@
 //! request has been written in full, breaks the protocol. Images travel only
 //! in the pipe: no file is written, so a scan never touches the disk on the
 //! way and nothing is left behind by a crash. `engine/*/ARCHITECTURE.md` has
-//! the whole protocol.
+//! the whole protocol. The request's `options` hold `pixel_scale` (a
+//! resolution cap), `max_pixels` (`ovis`), and for `paddle` the optional
+//! `min_pixels` (its input floor), sent only when below the model's own, so a
+//! default request is the request protocol 1 always had. The server's hello
+//! lists the optional options it accepts (`options`; none in a server from
+//! before `min_pixels`): a reader with a floor below the model's own refuses a
+//! server that does not list `min_pixels` ([`ReadError::EngineTooOld`]) before
+//! any request is sent, and a default reader ignores the list.
+//!
+//! # Strips
+//!
+//! A `paddle` reader with `paddle_strip_lines` and a `paddle_min_pixels` of at
+//! most [`MAX_STRIP_MIN_PIXELS`] asks the pipeline for strips
+//! ([`Reader::strip_policy`]): each block is cut into pieces of a few lines,
+//! one batch item each, and the lane joins their readings.
 //!
 //! # Failure
 //!
@@ -88,7 +102,7 @@ use serde_json::{Map, Value, json};
 
 use super::group::{self, Group};
 use super::sanitise::MAX_READING;
-use super::{BatchItem, DEFAULT_TIMEOUT, ReadError, Reader, Scope, SpecError};
+use super::{BatchItem, DEFAULT_TIMEOUT, ReadError, Reader, Scope, SpecError, StripPolicy};
 
 /// The protocol version this client speaks.
 pub const PROTOCOL: u64 = 1;
@@ -103,6 +117,33 @@ pub const MIN_PADDLE_MAX_DPI: u32 = 50;
 
 /// The largest `paddle_max_dpi` accepted.
 pub const MAX_PADDLE_MAX_DPI: u32 = 2400;
+
+/// The default minimum input size of `engine:paddle`, in pixels: the model's
+/// own `min_pixels` (144 x 28 x 28). A crop smaller than this is enlarged to
+/// it. The engine is sent no floor at this value (`paddle_min_pixels`,
+/// `--paddle-min-pixels`).
+pub const DEFAULT_PADDLE_MIN_PIXELS: u32 = 112_896;
+
+/// The smallest `paddle_min_pixels` accepted: half the model's floor (72 x
+/// 28 x 28).
+pub const MIN_PADDLE_MIN_PIXELS: u32 = 56_448;
+
+/// The largest `paddle_min_pixels` accepted: the model's own floor.
+pub const MAX_PADDLE_MIN_PIXELS: u32 = DEFAULT_PADDLE_MIN_PIXELS;
+
+/// The largest `paddle_min_pixels` that goes with `paddle_strip_lines`: a
+/// strip read at the model's full floor is enlarged, which corrupts digit
+/// columns.
+pub const MAX_STRIP_MIN_PIXELS: u32 = 56_448;
+
+/// The default of `paddle_strip_lines`: 0, no strips (a block is read whole).
+pub const DEFAULT_PADDLE_STRIP_LINES: u32 = 0;
+
+/// The fewest `paddle_strip_lines` accepted besides 0.
+pub const MIN_PADDLE_STRIP_LINES: u32 = 3;
+
+/// The most `paddle_strip_lines` accepted.
+pub const MAX_PADDLE_STRIP_LINES: u32 = 6;
 
 /// The default pixel budget of one `engine:ovis` page: a larger page is
 /// scaled down by the engine to about this many pixels, 2048 x 2048
@@ -300,6 +341,12 @@ pub struct EngineOptions {
     pub dir: Option<PathBuf>,
     /// The resolution cap of `engine:paddle`, in dots per inch.
     pub paddle_max_dpi: u32,
+    /// The minimum input size of `engine:paddle`, in pixels
+    /// ([`DEFAULT_PADDLE_MIN_PIXELS`] is the model's own, and is not sent).
+    pub paddle_min_pixels: u32,
+    /// The target number of text lines in one strip of a block that
+    /// `engine:paddle` reads; 0: the block is read whole (the default).
+    pub paddle_strip_lines: u32,
     /// The pixel budget of one `engine:ovis` page.
     pub ovis_max_pixels: u64,
 }
@@ -309,8 +356,33 @@ impl Default for EngineOptions {
         Self {
             dir: None,
             paddle_max_dpi: DEFAULT_PADDLE_MAX_DPI,
+            paddle_min_pixels: DEFAULT_PADDLE_MIN_PIXELS,
+            paddle_strip_lines: DEFAULT_PADDLE_STRIP_LINES,
             ovis_max_pixels: DEFAULT_OVIS_MAX_PIXELS,
         }
+    }
+}
+
+impl EngineOptions {
+    /// Whether the settings agree with each other: strips
+    /// (`paddle_strip_lines` above 0) need a minimum input size of at most
+    /// [`MAX_STRIP_MIN_PIXELS`], because a strip read at the model's full
+    /// floor is enlarged and its digit columns are corrupted. The ranges of
+    /// the single values are checked where they are read.
+    ///
+    /// # Errors
+    /// The message of the usage error, naming the flags and the keys.
+    pub fn check(&self) -> Result<(), String> {
+        if self.paddle_strip_lines > 0 && self.paddle_min_pixels > MAX_STRIP_MIN_PIXELS {
+            return Err(format!(
+                "--paddle-strip-lines (paddle_strip_lines) needs --paddle-min-pixels \
+                 (paddle_min_pixels) of at most {MAX_STRIP_MIN_PIXELS}, got {}: strips read \
+                 at the model's default floor of {DEFAULT_PADDLE_MIN_PIXELS} corrupt digit \
+                 columns",
+                self.paddle_min_pixels
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -331,6 +403,11 @@ pub struct EngineSpec {
     pub model_hash: String,
     /// The resolution cap of `engine:paddle`, in dots per inch.
     pub paddle_max_dpi: u32,
+    /// The minimum input size of `engine:paddle`, in pixels.
+    pub paddle_min_pixels: u32,
+    /// The target number of text lines in one strip of an `engine:paddle`
+    /// block; 0: no strips.
+    pub paddle_strip_lines: u32,
     /// The pixel budget of one `engine:ovis` page.
     pub ovis_max_pixels: u64,
 }
@@ -365,6 +442,8 @@ impl EngineSpec {
         )
         .with_expected_hash(self.model_hash.clone())
         .with_paddle_max_dpi(self.paddle_max_dpi)
+        .with_paddle_min_pixels(self.paddle_min_pixels)
+        .with_paddle_strip_lines(self.paddle_strip_lines)
         .with_ovis_max_pixels(self.ovis_max_pixels)
     }
 }
@@ -381,6 +460,7 @@ pub(super) fn parse(
         None => (rest, None),
     };
     let kind = EngineKind::parse(name).ok_or_else(|| SpecError::UnknownEngine(name.to_owned()))?;
+    options.check().map_err(SpecError::EngineOptions)?;
     let home = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from);
@@ -415,6 +495,8 @@ pub(super) fn parse(
         program,
         model_hash,
         paddle_max_dpi: options.paddle_max_dpi,
+        paddle_min_pixels: options.paddle_min_pixels,
+        paddle_strip_lines: options.paddle_strip_lines,
         ovis_max_pixels: options.ovis_max_pixels,
     })
 }
@@ -809,6 +891,23 @@ pub(crate) fn check_hello(
     })
 }
 
+/// The optional request options a server's hello lists (its `options` array
+/// of names): empty for a hello without one, which is what a server from
+/// before `min_pixels` sends.
+pub(crate) fn hello_options(hello: &Value) -> Vec<String> {
+    hello
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|names| {
+            names
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// A checked reply: one result per item, and whether the server said it is
 /// exiting (its engine panicked).
 #[derive(Debug, PartialEq)]
@@ -946,6 +1045,8 @@ pub(crate) struct Server {
     tail: Arc<Mutex<Vec<u8>>>,
     /// What the server takes.
     limits: Limits,
+    /// The optional request options its hello lists ([`hello_options`]).
+    options: Vec<String>,
 }
 
 impl Server {
@@ -1052,6 +1153,11 @@ pub(crate) struct State {
     pub(crate) server: Option<Server>,
     /// Servers that failed in this document.
     failures: usize,
+    /// Set when a server started but is too old for this reader's settings
+    /// ([`ReadError::EngineTooOld`]): the same binary would be again, so no
+    /// server is started for this reader any more (not counted as a failure,
+    /// and not reset by a new document).
+    too_old: bool,
     /// The next request id.
     next_id: u64,
 }
@@ -1081,6 +1187,8 @@ pub struct EngineReader {
     startup: Duration,
     batch_limit: usize,
     paddle_max_dpi: u32,
+    paddle_min_pixels: u32,
+    paddle_strip_lines: u32,
     ovis_max_pixels: u64,
     state: Mutex<State>,
 }
@@ -1104,10 +1212,13 @@ impl EngineReader {
             startup: STARTUP_TIMEOUT,
             batch_limit: kind.batch_limit(),
             paddle_max_dpi: DEFAULT_PADDLE_MAX_DPI,
+            paddle_min_pixels: DEFAULT_PADDLE_MIN_PIXELS,
+            paddle_strip_lines: DEFAULT_PADDLE_STRIP_LINES,
             ovis_max_pixels: DEFAULT_OVIS_MAX_PIXELS,
             state: Mutex::new(State {
                 server: None,
                 failures: 0,
+                too_old: false,
                 next_id: 0,
             }),
         }
@@ -1169,6 +1280,24 @@ impl EngineReader {
         self
     }
 
+    /// The minimum input size of a `paddle` engine, in pixels. Only a value
+    /// below [`DEFAULT_PADDLE_MIN_PIXELS`] is sent to the server.
+    #[must_use]
+    pub fn with_paddle_min_pixels(mut self, pixels: u32) -> Self {
+        self.paddle_min_pixels = pixels;
+        self
+    }
+
+    /// The target number of text lines in one strip of a block that a
+    /// `paddle` engine reads; 0 (the default) reads each block whole. Strips are used only
+    /// with a minimum input size of at most [`MAX_STRIP_MIN_PIXELS`]
+    /// ([`strip_policy`](Reader::strip_policy)).
+    #[must_use]
+    pub fn with_paddle_strip_lines(mut self, lines: u32) -> Self {
+        self.paddle_strip_lines = lines;
+        self
+    }
+
     /// The pixel budget of one `ovis` page.
     #[must_use]
     pub fn with_ovis_max_pixels(mut self, pixels: u64) -> Self {
@@ -1208,6 +1337,11 @@ impl EngineReader {
             EngineKind::Paddle => {
                 if let Some(scale) = pixel_scale(self.paddle_max_dpi, dpi) {
                     options.insert("pixel_scale".to_owned(), json!(scale));
+                }
+                // The model's own floor is the server's default: it is left
+                // out, so a request is what it always was.
+                if self.sends_min_pixels() {
+                    options.insert("min_pixels".to_owned(), json!(self.paddle_min_pixels));
                 }
             }
             EngineKind::Ovis => {
@@ -1284,6 +1418,7 @@ impl EngineReader {
                 item_bytes: 1,
                 request_bytes: 1,
             },
+            options: Vec::new(),
         };
         let hello = match server.frames.recv_timeout(self.startup) {
             Ok(Frame::Json(hello)) => hello,
@@ -1313,7 +1448,14 @@ impl EngineReader {
             self.batch_limit,
         )
         .map_err(spawn_error)?;
+        server.options = hello_options(&hello);
         Ok(server)
+    }
+
+    /// Whether requests carry `min_pixels`: a `paddle` reader with a floor
+    /// below the model's own ([`options_for`](Self::options_for)).
+    fn sends_min_pixels(&self) -> bool {
+        self.kind == EngineKind::Paddle && self.paddle_min_pixels < DEFAULT_PADDLE_MIN_PIXELS
     }
 
     /// Send one request and wait for its reply. One deadline covers the
@@ -1393,6 +1535,9 @@ impl EngineReader {
         if let Some(server) = &state.server {
             return Ok(server.limits);
         }
+        if state.too_old {
+            return Err(ReadError::EngineTooOld);
+        }
         if state.failures > MAX_RESTARTS {
             return Err(ReadError::Spawn(format!(
                 "the engine server failed {} times in this document; it is not started again \
@@ -1401,6 +1546,16 @@ impl EngineReader {
             )));
         }
         match self.start() {
+            // A server that does not list `min_pixels` would refuse every
+            // request that carries it: stop it now, before a page is sent. It
+            // is not a failure of the server, so it uses no restart.
+            Ok(mut server)
+                if self.sends_min_pixels() && !server.options.iter().any(|o| o == "min_pixels") =>
+            {
+                server.group.kill_and_reap();
+                state.too_old = true;
+                Err(ReadError::EngineTooOld)
+            }
             Ok(server) => {
                 let limits = server.limits;
                 state.server = Some(server);
@@ -1526,6 +1681,21 @@ impl Reader for EngineReader {
 
     fn batch_limit(&self) -> Option<usize> {
         Some(self.batch_limit)
+    }
+
+    /// Strips for a `paddle` reader of `block` scope with `paddle_strip_lines`
+    /// above 0 and a minimum input size of at most [`MAX_STRIP_MIN_PIXELS`]:
+    /// with the model's full floor a strip would be enlarged, so no strips.
+    fn strip_policy(&self) -> Option<StripPolicy> {
+        (self.kind == EngineKind::Paddle
+            && self.scope == Scope::Block
+            && self.paddle_strip_lines > 0
+            && self.paddle_min_pixels <= MAX_STRIP_MIN_PIXELS)
+            .then_some(StripPolicy {
+                max_lines: self.paddle_strip_lines,
+                floor_pixels: self.paddle_min_pixels,
+                max_dpi: self.paddle_max_dpi,
+            })
     }
 
     fn begin_document(&self) {

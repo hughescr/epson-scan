@@ -363,8 +363,9 @@ notifier, log), so tests drive it with a virtual clock and scripted timelines.
   `escl_port`, `esci2_port`, `scanner_name`, `pin_file`, `shutdown_wait_seconds`
   (1 to 600), `workers` (1 to 64), the file-name keys `name_model`,
   `name_context` and `name_timeout_seconds` (see Filename), the engine keys
-  `engine_dir`, `paddle_max_dpi` and `ovis_max_pixels` (see Local model
-  engines) and the acquisition limits below.
+  `engine_dir`, `paddle_max_dpi`, `paddle_min_pixels`, `paddle_strip_lines`
+  and `ovis_max_pixels` (see Local model engines) and the acquisition limits
+  below.
 - **Acquisition limits.** A scan that reaches any of these stops cleanly,
   releases the scanner and keeps the sides already complete. The daemon takes
   the values from the config file; `scand scan` uses the defaults.
@@ -1055,6 +1056,65 @@ can be mixed (`src/reader/engine.rs`).
   resolution. `--ovis-max-pixels` (`ovis_max_pixels`, default 4,194,304, that
   is 2048 × 2048; 200,704 to 16,777,216) scales a larger page down to about
   that many pixels. Both defaults are provisional.
+- **Strips.** Off by default, pending a check on real scans. `--paddle-min-pixels`
+  (config `paddle_min_pixels`, default 112,896 = the model's own floor; 56,448
+  to 112,896) is sent to the engine as the optional request option
+  `min_pixels` only when it is below the default, so a default request is
+  byte-identical to the requests of protocol 1 before the option existed (the
+  version stays 1; an older server rejects the key as a bad request). The
+  server's hello lists the optional options it accepts in `options`, and a
+  client with a floor below the default refuses a server whose hello lacks
+  `min_pixels` with `ReadError::EngineTooOld` (a message to rebuild and
+  reinstall `paddle-serve` to match `scand`) before any page is sent; that
+  refusal uses no restart, is remembered by the reader, and a default
+  configuration ignores the field. The server takes `min_pixels` only in
+  1 to 112,896, the model's own floor, so a request can only lower it.
+  `--paddle-strip-lines` (config `paddle_strip_lines`, default 0 = off; 0 or 3
+  to 6) makes the pipeline cut each layout block of a Paddle reader into
+  full-width strips of about that many text lines (`pipeline/crop/strips.rs`,
+  pure code, unit-tested on synthetic pixels). The principle is that when in
+  doubt the block is not cut: a whole block is always a correct reading. Lines
+  are Vision's boxes, with two boxes that overlap by more than half of the
+  shorter one counted as one printed row. A block of n rows is aimed at
+  `min(ceil(n / lines), max)` strips of balanced row counts, where
+  `max = floor(scaled block area / min_pixels)`. The number of lines is the
+  target, not a bound: a cut is made only in a run of at least two blank
+  scanlines (ink is a grey 16 levels below the median grey of the crop, so
+  light strokes count; a crop with a median under 128 is not looked at) that
+  meets the gap between the upper line's box bottom and the lower line's box
+  top widened by a fifth of the smaller line on each side, with a blank row on
+  both sides of the cut, in the middle of that part of the run nearest the gap's
+  middle. Boxes that overlap so much that the widened gap is empty are not cut
+  between. A pixel column does not count as ink for a given gap only if it is a
+  rule there: inked without a break over the whole widened gap and a line height
+  above and below it, in a group of at most 6 adjacent columns (a stack of "1"
+  stems, or a descender in their column, is not a rule). If the planned gap has
+  no cut, the gap one line earlier and then the one one line later are tried,
+  so a strip can hold N + 1 lines; if none has, that boundary is left out and
+  its two groups are one strip, so a strip can hold more, and a block with no
+  cut at all is read whole. Every strip is then checked: its area at the
+  engine's resolution cap must be at least 1.15 times the floor (the engine
+  rounds each side to a multiple of 28 px, and the main crate does not depend on
+  the engine crate, so the margin is kept in `strips.rs`), and its long side at
+  most 100 times its short side (the engine refuses 200:1); if any strip fails,
+  the block is planned again with one strip fewer, down to the whole block. A
+  block whose greyscale would be over 64 MiB is read whole without being
+  looked at. Option validation refuses strips with a floor
+  above 56,448, because a strip enlarged to the model's own floor corrupts digit
+  columns. The strips of a block are batch items like any crop: they count
+  against the 48-crop limit, the 256 MiB crop budget and the batch deadline,
+  and the run's crop counters (cut, failed, oversize) count the crops cut, the
+  strips and not the block they came from; the lane (`pipeline/lane.rs`) joins
+  the readings of a block's strips with newlines in strip order into the
+  block's one reading before the correct, guard and tiebreak stages. If any
+  strip fails, the block fails with the first error in strip order; a strip
+  read as empty or whitespace (every strip holds a text line, so the model
+  dropped it) fails the block with `ReadError::EmptyStrip`; a joined reading
+  over the size limit is `TooLarge`. Known limitation: a Markdown emphasis
+  marker pair (`**` or `*`) split across a strip boundary is not unwrapped by
+  the line-sensitive sanitiser and can raise a dispute against Vision's text.
+  Only readers that ask for strips (`Reader::strip_policy`) get them, and
+  with none the flow of `queue_blocks` is unchanged.
 - **Refusals.** An engine reader and another reader of the same model family
   (a name heuristic; see `scand process`) are refused as a pair. An `engine:`
   spec is refused as a tiebreak tier and as the name model.

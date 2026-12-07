@@ -4,7 +4,7 @@
 //! cutter; no model, no Vision.
 
 use super::*;
-use crate::reader::BatchItem;
+use crate::reader::{BatchItem, StripPolicy};
 
 /// How many batch calls of any [`Batcher`] sharing it run at once.
 #[derive(Default)]
@@ -47,6 +47,8 @@ struct Batcher {
     gate: Arc<Gate>,
     /// Run at the start of every batch call.
     before: Option<Box<dyn Fn() + Send + Sync>>,
+    /// The strips the reader asks for (`None`: whole blocks).
+    strips: Option<StripPolicy>,
 }
 
 impl Batcher {
@@ -63,6 +65,7 @@ impl Batcher {
             documents: AtomicUsize::new(0),
             gate: Arc::clone(gate),
             before: None,
+            strips: None,
         }
     }
 
@@ -83,6 +86,9 @@ impl Reader for Batcher {
     }
     fn batch_limit(&self) -> Option<usize> {
         Some(self.limit)
+    }
+    fn strip_policy(&self) -> Option<StripPolicy> {
+        self.strips
     }
     fn begin_document(&self) {
         self.documents.fetch_add(1, Ordering::SeqCst);
@@ -208,7 +214,7 @@ fn an_engine_reader_gets_one_batch_call_per_chunk_of_the_whole_document() {
 }
 
 /// A reader shared with the test, so the test can look at its counters.
-struct Shared<R>(Arc<R>);
+pub(super) struct Shared<R>(pub(super) Arc<R>);
 
 impl<R: Reader> Reader for Shared<R> {
     fn name(&self) -> &str {
@@ -219,6 +225,9 @@ impl<R: Reader> Reader for Shared<R> {
     }
     fn batch_limit(&self) -> Option<usize> {
         self.0.batch_limit()
+    }
+    fn strip_policy(&self) -> Option<StripPolicy> {
+        self.0.strip_policy()
     }
     fn begin_document(&self) {
         self.0.begin_document();

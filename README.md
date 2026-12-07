@@ -319,6 +319,51 @@ config keys for the daemon):
   200704 to 16777216): a page with more pixels is scaled down by the engine to
   about this many.
 
+Strips (`engine:paddle` only; off by default, pending a check on real scans):
+
+- `--paddle-min-pixels N` (`paddle_min_pixels`, default 112896, 56448 to
+  112896): the smallest input the engine gives the model. A smaller crop is
+  enlarged to it. 112896 is the model's own floor, and the engine is then sent
+  no floor at all, so its requests are the ones it has always had. A lower
+  value is sent to the engine as the optional request option `min_pixels`.
+  This needs a `paddle-serve` built from the same source as `scand`: an older
+  one does not list `min_pixels` in its hello, and `scand` then refuses to use
+  it (the reads of that reader fail, before any page is sent, with a message to
+  rebuild and reinstall `paddle-serve` to match `scand`). Rebuild and
+  reinstall both together when you change this option.
+- `--paddle-strip-lines N` (`paddle_strip_lines`, default 0 = off; 0 or 3 to
+  6): cut each layout block into full-width strips of about N text lines
+  and read each strip as its own batch item. N is the target: a strip holds
+  N lines, or N + 1 when the planned cut had to move one line up or down, and
+  more only when a block's gaps have no place to cut. The block's reading is the
+  strips' readings joined with newlines, in order. A cut is made only in a
+  run of at least two blank scanlines that meets the gap between two lines (the
+  gap between the upper line's box and the lower line's, widened by a fifth of
+  the smaller line on each side), never through ink: a pixel is ink if it is
+  16 or more grey levels darker than the median of the crop. A pixel column is
+  ignored when looking for blank scanlines (a table rule) only if it is inked
+  without a break over the whole gap and a line height beyond it above and
+  below, in a band of at most 6 columns; stacked digits are not a rule. A crop
+  whose median grey is under 128 (a dark page) is read whole. If the planned
+  gap has no such place, the gap one line earlier and then the one one line
+  later are tried. A block is cut into no more strips than `floor(area /
+  paddle_min_pixels)` (its area after the resolution cap), and every strip must
+  hold at least 1.15 times `paddle_min_pixels` at that resolution (the
+  engine rounds each side to 28 px) and be no more than 100 times longer than
+  wide; if one does not, the block is cut into one strip fewer, down to being
+  read whole. A block with at most N lines, with no place to cut, or with more
+  than 64 MiB of pixels, is read whole. A strip that the model reads as empty
+  fails its block. Strips count against the 48-crop batch limit, the 256 MiB
+  crop budget and the batch deadline, like any other crop, and the crop
+  counters of the run summary count the strips cut. Other readers are not
+  affected.
+
+  Strips are refused unless `--paddle-min-pixels` is 56448 or less: at the
+  model's own floor a strip would be enlarged, which corrupts digit columns.
+  A conflicting pair is a usage error. A suggested setting to try:
+  `--paddle-max-dpi 150 --paddle-min-pixels 56448 --paddle-strip-lines 4`.
+  These options are off by default until they have been checked on real scans.
+
 How they run: each engine is one child process per reader, started with the
 first batch of a run (or of the daemon's first document) and kept until
 `scand` ends, so the model is loaded once. It gets a document's items in
@@ -709,8 +754,9 @@ The keys are `readers`, `tiebreaks`, `tiebreak_context`, `out_dir`,
 `name_timeout_seconds`, `blank_check`, `blank_threshold`, `on_failure`, `keep_spool`, `strict`, `scanner_address`,
 `escl_port`, `esci2_port`, `scanner_fingerprint`, `scanner_name`, `pin_file`,
 `shutdown_wait_seconds`, `max_side_mib`, `max_job_mib`, `max_sides`,
-`scan_deadline_seconds`, `min_free_mib`, `engine_dir`, `paddle_max_dpi` and
-`ovis_max_pixels` (see **Local engine readers**). Each key is the flag of the same
+`scan_deadline_seconds`, `min_free_mib`, `engine_dir`, `paddle_max_dpi`,
+`paddle_min_pixels`, `paddle_strip_lines` and `ovis_max_pixels` (see **Local
+engine readers**). Each key is the flag of the same
 name where there is one (`settle_seconds` is `--settle`,
 `reader_timeout_seconds` is `--reader-timeout`, and so on), and the scan
 settings mean what they mean for `scand scan`. `scanner_address` is a numeric

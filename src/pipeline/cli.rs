@@ -7,6 +7,7 @@
 //!               [--show-text] [--strict]
 //!               [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]
 //!               [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]
+//!               [--paddle-min-pixels N] [--paddle-strip-lines N]
 //!               PAGE.jpg...
 //! ```
 //!
@@ -15,6 +16,13 @@
 //! looked for beside the running `scand`. `--paddle-max-dpi` (default 200)
 //! and `--ovis-max-pixels` (default 4194304, 2048 x 2048) cap the resolution
 //! the two engines read at (see [`crate::reader::engine`]).
+//! `--paddle-min-pixels` (56448 to 112896, default 112896, the model's own)
+//! sets `engine:paddle`'s minimum input size, and `--paddle-strip-lines`
+//! (0, off, the default, or 3 to 6) has it read each block as full-width
+//! strips of about that many text lines
+//! ([`crop::strips`](super::crop::strips)). Strips need
+//! `--paddle-min-pixels` of at most 56448, else the command line is a usage
+//! error. Both are off by default.
 //!
 //! After every page is prepared and before the PDF is written, each
 //! `--tiebreak` tier settles the disputes the readers left (see
@@ -81,7 +89,9 @@ use super::{
 };
 use crate::publish::{self, Staging};
 use crate::reader::engine::{
-    EngineOptions, MAX_OVIS_MAX_PIXELS, MAX_PADDLE_MAX_DPI, MIN_OVIS_MAX_PIXELS, MIN_PADDLE_MAX_DPI,
+    EngineOptions, MAX_OVIS_MAX_PIXELS, MAX_PADDLE_MAX_DPI, MAX_PADDLE_MIN_PIXELS,
+    MAX_PADDLE_STRIP_LINES, MIN_OVIS_MAX_PIXELS, MIN_PADDLE_MAX_DPI, MIN_PADDLE_MIN_PIXELS,
+    MIN_PADDLE_STRIP_LINES,
 };
 use crate::reader::{
     DEFAULT_TIMEOUT, MAX_TIMEOUT_SECS, MIN_TIMEOUT_SECS, Reader, ReaderSpec, SpecOptions, distinct,
@@ -93,13 +103,17 @@ use crate::vision;
 const USAGE: &str = "usage: scand process --out FILE.pdf [--reader SPEC]... [--workers N] [--dpi N] [--expected FILE.json] [--dump-readings DIR]\n  \
 [--reader-timeout SECS] [--allow-remote-readers] [--show-text] [--strict]\n  \
 [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]\n  \
-[--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N] PAGE.jpg...\n  \
+[--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]\n  \
+[--paddle-min-pixels N] [--paddle-strip-lines N] PAGE.jpg...\n  \
 SPEC is claude:<model>, openai:<base-url>#<model>, lmstudio:<model>, or a local\n  \
 engine engine:paddle[#<model-dir>] or engine:ovis[#<model-dir>] (its server program\n  \
 is beside scand or in --engine-dir), optionally prefixed page= (one call per page\n  \
 image) or block= (one call per layout block crop); a model with paddleocr in its id\n  \
 reads blocks, any other pages.\n  \
 --paddle-max-dpi caps engine:paddle's input resolution (default 200);\n  \
+--paddle-min-pixels sets its minimum input size (56448 to 112896, default 112896);\n  \
+--paddle-strip-lines N reads each block as strips of about N lines (0 = off, or 3 to\n  \
+6; needs --paddle-min-pixels 56448; off by default);\n  \
 --ovis-max-pixels caps engine:ovis's pixels per page (default 4194304).\n  \
 --tiebreak SPEC (no scope prefix) settles the words the readers disputed, in order\n  \
 of tier; its requests hold pictures of lines of the page and, by default, the\n  \
@@ -212,6 +226,32 @@ pub(crate) fn parse_paddle_max_dpi(text: &str) -> Result<u32, String> {
         })
 }
 
+/// The value of `--paddle-min-pixels`: a whole number from
+/// [`MIN_PADDLE_MIN_PIXELS`] to [`MAX_PADDLE_MIN_PIXELS`].
+pub(crate) fn parse_paddle_min_pixels(text: &str) -> Result<u32, String> {
+    text.parse::<u32>()
+        .ok()
+        .filter(|p| (MIN_PADDLE_MIN_PIXELS..=MAX_PADDLE_MIN_PIXELS).contains(p))
+        .ok_or_else(|| {
+            format!(
+                "--paddle-min-pixels needs a whole number from {MIN_PADDLE_MIN_PIXELS} to {MAX_PADDLE_MIN_PIXELS}, got {text:?}"
+            )
+        })
+}
+
+/// The value of `--paddle-strip-lines`: 0 (off) or a whole number from
+/// [`MIN_PADDLE_STRIP_LINES`] to [`MAX_PADDLE_STRIP_LINES`].
+pub(crate) fn parse_paddle_strip_lines(text: &str) -> Result<u32, String> {
+    text.parse::<u32>()
+        .ok()
+        .filter(|n| *n == 0 || (MIN_PADDLE_STRIP_LINES..=MAX_PADDLE_STRIP_LINES).contains(n))
+        .ok_or_else(|| {
+            format!(
+                "--paddle-strip-lines needs 0 (off) or a whole number from {MIN_PADDLE_STRIP_LINES} to {MAX_PADDLE_STRIP_LINES}, got {text:?}"
+            )
+        })
+}
+
 /// The value of `--ovis-max-pixels`: a whole number from
 /// [`MIN_OVIS_MAX_PIXELS`] to [`MAX_OVIS_MAX_PIXELS`].
 pub(crate) fn parse_ovis_max_pixels(text: &str) -> Result<u64, String> {
@@ -226,8 +266,10 @@ pub(crate) fn parse_ovis_max_pixels(text: &str) -> Result<u64, String> {
 }
 
 /// The engine options of a command line: `--engine-dir`,
-/// `--paddle-max-dpi`, `--ovis-max-pixels`. `Ok(true)` if `option` was one of
-/// them (its value taken from `rest`).
+/// `--paddle-max-dpi`, `--paddle-min-pixels`, `--paddle-strip-lines`,
+/// `--ovis-max-pixels`. `Ok(true)` if `option` was one of them (its value
+/// taken from `rest`). The options are not checked against each other here:
+/// the caller calls [`EngineOptions::check`] once every option is in.
 pub(crate) fn engine_option(
     option: &str,
     rest: &mut std::slice::Iter<'_, OsString>,
@@ -240,6 +282,14 @@ pub(crate) fn engine_option(
         "--paddle-max-dpi" => {
             engines.paddle_max_dpi =
                 parse_paddle_max_dpi(&next_value(rest, option)?.to_string_lossy())?;
+        }
+        "--paddle-min-pixels" => {
+            engines.paddle_min_pixels =
+                parse_paddle_min_pixels(&next_value(rest, option)?.to_string_lossy())?;
+        }
+        "--paddle-strip-lines" => {
+            engines.paddle_strip_lines =
+                parse_paddle_strip_lines(&next_value(rest, option)?.to_string_lossy())?;
         }
         "--ovis-max-pixels" => {
             engines.ovis_max_pixels =
@@ -328,6 +378,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
     if pages.is_empty() {
         return Err("no page images given".to_owned());
     }
+    engines.check()?;
     let options = SpecOptions {
         timeout: reader_timeout,
         allow_remote: allow_remote_readers,
