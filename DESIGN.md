@@ -9,7 +9,8 @@ exactly over the printed words. Apple Vision supplies word positions and the
 text. Two local OCR models read each page as well, and a Vision word changes
 only where the two models agree on a different, similar word. A hosted
 language model settles the disputes that remain. Positions always come from
-Vision. Whole page images stay on the Mac.
+Vision. Whole page images stay on the Mac; a tiebreaking model sees candidate
+words and pictures of the disputed lines only (see Privacy).
 
 ## Components
 
@@ -18,7 +19,7 @@ Vision. Whole page images stay on the Mac.
 | `scand` (working name) | Rust, one signed binary, run as a LaunchAgent | Finds the scanner, watches the feeder, scans over ESC/I-2, spools pages, drops blank sides, runs OCR, writes the PDF, names it, saves it to the Desktop, posts notifications |
 | Vision | Rust, inside `scand`, through the `objc2` crates (Rust bindings to Apple's Objective-C frameworks). No Swift helper | Runs Vision text recognition on one page side; returns lines, **word boxes** and top-3 candidates per line |
 | Local readers | Two OCR models, PaddleOCR-VL 1.8 and OvisOCR2, served by LM Studio (a desktop app that runs models locally) on the Mac. Own engines for them are a side project (see Local model engines) | Transcribe a block or a whole page blind, that is without seeing Vision's text; where two readers agree against Vision, they correct its word |
-| Hosted language model | External: Claude Code CLI or the Anthropic Messages API | Filename (Stage 1); tiebreaking of disputed words (Stage 2, not built) |
+| Hosted language model | External: Claude Code CLI, or an OpenAI-compatible endpoint (a local proxy or server) | Tiebreaking of disputed words, tier by tier; the filename (not built) |
 
 A LaunchAgent is a per-user background program that launchd (the macOS service
 manager) starts at login and keeps running in the login session.
@@ -54,8 +55,9 @@ on the answer.
 | 3 | Layered PDF (MRC) and image-region detection | Only if Stage 1 file size or look proves inadequate |
 | 4 | Handwriting and rotated text; resolution experiments | Per the experiments below |
 
-The current OCR evidence is one page (the test letter). Build the ground-truth
-set before dispute tiebreaking is built.
+The current OCR evidence is one test page (a typed letter) and synthetic
+pages. Build the ground-truth set before choosing defaults for the readers, the
+tiebreak tiers or the input resolution.
 
 ### Status
 
@@ -66,20 +68,28 @@ Built, with tests:
 - Apple Vision text recognition (`src/vision.rs`);
 - layout, that is blocks and reading order (`src/layout.rs`);
 - the correction core (`src/correct.rs`);
+- dispute tiebreaking (`src/tiebreak/`);
 - the PDF writer (`src/pdf.rs`);
 - `scand process` (`src/pipeline.rs`), which runs Vision, layout, readers,
-  correction and the PDF writer on page JPEGs.
+  correction, tiebreaking and the PDF writer on page JPEGs;
+- `scand scan` (`src/scan/`, `src/spool.rs`, `src/blank.rs`): one job from the
+  feeder to a published PDF;
+- `scand daemon` (`src/daemon/`, `src/escl/`, `src/discover/`,
+  `src/config.rs`, `src/notify.rs`, `src/agent.rs`): Bonjour discovery,
+  status polling, the trigger driver, start-up recovery, the config file, a
+  notifier and the LaunchAgent install command;
+- both local model engines, end to end (`engine/`, see Local model engines).
 
 Remaining:
 
-- dispute tiebreaking;
-- daemon wiring: Bonjour discovery, the eSCL status watcher, the spool,
-  blank-side drop, the filename from a model, the Desktop save,
-  notifications, and LaunchAgent packaging and permissions;
-- a transcript fixture of a real scan (the recorded replies so far come from
-  the read-only probe);
+- the first hardware runs: the observe-only daemon, one real scan, and a
+  transcript fixture of that scan (the recorded replies so far come from the
+  read-only probe);
+- the filename from a model;
+- wiring the engines in place of LM Studio;
 - batching a whole document's pages through the readers within a memory limit;
-- adopting an engine in place of LM Studio (see Local model engines).
+- log rotation;
+- packaging as an app bundle for notifications, if they need one.
 
 ## Scanner
 
@@ -114,8 +124,9 @@ The TXT record includes `scannerAvailable=1`, `duplex=T`, `is=adf`.
 Scanning therefore stays on ESC/I-2: the prototype driver works and gives
 quality control. eSCL is used for status only.
 
-The self-signed eSCL certificate is accepted for this scanner only: pin it on
-first contact rather than turning off certificate checks.
+The self-signed eSCL certificate is accepted for this scanner only: it is
+pinned on first contact rather than turning off certificate checks (see The
+daemon).
 
 ### Buttons
 
@@ -181,7 +192,7 @@ Double-feed detection is in `CAPA` but the prototype does not enable it. The
 ## Trigger
 
 **Primary.** The daemon browses Bonjour. When the scanner appears and eSCL
-status says paper is loaded, it waits a short settle delay (a few seconds,
+status says paper is loaded, it waits a settle delay (5 seconds by default,
 configurable) and scans.
 
 **More documents while the scanner stays on.** The feeder going from empty to
@@ -191,9 +202,9 @@ loaded starts the same settle delay and scan.
 Start. Also check whether the scanner tries to contact the computer: Epson's
 own software uses a push protocol on port 2968 (details unverified).
 
-**Polling rules.** Poll eSCL status with short connections, only while the
-scanner is announced. Never hold the ESC/I-2 lock while idle: it blocks other
-clients.
+**Polling rules.** Poll eSCL status with short connections (one request, 5
+seconds at most), only while the scanner is announced. Never hold the ESC/I-2
+lock while idle: it blocks other clients.
 
 ### State machine
 
@@ -213,7 +224,7 @@ without a scanner.
 | Scanning | job failed, feeder empty | Waiting | notify |
 | Scanning | job done, scanner gone | Absent | — |
 | Scanning | job failed, scanner gone | Absent | notify |
-| Blocked | feeder empty (or status leaves its error state) | Waiting | — |
+| Blocked | feeder empty | Waiting | — |
 | not Scanning | scanner disappears | Absent | cancel timer if Settling |
 | Scanning | scanner disappears | Scanning | none; the job reports its own outcome |
 
@@ -221,19 +232,93 @@ Blocked stops a jam from causing a scan loop. Only the job ends Scanning, so a
 scanner that drops off and re-announces mid-job cannot start a second job. The
 eSCL values for a jam or an open cover are not yet observed (trigger spike).
 
+A scanner that disappears while Blocked becomes Absent, so a power cycle with
+the paper still loaded lets the machine settle and scan again. Whether a power
+cycle should clear a jam is undecided (see Open questions).
+
+### The daemon (built)
+
+`scand daemon` (`src/daemon/`) is the loop around the state machine. Every
+outside thing is injected (clock, discovery, status source, job runner,
+notifier, log), so tests drive it with a virtual clock and scripted timelines.
+
+- **Discovery.** The `mdns-sd` crate (pure Rust, no `dns-sd` child process)
+  browses `_uscan._tcp` for the status service and `_scanner._tcp` for the
+  scan service. The scanner's Bonjour name must contain `ES-C320W` (the
+  `scanner_name` setting). `--host` skips discovery and treats the scanner as
+  present while its status answers.
+- **Status polling.** `GET /eSCL/ScannerStatus` every 2 seconds while the
+  scanner answers. After a failed poll the wait doubles, up to 30 seconds.
+  Three failed polls in a row, or Bonjour withdrawing the announcement, send
+  `ScannerDisappeared`. The first answer after absence sends
+  `ScannerAppeared`; a later change of reading sends `FeederLoaded` or
+  `FeederEmpty`. A started job keeps the polls on their rhythm.
+- **Certificate.** The scanner's certificate is self-signed, so the status
+  client (a separate minimal HTTPS client on `rustls`, a Rust TLS library; the
+  readers' HTTP client has no TLS) pins it: it trusts the first certificate and
+  holds the scanner to it afterwards, as SSH does. The first certificate is
+  accepted, and its SHA-256 hash is written to the pin file (owner-only) only
+  after the scanner has also given a good status reply on that connection.
+  Afterwards a different certificate fails the handshake before any request
+  byte is sent. The handshake signature is still verified, so the peer must
+  hold the pinned certificate's private key. Names, validity dates and
+  certificate authorities are not checked. The only request ever sent is the
+  status `GET`, with no redirects and no retries. To accept a replaced
+  certificate, delete the pin file.
+- **Settle.** When the settle delay is over, the machine hears
+  `SettleExpired` only if the latest poll read the feeder as loaded. If the
+  latest poll cannot say, the feeder is read once more at the deadline, and
+  after that the first poll that reads loaded ends the wait.
+- **Unknown feeder states.** An `AdfState` that is neither
+  `ScannerAdfEmpty` nor `ScannerAdfLoaded`, or a missing one, gives no feeder
+  reading. Its literal token is logged once (cleaned, at most 64 characters).
+  It never starts a scan and never ends a jam. At the first answer after
+  absence it counts as empty. After a job that did not end well it counts as
+  paper still in the feeder, so the machine goes to Blocked.
+- **Start-up recovery.** Before it watches anything, the daemon finishes every
+  job left in the spool. A job with no readable manifest, a job another
+  program has open, and a job already published are left alone. A job with no
+  complete side is removed. Any other job is processed and published, marked
+  incomplete if its scan did not finish. `--observe-only` skips recovery.
+- **Shutdown.** `SIGTERM` or `SIGINT` stops the polling. A running scan is
+  never interrupted, because a half-fed sheet is the worst thing to leave in
+  the scanner. The daemon waits up to 600 seconds (`shutdown_wait_seconds`)
+  for the scan to end. Once the pages are on disk, the job skips processing
+  and leaves the spool for the next start. A second signal ends the process
+  at once.
+- **Config.** `~/Library/Application Support/scand/config.json` holds the
+  settings, so the background program needs no flags. Defaults come first,
+  then the file, then the flags. An unknown key or a wrong type is an error.
+  It holds no secrets: reader specs name models, never keys. `--print-config`
+  shows the effective settings.
+- **Notifier.** Every notice goes to the log. With `--notify`, a macOS
+  notification is also posted through `osascript`, with fixed text and the
+  document's file name, never its words. It is a stand-in until an app bundle
+  proves necessary (see macOS permissions and packaging).
+- **LaunchAgent.** `scand install-agent` writes
+  `~/Library/LaunchAgents/com.hughescr.scand.plist` (`RunAtLoad`, `KeepAlive`,
+  output to `~/Library/Logs/scand/scand.log`, `ExitTimeOut` 630 seconds, a
+  margin over the shutdown wait) and prints the `launchctl bootstrap` command.
+  It never loads the agent itself. `scand uninstall-agent` removes the plist.
+  `--observe-only` runs the whole loop except the job and the spool, for a
+  first look with the real scanner.
+
+None of this has run against the real scanner yet: the certificate handshake
+(tested against an in-process TLS server with a generated certificate), the
+literal `AdfState` for a loaded feeder, and any real scan are unverified.
+
 ## Document flow
 
 One job per feeder load:
 
 1. **Scan** all sheets duplex as scanner-native JPEG.
-2. **Spool.** Write each side to a spool directory (a per-job folder under
-   `~/Library/Application Support/scand/`) as soon as it arrives, before any
-   OCR. Sides are numbered by sheet and side, so page order is fixed.
-3. **Vision pass** on each side, then **layout**: group the side's lines into
+2. **Spool.** Write each side to a spool directory as soon as it arrives,
+   before any OCR (see Spool). Sides are numbered in the order the scanner
+   starts them, so page order is fixed.
+3. **Drop blank sides** (see Blank sides).
+4. **Vision pass** on each side, then **layout**: group the side's lines into
    blocks in reading order.
-4. **Drop blank sides:** no Vision text and near-zero ink. The ink threshold is
-   tuned on real blank sides (open question).
-5. **Text correction** (Stage 2): the local readers, the correction core, and
+5. **Text correction:** the local readers, the correction core, and
    tiebreaking of the disputes that remain (see Per-page OCR).
 6. **Assemble** one PDF in page order.
 7. **Name** it (see Filename).
@@ -242,10 +327,70 @@ One job per feeder load:
    leave a half-written file under the final name. The rename must not replace
    an existing file (macOS `renamex_np` with `RENAME_EXCL`); on a name
    collision, add a numeric suffix (` (2)`, ` (3)`, …) and retry. The library
-   does this in `Staging::publish_numbered`; `scand process` fails on a name
-   clash instead of numbering.
+   does this in `Staging::publish_numbered`, which `scand scan` and the daemon
+   use; `scand process` fails on a name clash instead of numbering.
 9. **Notify:** a macOS notification on success, jam, or failure.
 10. **Clean up.** Delete the spool only after the PDF is safely on the Desktop.
+
+### Spool (built)
+
+One job is one directory, `<job-id>`, created fresh and owner-only under
+`~/Library/Application Support/scand/spool/`. It holds:
+
+- `side-NNNN.jpg`, one per complete side, `NNNN` counting from 1. A side is
+  written as `side-NNNN.jpg.part` as its data arrives. It is renamed only
+  after the page ended, the data starts and ends with the JPEG markers and the
+  bytes are on disk (`fsync`). A name without `.part` therefore always holds a
+  whole JPEG. Each chunk goes straight to disk, so scanning holds no side in
+  memory.
+- `manifest.json`, rewritten atomically whenever it changes: the format
+  version, job id, start time, scan parameters, the job's phase (`scanning`,
+  `scanned` or `failed`), the failure kind, the published path once there is
+  one, and per side its number, sheet, face (front or back), size, `complete`
+  and `blank`. It holds counts and kinds only, never page text.
+
+After the scan, as in `scand process`, the kept sides are held in memory
+together for OCR and the PDF writer.
+
+### Blank sides (built)
+
+The rule is paper-relative and leans toward keeping a side (`src/blank.rs`).
+It looks at a grayscale copy of the side, 1400 px on the long side, and
+ignores a band of 3 % at every edge (the shadow the scanner leaves). A side is
+a blank candidate when the median level of the rest is at least 160 (so paper,
+not a dark page or a photograph) and fewer than 0.01 % of its pixels (a
+`--blank-threshold` of 0.0001, at most 0.05) are darker than 80 % of that
+median. By default a candidate is dropped only if Vision also finds no text on
+it; with `--blank-check pixels` the pixel rule alone decides. A side that
+cannot be judged, or a failed Vision call, keeps the side. The constants are
+chosen from the geometry of a legal-size page at 300 dpi and are not yet tuned
+on real blank sides. A full-page flat tint looks blank to the rule and Vision
+does not catch it either.
+
+### `scand scan` (built)
+
+`scand scan HOST` is one job from the feeder to a published PDF
+(`src/scan/`): one ESC/I-2 session, `STAT`, a duplex colour JPEG `PARA`,
+`TRDT`, `IMG ` polls into the spool, then `FIN ` and unlock on every path.
+The same job body serves the daemon. It ends in one outcome (`JobResult`):
+whether the job finished or failed, whether the scanner is still reachable,
+and the feeder state if the session saw it (empty after a normal end or a
+paper-empty error; unknown after a jam, a cancel, a stall or a lost
+connection, in which case the daemon asks the scanner). Exit status:
+
+| Status | Meaning |
+|---|---|
+| 0 | A complete document was published |
+| 1 | The scan was fine but no document was made (OCR or publish failed, or every side was blank); spool kept |
+| 2 | Usage error |
+| 3 | Feeder empty; nothing scanned |
+| 4 | Scanner unreachable or locked by another client; nothing scanned |
+| 5 | The scan ended early and an incomplete PDF was published |
+| 6 | The scan ended early and nothing was published |
+
+An empty spool (no side was ever completed) is removed. Otherwise the spool is
+deleted after a successful publish unless `--keep-spool`, and kept on every
+failure before a publish.
 
 ### Failure rules
 
@@ -253,16 +398,22 @@ One job per feeder load:
   start-up, the daemon finishes any job left in the spool and reports it.
 - **Reader or hosted-model failure.** A failed reader call costs only that
   reading, and a word is replaced only where two readings still agree; where
-  they do not, Vision's word stays. A dispute that cannot be sent to a hosted
-  model keeps Vision's word. The notification says that text correction was
-  incomplete. A failed filename call falls back to the default name.
+  they do not, Vision's word stays. A failed or timed-out tiebreak request
+  passes its disputes to the next tier, and a dispute that no tier settles
+  keeps Vision's word. A notification that says text correction was
+  incomplete is not built. A failed filename call falls back to the default
+  name.
 - **Jam mid-document.** Keep the pages scanned so far. A side whose transfer
-  did not finish (no `pen` page end) is left out. Whether to build a PDF from
-  the kept pages and mark it incomplete, or to hold them and append the
-  rescanned pages, is open (see Open questions). The notification says the
-  document is incomplete, from which sheet to rescan, and that `err ADF PJ`
-  only clears by opening and closing the cover (the Stop button does not
-  clear it).
+  did not finish (no `pen` page end) is left out. The same rule covers a
+  device error, a cancel at the scanner, a stall and a lost connection. By
+  default (`--on-failure publish-partial`) a PDF is built from the complete
+  sides and its name gets ` (incomplete)`. With `--on-failure keep-spool`
+  nothing is published and the spool stays, for a later resume (not built).
+  The scanner is released either way. Whether to hold the pages and append the
+  rescanned ones instead is open (see Open questions). The notification says
+  the scan is incomplete or failed. Telling the owner from which sheet to
+  rescan, and that `err ADF PJ` only clears by opening and closing the cover
+  (the Stop button does not clear it), is not built.
 
 ## Filename
 
@@ -272,7 +423,15 @@ has one, otherwise the scan date.
 
 Sanitise for the filesystem: no `/` or `:`, no control characters, no leading
 dot, collapsed whitespace, bounded length. If the call fails, use
-`Scan YYYY-MM-DD HHMM`.
+`Scan YYYY-MM-DD HH.MM.SS` (the job's start in local time; the seconds keep
+two jobs a minute apart distinct).
+
+Built so far: the name is `--name` if given (refused if empty, holding `/`,
+`:` or a control character, starting with a dot, or over 200 bytes), otherwise
+the default name above. A model-suggested name is a marked extension point
+(`NameSuggester` in `src/scan/name.rs`) with no implementation. A document
+built from a failed scan gets ` (incomplete)` after its name, and a name that
+exists gets ` (2)`, ` (3)`, ….
 
 ## Per-page OCR
 
@@ -385,9 +544,10 @@ read down each column in turn.
 
 ### The `scand process` command
 
-`scand process --out FILE.pdf [--reader SPEC]... PAGE.jpg...` runs all of the
-above on scanner JPEGs and writes one searchable PDF (macOS only, because it
-uses Vision). Its rules:
+`scand process --out FILE.pdf [--reader SPEC]... [--tiebreak SPEC]...
+PAGE.jpg...` runs all of the above, and the tiebreak tiers below, on scanner
+JPEGs and writes one searchable PDF (macOS only, because it uses Vision). Its
+rules:
 
 - **Private by default.** The scans are private mail, so the program's own
   summaries and errors hold counts, word and block indices, reader names,
@@ -414,44 +574,83 @@ uses Vision). Its rules:
   reported, and the PDF is still published. With `--strict` any such word is
   an error and nothing is published.
 
-The README has the full option list.
+`scand scan` and the daemon take the same reader and tiebreak settings. The
+README has the full option list.
 
-### Dispute tiebreaking (decided, not built)
+### Dispute tiebreaking (built)
 
-A disputed word keeps Vision's text until a hosted model decides. Hosted models
-are tiebreakers for disputes only, never first-line readers: Haiku or `luna`
-first, then Sonnet or `terra`.
+A disputed word keeps Vision's text until a larger model decides
+(`src/tiebreak/`). Such models are tiebreakers for disputes only, never
+first-line readers. The owner names the tiers in order with `--tiebreak SPEC`
+(`claude:`, `openai:` or `lmstudio:`, with the readers' address rules: plain
+HTTP, and loopback unless `--allow-remote-readers`), a cheaper model first and
+a larger one after it. With no tier, nothing is asked and nothing extra
+leaves the Mac. Each tier gets the disputes that no earlier tier settled.
 
-One request per document holds:
+- **Candidates.** Vision's text, then every distinct text that a reader read
+  in that place, including a replacement the correction step held back (as
+  dissimilar, or by the digit rule). "Nothing is printed here" is a candidate
+  only if at least two readers read nothing there; choosing it removes the
+  word from the text layer. The tiebreaker may only choose among the
+  candidates some reader produced, or say "?" (cannot tell); it cannot write
+  a new word.
+- **Pictures.** Each dispute has a picture of the word's whole printed line, so
+  the model reads the word among its neighbours. The picture is cut from the
+  original JPEG as lossless grayscale PNG, padded by a quarter of the page's
+  median line height, and enlarged by a whole factor of at most 4 until the
+  text is about 48 px high, never past 4000 px on a side. Vertical padding
+  stops midway to any line that overlaps the picture's columns, so the
+  picture does not show neighbouring lines. A white band is added under the
+  picture, and a solid black bar in it marks the word in question; no scanned
+  pixel is drawn over. A dispute is not asked, and is counted with its
+  reason, if its word's box is unusable, if another line's box reaches into
+  the picture by more than a tenth of the median line height, or if the
+  picture would be too large (over 4000 px even at 1×, or over 16 MiB). Model
+  cost follows pixel count, not file size.
+- **Requests.** The disputes of a document go in requests of at most 40
+  disputes (and so 40 pictures), 16 MiB of encoded pictures and 256 KiB of
+  text. The fixed instructions are the system part. The user part is data:
+  the context text inside delimiters, then, per dispute, its number, its
+  picture and its lettered candidates.
+- **Context text.** Every word that was ever disputed is a numbered gap such
+  as `[[7]]`, asked or not and settled or not, for every tier, so a later tier
+  never sees an earlier tier's answer in place of a gap. Every ASCII digit in
+  the context text is masked as `#` (`B-1` becomes `B-#`), and `<`, `>`, `[`
+  and `]` of the page are written as character references, so page text can
+  neither close the data section nor forge a gap. The candidates and the
+  pictures are not masked. `--tiebreak-context` sets the text: `document` (the
+  default), `paragraph` (only the layout block that holds each dispute) or
+  `none`. A request whose text would pass 256 KiB falls back from `document`
+  to `paragraph` to `none`, for that request only, and the summary counts it.
+- **Digits.** A dispute whose Vision text or any candidate holds a digit is
+  decided by the picture and the reader votes only, never by context: it is
+  asked in a request of its own with no context text, at every level.
+- **Answer.** One strict JSON object that maps each dispute number to a
+  candidate letter or `"?"`. One surrounding code fence is tolerated; any
+  other shape makes the whole reply invalid and leaves its disputes open for
+  the next tier.
+- **Failure and result.** A failed or timed-out request never fails the
+  document: its disputes go to the next tier. A dispute that no tier settles
+  keeps Vision's word. A dispute settled on another candidate changes the
+  word's text; positions stay Vision's.
 
-- the whole document's text as context, each disputed word shown as a numbered
-  gap;
-- for each dispute, an enlarged crop of the word (up to 4×) and the candidate
-  readings that Vision and the local readers produced for it, asking what the
-  glyphs show, shapes first.
-
-Rules:
-
-- The tiebreaker may only choose among the candidates some reader produced;
-  it cannot write a new word.
-- A word that contains digits is decided by the image and the reader votes
-  only, never by context.
-- A dispute the tiebreaker does not resolve keeps Vision's word.
-
-Crops for the tiebreaker are grayscale PNG; cost to a model depends on pixel
-count, not file size. How much text leaves the Mac is set by the privacy
-setting (see Privacy).
+Page text is untrusted: a scan could hold words that look like instructions.
+Keeping it out of the system part, delimited and escaped, and accepting only a
+dispute's own candidates as an answer, reduces the risk that a page steers the
+model; it does not remove it. The summary prints counts, sizes, context levels
+and timings; the words, candidates and answers appear only with `--show-text`.
+How much text leaves the Mac is set by the privacy setting (see Privacy).
 
 ## Language-model access
 
-Hosted models write the filename and break ties between disputed words. (The
-local readers are reached over HTTP; see Local readers and correction.) One
-interface, two backends:
+Hosted models break ties between disputed words, and are meant to write the
+filename (not built). (The local readers are reached over HTTP; see Local
+readers and correction.) One interface, two backends:
 
 | Backend | How | Notes |
 |---|---|---|
 | (a) Claude Code CLI | Spawn `claude -p` (headless mode) | Uses the owner's Claude subscription; works from any language. The Agent SDK is only a wrapper around this CLI, so it is not a language constraint |
-| (b) Messages API | HTTP with an API key, or a compatible local proxy | Any Anthropic-Messages-compatible endpoint can stand in for Haiku. Whether a given proxy passes images through is untested |
+| (b) OpenAI-compatible endpoint | Plain HTTP to a local server or proxy (`openai:` or `lmstudio:`) | Built for tiebreak tiers, with the images as `image_url` parts. A direct Anthropic Messages API call with an API key is not built |
 
 ### Measured: backend (a)
 
@@ -523,23 +722,27 @@ Parallelism is a setting; back off when a request is refused.
 
 ### Privacy
 
-Whole page images go only to the local readers on the Mac; a reader at any
-other host is refused unless explicitly allowed. A hosted model sees only what
-a tiebreak request holds (document text as context and enlarged crops of the
-disputed words) and, for the filename, the text of the first one or two pages.
-Haiku through the Claude subscription is the default. Other models through the
-local proxy send that material to their own providers (OpenAI for `luna`,
-DeepSeek for `deepseek-flash`).
+Whole page images go only to the local readers on the Mac; a reader or
+tiebreak tier at any other host is refused unless explicitly allowed. A
+tiebreak tier, however, sees page content at every level. Each request holds
+the candidate readings and a picture of each disputed word's line (which shows
+that line's neighbouring words). At the `document` and `paragraph` levels it
+also holds the surrounding text, with the disputed words as gaps and every
+digit masked. For the filename, the text of the first one or two pages is
+meant to go to a hosted model (not built). A `claude:` tier goes through the
+Claude subscription. Other models through the local proxy send that material
+to their own providers (OpenAI for `luna`, DeepSeek for `deepseek-flash`).
 
-A privacy setting has three levels for the tiebreak request:
+`--tiebreak-context` has three levels for the tiebreak request:
 
-1. **Full document text as context** (the default).
-2. **The surrounding paragraph only.**
-3. **Nothing hosted:** no dispute goes to a hosted model, and Vision's word
-   stays.
+1. **`document`:** the text of the whole document as context (the default).
+2. **`paragraph`:** only the layout block that holds each dispute.
+3. **`none`:** no surrounding text. This omits only the text: the candidates
+   and the line pictures are still sent.
 
-Vision alone, or Vision with the local readers, builds the text layer without
-any hosted model.
+Only a local tier, or no tier at all, keeps everything on the Mac. With no
+tier, no dispute goes to a model and Vision's word stays. Vision alone, or
+Vision with the local readers, builds the text layer without any hosted model.
 
 ## Local model engines (side project, in progress)
 
@@ -564,81 +767,122 @@ library) that the parity tests compare against. It is debt to retire.
 
 ### PaddleOCR-VL engine
 
-Built end to end: preprocessing, vision tower, projector and batched decoding.
+Built end to end: preprocessing, vision tower, projector and batched decoding,
+behind one library call, `read_crops` (`engine/paddle/src/api.rs`). It takes
+many crops, sorts them by expected answer length, packs them into batches
+within a memory budget (8 GiB by default), overlaps the vision work of one
+batch with the decoding of the previous one, and returns one result per crop in
+input order. A crop that reaches the model's 512-token limit is returned as
+truncated, never silently cut. Each crop's tokens do not depend on its batch.
 Its greedy output is token-identical to mlx-vlm on 8 synthetic crops
-(258 tokens) and on the 12 blocks of the test letter (404 tokens), every crop
-of a set in one batch. Timings, in seconds per page of the test letter
-(2545 × 3328 px, 300 dpi), on an Apple M3 Max with a quiet GPU, minimum of 5
-runs after a warm-up (`engine/paddle/ARCHITECTURE.md`, section 6):
+(258 tokens), on 12 synthetic blocks with the test letter's block geometry
+(553 tokens) and on two JPEG fixtures (46 tokens), every crop of a set in one
+batch (`engine/paddle/ARCHITECTURE.md`, section 6).
 
-| system | 12 block crops | whole page as one crop |
-|---|---|---|
-| our engine, one batch | 2.44 | 2.08–2.19 |
-| mlx-vlm, phase by phase | 3.30 | 1.96 |
-| mlx-vlm `generate`, sequential | 3.07 | |
-| LM Studio, sequential | 3.43 | 2.17 |
-| LM Studio, 4 requests at once | 2.79 | |
+Timings, quiet re-measure, 2026-12-06, on an Apple M3 Max with no other GPU
+work: seconds per page of 12 block crops, for jobs of 1, 4 and 16 pages.
 
-The engine's peak memory on the 12-block page is 773 MB, because the weights
-are mapped from LM Studio's file; mlx-vlm peaks at 2203 MB. Load time is
-0.05–0.19 s against 0.41 s. Four pages (48 blocks) in one batch cost 2.30 s
-per page.
+| system | 1 page | 4 pages | 16 pages |
+|---|---|---|---|
+| our engine | 2.75 | 2.45 | 2.70 |
+| mlx-vlm, one crop at a time | 3.38 | 3.40 | 3.38 |
+| our engine, crops capped to about 200 dpi (`--scale 0.6667`) | 1.32 | 0.96 | 0.87 |
+
+The engine is 1.2–1.4 times faster than mlx-vlm at full resolution, and
+2.6–3.9 times faster with the crops capped at about 200 dpi. LM Studio takes
+3.0–3.6 s for one page (quiet re-measure, 2026-12-06). The engine's peak memory
+on a 12-block page is 773 MB, because the weights are mapped from LM Studio's
+file; mlx-vlm peaks at 2203 MB. Load time is 0.05–0.19 s against 0.41 s
+(`engine/paddle/ARCHITECTURE.md`, section 6).
 
 ### OvisOCR2 engine
 
-So far: preprocessing, the vision encoder and the visual-token embedding run on
-Metal for a batch of pages and match the reference; the text decoder is not
-built. Fed to mlx-vlm's decoder, the engine's visual tokens give
-token-identical output on three synthetic pages. The vision encoder takes
-4.54 s per page at the card's resolution against 4.74 s for mlx-vlm, and loads
-in 0.05 s against 0.87 s (`engine/ovis/ARCHITECTURE.md`, sections 2 and 3;
-these runs shared the GPU, and the figures are minimums).
+Built end to end, with no Python at run time: JPEG or PNG in, page text out,
+behind one library call, `read_pages` (`engine/ovis/src/pipeline.rs`).
+Preprocessing, the vision encoder, the visual-token embedding, the text
+prefill and the batched greedy decoder run on Metal, with a detokeniser and the
+model card's post-processing. A page's text does not depend on the other
+pages in its job. The engine's greedy tokens are identical to mlx-vlm's on
+every synthetic page tested, for decode batches of 1, 2, 3 and 8, and the
+detokenised text is byte-identical. End to end, the text equals mlx-vlm's on
+17 of 18 (page, resolution) pairs; in the other, mlx-vlm's default bf16
+(16-bit float) path flips a near-tie, and its f32 path gives the engine's text
+(`engine/ovis/ARCHITECTURE.md`, section 3.2).
 
 The baseline is mlx-vlm at the resolution the model card documents (at most
 2880 × 2880 pixels, 7956 image tokens for a 2545 × 3328 page), one page per
-call, on three synthetic pages: 8.3 s for a page with a 332-token answer
-(vision 4.74 s, prefill 1.63 s, decode 1.69 s; prefill is the model reading
-the prompt and the image tokens, decode is writing the answer) and 10.1 s for
-each of the other two. Vision attention grows with the square of the patch
-count, so resolution is the main lever (a separate sweep on the same pages):
+call. Timings, quiet re-measure, 2026-12-06, on an Apple M3 Max: seconds per
+page, mlx-vlm one page at a time against the engine in jobs of 1, 8 and 32
+pages, by `max_pixels` (the cap on the image's pixel count).
 
-| `max_pixels` | image tokens | vision s | prefill s | text against the card's |
+| `max_pixels` | mlx-vlm | engine, 1 page | engine, 8 pages | engine, 32 pages |
 |---|---|---|---|---|
-| 16,777,216 (bundled default) | 8320 | 4.16 | 1.53 | identical on all three pages |
-| 8,294,400 (card, 2880²) | 7956 | 3.96 | 1.46 | the reference |
-| 4,194,304 (2048²) | 4015 | 1.15 | 0.69 | identical on two pages; the codes page differs |
-| 2,359,296 (1536²) | 2214 | 0.42 | 0.37 | identical on two pages; the codes page differs |
-| 1,048,576 (1024²) | 972 | 0.13 | 0.18 | nearly identical on two pages; the codes page differs |
+| 2880² (card) | 7.4–7.9 | 8.1 | 8.0 | 7.8 |
+| 2048² | 4.0–4.5 | 4.0 | 3.0 | 2.8 |
+| 1536² | 2.5–2.9 | 2.8 | 1.6 | 1.4 |
+
+At the documented resolution the engine's image encoder is about 26 % slower
+than mlx-vlm's; the gain comes only from batched decoding. Vision attention
+grows with the square of the patch count, so resolution is the larger lever.
+A sweep of mlx-vlm on three synthetic pages shows how the text changes
+(`engine/ovis/ARCHITECTURE.md`, section 2.3):
+
+| `max_pixels` | image tokens | text against the card's |
+|---|---|---|
+| 16,777,216 (bundled default) | 8320 | identical on all three pages |
+| 8,294,400 (card, 2880²) | 7956 | the reference |
+| 4,194,304 (2048²) | 4015 | identical on two pages; the codes page differs |
+| 2,359,296 (1536²) | 2214 | identical on two pages; the codes page differs |
+| 1,048,576 (1024²) | 972 | nearly identical on two pages; the codes page differs |
 
 The codes page carries masked identifiers, and lower resolution is not simply
 worse: the card resolution lost a card number that the lower settings kept.
-LM Studio's output matches the 2048² setting, not the card's 2880², and it
-caches the vision features and prompt of a repeated request (an identical
-repeat returned in 1.8 s). Its 2.1 to 3.9 s per page at best is therefore at
-about half the card's pixel count and is not a like-for-like comparison with
-the figures above. mlx-vlm's batched call is slower per page than one page at a
-time (15.1 s against 8.3–10.1 s) and not deterministic across batch size.
+(On that page at 2048², mlx-vlm's bf16 path differs, and the engine and
+mlx-vlm's f32 path give the card's text.) LM Studio's output matches the
+2048² setting, not the card's 2880², and it caches the vision features and
+prompt of a repeated request, so it is not a like-for-like comparison with the
+figures above. mlx-vlm's batched call is slower per page than one page at a
+time and not deterministic across batch size.
 
-### What is measured so far
+### What the measurements show
 
-- The gain comes from batching across crops: batched decode of all crops
-  (1.03 s down to 0.39 s) and packed prefill (0.35 s down to 0.23 s) on the 12
-  blocks. On one whole page, a single sequence, the engine is not faster than
-  mlx-vlm or LM Studio.
-- Raw kernels only match MLX: the vision matrix multiplications (GEMMs) run at
-  9.5–10.5 TFLOP/s (trillions of arithmetic operations a second) against
-  9.0–10.9 for MLX on the same shapes, and the vision tower takes 1.70 s
-  against 1.82 s.
-- The largest remaining lever is the amount of image work, not kernel speed.
-  Vision is 70 % of the PaddleOCR engine's time. The minimum-size rule
-  upscales small crops (a 124 × 64 px word becomes 612 patches, about 15 times
-  what its own pixels would give), and block crops stay near native 300 dpi,
-  so 12 blocks cost 14,528 patches against 4960 for the whole page. Capping
-  the work or lowering the resolution would cut vision time roughly in
-  proportion, at an unmeasured accuracy cost. That needs an accuracy test
-  before any choice.
+- Batching is the gain that the standard tools lack. For PaddleOCR-VL it is
+  batched decoding of all crops and a packed prefill across crops and pages; for
+  OvisOCR2 it is batched decoding across pages. On one whole page, a single
+  sequence, the PaddleOCR engine is not faster than mlx-vlm or LM Studio
+  (2.08–2.19 s against 1.96 and 2.17 s, `engine/paddle/ARCHITECTURE.md`,
+  section 6), and an OvisOCR2 job of one page is no faster than mlx-vlm.
+- Raw kernels match MLX or trail it: the vision matrix multiplications
+  (GEMMs) run at 9.5–10.5 TFLOP/s (trillions of arithmetic operations a
+  second) against 9.0–10.9 for MLX on the same shapes, and the OvisOCR2
+  encoder is slower, as above.
+- Input resolution is the larger lever. Vision is about 60 % of the
+  PaddleOCR engine's time. The minimum-size rule upscales small crops (a
+  124 × 64 px word becomes 612 patches, about 15 times what its own pixels
+  would give), and block crops stay near native 300 dpi, so 12 blocks cost
+  14,528 patches against 4960 for the whole page. Capping crops at about 200
+  dpi cuts the patches by 61 % on the synthetic set below. For OvisOCR2, an
+  8-page job takes 8.0 s per page at the card resolution and 1.6 s at 1536².
 
-Adopting an engine in place of LM Studio is not done.
+Accuracy evidence so far is synthetic, plus one real page:
+
+- PaddleOCR-VL: 34 synthetic crops (987 words), summed word errors 10 at the
+  current rules, 9 with crops capped at 200 dpi, and 13 at 150 dpi, which
+  lost a group of a masked card number
+  (`engine/paddle/ARCHITECTURE.md`, section 9).
+- OvisOCR2: 6 synthetic pages (1395 words), 12 word errors at 2880², 11 at
+  2048² and 10 at 1536², the lower resolutions keeping a masked card number
+  that the card resolution loses (`engine/ovis/ARCHITECTURE.md`, section 2.4).
+- On the one real test page, PaddleOCR-VL at about 200 dpi changed no word
+  against full resolution, and OvisOCR2 at 2048² gave byte-identical output.
+- Both models tend to print a masked number such as `***-**-NNNN` with a wrong
+  asterisk count in some settings (OvisOCR2 consistently adds one); the digits
+  are right. Vision reads these correctly, which the voting relies on.
+
+Provisional defaults, pending more real pages: PaddleOCR-VL crops capped at
+about 200 dpi, and OvisOCR2 at 2048² max pixels. Neither engine is wired into
+the main program yet; wiring them in place of LM Studio is remaining work. Each
+library call (`read_crops`, `read_pages`) is the entry point for that.
 
 ## PDF output
 
@@ -754,8 +998,14 @@ per method, scan time per side, and final PDF size. Expected default: 300 dpi;
 | Notifications | Success, jam and failure messages |
 
 All three attach to the binary's code signature, so every build is signed
-with the same identity. A LaunchAgent plist starts `scand` at login and keeps
-it running.
+with the same identity. A LaunchAgent plist (label `com.hughescr.scand`,
+written by `scand install-agent`) starts `scand daemon` at login and keeps it
+running. Install a copy of the binary somewhere stable first, not in
+`target/`, because a rebuild would change the program the agent runs. The
+daemon checks that it can write the output directory when it starts, so the
+Desktop prompt comes at start-up, not after the first scan. Notifications are
+posted through `osascript` today, so they appear as coming from Script Editor
+and may need allowing there.
 
 Open questions: how the Local Network prompt is raised and granted for a
 binary started by launchd (it may need an embedded Info.plist with a usage
@@ -775,6 +1025,19 @@ needs `scand` wrapped in a minimal app bundle.
   guardrail and the layout grouping (built); a round-trip test that reads the
   PDF's text layer back with an independent PDF parser and checks lines, words
   and boxes (built).
+- Tiebreaking: candidate building, picture geometry, request planning and
+  limits, answer parsing and the tier flow, with fake tiers (built).
+- The spool (partial sides, the manifest, memory bounds), the blank-side rule
+  (synthetic JPEGs) and the `scand scan` job with a fake scanner, covering
+  complete, partial and failed scans (built).
+- The daemon loop with a virtual clock and scripted discovery, status and job
+  timelines; start-up recovery of a real spool directory; the config file; the
+  plist text (built). The eSCL status client against an in-process TLS server
+  with a generated certificate: first contact pins it, a different certificate
+  is refused before any request byte is sent, and bad replies and timeouts are
+  errors (built). None of this has met the real scanner: the handshake with its
+  real certificate, the literal loaded-feeder status and any real scan are not
+  yet verified on hardware.
 - A manual PDFKit check, `tools/pdf-text-check.swift` (a Swift script), reads
   a PDF back as Preview would: each word's extracted string and selection
   bounds, then the owner's drag from the first to the last word of every line,
@@ -786,6 +1049,11 @@ needs `scand` wrapped in a minimal app bundle.
 - Atomic save and name-collision logic (built, `src/publish.rs`).
 - The trigger state machine (appear, loaded, settle, scan, empty, loaded
   again; jam and Blocked) as a pure function with unit tests (built).
+- A first hardware run, in order: the observe-only daemon (`scand daemon
+  --observe-only --duration 60`) while paper is put in and taken out and the
+  scanner is switched off and on; then one `scand scan` with a recorded
+  transcript, to become the end-to-end fixture; then the daemon in the
+  foreground. Not done yet.
 
 ## Measured so far (test letter, 300 dpi, 2026-12-06)
 
@@ -826,8 +1094,12 @@ first needs them:
 - Scanner JPEG quality for the kept image. q95 is 4.1 MB/side (about 160 MB
   for a 20-sheet duplex document); q10 looks poor. The candidate range is
   q50–75, not yet measured natively; native q10 is not OCR-tested.
-- Blank-side ink threshold, tuned on real blank sides.
-- eSCL `AdfState` values for loaded, jam and open cover on this device.
+- Blank-side ink threshold (default 0.0001 of the pixels), tuned on real
+  blank sides.
+- eSCL `AdfState` values for loaded, jam and open cover on this device. Only
+  `ScannerAdfEmpty` has been seen.
+- Whether the daemon's pinned certificate handshake works against the real
+  scanner, and whether the first real scan behaves as the fake scanner does.
 - Whether the scanner re-announcing itself (for example after a Wi-Fi drop)
   with paper still loaded would start an unwanted scan.
 - The `PARA` token for double-feed detection, and whether to enable it.
@@ -837,17 +1109,19 @@ first needs them:
 - A G4 or JBIG2 encoder (Stage 3).
 - Sign-in of the hosted models from a LaunchAgent (see Language-model
   access).
-- Jam behaviour: a partial PDF marked incomplete, or hold the scanned pages
-  and append the rescanned ones (see Failure rules).
+- Jam behaviour: a partial PDF marked incomplete (the default today), or hold
+  the scanned pages and append the rescanned ones (see Failure rules).
+- Whether a power cycle should clear a jam. After a jam the machine is
+  Blocked, and a scanner that disappears and re-announces with paper still
+  loaded lets it scan again (see State machine).
 - Whether the Start button is visible over the network (see Trigger).
 - Whether the two local readers share blind spots: two readers that misread a
   word in the same way would agree, and a similar wrong text would replace
   Vision's word.
 - The production input resolution for each local model (see Local model
-  engines). The amount of image work is the largest cost, and lower
-  resolution changed one model's answer on one synthetic page.
-- OvisOCR2 printed a masked number (`***-**-NNNN`) with an extra asterisk in
-  some runs and correctly in another. The cause is not known.
+  engines). The provisional defaults (PaddleOCR-VL crops at about 200 dpi,
+  OvisOCR2 at 2048² max pixels) await more real pages.
+- Log rotation: nothing rotates `~/Library/Logs/scand/scand.log`.
 
 ## Prototype
 
@@ -860,7 +1134,7 @@ An earlier TypeScript/Swift prototype is kept outside this repository
 | `probe.ts`: read-only `INFO`/`CAPA`/`RESA`/`STAT` probe (never sends `PARA` or `TRDT`, so it cannot feed paper) | A `scand probe` diagnostic command |
 | `ocr/vision-words.swift`: Vision word boxes and candidates as JSON | The Vision module, `src/vision.rs` (Rust, `objc2`) |
 | `ocr/align.ts` + tests: word-level edit-distance alignment, with similar-word substitution cheaper than delete + insert so "B-l" pairs with "B-1"; line change ratio | Rust aligner, tests ported (`src/correct/align.rs`) |
-| `ocr/pipeline.ts`: columns, windows, blind reads, votes, disputes, guardrail, report | Stage 2 correction: layout blocks replace the columns and windows (`src/layout.rs`), then `src/pipeline.rs` and `src/correct.rs`; tiebreaking of disputes is not built |
+| `ocr/pipeline.ts`: columns, windows, blind reads, votes, disputes, guardrail, report | Stage 2 correction: layout blocks replace the columns and windows (`src/layout.rs`), then `src/pipeline.rs` and `src/correct.rs`; tiebreaking of disputes is `src/tiebreak/` |
 
 The port differs from the prototype in one behaviour of the scan driver: the
 prototype looked for a lowercase `#err` in the `STAT` reply header only, and
