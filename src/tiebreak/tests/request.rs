@@ -16,6 +16,7 @@ fn item(number: usize, page: usize, block: usize, candidates: &[&str]) -> Item {
         block,
         candidates: candidates.iter().map(|c| some(c)).collect(),
         image_bytes: 10,
+        count: false,
     }
 }
 
@@ -397,4 +398,175 @@ fn the_text_never_shows_a_candidate_before_the_list_of_disputes() {
             assert!(after.contains(word), "{level}: {word} in the list");
         }
     }
+}
+
+// ---- count disputes ----------------------------------------------------------------
+
+fn counted(number: usize, candidates: &[&str]) -> Item {
+    Item {
+        count: true,
+        ..item(number, 0, 0, candidates)
+    }
+}
+
+#[test]
+fn count_disputes_are_planned_apart_after_the_digit_disputes() {
+    let items = [
+        counted(1, &["1000", "10000"]),
+        item(2, 0, 0, &["alpha", "alpho"]),
+        item(3, 0, 0, &["B-1", "B-l"]),
+        counted(4, &["...", "...."]),
+        item(5, 0, 0, &["beta", "bota"]),
+    ];
+    assert_eq!(
+        plan(&items, 40, usize::MAX),
+        [vec![1, 4], vec![2], vec![0, 3]]
+    );
+    assert_eq!(plan(&items, 1, usize::MAX).len(), 5);
+}
+
+#[test]
+fn a_count_request_has_the_count_instructions_no_context_and_the_disputed_runs_spelled_out() {
+    let mut gapped = Gapped::default();
+    gapped.pages.push(vec!["Total [[1]] due".to_owned()]);
+    let items = [
+        Item {
+            candidates: vec![
+                some("1000"),
+                some("10000"),
+                some("1O00"),
+                some("$1,000"),
+                None,
+            ],
+            ..counted(1, &[])
+        },
+        counted(2, &["XX-*", "X-**"]),
+    ];
+    let refs: Vec<&Item> = items.iter().collect();
+    for level in [Context::Document, Context::Paragraph, Context::None] {
+        let r = render(&refs, &gapped, level, usize::MAX).expect("fits");
+        assert_eq!(r.system, crate::tiebreak::request::count_instruction());
+        assert_eq!(r.context, Context::None);
+        assert!(!r.text.contains("Total"), "{}", r.text);
+        assert!(!r.text.contains("[["), "{}", r.text);
+        for line in [
+            "A. \"1000\" = \"1\", then 3 times \"0\"",
+            "B. \"10000\" = \"1\", then 4 times \"0\"",
+            // No run of it is disputed: written as it is.
+            "C. \"1O00\"\n",
+            "D. \"$1,000\"\n",
+            "E. nothing: no word is printed here",
+            "A. \"XX-*\" = 2 times \"X\", then \"-\", then 1 times \"*\"",
+            "B. \"X-**\" = 1 times \"X\", then \"-\", then 2 times \"*\"",
+        ] {
+            assert!(r.text.contains(line), "{line}: {}", r.text);
+        }
+    }
+    // The instructions ask for the count before the pick.
+    let system = crate::tiebreak::request::count_instruction();
+    assert!(system.contains("how many times a character repeats"));
+    assert!(system.contains("you included"));
+    assert!(system.contains("character by character"));
+    assert!(system.contains(r#"first "count""#) && system.contains(r#"then "pick""#));
+    assert!(!system.contains("[["), "no page text in the instructions");
+}
+
+#[test]
+fn spelling_out_long_runs_is_linear_and_stops_at_the_size_limit() {
+    use crate::tiebreak::request::take_work;
+    // Two candidates of 8,000 runs each, every run disputed: `abab...` and
+    // `aabbaabb...`.
+    let short = "ab".repeat(4000);
+    let long = "aabb".repeat(4000);
+    let items = [counted(1, &[&short, &long])];
+    let refs: Vec<&Item> = items.iter().collect();
+    let runs = 2 * 8000;
+
+    // Over the limit before anything is worked out.
+    let _ = take_work();
+    assert_eq!(render(&refs, &Gapped::default(), Context::None, 1), None);
+    assert_eq!(take_work(), 0);
+
+    // Unlimited: every run is spelled out, with work linear in the runs
+    // (each candidate's runs found, compared and written once).
+    let whole = render(&refs, &Gapped::default(), Context::None, usize::MAX).expect("fits");
+    let all = take_work();
+    assert!(all <= 4 * runs, "{all} steps for {runs} runs");
+    assert!(
+        whole.text.contains("A. \"abab"), // the candidate as it is
+        "{}",
+        &whole.text[..200]
+    );
+    assert!(
+        whole
+            .text
+            .contains("= 1 times \"a\", then 1 times \"b\", then 1 times \"a\"")
+    );
+    assert!(
+        whole
+            .text
+            .contains("= 2 times \"a\", then 2 times \"b\", then 2 times \"a\"")
+    );
+
+    // A limit that the candidates fit but their runs spelled out do not:
+    // writing stops at the limit, within the first candidate, not at the
+    // end (finding and grouping the runs is 2.5 steps a run, spelling one
+    // out one more).
+    let system = crate::tiebreak::request::count_instruction();
+    let limit = system.len() + 3 * (short.len() + long.len());
+    assert!(whole.bytes() > limit);
+    assert_eq!(
+        render(&refs, &Gapped::default(), Context::None, limit),
+        None
+    );
+    let work = take_work();
+    assert!(
+        work < 3 * runs && work < all,
+        "{work} steps, {all} unlimited"
+    );
+    // Candidates too long for the limit together: nothing is worked out.
+    let limit = system.len() + short.len() + long.len() - 1;
+    assert_eq!(
+        render(&refs, &Gapped::default(), Context::None, limit),
+        None
+    );
+    assert_eq!(take_work(), 0);
+}
+
+#[test]
+fn the_count_instructions_ask_for_a_candidate_that_matches_the_whole_word() {
+    let system = crate::tiebreak::request::count_instruction();
+    // Candidates may differ in other characters than the run.
+    assert!(system.contains("A000, A0000 and B0000"), "{system}");
+    // The pick matches every character and every run, else "?".
+    assert!(
+        system.contains("must match the complete printed word"),
+        "{system}"
+    );
+    assert!(
+        system.contains("identity of every character as well as the length of every run"),
+        "{system}"
+    );
+    assert!(
+        system.contains(
+            "If no candidate matches the whole printed word, character for character and run for \
+run, or the image is ambiguous"
+        ),
+        "{system}"
+    );
+    assert!(system.contains(r#"answer "?""#), "{system}");
+}
+
+#[test]
+fn a_count_request_too_long_even_without_context_is_not_rendered() {
+    let items = [counted(1, &["1000", "10000"])];
+    let refs: Vec<&Item> = items.iter().collect();
+    let size = render(&refs, &Gapped::default(), Context::None, usize::MAX)
+        .unwrap()
+        .bytes();
+    assert!(render(&refs, &Gapped::default(), Context::None, size).is_some());
+    assert_eq!(
+        render(&refs, &Gapped::default(), Context::None, size - 1),
+        None
+    );
 }

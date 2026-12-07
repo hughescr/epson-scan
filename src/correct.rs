@@ -31,8 +31,11 @@
 //!    missing, tagged with the reading's class.
 //! 4. **Decision.** Each Vision word gets a [`Decision`]: keep, replace, or
 //!    dispute. Only class-A votes can make a replacement: exactly one
-//!    distinct different text with two or more class-A votes, and no `Same`
-//!    vote of either class. Reading words that
+//!    distinct different text with two or more class-A votes, two of them
+//!    neither *moved* nor *beside an insertion* (see Decision rules), no
+//!    `Same` vote of either class, and
+//!    no two of the word's texts differing only in a count of repeated
+//!    characters ([`count`]). Reading words that
 //!    no Vision word matches in a class-A alignment are listed in
 //!    [`Outcome::insertions`] and are never placed.
 //!
@@ -131,8 +134,11 @@
 //! - A short reading can pass in Vision's order as class A: the guardrail
 //!   fails a reading only if more than [`Params::min_changed_words`] words
 //!   differ, so two substitutions in a short interleaved reading meet the
-//!   count floor whatever their share, and they vote as class A. This limit
-//!   exists independent of re-ordering.
+//!   count floor whatever their share, and they vote as class A (as can a
+//!   few in a long reading, within the fraction). Two such readings of a
+//!   small table read row by row "agree" on each other's cells; the moved
+//!   rule (Decision rules) keeps those texts from replacing, except where
+//!   Vision misread two or more of the cells involved.
 //!
 //! # Comparison rules
 //!
@@ -174,7 +180,59 @@
 //!   or more readings (the readings are assumed to be independent requests).
 //!   A lone dissenting vote for a third text does not prevent this, nor does
 //!   any class-B vote other than `Same`; two texts each with two or more
-//!   class-A votes is a dispute.
+//!   class-A votes is a dispute. Two or more of the text's votes must also
+//!   be neither moved nor beside an insertion.
+//! - **Moved text**: a class-A reading may take the cells of a small table
+//!   in another order and still pass the guardrail, and two such readings
+//!   then agree on a neighbouring cell's text (Vision `100 / 110 | 120 /
+//!   130` by columns, both readers `100 120 110 130` by rows). A reading's
+//!   different text for Vision word `v` is *moved* ([`WordVote::moved`]) if
+//!   it is, or [differs only in a count](differ_in_count) from, the text of
+//!   another Vision word `u` of the reading's span that this reading does
+//!   not vote `Same` on (taken from `u`'s place), or if a word of this
+//!   reading that is paired with another Vision word as a different text,
+//!   or with none (an insertion), is, or differs only in a count from, `v`'s
+//!   Vision text (`v`'s text displaced). A moved
+//!   vote is a vote like any other in a dispute, but does not count toward
+//!   the two a replacement needs, so the swapped cells above are disputes.
+//!   A fix whose text the reading also reads in that text's own place is
+//!   not moved (Vision `100 / 1O0`, readers `100 100`, replaces). A
+//!   one-word span has no other word to take a text from, but its reading
+//!   is still moved when the reading also has an insertion that is (or
+//!   differs only in a count from) the word's own Vision text. Limits:
+//!   - texts are matched exactly or by a count only, so a cell taken from
+//!     a word Vision misread, whose own text Vision also misread, is not
+//!     seen (`11O0` and `12O0` swapped as `1200` and `1100`);
+//!   - a swap that also moves a word boundary or changes punctuation is
+//!     not seen: Vision `11000 | 12 000` read as `12000 11 000` pairs texts
+//!     that are no Vision word's, and Vision `110.00 | 120.00` read as
+//!     `120,00 110,00` pairs texts that differ from Vision's in more than a
+//!     count;
+//!   - a correct fix is held back where its text is also another word of
+//!     the span that the reading misread or left out: repeated values and
+//!     repeated headers can hold a valid fix back, which then goes to the
+//!     tiebreaker as a dispute.
+//! - **Beside an insertion**: a reader that splits a printed word in two can
+//!   slip a count across the split, and the alignment then pairs one piece
+//!   with Vision's word and leaves the other unpaired (Vision `$1,000`, two
+//!   readers `$1, 0000`: `0000` is paired with `$1,000` and `$1,` is an
+//!   insertion; no count rule sees it, since `0000` and `$1,000` do not
+//!   differ in a count). A class-A different text whose reading word has an
+//!   insertion right before or after it in the reading is *beside an
+//!   insertion* ([`WordVote::beside_insertion`]): like a moved vote, it
+//!   disputes and its text stays a candidate, but it does not count toward
+//!   the two a replacement needs. An insertion elsewhere in the reading (a
+//!   word Vision missed two words away) changes nothing. Limits: a band
+//!   reading that also reads a word past its span has that word as an
+//!   insertion, so a fix of the span's first or last word in that reading
+//!   does not count; and a reader that splits a word without slipping is
+//!   held back the same way.
+//! - **Count dispute**: if any two of Vision's text and the different texts
+//!   voted (of either class) [`differ_in_count`] (`***-**-5336` and
+//!   `***-***-5336`, `1000` and `10000`), the word is a dispute whatever the
+//!   agreement: readers miscount runs of one character, and two can agree on
+//!   the same wrong count. [`Decision::is_count_dispute`] tells such a
+//!   dispute apart; the tiebreaker is asked to count.
 //! - **Dispute**: anything else where a reading differs: one reading differs
 //!   and another agrees, readings differ from each other, only one reading
 //!   votes on the word and it differs, or the only readings that agree on a
@@ -202,7 +260,16 @@
 //! block; no table of it is larger than the end-to-end one, so it cannot be
 //! refused where the alignment in Vision's order was not. Casting its votes
 //! sorts the span's and the reading's words once by text and looks each
-//! substitution up by binary search.
+//! substitution up by binary search. Finding a class-A reading's moved
+//! texts, done only for a reading with a substitution, sorts the span's
+//! words and the reading's different texts once each, by collapsed text,
+//! in buffers reused across readings, summarises each run of equal
+//! collapsed texts once, and looks each different text up by one binary
+//! search in each: `O((s + p) log(s + p))` text comparisons for `s` span
+//! words and `p` substitutions and insertions, however often a text
+//! repeats (a column of equal values included). The same pass marks the
+//! substitutions beside an insertion in time linear in the reading, in two
+//! more reused buffers.
 //!
 //! ```
 //! use scand::correct::{correct, Decision, Params, Reading};
@@ -225,9 +292,11 @@ use std::fmt;
 use std::ops::Range;
 
 mod align;
+pub mod count;
 mod order;
 
 pub use align::{Aligner, Op, char_distance, fits, is_similar, line_change_ratio, tokens};
+pub use count::{differ_in_count, has_count_difference};
 
 /// Tunable parameters.
 #[derive(Debug, Clone, PartialEq)]
@@ -331,6 +400,26 @@ pub struct WordVote {
     pub vote: Vote,
     /// The class of the reading that cast it.
     pub class: Class,
+    /// A *moved* text (module docs, "Decision rules"): a class-A
+    /// [`Vote::Different`] where the reading may have read the words of its
+    /// span in another order (cells of a table read row by row). It is
+    /// moved if its text is, or [differs only in a count](differ_in_count)
+    /// from, the text of another Vision word of the span that this reading
+    /// does not vote `Same` on (*taken* from that word's place), or if a
+    /// word of this reading paired with another Vision word as a different
+    /// text, or an insertion, is, or differs only in a count from, this
+    /// word's Vision text (Vision's word *displaced* to another place). A
+    /// moved vote can dispute but never
+    /// supports a replacement. Always `false` for other votes.
+    pub moved: bool,
+    /// A class-A [`Vote::Different`] whose reading word has an insertion (a
+    /// word of the reading paired with no Vision word) right before or
+    /// after it in the reading: the reader may have split the printed word
+    /// and slipped a count across the split (`$1,000` read as `$1, 0000`,
+    /// the `0000` paired with `$1,000`). Like a moved vote, it can dispute
+    /// but never supports a replacement (module docs, "Decision rules").
+    /// Always `false` for other votes.
+    pub beside_insertion: bool,
 }
 
 /// Who supports a [`Candidate`].
@@ -369,6 +458,22 @@ pub enum Decision {
         /// All candidate texts with their supporters.
         candidates: Vec<Candidate>,
     },
+}
+
+impl Decision {
+    /// Whether this is a *count dispute*: a dispute two of whose candidate
+    /// texts [`differ_in_count`] (Vision's text is the first candidate). The
+    /// readers may have miscounted a run of one character, so the word is
+    /// never replaced automatically ([`count`]).
+    #[must_use]
+    pub fn is_count_dispute(&self) -> bool {
+        match self {
+            Self::Dispute { candidates } => {
+                has_count_difference(candidates.iter().filter_map(|c| c.text.as_deref()))
+            }
+            Self::Keep | Self::Replace { .. } => false,
+        }
+    }
 }
 
 /// A reading word that no Vision word matches. It has no position, so it is
@@ -583,6 +688,7 @@ pub fn correct_with_layout<S: AsRef<str>>(
 
     let mut aligner = Aligner::new();
     let mut work = order::Work::default();
+    let mut moved = Moved::default();
     let mut flat: Vec<(usize, WordVote)> = Vec::new();
     let mut insertions = Vec::new();
     let mut discarded = Vec::new();
@@ -619,7 +725,15 @@ pub fn correct_with_layout<S: AsRef<str>>(
             }
             continue;
         }
+        let first = flat.len();
         cast_in_order(ops, r, reading, &mut flat, &mut insertions, &mut regroups);
+        moved.mark(
+            &vision[r.span.clone()],
+            r.span.start,
+            ops,
+            &r.words,
+            &mut flat[first..],
+        );
     }
 
     // Stable, so each word's votes stay in reading order.
@@ -668,6 +782,8 @@ fn cast_in_order(
                 reading,
                 vote,
                 class: Class::InOrder,
+                moved: false,
+                beside_insertion: false,
             },
         ));
     };
@@ -702,6 +818,165 @@ fn cast_in_order(
         }
         if let Some(last) = last_vision_word(op) {
             previous = Some(base + last);
+        }
+    }
+}
+
+/// Reused buffers for finding a class-A reading's moved texts
+/// ([`WordVote::moved`]) and its substitutions beside an insertion
+/// ([`WordVote::beside_insertion`]).
+#[derive(Default)]
+struct Moved {
+    /// Per word of the span: whether the reading votes `Same` on it (a merge
+    /// or a split included).
+    same: Vec<bool>,
+    /// The span's word indices, sorted by collapsed text
+    /// ([`count::cmp_collapsed`]); empty if the reading has no substitution.
+    order: Vec<usize>,
+    /// Per position of `order` that starts a run of equal collapsed texts:
+    /// how many words of the run the reading does not vote `Same` on (0, 1,
+    /// or 2 for two or more), and the first of them.
+    open: Vec<(u8, usize)>,
+    /// The reading's words that are not read as the same text as a Vision
+    /// word, as (reading word, the span word it is paired with, or
+    /// `usize::MAX` for an insertion), sorted by the reading word's
+    /// collapsed text.
+    placed: Vec<(usize, usize)>,
+    /// Per position of `placed` that starts a run of equal collapsed texts:
+    /// the run's first place, and whether another place in the run differs
+    /// from it.
+    places: Vec<(usize, bool)>,
+    /// Per reading word: whether it is an insertion.
+    inserted: Vec<bool>,
+    /// Per span word: whether the reading word substituted for it has an
+    /// insertion right before or after it ([`WordVote::beside_insertion`]).
+    beside: Vec<bool>,
+    /// The flag computed for each vote, before it is set.
+    flags: Vec<bool>,
+}
+
+impl Moved {
+    /// Set [`WordVote::moved`] and [`WordVote::beside_insertion`] on `votes`,
+    /// the votes just cast by one class-A reading with words `words` over
+    /// the Vision words `span` (starting at word `base`) from its alignment
+    /// `ops`. Sorts the span's words and the
+    /// reading's unmatched words once each, summarises each run of equal
+    /// collapsed texts once, and looks each different text up by one binary
+    /// search in each: `O((s + p) log(s + p))` comparisons of collapsed
+    /// texts for `s` span words and `p` substitutions and insertions,
+    /// however often a text repeats. Allocates nothing once the buffers have
+    /// grown.
+    fn mark<S: AsRef<str>>(
+        &mut self,
+        span: &[S],
+        base: usize,
+        ops: &[Op],
+        words: &[String],
+        votes: &mut [(usize, WordVote)],
+    ) {
+        self.same.clear();
+        self.same.resize(span.len(), false);
+        self.order.clear();
+        self.placed.clear();
+        let mut substituted = false;
+        for op in ops {
+            match op {
+                Op::Same { v, .. } | Op::Split { v, .. } => self.same[*v] = true,
+                Op::Merge { v, .. } => self.same[v.clone()].fill(true),
+                Op::Sub { v, h } => {
+                    substituted = true;
+                    self.placed.push((*h, *v));
+                }
+                Op::InsH { h } => self.placed.push((*h, usize::MAX)),
+                Op::DelV { .. } => {}
+            }
+        }
+        if !substituted {
+            return;
+        }
+        // Beside an insertion: per span word, whether the reading word
+        // substituted for it has an insertion right before or after it.
+        self.inserted.clear();
+        self.inserted.resize(words.len(), false);
+        for &(h, at) in &self.placed {
+            if at == usize::MAX {
+                self.inserted[h] = true;
+            }
+        }
+        self.beside.clear();
+        self.beside.resize(span.len(), false);
+        for &(h, at) in &self.placed {
+            if at != usize::MAX {
+                let before = h.checked_sub(1).is_some_and(|g| self.inserted[g]);
+                let after = self.inserted.get(h + 1).copied().unwrap_or(false);
+                self.beside[at] = before || after;
+            }
+        }
+        self.order.extend(0..span.len());
+        // Unstable: only which words share a collapsed text matters.
+        self.order
+            .sort_unstable_by(|&a, &b| count::cmp_collapsed(span[a].as_ref(), span[b].as_ref()));
+        self.placed
+            .sort_unstable_by(|a, b| count::cmp_collapsed(&words[a.0], &words[b.0]));
+        // Each run of equal collapsed texts, summarised at its start.
+        self.open.clear();
+        self.open.resize(self.order.len(), (0, 0));
+        let mut start = 0;
+        for (i, &u) in self.order.iter().enumerate() {
+            if i > 0
+                && count::cmp_collapsed(span[self.order[start]].as_ref(), span[u].as_ref()).is_ne()
+            {
+                start = i;
+            }
+            if !self.same[u] {
+                let (open, first) = &mut self.open[start];
+                if *open == 0 {
+                    *first = u;
+                }
+                *open = (*open + 1).min(2);
+            }
+        }
+        self.places.clear();
+        self.places.resize(self.placed.len(), (0, false));
+        let mut start = 0;
+        for (i, &(h, at)) in self.placed.iter().enumerate() {
+            if i == 0 || count::cmp_collapsed(&words[self.placed[start].0], &words[h]).is_ne() {
+                start = i;
+                self.places[start] = (at, false);
+            } else if at != self.places[start].0 {
+                self.places[start].1 = true;
+            }
+        }
+        self.flags.clear();
+        for (word, vote) in votes.iter() {
+            let Vote::Different(text) = &vote.vote else {
+                self.flags.push(false);
+                continue;
+            };
+            let v = word - base;
+            // Taken: another word of the span that this reading does not
+            // read in its own place has this text.
+            let key = |u: usize| count::cmp_collapsed(span[u].as_ref(), text);
+            let from = self.order.partition_point(|&u| key(u).is_lt());
+            let taken = self.order.get(from).is_some_and(|&u| key(u).is_eq()) && {
+                let (open, first) = self.open[from];
+                open >= 2 || (open == 1 && first != v)
+            };
+            // Displaced: this reading has Vision's text of this word in
+            // another word's place, or where no Vision word is.
+            let own = span[v].as_ref();
+            let key = |h: usize| count::cmp_collapsed(&words[h], own);
+            let from = self.placed.partition_point(|&(h, _)| key(h).is_lt());
+            let displaced = self.placed.get(from).is_some_and(|&(h, _)| key(h).is_eq()) && {
+                let (first, other) = self.places[from];
+                other || first != v
+            };
+            self.flags.push(taken || displaced);
+        }
+        for ((word, vote), &moved) in votes.iter_mut().zip(&self.flags) {
+            vote.moved = moved;
+            vote.beside_insertion =
+                matches!(vote.vote, Vote::Different(_)) && self.beside[*word - base];
         }
     }
 }
@@ -743,14 +1018,31 @@ fn decide(vision_text: &str, votes: &[WordVote]) -> Decision {
     let reordered_same = votes
         .iter()
         .any(|v| v.class == Class::Reordered && v.vote == Vote::Same);
-    if !reordered_same && let Some(replace) = replacement(votes) {
+    if !reordered_same
+        && !count_dispute(vision_text, votes)
+        && let Some(replace) = replacement(votes)
+    {
         return replace;
     }
     dispute(vision_text, votes)
 }
 
+/// Whether two of Vision's text and the texts the votes give (of either
+/// class) [`differ_in_count`]: the word is then never replaced.
+fn count_dispute(vision_text: &str, votes: &[WordVote]) -> bool {
+    has_count_difference(
+        std::iter::once(vision_text).chain(votes.iter().filter_map(|v| match &v.vote {
+            Vote::Different(text) => Some(text.as_str()),
+            Vote::Same | Vote::Missing => None,
+        })),
+    )
+}
+
 /// The replacement the class-A votes make, if any: none of them is `Same`,
-/// and exactly one different text has two or more of them.
+/// exactly one different text has two or more of them, and two or more of
+/// that text's votes are neither [moved](WordVote::moved) nor [beside an
+/// insertion](WordVote::beside_insertion). The readings named are all of
+/// the text's class-A supporters, flagged or not.
 fn replacement(votes: &[WordVote]) -> Option<Decision> {
     let in_order = || votes.iter().filter(|v| v.class == Class::InOrder);
     if in_order().any(|v| v.vote == Vote::Same) {
@@ -763,6 +1055,16 @@ fn replacement(votes: &[WordVote]) -> Option<Decision> {
     let (Some(winner), None) = (agreed.next(), agreed.next()) else {
         return None;
     };
+    let unmoved = in_order()
+        .filter(|v| {
+            !v.moved
+                && !v.beside_insertion
+                && matches!(&v.vote, Vote::Different(t) if Some(t) == winner.text.as_ref())
+        })
+        .count();
+    if unmoved < 2 {
+        return None;
+    }
     Some(Decision::Replace {
         text: winner.text.clone().unwrap_or_default(),
         readings: winner

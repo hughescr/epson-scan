@@ -12,9 +12,31 @@
 //!   reference's, with the same text and readers;
 //! - a word the reference disputes is never kept or replaced by the new code
 //!   (a re-ordered reading only adds votes);
+//! - a replacement applied has two class-A supporters whose votes are
+//!   neither moved nor beside an insertion, and a replacement of the
+//!   reference that is a dispute here was stopped by a class-B `Same` vote
+//!   or by too few such supporters, nothing else (the tally counts those
+//!   the moved rule stopped and those the insertion rule stopped, right and
+//!   wrong against the print);
+//! - a word two of whose texts (Vision's and the votes') differ only in a
+//!   count of repeated characters is a count dispute, and every other word
+//!   is not (the generator makes words with runs of one character and count
+//!   slips, and the tally counts the replacements `main` makes that this
+//!   turns into count disputes, right and wrong against the print);
 //! - class A is `main`: the same readings survive in Vision's order with the
 //!   same votes, insertions and regroups, and every reading `main` discards
-//!   is discarded or kept as class B, with `main`'s counts.
+//!   is discarded or kept as class B, with `main`'s counts;
+//! - never more replacements whose text is not the print's than `main`.
+//!
+//! A tenth of the generated cases are *swap families*: small tables (one to
+//! three rows and columns of similar numbers) that Vision lists by column,
+//! read without slips row by row, in Vision's order with three cells
+//! rotated, or with two cells swapped; Vision's misreads there are
+//! look-alike letters that no reader makes. The tally counts the
+//! replacements `main` makes that moved texts turn into disputes, right and
+//! wrong against the print. A test of its own runs swap families only and
+//! asserts no wrong replacement at all where Vision misread at most one
+//! word of the page.
 //!
 //! [`correct_with_layout`]: crate::correct::correct_with_layout
 //! [`decide_word`]: crate::pipeline::decide_word
@@ -24,7 +46,7 @@ use std::ops::Range;
 
 use super::Rng;
 use super::reference as main_ref;
-use crate::correct::{self, Class, Decision, Outcome, Params, Reading, Vote};
+use crate::correct::{self, Class, Decision, Outcome, Params, Reading, Vote, WordVote};
 use crate::pipeline::{Applied, decide_word};
 
 // ---- pages ---------------------------------------------------------------------
@@ -35,6 +57,8 @@ pub(super) struct Page {
     pub(super) words: Vec<String>,
     pub(super) lines: Vec<Range<usize>>,
     pub(super) blocks: Vec<Range<usize>>,
+    /// The printed word of each Vision word, where known (empty: unknown).
+    pub(super) truth: Vec<Option<String>>,
 }
 
 impl Page {
@@ -91,6 +115,8 @@ pub(super) enum Fate {
     Held(String),
     Dissimilar(String),
     Dispute,
+    /// A dispute on a count of repeated characters (the reference has none).
+    CountDispute,
 }
 
 impl Fate {
@@ -111,6 +137,7 @@ impl Fate {
             Applied::Held(t) => Self::Held(t.clone()),
             Applied::Dissimilar(t) => Self::Dissimilar(t.clone()),
             Applied::Dispute => Self::Dispute,
+            Applied::CountDispute => Self::CountDispute,
         }
     }
 
@@ -129,6 +156,7 @@ impl Fate {
             Self::Held(t) => format!("Held {t}"),
             Self::Dissimilar(t) => format!("Dissimilar {t}"),
             Self::Dispute => "Dispute".into(),
+            Self::CountDispute => "CountDispute".into(),
         }
     }
 }
@@ -158,6 +186,33 @@ pub(super) struct Tally {
     pub(super) dispute_to_keep: usize,
     pub(super) dispute_to_replace: usize,
     pub(super) held_by_both: usize,
+    /// Count disputes, and of them the words `main` replaced (applied),
+    /// held back (digit rule or dissimilar), disputed or kept.
+    pub(super) count_disputes: usize,
+    pub(super) replace_to_count: usize,
+    pub(super) held_to_count: usize,
+    pub(super) dispute_to_count: usize,
+    pub(super) keep_to_count: usize,
+    /// Of the replacements `main` applied that are now count disputes, those
+    /// whose text was wrong (the print says otherwise) and right.
+    pub(super) count_stopped_wrong: usize,
+    pub(super) count_stopped_right: usize,
+    /// Of the replacements `main` applied that are now disputes because a
+    /// supporter's text is moved (and not because a class-B reading votes
+    /// `Same`, which stops a replacement first), those whose text was wrong
+    /// and right.
+    pub(super) moved_stopped_wrong: usize,
+    pub(super) moved_stopped_right: usize,
+    /// Of the replacements `main` applied that are now disputes because a
+    /// supporter's vote is beside an insertion (and neither a class-B
+    /// `Same` vote nor the moved rule stops them), those whose text was
+    /// wrong and right: the cost and the gain of that rule.
+    pub(super) beside_stopped_wrong: usize,
+    pub(super) beside_stopped_right: usize,
+    /// Replacements applied whose text is not the print's, by `main` and now
+    /// (only where the generator knows the print's word).
+    pub(super) harmful_main: usize,
+    pub(super) harmful_now: usize,
     /// Cases with 6 or more readings.
     pub(super) wide_sets: usize,
     /// Readings made only of markers.
@@ -297,6 +352,46 @@ pub(super) fn compare(page: &Page, readings: &[Reading], context: &dyn Fn() -> S
                 "word {w} {vision:?}: final text differs from main's"
             ));
         }
+        // A replacement applied has two supporters whose votes are neither
+        // moved nor beside an insertion; a replacement of `main` that is a
+        // dispute here was stopped by a class-B `Same` vote or by too few
+        // such supporters, and by nothing else.
+        if let Fate::Replace(t) = &new
+            && supporters(votes, t, flagged) < 2
+        {
+            fail(format!(
+                "word {w} {vision:?}: replaced by {t:?} without two unflagged supporters: {votes:?}"
+            ));
+        }
+        if let (Fate::Replace(t), Fate::Dispute) = (&old, &new)
+            && !reordered_same(votes)
+            && supporters(votes, t, flagged) >= 2
+        {
+            fail(format!(
+                "word {w} {vision:?}: main's replacement by {t:?} disputed for no reason: {votes:?}"
+            ));
+        }
+        if votes.iter().any(|v| {
+            v.beside_insertion
+                && (v.class != Class::InOrder || !matches!(v.vote, Vote::Different(_)))
+        }) {
+            fail(format!(
+                "word {w}: beside an insertion on a vote that is no class-A different text: {votes:?}"
+            ));
+        }
+        // A count difference among the word's texts is always a count
+        // dispute, whatever the agreement.
+        let read = votes.iter().filter_map(|v| match &v.vote {
+            Vote::Different(t) => Some(t.as_str()),
+            _ => None,
+        });
+        let counted = correct::has_count_difference(std::iter::once(vision.as_str()).chain(read));
+        if counted != (new == Fate::CountDispute) {
+            fail(format!(
+                "word {w} {vision:?}: count difference {counted}, now {}; votes {votes:?}",
+                new.short()
+            ));
+        }
         ref_fates.push(old);
         new_fates.push(new);
     }
@@ -305,6 +400,49 @@ pub(super) fn compare(page: &Page, readings: &[Reading], context: &dyn Fn() -> S
         current: new_fates,
         outcome,
     }
+}
+
+/// Whether a class-B reading votes `Same`: that stops a replacement before
+/// any other rule.
+fn reordered_same(votes: &[WordVote]) -> bool {
+    votes
+        .iter()
+        .any(|v| v.class == Class::Reordered && v.vote == Vote::Same)
+}
+
+/// The class-A votes for `text` that `excluded` does not set aside.
+fn supporters(votes: &[WordVote], text: &str, excluded: impl Fn(&WordVote) -> bool) -> usize {
+    votes
+        .iter()
+        .filter(|v| {
+            v.class == Class::InOrder
+                && !excluded(v)
+                && matches!(&v.vote, Vote::Different(t) if t == text)
+        })
+        .count()
+}
+
+/// Neither moved nor beside an insertion: a vote that supports a
+/// replacement.
+fn flagged(v: &WordVote) -> bool {
+    v.moved || v.beside_insertion
+}
+
+/// Whether the moved rule is what stops `main`'s replacement by `text` of
+/// a word with `votes`: no class-B reading votes `Same` (which would stop
+/// it first), and fewer than two of the text's class-A votes are not moved.
+fn stopped_by_moved(votes: &[WordVote], text: &str) -> bool {
+    !reordered_same(votes) && supporters(votes, text, |v| v.moved) < 2
+}
+
+/// Whether the rule against a substitution beside an insertion is what
+/// stops `main`'s replacement by `text`: neither a class-B `Same` vote nor
+/// the moved rule stops it, and fewer than two of the text's class-A votes
+/// are neither moved nor beside an insertion.
+fn stopped_beside_insertion(votes: &[WordVote], text: &str) -> bool {
+    !reordered_same(votes)
+        && supporters(votes, text, |v| v.moved) >= 2
+        && supporters(votes, text, flagged) < 2
 }
 
 fn to_ref_vote(v: &Vote) -> main_ref::Vote {
@@ -316,6 +454,44 @@ fn to_ref_vote(v: &Vote) -> main_ref::Vote {
 }
 
 impl Tally {
+    /// Count what `c` did against the print's words, `truth[w]` for Vision
+    /// word `w` where known.
+    fn add_truth(&mut self, page: &Page, c: &Compared) {
+        for (w, vision) in page.words.iter().enumerate() {
+            let Some(Some(truth)) = page.truth.get(w) else {
+                continue;
+            };
+            let wrong = |f: &Fate| matches!(f, Fate::Replace(t) if t != truth);
+            self.harmful_main += usize::from(wrong(&c.reference[w]));
+            self.harmful_now += usize::from(wrong(&c.current[w]));
+            if let (Fate::Replace(t), Fate::CountDispute) = (&c.reference[w], &c.current[w]) {
+                if t == truth && vision != truth {
+                    self.count_stopped_right += 1;
+                } else if t != truth {
+                    self.count_stopped_wrong += 1;
+                }
+            }
+            if let (Fate::Replace(t), Fate::Dispute) = (&c.reference[w], &c.current[w])
+                && stopped_by_moved(c.outcome.votes_for(w), t)
+            {
+                if t == truth && vision != truth {
+                    self.moved_stopped_right += 1;
+                } else if t != truth {
+                    self.moved_stopped_wrong += 1;
+                }
+            }
+            if let (Fate::Replace(t), Fate::Dispute) = (&c.reference[w], &c.current[w])
+                && stopped_beside_insertion(c.outcome.votes_for(w), t)
+            {
+                if t == truth && vision != truth {
+                    self.beside_stopped_right += 1;
+                } else if t != truth {
+                    self.beside_stopped_wrong += 1;
+                }
+            }
+        }
+    }
+
     fn add(&mut self, readings: usize, c: &Compared) {
         self.cases += 1;
         self.readings += readings;
@@ -337,6 +513,15 @@ impl Tally {
                 (Fate::Dispute, Fate::Replace(_)) => self.dispute_to_replace += 1,
                 (Fate::Held(_) | Fate::Dissimilar(_), Fate::Held(_) | Fate::Dissimilar(_)) => {
                     self.held_by_both += 1;
+                }
+                (old, Fate::CountDispute) => {
+                    self.count_disputes += 1;
+                    match old {
+                        Fate::Replace(_) => self.replace_to_count += 1,
+                        Fate::Held(_) | Fate::Dissimilar(_) => self.held_to_count += 1,
+                        Fate::Dispute | Fate::CountDispute => self.dispute_to_count += 1,
+                        Fate::Keep => self.keep_to_count += 1,
+                    }
                 }
                 _ => {}
             }
@@ -404,10 +589,35 @@ fn number(rng: &mut Rng, digits: &[u8]) -> String {
     s
 }
 
+/// A word with runs of one repeated character: a masked number, a run of
+/// dots, dashes or underscores, or a number with repeated digits.
+fn repeated(rng: &mut Rng, digits: &[u8]) -> String {
+    let run = |rng: &mut Rng, c: char| -> String {
+        let n = 2 + rng.below(4);
+        std::iter::repeat_n(c, n).collect()
+    };
+    let tail =
+        |rng: &mut Rng| -> String { (0..4).map(|_| char::from(*rng.pick(digits))).collect() };
+    match rng.below(6) {
+        0 => format!("{}-{}-{}", run(rng, '*'), run(rng, '*'), tail(rng)),
+        1 => format!("{}{}", run(rng, 'X'), tail(rng)),
+        2 => {
+            let c = *rng.pick(&['.', '-', '_']);
+            run(rng, c)
+        }
+        3 => format!("1{}", run(rng, '0')),
+        4 => format!("${}{}", char::from(*rng.pick(digits)), run(rng, '0')),
+        _ => format!("A{}a", run(rng, 'a')),
+    }
+}
+
 /// A word or a number for a cell.
 fn cell(rng: &mut Rng, digits: &[u8], pool: &[String]) -> Vec<String> {
     if !pool.is_empty() && rng.chance(35) {
         return vec![rng.pick(pool).clone()];
+    }
+    if rng.chance(10) {
+        return vec![repeated(rng, digits)];
     }
     if rng.chance(75) {
         vec![number(rng, digits)]
@@ -503,9 +713,29 @@ fn print(rng: &mut Rng) -> Print {
     }
 }
 
-/// A misread of `word`: one digit for another of the page's digits, or a
-/// look-alike letter.
+/// A misread of `word`: a run of one repeated character a character longer
+/// or shorter (a count slip), one digit for another of the page's digits, or
+/// a look-alike letter.
 fn misread(rng: &mut Rng, word: &str, digits: &[u8]) -> String {
+    let runs: Vec<(usize, char, usize)> = {
+        let mut at = 0;
+        correct::count::runs(word)
+            .map(|(c, n)| {
+                let start = at;
+                at += c.len_utf8() * n;
+                (start, c, n)
+            })
+            .filter(|&(_, _, n)| n >= 2)
+            .collect()
+    };
+    if !runs.is_empty() && rng.chance(50) {
+        let (start, c, n) = *rng.pick(&runs);
+        let mut out = word[..start].to_owned();
+        let slipped = if rng.chance(50) { n + 1 } else { n - 1 };
+        out.extend(std::iter::repeat_n(c, slipped));
+        out.push_str(&word[start + c.len_utf8() * n..]);
+        return out;
+    }
     let positions: Vec<usize> = word
         .char_indices()
         .filter(|(_, c)| c.is_ascii_digit())
@@ -546,12 +776,15 @@ fn vision_of(rng: &mut Rng, p: &Print, error_percent: usize) -> Page {
             for w in &p.units[u] {
                 if rng.chance(error_percent) {
                     page.words.push(misread(rng, w, &p.digits));
+                    page.truth.push(Some(w.clone()));
                 } else if w.contains(',') && rng.chance(5) {
                     let (a, b) = w.split_at(w.find(',').unwrap_or(0) + 1);
                     page.words.push(a.to_owned());
                     page.words.push(b.to_owned());
+                    page.truth.extend([None, None]);
                 } else {
                     page.words.push(w.clone());
+                    page.truth.push(Some(w.clone()));
                 }
             }
             page.lines.push(start..page.words.len());
@@ -756,6 +989,181 @@ fn corrupted(rng: &mut Rng, print: &Print, other: &Print) -> Vec<String> {
     }
 }
 
+// ---- swap families --------------------------------------------------------------
+
+/// A small table read in another order: one to three rows and columns (two
+/// cells at least) of similar numbers (`100`, `110`, `101`, ...; a value may
+/// repeat), with an optional heading and footer. Vision has one block per
+/// column; the print is read row by row.
+fn table(rng: &mut Rng) -> (Print, Vec<usize>) {
+    let (rows, cols) = loop {
+        let (r, c) = (1 + rng.below(3), 1 + rng.below(3));
+        if r * c >= 2 {
+            break (r, c);
+        }
+    };
+    let mut units: Vec<Vec<String>> = Vec::new();
+    let mut blocks: Vec<Vec<usize>> = Vec::new();
+    let mut reading_order = Vec::new();
+    if rng.chance(50) {
+        units.push(vec!["Annual".to_owned(), "Summary".to_owned()]);
+        blocks.push(vec![0]);
+        reading_order.push(0);
+    }
+    let first = units.len();
+    for _ in 0..cols {
+        let mut column = Vec::new();
+        for _ in 0..rows {
+            let value = format!(
+                "1{}{}",
+                char::from(b'0' + u8::try_from(rng.below(4)).unwrap_or(0)),
+                if rng.chance(70) { '0' } else { '1' }
+            );
+            units.push(vec![value]);
+            column.push(units.len() - 1);
+        }
+        blocks.push(column);
+    }
+    for r in 0..rows {
+        reading_order.extend((0..cols).map(|c| first + c * rows + r));
+    }
+    if rng.chance(50) {
+        units.push(FOOTER.iter().map(|w| (*w).to_owned()).collect());
+        blocks.push(vec![units.len() - 1]);
+        reading_order.push(units.len() - 1);
+    }
+    let cells = (first..first + rows * cols).collect();
+    (
+        Print {
+            units,
+            blocks,
+            reading_order,
+            digits: b"0123".to_vec(),
+        },
+        cells,
+    )
+}
+
+/// Vision's page for a table print, with look-alike misreads only (`O` for
+/// `0`, `l` for `1`), which the readers of the swap families never make.
+fn table_vision(rng: &mut Rng, p: &Print) -> Page {
+    let mut page = Page::default();
+    for block in &p.blocks {
+        let first = page.lines.len();
+        for &u in block {
+            let start = page.words.len();
+            for w in &p.units[u] {
+                let seen = if rng.chance(20) {
+                    let (from, to) = if rng.chance(50) {
+                        ('0', "O")
+                    } else {
+                        ('1', "l")
+                    };
+                    w.replacen(from, to, 1)
+                } else {
+                    w.clone()
+                };
+                page.words.push(seen);
+                page.truth.push(Some(w.clone()));
+            }
+            page.lines.push(start..page.words.len());
+        }
+        page.blocks.push(first..page.lines.len());
+    }
+    page
+}
+
+/// Two to four page readings of a table print without slips, each in one
+/// order: row by row, Vision's order, Vision's order with three cells
+/// rotated, or with two cells swapped.
+fn table_readings(rng: &mut Rng, p: &Print, cells: &[usize]) -> Vec<(Scope, String)> {
+    let vision_order: Vec<usize> = p.blocks.iter().flatten().copied().collect();
+    let position = |order: &[usize], unit: usize| order.iter().position(|&u| u == unit);
+    (0..2 + rng.below(3))
+        .map(|_| {
+            let kind = rng.below(10);
+            let mut order = if kind < 4 {
+                p.reading_order.clone()
+            } else {
+                vision_order.clone()
+            };
+            if (6..=7).contains(&kind) && cells.len() >= 3 {
+                // Three cells rotated.
+                let mut picked = cells.to_vec();
+                shuffle(rng, &mut picked);
+                let at: Vec<usize> = picked[..3]
+                    .iter()
+                    .filter_map(|&u| position(&order, u))
+                    .collect();
+                if let [a, b, c] = at[..] {
+                    let (x, y, z) = (order[a], order[b], order[c]);
+                    (order[a], order[b], order[c]) = (y, z, x);
+                }
+            } else if kind >= 8 {
+                // Two cells swapped.
+                let a = position(&order, *rng.pick(cells));
+                let b = position(&order, *rng.pick(cells));
+                if let (Some(a), Some(b)) = (a, b) {
+                    order.swap(a, b);
+                }
+            }
+            let words: Vec<String> = order
+                .iter()
+                .flat_map(|&u| p.units[u].iter().cloned())
+                .collect();
+            (Scope::Page, flow(rng, &words))
+        })
+        .collect()
+}
+
+/// One swap-family case through [`compare`], tallied in `tally`, or in
+/// `misread` if given and Vision misread two or more words of the page.
+fn table_case(
+    rng: &mut Rng,
+    tally: &mut Tally,
+    misread: Option<&mut Tally>,
+    case: usize,
+    seed: u64,
+) {
+    let (p, cells) = table(rng);
+    let page = table_vision(rng, &p);
+    let set = table_readings(rng, &p, &cells);
+    let readings: Vec<Reading> = set
+        .iter()
+        .enumerate()
+        .map(|(i, (scope, text))| reading(&page, &format!("r{i}"), *scope, text))
+        .collect();
+    let context = || describe(case, seed, &page, &set);
+    let compared = compare(&page, &readings, &context);
+    let errors = page
+        .words
+        .iter()
+        .zip(&page.truth)
+        .filter(|(w, t)| t.as_ref() != Some(*w))
+        .count();
+    let tally = match misread {
+        Some(misread) if errors >= 2 => misread,
+        _ => tally,
+    };
+    tally.add(readings.len(), &compared);
+    tally.add_truth(&page, &compared);
+}
+
+/// A case's page and readings, for a failure message.
+fn describe(case: usize, seed: u64, page: &Page, set: &[(Scope, String)]) -> String {
+    let mut s = format!("case {case} (seed {seed:#x})\nvision:");
+    for b in &page.blocks {
+        s.push_str("\n  |");
+        for l in b.clone() {
+            let _ = write!(s, " {} /", page.words[page.lines[l].clone()].join(" "));
+        }
+    }
+    for (i, (scope, text)) in set.iter().enumerate() {
+        let _ = write!(s, "\nr{i} {scope:?}: {}", text.replace('\n', " "));
+    }
+    s
+}
+
 /// Cases the committed test runs; `CORRECT_DIFF_CASES` overrides it (the
 /// full run is at least 200,000).
 const DEFAULT_CASES: usize = 4000;
@@ -799,6 +1207,11 @@ fn the_current_code_replaces_a_subset_of_mains_replacements() {
     let mut rng = Rng(seed);
     let mut tally = Tally::default();
     for case in 0..cases {
+        // A tenth of the cases are swap families.
+        if rng.chance(10) {
+            table_case(&mut rng, &mut tally, None, case, seed);
+            continue;
+        }
         let p = print(&mut rng);
         let other = print(&mut rng);
         let error_percent = [0, 5, 15][rng.below(3)];
@@ -809,21 +1222,10 @@ fn the_current_code_replaces_a_subset_of_mains_replacements() {
             .enumerate()
             .map(|(i, (scope, text))| reading(&page, &format!("r{i}"), *scope, text))
             .collect();
-        let context = || {
-            let mut s = format!("case {case} (seed {seed:#x})\nvision:");
-            for b in &page.blocks {
-                s.push_str("\n  |");
-                for l in b.clone() {
-                    let _ = write!(s, " {} /", page.words[page.lines[l].clone()].join(" "));
-                }
-            }
-            for (i, (scope, text)) in set.iter().enumerate() {
-                let _ = write!(s, "\nr{i} {scope:?}: {}", text.replace('\n', " "));
-            }
-            s
-        };
+        let context = || describe(case, seed, &page, &set);
         let compared = compare(&page, &readings, &context);
         tally.add(readings.len(), &compared);
+        tally.add_truth(&page, &compared);
         tally.wide_sets += usize::from(set.len() >= 6);
         tally.marker_only += set.iter().filter(|(_, t)| only_markers(t)).count();
         tally.marker_in_split += set.iter().filter(|(_, t)| marker_in_split(t)).count();
@@ -844,5 +1246,53 @@ fn the_current_code_replaces_a_subset_of_mains_replacements() {
         assert!(tally.keep_to_dispute > 0, "{tally:?}");
         assert!(tally.wide_sets > 0 && tally.marker_only > 0, "{tally:?}");
         assert!(tally.marker_in_split > 0, "{tally:?}");
+        // Count slips reached replacements `main` makes, right and wrong.
+        assert!(
+            tally.replace_to_count > 0 && tally.dispute_to_count > 0,
+            "{tally:?}"
+        );
+        assert!(
+            tally.count_stopped_wrong > 0 && tally.count_stopped_right > 0,
+            "{tally:?}"
+        );
+        // Moved texts stopped wrong replacements `main` makes.
+        assert!(tally.moved_stopped_wrong > 0, "{tally:?}");
     }
+    // Never more wrong replacements than `main`: they are a subset of its.
+    assert!(tally.harmful_now <= tally.harmful_main, "{tally:?}");
+}
+
+#[test]
+fn small_tables_read_in_another_order_never_replace_a_word_wrongly() {
+    let cases = std::env::var("CORRECT_DIFF_CASES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(DEFAULT_CASES);
+    let seed = DEFAULT_SEED ^ 0x5A5A;
+    let mut rng = Rng(seed);
+    let (mut tally, mut misread) = (Tally::default(), Tally::default());
+    for case in 0..cases {
+        table_case(&mut rng, &mut tally, Some(&mut misread), case, seed);
+    }
+    eprintln!("swap families, Vision misread at most one word (seed {seed:#x}): {tally:?}");
+    eprintln!("swap families, Vision misread two or more: {misread:?}");
+    for t in [&tally, &misread] {
+        assert_eq!(t.dispute_to_keep, 0, "{t:?}");
+        assert_eq!(t.dispute_to_replace, 0, "{t:?}");
+        assert!(t.harmful_now <= t.harmful_main, "{t:?}");
+    }
+    if cases >= MEANINGFUL_CASES {
+        // `main` replaces wrongly here; fixes of Vision's misreads remain.
+        assert!(
+            tally.harmful_main > 0 && misread.harmful_main > 0,
+            "{tally:?}"
+        );
+        assert!(tally.replaced_by_both > 0, "{tally:?}");
+    }
+    // A moved text matches a Vision word's text exactly or by a count. With
+    // at most one misread word, a swap or rotation always leaves one: no
+    // wrong replacement. With two or more, the moved text can be a word
+    // Vision misread, which matches nothing (a limit, in the module docs of
+    // `correct`).
+    assert_eq!(tally.harmful_now, 0, "{tally:?}");
 }

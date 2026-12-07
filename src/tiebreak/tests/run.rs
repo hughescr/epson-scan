@@ -10,7 +10,7 @@ use super::fixture::{page, prepared, text_line};
 use crate::correct::Params;
 use crate::imageio::{Mark, PixelRect};
 use crate::pipeline::crop::{Cutter, ScaledRect};
-use crate::pipeline::{self, PreparedPage};
+use crate::pipeline::{self, Alternative, PreparedPage};
 use crate::reader::{MultiRequest, ReadError, Reader};
 use crate::tiebreak::{Context, Fate, NotSent, Options, Report, run};
 
@@ -933,8 +933,10 @@ fn many_disputes() -> PreparedPage {
         })
         .collect();
     let outcomes = [
-        super::fixture::reading("r1", &with("x")),
-        super::fixture::reading("r2", &with("y")),
+        // Upper case, so no reading doubles the word's last letter (that
+        // would be a count dispute, asked apart).
+        super::fixture::reading("r1", &with("X")),
+        super::fixture::reading("r2", &with("Y")),
     ];
     pipeline::prepare_page(&vision, &infos, &outcomes, &options)
 }
@@ -1491,4 +1493,312 @@ fn a_request_over_the_text_limit_falls_back_for_that_request_and_is_counted() {
     let stats = &pages[0].summary.tiebreak[0];
     assert_eq!(stats.not_sent_why.get(&NotSent::TextTooLarge), Some(&2));
     assert_eq!(texts(&pages[0])[0], "alpha beta gamma delta");
+}
+
+// ---- count disputes ----------------------------------------------------------------
+
+/// A count dispute (the masked number, number 1: both readers count three
+/// stars where Vision has two) and a plain one (Roma, number 2).
+fn count_doc() -> PreparedPage {
+    let vision = page(vec![text_line(
+        "SSN ***-**-5336 and Roma office",
+        100.0,
+        100.0,
+    )]);
+    prepared(
+        &vision,
+        &[
+            "SSN ***-***-5336 and Rome office",
+            "SSN ***-***-5336 and Romo office",
+        ],
+    )
+}
+
+fn is_count_request(seen: &Seen) -> bool {
+    seen.system == crate::tiebreak::request::count_instruction()
+}
+
+#[test]
+fn a_count_dispute_is_asked_apart_with_the_count_instructions_and_its_pick_is_applied() {
+    let fake = Fake::new("tier-1", |s| {
+        Ok(if is_count_request(s) {
+            r#"{"1": {"count": "3 stars, a dash, 3 stars, a dash, 5336", "pick": "B"}}"#.to_owned()
+        } else {
+            answer_all(s, "A")
+        })
+    });
+    let mut pages = [count_doc()];
+    let summary = &pages[0].summary;
+    assert_eq!(summary.replaced, []);
+    assert_eq!(summary.disputed.len(), 2);
+    assert!(summary.disputed[0].count && !summary.disputed[1].count);
+    let cutter = FakeCutter::default();
+    let report = run(
+        &mut pages,
+        &page_images(1),
+        &tiers(&[&fake]),
+        &cutter,
+        &Options::default(),
+    );
+    assert_eq!(texts(&pages[0]), ["SSN ***-***-5336 and Roma office"]);
+
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 2, "one request per kind");
+    let (count, plain) = (&requests[0], &requests[1]);
+    assert!(is_count_request(count), "{}", count.system);
+    assert!(!is_count_request(plain));
+    assert_eq!(numbers(&count.text), [1]);
+    assert_eq!(numbers(&plain.text), [2]);
+    // The count request: no document text, each candidate's runs written
+    // out after it.
+    for leaked in ["DOCUMENT TEXT", "PARAGRAPH", "[[", "SSN", "office"] {
+        assert!(!count.text.contains(leaked), "{leaked}: {}", count.text);
+    }
+    // Only the run the candidates disagree about is spelled out.
+    assert!(
+        count
+            .text
+            .contains("A. \"***-**-5336\" = \"***-\", then 2 times \"*\", then \"-5336\""),
+        "{}",
+        count.text
+    );
+    assert!(
+        count
+            .text
+            .contains("B. \"***-***-5336\" = \"***-\", then 3 times \"*\", then \"-5336\""),
+        "{}",
+        count.text
+    );
+    assert!(plain.text.contains("DOCUMENT TEXT"), "{}", plain.text);
+    let kinds: Vec<(bool, bool, Context)> = report
+        .requests
+        .iter()
+        .map(|r| (r.count, r.digit, r.context))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            (false, false, Context::Document),
+            (true, false, Context::None)
+        ]
+    );
+    assert!(report.requests[1].to_string().contains("(count rule)"));
+
+    // The count dispute's picture is the word with a little of the line,
+    // enlarged more than the line picture of the other dispute.
+    let jobs = cutter.jobs.lock().unwrap().clone();
+    let scales: Vec<(u32, u32)> = jobs
+        .iter()
+        .flatten()
+        .map(|j| (j.rect.width, j.scale))
+        .collect();
+    assert_eq!(scales.len(), 2, "{jobs:?}");
+    let (line, word) = (scales[0].max(scales[1]), scales[0].min(scales[1]));
+    assert_eq!(line.1, 2, "40 px text to 48 px");
+    assert_eq!(word.1, 3, "40 px text to 96 px");
+    assert!(word.0 < line.0, "{scales:?}");
+
+    let stats = &pages[0].summary.tiebreak[0];
+    assert_eq!((stats.sent, stats.count_sent, stats.to_other), (2, 1, 1));
+    assert!(
+        stats.to_string().contains("2 sent (1 on a count)"),
+        "{stats}"
+    );
+}
+
+#[test]
+fn a_count_answer_outside_the_candidates_or_in_the_plain_format_keeps_vision_s_word() {
+    for reply in [
+        // A letter past the last candidate.
+        r#"{"1": {"count": "4 stars", "pick": "C"}}"#,
+        // The plain format.
+        r#"{"1": "B"}"#,
+        // The members in the other order.
+        r#"{"1": {"pick": "B", "count": "3 stars"}}"#,
+        // No count.
+        r#"{"1": {"count": " ", "pick": "B"}}"#,
+        r#"{"1": {"pick": "B"}}"#,
+    ] {
+        let fake = Fake::new("tier-1", move |s| {
+            Ok(if is_count_request(s) {
+                reply.to_owned()
+            } else {
+                answer_all(s, "A")
+            })
+        });
+        let mut pages = [count_doc()];
+        let _ = go(&mut pages, &[&fake], &Options::default());
+        assert_eq!(
+            texts(&pages[0]),
+            ["SSN ***-**-5336 and Roma office"],
+            "{reply}"
+        );
+        let stats = &pages[0].summary.tiebreak[0];
+        assert_eq!((stats.invalid, stats.to_vision), (1, 1), "{reply}");
+    }
+}
+
+#[test]
+fn a_count_that_is_blank_or_not_text_once_decoded_keeps_vision_s_word() {
+    let vision = page(vec![text_line("Account A000 END", 100.0, 100.0)]);
+    // `BS` is a backslash: the count is written with JSON escapes.
+    for count in [r"BSnBSt ", r"BSuD800", r"3 BSuDC00"] {
+        let reply = format!(r#"{{"1":{{"count":"{count}","pick":"B"}}}}"#).replace("BS", r"\");
+        let fake = Fake::new("tier-1", move |s| {
+            Ok(if is_count_request(s) {
+                reply.clone()
+            } else {
+                answer_all(s, "A")
+            })
+        });
+        let mut pages = [prepared(
+            &vision,
+            &["Account A0000 END", "Account B0000 END"],
+        )];
+        assert_eq!(pages[0].summary.count_disputes(), 1);
+        let _ = go(&mut pages, &[&fake], &Options::default());
+        assert_eq!(fake.requests().len(), 1, "{count}");
+        assert_eq!(texts(&pages[0]), ["Account A000 END"], "{count}");
+        let stats = &pages[0].summary.tiebreak[0];
+        assert_eq!((stats.invalid, stats.to_other), (1, 0), "{count}");
+    }
+    // The same answer with a count in it picks B.
+    let fake = Fake::new("tier-1", |s| {
+        Ok(if is_count_request(s) {
+            r#"{"1":{"count":"A, 4 zeros","pick":"B"}}"#.to_owned()
+        } else {
+            answer_all(s, "A")
+        })
+    });
+    let mut pages = [prepared(
+        &vision,
+        &["Account A0000 END", "Account B0000 END"],
+    )];
+    let _ = go(&mut pages, &[&fake], &Options::default());
+    assert_eq!(texts(&pages[0]), ["Account A0000 END"]);
+}
+
+/// Twenty-five texts `XaY` .. `XyY`: no two of them, and none of them and
+/// `A000` or `A0000`, differ in a count.
+fn unrelated_variants() -> Vec<String> {
+    ('a'..='y').map(|c| format!("X{c}Y")).collect()
+}
+
+#[test]
+fn a_count_variant_after_many_other_variants_is_still_a_candidate() {
+    let vision = page(vec![text_line("Account A000 END", 100.0, 100.0)]);
+    let mut readings: Vec<String> = unrelated_variants()
+        .iter()
+        .map(|v| format!("Account {v} END"))
+        .collect();
+    readings.push("Account A0000 END".to_owned());
+    let texts_read: Vec<&str> = readings.iter().map(String::as_str).collect();
+    let mut pages = [prepared(&vision, &texts_read)];
+    let summary = &pages[0].summary;
+    assert_eq!(summary.count_disputes(), 1);
+    // The count variant comes first among the alternatives.
+    assert_eq!(
+        summary.disputed[0].alternatives[0].text.as_deref(),
+        Some("A0000")
+    );
+    let fake = Fake::new("tier-1", |s| {
+        Ok(if is_count_request(s) {
+            r#"{"1": {"count": "A, 4 zeros", "pick": "B"}}"#.to_owned()
+        } else {
+            answer_all(s, "A")
+        })
+    });
+    let _ = go(&mut pages, &[&fake], &Options::default());
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(is_count_request(&requests[0]));
+    assert!(
+        requests[0]
+            .text
+            .contains("B. \"A0000\" = \"A\", then 4 times \"0\""),
+        "{}",
+        requests[0].text
+    );
+    assert_eq!(texts(&pages[0]), ["Account A0000 END"]);
+}
+
+#[test]
+fn a_count_dispute_whose_count_variants_are_past_the_cap_is_not_asked() {
+    // As if 25 class-A variants came before the only count variant (a
+    // class-B text, which the pipeline puts after them).
+    let mut pages = [count_doc()];
+    let dispute = &mut pages[0].summary.disputed[0];
+    assert!(dispute.count);
+    let variant = dispute.alternatives.remove(0);
+    dispute.alternatives = unrelated_variants()
+        .into_iter()
+        .map(|v| Alternative {
+            text: Some(v),
+            readers: vec!["r1".to_owned()],
+        })
+        .collect();
+    dispute.alternatives.push(variant);
+    let fake = Fake::new("tier-1", |s| Ok(answer_all(s, "B")));
+    let _ = go(&mut pages, &[&fake], &Options::default());
+    // Only the plain dispute (Roma) is asked; the count dispute is in no
+    // request, of either kind, and keeps Vision's word.
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(!is_count_request(&requests[0]));
+    assert_eq!(numbers(&requests[0].text), [2]);
+    assert_eq!(texts(&pages[0]), ["SSN ***-**-5336 and Rome office"]);
+    let stats = &pages[0].summary.tiebreak[0];
+    assert_eq!(stats.not_sent_why.get(&NotSent::CountCut), Some(&1));
+    assert_eq!(stats.count_sent, 0);
+    let shown = pages[0].summary.with_text().to_string();
+    assert!(
+        shown.contains("not asked (count variants past the candidate limit)"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn with_no_tier_a_count_dispute_keeps_vision_s_word_and_is_labelled() {
+    let mut pages = [count_doc()];
+    let report = go(&mut pages, &[], &Options::default());
+    assert_eq!(report.requests, []);
+    assert_eq!(texts(&pages[0]), ["SSN ***-**-5336 and Roma office"]);
+    let summary = &pages[0].summary;
+    assert_eq!(summary.count_disputes(), 1);
+    let plain = summary.to_string();
+    assert!(plain.contains("2 disputed (1 on a count)"), "{plain}");
+    assert!(
+        plain.contains("disputed word 1 (count): 1 alternative(s)"),
+        "{plain}"
+    );
+    assert!(
+        plain.contains("disputed word 3: 2 alternative(s)"),
+        "{plain}"
+    );
+    assert!(!plain.contains("5336"), "{plain}");
+    let shown = summary.with_text().to_string();
+    assert!(
+        shown.contains("disputed word 1 (count): ***-**-5336 vs ***-***-5336 (r1, r2)"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn the_tiebreak_record_of_a_count_dispute_is_labelled() {
+    let fake = Fake::new("tier-1", |s| {
+        Ok(if is_count_request(s) {
+            r#"{"1": {"count": "unclear", "pick": "?"}}"#.to_owned()
+        } else {
+            answer_all(s, "A")
+        })
+    });
+    let mut pages = [count_doc()];
+    let _ = go(&mut pages, &[&fake], &Options::default());
+    let shown = pages[0].summary.with_text().to_string();
+    assert!(
+        shown
+            .contains("tiebreak word 1 (count): ***-**-5336 | ***-***-5336 -> tier-1: cannot tell"),
+        "{shown}"
+    );
+    assert!(shown.contains("tiebreak word 3: Roma"), "{shown}");
 }

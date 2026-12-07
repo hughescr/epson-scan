@@ -792,12 +792,13 @@ read down each column in turn.
    - A short reading can pass the guardrail in layout order as class A: it
      fails only when more than 2 words differ, so two substitutions in an
      interleaved reading of a few words meet the count floor whatever their
-     share. This limit exists independent of re-ordering.
+     share (as can a few in a long reading, within 30 %). The moved rule
+     below keeps two such readings from swapping a small table's cells.
 4. **Decisions.** Each Vision word gets one:
    - **Keep:** no reading votes on it, or every reading agrees with it.
    - **Replace:** no reading agrees with Vision (class A or class B), and
-     exactly one distinct different text has two or more class-A votes.
-     Class-B votes never count toward a replacement and never make one; a
+     exactly one distinct different text has two or more class-A votes, two
+     of them neither moved nor beside an insertion (below). Class-B votes never count toward a replacement and never make one; a
      class-B reading that agrees with Vision stops it like any reader that
      agrees. So the replacements are always a subset of what the class-A
      readings alone make, with the same texts. The replacement is applied
@@ -808,6 +809,71 @@ read down each column in turn.
    - **Dispute:** anything else where a reading differs, including a reading
      that omits the word, and a replacement a class-B reading stopped.
      Vision's word stays until the tiebreak below.
+   - **Moved rule:** a class-A reading of a small table read in another
+     order than Vision's (Vision `100 / 110 | 120 / 130` by columns, a
+     reader `100 120 110 130` by rows) passes the guardrail when few words
+     differ, and two such readings agree on each other's cells. A reading's
+     text for a word is *moved* when it is (exactly, or but for a count) the
+     text of another Vision word of the reading's span that this reading
+     does not read as Vision does (taken from there), or when this reading
+     has the word's own Vision text in another word's place or as an
+     unpaired word (displaced). A
+     moved vote disputes like any other but does not count toward the two
+     votes a replacement needs. A fix whose text the reading also reads in
+     its own place is not moved (Vision `100 / 1O0`, readers `100 100`,
+     replaces). A one-word span has no other word to take a text from, but
+     its reading can still be moved: when the reading also has an unpaired
+     word that is (exactly, or but for a count) the word's own Vision text,
+     the word counts as displaced. Limits:
+     - Matching is exact or by a count, so a cell moved from a cell that
+       Vision misread can be missed when Vision also misread the cell it
+       lands on (the generated swap families show no wrong replacement where
+       Vision misread at most one word of the page).
+     - A swap that also changes word boundaries or punctuation is not
+       caught: Vision `11000 | 12 000` read as `12000 11 000` pairs texts that
+       match no Vision word, and Vision `110.00 | 120.00` read as
+       `120,00 110,00` pairs texts that differ from Vision's (`110.00`
+       against `110,00`) in more than a count.
+     - A right fix whose text is also another word of the span that the
+       reader misread or left out becomes a dispute: repeated values and
+       repeated headers can hold a valid fix back when a reader slips on
+       another copy.
+     The rule only turns replacements into disputes.
+   - **Beside an insertion:** a reader that splits a printed word in two can
+     slip a count across the split (Vision `$1,000`, two readers
+     `$1, 0000`): the alignment pairs `0000` with `$1,000` and leaves `$1,`
+     unpaired, and the count rule does not see it (`0000` and `$1,000` do
+     not differ only in a count). A class-A different text whose reading
+     word has an unpaired reading word (an insertion) right before or after
+     it disputes like any vote and stays a candidate, but does not count
+     toward the two votes a replacement needs. An insertion elsewhere in the
+     reading changes nothing. Limits: a block reading that also reads a word
+     past its block has that word as an insertion, so its fix of the
+     block's first or last word does not count; and a split without a slip
+     is held back the same way. The rule only turns replacements into
+     disputes.
+   - **Count rule:** a word where any two of Vision's text and the readers'
+     different texts (of either class) differ only in how many times a
+     character repeats is never replaced, whatever the agreement; it is a
+     *count dispute* (summary label `(count)`). Readers miscount runs of one
+     character (masked numbers `***-**-5336` against `***-***-5336`, `1000`
+     against `10000`, dots, dashes, doubled letters), and two of them can
+     agree on the same wrong count, so agreement is no evidence about a
+     count. The relation: the texts are different, and equal once every
+     maximal run of one character is collapsed to one (after trimming
+     surrounding whitespace, case-sensitive, by exact Unicode scalar value,
+     no normalization). So a count slip together with any other difference,
+     a different dash (`***–**–4821` against `***-***-4821`), case,
+     punctuation, or a full-width against an ASCII character, is an ordinary
+     difference, decided by the other rules. A
+     repeated group of several characters (`*-*-*` against `*-*-*-*`) is not
+     a run and is compared as any text is. A run split over several words is
+     aligned word by word: when the count changes the number of words (Vision
+     `* * *`, a reading `****`), the reading's word is paired with one of
+     Vision's, which then differs in count; Vision's other words of the run
+     get `Missing` votes (ordinary disputes); a reading's extra words are
+     insertions, never placed and never candidates. The rule only turns
+     replacements into disputes.
    - **Digit rule:** a word whose Vision text or replacement contains a digit
      is replaced only if at least two readers agree on the replacement. The
      Replace rule already needs two agreeing readings, so today this rule
@@ -887,11 +953,13 @@ leaves the Mac. Each tier gets the disputes that no earlier tier settled.
   word from the text layer. The tiebreaker may only choose among the
   candidates some reader produced, or say "?" (cannot tell); it cannot write
   a new word.
-- **Pictures.** Each dispute has a picture of the word's whole printed line, so
-  the model reads the word among its neighbours. The picture is cut from the
+- **Pictures.** Two kinds. An ordinary dispute has a picture of the word's
+  whole printed line, so the model reads the word among its neighbours,
+  enlarged by a whole factor of at most 4 until the text is about 48 px
+  high. A count dispute has a narrow picture of the word, enlarged until the
+  text is about 96 px high, at most 8× (see Counts). Both are cut from the
   original JPEG as lossless grayscale PNG, padded by a quarter of the page's
-  median line height, and enlarged by a whole factor of at most 4 until the
-  text is about 48 px high, never past 4000 px on a side. Vertical padding
+  median line height, and never pass 4000 px on a side. Vertical padding
   stops midway to any line that overlaps the picture's columns, so the
   picture does not show neighbouring lines. A white band is added under the
   picture, and a solid black bar in it marks the word in question; no scanned
@@ -918,8 +986,43 @@ leaves the Mac. Each tier gets the disputes that no earlier tier settled.
 - **Digits.** A dispute whose Vision text or any candidate holds a digit is
   decided by the picture and the reader votes only, never by context: it is
   asked in a request of its own with no context text, at every level.
+- **Counts.** Count disputes (Decisions, count rule) go in requests of their
+  own, with no context text and their own system part: the candidates differ
+  in how many times a character repeats, readers and models (the tiebreaker
+  included) are prone to miscount, several readers can agree on a wrong
+  count, and the tiebreaker must count from the image character by character
+  and rule on which count is right. After each candidate the runs that the
+  candidates disagree about are written out (`3 times "*"`). The answer maps
+  each dispute number to `{"count": "...", "pick": "B"}`, the count written
+  before the pick (it is not checked against the pick: it is there to make
+  the model count first); any other shape makes the whole reply invalid; a
+  count that is blank or not valid text once its JSON escapes are decoded
+  (`"\n\t "`, an unpaired surrogate `\uD800`), or a letter that is not a
+  candidate, loses only its own dispute. The candidates can differ in other
+  characters as well as in a run (`A000`, `A0000`, `B0000`), so the
+  instructions require the pick to match the complete printed word, the
+  identity of every character as well as the length of every run, and `"?"`
+  when no candidate matches the whole word or the image is ambiguous. When a
+  dispute has more than 26 candidates, the texts that differ in a count are
+  kept ahead of the other variants of their class (class A before class B
+  still holds); a count dispute left with no two such texts after the cut
+  is not asked at all, never as an ordinary dispute. Spelling out the runs
+  is linear in the candidates' length, and a request is checked against
+  the text limit as it is written. The picture is the word and one median
+  line height of its line on each side, enlarged until the text is about
+  96 px high (at most 8×), not the whole line: a hosted model scales a large
+  picture down before it looks (a whole line at 4× is often several
+  thousand pixels wide), and repeated stars, dots or zeros a few pixels
+  apart then run together. Its columns never pass the line picture's, its
+  rows are those of the line's words within its columns, and when another
+  line's box crowds it, its side towards the box moves in, down to the word
+  and the padding; the last resort is the word's own columns with the line
+  picture's rows, a part of the line picture, so a count picture is refused
+  only where the line picture would be (and often made where that one is
+  not: its columns meet fewer other lines).
 - **Answer.** One strict JSON object that maps each dispute number to a
-  candidate letter or `"?"`. One surrounding code fence is tolerated; any
+  candidate letter or `"?"` (for count disputes, the object above). One
+  surrounding code fence is tolerated; any
   other shape makes the whole reply invalid and leaves its disputes open for
   the next tier.
 - **Failure and result.** A failed or timed-out request never fails the

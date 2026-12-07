@@ -283,11 +283,15 @@ fn correct_votes_are_recorded_per_word_per_reading() {
                 reading: 0,
                 vote: Vote::Different("B-1".into()),
                 class: Class::InOrder,
+                moved: false,
+                beside_insertion: false,
             },
             WordVote {
                 reading: 1,
                 vote: Vote::Same,
                 class: Class::InOrder,
+                moved: false,
+                beside_insertion: false,
             },
         ]
     );
@@ -413,11 +417,15 @@ fn correct_a_vision_word_missing_from_every_reading_is_never_deleted() {
                 reading: 0,
                 vote: Vote::Missing,
                 class: Class::InOrder,
+                moved: false,
+                beside_insertion: false,
             },
             WordVote {
                 reading: 1,
                 vote: Vote::Missing,
                 class: Class::InOrder,
+                moved: false,
+                beside_insertion: false,
             },
         ]
     );
@@ -503,11 +511,15 @@ fn correct_merged_and_split_words_agree_with_vision() {
                 reading: 0,
                 vote: Vote::Same,
                 class: Class::InOrder,
+                moved: false,
+                beside_insertion: false,
             },
             WordVote {
                 reading: 1,
                 vote: Vote::Same,
                 class: Class::InOrder,
+                moved: false,
+                beside_insertion: false,
             }
         ]
     );
@@ -517,7 +529,7 @@ fn correct_merged_and_split_words_agree_with_vision() {
 fn correct_a_reading_that_covers_only_a_middle_span() {
     let vision = "The quick brown fox jumps over the lazy dog near B-l form today";
     let whole = vision.replace("B-l", "B-1");
-    let band = "jumps over the lazy dog\nnear B-1 form";
+    let band = "jumps over the lazy dog\nnear B-1";
     let vw = words(vision);
     let readings = [
         Reading::new("whole", &whole, 0..vw.len()),
@@ -544,6 +556,17 @@ fn correct_a_reading_that_covers_only_a_middle_span() {
     assert!(matches!(o.decisions[10], Decision::Dispute { .. }));
     none(o.votes_for(3));
     assert_eq!(o.decisions[3], Decision::Keep);
+
+    // A band that also reads the next word, past its span, has that word as
+    // an insertion right after its fix: its vote is beside an insertion and
+    // no longer supports the replacement, which becomes a dispute.
+    let wider = [
+        Reading::new("whole", &whole, 0..vw.len()),
+        Reading::new("band", "jumps over the lazy dog\nnear B-1 form", 4..11),
+    ];
+    let o = correct(&vw, &wider, &Params::default()).unwrap();
+    assert!(o.votes_for(10)[1].beside_insertion);
+    assert!(matches!(o.decisions[10], Decision::Dispute { .. }));
 }
 
 #[test]
@@ -887,6 +910,9 @@ fn correct_property_votes_slots_and_identity() {
     assert!(regroups > 0 && insertions > 0 && changed > 0, "{seen:?}");
 }
 
+mod beside;
+mod count;
 mod differential;
+mod moved;
 mod reference;
 mod reordered;

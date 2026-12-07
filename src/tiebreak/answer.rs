@@ -17,6 +17,19 @@
 //!   letters (a lower-case letter, a letter past its last candidate, more than
 //!   one character), is invalid on its own; the other disputes of the reply
 //!   keep their answers.
+//!
+//! The answer to a request of count disputes ([`parse_counted`]) has the same
+//! shape, except that each value is an object of exactly two string members
+//! in this order: `"count"`, what the model counted, written before it
+//! chooses, and `"pick"`, the letter or `"?"` as above:
+//! `{"3": {"count": "3 stars, a dash, 2 stars", "pick": "B"}}`. The count is
+//! only there to make the model count before it picks; it is not checked
+//! against the pick, and it may hold escape sequences. A value of any other
+//! shape (a bare letter, a missing, extra or reordered member, a nested
+//! value) makes the whole reply invalid. The count is decoded: one that is
+//! not valid text (a `\u` escape of half a surrogate pair, `\uD800`) or is
+//! blank once decoded (only whitespace, Unicode whitespace and escaped
+//! whitespace such as `"\n\t "` included) makes its dispute invalid.
 
 /// A dispute that was asked, with how many candidates it has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,10 +55,27 @@ pub enum Verdict {
 /// (see the module docs).
 #[must_use]
 pub fn parse(reply: &str, asked: &[Asked]) -> Vec<Verdict> {
+    verdicts(reply, asked, |at| at.string().map(|pick| (pick, true)))
+}
+
+/// The verdict on every dispute of `asked`, in order, from the reply to a
+/// request of count disputes (see the module docs).
+#[must_use]
+pub fn parse_counted(reply: &str, asked: &[Asked]) -> Vec<Verdict> {
+    verdicts(reply, asked, Scanner::counted)
+}
+
+/// The verdicts from `reply`, each value read by `value`, which returns the
+/// pick and whether the rest of the value lets it stand.
+fn verdicts<'a>(
+    reply: &'a str,
+    asked: &[Asked],
+    value: impl FnMut(&mut Scanner<'a>) -> Option<(&'a str, bool)>,
+) -> Vec<Verdict> {
     let Some(pairs) = (reply.len() <= MAX_REPLY)
         .then(|| unfence(reply))
         .flatten()
-        .and_then(object)
+        .and_then(|text| object(text, value))
     else {
         return vec![Verdict::Invalid; asked.len()];
     };
@@ -64,7 +94,13 @@ pub fn parse(reply: &str, asked: &[Asked]) -> Vec<Verdict> {
             pairs
                 .iter()
                 .find(|(k, _)| *k == key)
-                .map_or(Verdict::Invalid, |(_, value)| letter(value, a.candidates))
+                .map_or(Verdict::Invalid, |(_, (pick, stands))| {
+                    if *stands {
+                        letter(pick, a.candidates)
+                    } else {
+                        Verdict::Invalid
+                    }
+                })
         })
         .collect()
 }
@@ -101,10 +137,13 @@ pub(crate) fn unfence(reply: &str) -> Option<&str> {
     (plain && last.trim() == "```").then_some(inner.trim())
 }
 
-/// The key and value of each entry of a JSON object whose keys and values
-/// are all strings without escapes; `None` for anything else (including
-/// anything after the closing brace).
-fn object(text: &str) -> Option<Vec<(&str, &str)>> {
+/// The key and value of each entry of a JSON object whose keys are strings
+/// without escapes and whose values `value` reads; `None` for anything else
+/// (including anything after the closing brace).
+fn object<'a, V>(
+    text: &'a str,
+    mut value: impl FnMut(&mut Scanner<'a>) -> Option<V>,
+) -> Option<Vec<(&'a str, V)>> {
     let mut at = Scanner { text, at: 0 };
     at.skip_space();
     at.expect(b'{')?;
@@ -119,7 +158,7 @@ fn object(text: &str) -> Option<Vec<(&str, &str)>> {
             at.skip_space();
             at.expect(b':')?;
             at.skip_space();
-            let value = at.string()?;
+            let value = value(&mut at)?;
             pairs.push((key, value));
             at.skip_space();
             match at.next()? {
@@ -131,6 +170,64 @@ fn object(text: &str) -> Option<Vec<(&str, &str)>> {
     }
     at.skip_space();
     (at.at == text.len()).then_some(pairs)
+}
+
+/// Whether `raw`, a count's string content as written (escapes not yet
+/// decoded, but each a well-formed JSON escape, [`Scanner::any_string`]),
+/// decodes to valid text with something in it besides whitespace: `false`
+/// for a `\u` escape that is half of a surrogate pair without its other
+/// half (`\uD800`), and for a count that is blank once decoded (`"\n\t "`
+/// written with escapes), Unicode whitespace included.
+fn counted_something(raw: &str) -> bool {
+    let mut chars = raw.chars();
+    let mut something = false;
+    while let Some(c) = chars.next() {
+        let decoded = if c == '\\' {
+            match chars.next() {
+                Some('u') => {
+                    let Some(unit) = hex4(&mut chars) else {
+                        return false;
+                    };
+                    let scalar = match unit {
+                        // A high surrogate must be followed by a low one.
+                        0xD800..=0xDBFF => {
+                            let (Some('\\'), Some('u')) = (chars.next(), chars.next()) else {
+                                return false;
+                            };
+                            match hex4(&mut chars) {
+                                Some(low @ 0xDC00..=0xDFFF) => {
+                                    0x1_0000 + ((unit - 0xD800) << 10) + (low - 0xDC00)
+                                }
+                                _ => return false,
+                            }
+                        }
+                        0xDC00..=0xDFFF => return false,
+                        _ => unit,
+                    };
+                    let Some(decoded) = char::from_u32(scalar) else {
+                        return false;
+                    };
+                    decoded
+                }
+                Some('b') => '\u{8}',
+                Some('f') => '\u{c}',
+                Some('n') => '\n',
+                Some('r') => '\r',
+                Some('t') => '\t',
+                Some(escaped @ ('"' | '\\' | '/')) => escaped,
+                _ => return false,
+            }
+        } else {
+            c
+        };
+        something |= !decoded.is_whitespace();
+    }
+    something
+}
+
+/// The value of the next four hex digits.
+fn hex4(chars: &mut std::str::Chars<'_>) -> Option<u32> {
+    (0..4).try_fold(0, |value, _| Some(value * 16 + chars.next()?.to_digit(16)?))
 }
 
 /// A cursor over the reply's bytes.
@@ -157,6 +254,55 @@ impl<'a> Scanner<'a> {
     fn skip_space(&mut self) {
         while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
             self.at += 1;
+        }
+    }
+
+    /// A count dispute's value: `{"count": <string>, "pick": <string>}`,
+    /// exactly, as the pick and whether the count, decoded, is valid text
+    /// that is not blank ([`counted_something`]). The count may hold escapes
+    /// ([`Scanner::any_string`]); the pick may not.
+    fn counted(&mut self) -> Option<(&'a str, bool)> {
+        self.expect(b'{')?;
+        self.skip_space();
+        (self.string()? == "count").then_some(())?;
+        self.skip_space();
+        self.expect(b':')?;
+        self.skip_space();
+        let count = self.any_string()?;
+        self.skip_space();
+        self.expect(b',')?;
+        self.skip_space();
+        (self.string()? == "pick").then_some(())?;
+        self.skip_space();
+        self.expect(b':')?;
+        self.skip_space();
+        let pick = self.string()?;
+        self.skip_space();
+        self.expect(b'}')?;
+        Some((pick, counted_something(count)))
+    }
+
+    /// A string literal's raw content, escapes left as written: each
+    /// backslash must start a JSON escape (`\uXXXX` with four hex digits),
+    /// and no control character may appear.
+    fn any_string(&mut self) -> Option<&'a str> {
+        self.expect(b'"')?;
+        let start = self.at;
+        loop {
+            match self.next()? {
+                b'"' => return Some(&self.text[start..self.at - 1]),
+                b'\\' => match self.next()? {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
+                    b'u' => {
+                        for _ in 0..4 {
+                            self.next().filter(u8::is_ascii_hexdigit)?;
+                        }
+                    }
+                    _ => return None,
+                },
+                b if b < 0x20 => return None,
+                _ => {}
+            }
         }
     }
 

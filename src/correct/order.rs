@@ -256,6 +256,8 @@ impl Work {
                     reading,
                     vote,
                     class: Class::Reordered,
+                    moved: false,
+                    beside_insertion: false,
                 },
             ));
         };

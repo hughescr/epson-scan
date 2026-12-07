@@ -35,6 +35,19 @@
 //!      a word where a class-B reading agrees with Vision, is a dispute.
 //!      [`correct::correct_with_layout`] never decides such a replacement;
 //!      [`decide_word`] checks it again where text changes.
+//!    - **Moved texts.** A replacement needs two supporters whose votes are
+//!      not [moved](correct::WordVote::moved) (the text may be a
+//!      neighbouring cell's, from a reading that took a table's cells in
+//!      another order) and not [beside an
+//!      insertion](correct::WordVote::beside_insertion) (the reader may have
+//!      split the word and slipped a count across the split, `$1,000` read
+//!      as `$1, 0000`); else it is a dispute. Also checked by both.
+//!    - **Count rule.** A word where two of Vision's text, the replacement
+//!      and the readers' texts differ only in how many times a character
+//!      repeats ([`correct::count`]) is [`Applied::CountDispute`]: Vision's
+//!      word, a dispute labelled `(count)` in the summary, which the
+//!      tiebreaker is asked to count. Checked first, by
+//!      [`correct::correct_with_layout`] and again by [`decide_word`].
 //!    - `Keep`: Vision's word.
 //!    - `Replace`: the replacement, except under the digit rule and the
 //!      similarity guard below ([`apply_decision`]).
@@ -248,6 +261,10 @@ pub struct Dispute {
     pub vision: String,
     /// What the readers said instead, in order of first appearance.
     pub alternatives: Vec<Alternative>,
+    /// A count dispute ([`Applied::CountDispute`]): two of the texts differ
+    /// only in how many times a character repeats. The tiebreaker is asked
+    /// to count; the summary labels it.
+    pub count: bool,
 }
 
 /// A reading that took no part in the correction.
@@ -433,6 +450,12 @@ impl PageSummary {
     pub fn with_text(&self) -> SummaryWithText<'_> {
         SummaryWithText(self)
     }
+
+    /// How many of the disputes are count disputes ([`Dispute::count`]).
+    #[must_use]
+    pub fn count_disputes(&self) -> usize {
+        self.disputed.iter().filter(|d| d.count).count()
+    }
 }
 
 /// Safe to print anywhere: counts, word and block indices, reader names,
@@ -444,7 +467,8 @@ impl fmt::Display for PageSummary {
 }
 
 impl PageSummary {
-    fn write(&self, f: &mut fmt::Formatter<'_>, show_text: bool) -> fmt::Result {
+    /// The summary's first line: counts only.
+    fn write_counts(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
             "{} words in {} lines, {} blocks; {} replaced, {} disputed",
@@ -454,6 +478,10 @@ impl PageSummary {
             self.replaced.len(),
             self.disputed.len()
         )?;
+        let counts = self.count_disputes();
+        if counts > 0 {
+            write!(f, " ({counts} on a count)")?;
+        }
         if !self.held.is_empty() {
             write!(f, ", {} held by the digit rule", self.held.len())?;
         }
@@ -464,7 +492,11 @@ impl PageSummary {
             f,
             "; {} regroups and {} insertions (not applied)",
             self.regroups, self.insertions
-        )?;
+        )
+    }
+
+    fn write(&self, f: &mut fmt::Formatter<'_>, show_text: bool) -> fmt::Result {
+        self.write_counts(f)?;
         for r in &self.replaced {
             write_replacement(f, "replaced", r, "", show_text)?;
         }
@@ -590,10 +622,11 @@ fn write_dispute(f: &mut fmt::Formatter<'_>, d: &Dispute, show_text: bool) -> fm
             }
         })
         .collect();
+    let label = if d.count { " (count)" } else { "" };
     if show_text {
         write!(
             f,
-            "\n  disputed word {}: {} vs {}",
+            "\n  disputed word {}{label}: {} vs {}",
             d.word,
             d.vision,
             alternatives.join(" | ")
@@ -601,7 +634,7 @@ fn write_dispute(f: &mut fmt::Formatter<'_>, d: &Dispute, show_text: bool) -> fm
     } else {
         write!(
             f,
-            "\n  disputed word {}: {} alternative(s) {}",
+            "\n  disputed word {}{label}: {} alternative(s) {}",
             d.word,
             d.alternatives.len(),
             alternatives.join(" | ")
@@ -728,6 +761,11 @@ pub enum Applied {
     Dissimilar(String),
     /// Conflicting evidence; Vision's word is kept.
     Dispute,
+    /// A dispute in which two of the texts (Vision's, the replacement, any
+    /// reading's) differ only in how many times a character repeats
+    /// ([`correct::differ_in_count`]); Vision's word is kept and the
+    /// tiebreaker is asked to count.
+    CountDispute,
 }
 
 /// Apply the class rule and then [`apply_decision`] to one Vision word: its
@@ -738,7 +776,16 @@ pub enum Applied {
 /// reading that supports it is class B, or a class-B reading votes `Same` on
 /// the word, it becomes [`Applied::Dispute`]. [`correct::correct_with_layout`]
 /// never decides such a replacement; this keeps the rule true at the point
-/// where text changes.
+/// where text changes. In the same way, a replacement that has a supporter
+/// whose vote is [moved](WordVote::moved) or [beside an
+/// insertion](WordVote::beside_insertion) and fewer than two supporters whose
+/// votes are neither is [`Applied::Dispute`].
+///
+/// The count rule comes first: a word where two of Vision's text, the
+/// replacement and the texts of `votes` [differ only in a
+/// count](correct::differ_in_count) is [`Applied::CountDispute`], whatever
+/// the decision ([`correct::correct_with_layout`] never decides such a
+/// replacement either).
 ///
 /// `decision` and `votes` must come from the same [`Outcome`], for the same
 /// word: `decision` is `outcome.decisions[n]` and `votes` is
@@ -748,6 +795,19 @@ pub enum Applied {
 /// reading supports.
 #[must_use]
 pub fn decide_word(vision: &str, decision: &Decision, votes: &[WordVote]) -> Applied {
+    let replacement = match decision {
+        Decision::Replace { text, .. } => Some(text.as_str()),
+        Decision::Keep | Decision::Dispute { .. } => None,
+    };
+    let read = votes.iter().filter_map(|v| match &v.vote {
+        Vote::Different(text) => Some(text.as_str()),
+        Vote::Same | Vote::Missing => None,
+    });
+    if decision.is_count_dispute()
+        || correct::has_count_difference(std::iter::once(vision).chain(replacement).chain(read))
+    {
+        return Applied::CountDispute;
+    }
     if let Decision::Replace { readings, .. } = decision {
         let reordered = |reading: usize| {
             votes
@@ -760,20 +820,38 @@ pub fn decide_word(vision: &str, decision: &Decision, votes: &[WordVote]) -> App
         if reordered_same || readings.iter().any(|&r| reordered(r)) {
             return Applied::Dispute;
         }
+        let flagged = readings
+            .iter()
+            .filter(|&&r| {
+                votes
+                    .iter()
+                    .any(|v| v.reading == r && (v.moved || v.beside_insertion))
+            })
+            .count();
+        if flagged > 0 && readings.len() - flagged < 2 {
+            return Applied::Dispute;
+        }
     }
     apply_decision(vision, decision)
 }
 
-/// Apply the guards to one decision for the Vision word `vision`: a
+/// Apply the guards to one decision for the Vision word `vision`: a dispute
+/// that [is a count dispute](Decision::is_count_dispute), and a replacement
+/// whose text [differs from Vision's only in a
+/// count](correct::differ_in_count), are [`Applied::CountDispute`]; else a
 /// replacement with a digit in either word needs two agreeing readers (else
 /// it is [`Applied::Held`]), and a replacement that is not [`is_similar`] to
 /// Vision's word is [`Applied::Dissimilar`], whatever the number of readers.
-/// The digit rule is checked first.
+/// The count rule is checked first, then the digit rule.
 #[must_use]
 pub fn apply_decision(vision: &str, decision: &Decision) -> Applied {
     match decision {
         Decision::Keep => Applied::Keep,
+        Decision::Dispute { .. } if decision.is_count_dispute() => Applied::CountDispute,
         Decision::Dispute { .. } => Applied::Dispute,
+        Decision::Replace { text, .. } if correct::differ_in_count(vision, text) => {
+            Applied::CountDispute
+        }
         Decision::Replace { text, readings } => {
             let has_digit = |s: &str| s.bytes().any(|b| b.is_ascii_digit());
             if (has_digit(vision) || has_digit(text)) && readings.len() < 2 {
@@ -856,14 +934,17 @@ struct Context<'a> {
 /// "nothing here" (`None`), in order of first appearance, with the labels of
 /// the readers that said so. A reading that agreed with Vision is not an
 /// alternative. A text that only re-ordered (class-B) readings gave comes
-/// after every text with class-A support ([`class_a_first`]).
-fn alternatives_of(votes: &[WordVote], reader_names: &[&str]) -> Vec<Alternative> {
+/// after every text with class-A support, and in each class the texts that
+/// differ in a count from Vision's text `vision` or from another come first
+/// ([`class_a_first`]).
+fn alternatives_of(vision: &str, votes: &[WordVote], reader_names: &[&str]) -> Vec<Alternative> {
     let mut out: Vec<Alternative> = Vec::new();
     let mut in_order: Vec<bool> = Vec::new();
     for WordVote {
         reading,
         vote,
         class,
+        ..
     } in votes
     {
         let text = match vote {
@@ -885,13 +966,14 @@ fn alternatives_of(votes: &[WordVote], reader_names: &[&str]) -> Vec<Alternative
             in_order.push(*class == Class::InOrder);
         }
     }
-    class_a_first(out, &in_order)
+    class_a_first(vision, out, &in_order)
 }
 
 /// The alternatives of a word the correction step disputed: its candidates
 /// after the first, which is Vision's own text, each with the labels of the
 /// readers behind it, a text that only re-ordered (class-B) readings gave
-/// last ([`class_a_first`]). `votes` are the word's.
+/// last, and in each class the texts that differ in a count from another
+/// first ([`class_a_first`]). `votes` are the word's.
 fn dispute_alternatives(
     candidates: &[correct::Candidate],
     votes: &[WordVote],
@@ -923,19 +1005,54 @@ fn dispute_alternatives(
                 .collect(),
         })
         .collect();
-    class_a_first(alternatives, &in_order)
+    let vision = candidates
+        .first()
+        .and_then(|c| c.text.as_deref())
+        .unwrap_or_default();
+    class_a_first(vision, alternatives, &in_order)
 }
 
 /// `alternatives` with those whose flag in `in_order` is set (some class-A
-/// reading supports them) first, each group in its own order. The tiebreaker
-/// caps its candidates by cutting from the end, so this keeps a class-A
-/// candidate from being cut in favour of one only a re-ordered reading gave.
-fn class_a_first(alternatives: Vec<Alternative>, in_order: &[bool]) -> Vec<Alternative> {
-    let (first, last): (Vec<_>, Vec<_>) = alternatives
+/// reading supports them) first; within each of the two classes, a text
+/// that [differs only in a count](correct::differ_in_count) from Vision's
+/// text `vision` or from another alternative's comes before the other
+/// alternatives; otherwise each keeps its order. The tiebreaker caps its
+/// candidates by cutting from the end, so this keeps a class-A candidate
+/// from being cut in favour of one only a re-ordered reading gave, and the
+/// texts of a count dispute that differ in a count from being cut in favour
+/// of other variants (a dispute that is no count dispute has no such text,
+/// and keeps its order). Compares every pair of texts, so it is for the few
+/// alternatives of one word.
+fn class_a_first(
+    vision: &str,
+    alternatives: Vec<Alternative>,
+    in_order: &[bool],
+) -> Vec<Alternative> {
+    let counted: Vec<bool> = alternatives
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            a.text.as_deref().is_some_and(|text| {
+                correct::differ_in_count(vision, text)
+                    || alternatives.iter().enumerate().any(|(j, other)| {
+                        j != i
+                            && other
+                                .text
+                                .as_deref()
+                                .is_some_and(|o| correct::differ_in_count(o, text))
+                    })
+            })
+        })
+        .collect();
+    let mut ranked: Vec<(u8, Alternative)> = alternatives
         .into_iter()
         .zip(in_order)
-        .partition(|(_, in_order)| **in_order);
-    first.into_iter().chain(last).map(|(a, _)| a).collect()
+        .zip(counted)
+        .map(|((a, &in_order), counted)| (u8::from(!in_order) * 2 + u8::from(!counted), a))
+        .collect();
+    // Stable: each rank keeps its order.
+    ranked.sort_by_key(|(rank, _)| *rank);
+    ranked.into_iter().map(|(_, a)| a).collect()
 }
 
 /// Turn the decisions of [`correct::correct`] into final word texts
@@ -983,7 +1100,13 @@ fn apply_outcome(
                 summary.disputed.push(Dispute {
                     word: n,
                     vision: vision.to_owned(),
-                    alternatives: alternatives_of(outcome.votes_for(n), context.reader_names),
+                    alternatives: alternatives_of(
+                        vision,
+                        outcome.votes_for(n),
+                        context.reader_names,
+                    ),
+                    // `decide_word` checks the count rule first.
+                    count: false,
                 });
                 summary.held_dissimilar.push(Replacement {
                     word: n,
@@ -992,18 +1115,20 @@ fn apply_outcome(
                     readers: supporters,
                 });
             }
-            Applied::Dispute => {
+            applied @ (Applied::Dispute | Applied::CountDispute) => {
                 let alternatives = match decision {
                     Decision::Dispute { candidates } => {
                         dispute_alternatives(candidates, outcome.votes_for(n), context.reader_names)
                     }
-                    // A replacement the class rule turned down.
-                    _ => alternatives_of(outcome.votes_for(n), context.reader_names),
+                    // A replacement the class rule or the count rule turned
+                    // down.
+                    _ => alternatives_of(vision, outcome.votes_for(n), context.reader_names),
                 };
                 summary.disputed.push(Dispute {
                     word: n,
                     vision: vision.to_owned(),
                     alternatives,
+                    count: applied == Applied::CountDispute,
                 });
             }
         }

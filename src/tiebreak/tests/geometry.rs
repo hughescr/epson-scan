@@ -326,6 +326,160 @@ fn the_enlargement_is_part_of_the_crop() {
 }
 
 #[test]
+fn a_count_crop_is_the_word_and_a_line_height_each_side_enlarged_to_96_px() {
+    // Words: alpha 100..200, ***-**-5336 220..440, gamma 460..560 at y
+    // 200..240; the median line height is 40.
+    let p = page(vec![text_line("alpha ***-**-5336 gamma", 100.0, 200.0)]);
+    let geometry = PageGeometry::new(&p);
+    let line = geometry.crop(0, 1).unwrap();
+    let count = geometry.count_crop(0, 1).unwrap();
+    assert_eq!(line.rect, px(90, 190, 480, 60));
+    assert_eq!(line.scale, 2);
+    // 40 px each side of the word, rows as for the line.
+    assert_eq!(count.rect, px(180, 190, 300, 60));
+    assert_eq!(count.scale, 3, "40 px text to 96 px");
+    assert_eq!(count.mark, line.mark);
+    // Small text goes up to 8x, and the size limit still applies.
+    let small = page(vec![with_height(text_line("a 1000 b", 100.0, 200.0), 10.0)]);
+    let crop = PageGeometry::new(&small).count_crop(0, 1).unwrap();
+    assert_eq!(crop.scale, 8);
+    assert!(crop.rect.width * crop.scale <= MAX_SIDE);
+    // The narrower picture meets fewer other lines: a word far to the left
+    // of a crowding line is pictured on its own.
+    let crowded = page(vec![
+        text_line("1000 and a long line of words", 100.0, 200.0),
+        text_line("other", 600.0, 225.0),
+    ]);
+    let geometry = PageGeometry::new(&crowded);
+    assert_eq!(geometry.crop(0, 0), Err(Refusal::Crowded));
+    assert!(geometry.count_crop(0, 0).is_ok());
+}
+
+#[test]
+fn a_count_crop_of_a_table_cell_stays_within_the_line_picture_s_columns() {
+    // A 40 px one-word cell at x 100..120 and a separate cell of the same
+    // row from x 135: the line picture is 90..130, clear of the neighbour.
+    let p = page(vec![
+        text_line("7", 100.0, 200.0),
+        text_line("8", 135.0, 200.0),
+    ]);
+    let geometry = PageGeometry::new(&p);
+    let line = geometry.crop(0, 0).unwrap();
+    assert_eq!(line.rect, px(90, 190, 40, 60));
+    let count = geometry.count_crop(0, 0).expect("the line picture is made");
+    assert!(
+        count.rect.x + count.rect.width <= 135,
+        "no column of the neighbour: {count:?}"
+    );
+    assert_eq!(count.rect, line.rect);
+    assert_eq!(count.mark, Mark { x: 100, width: 20 });
+    assert_eq!(count.scale, 3);
+}
+
+#[test]
+fn a_crowded_count_crop_is_narrowed_towards_its_word() {
+    // aaaa 100..180, 1000 200..280, bbbb 300..380 at y 200..240; another
+    // line's box at x 300..320, y 225..265, crowds the line picture.
+    let p = page(vec![
+        text_line("aaaa 1000 bbbb", 100.0, 200.0),
+        text_line("X", 300.0, 225.0),
+    ]);
+    let geometry = PageGeometry::new(&p);
+    assert_eq!(geometry.crop(0, 1), Err(Refusal::Crowded));
+    // 40 px each side would reach 320: the right side stops at the box.
+    let count = geometry.count_crop(0, 1).expect("narrowed");
+    assert_eq!(count.rect, px(160, 190, 140, 60));
+    // A box closer to the word than the margin cannot be narrowed away.
+    let close = page(vec![
+        text_line("aaaa 1000 bbbb", 100.0, 200.0),
+        text_line("X", 285.0, 225.0),
+    ]);
+    assert_eq!(
+        PageGeometry::new(&close).count_crop(0, 1),
+        Err(Refusal::Crowded)
+    );
+}
+
+#[test]
+fn a_count_crop_s_rows_are_those_of_the_words_in_its_columns() {
+    // The last word of the line is taller than the rest; the line picture
+    // takes its rows, the count picture of the first word does not.
+    let mut p = page(vec![text_line(
+        "1000 alpha beta gamma delta tall",
+        100.0,
+        200.0,
+    )]);
+    let tall = p.lines[0].words.len() - 1;
+    p.lines[0].words[tall].bounds.y = 180.0;
+    p.lines[0].words[tall].bounds.height = 80.0;
+    p.lines[0].words[tall].corners = corners(p.lines[0].words[tall].bounds);
+    let geometry = PageGeometry::new(&p);
+    let line = geometry.crop(0, 0).unwrap();
+    assert_eq!((line.rect.y, line.rect.height), (170, 100));
+    let count = geometry.count_crop(0, 0).unwrap();
+    assert_eq!((count.rect.y, count.rect.height), (190, 60));
+}
+
+/// A small xorshift generator for the layouts below.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+}
+
+#[test]
+fn a_count_crop_is_made_wherever_the_line_picture_is() {
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let (mut lines_made, mut counts_only) = (0, 0);
+    for _ in 0..3000 {
+        // Two to five lines of one to four words, placed at random and
+        // often overlapping or touching, with some boxes taller or shorter.
+        let lines: Vec<vision::Line> = (0..2 + rng.below(4))
+            .map(|_| {
+                let words: Vec<String> = (0..=rng.below(4))
+                    .map(|_| "x".repeat(1 + usize::try_from(rng.below(5)).unwrap()))
+                    .collect();
+                #[allow(clippy::cast_precision_loss)]
+                let (x, y) = (
+                    50.0 + rng.below(400) as f64 + 0.3 * rng.below(3) as f64,
+                    100.0 + rng.below(160) as f64,
+                );
+                let mut line = text_line(&words.join(" "), x, y);
+                if rng.below(3) == 0 {
+                    #[allow(clippy::cast_precision_loss)]
+                    let height = 10.0 + rng.below(60) as f64;
+                    line = with_height(line, height);
+                }
+                line
+            })
+            .collect();
+        let p = page(lines);
+        let geometry = PageGeometry::new(&p);
+        for (l, line) in p.lines.iter().enumerate() {
+            for w in 0..line.words.len() {
+                match (geometry.crop(l, w), geometry.count_crop(l, w)) {
+                    (Ok(_), Ok(_)) => lines_made += 1,
+                    (Ok(line), Err(why)) => {
+                        panic!("line {l} word {w}: line picture {line:?}, count {why:?}\n{p:?}")
+                    }
+                    (Err(_), Ok(_)) => counts_only += 1,
+                    (Err(_), Err(_)) => {}
+                }
+            }
+        }
+    }
+    assert!(
+        lines_made > 1000 && counts_only > 100,
+        "{lines_made} {counts_only}"
+    );
+}
+
+#[test]
 fn a_crop_too_large_even_at_1x_is_refused() {
     let long: String = "x".repeat(205);
     let mut wide = page(vec![with_height(text_line(&long, 40.0, 200.0), 12.0)]);

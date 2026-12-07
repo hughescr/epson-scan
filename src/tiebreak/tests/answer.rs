@@ -1,6 +1,6 @@
 //! Strict answer parsing.
 
-use crate::tiebreak::answer::{Asked, Verdict, parse};
+use crate::tiebreak::answer::{Asked, Verdict, parse, parse_counted};
 
 use Verdict::{CannotTell, Invalid, Pick};
 
@@ -198,4 +198,107 @@ fn no_disputes_asked_gives_no_verdicts() {
 fn a_huge_reply_is_invalid_not_a_problem() {
     let huge = format!("{{\"3\": \"{}\"}}", "B".repeat(2_000_000));
     assert_eq!(parse(&huge, &asked()), all_invalid());
+}
+
+// ---- count disputes ----------------------------------------------------------------
+
+#[test]
+fn a_count_answer_states_the_count_then_the_pick() {
+    let good = r#"```json
+{"3": {"count": "3 stars, a dash, 2 stars", "pick": "B"},
+ "7": {"count": "the dots run together", "pick": "?"},
+ "9": { "count" : "4 X" , "pick" : "D" }}
+```"#;
+    assert_eq!(
+        parse_counted(good, &asked()),
+        [Pick(1), CannotTell, Pick(3)]
+    );
+    // The count may hold escapes and any text; it is not checked.
+    let escaped = r#"{"3": {"count": "3 \"*\" BS 2\n", "pick": "A"}, "7": {"count": "x", "pick": "B"}, "9": {"count": "x", "pick": "A"}}"#
+        .replace("BS", &format!("{}u00d7", '\\'));
+    assert!(
+        escaped.contains("u00d7") && !escaped.contains('×'),
+        "{escaped}"
+    );
+    assert_eq!(
+        parse_counted(&escaped, &asked()),
+        [Pick(0), Pick(1), Pick(0)]
+    );
+}
+
+#[test]
+fn a_count_answer_of_another_shape_is_no_answer() {
+    for reply in [
+        // The plain format.
+        r#"{"3": "B", "7": "?", "9": "A"}"#,
+        // One value in the plain format.
+        r#"{"3": {"count": "3", "pick": "B"}, "7": "?", "9": {"count": "1", "pick": "A"}}"#,
+        // The members in the other order, missing, extra or renamed.
+        r#"{"3": {"pick": "B", "count": "3"}}"#,
+        r#"{"3": {"pick": "B"}}"#,
+        r#"{"3": {"count": "3"}}"#,
+        r#"{"3": {"count": "3", "pick": "B", "why": "x"}}"#,
+        r#"{"3": {"Count": "3", "pick": "B"}}"#,
+        // A value that is not a string.
+        r#"{"3": {"count": 3, "pick": "B"}}"#,
+        r#"{"3": {"count": "3", "pick": ["B"]}}"#,
+        // A bad escape in the count, an escape in the pick.
+        r#"{"3": {"count": "3 \x", "pick": "B"}}"#,
+        r#"{"3": {"count": "3 BSu12", "pick": "B"}}"#,
+        r#"{"3": {"count": "3", "pick": "BSu0042"}}"#,
+        // An unclosed count, text after the object.
+        r#"{"3": {"count": "3, "pick": "B"}}"#,
+        r#"{"3": {"count": "3", "pick": "B"}} done"#,
+    ] {
+        // `BS` is a backslash.
+        let reply = reply.replace("BS", r"\");
+        assert_eq!(parse_counted(&reply, &asked()), all_invalid(), "{reply}");
+    }
+    // A count answer is no answer to a plain request either.
+    let counted = r#"{"3": {"count": "3", "pick": "B"}}"#;
+    assert_eq!(parse(counted, &asked()), all_invalid());
+}
+
+#[test]
+fn a_blank_count_or_a_letter_outside_the_candidates_loses_only_its_dispute() {
+    let reply = r#"{"3": {"count": "  ", "pick": "B"}, "7": {"count": "2", "pick": "C"}, "9": {"count": "4", "pick": "B"}}"#;
+    assert_eq!(parse_counted(reply, &asked()), [Invalid, Invalid, Pick(1)]);
+}
+
+#[test]
+fn a_count_is_judged_once_decoded() {
+    let with = |count: &str| {
+        format!(
+            r#"{{"3": {{"count": "{count}", "pick": "B"}}, "7": {{"count": "2", "pick": "A"}}, "9": {{"count": "4", "pick": "B"}}}}"#
+        )
+    };
+    // Blank once decoded: escaped whitespace, Unicode whitespace written as
+    // itself or as an escape. Not valid text: half a surrogate pair.
+    for count in [
+        r"\n\t ",
+        r"\r\f",
+        "\u{3000}\u{a0}",
+        r"　 ",
+        r" ",
+        r"\uD800",
+        r"\uDC00",
+        r"3 \uD800 stars",
+        r"\uD800A",
+        r"\uD800\n",
+        r"\uDBFF",
+    ] {
+        assert_eq!(
+            parse_counted(&with(count), &asked()),
+            [Invalid, Pick(0), Pick(1)],
+            "{count}"
+        );
+    }
+    // Text, written or escaped, and a whole surrogate pair.
+    for count in [r"3", r"3 stars", r"😀", r"\n3\t", r"\/", r#"\""#] {
+        assert_eq!(
+            parse_counted(&with(count), &asked()),
+            [Pick(1), Pick(0), Pick(1)],
+            "{count}"
+        );
+    }
 }

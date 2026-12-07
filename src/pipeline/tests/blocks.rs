@@ -461,23 +461,12 @@ fn a_heading_read_logo_first_cannot_replace_words_with_unrelated_ones() {
     let prepared = prepare_one(&page, &[ok("a", &reading), ok("b", &reading)]);
     let s = &prepared.summary;
     // The aligner pairs the swapped lines word for word and both readers
-    // "agree" on six wrong replacements. None is similar to Vision's word, so
-    // none is applied; each is held and disputed.
+    // "agree" on six wrong replacements. Each text is another word of the
+    // heading that the readers do not read in its own place (a moved text),
+    // so none is a replacement: each word is disputed.
     assert_eq!(s.replaced, Vec::new());
-    assert_eq!(s.held_dissimilar.len(), 6, "{:?}", s.held_dissimilar);
+    assert_eq!(s.held_dissimilar, Vec::new());
     assert_eq!(s.disputed.len(), 6);
-    assert_eq!(
-        (
-            s.held_dissimilar[0].vision.as_str(),
-            s.held_dissimilar[0].text.as_str(),
-            s.held_dissimilar[0].readers.clone()
-        ),
-        (
-            "Department",
-            "Regional",
-            vec!["a".to_owned(), "b".to_owned()]
-        )
-    );
     assert_eq!(s.disputed[0].word, 0);
     assert_eq!(
         s.disputed[0].alternatives,
@@ -1002,14 +991,17 @@ fn the_summary_reports_scope_calls_failures_discards_and_wall_time_per_reader() 
 
 #[test]
 fn the_summary_counts_held_dissimilar_replacements_separately() {
-    let reading = format!("{HEADING_LOGO_FIRST}\n{BODY}");
+    let reading = format!(
+        "{}\n{BODY}",
+        HEADING_TOP_TO_BOTTOM.replace("Department", "Bureau")
+    );
     let prepared = prepare_one(&heading_page(), &[ok("a", &reading), ok("b", &reading)]);
     let text = prepared.summary.with_text().to_string();
     for needle in [
         "0 replaced",
-        "6 disputed",
-        "6 held: dissimilar",
-        "held word 0: Department -> Regional (a, b); not similar to Vision's word",
+        "1 disputed",
+        "1 held: dissimilar",
+        "held word 0: Department -> Bureau (a, b); not similar to Vision's word",
     ] {
         assert!(text.contains(needle), "summary lacks {needle:?}:\n{text}");
     }
@@ -1019,7 +1011,7 @@ fn the_summary_counts_held_dissimilar_replacements_separately() {
         "{safe}"
     );
     assert!(
-        !safe.contains("Regional") && !safe.contains("Department"),
+        !safe.contains("Bureau") && !safe.contains("Department"),
         "{safe}"
     );
 }

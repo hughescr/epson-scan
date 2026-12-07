@@ -265,6 +265,8 @@ fn same(reading: usize) -> WordVote {
         reading,
         vote: Vote::Same,
         class: Class::Reordered,
+        moved: false,
+        beside_insertion: false,
     }
 }
 

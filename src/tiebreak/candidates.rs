@@ -6,9 +6,13 @@
 //! 1. Vision's text, always first;
 //! 2. every distinct text that some reader read in that place, in the order
 //!    of the alternatives given (the pipeline puts every text with class-A
-//!    support before a text only re-ordered readings gave, each group in
-//!    order of first appearance, so the cap below never cuts a class-A text
-//!    in favour of a class-B one), including a replacement that the
+//!    support before a text only re-ordered readings gave, and in each of
+//!    the two groups the texts that differ in a count from Vision's or from
+//!    another before the rest, each in order of first appearance, so the cap
+//!    below never cuts a class-A text in favour of a class-B one, nor a
+//!    count variant in favour of another text of its class; a count dispute
+//!    whose candidates after the cap hold no two texts that differ in a count
+//!    is not asked at all), including a replacement that the
 //!    correction step held back (because it is not similar to Vision's word,
 //!    or by the digit rule);
 //! 3. "nothing is printed here" ([`None`]), last, but only if at least two

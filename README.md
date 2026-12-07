@@ -60,9 +60,21 @@ Vision's words: a word is replaced only where two readers agree and the new text
 is similar to Vision's (normalised edit distance of at most 0.5); a
 disagreement, or an agreement on a dissimilar text, is a dispute and keeps
 Vision's word unless a `--tiebreak` tier settles it (see below); a word with an
-ASCII digit needs two agreeing readers. With no `--reader` the text layer is
+ASCII digit needs two agreeing readers. A word where two of the texts
+(Vision's and the readers') differ only in how many times a character repeats
+(`***-**-5336` and `***-***-5336`, `1000` and `10000`, `Helo` and `Hello`: equal
+once every run of one character is collapsed to one) is never replaced, however
+many readers agree: readers miscount such runs, and two can agree on the same
+wrong count. It is a *count dispute*, keeps Vision's word, and is labelled
+`(count)` in the summary. A repeated group (`*-*-*`) is not a run, and a run
+spread over several words (`. . .`) is aligned word by word as any text is.
+Texts are compared trimmed, case-sensitive and by exact Unicode character,
+with no normalization, so a count slip together with any other difference (a
+different dash, `***–**–4821` against `***-***-4821`, a case, punctuation or
+full-width difference) is an ordinary difference, decided by the other rules.
+With no `--reader` the text layer is
 Vision's own, in block order. A per-page summary goes to stderr: words,
-replaced, disputed, held (by the digit rule, or as dissimilar), discarded
+replaced, disputed (and how many on a count), held (by the digit rule, or as dissimilar), discarded
 readings and why, readings kept re-ordered, the crops cut, and per reader the
 scope, calls made, calls failed, readings the guardrail dropped, readings kept
 re-ordered, and wall time. Details are in the module
@@ -76,7 +88,7 @@ tried once more in its own order of the lines; if it passes there it is kept
 re-ordered, reported as such, and may only confirm Vision's words or raise
 disputes: it never makes or supports a replacement. A word is replaced only if
 exactly one distinct text has two or more votes from readings in Vision's
-order and no reading agrees with Vision's word. That guarantee is about
+order (two of them neither moved nor beside an insertion, below) and no reading agrees with Vision's word. That guarantee is about
 automatic replacement before the tiebreaker: a re-ordered reading's text can
 reach the PDF only if the tiebreaker, looking at the image, picks it, so
 re-ordered readings can cause extra tiebreaker requests (word crops sent to
@@ -85,8 +97,29 @@ alignment, not confirmation of the printed cell: its agreement can veto a valid
 fix, and its dispute can name a neighbouring cell. A reading of another page,
 or one with substituted text, can pass the second try. A short reading can
 pass the guardrail in Vision's order whatever its share of differing words
-(it fails only above 2 words), so two substitutions in a short interleaved
-reading can count; that limit does not depend on re-ordering. Lines that are
+(it fails only above 2 words), so a small table read row by row where Vision
+lists it by column (Vision `100 / 110 | 120 / 130`, a reader
+`100 120 110 130`) passes, and two such readers agree on each other's cells.
+A reader's text is therefore *moved*, and does not count toward the two
+agreeing readers a replacement needs (it still disputes), when it is the text
+of another Vision word in the reading that this reader does not read in that
+word's place, or when this reader has the word's own Vision text in another
+word's place or as a word paired with none (texts compared exactly, or but
+for a count of repeated characters). A fix whose text the reader also reads
+in its own place still replaces (Vision `100 / 1O0`, readers `100 100`). A
+one-word reading can be moved too, when it also has the word's own text
+paired with none. Limits: a swap of two cells that Vision both misread can be
+missed; so can a swap that also moves a word boundary or changes punctuation
+(Vision `11000 | 12 000` read as `12000 11 000`, or `110.00 | 120.00` read as
+`120,00 110,00`); and a right fix whose text is also another word in the
+reading that the reader misread or left out becomes a dispute, so repeated
+values and repeated headers can hold a valid fix back. A reader's text is also held back (it disputes but
+does not count toward the two) when the reader has a word paired with no
+Vision word right before or after it: a reader that splits `$1,000` into
+`$1, 0000` has `0000` paired with `$1,000` and `$1,` unpaired, a count slip
+across the split that the count rule cannot see. This also holds back a
+block reader's fix of its block's first or last word when it reads a word
+past the block. Lines that are
 stacked in one row (each overlapping the one before by more than half of the
 narrower line) are read top first, whatever their left edges.
 
@@ -127,13 +160,46 @@ extra leaves the machine. Per tier, over the disputes no earlier tier settled:
 - **Digit rule.** A dispute whose Vision text or any candidate holds an ASCII
   digit is asked in its own request with no context text at all, at every
   context level, so that meaning cannot decide a digit.
-- **Pictures.** The word's whole printed line: the union of the line's word
-  boxes, padded by a quarter of the page's median line height. Horizontal
-  padding is clamped to the page; vertical padding stops midway in the gap to
-  any other line that overlaps the picture's columns, and is zero where lines
-  touch or overlap. Cut from the original JPEG as a lossless grayscale PNG and
-  enlarged by the smallest whole factor (at most 4) that makes the text 48 px
-  high, lowered (to 1) until no side passes 4000 px. The word in question is
+- **Count disputes.** A count dispute (above) is asked in requests of count
+  disputes only, digits or not, with no context text and its own instructions:
+  the candidates differ in how many times a character repeats, readers and
+  models (the tiebreaker included) miscount such runs and can agree on a wrong
+  count, so the tiebreaker must count from the image character by character.
+  The candidates can differ in other characters too (`A000`, `A0000`,
+  `B0000`): the instructions require the pick to match the complete printed
+  word, every character as well as every run's length, and `"?"` when no
+  candidate does or the image is ambiguous. After each candidate the runs
+  the candidates disagree about are written out
+  (`"***-**-5336" = "***-", then 2 times "*", then "-5336"`). The answer gives,
+  per dispute, `{"count": "...", "pick": "B"}`: what was counted, before the
+  pick (not checked against it). Any other shape makes the reply invalid; a
+  count that is blank or not valid text once its JSON escapes are decoded,
+  or a pick outside the candidates, leaves that dispute open, as for any
+  dispute. The texts that differ in a count are kept ahead of other variants
+  when the candidates are cut to 26; a count dispute left with no two such
+  texts after the cut is not asked (counted as *count variants past the
+  candidate limit*), never as an ordinary dispute.
+- **Pictures.** Two kinds, each with a black bar under the word in question
+  (below).
+  - *Ordinary disputes:* the word's whole printed line, the union of the
+    line's word boxes padded by a quarter of the page's median line height,
+    enlarged by the smallest whole factor (at most 4) that makes the text
+    48 px high.
+  - *Count disputes:* a narrow word picture, the word and one median line
+    height of its line on each side (never wider than the line picture),
+    enlarged until the text is about 96 px high (at most 8x), so that a
+    hosted model, which scales large pictures down, still sees each repeated
+    glyph. Its rows are those of the line's words within its columns. When
+    another line's box crowds it, its side towards that box is moved in, down
+    to the word and the padding; the last resort is the word's own columns
+    with the line picture's rows, so a count picture is made wherever the
+    line picture would be.
+
+  Horizontal padding is clamped to the page; vertical padding stops midway in
+  the gap to any other line that overlaps the picture's columns, and is zero
+  where lines touch or overlap. Cut from the original JPEG as a lossless
+  grayscale PNG; the enlargement is lowered (to 1) until no side passes
+  4000 px. The word in question is
   marked by a solid black bar in a white band that is *added* under the
   picture (24 px high; no scanned pixel is drawn over), as wide as the word;
   the instructions say "the word in question is the one above the black bar".
@@ -150,7 +216,7 @@ extra leaves the machine. Per tier, over the disputes no earlier tier settled:
   next tier, and a dispute no tier settles keeps Vision's word.
 - **Applying.** A dispute settled on another candidate changes the word's text,
   one settled on "nothing" removes the word; word positions stay Vision's. The
-  summary lists, per page and tier, the disputes sent, settled to Vision's word,
+  summary lists, per page and tier, the disputes sent (and how many on a count), settled to Vision's word,
   settled to another candidate, removed, cannot-tell, invalid and failed, the
   request count and the wall time. Words removed on purpose are not counted as
   missing from the text layer.

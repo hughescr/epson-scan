@@ -382,6 +382,8 @@ fn decide_word_applies_a_replacement_only_on_class_a_votes() {
         reading,
         vote,
         class,
+        moved: false,
+        beside_insertion: false,
     };
     let fix = || Vote::Different("B-1".into());
     let in_order = [
@@ -1337,6 +1339,8 @@ fn alternatives_of_puts_class_a_texts_before_class_b_ones_and_joins_readers() {
         reading,
         vote: Vote::Different(text.to_owned()),
         class,
+        moved: false,
+        beside_insertion: false,
     };
     let votes = [
         vote(0, "109", Class::Reordered),
@@ -1346,7 +1350,7 @@ fn alternatives_of_puts_class_a_texts_before_class_b_ones_and_joins_readers() {
         vote(4, "300", Class::Reordered),
     ];
     let names = ["b0", "a1", "a2", "b3", "b4"];
-    let alternatives = alternatives_of(&votes, &names);
+    let alternatives = alternatives_of("100", &votes, &names);
     let found: Vec<(&str, Vec<&str>)> = alternatives
         .iter()
         .map(|a| {
@@ -1364,4 +1368,30 @@ fn alternatives_of_puts_class_a_texts_before_class_b_ones_and_joins_readers() {
             ("300", vec!["b4"]),
         ]
     );
+}
+
+#[test]
+fn alternatives_of_puts_count_variants_first_within_each_class() {
+    let vote = |reading, text: &str, class| WordVote {
+        reading,
+        vote: Vote::Different(text.to_owned()),
+        class,
+        moved: false,
+        beside_insertion: false,
+    };
+    let votes = [
+        vote(0, "zz", Class::Reordered),
+        vote(1, "abc", Class::InOrder),
+        vote(2, "1O0", Class::Reordered),
+        // Differs from Vision's 100 in a count.
+        vote(3, "10000", Class::InOrder),
+        // Differs from 1O0 in a count.
+        vote(4, "1OO0", Class::Reordered),
+    ];
+    let names = ["b0", "a1", "b2", "a3", "b4"];
+    let found: Vec<String> = alternatives_of("100", &votes, &names)
+        .into_iter()
+        .filter_map(|a| a.text)
+        .collect();
+    assert_eq!(found, ["10000", "abc", "1O0", "1OO0", "zz"]);
 }

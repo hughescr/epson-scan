@@ -9,9 +9,12 @@
 //!    a reader produced for the place; "nothing is printed here" only if two
 //!    readers agree on it. The tiebreaker may only choose among them or say it
 //!    cannot tell; anything else is invalid and leaves the dispute unresolved.
-//! 2. **Pictures** ([`geometry`]): the word's whole printed line (the union of
-//!    the line's word boxes), enlarged up to 4x and never past 4000 px on a
-//!    side, cut from the original JPEG as a lossless grayscale PNG with a
+//! 2. **Pictures** ([`geometry`]): for an ordinary dispute the word's whole
+//!    printed line (the union of the line's word boxes), enlarged up to 4x
+//!    until the text is about 48 px high; for a count dispute the word and
+//!    one median line height on each side, enlarged up to 8x until the text
+//!    is about 96 px high. Never past 4000 px on a side, cut from the
+//!    original JPEG as a lossless grayscale PNG with a
 //!    white band added under it that carries a black bar under the word in
 //!    question ([`Mark`](crate::imageio::Mark)). Vertical padding stops midway
 //!    to any other line that overlaps the picture's columns; a picture in
@@ -25,7 +28,17 @@
 //!    every word that was ever disputed a numbered gap, every ASCII digit
 //!    masked as `#`, and `<`, `>`, `[` and `]` escaped, then for each dispute
 //!    its number, its picture and its lettered candidates. Disputes with a
-//!    digit are asked apart, with no context text at all. A request over the
+//!    digit are asked apart, with no context text at all. Count disputes
+//!    (the candidates differ in how many times a character repeats, see
+//!    [`correct::count`](crate::correct::count)) are asked apart again, with
+//!    no context text, their own instructions
+//!    ([`request::count_instruction`]), the disputed runs of each candidate
+//!    written out, an answer that states the count before the pick
+//!    ([`answer::parse_counted`]), and a narrower, larger picture of the word
+//!    ([`geometry::PageGeometry::count_crop`], made wherever the line
+//!    picture would be). A count dispute whose candidates, cut to 26, hold
+//!    no two texts that differ in a count is not asked
+//!    ([`NotSent::CountCut`]). A request over the
 //!    text limit falls back from `document` to `paragraph` to `none`, for that
 //!    request only. Pictures are cut for one batch of requests at a time
 //!    (a page is decoded once per batch that holds its disputes) and dropped

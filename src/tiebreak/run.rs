@@ -2,7 +2,7 @@
 //! [module docs](super)).
 //!
 //! The work of one tier is cut into batches ([`plan`]): runs of at most 40
-//! disputes (digit disputes apart), bounded by an estimate of their pictures'
+//! disputes (digit disputes and count disputes apart), bounded by an estimate of their pictures'
 //! pixels. A worker takes a batch, cuts its pictures (one cutter call, so one
 //! page decode, per page of the batch), splits them into requests that hold at
 //! most `image_budget` bytes, writes and sends each request, and drops the
@@ -19,10 +19,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::Context;
-use super::answer::{Asked, Verdict, parse};
+use super::answer::{Asked, Verdict, parse, parse_counted};
 use super::candidates::candidates;
 use super::geometry::{LineCrop, PageGeometry, Refusal};
 use super::request::{Gapped, Item, plan, render};
+use crate::correct::has_count_difference;
 use crate::imageio::MARK_BAND;
 use crate::pipeline::crop::{Cutter, ScaledRect};
 use crate::pipeline::{Alternative, PreparedPage, WordEdit};
@@ -85,6 +86,11 @@ pub enum NotSent {
     PictureTooLarge,
     /// The request's text is over the byte limit even with no context.
     TextTooLarge,
+    /// A count dispute whose candidates, cut to the most a dispute can have
+    /// ([`MAX_CANDIDATES`](super::candidates::MAX_CANDIDATES)), no longer
+    /// hold two texts that differ in a count: there is no count left to
+    /// ask about, and it is never asked as an ordinary dispute.
+    CountCut,
 }
 
 impl NotSent {
@@ -98,6 +104,7 @@ impl NotSent {
             Self::Crowded => "crowded by another line",
             Self::PictureTooLarge => "picture too large",
             Self::TextTooLarge => "text too large",
+            Self::CountCut => "count variants past the candidate limit",
         }
     }
 }
@@ -139,6 +146,8 @@ pub struct TierStats {
     pub tier: String,
     /// Disputes of the page in requests that were sent.
     pub sent: usize,
+    /// Of those, count disputes (asked to count).
+    pub count_sent: usize,
     /// Resolved to Vision's text.
     pub to_vision: usize,
     /// Resolved to another candidate.
@@ -174,6 +183,8 @@ pub struct Record {
     pub vision: String,
     /// The candidates, Vision's first.
     pub candidates: Vec<Option<String>>,
+    /// A count dispute ([`Dispute::count`](crate::pipeline::Dispute::count)).
+    pub count: bool,
     /// What each tier did, in tier order, until one resolved it.
     pub fates: Vec<(String, Fate)>,
 }
@@ -193,6 +204,9 @@ pub struct RequestReport {
     pub image_bytes: usize,
     /// Whether it is a request of digit disputes (no document text).
     pub digit: bool,
+    /// Whether it is a request of count disputes (no document text, the
+    /// count instructions).
+    pub count: bool,
     /// The context level its text holds.
     pub context: Context,
     /// The context level that was asked for; `context` is lower when the text
@@ -220,7 +234,11 @@ impl fmt::Display for RequestReport {
         write!(
             f,
             "{}, {:.2}s",
-            if self.digit { " (digit rule)" } else { "" },
+            match (self.count, self.digit) {
+                (true, _) => " (count rule)",
+                (false, true) => " (digit rule)",
+                (false, false) => "",
+            },
             self.wall.as_secs_f64()
         )?;
         match &self.error {
@@ -235,9 +253,14 @@ impl TierStats {
     fn write(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "tiebreak {}: {} sent, {} to Vision's word, {} to another candidate, {} removed, {} cannot tell, {} invalid, {} failed",
+            "tiebreak {}: {} sent{}, {} to Vision's word, {} to another candidate, {} removed, {} cannot tell, {} invalid, {} failed",
             self.tier,
             self.sent,
+            if self.count_sent > 0 {
+                format!(" ({} on a count)", self.count_sent)
+            } else {
+                String::new()
+            },
             self.to_vision,
             self.to_other,
             self.removed,
@@ -284,7 +307,13 @@ impl Record {
             .iter()
             .map(|c| c.clone().unwrap_or_else(|| "<nothing>".to_owned()))
             .collect();
-        write!(f, "tiebreak word {}: {} ->", self.word, shown.join(" | "))?;
+        let label = if self.count { " (count)" } else { "" };
+        write!(
+            f,
+            "tiebreak word {}{label}: {} ->",
+            self.word,
+            shown.join(" | ")
+        )?;
         for (n, (tier, fate)) in self.fates.iter().enumerate() {
             write!(f, "{} {tier}: ", if n == 0 { "" } else { ";" })?;
             match fate {
@@ -375,6 +404,7 @@ pub fn run<B: AsRef<[u8]> + Sync>(
                 word: e.word,
                 vision: e.vision.clone(),
                 candidates: e.candidates.clone(),
+                count: e.count,
                 fates: e.fates.clone(),
             })
             .collect();
@@ -390,6 +420,8 @@ struct Entry {
     number: usize,
     vision: String,
     candidates: Vec<Option<String>>,
+    /// A count dispute: asked apart, to count, with a narrower picture.
+    count: bool,
     /// The layout block of the word.
     block: usize,
     /// Where and how to cut the picture, if the word may have one.
@@ -445,11 +477,11 @@ fn collect(pages: &[PreparedPage]) -> (Vec<Entry>, Vec<HashMap<usize, usize>>) {
     let mut gaps: Vec<HashMap<usize, usize>> = vec![HashMap::new(); pages.len()];
     for (p, page) in pages.iter().enumerate() {
         let Some(layer) = &page.text else { continue };
-        let mut found: Vec<(usize, &str, Vec<Alternative>)> = page
+        let mut found: Vec<(usize, &str, Vec<Alternative>, bool)> = page
             .summary
             .disputed
             .iter()
-            .map(|d| (d.word, d.vision.as_str(), d.alternatives.clone()))
+            .map(|d| (d.word, d.vision.as_str(), d.alternatives.clone(), d.count))
             .collect();
         found.extend(page.summary.held.iter().map(|h| {
             (
@@ -459,22 +491,34 @@ fn collect(pages: &[PreparedPage]) -> (Vec<Entry>, Vec<HashMap<usize, usize>>) {
                     text: Some(h.text.clone()),
                     readers: h.readers.clone(),
                 }],
+                false,
             )
         }));
         if found.is_empty() {
             continue;
         }
-        found.sort_by_key(|(word, _, _)| *word);
+        found.sort_by_key(|(word, ..)| *word);
         // The page's median line height is worked out here, once.
         let geometry = PageGeometry::new(layer.vision());
-        for (word, vision, alternatives) in found {
+        for (word, vision, alternatives, count) in found {
             let position = layer.locate(word);
             let candidates = candidates(vision, &alternatives);
             let (crop, refused) = if candidates.len() < 2 {
                 (None, Some(NotSent::NoAlternative))
+            } else if count
+                && !has_count_difference(candidates.iter().flatten().map(String::as_str))
+            {
+                // The pipeline puts the texts that differ in a count first
+                // in each class, so this happens only when they are past
+                // the cap.
+                (None, Some(NotSent::CountCut))
             } else {
                 match position.map_or(Err(Refusal::NoBox), |pos| {
-                    geometry.crop(pos.line, pos.index)
+                    if count {
+                        geometry.count_crop(pos.line, pos.index)
+                    } else {
+                        geometry.crop(pos.line, pos.index)
+                    }
                 }) {
                     Ok(crop) => (Some(crop), None),
                     Err(refusal) => (None, Some(NotSent::from(refusal))),
@@ -488,6 +532,7 @@ fn collect(pages: &[PreparedPage]) -> (Vec<Entry>, Vec<HashMap<usize, usize>>) {
                 number,
                 vision: vision.to_owned(),
                 candidates,
+                count,
                 block: position.map_or(0, |pos| pos.block),
                 crop,
                 refused,
@@ -514,6 +559,7 @@ struct Sent {
     context: Context,
     requested: Context,
     digit: bool,
+    count: bool,
     reply: Reply,
 }
 
@@ -581,6 +627,7 @@ fn run_tier<B: AsRef<[u8]> + Sync>(
                 block: e.block,
                 candidates: e.candidates.clone(),
                 image_bytes: e.crop.as_ref().map_or(0, picture_pixels),
+                count: e.count,
             }
         })
         .collect();
@@ -631,6 +678,7 @@ fn never_made(batch: &[usize]) -> BatchOutcome {
             context: Context::None,
             requested: Context::None,
             digit: false,
+            count: false,
             reply: Reply {
                 result: Err(ReadError::Spawn("the request was never made".to_owned())),
                 wall: Duration::ZERO,
@@ -672,7 +720,12 @@ fn settle_request<B>(
                     candidates: ground.entries[i].candidates.len(),
                 })
                 .collect();
-            parse(text, &asked).into_iter().map(Some).collect()
+            let verdicts = if request.count {
+                parse_counted(text, &asked)
+            } else {
+                parse(text, &asked)
+            };
+            verdicts.into_iter().map(Some).collect()
         }
         Err(_) => vec![None; request.members.len()],
     };
@@ -681,6 +734,7 @@ fn settle_request<B>(
         let e = &mut ground.entries[i];
         let s = tier_stats(ground.stats, e.page, tier.label);
         s.sent += 1;
+        s.count_sent += usize::from(e.count);
         let fate = settle(e, verdict, s, &mut edits[e.page]);
         e.fates.push((tier.label.to_owned(), fate));
         if !touched.contains(&e.page) {
@@ -702,6 +756,7 @@ fn settle_request<B>(
         text_bytes: request.text_bytes,
         image_bytes: request.image_bytes,
         digit: request.digit,
+        count: request.count,
         context: request.context,
         requested: request.requested,
         wall: request.reply.wall,
@@ -824,10 +879,13 @@ fn process_batch<B: AsRef<[u8]>>(shared: &Shared<'_, B>, members: &[usize]) -> B
         groups.push(current);
     }
 
-    let digit = members
-        .first()
-        .is_some_and(|&i| super::candidates::is_digit_dispute(&entries[i].candidates));
-    let requested = if digit {
+    // A batch holds disputes of one kind (`plan`).
+    let count = members.first().is_some_and(|&i| entries[i].count);
+    let digit = !count
+        && members
+            .first()
+            .is_some_and(|&i| super::candidates::is_digit_dispute(&entries[i].candidates));
+    let requested = if digit || count {
         Context::None
     } else {
         shared.options.context
@@ -844,6 +902,7 @@ fn process_batch<B: AsRef<[u8]>>(shared: &Shared<'_, B>, members: &[usize]) -> B
                     block: e.block,
                     candidates: e.candidates.clone(),
                     image_bytes: pictures[k].as_ref().map_or(0, Vec::len),
+                    count: e.count,
                 }
             })
             .collect();
@@ -879,6 +938,7 @@ fn process_batch<B: AsRef<[u8]>>(shared: &Shared<'_, B>, members: &[usize]) -> B
             context: rendered.context,
             requested: rendered.requested,
             digit,
+            count,
             reply,
         });
         // `taken` and `parts` go out of scope here: the request's pictures

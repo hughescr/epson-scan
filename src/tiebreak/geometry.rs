@@ -28,6 +28,34 @@
 //!
 //! The target's own columns, [`LineCrop::mark`], are what the cutter turns
 //! into the black bar under the word ([`crate::imageio::Mark`]).
+//!
+//! A **count dispute** (the candidates differ in how many times a character
+//! repeats) gets a different picture, [`PageGeometry::count_crop`]: only the
+//! word and [`COUNT_CONTEXT_FACTOR`] x the median line height of the line on
+//! each side, enlarged until the text is about [`COUNT_TEXT_PX`] high, by at
+//! most [`COUNT_MAX_SCALE`]. The question is how many glyphs a run holds,
+//! not which word makes sense, so the picture gives the glyphs pixels rather
+//! than the line its context: a hosted model scales a large picture down
+//! before it looks at it (a whole line at 4x is often several thousand pixels
+//! wide), and stars, dots or zeros that are only a few pixels apart after
+//! that run together. A narrow picture stays small enough to be seen at the
+//! size it is sent. Its framing:
+//!
+//! * its columns never reach past the line picture's (the line's words and
+//!   the margin), so a one-word table cell shows no neighbouring cell that
+//!   the line picture leaves out;
+//! * its rows are those of the line's words within its columns, padded and
+//!   clipped as for a line picture, so a tall word elsewhere on the line
+//!   does not stretch it;
+//! * while a box of another line crowds it, its side towards that box is
+//!   moved to the box's edge, but never closer to the word than the margin;
+//! * if it is still crowded, or too large, the last resort is the word's own
+//!   columns and margin with the line picture's rows: a part of the line
+//!   picture, so a count picture is refused only where the line picture
+//!   would be refused too (and is often made where that one is not: its
+//!   columns meet fewer other lines).
+//!
+//! The crowding check, the bar and the size limits are as for a line picture.
 
 use crate::imageio::{MARK_BAND, Mark, PixelRect};
 use crate::pipeline::crop::median_line_height;
@@ -54,6 +82,47 @@ pub const SLIVER_FACTOR: f64 = 0.1;
 /// The least share of a target's box that must lie inside its line's box and
 /// inside the page.
 pub const MIN_TARGET_INSIDE: f64 = 0.5;
+
+/// The text height, in pixels, that a count dispute's picture is enlarged
+/// to: twice a line picture's.
+pub const COUNT_TEXT_PX: f64 = 96.0;
+
+/// The largest enlargement of a count dispute's picture (the cutter's own
+/// limit, [`crate::imageio::MAX_SCALE`]).
+pub const COUNT_MAX_SCALE: u32 = 8;
+
+/// How much of the line a count dispute's picture shows on each side of the
+/// word, as a multiple of the page's median line height (about two
+/// characters).
+pub const COUNT_CONTEXT_FACTOR: f64 = 1.0;
+
+/// The most rounds of narrowing a count dispute's picture away from
+/// crowding boxes before the last resort (see [`PageGeometry::count_crop`]).
+const COUNT_ROUNDS: usize = 32;
+
+/// How a picture is framed and enlarged.
+#[derive(Debug, Clone, Copy)]
+struct Shape {
+    /// Columns on each side of the target, as a multiple of the median line
+    /// height; `None`: the whole line and the margin.
+    around: Option<f64>,
+    /// The text height to enlarge to.
+    text_px: f64,
+    /// The largest enlargement.
+    max_scale: u32,
+}
+
+const LINE: Shape = Shape {
+    around: None,
+    text_px: MIN_TEXT_PX,
+    max_scale: MAX_SCALE,
+};
+
+const COUNT: Shape = Shape {
+    around: Some(COUNT_CONTEXT_FACTOR),
+    text_px: COUNT_TEXT_PX,
+    max_scale: COUNT_MAX_SCALE,
+};
 
 /// What to cut for one dispute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +180,7 @@ fn share_inside(a: &Edges, b: &Edges) -> f64 {
 #[derive(Debug)]
 pub struct PageGeometry<'a> {
     page: &'a vision::Page,
+    median: f64,
     margin: f64,
     sliver: f64,
     /// Per line, the usable word boxes (with the word's index in the line).
@@ -137,6 +207,7 @@ impl<'a> PageGeometry<'a> {
             .collect();
         Self {
             page,
+            median,
             margin: MARGIN_FACTOR * median,
             sliver: SLIVER_FACTOR * median,
             boxes,
@@ -148,6 +219,21 @@ impl<'a> PageGeometry<'a> {
     /// # Errors
     /// A [`Refusal`] says why the dispute gets no picture.
     pub fn crop(&self, line: usize, word: usize) -> Result<LineCrop, Refusal> {
+        self.frame(line, word, LINE)
+    }
+
+    /// The picture of a count dispute for word `word` of line `line`: the
+    /// word with a little of the line on each side, enlarged more than a line
+    /// picture (see the module docs). Refused only where [`Self::crop`] is
+    /// refused too.
+    ///
+    /// # Errors
+    /// A [`Refusal`] says why the dispute gets no picture.
+    pub fn count_crop(&self, line: usize, word: usize) -> Result<LineCrop, Refusal> {
+        self.frame(line, word, COUNT)
+    }
+
+    fn frame(&self, line: usize, word: usize, shape: Shape) -> Result<LineCrop, Refusal> {
         let page = self.page;
         let l = page.lines.get(line).ok_or(Refusal::NoBox)?;
         let w = l.words.get(word).ok_or(Refusal::NoBox)?;
@@ -175,38 +261,129 @@ impl<'a> PageGeometry<'a> {
             ]
         });
 
-        // The crop's columns: the union grown by the margin, on the page.
-        let (x0, x1) = (
-            clamp_edge((union[0] - self.margin).floor(), page.width),
-            clamp_edge((union[2] + self.margin).ceil(), page.width),
-        );
-        let (y0, y1) = self.rows(line, &union, (x0, x1));
-        if x1 <= x0 || y1 <= y0 {
-            return Err(Refusal::BadTarget);
-        }
-        let rect = PixelRect {
-            x: x0,
-            y: y0,
-            width: x1 - x0,
-            height: y1 - y0,
+        // The line picture's columns: the union grown by the margin, on the
+        // page; its rows: the union's, padded and clipped.
+        let line_columns = self.columns(union[0] - self.margin, union[2] + self.margin);
+        let line_rows = self.rows(line, &union, line_columns);
+        let Some(factor) = shape.around else {
+            let rect = rectangle(line_columns, line_rows).ok_or(Refusal::BadTarget)?;
+            if self.crowding(line, rect).next().is_some() {
+                return Err(Refusal::Crowded);
+            }
+            return self.finish(l, &target, rect, shape);
         };
 
-        // Another line's box that still reaches into the crop by more than a
-        // sliver: the picture would show part of another line.
-        let crop = [f64::from(x0), f64::from(y0), f64::from(x1), f64::from(y1)];
-        if self.others(line, crop[0], crop[2]).any(|o| {
+        // A count picture: the target and its context, never wider than the
+        // line picture, and narrowed towards the target's own box and margin
+        // while a box of another line crowds it.
+        let least = (target[0] - self.margin, target[2] + self.margin);
+        let (mut left, mut right) = (
+            (target[0] - factor * self.median)
+                .max(union[0] - self.margin)
+                .min(least.0),
+            (target[2] + factor * self.median)
+                .min(union[2] + self.margin)
+                .max(least.1),
+        );
+        // Each round moves an edge past a crowding box, to that box's edge
+        // or to `least`, or ends; past the bound, the last resort below.
+        for _ in 0..COUNT_ROUNDS {
+            let columns = self.columns(left, right);
+            // The rows of the line's words within these columns.
+            let own = words
+                .iter()
+                .filter(|(_, e)| e[2] > f64::from(columns.0) && e[0] < f64::from(columns.1))
+                .fold(target, |u, (_, e)| {
+                    [
+                        u[0].min(e[0]),
+                        u[1].min(e[1]),
+                        u[2].max(e[2]),
+                        u[3].max(e[3]),
+                    ]
+                });
+            let Some(rect) = rectangle(columns, self.rows(line, &own, columns)) else {
+                break;
+            };
+            let (mut narrower_left, mut narrower_right) = (left, right);
+            let mut crowded = false;
+            for o in self.crowding(line, rect) {
+                crowded = true;
+                if o[0] >= target[2] {
+                    narrower_right = narrower_right.min(o[0].floor());
+                } else if o[2] <= target[0] {
+                    narrower_left = narrower_left.max(o[2].ceil());
+                }
+            }
+            if !crowded {
+                if let Ok(crop) = self.finish(l, &target, rect, shape) {
+                    return Ok(crop);
+                }
+                break;
+            }
+            let (narrower_left, narrower_right) =
+                (narrower_left.min(least.0), narrower_right.max(least.1));
+            if (narrower_left, narrower_right) == (left, right) {
+                break;
+            }
+            (left, right) = (narrower_left, narrower_right);
+        }
+        // The last resort: the target's own columns and margin with the line
+        // picture's rows, a part of the line picture, so a count picture is
+        // never refused where the line picture is not.
+        let rect =
+            rectangle(self.columns(least.0, least.1), line_rows).ok_or(Refusal::BadTarget)?;
+        if self.crowding(line, rect).next().is_some() {
+            return Err(Refusal::Crowded);
+        }
+        self.finish(l, &target, rect, shape)
+    }
+
+    /// The columns from `left` to `right`, rounded outwards, on the page.
+    fn columns(&self, left: f64, right: f64) -> (u32, u32) {
+        (
+            clamp_edge(left.floor(), self.page.width),
+            clamp_edge(right.ceil(), self.page.width),
+        )
+    }
+
+    /// The boxes of lines other than `line` that reach into `rect` by more
+    /// than a sliver: a picture of it would show part of another line.
+    fn crowding(&self, line: usize, rect: PixelRect) -> impl Iterator<Item = Edges> + '_ {
+        let crop = [
+            f64::from(rect.x),
+            f64::from(rect.y),
+            f64::from(rect.x + rect.width),
+            f64::from(rect.y + rect.height),
+        ];
+        self.others(line, crop[0], crop[2]).filter(move |o| {
             let across = o[2].min(crop[2]) - o[0].max(crop[0]);
             let down = o[3].min(crop[3]) - o[1].max(crop[1]);
             across > 0.0 && down > 0.0 && across.min(down) > self.sliver
-        }) {
-            return Err(Refusal::Crowded);
-        }
+        })
+    }
 
-        let scale = scale_for(l.bounds.height, rect.width, rect.height).ok_or(Refusal::TooLarge)?;
+    /// The picture of `rect` (not crowded) for the target box `target` of
+    /// line `l`: its enlargement and the target's mark.
+    fn finish(
+        &self,
+        l: &vision::Line,
+        target: &Edges,
+        rect: PixelRect,
+        shape: Shape,
+    ) -> Result<LineCrop, Refusal> {
+        let scale = scale_to(
+            l.bounds.height,
+            rect.width,
+            rect.height,
+            shape.text_px,
+            shape.max_scale,
+        )
+        .ok_or(Refusal::TooLarge)?;
         // The target's columns, rounded outwards and kept inside the crop.
+        let width = self.page.width;
         let (m0, m1) = (
-            clamp_edge(target[0].floor(), page.width).max(x0),
-            clamp_edge(target[2].ceil(), page.width).min(x1),
+            clamp_edge(target[0].floor(), width).max(rect.x),
+            clamp_edge(target[2].ceil(), width).min(rect.x + rect.width),
         );
         if m1 <= m0 {
             return Err(Refusal::BadTarget);
@@ -285,6 +462,16 @@ impl<'a> PageGeometry<'a> {
     }
 }
 
+/// The rectangle of `columns` and `rows`, or `None` if it is empty.
+fn rectangle((x0, x1): (u32, u32), (y0, y1): (u32, u32)) -> Option<PixelRect> {
+    (x1 > x0 && y1 > y0).then(|| PixelRect {
+        x: x0,
+        y: y0,
+        width: x1 - x0,
+        height: y1 - y0,
+    })
+}
+
 /// A float edge as a whole pixel inside `0..=limit`; the value is clamped
 /// first, so the cast cannot truncate or change sign.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -299,14 +486,26 @@ fn clamp_edge(value: f64, limit: u32) -> u32 {
 /// is at most [`MAX_SIDE`] on both sides. `None` if even 1x is too large.
 #[must_use]
 pub fn scale_for(text_height: f64, width: u32, height: u32) -> Option<u32> {
+    scale_to(text_height, width, height, MIN_TEXT_PX, MAX_SCALE)
+}
+
+/// [`scale_for`] with the text height `text_px` to reach and the largest
+/// factor `max_scale` given.
+fn scale_to(
+    text_height: f64,
+    width: u32,
+    height: u32,
+    text_px: f64,
+    max_scale: u32,
+) -> Option<u32> {
     let wanted = if text_height.is_finite() && text_height > 0.0 {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let factor = (MIN_TEXT_PX / text_height)
+        let factor = (text_px / text_height)
             .ceil()
-            .clamp(1.0, f64::from(MAX_SCALE)) as u32;
+            .clamp(1.0, f64::from(max_scale)) as u32;
         factor
     } else {
-        MAX_SCALE
+        max_scale
     };
     let fits = (MAX_SIDE / width.max(1)).min(MAX_SIDE.saturating_sub(MARK_BAND) / height.max(1));
     (fits >= 1).then(|| wanted.min(fits))
