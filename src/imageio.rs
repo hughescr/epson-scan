@@ -88,6 +88,50 @@ impl fmt::Display for ImageError {
 
 impl std::error::Error for ImageError {}
 
+/// A grayscale image: 8 bits a pixel, row by row from the top, 255 white.
+/// Built by [`DecodedImage::thumbnail_gray`], or by hand in tests of code
+/// that only needs pixels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrayImage {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+}
+
+impl GrayImage {
+    /// An image of `width` x `height` pixels, or `None` if either is 0 or
+    /// `pixels` does not hold exactly `width * height` bytes.
+    #[must_use]
+    pub fn new(width: u32, height: u32, pixels: Vec<u8>) -> Option<Self> {
+        let want = u64::from(width) * u64::from(height);
+        (width > 0 && height > 0 && u64::try_from(pixels.len()).ok() == Some(want)).then_some(
+            Self {
+                width,
+                height,
+                pixels,
+            },
+        )
+    }
+
+    /// Width in pixels.
+    #[must_use]
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Height in pixels.
+    #[must_use]
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// The pixels, `width * height` bytes, row by row from the top.
+    #[must_use]
+    pub fn pixels(&self) -> &[u8] {
+        &self.pixels
+    }
+}
+
 /// One decoded page image.
 pub struct DecodedImage {
     image: CFRetained<CGImage>,
@@ -194,6 +238,66 @@ impl DecodedImage {
         CGContext::draw_image(Some(&context), target, Some(&source));
         let scaled = CGBitmapContextCreateImage(Some(&context)).ok_or(ImageError::Encode)?;
         encode_png(&scaled)
+    }
+
+    /// The whole page as 8-bit grayscale, scaled down (never up) so that its
+    /// longer side is at most `max_side` pixels, keeping the aspect ratio
+    /// (each side at least 1 pixel). `CoreGraphics` converts the colour and
+    /// averages the pixels it merges (`kCGInterpolationHigh`), so speckle
+    /// and paper texture are smoothed while a stroke keeps its darkness in
+    /// proportion to its width. This is what blank-side detection looks at;
+    /// nothing is sharpened or thresholded.
+    ///
+    /// # Errors
+    /// [`ImageError::BadScale`] if `max_side` is 0 or above
+    /// [`MAX_SCALED_SIDE`], [`ImageError::Encode`] if `CoreGraphics` fails.
+    pub fn thumbnail_gray(&self, max_side: u32) -> Result<GrayImage, ImageError> {
+        if max_side == 0 || max_side > MAX_SCALED_SIDE {
+            return Err(ImageError::BadScale(max_side));
+        }
+        let longer = self.width.max(self.height);
+        // Never enlarge: a page already within the bound keeps its size.
+        let scaled = |len: u32| -> u32 {
+            if longer <= max_side {
+                len
+            } else {
+                let exact = f64::from(len) * f64::from(max_side) / f64::from(longer);
+                // Rounded to a whole pixel count between 1 and `max_side`.
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let pixels = exact.round() as u32;
+                pixels.clamp(1, max_side)
+            }
+        };
+        let (width, height) = (scaled(self.width), scaled(self.height));
+        let columns = usize::try_from(width).map_err(|_| ImageError::Encode)?;
+        let rows = usize::try_from(height).map_err(|_| ImageError::Encode)?;
+        let mut pixels = vec![0_u8; columns * rows];
+        let space = CGColorSpace::new_device_gray().ok_or(ImageError::Encode)?;
+        // SAFETY: `pixels` holds `columns * rows` bytes, 8 bits of one gray
+        // component per pixel and `columns` bytes a row, as passed; the
+        // context is the only user of the buffer and is dropped (end of the
+        // block) before `pixels` is read or moved; the bitmap info is
+        // `kCGImageAlphaNone`, which DeviceGray at 8 bits supports.
+        let context = unsafe {
+            CGBitmapContextCreate(
+                pixels.as_mut_ptr().cast(),
+                columns,
+                rows,
+                8,
+                columns,
+                Some(&space),
+                CGImageAlphaInfo::None.0,
+            )
+        }
+        .ok_or(ImageError::Encode)?;
+        CGContext::set_interpolation_quality(Some(&context), CGInterpolationQuality::High);
+        let target = CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(f64::from(width), f64::from(height)),
+        );
+        CGContext::draw_image(Some(&context), target, Some(&self.image));
+        drop(context);
+        GrayImage::new(width, height, pixels).ok_or(ImageError::Encode)
     }
 
     /// The pixels of `rect` as a PNG file.

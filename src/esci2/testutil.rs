@@ -7,11 +7,12 @@ use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::rc::Rc;
 
+use super::fixtures::{FIN_HEAD, STAT_DATA, STAT_HEAD};
 use super::frame::{
     ACK, Decoded, TYPE_LOCK_REPLY, TYPE_PASSTHROUGH_REPLY, TYPE_WELCOME, decode_frame,
     encode_header,
 };
-use super::token::encode_command_head;
+use super::token::{Side, encode_command_head};
 
 /// Parse spaced or unspaced hex written by hand in a test.
 pub(crate) fn hex(s: &str) -> Vec<u8> {
@@ -279,3 +280,238 @@ impl Write for Fake {
         Ok(())
     }
 }
+
+// ---------------------------------------------------------------------------
+// Scripts of whole scans
+// ---------------------------------------------------------------------------
+
+/// The scanner's replies to the lock request and `FS X`.
+pub(crate) fn open_steps() -> Vec<Step> {
+    vec![Step::Reply(lock_granted()), Step::Reply(ack())]
+}
+
+/// The scanner's reply to `FIN `, and silence for the unlock.
+pub(crate) fn fin_steps() -> Vec<Step> {
+    vec![Step::Reply(reply(FIN_HEAD)), Step::Silent]
+}
+
+/// A no-payload command whose reply head is `head` and data is `data`, the
+/// data coming back as frames of at most `frame` bytes.
+pub(crate) fn cmd_steps(head: &[u8], data: &[u8], frame: usize) -> Vec<Step> {
+    let mut steps = vec![Step::Reply(reply(head))];
+    if !data.is_empty() {
+        steps.push(Step::Reply(
+            data.chunks(frame).flat_map(reply).collect::<Vec<u8>>(),
+        ));
+    }
+    steps
+}
+
+/// A `STAT` reply that reports no error.
+pub(crate) fn stat_ok() -> Vec<Step> {
+    cmd_steps(&head64("STAT", 0, b""), b"", 1)
+}
+
+/// A `STAT` reply that reports the empty feeder (`#ERRADF PE`), as recorded
+/// from the real scanner.
+pub(crate) fn stat_paper_empty() -> Vec<Step> {
+    cmd_steps(STAT_HEAD, STAT_DATA, 100)
+}
+
+/// Everything before the first `IMG ` poll of a scan: lock, `FS X`, a clean
+/// `STAT`, `PARA` accepted, `TRDT` accepted.
+pub(crate) fn scan_prefix() -> Vec<Step> {
+    [
+        open_steps(),
+        stat_ok(),
+        vec![
+            Step::Reply(empty_ack()),
+            Step::Reply(reply(&head64("PARA", 0, b"#parOK  "))),
+        ],
+        cmd_steps(&head64("TRDT", 0, b""), b"", 1),
+    ]
+    .concat()
+}
+
+/// One `IMG ` poll answered with `tokens` and, if `chunks` is not empty, one
+/// data read answered with one passthrough frame per chunk.
+pub(crate) fn img_reply(tokens: &[u8], chunks: &[&[u8]]) -> Vec<Step> {
+    let total: usize = chunks.iter().map(|c| c.len()).sum();
+    let mut steps = vec![Step::Reply(reply(&head64(
+        "IMG ",
+        u32::try_from(total).unwrap(),
+        tokens,
+    )))];
+    if total > 0 {
+        steps.push(Step::Reply(
+            chunks.iter().flat_map(|c| reply(c)).collect::<Vec<u8>>(),
+        ));
+    }
+    steps
+}
+
+/// The page-start token of every scripted page: 850 wide, 10 padding, 155
+/// high (an 8.5 x 15.5 inch page at 100 dpi, as in the session tests).
+pub(crate) const PST: &[u8] = b"#pstd850d010d155";
+/// The page-end token of every scripted page.
+pub(crate) const PEN: &[u8] = b"#pend850d155";
+
+/// A scripted scan: the fixed opening, then pages as the scanner sends them.
+///
+/// Each page is a run of `IMG ` replies: the first has `typ`, `pst` and the
+/// first chunk of data, the next ones only `typ` and a chunk, the last `typ`
+/// and `pen` with no data. [`ScanScript::steps`] adds `lft` of zero to the
+/// last reply (no sheets left, the job is over) and the `FIN ` reply.
+pub(crate) struct ScanScript {
+    prefix: Vec<Step>,
+    entries: Vec<Entry>,
+}
+
+/// One thing the scanner does after the opening.
+enum Entry {
+    /// An `IMG ` poll answered with these tokens and data chunks.
+    Img {
+        tokens: Vec<u8>,
+        chunks: Vec<Vec<u8>>,
+    },
+    /// Anything else, as given.
+    Raw(Vec<Step>),
+}
+
+impl ScanScript {
+    /// The opening of a scan, no pages yet.
+    pub(crate) fn new() -> Self {
+        Self {
+            prefix: scan_prefix(),
+            entries: Vec::new(),
+        }
+    }
+
+    /// One page on `side` carrying `bytes`, sent in chunks of at most `chunk`
+    /// bytes, one chunk to a reply (a page with no bytes has one reply with
+    /// `pst` and no data).
+    pub(crate) fn side(mut self, side: Side, bytes: &[u8], chunk: usize) -> Self {
+        let typ: &[u8] = match side {
+            Side::A => b"#typIMGA",
+            Side::B => b"#typIMGB",
+        };
+        let mut head = [typ, PST].concat();
+        let mut pieces: Vec<&[u8]> = bytes.chunks(chunk.max(1)).collect();
+        if pieces.is_empty() {
+            pieces.push(&[]);
+        }
+        for piece in pieces {
+            self.entries.push(Entry::Img {
+                tokens: std::mem::replace(&mut head, typ.to_vec()),
+                chunks: if piece.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![piece.to_vec()]
+                },
+            });
+        }
+        self.entries.push(Entry::Img {
+            tokens: [typ, PEN].concat(),
+            chunks: Vec::new(),
+        });
+        self
+    }
+
+    /// A duplex sheet: the front on side A, then the back on side B.
+    pub(crate) fn sheet(self, front: &[u8], back: &[u8], chunk: usize) -> Self {
+        self.side(Side::A, front, chunk).side(Side::B, back, chunk)
+    }
+
+    /// Any further `IMG ` reply, as given.
+    pub(crate) fn reply(mut self, tokens: &[u8], chunks: &[&[u8]]) -> Self {
+        self.entries.push(Entry::Img {
+            tokens: tokens.to_vec(),
+            chunks: chunks.iter().map(|c| c.to_vec()).collect(),
+        });
+        self
+    }
+
+    /// Any further steps, as given (a hang-up, a read error, silence).
+    pub(crate) fn then(mut self, steps: Vec<Step>) -> Self {
+        self.entries.push(Entry::Raw(steps));
+        self
+    }
+
+    fn render(self, no_sheets_left: bool) -> Vec<Step> {
+        let last_img = self
+            .entries
+            .iter()
+            .rposition(|e| matches!(e, Entry::Img { .. }));
+        let mut steps = self.prefix;
+        for (i, entry) in self.entries.into_iter().enumerate() {
+            match entry {
+                Entry::Img { mut tokens, chunks } => {
+                    if no_sheets_left && Some(i) == last_img {
+                        tokens.extend_from_slice(b"#lftd000");
+                    }
+                    let chunks: Vec<&[u8]> = chunks.iter().map(Vec::as_slice).collect();
+                    steps.extend(img_reply(&tokens, &chunks));
+                }
+                Entry::Raw(raw) => steps.extend(raw),
+            }
+        }
+        steps
+    }
+
+    /// The steps so far, with nothing added: the caller decides how the
+    /// scanner ends (for a scan that fails).
+    pub(crate) fn raw(self) -> Vec<Step> {
+        self.render(false)
+    }
+
+    /// A scan that ends normally: the last `IMG ` reply also says no sheets
+    /// are left, and the scanner answers `FIN `.
+    pub(crate) fn steps(self) -> Vec<Step> {
+        let mut steps = self.render(true);
+        steps.extend(fin_steps());
+        steps
+    }
+}
+
+/// What the session wrote, one entry per request frame: `LOCK`, `UNLOCK`,
+/// `FS X`, a command name (`STAT`, `FIN`, `IMG`, ...), `READ n` for a data
+/// read of reply length `n`, `PAYLOAD n` for a command payload of `n` bytes.
+pub(crate) fn sent(handle: &Handle) -> Vec<String> {
+    use super::frame::{TYPE_LOCK, TYPE_UNLOCK, decode_passthrough_header};
+    handle
+        .requests()
+        .iter()
+        .map(|(frame_type, payload)| match *frame_type {
+            TYPE_LOCK => "LOCK".to_string(),
+            TYPE_UNLOCK => "UNLOCK".to_string(),
+            _ => {
+                let header = decode_passthrough_header(payload).unwrap();
+                let body = &payload[8..];
+                if body == [0x1c, 0x58] {
+                    "FS X".to_string()
+                } else if body.is_empty() {
+                    format!("READ {}", header.reply_len)
+                } else if body.len() == 12 && body[4] == b'x' {
+                    String::from_utf8_lossy(&body[..4]).trim_end().to_string()
+                } else {
+                    format!("PAYLOAD {}", body.len())
+                }
+            }
+        })
+        .collect()
+}
+
+/// The scanner was released: `FIN ` and unlock are the last two requests and
+/// each appears exactly once, after exactly one lock.
+#[track_caller]
+pub(crate) fn assert_released(handle: &Handle) {
+    let all = sent(handle);
+    let tail = &all[all.len().saturating_sub(2)..];
+    assert_eq!(tail, ["FIN", "UNLOCK"], "{all:?}");
+    assert_eq!(all.iter().filter(|c| *c == "FIN").count(), 1, "{all:?}");
+    assert_eq!(all.iter().filter(|c| *c == "UNLOCK").count(), 1, "{all:?}");
+    assert_eq!(all.iter().filter(|c| *c == "LOCK").count(), 1, "{all:?}");
+}
+
+#[cfg(test)]
+mod tests;

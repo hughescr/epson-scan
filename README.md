@@ -228,6 +228,97 @@ writes the JSON for `tools/pdf-text-check.swift`. The page image or a crop of it
 goes to each configured reader, and the tiebreak request (above) to each
 `--tiebreak` tier, and nowhere else.
 
+## Scan one job from the feeder
+
+```sh
+scand scan HOST [--port 1865] [--dpi 300] [--out-dir DIR] [--spool-dir DIR] \
+    [--name NAME] [--record FILE] [--keep-spool] [--on-failure publish-partial|keep-spool] \
+    [--blank-check ocr|pixels] [--blank-threshold X] \
+    [--reader SPEC]... [--workers N] [--reader-timeout SECS] [--allow-remote-readers] \
+    [--show-text] [--strict] [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]
+```
+
+Opens one ESC/I-2 session (the scanner's network scan protocol) with the
+scanner at `HOST`, scans every sheet in the feeder in duplex, in colour, as
+JPEG at `--dpi` (200, 300 or 600), and turns the pages into one searchable
+PDF in `--out-dir` (default `~/Desktop`). The scanner is released at the end
+on every path, success or failure. An empty feeder is a distinct exit status
+and nothing is scanned.
+
+**Spool.** Every side is written to disk before any OCR, in a new owner-only
+directory `SPOOL-ROOT/<job-id>` (default root
+`~/Library/Application Support/scand/spool`, or `--spool-dir`): `side-NNNN.jpg`
+per complete side (written as `side-NNNN.jpg.part`, checked to be a whole JPEG,
+`fsync`ed, then renamed), and `manifest.json` (the scan parameters, the job's
+phase `scanning`, `scanned` or `failed`, the failure kind if any, the published
+path once there is one, and per side its number, sheet, face, size,
+`complete` and `blank`; counts and kinds only, never page text). Memory stays
+bounded while scanning: each chunk goes straight to disk. After the scan, as
+with `scand process`, the kept sides are held in memory together for OCR and
+the PDF writer.
+
+**Blank sides.** A side is a candidate when its grey thumbnail (1400 pixels on
+the long side, the outer 3 % margin ignored) has a paper-coloured median and
+less than `--blank-threshold` (default 0.0001, at most 0.05) of its pixels
+darker than 80 % of that median. With `--blank-check ocr` (the default) Vision
+must also find no text on a candidate before it is dropped; with `pixels` the
+pixel test alone decides. A failed test or a failed OCR keeps the side. The
+count and numbers of dropped sides go to stderr.
+
+**Publishing.** Pages go through the same code as `scand process` and are
+published with `Staging::publish_numbered`, so a name that exists becomes
+`NAME (2).pdf`, never a replacement. The name is `--name`, or
+`Scan YYYY-MM-DD HH.MM.SS` in local time; a partial document gets
+` (incomplete)` added. (`src/scan/name.rs` has a marked place for a
+model-suggested name; none is built.) The path of the published PDF is the
+only line on stdout. The spool is deleted after a successful publish unless
+`--keep-spool`; on any failure before a publish it is kept and its path is
+printed.
+
+**When a scan ends early** (a jam, a cancel at the scanner, a stall, a lost
+connection): with the default `--on-failure publish-partial` the complete
+sides scanned so far are published as `... (incomplete).pdf`; with
+`--on-failure keep-spool` nothing is published and the spool stays. The
+scanner is released either way.
+
+**Exit status.** 0 a complete document was published; 1 the scan was fine but no
+document was made (OCR or publish failed, or every side was blank; spool
+kept); 2 usage error; 3 feeder empty, nothing scanned; 4 scanner unreachable or
+locked by another client, nothing scanned; 5 the scan ended early and an
+incomplete PDF was published; 6 the scan ended early and nothing was published.
+The library type `scand::scan::JobResult` tells a caller (the trigger) whether
+the job finished or failed, whether the scanner is still reachable, and the
+feeder state if known.
+
+**Privacy.** Stderr holds counts, side numbers, timings and paths only; page
+text appears only with `--show-text`.
+
+### First hardware test
+
+Run this against the real scanner with the local readers you use for `process`
+(here, one LM Studio reader), with a scratch output directory so that no
+Desktop file is touched, and the spool and transcript kept for inspection:
+
+```sh
+mkdir -p ~/scand-test-out
+scand scan 192.0.2.220 --record ~/scand-test.transcript --keep-spool \
+    --out-dir ~/scand-test-out --reader lmstudio:MODEL
+```
+
+Put two or three sheets, including one blank back, in the feeder. Afterwards:
+
+- the exit status is 0 and stdout is the PDF's path;
+- stderr says `scanned N sides`, the blank sides dropped, and the spool path;
+- open the PDF: page order, no blank backs, text selectable;
+- in the spool directory, `manifest.json` has `"phase": "scanned"` and a
+  `published` path, and each `side-NNNN.jpg` opens;
+- run the same command with the feeder empty: exit status 3, no files.
+
+`--record FILE` writes every byte of the session and **the transcript contains
+the page images**: it is as private as the scans themselves. The file is
+created new (an existing file is never overwritten) with mode 0600. Delete it,
+and the kept spool, when done.
+
 ## Development gate
 
 All four must pass before a change is done:

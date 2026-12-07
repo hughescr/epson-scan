@@ -290,6 +290,143 @@ fn a05_read_errors_name_their_kind_and_never_their_payload() {
     );
 }
 
+/// `scand scan`'s job step, through the public API: what it prints, what its
+/// result shows and what its manifest records hold counts, indices and paths,
+/// never a word read from a page. Real `ImageIO` decodes the blank-side
+/// check; Vision is a fake that "reads" the secret.
+#[test]
+#[allow(clippy::too_many_lines)] // one scenario, set up in full
+fn a05_scan_job_output_holds_no_document_text() {
+    use chrono::{FixedOffset, TimeZone};
+    use scand::esci2::session::ScanSink;
+    use scand::esci2::token::{PageEnd, PageStart, Side};
+    use scand::scan::acquire::{Acquired, scan_params};
+    use scand::scan::job::{BlankCheck, OnFailure, Settings, finish};
+    use scand::scan::name::NoSuggestion;
+    use scand::scan::outcome::{Link, ScanEnd, ScannerStatus};
+    use scand::spool::{JobParams, MANIFEST_NAME, Spool};
+    use scand::trigger::Feeder;
+
+    let fixture = |dir: &str, name: &str| {
+        std::fs::read(format!(
+            "{}/tests/fixtures/{dir}/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap()
+    };
+    let text_side = fixture("vision", "upright.jpg");
+    let blank_side = fixture("scan", "blank-white.jpg");
+    let root = std::env::temp_dir().join(format!("scand-privacy-scan-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let out = root.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+
+    let started = FixedOffset::west_opt(8 * 3600)
+        .unwrap()
+        .with_ymd_and_hms(2026, 12, 6, 14, 30, 12)
+        .unwrap();
+    let mut spool = Spool::create(
+        &root.join("spool"),
+        "job",
+        started,
+        JobParams::from_para(&scan_params(300)),
+    )
+    .unwrap();
+    for (side, bytes) in [(Side::A, &text_side), (Side::B, &blank_side)] {
+        spool
+            .side_started(
+                side,
+                PageStart {
+                    width: 850,
+                    padding: 10,
+                    height_estimate: 1550,
+                },
+            )
+            .unwrap();
+        spool.data(side, bytes).unwrap();
+        spool
+            .side_ended(
+                side,
+                PageEnd {
+                    width: 850,
+                    height: 1550,
+                },
+            )
+            .unwrap();
+    }
+    let acquired = Acquired {
+        end: ScanEnd::Complete,
+        scanner: ScannerStatus {
+            link: Link::Up,
+            feeder: Some(Feeder::Empty),
+        },
+        warnings: Vec::new(),
+    };
+    let settings = Settings {
+        out_dir: &out,
+        name: None,
+        keep_spool: true,
+        on_failure: OnFailure::PublishPartial,
+        blank_threshold: scand::blank::MAX_DARK_FRACTION,
+        blank_check: BlankCheck::Ocr,
+        dpi: 300.0,
+        workers: 2,
+        readers: &[],
+        tiebreaks: &[],
+        tiebreak_context: tiebreak::Context::default(),
+        strict: false,
+        show_text: false,
+    };
+    let text_page = vision::Page {
+        width: 900,
+        height: 360,
+        lines: vec![text_line(
+            &format!("Dear {SECRET} customer your balance is due"),
+            100.0,
+        )],
+    };
+    let recognize = |images: &[Vec<u8>]| -> Vec<Result<vision::Page, VisionError>> {
+        images
+            .iter()
+            .map(|image| {
+                if *image == text_side {
+                    Ok(text_page.clone())
+                } else {
+                    Ok(vision::Page {
+                        width: 1275,
+                        height: 2100,
+                        lines: Vec::new(),
+                    })
+                }
+            })
+            .collect()
+    };
+    let mut stderr = Vec::new();
+    let result = finish(
+        spool,
+        acquired,
+        &settings,
+        &recognize,
+        &NoSuggestion,
+        started,
+        &mut stderr,
+    );
+    let stderr = String::from_utf8(stderr).unwrap();
+    let manifest =
+        std::fs::read_to_string(root.join("spool").join("job").join(MANIFEST_NAME)).unwrap();
+    let shown = format!("{stderr}\n{result:?}\n{manifest}");
+    let _ = std::fs::remove_dir_all(&root);
+
+    assert!(result.is_finished(), "{shown}");
+    assert_eq!(result.blank_dropped, [2], "{shown}");
+    for word in [SECRET, "Dear", "customer", "balance"] {
+        assert!(!shown.contains(word), "{word} leaked: {shown}");
+    }
+    // What it does hold: counts, indices, paths.
+    assert!(stderr.contains("scanned 2 sides"), "{stderr}");
+    assert!(stderr.contains("dropped 1 blank side: 2"), "{stderr}");
+}
+
 #[test]
 fn a05_vision_errors_never_carry_a_recognised_line() {
     let errors = [

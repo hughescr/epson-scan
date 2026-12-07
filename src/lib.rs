@@ -13,8 +13,12 @@
 //! searchable PDF, and the `scand process` command, are in [`pipeline`]. How
 //! output files are staged and published without replacing anything is in
 //! [`publish`]. The step that asks a larger hosted model to settle the words
-//! the readers disputed is in [`tiebreak`].
+//! the readers disputed is in [`tiebreak`]. The one-shot `scand scan` command
+//! (scan the feeder, spool the sides, drop blank ones, process and publish one
+//! PDF) is in [`scan`]; its job spool is in [`spool`] and its blank-side rule
+//! in [`blank`].
 
+pub mod blank;
 pub mod correct;
 pub mod esci2;
 pub mod imageio;
@@ -23,6 +27,10 @@ pub mod pdf;
 pub mod pipeline;
 pub mod publish;
 pub mod reader;
+pub mod scan;
+pub mod spool;
+#[cfg(test)]
+pub(crate) mod testdir;
 pub mod tiebreak;
 pub mod trigger;
 pub mod vision;

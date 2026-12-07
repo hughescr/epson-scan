@@ -125,7 +125,7 @@ pub struct Args {
 }
 
 /// The value after an option.
-fn next_value<'a>(
+pub(crate) fn next_value<'a>(
     rest: &mut std::slice::Iter<'a, OsString>,
     name: &str,
 ) -> Result<&'a OsString, String> {
@@ -134,7 +134,7 @@ fn next_value<'a>(
 
 /// The value of `--reader-timeout`: whole seconds, from
 /// [`MIN_TIMEOUT_SECS`] to [`MAX_TIMEOUT_SECS`].
-fn parse_timeout(text: &str) -> Result<Duration, String> {
+pub(crate) fn parse_timeout(text: &str) -> Result<Duration, String> {
     text.parse::<u64>()
         .ok()
         .filter(|s| (MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(s))
@@ -147,7 +147,7 @@ fn parse_timeout(text: &str) -> Result<Duration, String> {
 }
 
 /// The value of `--workers`: a whole number of at least 1.
-fn parse_workers(text: &str) -> Result<usize, String> {
+pub(crate) fn parse_workers(text: &str) -> Result<usize, String> {
     text.parse::<usize>()
         .ok()
         .filter(|&n| n >= 1)
@@ -268,7 +268,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
 /// without a scope prefix (a tier gets all of a request's pictures in one
 /// call, whatever the model), the same loopback rule and the same duplicate
 /// check.
-fn parse_tiebreaks(
+pub(crate) fn parse_tiebreaks(
     specs: &[String],
     options: &SpecOptions,
 ) -> Result<Vec<Box<dyn Reader>>, String> {
@@ -293,7 +293,9 @@ fn parse_tiebreaks(
 pub type Recognize<'a> = &'a dyn Fn(&[Vec<u8>]) -> Vec<Result<vision::Page, vision::VisionError>>;
 
 /// The real recogniser: Apple Vision.
-fn vision_recognize(images: &[Vec<u8>]) -> Vec<Result<vision::Page, vision::VisionError>> {
+pub(crate) fn vision_recognize(
+    images: &[Vec<u8>],
+) -> Vec<Result<vision::Page, vision::VisionError>> {
     vision::recognize_pages(images, &vision::Options::default(), vision::DEFAULT_WORKERS)
 }
 
@@ -482,39 +484,17 @@ fn run_checked(
     images: &[Vec<u8>],
     started: Instant,
 ) -> Result<(), String> {
-    let options = Options {
+    let settings = PageSettings {
+        readers: &args.readers,
+        tiebreaks: &args.tiebreaks,
+        tiebreak_context: args.tiebreak_context,
         workers: args.workers,
         dpi: args.dpi,
         // Raw readings are held only to be written out.
         keep_readings: args.dump_readings.is_some(),
-        ..Options::default()
+        show_text: args.show_text,
     };
-    let mut pages =
-        prepare(images, || recognize(images), &args.readers, &options).map_err(|e| {
-            if args.show_text {
-                e.reveal().to_string()
-            } else {
-                e.to_string()
-            }
-        })?;
-
-    // The disputes of the whole document go to the tiebreaker tiers, if any
-    // were asked for. With none, nothing is sent anywhere.
-    if !args.tiebreaks.is_empty() {
-        let report = tiebreak::run(
-            &mut pages,
-            images,
-            &args.tiebreaks,
-            &ImageIoCutter,
-            &tiebreak::Options {
-                context: args.tiebreak_context,
-                ..tiebreak::Options::default()
-            },
-        );
-        for request in &report.requests {
-            let _ = writeln!(err, "tiebreak request: {request}");
-        }
-    }
+    let pages = prepare_pages(images, recognize, &settings, err)?;
 
     for (path, page) in args.pages.iter().zip(&pages) {
         if args.show_text {
@@ -530,38 +510,15 @@ fn run_checked(
 
     let mut staged =
         Staging::create_beside(&args.out).map_err(|e| format!("{}: {e}", args.out.display()))?;
-    let reports = write_file(&mut staged, images, &pages, args.dpi)?;
-
-    // Words Vision found that the text layer lacks are said so, never
-    // silently dropped. `--strict` makes them an error, before anything is
-    // published (the staging file goes away with `staged`).
-    let missing = omissions(&pages, &reports);
-    for o in &missing {
-        let _ = writeln!(
-            err,
-            "{}: page {}: {} {} the text layer ({} lines refused by the writer)",
-            args.out.display(),
-            o.page + 1,
-            o.words,
-            if o.words == 1 {
-                "word is missing from"
-            } else {
-                "words are missing from"
-            },
-            o.lines_skipped
-        );
-    }
-    let total: usize = missing.iter().map(|o| o.words).sum();
-    if args.strict && total > 0 {
-        return Err(format!(
-            "--strict: {total} {} the text layer; nothing was published",
-            if total == 1 {
-                "word is missing from"
-            } else {
-                "words are missing from"
-            }
-        ));
-    }
+    let reports = write_document(
+        &mut staged,
+        images,
+        &pages,
+        args.dpi,
+        args.strict,
+        &args.out,
+        err,
+    )?;
 
     // The sidecar first: publishing the PDF is the last step.
     let sidecar = match &args.expected {
@@ -659,6 +616,118 @@ pub fn dump_readings(dir: &Path, pages: &[PreparedPage]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// What [`prepare_pages`] needs besides the images: the page pipeline's
+/// settings, shared by `scand process` and `scand scan`.
+pub(crate) struct PageSettings<'a> {
+    pub readers: &'a [Box<dyn Reader>],
+    pub tiebreaks: &'a [Box<dyn Reader>],
+    pub tiebreak_context: Context,
+    pub workers: usize,
+    pub dpi: f64,
+    /// Hold the readers' raw text (only to write it out).
+    pub keep_readings: bool,
+    pub show_text: bool,
+}
+
+/// Recognise and correct every page, then settle the readers' disputes with
+/// the tiebreaker tiers (one `tiebreak request:` line each on `err`). The step
+/// of a run before the PDF is written.
+///
+/// # Errors
+/// The pipeline's error as text; it holds document text only with
+/// `show_text`.
+pub(crate) fn prepare_pages(
+    images: &[Vec<u8>],
+    recognize: Recognize<'_>,
+    settings: &PageSettings<'_>,
+    err: &mut dyn Write,
+) -> Result<Vec<PreparedPage>, String> {
+    let options = Options {
+        workers: settings.workers,
+        dpi: settings.dpi,
+        keep_readings: settings.keep_readings,
+        ..Options::default()
+    };
+    let mut pages =
+        prepare(images, || recognize(images), settings.readers, &options).map_err(|e| {
+            if settings.show_text {
+                e.reveal().to_string()
+            } else {
+                e.to_string()
+            }
+        })?;
+
+    // The disputes of the whole document go to the tiebreaker tiers, if any
+    // were asked for. With none, nothing is sent anywhere.
+    if !settings.tiebreaks.is_empty() {
+        let report = tiebreak::run(
+            &mut pages,
+            images,
+            settings.tiebreaks,
+            &ImageIoCutter,
+            &tiebreak::Options {
+                context: settings.tiebreak_context,
+                ..tiebreak::Options::default()
+            },
+        );
+        for request in &report.requests {
+            let _ = writeln!(err, "tiebreak request: {request}");
+        }
+    }
+    Ok(pages)
+}
+
+/// Write the PDF into `staged`, report on `err` the words Vision found that
+/// the text layer lacks (as `label`'s pages), and with `strict` refuse a
+/// document that lacks any. Nothing is published here: dropping `staged`
+/// removes the file.
+///
+/// # Errors
+/// The writer's error, or the `--strict` refusal, as text.
+pub(crate) fn write_document(
+    staged: &mut Staging,
+    images: &[Vec<u8>],
+    pages: &[PreparedPage],
+    dpi: f64,
+    strict: bool,
+    label: &Path,
+    err: &mut dyn Write,
+) -> Result<Vec<crate::pdf::PageReport>, String> {
+    let reports = write_file(staged, images, pages, dpi)?;
+
+    // Words Vision found that the text layer lacks are said so, never
+    // silently dropped. `--strict` makes them an error, before anything is
+    // published (the staging file goes away with `staged`).
+    let missing = omissions(pages, &reports);
+    for o in &missing {
+        let _ = writeln!(
+            err,
+            "{}: page {}: {} {} the text layer ({} lines refused by the writer)",
+            label.display(),
+            o.page + 1,
+            o.words,
+            if o.words == 1 {
+                "word is missing from"
+            } else {
+                "words are missing from"
+            },
+            o.lines_skipped
+        );
+    }
+    let total: usize = missing.iter().map(|o| o.words).sum();
+    if strict && total > 0 {
+        return Err(format!(
+            "--strict: {total} {} the text layer; nothing was published",
+            if total == 1 {
+                "word is missing from"
+            } else {
+                "words are missing from"
+            }
+        ));
+    }
+    Ok(reports)
 }
 
 /// Write the PDF into the staging file and return the writer's reports.

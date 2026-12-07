@@ -1,0 +1,247 @@
+//! `scand scan`'s command line (no filesystem, no scanner), then the whole
+//! command in `run`.
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use super::{Args, DEFAULT_DPI, DEFAULT_PORT, parse_args};
+use crate::pipeline::DEFAULT_WORKERS;
+use crate::scan::job::{BlankCheck, OnFailure};
+use crate::tiebreak::Context;
+
+mod run;
+
+fn os(list: &[&str]) -> Vec<OsString> {
+    list.iter().map(OsString::from).collect()
+}
+
+fn parse(list: &[&str]) -> Result<Args, String> {
+    parse_args(&os(list))
+}
+
+fn error(list: &[&str]) -> String {
+    match parse(list) {
+        Err(message) => message,
+        Ok(_) => panic!("{list:?} should be rejected"),
+    }
+}
+
+#[test]
+fn the_host_alone_gets_every_default() {
+    let a = parse(&["192.0.2.220"]).unwrap();
+    assert_eq!(a.host, "192.0.2.220");
+    assert_eq!(a.port, DEFAULT_PORT);
+    assert_eq!(DEFAULT_PORT, 1865);
+    assert_eq!(a.dpi, DEFAULT_DPI);
+    assert_eq!(DEFAULT_DPI, 300);
+    assert_eq!(a.out_dir, None);
+    assert_eq!(a.spool_dir, None);
+    assert_eq!(a.name, None);
+    assert_eq!(a.record, None);
+    assert!(!a.keep_spool);
+    assert_eq!(a.on_failure, OnFailure::PublishPartial);
+    assert_eq!(a.blank_check, BlankCheck::Ocr);
+    assert!((a.blank_threshold - crate::blank::MAX_DARK_FRACTION).abs() < f64::EPSILON);
+    assert!(a.readers.is_empty() && a.tiebreaks.is_empty());
+    assert_eq!(a.workers, DEFAULT_WORKERS);
+    assert_eq!(a.reader_timeout, crate::reader::DEFAULT_TIMEOUT);
+    assert!(!a.allow_remote_readers && !a.show_text && !a.strict);
+    assert_eq!(a.tiebreak_context, Context::default());
+}
+
+#[test]
+fn a_full_command_line_parses() {
+    let a = parse(&[
+        "scanner.local",
+        "--port",
+        "1866",
+        "--dpi",
+        "600",
+        "--out-dir",
+        "/out",
+        "--spool-dir",
+        "/spool",
+        "--name",
+        "Tax 2026",
+        "--record",
+        "t.transcript",
+        "--keep-spool",
+        "--on-failure",
+        "keep-spool",
+        "--blank-threshold",
+        "0.0005",
+        "--blank-check",
+        "pixels",
+        "--reader",
+        "claude:haiku",
+        "--reader",
+        "lmstudio:paddleocr-vl-1.8",
+        "--workers",
+        "3",
+        "--reader-timeout",
+        "60",
+        "--show-text",
+        "--strict",
+        "--tiebreak",
+        "claude:sonnet",
+        "--tiebreak-context",
+        "paragraph",
+    ])
+    .unwrap();
+    assert_eq!(a.host, "scanner.local");
+    assert_eq!(a.port, 1866);
+    assert_eq!(a.dpi, 600);
+    assert_eq!(a.out_dir, Some(PathBuf::from("/out")));
+    assert_eq!(a.spool_dir, Some(PathBuf::from("/spool")));
+    assert_eq!(a.name.as_deref(), Some("Tax 2026"));
+    assert_eq!(a.record, Some(PathBuf::from("t.transcript")));
+    assert!(a.keep_spool);
+    assert_eq!(a.on_failure, OnFailure::KeepSpool);
+    assert!((a.blank_threshold - 0.0005).abs() < f64::EPSILON);
+    assert_eq!(a.blank_check, BlankCheck::Pixels);
+    let names: Vec<&str> = a.readers.iter().map(|r| r.name()).collect();
+    assert_eq!(names, ["claude:haiku", "lmstudio:paddleocr-vl-1.8"]);
+    assert_eq!(a.workers, 3);
+    assert_eq!(a.reader_timeout, Duration::from_secs(60));
+    assert!(a.show_text && a.strict);
+    assert_eq!(a.tiebreaks.len(), 1);
+    assert_eq!(a.tiebreak_context, Context::Paragraph);
+}
+
+#[test]
+fn options_may_come_before_or_after_the_host() {
+    let a = parse(&["--dpi", "200", "host", "--keep-spool"]).unwrap();
+    assert_eq!((a.host.as_str(), a.dpi, a.keep_spool), ("host", 200, true));
+}
+
+#[test]
+fn exactly_one_host_is_required() {
+    assert!(error(&[]).contains("host"));
+    assert!(error(&["a", "b"]).contains("host"));
+    assert!(error(&["--keep-spool"]).contains("host"));
+    assert!(error(&[""]).contains("host"));
+}
+
+#[test]
+fn a_host_that_is_not_utf8_is_refused() {
+    use std::os::unix::ffi::OsStringExt;
+    let args = [OsString::from_vec(vec![0x66, 0xff, 0x6f])];
+    let message = parse_args(&args).err().expect("refused");
+    assert!(message.contains("UTF-8"), "{message}");
+}
+
+#[test]
+fn the_dpi_is_one_the_feeder_lists() {
+    for ok in ["200", "300", "600"] {
+        assert_eq!(
+            parse(&["h", "--dpi", ok]).unwrap().dpi,
+            ok.parse::<u32>().unwrap()
+        );
+    }
+    for bad in [
+        "0", "50", "150", "301", "1200", "-300", "300.5", "x", "", "1e2",
+    ] {
+        let message = error(&["h", "--dpi", bad]);
+        assert!(message.contains("--dpi"), "{bad}: {message}");
+        assert!(message.contains("200, 300, 600"), "{bad}: {message}");
+    }
+    assert!(error(&["h", "--dpi"]).contains("--dpi"));
+}
+
+#[test]
+fn the_port_is_1_to_65535() {
+    assert_eq!(parse(&["h", "--port", "1"]).unwrap().port, 1);
+    assert_eq!(parse(&["h", "--port", "65535"]).unwrap().port, 65535);
+    for bad in ["0", "65536", "-1", "x", "", "18.65"] {
+        assert!(error(&["h", "--port", bad]).contains("--port"), "{bad}");
+    }
+    assert!(error(&["h", "--port"]).contains("--port"));
+}
+
+#[test]
+fn the_blank_threshold_is_a_fraction_up_to_five_percent() {
+    for ok in ["0", "0.0001", "0.05", "1e-5"] {
+        assert!(parse(&["h", "--blank-threshold", ok]).is_ok(), "{ok}");
+    }
+    for bad in ["-0.1", "0.06", "1", "nan", "inf", "x", ""] {
+        let message = error(&["h", "--blank-threshold", bad]);
+        assert!(message.contains("--blank-threshold"), "{bad}: {message}");
+    }
+}
+
+#[test]
+fn blank_check_and_on_failure_take_their_words_only() {
+    assert_eq!(
+        parse(&["h", "--blank-check", "ocr"]).unwrap().blank_check,
+        BlankCheck::Ocr
+    );
+    assert_eq!(
+        parse(&["h", "--blank-check", "pixels"])
+            .unwrap()
+            .blank_check,
+        BlankCheck::Pixels
+    );
+    assert!(error(&["h", "--blank-check", "vision"]).contains("--blank-check"));
+    assert_eq!(
+        parse(&["h", "--on-failure", "publish-partial"])
+            .unwrap()
+            .on_failure,
+        OnFailure::PublishPartial
+    );
+    assert!(error(&["h", "--on-failure", "delete"]).contains("--on-failure"));
+}
+
+#[test]
+fn the_name_is_validated_at_parse_time() {
+    assert_eq!(
+        parse(&["h", "--name", "Tax 2026.pdf"])
+            .unwrap()
+            .name
+            .as_deref(),
+        Some("Tax 2026")
+    );
+    for bad in ["a/b", "a:b", "", ".hidden", "a\nb"] {
+        let message = error(&["h", "--name", bad]);
+        assert!(message.contains("--name"), "{bad:?}: {message}");
+    }
+}
+
+#[test]
+fn the_reader_options_are_those_of_process() {
+    // Strict reader addresses: a remote host needs the opt-in.
+    let spec = "openai:http://10.0.0.5:8080/v1#m";
+    assert!(parse(&["h", "--reader", spec]).is_err());
+    parse(&["h", "--allow-remote-readers", "--reader", spec]).unwrap();
+    parse(&["h", "--reader", spec, "--allow-remote-readers"]).unwrap();
+    // The same reader twice is rejected.
+    assert!(
+        error(&["h", "--reader", "claude:haiku", "--reader", "claude:haiku"]).contains("--reader")
+    );
+    for ok in ["5", "1800"] {
+        assert!(parse(&["h", "--reader-timeout", ok]).is_ok());
+    }
+    for bad in ["4", "1801", "x"] {
+        assert!(error(&["h", "--reader-timeout", bad]).contains("--reader-timeout"));
+    }
+    assert!(error(&["h", "--workers", "0"]).contains("--workers"));
+    assert!(error(&["h", "--tiebreak", "page=claude:haiku"]).contains("--tiebreak"));
+    assert!(error(&["h", "--tiebreak-context", "all"]).contains("--tiebreak-context"));
+}
+
+#[test]
+fn unknown_options_and_missing_values_are_refused() {
+    assert!(error(&["h", "--bogus"]).contains("--bogus"));
+    assert!(error(&["h", "--out-dir"]).contains("--out-dir"));
+    assert!(error(&["h", "--record"]).contains("--record"));
+    assert!(error(&["h", "--spool-dir"]).contains("--spool-dir"));
+    assert!(error(&["h", "--name"]).contains("--name"));
+    // A page image from `process` is not an argument here.
+    assert!(error(&["h", "a.jpg"]).contains("host"));
+}
+
+#[test]
+fn a_repeated_single_value_option_is_refused() {
+    assert!(error(&["h", "--record", "a", "--record", "b"]).contains("--record"));
+    assert!(error(&["h", "--out-dir", "a", "--out-dir", "b"]).contains("--out-dir"));
+}

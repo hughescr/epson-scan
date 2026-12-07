@@ -11,7 +11,9 @@ pub mod session;
 pub mod token;
 pub mod transcript;
 
+// Visible to the whole crate's unit tests (the `scand scan` tests script a
+// scanner with the same builders as the session tests).
 #[cfg(test)]
-mod fixtures;
+pub(crate) mod fixtures;
 #[cfg(test)]
-mod testutil;
+pub(crate) mod testutil;
