@@ -97,7 +97,7 @@ use crate::reader::sanitise::sanitise;
 use crate::reader::{PADDLEOCR_MAX_PIXELS, PagePolicy, ReadError, Reader, Scope, StripPolicy};
 use crate::tiebreak::{self, TierStats};
 use crate::vision::{self, Point, VisionError};
-use crop::{Cutter, ImageIoCutter, strips};
+use crop::{Cutter, ImageIoCutter, MaskedRect, strips};
 use pool::{CloseOnDrop, Crop, CropBudget, Done, Job, Payload, Queue};
 pub use textlayer::{TextLayer, WordEdit};
 
@@ -1129,9 +1129,12 @@ pub fn prepare_page(
 ///    do not wait for Vision, so a Vision failure still costs them.
 /// 3. If any reader has `block` scope, then for each page Vision read: the
 ///    layout gives the blocks, [`crop::block_rects`] their crop rectangles,
-///    the [`Cutter`] cuts all of the page's crops in one call (one decode of
-///    the page), and one call per block and block-scope reader is queued. A
-///    block with no words is neither cut nor read. A crop that cannot be cut
+///    [`crop::block_masks`] the parts of each that are other blocks' lines
+///    and not the block's own, the [`Cutter`] cuts all of the page's crops
+///    in one call (one decode of the page) with those parts painted out where
+///    that is safe (never on a page that its orientation tag turns), and one
+///    call per block and block-scope reader is queued.
+///    A block with no words is neither cut nor read. A crop that cannot be cut
 ///    costs the readers' calls on that block only: each gets a failed outcome
 ///    ([`ReadError::Image`]) and nothing is sent.
 ///
@@ -1185,17 +1188,28 @@ fn queue_blocks<'a, B: AsRef<[u8]>>(
 ) -> (CropStats, Vec<Done>) {
     let block_readers = run.block_readers;
     let layout = layout::group_page(vision, &run.options.layout);
-    let wanted: Vec<(usize, PixelRect)> =
-        crop::block_rects(vision, &layout, run.options.crop_margin)
-            .into_iter()
-            .enumerate()
-            .filter_map(|(block, rect)| Some((block, rect?)))
-            .collect();
+    let all_rects = crop::block_rects(vision, &layout, run.options.crop_margin);
+    let wanted: Vec<(usize, PixelRect)> = all_rects
+        .iter()
+        .enumerate()
+        .filter_map(|(block, rect)| Some((block, (*rect)?)))
+        .collect();
     let mut stats = CropStats::default();
     let mut failed_calls = Vec::new();
     if wanted.is_empty() {
         return (stats, failed_calls);
     }
+    // Vision gives the boxes of a page whose orientation tag turns it in the
+    // turned page's coordinates, and the crops are cut from the stored
+    // pixels: on such a page a mask would paint the wrong pixels, so it is
+    // not masked. So is a page whose header cannot be read.
+    let stored_as_read = catch_unwind(AssertUnwindSafe(|| run.cutter.page_header(image.as_ref())))
+        .is_ok_and(|header| header.is_ok_and(|h| h.is_none_or(|h| h.is_upright())));
+    let masks = if stored_as_read {
+        crop::block_masks(vision, &layout, &all_rects)
+    } else {
+        Vec::new()
+    };
     let strippers = run.strippers();
     if !strippers.is_empty() {
         let block = Blocks {
@@ -1204,19 +1218,24 @@ fn queue_blocks<'a, B: AsRef<[u8]>>(
             vision,
             layout: &layout,
             wanted: &wanted,
+            masks: &masks,
         };
         return queue_striped_blocks(&block, readers, &strippers, run, feed, strips);
     }
-    let rects: Vec<PixelRect> = wanted.iter().map(|(_, r)| *r).collect();
+    let jobs: Vec<MaskedRect<'_>> = wanted
+        .iter()
+        .map(|&(block, rect)| MaskedRect::whole(rect, masks.get(block).map_or(&[], Vec::as_slice)))
+        .collect();
     let started = Instant::now();
-    let mut cuts = catch_unwind(AssertUnwindSafe(|| run.cutter.cut(image.as_ref(), &rects)))
-        .unwrap_or_else(|_| {
-            rects
-                .iter()
-                .map(|_| Err("the cutter panicked".to_owned()))
-                .collect()
-        });
-    cuts.resize_with(rects.len(), || {
+    let mut cuts = catch_unwind(AssertUnwindSafe(|| {
+        run.cutter.cut_masked(image.as_ref(), &jobs)
+    }))
+    .unwrap_or_else(|_| {
+        jobs.iter()
+            .map(|_| Err("the cutter panicked".to_owned()))
+            .collect()
+    });
+    cuts.resize_with(jobs.len(), || {
         Err("the cutter returned too few crops".to_owned())
     });
     stats.elapsed = started.elapsed();
@@ -1291,6 +1310,9 @@ struct Blocks<'p, 'a, B> {
     layout: &'p Layout,
     /// The blocks that have a crop, with its rectangle.
     wanted: &'p [(usize, PixelRect)],
+    /// Per block of the layout, the runs of its crop to paint out
+    /// ([`crop::block_masks`]).
+    masks: &'p [Vec<crop::Run>],
 }
 
 /// The rectangles each strip reader (of `strippers`) reads for each of the
@@ -1339,6 +1361,11 @@ fn plan_strips<B: AsRef<[u8]>>(
         .collect();
     let mut grays: Vec<Option<GrayImage>> = vec![None; blocks.wanted.len()];
     if !cuttable.is_empty() {
+        // The plan is made on the page as scanned, not on the painted crop:
+        // painting can break a table rule that the planner ignores as a rule
+        // only while it is unbroken, and painted pixels are a guess of who
+        // owns them. A neighbour's ink in a gap makes the planner keep that
+        // gap uncut, which is the safe side.
         let rects: Vec<PixelRect> = cuttable.iter().map(|&i| blocks.wanted[i].1).collect();
         let cut = catch_unwind(AssertUnwindSafe(|| {
             run.cutter.cut_gray(blocks.image.as_ref(), &rects)
@@ -1385,52 +1412,51 @@ struct CropAt {
 /// The rectangles to cut for `wanted` blocks with the strip readers' `plans`
 /// ([`plan_strips`]), and where each block's crops are among them. A block's
 /// whole rectangle is cut if `whole_wanted` (other readers read it) or if a
-/// strip reader reads it because the block was not cut for it.
-fn crop_list(
-    wanted: &[(usize, PixelRect)],
+/// strip reader reads it because the block was not cut for it. A strip is cut
+/// with its block's mask, painted on the block's whole rectangle (so a strip
+/// is those rows of the painted block); a block's crops are listed together,
+/// so the cutter paints the block once.
+fn crop_list<'p, B>(
+    blocks: &Blocks<'p, '_, B>,
     plans: &[Vec<Vec<PixelRect>>],
     whole_wanted: bool,
-) -> (Vec<PixelRect>, Vec<CropAt>) {
-    let mut rects: Vec<PixelRect> = Vec::new();
-    let mut at = Vec::with_capacity(wanted.len());
-    for ((_, rect), plan) in wanted.iter().zip(plans) {
-        let whole = (whole_wanted || plan.iter().any(|p| p.len() < 2)).then(|| {
-            rects.push(*rect);
-            rects.len() - 1
-        });
+) -> (Vec<MaskedRect<'p>>, Vec<CropAt>) {
+    let mut jobs: Vec<MaskedRect<'p>> = Vec::new();
+    let mut at = Vec::with_capacity(blocks.wanted.len());
+    for ((block, frame), plan) in blocks.wanted.iter().zip(plans) {
+        let mask = blocks.masks.get(*block).map_or(&[][..], Vec::as_slice);
+        let mut push = |rect: PixelRect| {
+            jobs.push(MaskedRect {
+                rect,
+                frame: *frame,
+                mask,
+            });
+            jobs.len() - 1
+        };
+        let whole = (whole_wanted || plan.iter().any(|p| p.len() < 2)).then(|| push(*frame));
         let strips = plan
             .iter()
-            .map(|p| {
-                (p.len() >= 2).then(|| {
-                    p.iter()
-                        .map(|r| {
-                            rects.push(*r);
-                            rects.len() - 1
-                        })
-                        .collect()
-                })
-            })
+            .map(|p| (p.len() >= 2).then(|| p.iter().map(|r| push(*r)).collect()))
             .collect();
         at.push(CropAt { whole, strips });
     }
-    (rects, at)
+    (jobs, at)
 }
 
-/// Every rectangle of `rects` cut from `image` in one call; each result can
-/// be taken once.
+/// Every crop of `jobs` cut from `image` in one call; each result can be
+/// taken once.
 fn cut_crops(
     image: &[u8],
-    rects: &[PixelRect],
+    jobs: &[MaskedRect<'_>],
     run: &Run<'_, '_>,
 ) -> Vec<Option<Result<Vec<u8>, String>>> {
-    let mut cuts =
-        catch_unwind(AssertUnwindSafe(|| run.cutter.cut(image, rects))).unwrap_or_else(|_| {
-            rects
-                .iter()
+    let mut cuts = catch_unwind(AssertUnwindSafe(|| run.cutter.cut_masked(image, jobs)))
+        .unwrap_or_else(|_| {
+            jobs.iter()
                 .map(|_| Err("the cutter panicked".to_owned()))
                 .collect()
         });
-    cuts.resize_with(rects.len(), || {
+    cuts.resize_with(jobs.len(), || {
         Err("the cutter returned too few crops".to_owned())
     });
     cuts.into_iter().map(Some).collect()
@@ -1461,15 +1487,15 @@ fn queue_striped_blocks<'a, B: AsRef<[u8]>>(
     // block's whole crop; else only the blocks that were not cut want it.
     let whole_wanted =
         !(run.block_readers.is_empty() && run.block_batchers.len() == strippers.len());
-    let (rects, at) = crop_list(blocks.wanted, &plans, whole_wanted);
-    let mut cuts = cut_crops(blocks.image.as_ref(), &rects, run);
+    let (jobs, at) = crop_list(blocks, &plans, whole_wanted);
+    let mut cuts = cut_crops(blocks.image.as_ref(), &jobs, run);
     let mut stats = CropStats {
         elapsed: started.elapsed(),
         ..CropStats::default()
     };
     // The crops are what was cut (the strips, not the rectangle of the
     // block they came from), so these count what is sent.
-    for (rect, cut) in rects.iter().zip(&cuts) {
+    for (rect, cut) in jobs.iter().map(|j| &j.rect).zip(&cuts) {
         match cut {
             Some(Ok(_)) => {
                 stats.cut += 1;

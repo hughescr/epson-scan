@@ -17,6 +17,7 @@
 
 use std::fs;
 use std::io::Read;
+use std::ops::Range;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -24,7 +25,7 @@ use flate2::read::ZlibDecoder;
 use scand::imageio::{
     DecodedImage, ImageError, MARK_BAND, MARK_BAR, MARK_GAP, Mark, PageShape, PixelRect, RgbaImage,
 };
-use scand::pipeline::crop::{Cutter, ImageIoCutter, ScaledRect};
+use scand::pipeline::crop::{Cutter, ImageIoCutter, MaskedRect, Run, ScaledRect};
 
 fn fixture(name: &str) -> Vec<u8> {
     let path = format!(
@@ -350,6 +351,375 @@ fn the_cutter_reports_an_undecodable_page_for_every_rectangle() {
     assert_eq!(cuts.len(), 2);
     assert!(cuts.iter().all(Result::is_err));
     assert_eq!(ImageIoCutter.cut(b"junk", &[]).len(), 0);
+}
+
+// ---- masked crops (neighbour text painted out) --------------------------------
+
+/// The runs of rows `rows` and columns `x0..x1`, sorted by row.
+fn runs(rows: std::ops::Range<u32>, x0: u32, x1: u32) -> Vec<Run> {
+    rows.map(|y| Run { y, x0, x1 }).collect()
+}
+
+#[test]
+fn a_masked_crop_blanks_the_masked_ink_with_paper_and_keeps_every_other_pixel() {
+    if !decoder_available() {
+        return;
+    }
+    let page = fixture("upright.jpg");
+    // Page pixel (45, 60) is black text; the crop starts at (40, 55), so the
+    // text is at (5, 5) in it. Mask rows 58..63 of columns 40..50 of the page.
+    let mask = runs(58..63, 40, 50);
+    let rect = rect(40, 55, 60, 12);
+    let plain = read_png(
+        ImageIoCutter
+            .cut(&page, &[rect])
+            .remove(0)
+            .as_ref()
+            .unwrap(),
+    );
+    let jobs = [MaskedRect::whole(rect, &mask)];
+    let masked = read_png(
+        ImageIoCutter
+            .cut_masked(&page, &jobs)
+            .remove(0)
+            .as_ref()
+            .unwrap(),
+    );
+    assert_eq!(
+        (masked.width, masked.height, masked.channels),
+        (plain.width, plain.height, plain.channels),
+        "same size and colour type"
+    );
+    assert!(plain.level(5, 5) < 40, "the page has ink there");
+    let mut changed = 0;
+    for y in 0..plain.height {
+        for x in 0..plain.width {
+            let inside = (3..8).contains(&y) && (0..10).contains(&x);
+            if inside {
+                assert!(
+                    masked.level(x, y) > 215,
+                    "masked pixel ({x}, {y}) is {}",
+                    masked.level(x, y)
+                );
+                changed += 1;
+            } else {
+                assert_eq!(
+                    masked.pixel(x, y),
+                    plain.pixel(x, y),
+                    "pixel ({x}, {y}) outside the mask changed"
+                );
+            }
+        }
+    }
+    assert_eq!(changed, 50);
+}
+
+#[test]
+fn a_crop_the_mask_does_not_touch_is_byte_identical_to_the_plain_crop() {
+    if !decoder_available() {
+        return;
+    }
+    let page = fixture("upright.jpg");
+    let (a, b) = (rect(40, 55, 60, 12), rect(300, 150, 80, 40));
+    let far = runs(250..260, 500, 600);
+    let plain = ImageIoCutter.cut(&page, &[a, b]);
+    let jobs = [
+        MaskedRect::whole(a, &[]),
+        MaskedRect::whole(b, &far),
+        // A strip of a frame whose mask touches only the frame's other rows.
+        MaskedRect {
+            rect: rect(300, 150, 80, 40),
+            frame: rect(300, 150, 400, 150),
+            mask: &far,
+        },
+    ];
+    let mut expected = plain;
+    expected.push(expected[1].clone());
+    assert_eq!(ImageIoCutter.cut_masked(&page, &jobs), expected);
+}
+
+#[test]
+fn masked_crops_fail_each_one_alone_and_an_undecodable_page_fails_all() {
+    if !decoder_available() {
+        return;
+    }
+    let page = fixture("upright.jpg");
+    let mask = runs(58..63, 40, 50);
+    // The review's rectangle: its bottom edge is past `u32::MAX`, and a run
+    // of the mask is in its first row.
+    let far = rect(0, u32::MAX, 1, 2);
+    let edge = [Run {
+        y: u32::MAX,
+        x0: 0,
+        x1: 1,
+    }];
+    let jobs = [
+        MaskedRect::whole(rect(5000, 5000, 10, 10), &mask),
+        MaskedRect::whole(far, &edge),
+        MaskedRect {
+            rect: rect(40, 55, 60, 12),
+            frame: far,
+            mask: &mask,
+        },
+        MaskedRect::whole(rect(40, 55, 60, 12), &mask),
+    ];
+    let cuts = ImageIoCutter.cut_masked(&page, &jobs);
+    assert_eq!(
+        cuts[0],
+        Err(ImageError::BadRect(rect(5000, 5000, 10, 10)).to_string())
+    );
+    assert_eq!(cuts[1], Err(ImageError::BadRect(far).to_string()));
+    // A frame outside the page is the crop's own rectangle.
+    assert_eq!(cuts[2], cuts[3]);
+    assert!(cuts[3].is_ok());
+    assert!(
+        ImageIoCutter
+            .cut_masked(b"junk", &jobs)
+            .iter()
+            .all(Result::is_err)
+    );
+}
+
+// ---- masked crops of synthetic pages: exact pixels -------------------------------
+
+/// A PNG file of `width` x `height` pixels, `depth` bits a sample, colour
+/// type `colour` (0 grey, 2 RGB, 3 palette, 6 RGBA), from its unfiltered
+/// rows (`samples`), with the palette `palette` if one is given.
+fn png(width: u32, height: u32, depth: u8, colour: u8, samples: &[u8], palette: &[u8]) -> Vec<u8> {
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use std::io::Write;
+    let stride = samples.len() / height as usize;
+    let mut raw = Vec::with_capacity(samples.len() + height as usize);
+    for row in samples.chunks_exact(stride) {
+        raw.push(0);
+        raw.extend_from_slice(row);
+    }
+    let mut z = ZlibEncoder::new(Vec::new(), Compression::fast());
+    z.write_all(&raw).unwrap();
+    let idat = z.finish().unwrap();
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |kind: &[u8], body: &[u8]| {
+        out.extend_from_slice(&u32::try_from(body.len()).unwrap().to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        let mut crc = flate2::Crc::new();
+        crc.update(kind);
+        crc.update(body);
+        out.extend_from_slice(&crc.sum().to_be_bytes());
+    };
+    let mut header = Vec::new();
+    header.extend_from_slice(&width.to_be_bytes());
+    header.extend_from_slice(&height.to_be_bytes());
+    header.extend_from_slice(&[depth, colour, 0, 0, 0]);
+    chunk(b"IHDR", &header);
+    if !palette.is_empty() {
+        chunk(b"PLTE", palette);
+    }
+    chunk(b"IDAT", &idat);
+    chunk(b"IEND", &[]);
+    out
+}
+
+/// The bit depth and colour type a PNG file says it has.
+fn png_format(bytes: &[u8]) -> (u8, u8) {
+    assert_eq!(&bytes[12..16], b"IHDR");
+    (bytes[24], bytes[25])
+}
+
+/// A grey page of `width` x `height`, paper 230, with black ink in the
+/// columns `xs` of the rows `ys` for each `(xs, ys)` of `ink`.
+fn grey_page(width: u32, height: u32, ink: &[(Range<u32>, Range<u32>)]) -> Vec<u8> {
+    let mut pixels = vec![230_u8; (width * height) as usize];
+    for (xs, ys) in ink {
+        for y in ys.clone() {
+            let row = (y * width) as usize;
+            pixels[row + xs.start as usize..row + xs.end as usize].fill(0);
+        }
+    }
+    pixels
+}
+
+/// The block of the strip tests: rectangle (20, 20, 200, 160) of a 300 x 200
+/// grey page, its own ink at rows 30..40 and 140..150, and a neighbour's
+/// word at columns 150..180 of rows 120..130, which its mask covers (rows
+/// 118..132, columns 148..182).
+fn striped_page() -> (Vec<u8>, PixelRect, Vec<Run>) {
+    let pixels = grey_page(
+        300,
+        200,
+        &[(30..120, 30..40), (30..120, 140..150), (150..180, 120..130)],
+    );
+    (
+        png(300, 200, 8, 0, &pixels, &[]),
+        rect(20, 20, 200, 160),
+        runs(118..132, 148, 182),
+    )
+}
+
+#[test]
+fn a_lower_strip_is_painted_exactly_in_its_rows_of_the_painted_block() {
+    if !decoder_available() {
+        return;
+    }
+    let (page, block, mask) = striped_page();
+    let (upper, lower) = (rect(20, 20, 200, 80), rect(20, 100, 200, 80));
+    let jobs = [
+        MaskedRect::whole(block, &mask),
+        MaskedRect {
+            rect: upper,
+            frame: block,
+            mask: &mask,
+        },
+        MaskedRect {
+            rect: lower,
+            frame: block,
+            mask: &mask,
+        },
+    ];
+    let cuts = ImageIoCutter.cut_masked(&page, &jobs);
+    let plain = ImageIoCutter.cut(&page, &[block, upper, lower]);
+    // The upper strip is not touched by the mask: the plain crop, exactly.
+    assert_eq!(cuts[1], plain[1]);
+    let whole = read_png(cuts[0].as_ref().unwrap());
+    let strip = read_png(cuts[2].as_ref().unwrap());
+    let plain_strip = read_png(plain[2].as_ref().unwrap());
+    assert_eq!(png_format(cuts[2].as_ref().unwrap()), (8, 0));
+    assert_eq!((strip.width, strip.height), (200, 80));
+    // The strip starts at page row 100: the mask's rows 118..132 are its
+    // rows 18..32, and its columns 148..182 are columns 128..162.
+    let mut changed = 0;
+    for y in 0..80 {
+        for x in 0..200 {
+            let painted = (18..32).contains(&y) && (128..162).contains(&x);
+            if painted {
+                assert_eq!(strip.level(x, y), 230, "painted ({x}, {y})");
+                if plain_strip.level(x, y) != 230 {
+                    changed += 1;
+                }
+            } else {
+                assert_eq!(
+                    strip.level(x, y),
+                    plain_strip.level(x, y),
+                    "({x}, {y}) changed"
+                );
+            }
+            // And it is the painted block's rows 80..160.
+            assert_eq!(strip.level(x, y), whole.level(x, y + 80), "({x}, {y})");
+        }
+    }
+    assert_eq!(changed, 30 * 10, "the neighbour's word is gone");
+}
+
+#[test]
+fn a_painted_crop_keeps_the_pages_grey_or_colour_format() {
+    if !decoder_available() {
+        return;
+    }
+    let (grey, block, mask) = striped_page();
+    let cut = ImageIoCutter.cut_masked(&grey, &[MaskedRect::whole(block, &mask)]);
+    assert_eq!(png_format(cut[0].as_ref().unwrap()), (8, 0));
+    assert_ne!(cut, ImageIoCutter.cut(&grey, &[block]), "painted");
+    // The same page in colour: a tinted paper and black ink.
+    let pixels = grey_page(
+        300,
+        200,
+        &[(30..120, 30..40), (30..120, 140..150), (150..180, 120..130)],
+    );
+    let rgb: Vec<u8> = pixels
+        .iter()
+        .flat_map(|&v| if v == 0 { [0, 0, 0] } else { [240, 230, 210] })
+        .collect();
+    let colour = png(300, 200, 8, 2, &rgb, &[]);
+    let cut = ImageIoCutter.cut_masked(&colour, &[MaskedRect::whole(block, &mask)]);
+    let bytes = cut[0].as_ref().unwrap();
+    assert_eq!(png_format(bytes), (8, 2));
+    let painted = read_png(bytes);
+    // Page (160, 125) is the neighbour's ink, now the paper's tint.
+    assert_eq!(painted.pixel(140, 105), [240, 230, 210]);
+    assert_eq!(painted.pixel(10, 15), [0, 0, 0], "own ink kept");
+}
+
+#[test]
+fn a_page_whose_format_cannot_be_kept_is_cut_plain_however_it_is_masked() {
+    if !decoder_available() {
+        return;
+    }
+    let (_, block, mask) = striped_page();
+    let pixels = grey_page(
+        300,
+        200,
+        &[(30..120, 30..40), (30..120, 140..150), (150..180, 120..130)],
+    );
+    // RGBA (8, 6), 16-bit grey (16, 0), and a palette (8, 3).
+    let rgba: Vec<u8> = pixels.iter().flat_map(|&v| [v, v, v, 200]).collect();
+    let grey16: Vec<u8> = pixels.iter().flat_map(|&v| [v, v]).collect();
+    let indexed: Vec<u8> = pixels.iter().map(|&v| u8::from(v != 0)).collect();
+    let pages = [
+        (png(300, 200, 8, 6, &rgba, &[]), (8, 6)),
+        (png(300, 200, 16, 0, &grey16, &[]), (16, 0)),
+        (
+            png(300, 200, 8, 3, &indexed, &[0, 0, 0, 230, 230, 230]),
+            (8, 3),
+        ),
+    ];
+    for (page, format) in pages {
+        let plain = ImageIoCutter.cut(&page, &[block]);
+        let cut = ImageIoCutter.cut_masked(&page, &[MaskedRect::whole(block, &mask)]);
+        assert_eq!(cut, plain, "{format:?}");
+        let plain_format = png_format(plain[0].as_ref().unwrap());
+        // ImageIO keeps alpha and 16-bit samples in the plain crop; however
+        // it writes a palette page, the masked crop is the same bytes.
+        if format != (8, 3) {
+            assert_eq!(plain_format, format);
+        }
+    }
+}
+
+#[test]
+fn a_large_grey_block_is_painted_by_its_true_size_and_colour_over_the_limit_is_not() {
+    if !decoder_available() {
+        return;
+    }
+    // 5000 x 4000 pixels: 20 MB of grey, under the 64 MiB limit; as colour
+    // it would take 80 MB at 4 bytes a pixel, over it.
+    let (width, height) = (5000_u32, 4000_u32);
+    let ink = [(100..200, 100..110), (4000..4100, 3000..3010)];
+    let pixels = grey_page(width, height, &ink);
+    let block = rect(0, 0, width, height);
+    let mask = runs(2998..3012, 3998, 4102);
+    let grey = png(width, height, 8, 0, &pixels, &[]);
+    let cut = ImageIoCutter.cut_masked(&grey, &[MaskedRect::whole(block, &mask)]);
+    let painted = read_png(cut[0].as_ref().unwrap());
+    assert_eq!(painted.level(4050, 3005), 230, "painted");
+    assert_eq!(painted.level(150, 105), 0, "own ink kept");
+    let rgb: Vec<u8> = pixels.iter().flat_map(|&v| [v, v, v]).collect();
+    let colour = png(width, height, 8, 2, &rgb, &[]);
+    assert_eq!(
+        ImageIoCutter.cut_masked(&colour, &[MaskedRect::whole(block, &mask)]),
+        ImageIoCutter.cut(&colour, &[block]),
+        "over the limit: the plain crop"
+    );
+}
+
+#[test]
+fn a_page_turned_by_its_exif_tag_is_masked_in_its_stored_pixels_like_the_plain_crop() {
+    if !decoder_available() {
+        return;
+    }
+    // The decoder and the plain crops ignore the orientation tag (the page
+    // is 900 x 360 as stored); the masked crop does too, so its runs, in
+    // the same stored pixels as the crop, land on the same ink.
+    let jpeg = fixture("upright.jpg");
+    let turned = with_orientation(&jpeg, 6);
+    let decoded = DecodedImage::decode(&turned).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (900, 360));
+    let mask = runs(58..63, 40, 50);
+    let job = [MaskedRect::whole(rect(40, 55, 60, 12), &mask)];
+    let a = read_png(ImageIoCutter.cut_masked(&jpeg, &job)[0].as_ref().unwrap());
+    let b = read_png(ImageIoCutter.cut_masked(&turned, &job)[0].as_ref().unwrap());
+    assert_eq!((b.width, b.height), (60, 12));
+    assert_eq!(a.pixels, b.pixels);
 }
 
 // ---- enlarged grayscale crops (the dispute tiebreaker) --------------------------

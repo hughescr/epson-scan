@@ -278,6 +278,49 @@ fn batch_matches_single_calls_in_input_order() {
     assert_eq!(single[2], Err(VisionError::UndecodableImage));
 }
 
+/// `jpeg` with an EXIF segment that says `orientation`, put right after the
+/// start of image marker.
+fn with_orientation(jpeg: &[u8], orientation: u16) -> Vec<u8> {
+    let mut segment = vec![0xFF, 0xE1, 0x00, 0x22];
+    segment.extend_from_slice(b"Exif\0\0");
+    segment.extend_from_slice(&[b'I', b'I', 0x2A, 0x00, 8, 0, 0, 0, 1, 0]);
+    segment.extend_from_slice(&[0x12, 0x01, 3, 0, 1, 0, 0, 0]);
+    segment.extend_from_slice(&orientation.to_le_bytes());
+    segment.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    let mut out = jpeg[..2].to_vec();
+    out.extend_from_slice(&segment);
+    out.extend_from_slice(&jpeg[2..]);
+    out
+}
+
+#[test]
+fn an_exif_turned_page_is_read_in_turned_coordinates_not_in_its_stored_pixels() {
+    // Vision honours the orientation tag of the bytes it is given: the text
+    // is read, but its boxes are where the text is on the page as displayed,
+    // scaled by the stored size. The page size, the block crops, their masks
+    // and the PDF all use the stored pixels, so on a page whose tag is not 1
+    // the boxes and the pixels disagree. The pipeline therefore does not
+    // mask the crops of such a page.
+    if !vision_available() {
+        return;
+    }
+    let jpeg = fixture("upright.jpg");
+    let mut recognizer = TextRecognizer::new(&Options::default());
+    let plain = recognizer.recognize(&jpeg).unwrap();
+    let up = recognizer.recognize(&with_orientation(&jpeg, 1)).unwrap();
+    assert_eq!(up, plain, "tag 1 is the stored page");
+    let first = &plain.lines[0].bounds;
+    assert!(first.x < 45.0 && first.y < 45.0, "{first:?}");
+    for tag in [3_u16, 6, 8] {
+        let turned = recognizer.recognize(&with_orientation(&jpeg, tag)).unwrap();
+        assert_eq!((turned.width, turned.height), (900, 360), "stored size");
+        assert_eq!(turned.lines[0].text, plain.lines[0].text, "tag {tag}");
+        let b = &turned.lines[0].bounds;
+        let moved = (b.x - first.x).abs() > 50.0 || (b.y - first.y).abs() > 50.0;
+        assert!(moved, "tag {tag}: {b:?} is where the stored text is");
+    }
+}
+
 #[test]
 fn batch_edge_cases() {
     // No Vision call succeeds here, so these run in the sandbox too.

@@ -706,7 +706,42 @@ read down each column in turn.
      output tokens. A crop is the block's bounds plus a margin of half the
      page's median line height, cut from the original JPEG at full resolution
      and sent as lossless PNG, so the model sees the scan's own pixels. Each
-     page is decoded once and all its crops are cut from that decode.
+     page is decoded once and all its crops are cut from that decode. The
+     crop's rectangle takes in text of other blocks where it reaches them (a
+     column next door, a line within the margin, the lines of a block nested
+     in an L-shaped one), and a reader reads what it is shown, so most of
+     that text is painted out before the crop is encoded
+     (`pipeline/crop/mask.rs`). Erasing the block's own ink is worse than
+     leaving a neighbour's in view, so the mask leaves a pixel alone whenever
+     its owner is uncertain. What is painted is another block's line,
+     Vision's text quadrilateral (so a skewed line covers only its text),
+     grown by 0.2 of its height (on the synthetic pages ink continues past
+     Vision's boxes by under 0.1 of the line height for nine lines in ten).
+     What is never painted is the block's own lines and their words, each
+     grown by 0.15 of its height, and, outside the neighbours'
+     quadrilaterals, its lines grown by 0.3: the gap between an own line and
+     a neighbour's is contested and stays, so a neighbour's ascenders or
+     descenders near the block's own text can stay in view. Growing never
+     shrinks a shape: a quadrilateral that is not nearly a parallelogram is
+     grown as its bounding box, and corners that are collinear, cross or
+     are not finite are not used (an own line or word is then protected by
+     its box, a neighbour's line is not painted, and a block with an own
+     line that cannot be placed at all is not masked). Each painted region
+     takes the per-channel median of the unpainted pixels around it, so a
+     dark callout is painted dark; a region whose border pixels are too few
+     or disagree is left as it is. A block's mask is planned in bounded
+     work: lines are indexed by bands of rows, a crop whose mask would need
+     over 262,144 spans, or a page whose masks would keep over 32 MiB of runs,
+     leaves the rest unmasked. The crop keeps its size, so the model's pixel
+     limits are as without a mask. A crop that no painted run touches is cut
+     exactly as without a mask, and so is a crop whose page is not 8-bit grey
+     or 8-bit RGB without alpha (its own format is kept), whose painting
+     buffer would be over 64 MiB, or whose pixels cannot be had. A page whose
+     orientation tag turns it is not masked: Vision gives that page's boxes
+     in the turned page's coordinates while crops are cut from the stored
+     pixels (the crops themselves are misplaced there too). The dispute
+     tiebreaker's pictures are not masked; they keep neighbours out with
+     their own padding rule (Dispute tiebreaking, below).
    - OvisOCR2 reads **a whole page per call** with the prompt its model card
      documents, verbatim. It is a Qwen3.5-0.8B vision-language model after OCR
      post-training. It answers in Markdown with HTML tables and image
@@ -1101,7 +1136,11 @@ can be mixed (`src/reader/engine.rs`).
   block whose greyscale would be over 64 MiB is read whole without being
   looked at. Option validation refuses strips with a floor
   above 56,448, because a strip enlarged to the model's own floor corrupts digit
-  columns. The strips of a block are batch items like any crop: they count
+  columns. The strip cutter plans on the block's pixels as scanned, not
+  painted: painting can break a table rule that the planner ignores only while
+  it is unbroken, and a neighbour's ink in a gap only keeps that gap uncut.
+  Each strip is then those rows of the block's crop painted with the block's
+  mask, so a strip shows what the whole crop would. The strips of a block are batch items like any crop: they count
   against the 48-crop limit, the 256 MiB crop budget and the batch deadline,
   and the run's crop counters (cut, failed, oversize) count the crops cut, the
   strips and not the block they came from; the lane (`pipeline/lane.rs`) joins

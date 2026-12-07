@@ -255,8 +255,17 @@ transcription instruction in `src/reader.rs`.
 Block crops are the block's bounds padded by half the page's median line height
 and clamped to the page, cut from the original JPEG at full resolution and sent
 as lossless PNG. Each page is decoded once (ImageIO), and every block of it is
-cut from that one decode. A block with no words is not cut or read. A block that
-cannot be cut, or a failed block call, costs only that block's reading.
+cut from that one decode. Where a crop takes in the lines of another block (a
+column next door, a line inside the margin, a block nested in an L-shaped one),
+most of those lines are painted over with the paper colour around them, and the
+crop keeps its size. Wherever a pixel might be the block's own ink (the gap
+right next to its own lines, its own words' boxes), it is left alone, so a
+neighbour's text close to the block can stay in view; a crop is sent unpainted
+if its page is not 8-bit grey or RGB without alpha, is turned by an orientation
+tag, or the mask would be too large. The tiebreaker's pictures are not painted.
+A block with no
+words is not cut or read. A block that cannot be cut, or a failed block call,
+costs only that block's reading.
 
 Each call has a timeout, 120 s unless `--reader-timeout SECS` (5 to 1800) says
 otherwise; it covers a whole `claude` call and a whole HTTP request, both

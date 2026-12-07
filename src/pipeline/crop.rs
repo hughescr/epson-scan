@@ -24,16 +24,34 @@
 //! size and orientation without a decode, so the caller can reserve the
 //! memory first.
 //!
+//! A block's rectangle takes in text of its neighbours (a column next door, a
+//! line the margin reaches, the lines of a block nested in an L-shaped one).
+//! [`block_masks`] (the [`mask`] module) says which parts of each rectangle
+//! are other blocks' lines and not the block's own, and
+//! [`Cutter::cut_masked`] paints those over with the paper colour around
+//! them, so the crop keeps its size and shows little of its neighbours.
+//! Whatever might be the block's own ink is left alone, so neighbour text
+//! close to the block's own can stay. A crop that no painted run touches is
+//! cut exactly as by [`Cutter::cut`]; so is a crop of a page whose sample
+//! format could not be kept (anything but 8-bit grey or RGB without alpha).
+//! The dispute tiebreaker's crops ([`Cutter::cut_scaled`]) are not masked.
+//!
 //! [`strips`] cuts a block's rectangle into full-width strips of a few text
 //! lines for the readers that ask for them ([`crate::reader::StripPolicy`]).
-//! It is pure code on the block's pixels, which come from
-//! [`Cutter::cut_gray`].
+//! It is pure code on the block's pixels as scanned, which come from
+//! [`Cutter::cut_gray`]; each strip is then cut with its block's mask,
+//! painted on the whole block (its [`MaskedRect::frame`]).
 
-use crate::imageio::{DecodedImage, GrayImage, ImageHeader, Mark, PageShape, PixelRect, RgbaImage};
+use crate::imageio::{
+    CropPixels, DecodedImage, GrayImage, ImageHeader, Mark, PageShape, PixelRect, RgbaImage,
+};
 use crate::layout::{self, Layout};
 use crate::vision;
 
+pub mod mask;
 pub mod strips;
+
+pub use mask::{Run, block_masks};
 
 /// The default crop margin, as a multiple of the page's median line height.
 pub const DEFAULT_MARGIN_FACTOR: f64 = 0.5;
@@ -148,6 +166,35 @@ pub struct ScaledRect {
     pub mark: Option<Mark>,
 }
 
+/// One crop to cut with parts of it painted out: a rectangle, the rectangle
+/// the mask is painted on (`frame`: the block's whole crop), and the runs of
+/// the page ([`block_masks`]) to paint. The paper colour of a painted region
+/// is taken from the frame's pixels, so a strip of a block is exactly those
+/// rows of the painted block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MaskedRect<'a> {
+    /// The rectangle to cut, in the page's pixels.
+    pub rect: PixelRect,
+    /// The rectangle the mask is painted on, in the page's pixels; it holds
+    /// `rect`. A frame that does not, or that is not inside the page, is
+    /// taken to be `rect`.
+    pub frame: PixelRect,
+    /// The runs to paint, sorted by row, in the page's pixels.
+    pub mask: &'a [Run],
+}
+
+impl<'a> MaskedRect<'a> {
+    /// A whole crop: `rect` painted on itself.
+    #[must_use]
+    pub fn whole(rect: PixelRect, mask: &'a [Run]) -> Self {
+        Self {
+            rect,
+            frame: rect,
+            mask,
+        }
+    }
+}
+
 /// Cuts a page image into block crops.
 pub trait Cutter: Sync {
     /// The lossless crop of every rectangle in `rects` from the encoded page
@@ -166,6 +213,16 @@ pub trait Cutter: Sync {
             .iter()
             .map(|_| Err("this cutter cannot read pixels".to_owned()))
             .collect()
+    }
+
+    /// Like [`cut`](Self::cut), with the parts of each crop that are other
+    /// blocks' lines painted out ([`mask`]) where that can be done safely; a
+    /// crop that no painted run touches is cut exactly as `cut` does. The
+    /// default cannot paint, and cuts the plain crops: the block is then read
+    /// with its neighbours' text in view.
+    fn cut_masked(&self, image: &[u8], jobs: &[MaskedRect<'_>]) -> Vec<Result<Vec<u8>, String>> {
+        let rects: Vec<PixelRect> = jobs.iter().map(|j| j.rect).collect();
+        self.cut(image, &rects)
     }
 
     /// The size and orientation of the encoded page `image`, read from its
@@ -202,8 +259,10 @@ pub trait Cutter: Sync {
 
     /// Like [`cut`](Self::cut), enlarging each crop by its own integer factor
     /// and encoding it as a grayscale PNG (the dispute tiebreaker's crops).
-    /// The default cuts unscaled crops through [`cut`](Self::cut) and refuses
-    /// any enlargement, for a cutter that cannot scale.
+    /// No neighbour mask is painted on these: the tiebreaker keeps other
+    /// lines out of its pictures by how it pads them. The default cuts
+    /// unscaled crops through [`cut`](Self::cut) and refuses any enlargement,
+    /// for a cutter that cannot scale.
     fn cut_scaled(&self, image: &[u8], jobs: &[ScaledRect]) -> Vec<Result<Vec<u8>, String>> {
         let rects: Vec<PixelRect> = jobs.iter().map(|j| j.rect).collect();
         let mut cuts = self.cut(image, &rects);
@@ -218,6 +277,100 @@ pub trait Cutter: Sync {
             }
         }
         cuts
+    }
+}
+
+/// Whether `outer` holds `inner`.
+fn holds(outer: PixelRect, inner: PixelRect) -> bool {
+    inner.x >= outer.x
+        && inner.y >= outer.y
+        && u64::from(inner.x) + u64::from(inner.width)
+            <= u64::from(outer.x) + u64::from(outer.width)
+        && u64::from(inner.y) + u64::from(inner.height)
+            <= u64::from(outer.y) + u64::from(outer.height)
+}
+
+/// One painted frame: which frame and mask, its pixels (`None` if it could
+/// not be painted) and the runs that were painted.
+struct Painted<'a> {
+    frame: PixelRect,
+    mask: &'a [Run],
+    pixels: Option<CropPixels>,
+    runs: Vec<Run>,
+}
+
+/// Cuts the masked crops of one decoded page. The strips of a block come one
+/// after another with the same frame and mask, so the frame is painted once
+/// for all of them.
+struct MaskedCutter<'d, 'a> {
+    decoded: &'d DecodedImage,
+    last: Option<Painted<'a>>,
+}
+
+impl<'a> MaskedCutter<'_, 'a> {
+    /// One masked crop as a PNG. A crop that no painted run touches is the
+    /// plain crop, byte for byte; so is a crop whose frame cannot be painted
+    /// (its page format cannot be kept, it is over [`mask::MAX_BYTES`], or
+    /// its pixels cannot be had): a mask is best effort.
+    fn cut(&mut self, job: MaskedRect<'a>) -> Result<Vec<u8>, String> {
+        let decoded = self.decoded;
+        let plain = || decoded.crop_png(job.rect).map_err(|e| e.to_string());
+        // A rectangle outside the page is the plain cut's error, before any
+        // arithmetic on it.
+        if !decoded.contains(job.rect) || !mask::touches(job.mask, job.rect) {
+            return plain();
+        }
+        let frame = if decoded.contains(job.frame) && holds(job.frame, job.rect) {
+            job.frame
+        } else {
+            job.rect
+        };
+        let same = |p: &Painted<'_>| {
+            p.frame == frame
+                && p.mask.len() == job.mask.len()
+                && std::ptr::eq(p.mask.as_ptr(), job.mask.as_ptr())
+        };
+        if !self.last.as_ref().is_some_and(same) {
+            self.last = None;
+            self.last = Some(paint_frame(decoded, frame, job.mask));
+        }
+        let Some(painted) = self.last.as_ref() else {
+            return plain();
+        };
+        match &painted.pixels {
+            Some(pixels) if mask::touches(&painted.runs, job.rect) => {
+                pixels.png_of(job.rect).or_else(|_| plain())
+            }
+            _ => plain(),
+        }
+    }
+}
+
+/// `frame` of the page with `mask` painted on it, if the page's format can
+/// be kept and the frame's pixels are within [`mask::MAX_BYTES`].
+fn paint_frame<'a>(decoded: &DecodedImage, frame: PixelRect, mask: &'a [Run]) -> Painted<'a> {
+    let unpainted = Painted {
+        frame,
+        mask,
+        pixels: None,
+        runs: Vec::new(),
+    };
+    let Some(channels) = decoded.paint_channels() else {
+        return unpainted;
+    };
+    let bytes = (u64::from(frame.width) * u64::from(frame.height)).checked_mul(channels as u64);
+    if bytes.is_none_or(|b| b > mask::MAX_BYTES) {
+        return unpainted;
+    }
+    let Ok(mut pixels) = decoded.crop_pixels(frame) else {
+        return unpainted;
+    };
+    let runs = mask::paint(pixels.pixels_mut(), channels, frame, mask);
+    Painted {
+        frame,
+        mask,
+        pixels: Some(pixels),
+        runs,
     }
 }
 
@@ -243,6 +396,19 @@ impl Cutter for ImageIoCutter {
                 .map(|&r| decoded.crop_gray(r).map_err(|e| e.to_string()))
                 .collect(),
             Err(e) => rects.iter().map(|_| Err(e.to_string())).collect(),
+        })
+    }
+
+    fn cut_masked(&self, image: &[u8], jobs: &[MaskedRect<'_>]) -> Vec<Result<Vec<u8>, String>> {
+        objc2::rc::autoreleasepool(|_| match DecodedImage::decode(image) {
+            Ok(decoded) => {
+                let mut cutter = MaskedCutter {
+                    decoded: &decoded,
+                    last: None,
+                };
+                jobs.iter().map(|&j| cutter.cut(j)).collect()
+            }
+            Err(e) => jobs.iter().map(|_| Err(e.to_string())).collect(),
         })
     }
 

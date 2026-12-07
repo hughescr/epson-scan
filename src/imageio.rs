@@ -45,8 +45,8 @@ use objc2_core_foundation::{
     CGPoint, CGRect, CGSize, kCFBooleanTrue,
 };
 use objc2_core_graphics::{
-    CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext, CGImage,
-    CGImageAlphaInfo, CGInterpolationQuality,
+    CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGColorSpaceModel, CGContext,
+    CGImage, CGImageAlphaInfo, CGInterpolationQuality,
 };
 use objc2_image_io::{CGImageDestination, CGImageSource, kCGImageSourceShouldCacheImmediately};
 
@@ -175,6 +175,103 @@ impl GrayImage {
     #[must_use]
     pub fn pixels(&self) -> &[u8] {
         &self.pixels
+    }
+}
+
+/// A crop's pixels at its own size, in the page's own colour space and
+/// sample format, for code that paints on them before the crop is encoded
+/// ([`crate::pipeline::crop`] paints out the lines of other blocks). Made by
+/// [`DecodedImage::crop_pixels`] for a page that
+/// [`DecodedImage::paint_channels`] says can be painted.
+pub struct CropPixels {
+    rect: PixelRect,
+    channels: usize,
+    pixels: Vec<u8>,
+    space: CFRetained<CGColorSpace>,
+}
+
+impl CropPixels {
+    /// The page rectangle the pixels are of.
+    #[must_use]
+    pub fn rect(&self) -> PixelRect {
+        self.rect
+    }
+
+    /// Bytes a pixel: 1 (grey) or 4 (red, green, blue, one byte that is not
+    /// colour).
+    #[must_use]
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
+    /// The pixels, `width * height * channels` bytes, row by row from the
+    /// top.
+    pub fn pixels_mut(&mut self) -> &mut [u8] {
+        &mut self.pixels
+    }
+
+    /// The pixels of `part` (page pixels, inside [`rect`](Self::rect)) as a
+    /// PNG file, in the colour space and sample format of the page: 8-bit
+    /// grey, or 8-bit colour with no alpha.
+    ///
+    /// # Errors
+    /// [`ImageError::BadRect`] if `part` is empty or not inside the crop,
+    /// [`ImageError::Encode`] if `CoreGraphics` fails.
+    pub fn png_of(&self, part: PixelRect) -> Result<Vec<u8>, ImageError> {
+        let inside = part.width > 0
+            && part.height > 0
+            && part.x >= self.rect.x
+            && part.y >= self.rect.y
+            && u64::from(part.x) + u64::from(part.width)
+                <= u64::from(self.rect.x) + u64::from(self.rect.width)
+            && u64::from(part.y) + u64::from(part.height)
+                <= u64::from(self.rect.y) + u64::from(self.rect.height);
+        if !inside {
+            return Err(ImageError::BadRect(part));
+        }
+        let stride = self.rect.width as usize * self.channels;
+        let columns = part.width as usize;
+        let row_bytes = columns * self.channels;
+        let left = (part.x - self.rect.x) as usize * self.channels;
+        let top = (part.y - self.rect.y) as usize;
+        // The part's rows, copied into a buffer of their own (a strip of a
+        // block is a few rows of it).
+        let mut pixels = Vec::with_capacity(row_bytes * part.height as usize);
+        for row in self.pixels[top * stride..]
+            .chunks_exact(stride)
+            .take(part.height as usize)
+        {
+            pixels.extend_from_slice(&row[left..left + row_bytes]);
+        }
+        let info = if self.channels == 1 {
+            CGImageAlphaInfo::None
+        } else {
+            CGImageAlphaInfo::NoneSkipLast
+        };
+        // SAFETY: `pixels` holds `columns * rows * channels` bytes (the rows
+        // copied above), 8 bits per component and `columns * channels` bytes
+        // a row, as passed; the context and the image made from it are the
+        // only users of the buffer, which is neither moved nor changed until
+        // the PNG is encoded; the bitmap info is one that an 8-bit gray or
+        // RGB space supports.
+        let context = unsafe {
+            CGBitmapContextCreate(
+                pixels.as_mut_ptr().cast(),
+                columns,
+                part.height as usize,
+                8,
+                row_bytes,
+                Some(&self.space),
+                info.0,
+            )
+        }
+        .ok_or(ImageError::Encode)?;
+        let image = CGBitmapContextCreateImage(Some(&context)).ok_or(ImageError::Encode)?;
+        drop(context);
+        let png = encode_png(&image);
+        drop(image);
+        drop(pixels);
+        png
     }
 }
 
@@ -785,13 +882,102 @@ impl DecodedImage {
         encode_png(&crop)
     }
 
-    /// The pixels of `rect`, sharing the decoded image's memory.
-    fn crop(&self, rect: PixelRect) -> Result<CFRetained<CGImage>, ImageError> {
-        let inside = rect.width > 0
+    /// Whether `rect` has an area and lies wholly inside the image.
+    #[must_use]
+    pub fn contains(&self, rect: PixelRect) -> bool {
+        rect.width > 0
             && rect.height > 0
             && u64::from(rect.x) + u64::from(rect.width) <= u64::from(self.width)
-            && u64::from(rect.y) + u64::from(rect.height) <= u64::from(self.height);
-        if !inside {
+            && u64::from(rect.y) + u64::from(rect.height) <= u64::from(self.height)
+    }
+
+    /// The bytes a pixel of [`crop_pixels`](Self::crop_pixels) takes (1 for
+    /// grey, 4 for colour), or `None` if the page's pixels cannot be edited
+    /// and encoded again as they are: only 8-bit grey and 8-bit RGB with no
+    /// alpha can. A page with alpha, 16-bit samples, a palette, or another
+    /// colour model (CMYK, Lab) is not painted, so its crops keep their own
+    /// representation.
+    #[must_use]
+    pub fn paint_channels(&self) -> Option<usize> {
+        let image = Some(&*self.image);
+        if CGImage::is_mask(image) || CGImage::bits_per_component(image) != 8 {
+            return None;
+        }
+        let alpha = CGImage::alpha_info(image);
+        let opaque = alpha == CGImageAlphaInfo::None
+            || alpha == CGImageAlphaInfo::NoneSkipLast
+            || alpha == CGImageAlphaInfo::NoneSkipFirst;
+        if !opaque {
+            return None;
+        }
+        let space = CGImage::color_space(image)?;
+        let components = CGColorSpace::number_of_components(Some(&space));
+        match CGColorSpace::model(Some(&space)) {
+            CGColorSpaceModel::Monochrome if components == 1 => Some(1),
+            CGColorSpaceModel::RGB if components == 3 => Some(4),
+            _ => None,
+        }
+    }
+
+    /// The pixels of `rect` at their own size, in the page's own colour
+    /// space, as 8-bit grey or 8-bit colour (whichever the page is), for code
+    /// that edits them. The page's pixels are copied, not converted.
+    ///
+    /// # Errors
+    /// [`ImageError::BadRect`] if the rectangle has no area or is not wholly
+    /// inside the image, [`ImageError::Encode`] if the page cannot be painted
+    /// ([`paint_channels`](Self::paint_channels)), the pixel buffer cannot be
+    /// made or `CoreGraphics` fails.
+    pub fn crop_pixels(&self, rect: PixelRect) -> Result<CropPixels, ImageError> {
+        let crop = self.crop(rect)?;
+        let channels = self.paint_channels().ok_or(ImageError::Encode)?;
+        let space = CGImage::color_space(Some(&crop)).ok_or(ImageError::Encode)?;
+        let columns = usize::try_from(rect.width).map_err(|_| ImageError::Encode)?;
+        let rows = usize::try_from(rect.height).map_err(|_| ImageError::Encode)?;
+        let bytes = columns
+            .checked_mul(rows)
+            .and_then(|n| n.checked_mul(channels))
+            .ok_or(ImageError::Encode)?;
+        let mut pixels = vec![u8::MAX; bytes];
+        let info = if channels == 1 {
+            CGImageAlphaInfo::None
+        } else {
+            CGImageAlphaInfo::NoneSkipLast
+        };
+        // SAFETY: `pixels` holds `columns * rows * channels` bytes, 8 bits
+        // per component and `columns * channels` bytes a row, as passed; the
+        // context is the only user of the buffer and is dropped (end of the
+        // block) before `pixels` is read or moved; the bitmap info is one
+        // that an 8-bit gray or RGB space supports.
+        let context = unsafe {
+            CGBitmapContextCreate(
+                pixels.as_mut_ptr().cast(),
+                columns,
+                rows,
+                8,
+                columns * channels,
+                Some(&space),
+                info.0,
+            )
+        }
+        .ok_or(ImageError::Encode)?;
+        let target = CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(f64::from(rect.width), f64::from(rect.height)),
+        );
+        CGContext::draw_image(Some(&context), target, Some(&crop));
+        drop(context);
+        Ok(CropPixels {
+            rect,
+            channels,
+            pixels,
+            space,
+        })
+    }
+
+    /// The pixels of `rect`, sharing the decoded image's memory.
+    fn crop(&self, rect: PixelRect) -> Result<CFRetained<CGImage>, ImageError> {
+        if !self.contains(rect) {
             return Err(ImageError::BadRect(rect));
         }
         let area = CGRect::new(

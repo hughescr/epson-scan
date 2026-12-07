@@ -694,3 +694,118 @@ fn joined_strips_are_held_to_the_size_of_a_reading() {
     );
     assert_eq!(outcome.result, Err(ReadError::TooLarge(MAX_READING as u64)));
 }
+
+/// An [`InkCutter`] that records every masked job it is given (rectangle,
+/// frame and runs) and the rectangles whose pixels the planner asked for.
+#[derive(Default)]
+struct MaskSpy {
+    inner: InkCutter,
+    crops: Mutex<Vec<(PixelRect, PixelRect, Vec<crop::Run>)>>,
+    pixels: Mutex<Vec<PixelRect>>,
+}
+
+impl Cutter for MaskSpy {
+    fn cut(&self, image: &[u8], rects: &[PixelRect]) -> Vec<Result<Vec<u8>, String>> {
+        self.inner.cut(image, rects)
+    }
+
+    fn cut_gray(&self, image: &[u8], rects: &[PixelRect]) -> Vec<Result<GrayImage, String>> {
+        self.pixels.lock().unwrap().extend_from_slice(rects);
+        self.inner.cut_gray(image, rects)
+    }
+
+    fn cut_masked(
+        &self,
+        image: &[u8],
+        jobs: &[crop::MaskedRect<'_>],
+    ) -> Vec<Result<Vec<u8>, String>> {
+        let mut seen = self.crops.lock().unwrap();
+        seen.extend(jobs.iter().map(|j| (j.rect, j.frame, j.mask.to_vec())));
+        let rects: Vec<PixelRect> = jobs.iter().map(|j| j.rect).collect();
+        self.inner.cut(image, &rects)
+    }
+}
+
+/// [`two_columns`] with the right column 7 px lower and one line shorter at
+/// the bottom, so that the two blocks' masks differ.
+fn uneven_columns() -> vision::Page {
+    let mut page = two_columns();
+    page.lines
+        .retain(|l| !(l.bounds.x > 1000.0 && l.bounds.y > 300.0));
+    for line in page.lines.iter_mut().filter(|l| l.bounds.x > 1000.0) {
+        line.bounds.y += 7.0;
+        for p in &mut line.corners {
+            p.y += 7.0;
+        }
+        for w in &mut line.words {
+            w.bounds.y += 7.0;
+            for p in &mut w.corners {
+                p.y += 7.0;
+            }
+        }
+    }
+    page
+}
+
+#[test]
+fn strips_are_planned_on_the_plain_pixels_and_cut_with_their_blocks_exact_mask_and_frame() {
+    // A margin of 40 line heights puts each column's lines inside the other
+    // column's crop, so both blocks have a mask. The planner is given the
+    // plain pixels of each block (`cut_gray`); every crop of a block, its
+    // strips included, is cut with that block's own runs, exactly, painted
+    // on the block's whole rectangle.
+    let spy = MaskSpy::default();
+    let reader = Arc::new(StripReader::new("s", 48, small_floor()));
+    let readers: Vec<Box<dyn Reader>> = vec![Box::new(Shared(Arc::clone(&reader)))];
+    let page = uneven_columns();
+    let options = Options {
+        crop_margin: 40.0,
+        keep_readings: true,
+        workers: 2,
+        ..Options::default()
+    };
+    prepare_with(
+        &[vec![1_u8]],
+        || vec![Ok(page.clone())],
+        &readers,
+        &options,
+        &spy,
+    )
+    .unwrap();
+    // The masks, worked out here from the same page.
+    let layout = layout::group_page(&page, &options.layout);
+    assert_eq!(layout.blocks.len(), 2);
+    let rects = crop::block_rects(&page, &layout, options.crop_margin);
+    let masks = crop::block_masks(&page, &layout, &rects);
+    let (left, right) = (rects[0].unwrap(), rects[1].unwrap());
+    assert_ne!(masks[0], masks[1]);
+    // The left block's mask is the right column's lines grown by 8 px (0.2 x
+    // 40): its first run is the right column's first line, row 99 (107 - 8)
+    // from column 1492.
+    assert_eq!(masks[0][0].y, 99);
+    assert_eq!(masks[0][0].x0, 1492);
+    assert!(masks[0].iter().all(|r| r.x0 >= 1492), "{:?}", masks[0]);
+    assert!(masks[1].iter().all(|r| r.x1 <= 1300), "{:?}", masks[1]);
+    // The planner looked at the plain pixels of both blocks.
+    assert_eq!(*spy.pixels.lock().unwrap(), [left, right]);
+    let crops = spy.crops.lock().unwrap();
+    for (block, rect) in [left, right].into_iter().enumerate() {
+        let strips: Vec<_> = crops
+            .iter()
+            .filter(|(_, frame, _)| *frame == rect)
+            .collect();
+        assert!(strips.len() >= 2, "block {block}: {strips:?}");
+        for (strip, _, runs) in &strips {
+            assert_eq!(*runs, masks[block], "block {block}, strip {strip:?}");
+            assert_eq!((strip.x, strip.width), (rect.x, rect.width));
+            assert!(strip.y >= rect.y && strip.y + strip.height <= rect.y + rect.height);
+        }
+        // A lower strip starts inside the block, not at its top.
+        assert!(strips.iter().any(|(s, _, _)| s.y > rect.y), "{strips:?}");
+    }
+    assert!(
+        crops
+            .iter()
+            .all(|(_, frame, _)| *frame == left || *frame == right)
+    );
+}

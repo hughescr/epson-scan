@@ -8,7 +8,10 @@
 //! A strip of a few lines is quick and stays inside what the model reads
 //! well. The cut must never go through a line of text, so it is made in a
 //! blank band between two lines, on the pixels. When in doubt the block is
-//! not cut: a whole block is always a correct reading.
+//! not cut: a whole block is always a correct reading. The pixels are the
+//! block's crop as scanned: the neighbour masks ([`mask`](super::mask)) are
+//! painted on the strips once they are planned, not on what is planned on
+//! (painting can break a table rule, which is ignored only while unbroken).
 //!
 //! The pure part, with no image library:
 //!

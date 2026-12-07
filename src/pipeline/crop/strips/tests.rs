@@ -286,6 +286,34 @@ fn a_continuous_table_rule_is_ignored_and_the_block_is_cut_between_its_rows() {
 }
 
 #[test]
+fn a_rule_that_a_mask_paints_in_part_is_no_rule_so_strips_are_planned_unpainted() {
+    // The table rule of the test above, and a neighbour's text over it above
+    // the gaps (rows 66..70 and 86..90 at columns 95..110), as a block mask
+    // paints it. Painted, the rule is broken within a line of each gap that
+    // a cut is tried in (before lines 4, 3 and 5) and is ink in the gaps:
+    // the block would not be cut. This is why the pipeline plans the strips
+    // on the page as scanned and paints only the strips it cuts.
+    let (ink, height) = lines(8, 10);
+    let ruled = paint(&image(height as u32, &ink), 100..102, 0..height, 0);
+    assert_eq!(plan(&ruled, &bands(&ink), 4, 99), [0..80, 80..height]);
+    let frame = PixelRect {
+        x: 0,
+        y: 0,
+        width: WIDTH,
+        height: height as u32,
+    };
+    let mask: Vec<super::super::Run> = (66..70)
+        .chain(86..90)
+        .map(|y| super::super::Run { y, x0: 95, x1: 110 })
+        .collect();
+    let mut pixels = ruled.pixels().to_vec();
+    let painted = super::super::mask::paint(&mut pixels, 1, frame, &mask);
+    assert_eq!(painted, mask, "painted with the white around it");
+    let broken = GrayImage::new(WIDTH, height as u32, pixels).unwrap();
+    assert_eq!(plan(&broken, &bands(&ink), 4, 99), [0..height]);
+}
+
+#[test]
 fn a_rule_must_run_a_line_past_the_gap_on_both_sides() {
     let (ink, height) = lines(8, 10);
     let gray = image(height as u32, &ink);

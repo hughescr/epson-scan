@@ -358,6 +358,25 @@ fn the_default_scaled_cut_always_returns_one_result_per_job() {
 }
 
 #[test]
+fn a_cutter_that_cannot_paint_cuts_the_plain_crops_for_masked_jobs() {
+    let mask = [Run { y: 1, x0: 0, x1: 5 }];
+    let jobs = [
+        MaskedRect::whole(px(0, 0, 7, 3), &mask),
+        MaskedRect {
+            rect: px(1, 1, 9, 3),
+            frame: px(0, 0, 20, 20),
+            mask: &[],
+        },
+    ];
+    let cuts = PlainCutter { short: false }.cut_masked(b"x", &jobs);
+    assert_eq!(cuts, [Ok(vec![7]), Ok(vec![9])]);
+    assert_eq!(
+        PlainCutter { short: false }.cut_masked(b"x", &[]),
+        Vec::new()
+    );
+}
+
+#[test]
 fn an_unplaceable_line_gets_no_rectangle_and_costs_nothing_else() {
     let p = page(
         3000,

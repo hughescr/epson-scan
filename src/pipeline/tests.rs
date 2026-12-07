@@ -15,6 +15,7 @@ use crate::vision::{self, Point, Rect};
 
 mod batch;
 mod blocks;
+mod masks;
 mod strips;
 mod textlayer;
 
