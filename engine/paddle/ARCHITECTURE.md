@@ -19,7 +19,13 @@ parity target is mlx-vlm's greedy output.
 
 ### 1.1 Preprocessing (CPU, `src/preprocess.rs`), bit-exact with mlx-vlm
 
-1. Decode the crop to 8-bit RGB (today: PNG or PPM; JPEG is section 7).
+1. Decode the crop to 8-bit RGB. PNG: the `png` crate (bit-exact with
+   Pillow; 8/16-bit, grey, palette and alpha expanded the way Pillow's
+   `convert("RGB")` does). JPEG: `zune-jpeg` 0.5 (pure Rust, NEON; no C
+   library to build or link). It is not bit-identical to Pillow's
+   libjpeg-turbo: on the two JPEG fixtures 0.23% and 0.18% of RGB samples
+   differ, by 1 at most, and 0.23% / 0.18% of the bf16 model inputs differ;
+   greedy tokens are identical on both. Binary PPM is accepted for tests.
 2. `smart_resize(h, w)` with factor 28 (patch 14 x merge 2):
    `h' = round(h/28)*28`, `w'` likewise (Python round, half to even); if
    `h'*w' > max_pixels = 1003520` (= 1280*28*28) scale down by
@@ -143,8 +149,8 @@ layers (271 MB) plus `lm_head` (112.5 MB) = 383 MB.
 
 Activations per batch (bf16): vision 2 x T x 1152 (h, hn) + T x 3456 (qkv) +
 T x 1152 (att) + T x 4304 (ff); decoder KV cache 18 layers x 2 x 256 values
-per token slot (18 KB per token); the engine reserves `prompt + 512` slots
-per sequence.
+per token slot (18 KB per token); the engine reserves `prompt + reserve`
+slots per sequence, `reserve` from the caller's length hint (section 6).
 
 ## 3. Numerics that must match MLX for token-exact output
 
@@ -226,10 +232,12 @@ to a few dozen rows).
 
 Layout:
 
+- `src/api.rs`: the public entry point `read_crops` (below).
 - `src/sys.rs`: the only `unsafe` module: mmap (read-only, shared, 16 KiB
-  pages), Metal device/queue/pipelines (objc2-metal), no-copy buffer over the
-  mmap, shared buffers, command batches, per-kernel profiling
-  (`PADDLE_PROFILE=1`).
+  pages), Metal device, two command queues, pipelines (objc2-metal), no-copy
+  buffer over the mmap, shared buffers, command batches (serial or
+  concurrent-dispatch encoders with explicit buffer barriers; commit now,
+  wait later), per-kernel profiling (`PADDLE_PROFILE=1`).
 - `src/weights.rs`: safetensors header parse, tensor lookup, q8/bf16 linear
   descriptors (byte offsets into the one mapped buffer).
 - `src/config.rs`: `config.json` + `preprocessor_config.json`, with the
@@ -242,37 +250,97 @@ Layout:
   unfinished rows with per-row EOS stop and compaction, only token ids read
   back per step.
 - `src/tokenizer.rs`: decode-only (byte fallback, special tokens skipped).
-- `src/bin/bench.rs`: per-phase timings; `tests/parity.rs`: parity tests.
+- `src/bin/paddle-read.rs`: command-line front end of `read_crops` (text and
+  per-phase timings; `--truth` scores against `.txt` ground truth).
+- `src/bin/bench.rs`: per-phase timings against reference dumps, GEMM and
+  GEMV micro-benchmarks; `tests/parity.rs`: parity and API tests.
 
 Kernels: tiled GEMM (64x64x32, bf16 threadgroup tiles, simdgroup 8x8 MMA,
 fused bias/GELU/residual epilogue; q8 weights dequantised in the tile load);
 flash attention for the vision tower (64 queries x 1 head per threadgroup,
 per-crop key range); causal prefill attention (GQA); split-key decode
-attention (64-key chunks + merge pass); batched GEMV for decode in q8 with
-fused q/k/v and fused gate/up/SwiGLU; RMSNorm/LayerNorm; RoPE kernels; row
-argmax.
+attention (64-key chunks + merge pass); q8 GEMV for decode in two forms with
+identical arithmetic: one row per threadgroup (`qmv`, used for 1-2 rows) and
+4 outputs x 4 rows per simdgroup (`qmvb4_4`, used for 3+ rows, so each weight
+load serves 4 rows); fused `lm_head` + argmax (`head_argmax*` writes one
+best value and index per threadgroup, `argmax_partials` reduces them, so the
+150k-wide logits never reach memory); RMSNorm/LayerNorm; RoPE kernels;
+`copy16` for KV relocation.
+
+### Public API (`src/api.rs`)
+
+```rust
+pub fn read_crops(crops: &[Crop], opts: &ReadOptions) -> Vec<Result<String, ReadError>>;
+impl Engine { pub fn read_crops(&self, crops: &[Crop], opts: &ReadOptions) -> Vec<Result<String, ReadError>>; }
+pub struct Crop { pub image: CropImage, pub max_tokens: Option<usize> }
+pub enum CropImage { Encoded(Vec<u8>), Rgb8 { width, height, data } }
+pub enum ReadError { Image(String), Truncated { text: String }, Engine(String) }
+```
+
+The free function loads the engine (about 0.1 s) and reads one job (if the
+load fails, every crop gets `ReadError::Engine`);
+`Engine::read_crops` reuses a loaded engine; `read_crops_with_stats` also
+returns per-phase times. Results come back in input order, one per crop; a
+crop whose bytes do not decode gets `ReadError::Image` and the rest are read.
+
+- **Length hint and truncation rule.** `max_tokens` only sizes the crop's KV
+  cache region (`min(h + h/4 + 8, 512)` slots after the prompt; 512 without a
+  hint) and orders crops into batches. It never stops generation: a crop that
+  reaches its region's end before end-of-sequence gets a larger region
+  (`min(max(2r, r + 32), 512)`; the cache buffer grows by 25% or more if
+  needed, old contents copied on the GPU), so its tokens are identical with
+  any hint. Generation stops at end-of-sequence or at 512 new tokens (the
+  model's limit). A crop that reaches 512 without end-of-sequence returns
+  `ReadError::Truncated { text }` with the text read so far: never a silent
+  cut.
+- **Batches and memory budget.** `memory_budget` (default 8 GiB) bounds the
+  mapped weights (1.0 GB) plus the buffers of the batches in flight (vision
+  activations, prompt activations, KV cache). Crops are sorted by KV
+  reservation, longest first, and packed into batches of at most
+  `max_batch_crops` (default 64) within `(budget - weights - 64 MB) / 2`
+  (two batches are alive while overlapping; `/ 1` without overlap). Vision
+  activations dominate (about 29 KB per patch; a block crop of the test
+  letter averages 1210 patches), then KV (18 KB per slot). At the defaults
+  the budget binds before the crop limit: 16 letter pages (192 crops) run
+  as 4 batches of about 48. Sorting puts crops of similar
+  length together, so short batches finish early.
+- **Overlap.** Batch k+1's vision runs on the second command queue while
+  batch k decodes on the main queue; batch k+2 is decoded and preprocessed
+  on CPU threads meanwhile. `overlap: false` runs the phases one after
+  another.
+- **Determinism.** Every kernel computes each crop's rows without reading
+  other rows (attention ranges are per crop; GEMM, GEMV and norms are row
+  independent with a fixed summation order), so a crop's tokens do not
+  depend on its batch. Tested: each crop alone, the batch reversed, batches
+  of 2 and 3 with and without overlap, hint 1 (forces regrowth), serial or
+  concurrent encoder, fused or unfused `lm_head`: tokens identical in all.
 
 ### Parity (tests/parity.rs; every crop of a set in ONE batch)
 
 Reference: `ref/dump_reference.py` (mlx-vlm 0.8.3 with PyTorch-style
-position interpolation). Two input sets: the 8 committed synthetic/fixture
-crops, and (scratch only, never committed) the 12 blocks of the private test
-page.
+position interpolation). Three input sets, dumps in scratch: the 8 committed
+synthetic/fixture crops; the 12 synthetic letter blocks (`ref/render_letter.sh`:
+generic prose in Times New Roman cut to the block geometry of
+`tests/fixtures/layout/letter.txt`; the measurements below are of a 12-block
+page of 14528 patches); and two JPEG fixtures (upright, rotated).
 
-| stage | gate | 8 synthetic crops | 12 page blocks |
-|---|---|---|---|
-| pixel values | bit-exact | 0 mismatches | 0 mismatches |
-| prompt ids, detokenised text | exact | equal | equal |
-| patch + position embedding | rel-RMS <= 0.001 | 0.00002 | 0.00000-0.00008 |
-| vision layer 0 | rel-RMS <= 0.01 | ~0.003 | 0.0022-0.0024 |
-| vision output | rel-RMS <= 0.1, mean row cosine >= 0.99 | 0.011-0.064 | 0.016-0.040 |
-| projector output | same | 0.015-0.075, mean cos >= 0.996 | 0.022-0.052, mean cos >= 0.9979 |
-| first-step logits | reported | rel-RMS 0.011-0.027, max abs 0.31 | 0.007-0.067, max abs 0.30 |
-| greedy tokens | identical | 258/258, all 8 exact | 404/404, all 12 exact |
+| stage | gate | 8 synthetic crops | 12 letter blocks | 2 JPEG |
+|---|---|---|---|---|
+| pixel values | PNG bit-exact; JPEG under 1% | 0 mismatches | 0 mismatches | 0.23%, 0.18% (section 1.1) |
+| prompt ids, detokenised text | exact | equal | equal | equal |
+| patch + position embedding | rel-RMS <= 0.001 | 0.00001-0.00003 | 0.00000-0.00008 | 0.0004 |
+| vision layer 0 | rel-RMS <= 0.01 | 0.0022-0.0024 | 0.0022-0.0024 | 0.0024-0.0025 |
+| vision output | rel-RMS <= 0.11, mean row cosine >= 0.99 | 0.011-0.064 | 0.026-0.094 | 0.053-0.072 |
+| projector output | rel-RMS <= 0.15, mean row cosine >= 0.98 | 0.015-0.075, cos >= 0.996 | 0.034-0.142, cos >= 0.987 | 0.073-0.088, cos >= 0.995 |
+| first-step logits | reported | rel-RMS 0.011-0.027, max abs 0.31 | 0.011-0.041, max abs 0.28 | 0.021-0.026, max abs 0.22 |
+| greedy tokens | identical | 258/258, all 8 exact | 553/553, all 12 exact | 46/46, both exact |
 
 The vision tolerance is set by MLX's own bf16 noise: on the same inputs,
 mlx-vlm in bf16 differs from mlx-vlm in f32 by rel-RMS 0.011-0.077 at the
-vision output and 0.015-0.092 at the projector. Worst-row cosine is reported
+vision output and 0.015-0.100 at the projector (0.100 on letter block 9).
+The engine differs from both by about the same amount in another direction,
+so engine vs mlx-vlm bf16 can reach about sqrt(2) times that (0.142 on block
+9); the gates are set there. Worst-row cosine is reported
 but not gated: near-blank background patches amplify rounding through
 LayerNorm (worst rows 0.71-0.99, in both the engine-vs-MLX and the MLX
 bf16-vs-f32 comparison). The decoder matches more tightly because its GEMV
@@ -280,10 +348,45 @@ copies MLX's lane partition and summation order.
 
 ### Timings
 
-Apple M3 Max, closing re-measure with the GPU quiet (15:20-15:24 on the
-measuring day), minimum of 5 runs after one warm-up; the variation between
-runs was under 10% in this window. Test letter (2545 x 3328, 300 dpi), 12
-block crops from `tests/fixtures/layout/letter.txt`. Seconds per page.
+Apple M3 Max shared with other GPU work. Each figure states whether the GPU
+was quiet or loaded (another engine benchmarking at the same time; loaded
+runs were 1.3 to 20 times slower than quiet ones, at random). Loaded figures
+come from interleaved rounds (`ref/bench_rounds.sh`: every configuration once
+per round, engine and mlx-vlm back to back) and are minimums over rounds;
+compare them only with each other.
+
+Synthetic letter blocks (12 crops with the block geometry of the test
+letter, 553 new tokens, 260 decode steps; hints = reference token counts):
+
+| run | GPU | vision + projector | prefill | decode | total |
+|---|---|---|---|---|---|
+| engine before this phase (commit c344358), 12 blocks | quiet, min of 5 | 1.70 | 0.231 | 0.721 | 2.80 |
+| engine now, serial encoder, unfused head, 12 blocks | quiet, min of 5 | 1.71 | 0.232 | 0.697 | 2.77 |
+| engine now, concurrent encoder, unfused head, 12 blocks | quiet, min of 5 | | | 0.676 | |
+| engine before, 48 blocks (4 pages) in one batch | loaded, min of 5 rounds | 8.96 | 1.15 | 3.01 | 13.5 |
+| engine now (defaults), 48 blocks in one batch | loaded, min of 5 rounds | 8.16 | 1.07 | 1.33 | 10.9 |
+| engine now, serial unfused, 48 blocks | loaded, min of 5 rounds | 8.67 | 1.14 | 1.47 | 12.5 |
+
+End to end through `paddle-read` (file decode + preprocess + vision +
+prefill + decode, engine load excluded) against mlx-vlm `generate` (one crop
+at a time, the way mlx-vlm runs this model; `batch_generate` fails, section
+8), loaded GPU, seconds per job:
+
+| job | engine, min | mlx-vlm, min | same-round ratios (mlx-vlm / engine) |
+|---|---|---|---|
+| 1 page, 12 blocks | 3.54 (5 rounds) | 5.60 (3 rounds) | 1.02, 1.60, 0.97 |
+| 4 pages, 48 blocks (1 batch) | 12.6 (5 rounds) | 26.3 (3 rounds) | 3.04, 2.09, 4.21 |
+| 16 pages, 192 blocks (4 batches of about 48) | 51.2 (3 rounds) | 295 (1 round) | 3.93 |
+
+The 12-block ratios scatter because the engine's 260 short decode steps
+are the part most exposed to the other process's bursts. On a quiet GPU the
+engine took 2.8 s for the 12 blocks (table above); the quiet mlx-vlm figure
+for these synthetic blocks is still to be taken (commands in section 10).
+
+A 300 dpi test page (2545 x 3328, not kept in the repository), engine
+at commit c344358 (before the decode GEMV, fused head and overlap work of
+this phase), GPU quiet, minimum of 5 runs after one warm-up. Seconds per
+page.
 
 | system | preprocess | vision | projector | prefill | decode | total | new tokens |
 |---|---|---|---|---|---|---|---|
@@ -320,8 +423,9 @@ each dispatch alone and so overstates small kernels):
 - Whole page: the 413 single-row decode steps dominate (GEMV 38%, decode
   attention 26%, RMSNorm 8%); vision is 23%.
 
-Reading: on blocks the engine is 1.35x faster than mlx-vlm phases
-(3.30 s), 1.26x faster than mlx-vlm `generate` (3.07 s), 1.4x faster than
+Reading (test page, engine at c344358): on blocks the engine is 1.35x
+faster than mlx-vlm phases (3.30 s), 1.26x faster than mlx-vlm `generate`
+(3.07 s), 1.4x faster than
 LM Studio sequential (3.43 s) and 1.14x faster than LM Studio with 4
 concurrent requests (2.79 s). The gain comes from batched decode (1.03 to
 0.39 s) and packed prefill (0.35 to 0.23 s); the vision tower runs at MLX
@@ -412,59 +516,104 @@ Gains are per page of the test letter (12 blocks) unless stated otherwise.
 | GEMM: full unrolling of fragment loops (without it fragment arrays spill to memory) | 0.32-0.44 TFLOP/s | 9.5-10.5 TFLOP/s (MLX on the same shapes: 9.0 q8, 10.9 bf16) |
 | Vision attention: 64 queries per threadgroup, bf16 K/V tiles with 16-byte loads | vision + projector 2.57 s | 1.72 s |
 | Decode attention split over 64-key chunks plus a merge pass | decode 0.469 s (8 synthetic crops) | 0.209 s |
+| Decode GEMV for 3+ rows: 4 outputs x 4 rows per simdgroup (`qmvb4_4`), so one weight load serves 4 rows; same lane partition and summation order as `qmv`, bit-identical output (checked by `bench qmv`) | per-kernel at 32 rows (min of repeats, load not recorded): q 82, k 37, o 110, gate 110, down 160 us, `lm_head` 3.05 ms; loaded re-run: k 48, o 505, gate 190, down 321 us, `lm_head` 4.56 ms | q 46, k 10, o 47, gate 67, down 64 us, `lm_head` 1.99 ms; loaded re-run: k 22, o 98, gate 150, down 145 us, `lm_head` 3.15 ms |
+| Same, whole decode | 12 letter blocks, quiet: 0.721 s; 48 blocks, loaded: 3.01 s | 0.697 s (-3%); 1.33-1.47 s (-51 to -56%) |
+| Concurrent-dispatch encoder (q/k/v side by side, gate/up side by side, explicit barriers) and fused `lm_head` + argmax | 12 blocks quiet, serial unfused: 0.697 s; 48 blocks loaded: 1.47 s | concurrent unfused 0.676 s (-3%); concurrent fused 1.33 s (-10%, inside the load noise). Defaults: concurrent + fused (lowest minimum in every comparison, never measurably slower) |
+| Overlap: vision of batch k+1 on a second queue during decode of batch k | 16 pages as 4 batches of 48, loaded: 47.8 s; same-round pairs 57.9, 60.3, 110.5, 47.8, 67.6 s | 47.5 s; pairs 51.3, 58.0, 96.3, 47.5, 69.1 s (-1% to -13%, median -4%). Time waiting for vision halves (37 to 21 s); the wall gain is small because decode with 48 rows is now compute-bound too and shares the GPU with vision |
+| Multi-page batches and hint-sized KV | 4 pages as 4 one-page batches | one 48-crop batch: decode steps 4 x 260 to 260 |
 
 Tried and rejected (measured, tokens identical in each case):
 
 - Fewer decode dispatches (q/k/v in one GEMV, gate/up/SwiGLU in one, V-cache
   store folded into RoPE: 14 to 9 dispatches per layer): 0.40 s unfused vs
   0.42 s fused. Dispatch count alone is not the decode bottleneck.
-- 2-4 GEMV output rows per simdgroup (to share input loads): 0.41 s vs 0.66 s.
-  The small k/v projections (256 outputs) then get too few threadgroups.
+- 2-4 GEMV outputs per simdgroup for ONE row (to share input loads): 0.41 s
+  vs 0.66 s. The small k/v projections (256 outputs) then get too few
+  threadgroups. Sharing weight loads across rows (`qmvb`) is what pays.
+- `qmvb` for 1-2 rows: no gain over `qmv` (bandwidth-bound there); `qmv` is
+  kept for them.
 
 ### Next, ranked by expected gain
 
-1. **Less vision work per page (expected: the largest lever; needs an
-   accuracy check, and the region cutting is the orchestrator's call).**
-   Vision is 70% of engine time and is compute-bound. Where the work comes
-   from: (a) attention is quadratic per crop, so the one 5032-patch block
-   costs 3.2 of the page's 4.4 TFLOP of attention; (b) `min_pixels` upscales
-   small crops (a 124 x 64 word becomes 612 patches, about 15 times its
-   native 40); (c) block crops stay near native 300 dpi, so the 12 blocks are
-   14528 patches while the downscaled whole page is 4960. Measured
-   consequence: the whole page runs in 2.08 s on the engine against 2.44 s
-   for its blocks; 36 single-line crops cost 2.86 s. A cap on patches per
-   crop (split tall blocks), or lowering `min_pixels`, would cut vision time
-   roughly in proportion, at an unmeasured accuracy cost.
-2. **Overlap vision of batch k+1 with decode of batch k (expected about
-   -0.3 s per page).** Decode is latency-bound (about 3 ms per step whatever
-   the batch up to 32 rows) and leaves most of the GPU idle, while vision is
-   compute-bound. Two command queues let decode hide behind vision.
-3. **Lower decode step latency (expected 0.39 s to about 0.2 s per page).**
-   One step is about 255 dependent dispatches (about 3 ms; the weight-read
-   floor is about 1 ms for 383 MB). Options: a concurrent-dispatch encoder
-   with explicit barriers so q/k/v and gate/up run side by side (as erisinky
-   does); a fused last-layer `lm_head` + argmax that writes only token ids
-   (erisinky); GEMV variants tuned per shape.
-4. **Batch several pages (measured: decode 0.39 to 0.25 s per page, total
-   2.44 to 2.30 s per page with 4 pages in one batch).** Vision does not
-   gain (it is already saturated); decode and prefill do. Memory limits
-   batch size: the KV cache reserves `prompt + 512` slots per crop (18 KB
-   per slot); the caller's per-crop length estimate should replace 512.
-5. **Vision GEMM tuning (expected 10-20% of vision).** 10 TFLOP/s now, MLX
-   parity. Larger tiles (64 x 128), double-buffered threadgroup loads, and
-   fusing LayerNorm into the following GEMM's load could add 10-20%.
-6. **Length-sorted scheduling (expected small).** Within one batch, decode
-   cost per step depends on the active row count only through chunks of 32
-   rows; sorting crops by expected length matters once batches exceed 32
-   crops, and for choosing which pages to batch together.
-7. **JPEG decode, resize and normalise on the GPU (expected under 0.1 s per
-   page).** CPU preprocessing of 12 crops is 0.036 s single-threaded; JPEG
-   decode of a 25 MP page is the larger part and is not in this crate yet.
-   Parity with Pillow's resize must stay bit-exact; a GPU port of the same
-   fixed-point arithmetic can be exact.
-8. **Preallocated buffers (expected 10-30 ms per batch).** Buffers are
-   created per call today; wall time exceeds GPU time by about 20 ms.
-9. **Shared prefix (expected about 0).** Only 5 tokens precede the image.
+1. **Less vision work per page (measured below; adoption is the
+   orchestrator's call, nothing is a default).** Vision is about 60% of
+   engine time and is compute-bound, so its cost follows the patch count.
+   Block crops stay near native 300 dpi (the 12 letter blocks are 14528
+   patches; the downscaled whole page is 4960).
+
+   Evidence: 34 synthetic crops from `ref/render_accuracy.sh` (paragraphs at
+   8/10/12 pt in Times New Roman, Georgia, Arial, Verdana, Courier New and
+   Andale Mono; single lines; address blocks; codes such as `***-**-5336`,
+   `K-1`, masked 16-digit numbers, dates, amounts, phone numbers, l/1/I and
+   O/0 look-alikes; 7 crops rotated by -1 or 1.5 degrees, 7 saved as JPEG
+   q50, 3 both),
+   987 words and 6147 characters of ground truth. Errors are word and
+   character edit distances after whitespace normalisation, summed over
+   crops. All crops in one call (`paddle-read --truth --reps 3`, minimum of
+   3). Times are on a loaded GPU (another engine benchmarking); patch counts
+   do not depend on load. The first row on a quiet GPU took vision 5.97 s,
+   wall 8.08 s.
+
+   | option | crops | patches | word errors | char errors | vision GPU s | wall s |
+   |---|---|---|---|---|---|---|
+   | (a) current rules | 34 | 50540 | 10 | 20 | 7.62 | 10.6 |
+   | (b) cap at 200 dpi equivalent (`--scale 0.6667`) | 34 | 19600 | 9 | 22 | 2.57 | 4.7 |
+   | (b) cap at 150 dpi equivalent (`--scale 0.5`) | 34 | 10284 | 13 | 29 | 1.32 | 3.3 |
+   | (c) `min_pixels` / 2 | 34 | 47844 | 11 | 33 | 7.55 | 10.6 |
+   | (c) `min_pixels` / 4 | 34 | 47720 | 11 | 33 | 7.75 | 10.8 |
+   | (c) `min_pixels` / 15 | 34 | 47720 | 11 | 33 | 8.18 | 18.0 (load burst) |
+   | (d) tall blocks cut into pieces of at most 4 lines | 52 | 53872 | 10 | 20 | 7.06 | 10.8 |
+   | (d) pieces of at most 8 lines | 39 | 51728 | 10 | 20 | 7.54 | 9.9 |
+   | (b) 200 dpi + (c) `min_pixels` / 4 | 34 | 19600 | 9 | 22 | 2.66 | 6.0 |
+
+   `--scale X` caps each crop at X^2 of its own pixel count before
+   `smart_resize`; `min_pixels` still applies, so one-line crops are scaled
+   back up to it. (d) pieces are cut between lines by the renderer and their
+   texts joined with a newline before scoring.
+
+   `***-**-5336` in three crops (Courier New alone; Times New Roman in a
+   sentence; Arial in a sentence, rotated 1.5 degrees, JPEG q50): the serif
+   and the rotated sans crops read exactly under every option. The Courier
+   crop reads `***–**–5336` with U+2013 en dashes under every option except
+   150 dpi, which reads it exactly.
+
+   What the errors are: under (a) all 10 word errors are on look-alikes
+   (5 in the two look-alike crops, where Arial's l and I are the same glyph;
+   3 Courier O read as 0; the en dashes; `***-***-0072` read with four stars).
+   200 dpi fixes the four stars and reads three more O as 0 in the Arial
+   look-alike crop. 150 dpi adds real errors: `**** **** **** 4821` becomes
+   `***** ***** 4821` (a group lost from a masked card number) and `OI0` in a
+   Courier reference becomes `010`. (The four-star case is a Georgia crop
+   saved as JPEG q50.) Lower `min_pixels` changes few patches
+   (block crops at 300 dpi are already above it) and makes the model write
+   `***4821` as LaTeX (`\(*^{***}\)4821`). Cutting tall blocks changes no
+   output on this set and adds patches (each piece is rounded up to whole
+   28-pixel cells); it cuts decode steps (239 to 138 at 4 lines) because the
+   longest output gets shorter.
+
+   Reading: (b) at 200 dpi is the only option with a large gain: 61% fewer
+   patches and about 2.3 times less wall time, with errors equal within the
+   noise of 34 crops (one error is 0.1%). 150 dpi loses information on
+   masked numbers. (c) saves about 5% and changes output format. (d) is
+   neutral; keep it as a way to bound attention memory on very tall blocks.
+   This set is clean synthetic text; real scans (blur, noise, faint print)
+   may need the resolution more, so the 200 dpi cap needs a check on real
+   pages before it becomes a default.
+2. **Vision GEMM tuning (expected 10-20% of vision, so 6-12% of a job).**
+   Not attempted. 10 TFLOP/s now, MLX parity. Larger tiles (64 x 128),
+   double-buffered threadgroup loads, and fusing LayerNorm into the
+   following GEMM's load are the candidates.
+3. **Decode tail (expected small).** With 48 rows the decode is about 12% of
+   a job; most of its steps are the tail where one or two long crops run
+   alone at about 2.7 ms per step. Batching more pages amortises the tail;
+   nothing cheaper is known.
+4. **Preallocated buffers (expected 10-30 ms per batch).** Buffers are
+   created per batch; wall time exceeds GPU time by about 20 ms.
+5. **Preprocessing on the GPU (expected under 0.05 s per page).** CPU
+   decode and preprocessing on all cores take 0.03 s for 34 crops and run
+   during the previous batch's GPU work. Parity with Pillow's resize must
+   stay bit-exact.
+6. **Shared prefix (expected about 0).** Only 5 tokens precede the image.
 
 ### int8 vs f16 weights: keep int8
 
@@ -493,37 +642,44 @@ uv pip install --python $S/venv mlx==0.32.5 mlx-vlm==0.8.3 pillow==13.0.0
 sh $E/ref/render_inputs.sh
 $S/venv/bin/python $E/ref/dump_reference.py --out $S/refdump \
     $E/ref/inputs/*.png tests/fixtures/vision/*.png
+$S/venv/bin/python $E/ref/dump_reference.py --out $S/jpegdump \
+    tests/fixtures/vision/upright.jpg tests/fixtures/vision/rotated.jpg
+cd $E && cargo build --release
+sh $E/ref/render_letter.sh $E/target/release/bench tests/fixtures/layout/letter.txt $S/letter
+$S/venv/bin/python $E/ref/dump_reference.py --out $S/letterdump $S/letter/block*.png
+sh $E/ref/render_accuracy.sh $S/acc
 
 # Build, lint, test (tests print SKIP without dumps or model)
 cd $E
-cargo build --release
 cargo clippy --release --all-targets        # clippy::all = deny in Cargo.toml
 cargo fmt --check
-PADDLE_REF_DIR=$S/refdump cargo test --release -- --nocapture
+for d in refdump letterdump jpegdump; do
+  PADDLE_REF_DIR=$S/$d cargo test --release -- --test-threads 1 --nocapture
+done
 
-# Engine timings (PAGE.ppm: a 300 dpi page as binary PPM)
-./target/release/bench refs $S/refdump --reps 5
-./target/release/bench page PAGE.ppm ../../tests/fixtures/layout/letter.txt --reps 5
-./target/release/bench page PAGE.ppm ../../tests/fixtures/layout/letter.txt --whole --reps 5
-./target/release/bench page PAGE.ppm ../../tests/fixtures/layout/letter.txt --pages 4 --reps 3
-PADDLE_PROFILE=1 ./target/release/bench page PAGE.ppm ../../tests/fixtures/layout/letter.txt --reps 1
+# Read crops (text to stdout, timings to stderr); FILE@N gives a length hint
+./target/release/paddle-read $S/letter/block00.png@40 $S/letter/block08.png
+# Accuracy on the synthetic set, and the vision-reduction options
+./target/release/paddle-read --truth --quiet --reps 3 $S/acc/full/*.png $S/acc/full/*.jpg
+./target/release/paddle-read --truth --quiet --reps 3 --scale 0.6667 $S/acc/full/*.png $S/acc/full/*.jpg
+./target/release/paddle-read --truth --quiet --reps 3 --scale 0.5 $S/acc/full/*.png $S/acc/full/*.jpg
+./target/release/paddle-read --truth --quiet --reps 3 --min-pixels 28224 $S/acc/full/*.png $S/acc/full/*.jpg
+./target/release/paddle-read --truth --quiet --reps 3 $S/acc/split4/*.png $S/acc/split4/*.jpg
+
+# Timings, interleaved with mlx-vlm (numbers only). OLD_BENCH: a `bench`
+# built from an earlier commit, e.g. git archive c344358 engine/paddle into
+# $S/orig and cargo build --release --target-dir $S/orig-target there.
+zsh $E/ref/bench_rounds.sh $S 5 $S/orig-target/release/bench > $S/rounds.log
+awk '!/^#/{k=$1" "$2; if(!(k in m)||$3<m[k]) m[k]=$3} END{for(k in m) print k, m[k]}' $S/rounds.log | sort
+./target/release/bench refs $S/letterdump --reps 5 [--pages 4] [--serial] [--unfused]
+./target/release/bench qmv 32               # GEMV variants, bit-identity and time
+PADDLE_PROFILE=1 ./target/release/bench refs $S/letterdump --reps 1
 ./target/release/bench gemm 4096
-
-# Baselines (numbers only; never prints recognised text)
-$S/venv/bin/python $E/ref/bench_mlx.py phases   --page PAGE.jpg --boxes tests/fixtures/layout/letter.txt --reps 5
-$S/venv/bin/python $E/ref/bench_mlx.py phases   --page PAGE.jpg --reps 5
-$S/venv/bin/python $E/ref/bench_mlx.py generate --page PAGE.jpg --boxes tests/fixtures/layout/letter.txt --reps 5
-$S/venv/bin/python $E/ref/bench_mlx.py lmstudio --page PAGE.jpg --boxes tests/fixtures/layout/letter.txt --reps 5
-$S/venv/bin/python $E/ref/bench_mlx.py lmstudio --page PAGE.jpg --reps 5
-
-# Token check on real blocks (scratch only; the page is private): cut the
-# blocks to PNG in $S, dump them with dump_reference.py, then run the parity
-# tests with PADDLE_REF_DIR pointing at that dump.
 ```
 
-The GPU on the development machine is shared, so every figure here is a
-minimum over repeated runs; means were 1.1 to 10 times the minimums while
-other agents used the GPU.
+The GPU on the development machine is shared. Every figure is a minimum
+over repeated runs and is marked quiet or loaded; loaded means were up to 20
+times the minimums.
 
 ## 11. Shared-crate candidates (with engine/ovis)
 

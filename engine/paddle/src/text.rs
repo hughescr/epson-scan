@@ -5,7 +5,7 @@
 
 use crate::config::Config;
 use crate::preprocess::Grid;
-use crate::sys::{Arg, Batch, Buf, Gpu, pod_bytes, read_buf, write_buf};
+use crate::sys::{Arg, Batch, Buf, Gpu, Queue, pod_bytes, read_buf, write_buf};
 use crate::tokenizer::prompt::{PREFIX, SUFFIX};
 use crate::vision::{Act, EngineError, gemm};
 use crate::weights::{Lin, Weights};
@@ -85,27 +85,136 @@ struct DecRow {
     pad1: u32,
 }
 
+/// Decode GEMV kernel family (see `Text::qmv_with`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QmvKind {
+    Rows,
+    Batched(usize, usize),
+}
+
 fn u(x: usize) -> u32 {
     u32::try_from(x).expect("value fits u32")
+}
+
+/// The model's `max_new_tokens`: no sequence generates more than this.
+pub const MAX_NEW: usize = 512;
+/// Bytes of KV cache per token slot over all layers (18 x K and V x 256 bf16).
+pub const KV_BYTES_PER_SLOT: usize = 18 * 2 * KVD * 2;
+
+/// One sequence of a decode batch.
+#[derive(Clone, Copy, Debug)]
+pub struct SeqSpec {
+    pub grid: Grid,
+    /// New-token KV slots reserved up front (from the caller's length hint).
+    /// A sequence that reaches it before end-of-sequence gets a larger region
+    /// (its cache is moved) and continues; results do not depend on it.
+    pub reserve: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DecodeOpts {
+    /// Hard cap on new tokens per sequence; reaching it without
+    /// end-of-sequence marks the sequence truncated.
+    pub cap: usize,
+    /// Decode steps on a concurrent encoder with explicit barriers, so
+    /// independent kernels (q/k/v, gate/up) run side by side.
+    pub concurrent: bool,
+    /// lm_head fused with argmax in decode steps (no logits buffer).
+    pub fused_head: bool,
+}
+
+impl Default for DecodeOpts {
+    fn default() -> Self {
+        DecodeOpts { cap: MAX_NEW, concurrent: true, fused_head: true }
+    }
 }
 
 /// Per-sequence bookkeeping.
 struct Seq {
     prompt_len: usize,
     kv_base: usize,
+    /// New-token slots in this sequence's KV region.
+    reserve: usize,
     /// Text position of the first generated token (max prompt position + 1).
     next_pos: usize,
     tokens: Vec<u32>,
     done: bool,
+    truncated: bool,
 }
 
 pub struct Generation {
     pub tokens: Vec<Vec<u32>>,
+    /// Sequence reached `DecodeOpts::cap` new tokens without end-of-sequence.
+    pub truncated: Vec<bool>,
     pub prefill_gpu_s: f64,
     pub decode_gpu_s: f64,
     pub decode_steps: usize,
+    /// Times a sequence outgrew its reserved KV slots and was moved.
+    pub regrows: usize,
     /// Logits of the first decode step per sequence (bf16 bits), when requested.
     pub first_logits: Option<Vec<u16>>,
+}
+
+/// Per-layer K and V caches: `[slot][2 heads][128]` bf16 each.
+struct KvCache {
+    k: Vec<Buf>,
+    v: Vec<Buf>,
+    cap_slots: usize,
+    used: usize,
+}
+
+impl KvCache {
+    fn new(gpu: &Gpu, layers: usize, slots: usize) -> Result<KvCache, EngineError> {
+        let alloc = || gpu.buffer(slots * KVD * 2);
+        Ok(KvCache {
+            k: (0..layers).map(|_| alloc()).collect::<Result<_, _>>()?,
+            v: (0..layers).map(|_| alloc()).collect::<Result<_, _>>()?,
+            cap_slots: slots,
+            used: slots,
+        })
+    }
+
+    /// Give `s` a fresh region with `reserve` new-token slots, moving the
+    /// `live` slots it has written. Reallocates (and copies) the caches when
+    /// they are full. Runs and waits on the GPU (rare path).
+    fn regrow(&mut self, gpu: &Gpu, s: &mut Seq, reserve: usize, live: usize) -> Result<(), EngineError> {
+        let need = s.prompt_len + reserve;
+        let new_base = self.used;
+        let b = gpu.begin()?;
+        let copy = |b: &Batch<'_>, src: &Buf, so: usize, dst: &Buf, d_o: usize, slots: usize| {
+            let n = u(slots * KVD * 2 / 16);
+            b.dispatch(
+                "copy16",
+                &[Arg::Buf(src, so * KVD * 2), Arg::Buf(dst, d_o * KVD * 2), Arg::Bytes(pod_bytes(&n))],
+                ((n as usize).div_ceil(256), 1, 1),
+                256,
+            );
+        };
+        if new_base + need > self.cap_slots {
+            let cap = (new_base + need).max(self.cap_slots + self.cap_slots / 4);
+            let fresh = |old: &[Buf]| -> Result<Vec<Buf>, EngineError> {
+                old.iter()
+                    .map(|o| {
+                        let nb = gpu.buffer(cap * KVD * 2)?;
+                        copy(&b, o, 0, &nb, 0, self.used);
+                        Ok(nb)
+                    })
+                    .collect()
+            };
+            let (nk, nv) = (fresh(&self.k)?, fresh(&self.v)?);
+            self.k = nk;
+            self.v = nv;
+            self.cap_slots = cap;
+        }
+        for buf in self.k.iter().chain(&self.v) {
+            copy(&b, buf, s.kv_base, buf, new_base, s.prompt_len + live);
+        }
+        b.finish()?;
+        self.used = new_base + need;
+        s.kv_base = new_base;
+        s.reserve = reserve;
+        Ok(())
+    }
 }
 
 impl Text {
@@ -162,7 +271,55 @@ impl Text {
 
     #[allow(clippy::too_many_arguments)]
     fn qmv(&self, b: &Batch<'_>, w: &Weights, lin: Lin, x: &Buf, y: &Buf, res: Option<&Buf>, m: usize) {
+        // Measured (bench qmv, M=8 and 32): 4 outputs x 4 rows per simdgroup is
+        // the fastest batched shape for every decoder matrix; 1-2 rows stay on
+        // the one-output-per-simdgroup kernel, which is near bandwidth there.
+        let kind = if m <= 2 { QmvKind::Rows } else { QmvKind::Batched(4, 4) };
+        self.qmv_with(b, w, lin, x, y, res, m, kind);
+    }
+
+    /// Bytes of GPU buffers `generate` allocates up front for `specs` (before
+    /// any regrowth): prefill activations, KV cache, logits and scratch.
+    pub fn bytes_for(&self, specs: &[SeqSpec]) -> usize {
+        let fixed = PREFIX.len() + SUFFIX.len();
+        let prompt: usize = specs.iter().map(|s| s.grid.tokens() + fixed).sum();
+        let slots: usize = specs.iter().map(|s| s.grid.tokens() + fixed + s.reserve).sum();
+        let longest = specs.iter().map(|s| s.grid.tokens() + fixed + s.reserve).max().unwrap_or(0);
+        let n = specs.len();
+        let nch = longest.div_ceil(DECODE_CHUNK).max(1);
+        prompt * ((2 * H + 2 * QD + 2 * KVD + 2 * FF) * 2 + 28 + H * 2)
+            + slots * KV_BYTES_PER_SLOT
+            + n * (self.vocab * 2 + self.vocab / 32 * 8 + 2 * nch * (8 * HEAD_DIM * 4 + 64) + 64)
+    }
+
+    /// Decode GEMV with an explicit kernel choice. `Rows`: one output per
+    /// simdgroup, up to 32 input rows per dispatch (each output re-reads x).
+    /// `Batched(r, mb)`: r outputs x mb input rows per simdgroup. Both give
+    /// bit-identical results (same per-element arithmetic).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qmv_with(&self, b: &Batch<'_>, w: &Weights, lin: Lin, x: &Buf, y: &Buf, res: Option<&Buf>, m: usize, kind: QmvKind) {
         let Lin::Q8 { w: w_off, scales, biases, out, inp } = lin else { panic!("qmv needs a quantised weight") };
+        if let QmvKind::Batched(r, mb) = kind {
+            let a = QmvArgs {
+                m: u(m),
+                n: u(out),
+                k: u(inp),
+                w_off: u(w_off),
+                s_off: u(scales),
+                b_off: u(biases),
+                has_res: u32::from(res.is_some()),
+                x_stride: u(inp),
+                y_stride: u(out),
+            };
+            assert!(out % (8 * r) == 0, "qmvb needs N divisible by 8 r");
+            b.dispatch(
+                &format!("qmvb{r}_{mb}"),
+                &[Arg::Buf(x, 0), Arg::Buf(&w.buf, 0), Arg::Buf(y, 0), Arg::Buf(res.unwrap_or(y), 0), Arg::Bytes(pod_bytes(&a))],
+                (out / (8 * r), m.div_ceil(mb), 1),
+                256,
+            );
+            return;
+        }
         let mut r0 = 0;
         while r0 < m {
             let rows = (m - r0).min(32);
@@ -200,12 +357,13 @@ impl Text {
         &self,
         gpu: &Gpu,
         w: &Weights,
-        grids: &[Grid],
+        specs: &[SeqSpec],
         vis: &[u16],
-        max_new: usize,
+        opts: &DecodeOpts,
         want_first_logits: bool,
     ) -> Result<Generation, EngineError> {
-        let nseq = grids.len();
+        let nseq = specs.len();
+        let max_new = opts.cap;
         // ---- Build packed prompt tables.
         let mut ids = Vec::new();
         let mut img_row: Vec<i32> = Vec::new();
@@ -216,7 +374,9 @@ impl Text {
         let mut last_rows = Vec::with_capacity(nseq);
         let mut kv_base = 0usize;
         let mut vis_row = 0usize;
-        for g in grids {
+        for spec in specs {
+            let g = spec.grid;
+            let reserve = spec.reserve.clamp(1, max_new.max(1));
             let (lh, lw) = (g.gh / 2, g.gw / 2);
             let q_row = ids.len();
             let np = PREFIX.len();
@@ -247,11 +407,18 @@ impl Text {
                 blocks.push(TAttnBlock { q_row: u(q_row), len: u(len), q0: u(q0), kv_base: u(kv_base) });
             }
             last_rows.push(u(ids.len() - 1));
-            seqs.push(Seq { prompt_len: len, kv_base, next_pos: st + SUFFIX.len(), tokens: Vec::new(), done: false });
-            kv_base += len + max_new;
+            seqs.push(Seq {
+                prompt_len: len,
+                kv_base,
+                reserve,
+                next_pos: st + SUFFIX.len(),
+                tokens: Vec::new(),
+                done: false,
+                truncated: false,
+            });
+            kv_base += len + reserve;
         }
         let t = ids.len();
-        let slots_total = kv_base;
         let nl = self.layers.len();
 
         // ---- Buffers.
@@ -262,8 +429,7 @@ impl Text {
         let slot_b = gpu.buffer_from(&slot)?;
         let blocks_b = gpu.buffer_from(&blocks)?;
         let last_b = gpu.buffer_from(&last_rows)?;
-        let kc: Vec<Buf> = (0..nl).map(|_| gpu.buffer(slots_total * KVD * 2)).collect::<Result<_, _>>()?;
-        let vc: Vec<Buf> = (0..nl).map(|_| gpu.buffer(slots_total * KVD * 2)).collect::<Result<_, _>>()?;
+        let mut kv = KvCache::new(gpu, nl, kv_base)?;
         let rows_max = t.max(nseq);
         let h = gpu.buffer(rows_max * H * 2)?;
         let hn = gpu.buffer(rows_max * H * 2)?;
@@ -307,13 +473,13 @@ impl Text {
                 &[
                     Arg::Buf(&q, 0),
                     Arg::Buf(&k, 0),
-                    Arg::Buf(&kc[li], 0),
+                    Arg::Buf(&kv.k[li], 0),
                     Arg::Buf(&pos_b, 0),
                     Arg::Buf(&slot_b, 0),
                     Arg::Bytes(pod_bytes(&self.inv_freq)),
                     Arg::Bytes(pod_bytes(&tu)),
                     Arg::Buf(&v, 0),
-                    Arg::Buf(&vc[li], 0),
+                    Arg::Buf(&kv.v[li], 0),
                 ],
                 (ROPE_GROUPS, t, 1),
                 64,
@@ -322,8 +488,8 @@ impl Text {
                 "attn_text_prefill",
                 &[
                     Arg::Buf(&q, 0),
-                    Arg::Buf(&kc[li], 0),
-                    Arg::Buf(&vc[li], 0),
+                    Arg::Buf(&kv.k[li], 0),
+                    Arg::Buf(&kv.v[li], 0),
                     Arg::Buf(&att, 0),
                     Arg::Buf(&blocks_b, 0),
                     Arg::Bytes(pod_bytes(&scale)),
@@ -353,31 +519,58 @@ impl Text {
         let prefill_gpu_s = b.finish()?;
         let first_logits = want_first_logits.then(|| read_buf::<u16>(&logits, 0, nseq * self.vocab));
         let first: Vec<u32> = read_buf(&next, 0, nseq);
-        for (s, &tok) in seqs.iter_mut().zip(&first) {
-            if tok == self.eos || max_new == 0 {
+        let accept = |s: &mut Seq, tok: u32| {
+            if tok == self.eos {
                 s.done = true;
+            } else if s.tokens.len() >= max_new {
+                // The cap is reached and the model still wants more text.
+                s.done = true;
+                s.truncated = true;
             } else {
                 s.tokens.push(tok);
-                s.done = s.tokens.len() >= max_new;
             }
+        };
+        for (s, &tok) in seqs.iter_mut().zip(&first) {
+            accept(s, tok);
         }
 
         // ---- Decode (MLX qmv numerics), one step per command buffer.
         let mut decode_gpu_s = 0.0;
         let mut steps = 0;
+        let mut regrows = 0;
         let step_ids = gpu.buffer(nseq * 4)?;
         let step_img = gpu.buffer_from(&vec![-1i32; nseq])?;
         let step_pos = gpu.buffer(nseq * 16)?;
         let step_slot = gpu.buffer(nseq * 4)?;
         let step_rows = gpu.buffer(nseq * 16)?;
+        let head_tg = self.vocab / 32;
+        let head_part = gpu.buffer(if opts.fused_head { nseq * head_tg * 8 } else { 16 })?;
         // Split-K decode attention scratch: per (row, KV head, 64-key chunk),
         // 8 heads x 128 partial outputs and 8 (max, sum) pairs, all f32.
-        let max_len = seqs.iter().map(|s| s.prompt_len + max_new).max().unwrap_or(0);
-        let nch = max_len.div_ceil(DECODE_CHUNK).max(1);
-        let nch_u = u(nch);
-        let part_o = gpu.buffer(nseq * 2 * nch * 8 * HEAD_DIM * 4)?;
-        let part_ml = gpu.buffer(nseq * 2 * nch * 16 * 4)?;
+        // Sized for the longest sequence region; regrown with the cache.
+        let scratch = |seqs: &[Seq]| -> Result<(usize, Buf, Buf), EngineError> {
+            let max_len = seqs.iter().map(|s| s.prompt_len + s.reserve).max().unwrap_or(0);
+            let nch = max_len.div_ceil(DECODE_CHUNK).max(1);
+            Ok((nch, gpu.buffer(nseq * 2 * nch * 8 * HEAD_DIM * 4)?, gpu.buffer(nseq * 2 * nch * 16 * 4)?))
+        };
+        let (mut nch, mut part_o, mut part_ml) = scratch(&seqs)?;
         loop {
+            // A sequence about to write past its reserved slots gets a larger
+            // region (doubled, at most the cap) before the step.
+            let mut grew = false;
+            for s in seqs.iter_mut().filter(|s| !s.done) {
+                let fed = s.tokens.len() - 1;
+                if fed >= s.reserve {
+                    let reserve = (s.reserve * 2).max(s.reserve + 32).min(max_new);
+                    kv.regrow(gpu, s, reserve, fed)?;
+                    regrows += 1;
+                    grew = true;
+                }
+            }
+            if grew {
+                (nch, part_o, part_ml) = scratch(&seqs)?;
+            }
+            let nch_u = u(nch);
             let active: Vec<usize> = (0..nseq).filter(|&i| !seqs[i].done).collect();
             if active.is_empty() {
                 break;
@@ -403,7 +596,10 @@ impl Text {
             write_buf(&step_slot, 0, &sslot);
             write_buf(&step_rows, 0, &srows);
             let mu = u(m);
-            let b = gpu.begin()?;
+            // Concurrent encoder: dispatches between two barriers may overlap,
+            // so every read-after-write and write-after-read below is split
+            // by a barrier (barriers are ignored by the serial encoder).
+            let b = gpu.begin_on(Queue::Main, opts.concurrent)?;
             let ea = [mu, u(ew), u(es), u(eb)];
             b.dispatch(
                 "embed_tokens",
@@ -418,33 +614,37 @@ impl Text {
                 (H.div_ceil(256), m, 1),
                 256,
             );
+            b.barrier();
             for (li, l) in self.layers.iter().enumerate() {
                 self.rmsnorm(&b, w, &h, &hn, m, l.ln1, None);
+                b.barrier();
                 self.qmv(&b, w, l.q, &hn, &q, None, m);
                 self.qmv(&b, w, l.k, &hn, &k, None, m);
                 self.qmv(&b, w, l.v, &hn, &v, None, m);
+                b.barrier();
                 b.dispatch(
                     "rope_text",
                     &[
                         Arg::Buf(&q, 0),
                         Arg::Buf(&k, 0),
-                        Arg::Buf(&kc[li], 0),
+                        Arg::Buf(&kv.k[li], 0),
                         Arg::Buf(&step_pos, 0),
                         Arg::Buf(&step_slot, 0),
                         Arg::Bytes(pod_bytes(&self.inv_freq)),
                         Arg::Bytes(pod_bytes(&mu)),
                         Arg::Buf(&v, 0),
-                        Arg::Buf(&vc[li], 0),
+                        Arg::Buf(&kv.v[li], 0),
                     ],
                     (ROPE_GROUPS, m, 1),
                     64,
                 );
+                b.barrier();
                 b.dispatch(
                     "attn_decode_part",
                     &[
                         Arg::Buf(&q, 0),
-                        Arg::Buf(&kc[li], 0),
-                        Arg::Buf(&vc[li], 0),
+                        Arg::Buf(&kv.k[li], 0),
+                        Arg::Buf(&kv.v[li], 0),
                         Arg::Buf(&part_o, 0),
                         Arg::Buf(&part_ml, 0),
                         Arg::Buf(&step_rows, 0),
@@ -454,6 +654,7 @@ impl Text {
                     (step_chunks, m * 2, 1),
                     256,
                 );
+                b.barrier();
                 b.dispatch(
                     "attn_decode_merge",
                     &[
@@ -466,10 +667,14 @@ impl Text {
                     (16, m, 1),
                     128,
                 );
+                b.barrier();
                 self.qmv(&b, w, l.o, &att, &h, Some(&h), m);
+                b.barrier();
                 self.rmsnorm(&b, w, &h, &hn, m, l.ln2, None);
+                b.barrier();
                 self.qmv(&b, w, l.gate, &hn, &g, None, m);
                 self.qmv(&b, w, l.up, &hn, &up, None, m);
+                b.barrier();
                 let n = u(m * FF);
                 b.dispatch(
                     "swiglu",
@@ -477,30 +682,67 @@ impl Text {
                     ((m * FF).div_ceil(256), 1, 1),
                     256,
                 );
+                b.barrier();
                 self.qmv(&b, w, l.down, &g, &h, Some(&h), m);
+                b.barrier();
             }
             self.rmsnorm(&b, w, &h, &hn, m, self.norm, None);
-            self.qmv(&b, w, self.lm_head, &hn, &logits, None, m);
-            b.dispatch("argmax_rows", &[Arg::Buf(&logits, 0), Arg::Buf(&next, 0), Arg::Bytes(pod_bytes(&vu))], (m, 1, 1), 1024);
+            b.barrier();
+            if opts.fused_head {
+                self.head_argmax(&b, w, &hn, &head_part, &next, m);
+            } else {
+                self.qmv(&b, w, self.lm_head, &hn, &logits, None, m);
+                b.barrier();
+                b.dispatch(
+                    "argmax_rows",
+                    &[Arg::Buf(&logits, 0), Arg::Buf(&next, 0), Arg::Bytes(pod_bytes(&vu))],
+                    (m, 1, 1),
+                    1024,
+                );
+            }
             decode_gpu_s += b.finish()?;
             steps += 1;
             let toks: Vec<u32> = read_buf(&next, 0, m);
             for (&i, &tok) in active.iter().zip(&toks) {
-                let s = &mut seqs[i];
-                if tok == self.eos {
-                    s.done = true;
-                } else {
-                    s.tokens.push(tok);
-                    s.done = s.tokens.len() >= max_new;
-                }
+                accept(&mut seqs[i], tok);
             }
         }
         Ok(Generation {
+            truncated: seqs.iter().map(|s| s.truncated).collect(),
             tokens: seqs.into_iter().map(|s| s.tokens).collect(),
             prefill_gpu_s,
             decode_gpu_s,
             decode_steps: steps,
+            regrows,
             first_logits,
         })
+    }
+
+    /// lm_head + argmax in two dispatches without a logits buffer (bit-identical
+    /// logits to the qmv path; same first-index tie rule as `argmax_rows`).
+    fn head_argmax(&self, b: &Batch<'_>, w: &Weights, x: &Buf, part: &Buf, next: &Buf, m: usize) {
+        let Lin::Q8 { w: w_off, scales, biases, out, inp } = self.lm_head else { panic!("lm_head must be quantised") };
+        let a = QmvArgs {
+            m: u(m),
+            n: u(out),
+            k: u(inp),
+            w_off: u(w_off),
+            s_off: u(scales),
+            b_off: u(biases),
+            has_res: 0,
+            x_stride: u(inp),
+            y_stride: u(out),
+        };
+        let ntg = out / 32;
+        let (kernel, mb) = if m <= 2 { ("head_argmax1", 1) } else { ("head_argmax4", 4) };
+        b.dispatch(
+            kernel,
+            &[Arg::Buf(x, 0), Arg::Buf(&w.buf, 0), Arg::Buf(part, 0), Arg::Bytes(pod_bytes(&a))],
+            (ntg, m.div_ceil(mb), 1),
+            256,
+        );
+        b.barrier();
+        let n = u(ntg);
+        b.dispatch("argmax_partials", &[Arg::Buf(part, 0), Arg::Buf(next, 0), Arg::Bytes(pod_bytes(&n))], (m, 1, 1), 1024);
     }
 }

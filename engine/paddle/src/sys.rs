@@ -9,8 +9,8 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLCompileOptions,
-    MTLComputeCommandEncoder, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary,
+    MTLBarrierScope, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLCompileOptions,
+    MTLComputeCommandEncoder, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType, MTLLibrary,
     MTLMathFloatingPointFunctions, MTLMathMode, MTLResourceOptions, MTLSize,
 };
 use std::collections::HashMap;
@@ -89,6 +89,10 @@ impl std::error::Error for GpuError {}
 pub struct Gpu {
     dev: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    /// Second queue, so vision work of one batch can run while the decode of
+    /// another batch is in flight on `queue` (command buffers from different
+    /// queues may execute concurrently on the GPU).
+    queue2: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     psos: HashMap<String, Pso>,
     /// When set (env PADDLE_PROFILE), every dispatch runs in its own command
     /// buffer and its GPU time is added here per kernel name (slow; for profiling).
@@ -101,6 +105,7 @@ impl Gpu {
     pub fn new(src: &str, kernels: &[&str]) -> Result<Gpu, GpuError> {
         let dev = MTLCreateSystemDefaultDevice().ok_or_else(|| GpuError("no Metal device".into()))?;
         let queue = dev.newCommandQueue().ok_or_else(|| GpuError("no command queue".into()))?;
+        let queue2 = dev.newCommandQueue().ok_or_else(|| GpuError("no command queue".into()))?;
         let opts = MTLCompileOptions::new();
         opts.setMathMode(MTLMathMode::Safe);
         opts.setMathFloatingPointFunctions(MTLMathFloatingPointFunctions::Precise);
@@ -116,7 +121,12 @@ impl Gpu {
             psos.insert(k.to_string(), p);
         }
         let profile = std::env::var_os("PADDLE_PROFILE").map(|_| std::cell::RefCell::new(HashMap::new()));
-        Ok(Gpu { dev, queue, psos, profile })
+        Ok(Gpu { dev, queue, queue2, psos, profile })
+    }
+
+    /// Whether profile mode (every dispatch timed alone) is on.
+    pub fn profiling(&self) -> bool {
+        self.profile.is_some()
     }
 
     /// Per-kernel (GPU seconds, dispatches) collected in profile mode, sorted by time.
@@ -163,10 +173,51 @@ impl Gpu {
         }
     }
 
+    /// A command buffer on the main queue with a serial encoder: dispatches
+    /// run in order with implicit hazard tracking.
     pub fn begin(&self) -> Result<Batch<'_>, GpuError> {
-        let cb = self.queue.commandBuffer().ok_or_else(|| GpuError("no command buffer".into()))?;
-        let enc = cb.computeCommandEncoder().ok_or_else(|| GpuError("no encoder".into()))?;
+        self.begin_on(Queue::Main, false)
+    }
+
+    /// A command buffer on `queue`. With `concurrent`, dispatches may overlap
+    /// unless separated by `Batch::barrier`.
+    pub fn begin_on(&self, queue: Queue, concurrent: bool) -> Result<Batch<'_>, GpuError> {
+        let q = match queue {
+            Queue::Main => &self.queue,
+            Queue::Second => &self.queue2,
+        };
+        let cb = q.commandBuffer().ok_or_else(|| GpuError("no command buffer".into()))?;
+        let enc = if concurrent {
+            cb.computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+        } else {
+            cb.computeCommandEncoder()
+        }
+        .ok_or_else(|| GpuError("no encoder".into()))?;
         Ok(Batch { cb, enc, gpu: self })
+    }
+}
+
+/// Which command queue a batch goes to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Queue {
+    Main,
+    Second,
+}
+
+/// A committed command buffer that has not been waited on.
+pub struct Pending {
+    cb: CmdBuf,
+}
+
+impl Pending {
+    /// Wait for completion; returns GPU execution time in seconds.
+    pub fn wait(self) -> Result<f64, GpuError> {
+        self.cb.waitUntilCompleted();
+        if self.cb.status() != MTLCommandBufferStatus::Completed {
+            let msg = self.cb.error().map(|e| e.localizedDescription().to_string()).unwrap_or_default();
+            return Err(GpuError(format!("command buffer failed: {msg}")));
+        }
+        Ok(self.cb.GPUEndTime() - self.cb.GPUStartTime())
     }
 }
 
@@ -226,16 +277,24 @@ impl Batch<'_> {
         encode(&self.enc, self.gpu, kernel, args, groups, threads);
     }
 
+    /// In a concurrent batch: every dispatch encoded before this point
+    /// completes (and its buffer writes are visible) before any dispatch
+    /// encoded after it starts. Ignored by serial encoders.
+    pub fn barrier(&self) {
+        self.enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+    }
+
     /// Commit and wait; returns GPU execution time in seconds.
     pub fn finish(self) -> Result<f64, GpuError> {
+        self.commit().wait()
+    }
+
+    /// Commit without waiting. Buffers used by the batch must stay alive
+    /// until `Pending::wait` returns.
+    pub fn commit(self) -> Pending {
         self.enc.endEncoding();
         self.cb.commit();
-        self.cb.waitUntilCompleted();
-        if self.cb.status() != MTLCommandBufferStatus::Completed {
-            let msg = self.cb.error().map(|e| e.localizedDescription().to_string()).unwrap_or_default();
-            return Err(GpuError(format!("command buffer failed: {msg}")));
-        }
-        Ok(self.cb.GPUEndTime() - self.cb.GPUStartTime())
+        Pending { cb: self.cb }
     }
 }
 
@@ -244,8 +303,9 @@ fn encode(enc: &Encoder, gpu: &Gpu, kernel: &str, args: &[Arg<'_>], groups: (usi
     enc.setComputePipelineState(pso);
     for (i, a) in args.iter().enumerate() {
         match a {
-            // SAFETY: the buffer is retained by the caller for the lifetime of
-            // the command buffer (finish() waits before returning); offset is
+            // SAFETY: command buffers made by `commandBuffer` retain every buffer
+            // bound to them until they complete, so the buffer outlives the GPU
+            // work even when the caller drops it after `commit`; offset is
             // within the buffer (kernels index relative to it).
             Arg::Buf(b, off) => unsafe { enc.setBuffer_offset_atIndex(Some(b), *off, i) },
             Arg::Bytes(v) => {

@@ -12,6 +12,7 @@
 //! Set PADDLE_PROFILE=1 for a per-kernel GPU-time breakdown (slower overall).
 
 use paddle_engine::preprocess::{Patches, Rgb, load_png, load_ppm, preprocess};
+use paddle_engine::text::{DecodeOpts, SeqSpec};
 use paddle_engine::{Engine, default_model_dir};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -110,8 +111,112 @@ fn gemm_micro(eng: &Engine, args: &[String]) -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
+/// `bench qmv [M]`: each decode GEMV shape with M rows, 50 dispatches in one
+/// command buffer (min of 10), as time per dispatch and weight GB/s.
+fn qmv_micro(eng: &Engine, args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let m: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(8);
+    let w = &eng.weights;
+    let p = "language_model.model.layers.0";
+    let shapes = [
+        ("q", w.lin(&format!("{p}.self_attn.q_proj"))?),
+        ("k", w.lin(&format!("{p}.self_attn.k_proj"))?),
+        ("o", w.lin(&format!("{p}.self_attn.o_proj"))?),
+        ("gate", w.lin(&format!("{p}.mlp.gate_proj"))?),
+        ("down", w.lin(&format!("{p}.mlp.down_proj"))?),
+        ("lm_head", w.lin("language_model.lm_head")?),
+    ];
+    use paddle_engine::text::QmvKind;
+    // Pseudo-random bf16 inputs in about [-2, 2] (x) and a residual.
+    let mut seed = 0x9e37_79b9_u32;
+    let mut rnd = |n: usize| -> Vec<u16> {
+        (0..n)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                paddle_engine::num::f32_to_bf16((seed as f32 / u32::MAX as f32) * 4.0 - 2.0)
+            })
+            .collect()
+    };
+    let x = eng.gpu.buffer_from(&rnd(m * 4096))?;
+    let res = eng.gpu.buffer_from(&rnd(m * 103424))?;
+    let y = eng.gpu.buffer(m * 103424 * 2)?;
+    let kinds = [
+        QmvKind::Rows,
+        QmvKind::Batched(1, 8),
+        QmvKind::Batched(2, 8),
+        QmvKind::Batched(4, 8),
+        QmvKind::Batched(4, 4),
+        QmvKind::Batched(2, 16),
+    ];
+    for (name, lin) in shapes {
+        let n = lin.out();
+        let mut reference: Option<Vec<u16>> = None;
+        for kind in kinds {
+            if let QmvKind::Batched(r, _) = kind
+                && n % (8 * r) != 0
+            {
+                continue;
+            }
+            // Bitwise check against the Rows kernel (with a residual).
+            let b = eng.gpu.begin()?;
+            eng.text.qmv_with(&b, w, lin, &x, &y, Some(&res), m, kind);
+            b.finish()?;
+            let got: Vec<u16> = paddle_engine::sys::read_buf(&y, 0, m * n);
+            let same = match &reference {
+                None => {
+                    reference = Some(got);
+                    true
+                }
+                Some(r) => *r == got,
+            };
+            let mut best = f64::INFINITY;
+            let reps = 50;
+            for _ in 0..10 {
+                let b = eng.gpu.begin()?;
+                for _ in 0..reps {
+                    eng.text.qmv_with(&b, w, lin, &x, &y, None, m, kind);
+                }
+                best = best.min(b.finish()? / reps as f64);
+            }
+            let bytes = (n * lin.inp()) as f64 * (1.0 + 4.0 / 64.0);
+            println!(
+                "{name:8} M={m} N={n:6} K={} {kind:?}: {:8.1} us  {:6.1} GB/s  bit-identical {same}",
+                lin.inp(),
+                best * 1e6,
+                bytes / best / 1e9
+            );
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("layout") {
+        // layout LAYOUT.txt: blocks as grouped for the benchmarks, one line
+        // per block `B x y w h` (crop rectangle, 10 px padding included)
+        // followed by its line boxes `L x y w h` relative to the crop.
+        let text = std::fs::read_to_string(args.get(2).ok_or("layout path")?)?;
+        let rows: Vec<Vec<i64>> = text
+            .lines()
+            .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+            .map(|l| l.split_whitespace().map(|x| x.parse().expect("number")).collect())
+            .collect();
+        let (pw, ph) = (rows[0][0], rows[0][1]);
+        let boxes: Vec<[i64; 4]> = rows[1..].iter().map(|r| [r[0], r[1], r[2], r[3]]).collect();
+        for [x, y, w, h] in group_blocks(&boxes, 40, 60) {
+            let (x0, y0) = ((x - 10).max(0), (y - 10).max(0));
+            let (x1, y1) = ((x + w + 10).min(pw), (y + h + 10).min(ph));
+            println!("B {x0} {y0} {} {}", x1 - x0, y1 - y0);
+            for &[lx, ly, lw, lh] in &boxes {
+                if lx >= x && ly >= y && lx + lw <= x + w && ly + lh <= y + h {
+                    println!("L {} {} {lw} {lh}", lx - x0, ly - y0);
+                }
+            }
+        }
+        return Ok(());
+    }
     let reps =
         args.iter().position(|a| a == "--reps").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok()).unwrap_or(5usize);
     let t0 = Instant::now();
@@ -119,6 +224,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let load_s = t0.elapsed().as_secs_f64();
     if args.get(1).map(String::as_str) == Some("gemm") {
         return gemm_micro(&eng, &args);
+    }
+    if args.get(1).map(String::as_str) == Some("qmv") {
+        return qmv_micro(&eng, &args);
+    }
+    if args.get(1).map(String::as_str) == Some("decode-diff") {
+        // decode-diff IMAGE PILLOW.rgb: our decode vs Pillow's RGB bytes.
+        let ours = paddle_engine::preprocess::decode_image(&std::fs::read(args.get(2).ok_or("image")?)?)?;
+        let theirs = std::fs::read(args.get(3).ok_or("pillow rgb")?)?;
+        if theirs.len() != ours.data.len() {
+            return Err(format!("size mismatch {} vs {}", ours.data.len(), theirs.len()).into());
+        }
+        let mut hist = [0usize; 256];
+        let mut sum = 0u64;
+        for (a, b) in ours.data.iter().zip(&theirs) {
+            let d = a.abs_diff(*b);
+            hist[usize::from(d)] += 1;
+            sum += u64::from(d);
+        }
+        let n = theirs.len();
+        let max = hist.iter().rposition(|&c| c > 0).unwrap_or(0);
+        println!(
+            "{}x{}: {} of {n} samples differ, max |diff| {max}, mean |diff| {:.4}, |diff|=1: {}, 2: {}, >2: {}",
+            ours.width,
+            ours.height,
+            n - hist[0],
+            sum as f64 / n as f64,
+            hist[1],
+            hist[2],
+            hist[3..].iter().sum::<usize>()
+        );
+        // The same comparison after the model's resize and bf16 normalisation.
+        let pil = Rgb { width: ours.width, height: ours.height, data: theirs };
+        let (a, b) = (preprocess(&ours, &eng.cfg.pre), preprocess(&pil, &eng.cfg.pre));
+        let diff = a.data.iter().zip(&b.data).filter(|(x, y)| x != y).count();
+        println!("  model input (bf16 patches): {diff} of {} values differ", a.data.len());
+        return Ok(());
     }
     let images: Vec<Rgb> = match args.get(1).map(String::as_str) {
         Some("refs") => {
@@ -147,6 +288,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let max_new: usize =
         args.iter().position(|a| a == "--max-new").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok()).unwrap_or(512);
     let vision_only = args.iter().any(|a| a == "--vision-only");
+    // --serial: decode steps on a serial encoder; --unfused: lm_head then a
+    // separate argmax; --reserve N: KV slots reserved per crop (default max-new).
+    let dopts = DecodeOpts {
+        cap: max_new,
+        concurrent: !args.iter().any(|a| a == "--serial"),
+        fused_head: !args.iter().any(|a| a == "--unfused"),
+    };
+    let reserve: usize =
+        args.iter().position(|a| a == "--reserve").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok()).unwrap_or(max_new);
     // --pages N: the same crops N times in one batch (a stand-in for N pages
     // processed together; per-page figures are the batch time / N).
     let copies: usize =
@@ -175,8 +325,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         vis_wall.push(t.elapsed().as_secs_f64());
         vis_gpu.push(out.gpu_seconds);
         if !vision_only {
-            let grids: Vec<_> = crops.iter().map(|c| c.grid).collect();
-            let g = eng.text.generate(&eng.gpu, &eng.weights, &grids, &out.tokens, max_new, false)?;
+            let specs: Vec<_> = crops.iter().map(|c| SeqSpec { grid: c.grid, reserve }).collect();
+            let g = eng.text.generate(&eng.gpu, &eng.weights, &specs, &out.tokens, &dopts, false)?;
             pre_gpu.push(g.prefill_gpu_s);
             dec_gpu.push(g.decode_gpu_s);
             new_tokens = g.tokens.iter().map(Vec::len).sum();

@@ -223,6 +223,7 @@ fn norm_lut(mean: [f32; 3], std: [f32; 3]) -> [[u16; 256]; 3] {
 }
 
 /// A preprocessed crop: bf16 patches [N][14][14][3] in raster patch order.
+#[derive(Clone)]
 pub struct Patches {
     pub grid: Grid,
     pub data: Vec<u16>,
@@ -252,11 +253,85 @@ pub fn preprocess(img: &Rgb, pre: &crate::config::Preprocess) -> Patches {
     Patches { grid, data }
 }
 
-/// Decode an 8-bit PNG (gray, gray+alpha, RGB or RGBA) to RGB. Alpha is
-/// dropped, as PIL's convert("RGB") does.
+/// Decode a PNG file to RGB (see `decode_png`).
 pub fn load_png(path: &std::path::Path) -> Result<Rgb, String> {
-    let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut dec = png::Decoder::new(std::io::BufReader::new(f));
+    let b = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    decode_png(&b)
+}
+
+/// Encoded image formats `decode_image` accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Png,
+    Jpeg,
+    Ppm,
+}
+
+pub fn sniff(bytes: &[u8]) -> Option<Format> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(Format::Png)
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some(Format::Jpeg)
+    } else if bytes.starts_with(b"P6") {
+        Some(Format::Ppm)
+    } else {
+        None
+    }
+}
+
+/// Decode PNG, JPEG or binary PPM bytes to 8-bit RGB.
+pub fn decode_image(bytes: &[u8]) -> Result<Rgb, String> {
+    let img = match sniff(bytes) {
+        Some(Format::Png) => decode_png(bytes)?,
+        Some(Format::Jpeg) => decode_jpeg(bytes)?,
+        Some(Format::Ppm) => decode_ppm(bytes)?,
+        None => return Err("not a PNG, JPEG or PPM image".into()),
+    };
+    if img.width == 0 || img.height == 0 {
+        return Err("empty image".into());
+    }
+    Ok(img)
+}
+
+/// Width and height from the image header, without decoding pixels.
+pub fn image_dims(bytes: &[u8]) -> Result<(usize, usize), String> {
+    match sniff(bytes) {
+        Some(Format::Png) => {
+            let rd = png::Decoder::new(std::io::Cursor::new(bytes)).read_info().map_err(|e| format!("png: {e}"))?;
+            let i = rd.info();
+            Ok((i.width as usize, i.height as usize))
+        }
+        Some(Format::Jpeg) => {
+            let mut d = zune_jpeg::JpegDecoder::new(zune_core::bytestream::ZCursor::new(bytes));
+            d.decode_headers().map_err(|e| format!("jpeg: {e:?}"))?;
+            let i = d.info().ok_or("jpeg: no header")?;
+            Ok((usize::from(i.width), usize::from(i.height)))
+        }
+        Some(Format::Ppm) => decode_ppm(bytes).map(|r| (r.width, r.height)),
+        None => Err("not a PNG, JPEG or PPM image".into()),
+    }
+}
+
+/// Baseline or progressive JPEG to RGB with zune-jpeg (grayscale is expanded
+/// to RGB, as PIL's convert("RGB") does).
+pub fn decode_jpeg(bytes: &[u8]) -> Result<Rgb, String> {
+    use zune_core::colorspace::ColorSpace;
+    let opts = zune_core::options::DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
+    let mut d = zune_jpeg::JpegDecoder::new_with_options(zune_core::bytestream::ZCursor::new(bytes), opts);
+    let data = d.decode().map_err(|e| format!("jpeg: {e:?}"))?;
+    let i = d.info().ok_or("jpeg: no header")?;
+    let (w, h) = (usize::from(i.width), usize::from(i.height));
+    if data.len() != w * h * 3 {
+        return Err(format!("jpeg: decoded {} bytes for {w}x{h} RGB", data.len()));
+    }
+    Ok(Rgb { width: w, height: h, data })
+}
+
+/// Decode an 8-bit PNG (gray, gray+alpha, RGB or RGBA, palette) to RGB.
+/// Alpha is dropped, as PIL's convert("RGB") does; 16-bit samples keep their
+/// high byte.
+pub fn decode_png(bytes: &[u8]) -> Result<Rgb, String> {
+    let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
     dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut rd = dec.read_info().map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; rd.output_buffer_size().ok_or("png too large")?];
@@ -279,9 +354,13 @@ pub fn load_png(path: &std::path::Path) -> Result<Rgb, String> {
     Ok(Rgb { width: w, height: h, data })
 }
 
-/// Binary PPM (P6, maxval 255) reader, for scratch test pages decoded elsewhere.
+/// Binary PPM (P6, maxval 255) file reader, for scratch test pages.
 pub fn load_ppm(path: &std::path::Path) -> Result<Rgb, String> {
     let b = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    decode_ppm(&b)
+}
+
+pub fn decode_ppm(b: &[u8]) -> Result<Rgb, String> {
     let mut fields = Vec::new();
     let mut i = 0;
     while fields.len() < 4 {

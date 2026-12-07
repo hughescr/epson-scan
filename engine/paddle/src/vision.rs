@@ -6,7 +6,7 @@
 
 use crate::config::Config;
 use crate::preprocess::{Grid, PATCH, Patches};
-use crate::sys::{Arg, Batch, Buf, Gpu, GpuError, pod_bytes, read_buf};
+use crate::sys::{Arg, Batch, Buf, Gpu, GpuError, Queue, pod_bytes, read_buf};
 use crate::weights::{Lin, WeightError, Weights};
 
 pub const D: usize = 1152;
@@ -250,14 +250,48 @@ impl Vision {
         })
     }
 
+    /// Bytes of GPU buffers `encode` allocates for crops totalling `patches`.
+    pub fn bytes_for(patches: usize) -> usize {
+        let mt = patches / 4;
+        // x0, h, hn, qkv, att, ff + tables; merged, p1, out.
+        patches * (KPATCH + 3 * D + 3 * D + FF) * 2 + patches * 24 + mt * (2 * MERGED + OUT) * 2
+    }
+
     /// Run the vision tower and projector for a batch of preprocessed crops.
     pub fn encode(
         &self,
         gpu: &Gpu,
         w: &Weights,
         crops: &[Patches],
-        mut taps: Option<&mut Taps>,
+        taps: Option<&mut Taps>,
     ) -> Result<VisionOutput, EngineError> {
+        self.encode_on(gpu, w, crops, taps, Queue::Main)?.wait()
+    }
+
+    /// Encode the vision tower and projector for `crops` on `queue` and commit
+    /// without waiting (unless `taps` are requested, which read intermediate
+    /// results). `VisionRun::wait` returns the image-token embeddings.
+    pub fn encode_on(
+        &self,
+        gpu: &Gpu,
+        w: &Weights,
+        crops: &[Patches],
+        mut taps: Option<&mut Taps>,
+        queue: Queue,
+    ) -> Result<VisionRun, EngineError> {
+        let sync = taps.is_some();
+        let mut pending = Vec::new();
+        let mut gpu_s = 0.0;
+        // With taps every command buffer is waited on at once; otherwise all
+        // are committed in order on one queue and waited on in VisionRun::wait.
+        let mut submit = |b: Batch<'_>| -> Result<(), EngineError> {
+            if sync {
+                gpu_s += b.finish()?;
+            } else {
+                pending.push(b.commit());
+            }
+            Ok(())
+        };
         let t: usize = crops.iter().map(|c| c.grid.patches()).sum();
         let mt = t / 4;
         // CPU-side tables.
@@ -306,10 +340,9 @@ impl Vision {
         let p1 = gpu.buffer(bytes(mt, MERGED))?;
         let out = gpu.buffer(bytes(mt, OUT))?;
 
-        let mut gpu_s = 0.0;
         let tu = off32(t)?;
         let pos_args = [tu, off32(self.pos_grid)?];
-        let b = gpu.begin()?;
+        let b = gpu.begin_on(queue, false)?;
         gemm(&b, w, self.patch, Some(self.patch_b), (&x0, 0), (&h, 0), None, t, Act::None, true)?;
         b.dispatch(
             "add_pos_embed",
@@ -317,14 +350,14 @@ impl Vision {
             (D.div_ceil(256), t, 1),
             256,
         );
-        gpu_s += b.finish()?;
+        submit(b)?;
         if let Some(tp) = taps.as_deref_mut() {
             tp.embed = to_f32(&read_buf::<u16>(&h, 0, t * D));
         }
 
         let scale = (HEAD_DIM as f32).powf(-0.5);
         for (li, l) in self.layers.iter().enumerate() {
-            let b = gpu.begin()?;
+            let b = gpu.begin_on(queue, false)?;
             layernorm(&b, w, &l.ln1, (&h, 0), (&hn, 0), t, D, 1e-6)?;
             gemm(&b, w, l.qkv, Some(l.qkv_b), (&hn, 0), (&qkv, 0), None, t, Act::None, true)?;
             b.dispatch(
@@ -343,7 +376,7 @@ impl Vision {
             layernorm(&b, w, &l.ln2, (&h, 0), (&hn, 0), t, D, 1e-6)?;
             gemm(&b, w, l.fc1, Some(l.fc1_b), (&hn, 0), (&ff, 0), None, t, Act::GeluTanh, true)?;
             gemm(&b, w, l.fc2, Some(l.fc2_b), (&ff, 0), (&h, 0), Some((&h, 0)), t, Act::None, false)?;
-            gpu_s += b.finish()?;
+            submit(b)?;
             if li == 0
                 && let Some(tp) = taps.as_deref_mut()
             {
@@ -351,13 +384,13 @@ impl Vision {
             }
         }
 
-        let b = gpu.begin()?;
+        let b = gpu.begin_on(queue, false)?;
         layernorm(&b, w, "visual.post_layernorm", (&h, 0), (&hn, 0), t, D, self.eps)?;
-        gpu_s += b.finish()?;
+        submit(b)?;
         if let Some(tp) = taps {
             tp.vision_out = to_f32(&read_buf::<u16>(&hn, 0, t * D));
         }
-        let b = gpu.begin()?;
+        let b = gpu.begin_on(queue, false)?;
         layernorm(&b, w, "visual.projector.pre_norm", (&hn, 0), (&h, 0), t, D, 1e-6)?;
         let mu = off32(mt)?;
         b.dispatch(
@@ -368,8 +401,38 @@ impl Vision {
         );
         gemm(&b, w, self.l1, Some(self.l1_b), (&merged, 0), (&p1, 0), None, mt, Act::GeluErf, true)?;
         gemm(&b, w, self.l2, Some(self.l2_b), (&p1, 0), (&out, 0), None, mt, Act::None, true)?;
-        gpu_s += b.finish()?;
-        Ok(VisionOutput { tokens: read_buf::<u16>(&out, 0, mt * OUT), token_offsets, gpu_seconds: gpu_s })
+        submit(b)?;
+        Ok(VisionRun { pending, out, mt, token_offsets, gpu_s })
+    }
+}
+
+/// Committed vision work; `wait` reads back the image-token embeddings.
+pub struct VisionRun {
+    pending: Vec<crate::sys::Pending>,
+    out: Buf,
+    mt: usize,
+    token_offsets: Vec<usize>,
+    gpu_s: f64,
+}
+
+impl VisionRun {
+    pub fn wait(self) -> Result<VisionOutput, EngineError> {
+        let mut gpu_s = self.gpu_s;
+        let mut err = None;
+        for p in self.pending {
+            match p.wait() {
+                Ok(t) => gpu_s += t,
+                Err(e) => err = Some(e),
+            }
+        }
+        if let Some(e) = err {
+            return Err(e.into());
+        }
+        Ok(VisionOutput {
+            tokens: read_buf::<u16>(&self.out, 0, self.mt * OUT),
+            token_offsets: self.token_offsets,
+            gpu_seconds: gpu_s,
+        })
     }
 }
 

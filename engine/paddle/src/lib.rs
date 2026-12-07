@@ -5,6 +5,7 @@
 //! Licence: GPL-3.0-or-later (techniques and wrapper shape adapted from
 //! erisinky, https://github.com/Eriskii/erisinky, GPL-3.0-or-later).
 
+pub mod api;
 pub mod config;
 pub mod num;
 pub mod preprocess;
@@ -39,6 +40,15 @@ pub const KERNELS: &[&str] = &[
     "qmv8_1",
     "qmv16_1",
     "qmv32_1",
+    "qmvb1_8",
+    "qmvb2_8",
+    "qmvb4_8",
+    "qmvb4_4",
+    "qmvb2_16",
+    "head_argmax4",
+    "head_argmax1",
+    "argmax_partials",
+    "copy16",
     "argmax_rows",
 ];
 
@@ -56,6 +66,7 @@ pub struct Engine {
     pub weights: weights::Weights,
     pub vision: vision::Vision,
     pub text: text::Text,
+    pub tokenizer: tokenizer::Tokenizer,
 }
 
 impl Engine {
@@ -65,20 +76,23 @@ impl Engine {
         let weights = weights::Weights::open(&gpu, &model_dir.join("model.safetensors"))?;
         let vision = vision::Vision::new(&gpu, &weights, &cfg)?;
         let text = text::Text::new(&weights, &cfg)?;
-        Ok(Engine { cfg, gpu, weights, vision, text })
+        let tokenizer = tokenizer::Tokenizer::load(model_dir)?;
+        Ok(Engine { cfg, gpu, weights, vision, text, tokenizer })
     }
 
     /// Greedy OCR of a batch of preprocessed crops: vision + projector, then
     /// batched prefill and decode. Returns the vision output and the generation.
+    /// `reserve`: new-token KV slots reserved per crop (the cache grows past it).
     pub fn ocr(
         &self,
         crops: &[preprocess::Patches],
-        max_new: usize,
+        reserve: usize,
+        opts: &text::DecodeOpts,
         want_first_logits: bool,
     ) -> Result<(vision::VisionOutput, text::Generation), vision::EngineError> {
         let vis = self.vision.encode(&self.gpu, &self.weights, crops, None)?;
-        let grids: Vec<preprocess::Grid> = crops.iter().map(|c| c.grid).collect();
-        let gen_out = self.text.generate(&self.gpu, &self.weights, &grids, &vis.tokens, max_new, want_first_logits)?;
+        let specs: Vec<text::SeqSpec> = crops.iter().map(|c| text::SeqSpec { grid: c.grid, reserve }).collect();
+        let gen_out = self.text.generate(&self.gpu, &self.weights, &specs, &vis.tokens, opts, want_first_logits)?;
         Ok((vis, gen_out))
     }
 

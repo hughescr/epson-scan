@@ -404,6 +404,194 @@ QMV(8)
 QMV(16)
 QMV(32)
 
+// Batched GEMV for many decode rows with the same per-element arithmetic as
+// qmv_impl (lane partition, sequential dot/sum, s*dot + b*sum per block, one
+// simd_sum), so every output is bit-identical to qmv_impl's. Each simdgroup
+// computes R adjacent outputs for MB input rows: one x load serves R outputs
+// and one weight load serves MB rows. Grid: (N / (8 R), ceil(M / MB)).
+template <int R, int MB>
+static inline void qmvb_impl(device const ushort *X, device const uchar *W, device ushort *Y, device const ushort *Res,
+                             constant QmvArgs &a, uint2 tg, ushort sg, ushort lane) {
+    const uint n0 = (tg.x * 8 + sg) * R;
+    const uint m0 = tg.y * MB;
+    if (n0 >= a.N) return;
+    const uint groups = a.K / 64;
+    float acc[MB][R];
+    UNROLL for (int m = 0; m < MB; m++) UNROLL for (int r = 0; r < R; r++) acc[m][r] = 0.0f;
+    for (uint k = lane * 8; k < a.K; k += 256) {
+        const uint g = k / 64;
+        float s[R], b[R], q[R][8];
+        UNROLL for (int r = 0; r < R; r++) {
+            s[r] = bf(((device const ushort *)(W + a.s_off))[(n0 + r) * groups + g]);
+            b[r] = bf(((device const ushort *)(W + a.b_off))[(n0 + r) * groups + g]);
+            device const ushort *wr = (device const ushort *)(W + a.w_off + (ulong)(n0 + r) * a.K);
+            UNROLL for (int i = 0; i < 4; i++) {
+                const ushort two = wr[k / 2 + i];
+                q[r][2 * i] = float(two & 0xff);
+                q[r][2 * i + 1] = float(two >> 8);
+            }
+        }
+        UNROLL for (int m = 0; m < MB; m++) {
+            if (m0 + uint(m) < a.M) {
+                const uint4 xv = *(device const uint4 *)(X + (ulong)(m0 + m) * a.x_stride + k);
+                const uint xs[4] = {xv.x, xv.y, xv.z, xv.w};
+                float xf[8];
+                UNROLL for (int i = 0; i < 4; i++) {
+                    xf[2 * i] = as_type<float>(xs[i] << 16);
+                    xf[2 * i + 1] = as_type<float>(xs[i] & 0xffff0000u);
+                }
+                float sx = 0.0f;
+                UNROLL for (int i = 0; i < 8; i++) sx += xf[i];
+                UNROLL for (int r = 0; r < R; r++) {
+                    float dot = 0.0f;
+                    UNROLL for (int i = 0; i < 8; i++) dot += xf[i] * q[r][i];
+                    acc[m][r] += s[r] * dot + sx * b[r];
+                }
+            }
+        }
+    }
+    UNROLL for (int m = 0; m < MB; m++) {
+        UNROLL for (int r = 0; r < R; r++) {
+            const float v = simd_sum(acc[m][r]);
+            const uint row = m0 + m, n = n0 + r;
+            if (lane == 0 && row < a.M) {
+                float y = rb(v);
+                if (a.has_res) y = rb(bf(Res[(ulong)row * a.y_stride + n]) + y);
+                Y[(ulong)row * a.y_stride + n] = tobf(y);
+            }
+        }
+    }
+}
+
+#define QMVB(R, MB)                                                                                         \
+    kernel void qmvb##R##_##MB(device const ushort *X [[buffer(0)]], device const uchar *W [[buffer(1)]],   \
+                               device ushort *Y [[buffer(2)]], device const ushort *Res [[buffer(3)]],      \
+                               constant QmvArgs &a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]], \
+                               ushort sg [[simdgroup_index_in_threadgroup]],                                \
+                               ushort lane [[thread_index_in_simdgroup]]) {                                 \
+        qmvb_impl<R, MB>(X, W, Y, Res, a, tg, sg, lane);                                                    \
+    }
+QMVB(1, 8)
+QMVB(2, 8)
+QMVB(4, 8)
+QMVB(4, 4)
+QMVB(2, 16)
+
+// lm_head fused with argmax: the qmvb arithmetic (so logits are bit-identical
+// to the unfused path), but instead of storing logits each threadgroup keeps,
+// per input row, the best bf16 logit of its 32 vocabulary rows (first index on
+// ties) and writes (value, index) to P[row][tg.x]. argmax_partials finishes.
+template <int MB>
+static inline void head_argmax_impl(device const ushort *X, device const uchar *W, device float2 *P, constant QmvArgs &a,
+                                    uint2 tg, ushort sg, ushort lane, uint ntg, threadgroup float (*bv)[MB],
+                                    threadgroup uint (*bi)[MB]) {
+    constexpr int R = 4;
+    const uint n0 = (tg.x * 8 + sg) * R;
+    const uint m0 = tg.y * MB;
+    const uint groups = a.K / 64;
+    float acc[MB][R];
+    UNROLL for (int m = 0; m < MB; m++) UNROLL for (int r = 0; r < R; r++) acc[m][r] = 0.0f;
+    for (uint k = lane * 8; k < a.K; k += 256) {
+        const uint g = k / 64;
+        float s[R], b[R], q[R][8];
+        UNROLL for (int r = 0; r < R; r++) {
+            s[r] = bf(((device const ushort *)(W + a.s_off))[(n0 + r) * groups + g]);
+            b[r] = bf(((device const ushort *)(W + a.b_off))[(n0 + r) * groups + g]);
+            device const ushort *wr = (device const ushort *)(W + a.w_off + (ulong)(n0 + r) * a.K);
+            UNROLL for (int i = 0; i < 4; i++) {
+                const ushort two = wr[k / 2 + i];
+                q[r][2 * i] = float(two & 0xff);
+                q[r][2 * i + 1] = float(two >> 8);
+            }
+        }
+        UNROLL for (int m = 0; m < MB; m++) {
+            if (m0 + uint(m) < a.M) {
+                const uint4 xv = *(device const uint4 *)(X + (ulong)(m0 + m) * a.x_stride + k);
+                const uint xs[4] = {xv.x, xv.y, xv.z, xv.w};
+                float xf[8];
+                UNROLL for (int i = 0; i < 4; i++) {
+                    xf[2 * i] = as_type<float>(xs[i] << 16);
+                    xf[2 * i + 1] = as_type<float>(xs[i] & 0xffff0000u);
+                }
+                float sx = 0.0f;
+                UNROLL for (int i = 0; i < 8; i++) sx += xf[i];
+                UNROLL for (int r = 0; r < R; r++) {
+                    float dot = 0.0f;
+                    UNROLL for (int i = 0; i < 8; i++) dot += xf[i] * q[r][i];
+                    acc[m][r] += s[r] * dot + sx * b[r];
+                }
+            }
+        }
+    }
+    UNROLL for (int m = 0; m < MB; m++) {
+        float best = -INFINITY;
+        uint idx = n0;
+        UNROLL for (int r = 0; r < R; r++) {
+            const float v = rb(simd_sum(acc[m][r]));
+            if (v > best) { best = v; idx = n0 + r; }
+        }
+        if (lane == 0) { bv[sg][m] = best; bi[sg][m] = idx; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0 && lane < MB && m0 + lane < a.M) {
+        float best = bv[0][lane];
+        uint idx = bi[0][lane];
+        for (int s2 = 1; s2 < 8; s2++) {
+            if (bv[s2][lane] > best) { best = bv[s2][lane]; idx = bi[s2][lane]; }
+        }
+        P[(ulong)(m0 + lane) * ntg + tg.x] = float2(best, as_type<float>(idx));
+    }
+}
+
+kernel void head_argmax4(device const ushort *X [[buffer(0)]], device const uchar *W [[buffer(1)]],
+                         device float2 *P [[buffer(2)]], constant QmvArgs &a [[buffer(3)]],
+                         uint2 tg [[threadgroup_position_in_grid]], uint2 ntg [[threadgroups_per_grid]],
+                         ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float bv[8][4];
+    threadgroup uint bi[8][4];
+    head_argmax_impl<4>(X, W, P, a, tg, sg, lane, ntg.x, bv, bi);
+}
+kernel void head_argmax1(device const ushort *X [[buffer(0)]], device const uchar *W [[buffer(1)]],
+                         device float2 *P [[buffer(2)]], constant QmvArgs &a [[buffer(3)]],
+                         uint2 tg [[threadgroup_position_in_grid]], uint2 ntg [[threadgroups_per_grid]],
+                         ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float bv[8][1];
+    threadgroup uint bi[8][1];
+    head_argmax_impl<1>(X, W, P, a, tg, sg, lane, ntg.x, bv, bi);
+}
+
+// Per row: the first index of the maximum over the threadgroup partials.
+kernel void argmax_partials(device const float2 *P [[buffer(0)]], device uint *out [[buffer(1)]],
+                            constant uint &n [[buffer(2)]], uint row [[threadgroup_position_in_grid]],
+                            ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
+                            ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float bv[32];
+    threadgroup uint bi[32];
+    device const float2 *p = P + (ulong)row * n;
+    float best = -INFINITY;
+    uint idx = 0xffffffffu;
+    for (uint i = tid; i < n; i += 1024) {
+        const float2 e = p[i];
+        if (e.x > best) { best = e.x; idx = as_type<uint>(e.y); }
+    }
+    const float m = simd_max(best);
+    uint c = simd_min(best == m ? idx : 0xffffffffu);
+    if (lane == 0) { bv[sg] = m; bi[sg] = c; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        const float v = bv[lane];
+        const float m2 = simd_max(v);
+        const uint c2 = simd_min(v == m2 ? bi[lane] : 0xffffffffu);
+        if (lane == 0) out[row] = c2;
+    }
+}
+
+// Copy n 16-byte words (KV cache relocation).
+kernel void copy16(device const uint4 *src [[buffer(0)]], device uint4 *dst [[buffer(1)]], constant uint &n [[buffer(2)]],
+                   uint i [[thread_position_in_grid]]) {
+    if (i < n) dst[i] = src[i];
+}
+
 // Row argmax over bf16 logits, first index on ties (like mx.argmax).
 kernel void argmax_rows(device const ushort *L [[buffer(0)]], device uint *out [[buffer(1)]],
                         constant uint &V [[buffer(2)]], uint row [[threadgroup_position_in_grid]],

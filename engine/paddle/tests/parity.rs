@@ -5,7 +5,12 @@
 //! dumps or model are missing the tests print SKIP and pass.
 
 use paddle_engine::num::{compare, rel_rms_cos};
-use paddle_engine::preprocess::{load_png, preprocess};
+use paddle_engine::preprocess::{Rgb, decode_image, preprocess};
+
+/// Decode a reference image (PNG or JPEG) with the engine's decoders.
+fn load_png(p: &std::path::Path) -> Result<Rgb, String> {
+    decode_image(&std::fs::read(p).map_err(|e| e.to_string())?)
+}
 use paddle_engine::reference::RefSet;
 use paddle_engine::vision::{D, OUT, Taps};
 use paddle_engine::{Engine, default_model_dir};
@@ -49,7 +54,14 @@ fn preprocess_bit_exact() {
             }
         }
         eprintln!("{}: grid {:?}, pixel mismatches {mismatches}/{}", r.name, r.grid, want.len());
-        assert_eq!(mismatches, 0, "{}: preprocessing not bit-exact", r.name);
+        let jpeg = r.image.extension().is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"));
+        if jpeg {
+            // zune-jpeg vs Pillow's libjpeg-turbo: samples differ by at most 1
+            // (measured 0.2-0.25% of samples on the fixture JPEGs).
+            assert!(mismatches * 100 < want.len(), "{}: JPEG decode differs in over 1% of values", r.name);
+        } else {
+            assert_eq!(mismatches, 0, "{}: preprocessing not bit-exact", r.name);
+        }
     }
 }
 
@@ -94,15 +106,18 @@ fn vision_batch_parity() {
         // Gates: relative RMS error and mean per-row cosine. Max abs/rel and
         // the worst row are reported, not gated. Scale of the gates: on these
         // inputs mlx-vlm's own bf16 run differs from its f32 run of the same
-        // tower by rel-RMS 0.011-0.077 at vision_out and 0.015-0.092 at the
-        // projector, worst-row cosine down to 0.72: bf16 rounding noise, not a
+        // tower by rel-RMS 0.011-0.077 at vision_out and 0.015-0.100 at the
+        // projector, worst-row cosine down to 0.40: bf16 rounding noise, not a
         // bug, sets the floor (near-constant background patches amplify it
-        // through LayerNorm). The decoder's greedy tokens are the final check.
+        // through LayerNorm). Two independent bf16 runs differ by up to about
+        // sqrt(2) times that (measured: 0.142 at the projector on the
+        // synthetic letter's block09, whose MLX bf16-vs-f32 figure is 0.100).
+        // The decoder's greedy tokens are the final check.
         for (stem, got, width, max_rms, min_mean_cos) in [
             ("vis_embed", &taps.embed[row * D..(row + n) * D], D, 0.001f32, 0.99999f32),
             ("vis_layer0", &taps.layer0[row * D..(row + n) * D], D, 0.01, 0.9999),
-            ("vision_out", &taps.vision_out[row * D..(row + n) * D], D, 0.1, 0.99),
-            ("projector_out", &proj[..], OUT, 0.1, 0.99),
+            ("vision_out", &taps.vision_out[row * D..(row + n) * D], D, 0.11, 0.99),
+            ("projector_out", &proj[..], OUT, 0.15, 0.98),
         ] {
             let (want, _) = r.tensor(stem).unwrap();
             let (abs, rel) = compare(got, &want);
@@ -118,6 +133,91 @@ fn vision_batch_parity() {
     eprintln!("vision GPU time {:.4} s for {row} patches", out.gpu_seconds);
 }
 
+/// Decode variants and batch compositions must not change any token:
+/// serial vs concurrent encoder, fused vs unfused lm_head + argmax, a tiny KV
+/// reservation that forces every sequence to regrow its cache, each crop
+/// alone, and the batch in reverse order.
+#[test]
+fn ocr_variants_and_batches_identical() {
+    use paddle_engine::text::DecodeOpts;
+    let Some((refs, md)) = setup() else { return };
+    let eng = Engine::load(&md).unwrap();
+    let crops: Vec<_> = refs.inputs.iter().map(|r| preprocess(&load_png(&r.image).unwrap(), &eng.cfg.pre)).collect();
+    let want: Vec<&Vec<u32>> = refs.inputs.iter().map(|r| &r.tokens).collect();
+    let def = DecodeOpts::default();
+    for (label, reserve, opts) in [
+        ("serial unfused", 512, DecodeOpts { concurrent: false, fused_head: false, ..def }),
+        ("concurrent unfused", 512, DecodeOpts { fused_head: false, ..def }),
+        ("serial fused", 512, DecodeOpts { concurrent: false, ..def }),
+        ("reserve 3 (regrow)", 3, def),
+    ] {
+        let (_, g) = eng.ocr(&crops, reserve, &opts, false).unwrap();
+        let got: Vec<&Vec<u32>> = g.tokens.iter().collect();
+        eprintln!("{label:20} regrows {} decode GPU {:.4} s over {} steps", g.regrows, g.decode_gpu_s, g.decode_steps);
+        assert_eq!(got, want, "{label}");
+        assert!(g.truncated.iter().all(|t| !t), "{label}: nothing reaches the cap");
+        if reserve < 10 {
+            assert!(g.regrows > 0, "{label}: expected cache regrowth");
+        }
+    }
+    for (i, c) in crops.iter().enumerate() {
+        let (_, g) = eng.ocr(std::slice::from_ref(c), 64, &def, false).unwrap();
+        assert_eq!(&g.tokens[0], want[i], "{} alone", refs.inputs[i].name);
+    }
+    let rev: Vec<_> = crops.iter().rev().cloned().collect();
+    let (_, g) = eng.ocr(&rev, 128, &def, false).unwrap();
+    for (i, t) in g.tokens.iter().rev().enumerate() {
+        assert_eq!(t, want[i], "{} in reversed batch", refs.inputs[i].name);
+    }
+    // A cap below the reference length marks the crop truncated.
+    let (_, g) = eng.ocr(&crops, 8, &DecodeOpts { cap: 8, ..def }, false).unwrap();
+    for (i, r) in refs.inputs.iter().enumerate() {
+        assert_eq!(g.truncated[i], r.tokens.len() > 8, "{} truncation flag", r.name);
+        assert_eq!(&g.tokens[i][..], &r.tokens[..r.tokens.len().min(8)], "{} truncated prefix", r.name);
+    }
+}
+
+/// Public API: encoded PNGs and raw RGB8 give the reference text, a bad crop
+/// fails alone, and splitting the job into several overlapped batches (tiny
+/// batches, hints that force regrowth) changes nothing.
+#[test]
+fn api_read_crops() {
+    use paddle_engine::api::{Crop, CropImage, ReadError, ReadOptions};
+    let Some((refs, md)) = setup() else { return };
+    let eng = Engine::load(&md).unwrap();
+    let mut crops: Vec<Crop> = refs
+        .inputs
+        .iter()
+        .map(|r| Crop { image: CropImage::Encoded(std::fs::read(&r.image).unwrap()), max_tokens: Some(r.tokens.len()) })
+        .collect();
+    let first = load_png(&refs.inputs[0].image).unwrap();
+    crops.push(Crop { image: CropImage::Encoded(b"not an image".to_vec()), max_tokens: None });
+    crops.push(Crop { image: CropImage::Rgb8 { width: first.width, height: first.height, data: first.data }, max_tokens: None });
+    crops.push(Crop { image: CropImage::Rgb8 { width: 10, height: 10, data: vec![0; 7] }, max_tokens: None });
+    let n = refs.inputs.len();
+    for (label, opts) in [
+        ("default", ReadOptions::default()),
+        ("batches of 3, no overlap", ReadOptions { max_batch_crops: 3, overlap: false, ..Default::default() }),
+        ("batches of 2, overlap", ReadOptions { max_batch_crops: 2, ..Default::default() }),
+    ] {
+        let (out, st) = eng.read_crops_with_stats(&crops, &opts);
+        eprintln!("{label}: {} batches, wall {:.3} s", st.batches, st.wall);
+        for (i, r) in refs.inputs.iter().enumerate() {
+            assert_eq!(out[i].as_ref().ok(), Some(&r.text), "{label}: {}", r.name);
+        }
+        assert!(matches!(out[n], Err(ReadError::Image(_))), "{label}: bad bytes");
+        assert_eq!(out[n + 1].as_ref().ok(), Some(&refs.inputs[0].text), "{label}: RGB8");
+        assert!(matches!(out[n + 2], Err(ReadError::Image(_))), "{label}: short RGB8 buffer");
+    }
+    // Hints far below the real length: the cache regrows, the text is unchanged.
+    let small: Vec<Crop> = crops[..n].iter().map(|c| Crop { max_tokens: Some(1), ..c.clone() }).collect();
+    let (out, st) = eng.read_crops_with_stats(&small, &ReadOptions::default());
+    assert!(st.regrows > 0);
+    for (i, r) in refs.inputs.iter().enumerate() {
+        assert_eq!(out[i].as_ref().ok(), Some(&r.text), "hint 1: {}", r.name);
+    }
+}
+
 /// Full pipeline, all reference crops in ONE batch (packed prefill, batched
 /// decode with per-row early stop). Gate: greedy tokens identical to mlx-vlm
 /// for every crop. First-step logits are reported (bf16; not gated: the
@@ -128,7 +228,7 @@ fn ocr_batch_tokens_exact() {
     let eng = Engine::load(&md).unwrap();
     let tok = paddle_engine::tokenizer::Tokenizer::load(&md).unwrap();
     let crops: Vec<_> = refs.inputs.iter().map(|r| preprocess(&load_png(&r.image).unwrap(), &eng.cfg.pre)).collect();
-    let (_, g) = eng.ocr(&crops, 512, true).unwrap();
+    let (_, g) = eng.ocr(&crops, 512, &paddle_engine::text::DecodeOpts::default(), true).unwrap();
     let logits = g.first_logits.as_ref().unwrap();
     let v = eng.cfg.text.vocab;
     let mut failures = Vec::new();

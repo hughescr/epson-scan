@@ -120,6 +120,11 @@ impl Weights {
         Ok(Weights { buf, map, tensors })
     }
 
+    /// Bytes of the mapped model file.
+    pub fn mapped_len(&self) -> usize {
+        self.map.bytes().len()
+    }
+
     pub fn info(&self, name: &str) -> Result<&TensorInfo, WeightError> {
         self.tensors.get(name).ok_or_else(|| WeightError(format!("missing tensor {name}")))
     }
