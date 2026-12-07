@@ -343,7 +343,9 @@ impl Vision {
         let tu = off32(t)?;
         let pos_args = [tu, off32(self.pos_grid)?];
         let b = gpu.begin_on(queue, false)?;
+        b.tag("vision.patch_embed");
         gemm(&b, w, self.patch, Some(self.patch_b), (&x0, 0), (&h, 0), None, t, Act::None, true)?;
+        b.tag("vision.pos_embed");
         b.dispatch(
             "add_pos_embed",
             &[Arg::Buf(&h, 0), Arg::Buf(&self.pos_table, 0), Arg::Buf(&rowinfo_b, 0), Arg::Bytes(pod_bytes(&pos_args))],
@@ -358,23 +360,31 @@ impl Vision {
         let scale = (HEAD_DIM as f32).powf(-0.5);
         for (li, l) in self.layers.iter().enumerate() {
             let b = gpu.begin_on(queue, false)?;
+            b.tag("vision.ln1");
             layernorm(&b, w, &l.ln1, (&h, 0), (&hn, 0), t, D, 1e-6)?;
+            b.tag("vision.qkv");
             gemm(&b, w, l.qkv, Some(l.qkv_b), (&hn, 0), (&qkv, 0), None, t, Act::None, true)?;
+            b.tag("vision.rope");
             b.dispatch(
                 "rope_vision",
                 &[Arg::Buf(&qkv, 0), Arg::Buf(&pos_b, 0), Arg::Bytes(pod_bytes(&self.inv_freq)), Arg::Bytes(pod_bytes(&tu))],
                 ((2 * HEADS * 36).div_ceil(64), t, 1),
                 64,
             );
+            b.tag("vision.attention");
             b.dispatch(
                 "attn_vision",
                 &[Arg::Buf(&qkv, 0), Arg::Buf(&att, 0), Arg::Buf(&blocks_b, 0), Arg::Bytes(pod_bytes(&scale))],
                 (blocks.len(), HEADS, 1),
                 256,
             );
+            b.tag("vision.out_proj");
             gemm(&b, w, l.out, Some(l.out_b), (&att, 0), (&h, 0), Some((&h, 0)), t, Act::None, true)?;
+            b.tag("vision.ln2");
             layernorm(&b, w, &l.ln2, (&h, 0), (&hn, 0), t, D, 1e-6)?;
+            b.tag("vision.fc1_gelu");
             gemm(&b, w, l.fc1, Some(l.fc1_b), (&hn, 0), (&ff, 0), None, t, Act::GeluTanh, true)?;
+            b.tag("vision.fc2");
             gemm(&b, w, l.fc2, Some(l.fc2_b), (&ff, 0), (&h, 0), Some((&h, 0)), t, Act::None, false)?;
             submit(b)?;
             if li == 0
@@ -385,21 +395,26 @@ impl Vision {
         }
 
         let b = gpu.begin_on(queue, false)?;
+        b.tag("vision.post_ln");
         layernorm(&b, w, "visual.post_layernorm", (&h, 0), (&hn, 0), t, D, self.eps)?;
         submit(b)?;
         if let Some(tp) = taps {
             tp.vision_out = to_f32(&read_buf::<u16>(&hn, 0, t * D));
         }
         let b = gpu.begin_on(queue, false)?;
+        b.tag("vision.proj_pre_norm");
         layernorm(&b, w, "visual.projector.pre_norm", (&hn, 0), (&h, 0), t, D, 1e-6)?;
         let mu = off32(mt)?;
+        b.tag("vision.proj_merge2x2");
         b.dispatch(
             "merge2x2",
             &[Arg::Buf(&h, 0), Arg::Buf(&merged, 0), Arg::Buf(&merge_b, 0), Arg::Bytes(pod_bytes(&mu))],
             (MERGED.div_ceil(256), mt, 1),
             256,
         );
+        b.tag("vision.proj_linear1_gelu");
         gemm(&b, w, self.l1, Some(self.l1_b), (&merged, 0), (&p1, 0), None, mt, Act::GeluErf, true)?;
+        b.tag("vision.proj_linear2");
         gemm(&b, w, self.l2, Some(self.l2_b), (&p1, 0), (&out, 0), None, mt, Act::None, true)?;
         submit(b)?;
         Ok(VisionRun { pending, out, mt, token_offsets, gpu_s })

@@ -324,13 +324,21 @@ impl Vision {
         let rows = vb.pages * vb.grid.patches();
         let wa = |off| Arg { buf: wb, off };
         let g = self.wgemm();
+        e.tag("vision.ln1");
         self.layernorm(e, wb, (&vb.x).into(), (blk.norm1_w, blk.norm1_b), (&vb.ln).into(), rows);
+        e.tag("vision.qkv");
         self.gemm(e, g, (&vb.ln).into(), wa(blk.qkv_w), wa(blk.qkv_b), None, (&vb.qkv).into(), rows, 3 * D, D, Act::None);
+        e.tag("vision.rope_split");
         self.rope_split(e, vb);
+        e.tag("vision.attention");
         self.attention(e, vb);
+        e.tag("vision.proj");
         self.gemm(e, g, (&vb.ln).into(), wa(blk.proj_w), wa(blk.proj_b), Some(((&vb.x).into(), rows)), (&vb.x).into(), rows, D, D, Act::None);
+        e.tag("vision.ln2");
         self.layernorm(e, wb, (&vb.x).into(), (blk.norm2_w, blk.norm2_b), (&vb.ln).into(), rows);
+        e.tag("vision.fc1_gelu");
         self.gemm(e, g, (&vb.ln).into(), wa(blk.fc1_w), wa(blk.fc1_b), None, (&vb.big).into(), rows, MLP, D, Act::GeluTanh);
+        e.tag("vision.fc2");
         self.gemm(e, g, (&vb.big).into(), wa(blk.fc2_w), wa(blk.fc2_b), Some(((&vb.x).into(), rows)), (&vb.x).into(), rows, D, MLP, Act::None);
     }
 
@@ -348,6 +356,7 @@ impl Vision {
 
         let cmd = gpu.cmd();
         let e = cmd.encoder();
+        e.tag("vision.patch_embed_pos");
         self.gemm(
             &e,
             &self.p.gemm_f32,
@@ -394,9 +403,12 @@ impl Vision {
         let cmd = gpu.cmd();
         let e = cmd.encoder();
         let wa = |off| Arg { buf: wb, off };
+        e.tag("vision.merger_ln");
         self.layernorm(&e, wb, (&vb.x).into(), (self.merger_norm_w, self.merger_norm_b), (&vb.ln).into(), rows);
         let g = self.wgemm();
+        e.tag("vision.merger_fc1_gelu");
         self.gemm(&e, g, (&vb.ln).into(), wa(self.merger_fc1_w), wa(self.merger_fc1_b), None, (&vb.big).into(), rows / 4, MERGED, MERGED, Act::GeluErf);
+        e.tag("vision.merger_fc2");
         self.gemm(&e, g, (&vb.big).into(), wa(self.merger_fc2_w), wa(self.merger_fc2_b), None, (&vb.out).into(), rows / 4, OUT, MERGED, Act::None);
         e.end();
         cmd.commit();
@@ -461,6 +473,7 @@ impl Vision {
         let e = cmd.encoder();
         let p = EmbedParams { l: u(l), d: u(self.hidden), img_start: u(img_start), n_img: u(n_img) };
         let wa = |off| Arg { buf: wb, off };
+        e.tag("prefill.embed");
         e.dispatch(
             &self.p.embed,
             &[(&idb).into(), wa(self.embed_q), wa(self.embed_s), wa(self.embed_b), (&vb.out).into(), out.into()],

@@ -14,11 +14,18 @@
 //! `--ref` compares each image's raw text with `<dir>/<image_ext>/text.md`
 //! (an mlx-vlm reference dump). `--truth` scores each image's text against
 //! the ground truth `<image stem>.txt` next to the image (word errors).
+//!
+//! Profiling (see `ovis_engine::profile`): env `OVIS_PROFILE=cb` records the
+//! command-buffer timeline, any other value (except `0`/`off`) also times
+//! every dispatch; the report covers the measured runs (warm-up excluded).
+//! `OVIS_PROFILE_TRACE=FILE` writes the timeline as CSV. A digest of every
+//! page's output tokens is printed per run so profiled and unprofiled runs
+//! can be compared.
 
 use std::collections::HashMap;
 use std::path::Path;
 
-use ovis_engine::{Engine, ReadOptions, Timings};
+use ovis_engine::{Engine, PageText, ReadOptions, Timings, profile};
 
 const USAGE: &str = "usage: ovis-read [--pages N] [--runs R] [--warmup W] [--batch B] [--rows R] [--max-pixels P] [--max-tokens T] [--raw] [--out DIR] [--ref DIR] [--truth] [--vision-f32] IMAGE...";
 
@@ -70,6 +77,35 @@ fn stem(p: &str) -> String {
     Path::new(p).file_name().map(|s| s.to_string_lossy().replace('.', "_")).unwrap_or_default()
 }
 
+/// FNV-1a over every page's output tokens (errors hash as a marker).
+fn token_digest(res: &[Result<PageText, ovis_engine::Error>]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |v: u64| {
+        for b in v.to_le_bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    for r in res {
+        match r {
+            Ok(p) => {
+                eat(p.tokens.len() as u64);
+                p.tokens.iter().for_each(|&t| eat(t as u64));
+            }
+            Err(_) => eat(u64::MAX),
+        }
+    }
+    h
+}
+
+/// min / median / max of `v` divided by `per`.
+fn mmm(v: &[f64], per: f64) -> (f64, f64, f64) {
+    let mut s = v.to_vec();
+    s.sort_by(f64::total_cmp);
+    let n = s.len();
+    let med = if n % 2 == 1 { s[n / 2] } else { 0.5 * (s[n / 2 - 1] + s[n / 2]) };
+    (s[0] / per, med / per, s[n - 1] / per)
+}
+
 fn main() -> Result<(), String> {
     let args = parse()?;
     let t = std::time::Instant::now();
@@ -90,10 +126,29 @@ fn main() -> Result<(), String> {
         args.opts.max_tokens
     );
     let mut best: Option<Timings> = None;
+    let mut all: Vec<Timings> = Vec::new();
+    let mut digests: Vec<u64> = Vec::new();
+    let level = eng.model.gpu.profile_level();
+    let trace_path = std::env::var("OVIS_PROFILE_TRACE").ok().filter(|_| level.is_some());
+    let mut prof_runs: Vec<profile::Summary> = Vec::new();
+    let mut trace = String::from(profile::TRACE_HEADER);
+    trace.push('\n');
     let mut last = Vec::new();
+    // Profile records of anything before the first run (engine load).
+    let _ = eng.model.gpu.take_profile();
     for run in 0..args.warmup + args.runs {
         let (res, tm) = eng.read_pages_timed(&pages, &args.opts);
+        digests.push(token_digest(&res));
+        if let Some(rec) = eng.model.gpu.take_profile()
+            && run >= args.warmup
+        {
+            prof_runs.push(rec.summarize());
+            if trace_path.is_some() {
+                trace += &rec.trace_csv(run - args.warmup);
+            }
+        }
         if run >= args.warmup {
+            all.push(tm);
             best = Some(match best {
                 None => tm,
                 Some(b) => Timings {
@@ -114,19 +169,28 @@ fn main() -> Result<(), String> {
     }
     let b = best.expect("at least one run");
     let per = |x: f64| x / n as f64;
-    println!("\n{:34} {:>10} {:>12}   (min over {} runs)", "phase", "job s", "s / page", args.runs);
-    for (name, v) in [
-        ("CPU decode+resize+patchify", b.cpu_prep),
-        ("  of which not overlapped", b.prep_wait),
-        ("vision encoder (GPU)", b.vision),
-        ("embedding (GPU)", b.embed),
-        ("text prefill (GPU)", b.prefill),
-        ("decode (GPU)", b.decode_gpu),
-        ("decode (wall)", b.decode_wall),
-        ("detokenise + clean-up (CPU)", b.detok),
-        ("total (wall)", b.total),
+    println!("\n{:34} {:>10} {:>12}   (min over {} runs; then s / page min / median / max)", "phase", "job s", "s / page", args.runs);
+    let col = |f: &dyn Fn(&Timings) -> f64| all.iter().map(f).collect::<Vec<f64>>();
+    for (name, v, runs) in [
+        ("CPU decode+resize+patchify", b.cpu_prep, col(&|t| t.cpu_prep)),
+        ("  of which not overlapped", b.prep_wait, col(&|t| t.prep_wait)),
+        ("vision encoder (GPU)", b.vision, col(&|t| t.vision)),
+        ("embedding (GPU)", b.embed, col(&|t| t.embed)),
+        ("text prefill (GPU)", b.prefill, col(&|t| t.prefill)),
+        ("decode (GPU)", b.decode_gpu, col(&|t| t.decode_gpu)),
+        ("decode (wall)", b.decode_wall, col(&|t| t.decode_wall)),
+        ("detokenise + clean-up (CPU)", b.detok, col(&|t| t.detok)),
+        ("total (wall)", b.total, col(&|t| t.total)),
     ] {
-        println!("{name:34} {v:10.3} {:12.4}", per(v));
+        let (lo, med, hi) = mmm(&runs, n as f64);
+        println!("{name:34} {v:10.3} {:12.4}   {lo:.4} / {med:.4} / {hi:.4}", per(v));
+    }
+    println!("token digest {:016x} (all runs equal: {})", digests[0], digests.iter().all(|&d| d == digests[0]));
+    if let Some(level) = level {
+        println!("\n{}", profile::report(&prof_runs, n as f64, level));
+        if let Some(p) = &trace_path {
+            std::fs::write(p, &trace).map_err(|e| format!("{p}: {e}"))?;
+        }
     }
     println!(
         "output tokens {} | decode steps {} | {:.0} tok/s aggregate decode",

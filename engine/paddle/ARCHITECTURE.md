@@ -265,7 +265,10 @@ Layout:
   pages), Metal device, two command queues, pipelines (objc2-metal), no-copy
   buffer over the mmap, shared buffers, command batches (serial or
   concurrent-dispatch encoders with explicit buffer barriers; commit now,
-  wait later), per-kernel profiling (`PADDLE_PROFILE=1`).
+  wait later), the profiling hooks (`PADDLE_PROFILE`, section "Per-kernel
+  profile").
+- `src/profile.rs`: profiling records and reports (safe code; identical
+  module in engine/ovis).
 - `src/weights.rs`: safetensors header parse, tensor lookup, q8/bf16 linear
   descriptors (byte offsets into the one mapped buffer).
 - `src/config.rs`: `config.json` + `preprocessor_config.json`, with the
@@ -447,14 +450,7 @@ Other figures:
   slower (mlx-vlm 12 blocks 4.74 s, LM Studio 12 blocks 6.22 s); only the
   quiet re-measure above is used for comparisons.
 
-Where the engine's time goes (per-kernel GPU time, profile mode, which runs
-each dispatch alone and so overstates small kernels):
-
-- 12 blocks: vision GEMMs 48% (q8 35%, dense bf16 fc2 13%), vision
-  attention 19%, decode GEMV 19%, decode attention 8.5%, norms, RoPE and
-  the rest 6%.
-- Whole page: the 413 single-row decode steps dominate (GEMV 38%, decode
-  attention 26%, RMSNorm 8%); vision is 23%.
+Where the engine's time goes: section "Per-kernel profile" below.
 
 Reading (test page, engine at c344358): on blocks the engine is 1.35x
 faster than mlx-vlm phases (3.30 s), 1.26x faster than mlx-vlm `generate`
@@ -466,6 +462,177 @@ speed (1.70 vs 1.82 s). On the whole page, a single sequence, the engine is
 not faster: 2.08-2.19 s against mlx-vlm 1.96 s and LM Studio 2.17 s,
 because its vision attention is 10% slower on one 4960-patch crop and its
 single-row decode step costs the same as MLX's.
+
+### Per-kernel profile
+
+**Method.** Apple GPUs sample counters only at stage (pass) boundaries:
+on this M3 Max `supportsCounterSampling` is true for
+`MTLCounterSamplingPointAtStageBoundary` and false for the dispatch, draw,
+tile and blit points, and the only counter set is `timestamp`. Per-dispatch
+timestamps inside one compute pass are therefore not available through the
+Metal 3 API (Metal 4's `MTL4ComputeCommandEncoder.writeTimestamp` would need
+the MTL4 command model). `src/profile.rs` and the hooks in `src/sys.rs` give
+two levels, selected by an environment variable read when the engine loads:
+
+- `PADDLE_PROFILE=cb`: the command-buffer timeline only (creation, commit,
+  `GPUStartTime`/`GPUEndTime`, CPU blocked in waits, readback and upload
+  time). Encoding is unchanged.
+- `PADDLE_PROFILE=1` (any value other than `cb`, `0`, `off`): also every
+  dispatch. Each dispatch gets its own compute pass in the same command
+  buffer, with start and end timestamps written to an
+  `MTLCounterSampleBuffer` and resolved after the wait. The resolved values
+  are nanoseconds of mach uptime, the clock of `GPUStartTime` (checked: the
+  first pass of a buffer starts within 1 us of `GPUStartTime`); the 24 MHz
+  `queryTimestampFrequency` does not apply to them.
+- Unset, `0` or `off`: nothing is recorded; each hook is one branch on an
+  `Option`. `PADDLE_PROFILE_TRACE=FILE` writes the timeline as CSV.
+
+Every dispatch carries a tag `phase.class` (`b.tag(...)` in `vision.rs` and
+`text.rs`). Metal orders passes only where they share a written buffer, so
+independent passes (q/k/v, gate/up) can overlap; the "GPU s" columns below
+split overlapping time evenly between the passes active at each instant,
+so the classes of a phase add up to the union of its spans.
+
+**Distortion** (12 letter blocks, min of 5 runs after a warm-up, each
+configuration after 150 s idle):
+
+| phase | GPU s, profiling off | `cb` | kernel level (buffers) | kernel level, union of dispatch spans |
+|---|---|---|---|---|
+| vision + projector | 1.728 | 1.713 | 1.722 | 1.721 |
+| prefill | 0.231 | 0.231 | 0.231 | 0.231 |
+| decode | 0.703 | 0.699 | 1.124 | 0.759 |
+
+Vision and prefill: no measurable distortion. Decode: the 61,880 extra
+passes per page add about 6 us each between dispatches (0.38 s per page)
+and serialise the concurrent encoder; the union of spans is 8% above the
+unprofiled GPU time and small kernels are overstated, so decode rows give
+shares, and seconds are the share times the unprofiled 0.703 s. Tokens are
+identical at every level (digest `4a36e90c002e174c` for 12 blocks,
+`4cae7ee07da391b9` at `--scale 0.6667`, `1a16a9f3339d69a5` for 48).
+
+**Thermal.** The GPU slows under sustained compute load: the 12-block job
+back to back after 3 minutes idle gives vision 1.71-1.73 s for the first
+10 runs (60 s), then 1.79-1.89 s (+5-10%); decode, which is bandwidth
+bound, stays at 0.68-0.74 s. Runs taken without idle gaps were up to 50%
+slower. Every figure here comes from runs after an idle gap; the 48-block
+job still drifts inside one run (vision 6.87 to 7.55 s).
+
+**Vision, 12 letter blocks** (N = 14528 patches, sum of n^2 over crops =
+34.17 M; GEMM FLOP = 2 x N x K x N_out x 27 layers; attention FLOP =
+4 x sum(n^2) x 1152 x 27):
+
+| class | calls/page | GPU s/page | share | FLOP/page | TFLOP/s |
+|---|---|---|---|---|---|
+| attention (`attn_vision`) | 27 | 0.540 | 31.2% | 4.25 T | 7.9 |
+| fc1 + GELU (q8) | 27 | 0.380 | 22.0% | 3.89 T (K 1152, N 4304) | 10.2 |
+| fc2 (bf16) | 27 | 0.352 | 20.4% | 3.89 T (K 4304, N 1152) | 11.0 |
+| qkv (q8) | 27 | 0.300 | 17.4% | 3.12 T (N 3456) | 10.4 |
+| out_proj (q8) | 27 | 0.100 | 5.8% | 1.04 T | 10.4 |
+| RoPE | 27 | 0.017 | 1.0% | | |
+| projector linear1 + GELU | 1 | 0.015 | 0.8% | 0.154 T | 10.6 |
+| LayerNorm x 2 | 54 | 0.014 | 0.8% | | |
+| projector linear2 | 1 | 0.003 | 0.2% | 0.034 T | 10.1 |
+| patch embed, position add, post-LN, projector norm, 2x2 merge | 5 | 0.004-0.008 | 0.4% | 0.020 T (patch embed) | |
+| **total** | 223 | **1.729** | | 16.4 T | 9.5 |
+
+Attention memory: each 64-query tile of one head reads all of its crop's
+K and V (n x 72 x 2 x 2 bytes), so K/V traffic from cache is
+sum(ceil(n/64) x n) x 16 heads x 288 B x 27 = 67 GB per page (125 GB/s);
+compulsory DRAM traffic (Q, K, V read once, output written once) is
+3.6 GB. It is not bandwidth bound; at 7.9 TFLOP/s it runs 27% below the
+engine's own GEMMs and below engine/ovis's ViT attention (10.8 TFLOP/s at
+head dim 64). One crop of 5032 patches holds 74% of the attention FLOPs.
+
+At `--scale 0.6667` (9160 patches, sum of n^2 = 9.13 M): attention 0.150 s
+(16.6%, 7.6 TFLOP/s), fc1 0.240 (26.5%, 10.2), fc2 0.223 (24.6%, 11.0),
+qkv 0.193 (21.3%, 10.2), out_proj 0.064 (7.0%, 10.3), rest 0.035; total
+0.905 s. 48 blocks: per page within 0.5% of the 12-block figures (vision
+1.720 s per page).
+
+**Prefill, 12 blocks** (T = 3788 rows, 18 layers; GEMM FLOP = 2 x T x K x
+N_out x 18; causal attention FLOP = 4096 x sum(L^2) x 18 over the 12
+sequences):
+
+| class | GPU s/page | share | FLOP/page | TFLOP/s |
+|---|---|---|---|---|
+| gate + up (run side by side) | 0.083 | 36.0% | 0.858 T | 10.3 |
+| down | 0.042 | 18.0% | 0.429 T | 10.3 |
+| q + k + v (side by side) | 0.036 | 15.6% | 0.357 T | 9.9 |
+| attention | 0.033 | 14.1% | 0.165 T | 5.0 |
+| o_proj | 0.028 | 12.1% | 0.286 T | 10.2 |
+| RoPE + KV store, SwiGLU, RMSNorm, lm_head (one row per sequence) | 0.010 | 4.5% | | |
+| **total** | **0.232** | | 2.10 T | 9.0 |
+
+`--scale 0.6667`: 0.144 s (GEMMs 9.9 TFLOP/s). 48 blocks: 0.225 s per page.
+
+**Decode, 12 blocks** (260 steps, 553 tokens; shares from the kernel level,
+seconds = share x 0.703 s):
+
+| class | share | GPU s/page | note |
+|---|---|---|---|
+| attention, partial (64-key chunks) | 23.8% | 0.167 | |
+| attention, merge | 6.8% | 0.048 | |
+| fused lm_head + argmax | 11.1% | 0.078 | |
+| GEMV down / up / gate / o / q / k / v | 9.7 / 8.3 / 7.9 / 7.4 / 4.8 / 3.5 / 3.5% | 0.317 | |
+| RMSNorm x 2 | 7.7% | 0.054 | |
+| RoPE + KV store, SwiGLU | 5.1% | 0.036 | |
+| embed, final norm, argmax partials | 0.6% | 0.004 | |
+
+Weights stream at 383 MB per step (99.6 GB per page): the GEMVs and head
+take 56% of 0.703 s, an effective 252 GB/s against the chip's nominal
+400 GB/s. 48 blocks (65 steps per page, 3-4 rows per GEMV): attention
+partial 27.5%, merge 4.3%, down 11.9%, lm_head 10.9%, o 10.2%, up 9.3%,
+gate 7.7%, q/k/v 9.7%, RMSNorm 4.9%.
+
+**Outside the kernels** (`cb` level, seconds per page):
+
+| phase | command buffers | blocking waits | wall - GPU busy | of which commit to GPU start | CPU encode |
+|---|---|---|---|---|---|
+| vision, 12 blocks | 30 | 30 (all at the end) | 0.004 | 0.003 | 0.001 |
+| prefill | 1 | 1 | 0.007 | 0.006 | 0.000 |
+| decode, 12 blocks | 260 | 260 | 0.100 | 0.033 | 0.033 |
+| decode, 48 blocks | 65 | 65 | 0.027 | 0.010 | 0.008 |
+
+Decode waits for every step before encoding the next, so the GPU idles
+0.39 ms per step: 0.13 ms launch latency, 0.13 ms encoding and about
+0.13 ms of wait return, token readback and row compaction. That is 12% of
+decode wall time at 12 blocks. CPU readback is 0.7 ms per page, uploads
+1.7 ms per page. One command buffer per vision layer costs 0.003 s per page.
+
+**Targets, ranked by seconds per page at stake (12 blocks unless stated):**
+
+Output unchanged (engineering only):
+
+1. Decode CPU round trip, 0.100 s (0.027 s at 48 blocks): keep two step
+   buffers in flight as engine/ovis does (stop noticed one step late, extra
+   step discarded). Expected saving 0.07-0.09 s: the encode and readback
+   overlap the GPU; part of the launch latency remains.
+2. Vision GEMMs, 1.13 s at 10.2-11.0 TFLOP/s: an independent report gives
+   12-13.3 TFLOP/s for a 4096^3 half-precision GEMM on this chip. At
+   12.5 TFLOP/s the saving is about 0.18 s (prefill GEMMs add 0.03 s).
+   Output stays identical if each output keeps the same K order (32-wide k
+   tiles, ascending). The q8 dequantisation in the tile load is not the
+   limit: q8 GEMMs run at 10.2-10.4 TFLOP/s against 11.0 for the bf16 fc2,
+   so at most 0.06 s is at stake there.
+3. Decode GEMVs and head, 0.395 s at about 250 GB/s: 350 GB/s would save
+   about 0.11 s; keep each output's summation order.
+
+Changes numerics (token parity must be re-checked):
+
+4. Vision attention, 0.540 s at 7.9 TFLOP/s (0.150 s at `--scale
+   0.6667`): engine/ovis's ViT attention reaches 10.8 TFLOP/s; at that rate
+   the saving is 0.14 s (0.04 s scaled). Head dim 72 and one head per
+   threadgroup are the suspects; a different key-block size changes the
+   online-softmax order.
+5. Decode attention, 0.215 s (31% of decode): the partial kernel takes
+   about 39 us per layer-step in the kernel-level profile for a few
+   hundred keys per row; larger chunks change the merge order. Saving
+   uncertain, at most about 0.1 s.
+
+Not worth doing (measured): LayerNorm/RMSNorm in vision and prefill
+(0.016 s), RoPE (0.017 s), position embedding (0.0005 s), the projector
+merge (0.0002 s), per-layer vision command buffers (0.003 s), readback
+(0.0007 s).
 
 ### Server protocol (`src/serve.rs`, `src/bin/paddle-serve.rs`)
 
@@ -831,8 +998,17 @@ zsh $E/ref/bench_rounds.sh $S 5 $S/orig-target/release/bench > $S/rounds.log
 awk '!/^#/{k=$1" "$2; if(!(k in m)||$3<m[k]) m[k]=$3} END{for(k in m) print k, m[k]}' $S/rounds.log | sort
 ./target/release/bench refs $S/letterdump --reps 5 [--pages 4] [--serial] [--unfused]
 ./target/release/bench qmv 32               # GEMV variants, bit-identity and time
-PADDLE_PROFILE=1 ./target/release/bench refs $S/letterdump --reps 1
 ./target/release/bench gemm 4096
+# Per-kernel profile (section 6): idle 150 s before each line (thermal);
+# each prints per-phase and per-class tables over the 5 measured runs
+for v in 0 cb 1; do
+  PADDLE_PROFILE=$v PADDLE_PROFILE_TRACE=$S/prof_$v.csv ./target/release/bench refs $S/letterdump --reps 5
+  PADDLE_PROFILE=$v ./target/release/bench refs $S/letterdump --reps 5 --scale 0.6667
+  PADDLE_PROFILE=$v ./target/release/bench refs $S/letterdump --reps 5 --pages 4
+done
+# Metal System Trace (Instruments) of one 12-block run
+xcrun xctrace record --template 'Metal System Trace' --output $S/paddle.trace \
+  --launch -- ./target/release/bench refs $S/letterdump --reps 1
 ```
 
 The GPU on the development machine is shared. Every figure is a minimum

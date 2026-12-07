@@ -7,9 +7,13 @@
 //!       block crops of a page (line boxes grouped like ref/bench_mlx.py), one
 //!       batch; --lines: one crop per line box; --whole: the page as one crop
 //!   common options: --pages N (the crops N times in one batch),
-//!       --max-new N (default 512), --vision-only
+//!       --max-new N (default 512), --vision-only, --scale X (cap each crop
+//!       at X^2 of its pixels, as ReadOptions::pixel_scale)
 //!   bench gemm [M]: the vision GEMM shapes alone
-//! Set PADDLE_PROFILE=1 for a per-kernel GPU-time breakdown (slower overall).
+//! Profiling (see src/profile.rs): PADDLE_PROFILE=cb records the
+//! command-buffer timeline; PADDLE_PROFILE=1 also times every dispatch in its
+//! own pass. The report is per page (per copy of the crops), warm-up
+//! excluded; PADDLE_PROFILE_TRACE=FILE writes the raw timeline as CSV.
 
 use paddle_engine::preprocess::{Patches, Rgb, load_png, load_ppm, preprocess};
 use paddle_engine::text::{DecodeOpts, SeqSpec};
@@ -305,6 +309,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if copies > 1 {
         println!("{copies} copies of the crops in one batch");
     }
+    // --scale X: cap each crop at X^2 of its own pixels (as ReadOptions::pixel_scale).
+    let scale: Option<f64> = args.iter().position(|a| a == "--scale").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok());
+    let pre_for = |im: &Rgb| {
+        let mut p = eng.cfg.pre.clone();
+        if let Some(s) = scale {
+            p.max_pixels = p.max_pixels.min((im.width as f64 * im.height as f64 * s * s).round() as usize).max(1);
+        }
+        p
+    };
     let mut pre_t = Vec::new();
     let mut vis_wall = Vec::new();
     let mut vis_gpu = Vec::new();
@@ -312,14 +325,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut dec_gpu = Vec::new();
     let mut total_wall = Vec::new();
     let mut patches_total = 0;
+    let mut patches_each: Vec<usize> = Vec::new();
     let mut new_tokens = 0;
     let mut steps = 0;
-    for _ in 0..reps + 1 {
+    let mut digests = Vec::new();
+    let mut prof_runs = Vec::new();
+    let trace_path = std::env::var_os("PADDLE_PROFILE_TRACE");
+    let mut trace = String::from(paddle_engine::profile::TRACE_HEADER);
+    trace.push('\n');
+    for run in 0..reps + 1 {
         let t0 = Instant::now();
         let t = Instant::now();
-        let crops: Vec<Patches> = images.iter().map(|im| preprocess(im, &eng.cfg.pre)).collect::<Result<_, _>>()?;
+        let crops: Vec<Patches> = images.iter().map(|im| preprocess(im, &pre_for(im))).collect::<Result<_, _>>()?;
         pre_t.push(t.elapsed().as_secs_f64());
-        patches_total = crops.iter().map(|c| c.grid.patches()).sum();
+        patches_each = crops.iter().map(|c| c.grid.patches()).collect();
+        patches_total = patches_each.iter().sum();
         let t = Instant::now();
         let out = eng.encode_images(&crops, None)?;
         vis_wall.push(t.elapsed().as_secs_f64());
@@ -331,18 +351,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             dec_gpu.push(g.decode_gpu_s);
             new_tokens = g.tokens.iter().map(Vec::len).sum();
             steps = g.decode_steps;
+            // FNV-1a over every sequence's tokens: equal digests = equal output.
+            let mut h = 0xcbf2_9ce4_8422_2325_u64;
+            for t in g.tokens.iter().flat_map(|s| s.iter().chain(std::iter::once(&u32::MAX))) {
+                for b in t.to_le_bytes() {
+                    h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+                }
+            }
+            digests.push(h);
         }
         total_wall.push(t0.elapsed().as_secs_f64());
+        if let Some(rec) = eng.gpu.take_profile()
+            && run > 0
+        {
+            if trace_path.is_some() {
+                trace.push_str(&rec.trace_csv(run));
+            }
+            prof_runs.push(rec.summarize());
+        }
     }
     // Drop the warm-up run.
     let stat = |v: &[f64]| {
-        let v = &v[1..];
-        let min = v.iter().copied().fold(f64::INFINITY, f64::min);
-        let max = v.iter().copied().fold(0.0, f64::max);
-        let mean = v.iter().sum::<f64>() / v.len() as f64;
-        format!("min {min:.4} mean {mean:.4} max {max:.4}")
+        let mut v = v[1..].to_vec();
+        v.sort_by(f64::total_cmp);
+        let med = if v.len() % 2 == 1 { v[v.len() / 2] } else { 0.5 * (v[v.len() / 2 - 1] + v[v.len() / 2]) };
+        format!("min {:.4} median {med:.4} max {:.4}", v[0], v[v.len() - 1])
     };
     println!("{} crops, {patches_total} patches, {} image tokens", images.len(), patches_total / 4);
+    println!("patches per crop {patches_each:?}");
     println!("preprocess (CPU, 1 thread)    {}", stat(&pre_t));
     println!("vision+projector wall         {}", stat(&vis_wall));
     println!("vision+projector GPU          {}", stat(&vis_gpu));
@@ -351,13 +387,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("text decode GPU               {}", stat(&dec_gpu));
         println!("  {new_tokens} new tokens over {steps} batched decode steps");
         println!("total wall (pre+vision+text)  {}", stat(&total_wall));
+        let same = digests.windows(2).all(|w| w[0] == w[1]);
+        println!("token digest {:016x} (all runs equal: {same})", digests.last().copied().unwrap_or(0));
     }
-    let prof = eng.gpu.take_profile();
-    if !prof.is_empty() {
-        let tot: f64 = prof.iter().map(|p| p.1).sum();
-        println!("per-kernel GPU time over all runs (profile mode):");
-        for (k, t, n) in prof {
-            println!("  {k:16} {t:8.4} s  {:5.1}%  {n} dispatches", 100.0 * t / tot);
+    if let Some(level) = eng.gpu.profile_level() {
+        print!("{}", paddle_engine::profile::report(&prof_runs, copies as f64, level));
+        if let Some(p) = &trace_path {
+            std::fs::write(p, &trace)?;
         }
     }
     let blocks_case =

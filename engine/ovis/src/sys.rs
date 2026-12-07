@@ -5,22 +5,27 @@
 //! https://github.com/Eriskii/erisinky), adapted for this engine.
 #![allow(unsafe_code)]
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::ptr::NonNull;
-use std::sync::Mutex;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::NSString;
+use objc2_foundation::{NSRange, NSString};
 use objc2_metal::{
     MTLBarrierScope, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLCompileOptions, MTLComputeCommandEncoder,
-    MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType, MTLLanguageVersion, MTLLibrary, MTLMathMode, MTLResourceOptions,
-    MTLSize,
+    MTLComputePassDescriptor, MTLComputePipelineState, MTLCounterSampleBuffer, MTLCounterSampleBufferDescriptor, MTLCounterSet, MTLCreateSystemDefaultDevice,
+    MTLDevice, MTLDispatchType, MTLLanguageVersion, MTLLibrary, MTLMathMode, MTLResourceOptions, MTLSize, MTLStorageMode,
 };
+
+use crate::profile::{CbRecord, Level, Record, Span};
 
 // MTLCreateSystemDefaultDevice lives in CoreGraphics (see objc2-metal docs).
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -100,6 +105,118 @@ pub struct Gpu {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     lib: Retained<ProtocolObject<dyn MTLLibrary>>,
     psos: Mutex<HashMap<String, Pso>>,
+    /// Profiling state when env OVIS_PROFILE is set (see `profile`).
+    prof: Option<Arc<Prof>>,
+}
+
+/// Shared profiling state: the level, kernel names and everything recorded.
+struct Prof {
+    level: Level,
+    seq: AtomicU64,
+    /// Kernel name by pipeline address (pipelines carry no name).
+    names: Mutex<HashMap<usize, String>>,
+    rec: Mutex<Record>,
+}
+
+/// CPU readback/upload accounting, on only while profiling (one relaxed
+/// load per copy when off).
+static IO_ON: AtomicBool = AtomicBool::new(false);
+static READ_NS: AtomicU64 = AtomicU64::new(0);
+static READ_BYTES: AtomicU64 = AtomicU64::new(0);
+static READS: AtomicU64 = AtomicU64::new(0);
+static WRITE_NS: AtomicU64 = AtomicU64::new(0);
+static WRITE_BYTES: AtomicU64 = AtomicU64::new(0);
+static WRITES: AtomicU64 = AtomicU64::new(0);
+
+fn io_account(ns: &AtomicU64, bytes: &AtomicU64, count: &AtomicU64, t: std::time::Instant, n: usize) {
+    ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    bytes.fetch_add(n as u64, Ordering::Relaxed);
+    count.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Host time in seconds on the clock of `GPUStartTime` (mach uptime).
+fn host_now() -> f64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: ts is a valid, writable timespec; CLOCK_UPTIME_RAW is a valid
+    // clock id on macOS (mach_absolute_time in nanoseconds).
+    unsafe {
+        libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut ts);
+    }
+    ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9
+}
+
+/// Samples per counter sample buffer (two per timed dispatch).
+const SAMPLES_PER_BUF: usize = 1024;
+
+type SampleBuf = Retained<ProtocolObject<dyn MTLCounterSampleBuffer>>;
+
+/// The device's timestamp counter set, if it has one.
+fn timestamp_set(dev: &ProtocolObject<dyn MTLDevice>) -> Option<Retained<ProtocolObject<dyn MTLCounterSet>>> {
+    dev.counterSets()?.iter().find(|s| s.name().to_string().eq_ignore_ascii_case("timestamp"))
+}
+
+/// Profiling state of one command buffer, shared by the buffer and its encoder.
+struct CbProf {
+    prof: Arc<Prof>,
+    dev: Retained<ProtocolObject<dyn MTLDevice>>,
+    rec: CbRecord,
+    /// Kernel level: counter sample buffers and (tag, kernel) per timed dispatch.
+    samples: Vec<SampleBuf>,
+    timed: Vec<(&'static str, String)>,
+    done: bool,
+}
+
+impl CbProf {
+    fn note_dispatch(&mut self, tag: &'static str) {
+        self.rec.dispatches += 1;
+        if self.rec.phase == "untagged" && !tag.is_empty() {
+            self.rec.phase = crate::profile::phase_of(tag);
+        }
+    }
+
+    /// Fill GPU times, resolve the dispatch timestamps and store the record.
+    fn finish(&mut self, cb: &ProtocolObject<dyn MTLCommandBuffer>, wait_begin: f64, wait_end: f64) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        let mut rec = std::mem::take(&mut self.rec);
+        rec.wait_begin = wait_begin;
+        rec.wait_end = wait_end;
+        rec.gpu_start = cb.GPUStartTime();
+        rec.gpu_end = cb.GPUEndTime();
+        let timed = std::mem::take(&mut self.timed);
+        let mut ticks: Vec<u64> = Vec::with_capacity(timed.len() * 2);
+        for (i, sb) in self.samples.iter().enumerate() {
+            let n = (timed.len() * 2 - i * SAMPLES_PER_BUF).min(SAMPLES_PER_BUF);
+            // SAFETY: the range lies within the buffer's sample count; the
+            // command buffer that wrote the samples has completed.
+            let data = unsafe { sb.resolveCounterRange(NSRange { location: 0, length: n }) };
+            let bytes = data.map(|d| d.to_vec()).unwrap_or_default();
+            ticks.extend(bytes.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)));
+        }
+        for (i, (tag, kernel)) in timed.into_iter().enumerate() {
+            if let (Some(&a), Some(&b)) = (ticks.get(2 * i), ticks.get(2 * i + 1))
+                && a != u64::MAX
+                && b != u64::MAX
+                && b >= a
+            {
+                // Resolved timestamps are nanoseconds of mach uptime on Apple
+                // GPUs (checked against GPUStartTime).
+                rec.spans.push(Span { tag, kernel, start: a as f64 * 1e-9, end: b as f64 * 1e-9 });
+            }
+        }
+        self.prof.rec.lock().unwrap_or_else(|e| e.into_inner()).cbs.push(rec);
+    }
+
+    fn sample_buffer(&self) -> SampleBuf {
+        let desc = MTLCounterSampleBufferDescriptor::new();
+        desc.setCounterSet(timestamp_set(&self.dev).as_deref());
+        desc.setStorageMode(MTLStorageMode::Shared);
+        // SAFETY: a positive sample count within Metal's limit for timestamp buffers.
+        unsafe { desc.setSampleCount(SAMPLES_PER_BUF) };
+        self.dev.newCounterSampleBufferWithDescriptor_error(&desc).expect("profile: counter sample buffer")
+    }
 }
 
 impl Gpu {
@@ -115,7 +232,33 @@ impl Gpu {
         let lib = dev
             .newLibraryWithSource_options_error(&NSString::from_str(src), Some(&opts))
             .map_err(|e| format!("Metal compile failed:\n{}", e.localizedDescription()))?;
-        Ok(Gpu { dev, queue, lib, psos: Mutex::new(HashMap::new()) })
+        let prof = Level::from_env("OVIS_PROFILE").map(|level| {
+            IO_ON.store(true, Ordering::Relaxed);
+            Arc::new(Prof { level, seq: AtomicU64::new(0), names: Mutex::new(HashMap::new()), rec: Mutex::new(Record::default()) })
+        });
+        if prof.as_ref().is_some_and(|p| p.level == Level::Kernel) && timestamp_set(&dev).is_none() {
+            return Err("OVIS_PROFILE: the device has no timestamp counter set".into());
+        }
+        Ok(Gpu { dev, queue, lib, psos: Mutex::new(HashMap::new()), prof })
+    }
+
+    /// Profiling level (env OVIS_PROFILE), if profiling is on.
+    pub fn profile_level(&self) -> Option<Level> {
+        self.prof.as_ref().map(|p| p.level)
+    }
+
+    /// Everything recorded since the last call (`None` when profiling is off).
+    pub fn take_profile(&self) -> Option<Record> {
+        let p = self.prof.as_ref()?;
+        let mut r = std::mem::take(&mut *p.rec.lock().unwrap_or_else(|e| e.into_inner()));
+        let take = |a: &AtomicU64| a.swap(0, Ordering::Relaxed);
+        r.readback_s = take(&READ_NS) as f64 * 1e-9;
+        r.readback_bytes = take(&READ_BYTES);
+        r.readbacks = take(&READS);
+        r.upload_s = take(&WRITE_NS) as f64 * 1e-9;
+        r.upload_bytes = take(&WRITE_BYTES);
+        r.uploads = take(&WRITES);
+        Some(r)
     }
 
     pub fn device_name(&self) -> String {
@@ -131,6 +274,9 @@ impl Gpu {
         let f = self.lib.newFunctionWithName(&NSString::from_str(name)).unwrap_or_else(|| panic!("kernel {name} missing"));
         let p = self.dev.newComputePipelineStateWithFunction_error(&f).unwrap_or_else(|e| panic!("pso {name}: {}", e.localizedDescription()));
         cache.insert(name.to_string(), p.clone());
+        if let Some(pr) = &self.prof {
+            pr.names.lock().unwrap_or_else(|e| e.into_inner()).insert(Retained::as_ptr(&p) as *const c_void as usize, name.to_string());
+        }
         p
     }
 
@@ -159,9 +305,15 @@ impl Gpu {
     }
 
     pub fn cmd(&self) -> Cmd {
+        let created = self.prof.as_ref().map(|_| host_now());
         // Retained references: buffers stay alive for the command buffer's life
         // without extra bookkeeping; the cost is negligible at our dispatch counts.
-        Cmd { cb: self.queue.commandBuffer().expect("command buffer") }
+        let cb = self.queue.commandBuffer().expect("command buffer");
+        let prof = self.prof.as_ref().zip(created).map(|(p, created)| {
+            let rec = CbRecord { seq: p.seq.fetch_add(1, Ordering::Relaxed) as usize, phase: "untagged", created, ..CbRecord::default() };
+            Rc::new(RefCell::new(CbProf { prof: Arc::clone(p), dev: self.dev.clone(), rec, samples: Vec::new(), timed: Vec::new(), done: false }))
+        });
+        Cmd { cb, prof }
     }
 }
 
@@ -175,10 +327,14 @@ pub fn write<T: Pod>(buf: &Buf, off: usize, data: &[T]) {
     let n = std::mem::size_of_val(data);
     let start = off * std::mem::size_of::<T>();
     assert!(start + n <= buf.length(), "write past end of buffer");
+    let t = IO_ON.load(Ordering::Relaxed).then(std::time::Instant::now);
     // SAFETY: bounds checked above; shared-storage buffers expose CPU-visible
     // contents; callers only write while no command buffer uses `buf`.
     unsafe {
         std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), buf.contents().as_ptr().cast::<u8>().add(start), n);
+    }
+    if let Some(t) = t {
+        io_account(&WRITE_NS, &WRITE_BYTES, &WRITES, t, n);
     }
 }
 
@@ -187,33 +343,48 @@ pub fn read<T: Pod>(buf: &Buf, off: usize, n: usize) -> Vec<T> {
     let start = off * std::mem::size_of::<T>();
     let bytes = n * std::mem::size_of::<T>();
     assert!(start + bytes <= buf.length(), "read past end of buffer");
+    let t = IO_ON.load(Ordering::Relaxed).then(std::time::Instant::now);
     let mut out = vec![T::default(); n];
     // SAFETY: bounds checked above; T is Pod; callers read after the command
     // buffer that wrote `buf` completed.
     unsafe {
         std::ptr::copy_nonoverlapping(buf.contents().as_ptr().cast::<u8>().add(start), out.as_mut_ptr().cast::<u8>(), bytes);
     }
+    if let Some(t) = t {
+        io_account(&READ_NS, &READ_BYTES, &READS, t, bytes);
+    }
     out
 }
 
 pub struct Cmd {
     cb: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    prof: Option<Rc<RefCell<CbProf>>>,
 }
 
 impl Cmd {
     /// One compute encoder; dispatches run serially (each sees the previous
-    /// dispatch's writes) unless `concurrent` is set.
+    /// dispatch's writes). Under kernel-level profiling each dispatch gets a
+    /// pass of its own instead (same order, same results).
     pub fn encoder(&self) -> Enc {
-        Enc { e: self.cb.computeCommandEncoderWithDispatchType(MTLDispatchType::Serial).expect("compute encoder") }
+        let kernel_level = self.prof.as_ref().is_some_and(|p| p.borrow().prof.level == Level::Kernel);
+        let e = (!kernel_level).then(|| self.cb.computeCommandEncoderWithDispatchType(MTLDispatchType::Serial).expect("compute encoder"));
+        Enc { e, cb: self.cb.clone(), tag: Cell::new(""), prof: self.prof.clone() }
     }
 
     pub fn commit(&self) {
+        if let Some(p) = &self.prof {
+            p.borrow_mut().rec.committed = host_now();
+        }
         self.cb.commit();
     }
 
     /// Waits and returns GPU execution time in seconds.
     pub fn wait(&self) -> Result<f64, String> {
+        let wait_begin = self.prof.as_ref().map(|_| host_now());
         self.cb.waitUntilCompleted();
+        if let (Some(p), Some(w0)) = (&self.prof, wait_begin) {
+            p.borrow_mut().finish(&self.cb, w0, host_now());
+        }
         if self.cb.status() == MTLCommandBufferStatus::Error {
             let msg = self.cb.error().map(|e| e.localizedDescription().to_string());
             return Err(format!("command buffer failed: {msg:?}"));
@@ -223,7 +394,12 @@ impl Cmd {
 }
 
 pub struct Enc {
-    e: Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
+    /// None under kernel-level profiling (one pass per dispatch).
+    e: Option<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>,
+    cb: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    /// Profiling class (`phase.class`) of the dispatches that follow.
+    tag: Cell<&'static str>,
+    prof: Option<Rc<RefCell<CbProf>>>,
 }
 
 /// A buffer binding: buffer plus byte offset.
@@ -239,34 +415,80 @@ impl<'a> From<&'a Buf> for Arg<'a> {
     }
 }
 
+fn encode<P: Copy>(e: &ProtocolObject<dyn MTLComputeCommandEncoder>, pso: &Pso, bufs: &[Arg<'_>], params: &P, groups: (usize, usize, usize), threads: usize) {
+    e.setComputePipelineState(pso);
+    for (i, a) in bufs.iter().enumerate() {
+        assert!(a.off < a.buf.length(), "binding offset past end of buffer");
+        // SAFETY: buffer retained by the encoder (retained-reference command
+        // buffer); offset bounds-checked above; index is small and in range
+        // (kernels declare ≤ 31 buffer arguments).
+        unsafe { e.setBuffer_offset_atIndex(Some(a.buf), a.off, i) };
+    }
+    let p = NonNull::from(params).cast::<c_void>();
+    // SAFETY: `params` is a valid, initialised value of size_of::<P>()
+    // bytes; Metal copies it during the call.
+    unsafe { e.setBytes_length_atIndex(p, std::mem::size_of::<P>(), bufs.len()) };
+    e.dispatchThreadgroups_threadsPerThreadgroup(
+        MTLSize { width: groups.0, height: groups.1, depth: groups.2 },
+        MTLSize { width: threads, height: 1, depth: 1 },
+    );
+}
+
 impl Enc {
+    /// Profiling class (`phase.class`) of the dispatches that follow; a
+    /// static string, recorded only while profiling.
+    pub fn tag(&self, tag: &'static str) {
+        self.tag.set(tag);
+    }
+
     /// Encodes one dispatch: `bufs` bound at indices 0.., then `params` (a
     /// `#[repr(C)]` struct matching the kernel's `constant` argument) bound
     /// at index `bufs.len()`.
     pub fn dispatch<P: Copy>(&self, pso: &Pso, bufs: &[Arg<'_>], params: &P, groups: (usize, usize, usize), threads: usize) {
-        self.e.setComputePipelineState(pso);
-        for (i, a) in bufs.iter().enumerate() {
-            assert!(a.off < a.buf.length(), "binding offset past end of buffer");
-            // SAFETY: buffer retained by the encoder (retained-reference command
-            // buffer); offset bounds-checked above; index is small and in range
-            // (kernels declare ≤ 31 buffer arguments).
-            unsafe { self.e.setBuffer_offset_atIndex(Some(a.buf), a.off, i) };
+        if let Some(e) = &self.e {
+            if let Some(p) = &self.prof {
+                p.borrow_mut().note_dispatch(self.tag.get());
+            }
+            encode(e, pso, bufs, params, groups, threads);
+            return;
         }
-        let p = NonNull::from(params).cast::<c_void>();
-        // SAFETY: `params` is a valid, initialised value of size_of::<P>()
-        // bytes; Metal copies it during the call.
-        unsafe { self.e.setBytes_length_atIndex(p, std::mem::size_of::<P>(), bufs.len()) };
-        self.e.dispatchThreadgroups_threadsPerThreadgroup(
-            MTLSize { width: groups.0, height: groups.1, depth: groups.2 },
-            MTLSize { width: threads, height: 1, depth: 1 },
-        );
+        // Kernel-level profiling: this dispatch alone in a pass with start
+        // and end timestamps (Apple GPUs sample only at pass boundaries).
+        let p = self.prof.as_ref().expect("an encoder or kernel-level profiling");
+        let mut p = p.borrow_mut();
+        p.note_dispatch(self.tag.get());
+        let i = p.timed.len();
+        if i * 2 / SAMPLES_PER_BUF >= p.samples.len() {
+            let sb = p.sample_buffer();
+            p.samples.push(sb);
+        }
+        let desc = MTLComputePassDescriptor::computePassDescriptor();
+        desc.setDispatchType(MTLDispatchType::Serial);
+        // SAFETY: attachment index 0 exists on every pass descriptor; the
+        // sample indices lie inside the buffer (SAMPLES_PER_BUF is even).
+        unsafe {
+            let att = desc.sampleBufferAttachments().objectAtIndexedSubscript(0);
+            att.setSampleBuffer(Some(&p.samples[i * 2 / SAMPLES_PER_BUF]));
+            att.setStartOfEncoderSampleIndex(i * 2 % SAMPLES_PER_BUF);
+            att.setEndOfEncoderSampleIndex(i * 2 % SAMPLES_PER_BUF + 1);
+        }
+        let e = self.cb.computeCommandEncoderWithDescriptor(&desc).expect("profile: compute pass");
+        encode(&e, pso, bufs, params, groups, threads);
+        e.endEncoding();
+        let name = p.prof.names.lock().unwrap_or_else(|e| e.into_inner()).get(&(Retained::as_ptr(pso) as *const c_void as usize)).cloned();
+        let tag = self.tag.get();
+        p.timed.push((tag, name.unwrap_or_else(|| "?".into())));
     }
 
     pub fn barrier(&self) {
-        self.e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        if let Some(e) = &self.e {
+            e.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        }
     }
 
     pub fn end(self) {
-        self.e.endEncoding();
+        if let Some(e) = &self.e {
+            e.endEncoding();
+        }
     }
 }

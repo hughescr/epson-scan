@@ -181,6 +181,7 @@ impl KvCache {
         let need = s.prompt_len + reserve;
         let new_base = self.used;
         let b = gpu.begin()?;
+        b.tag("decode.kv_regrow");
         let copy = |b: &Batch<'_>, src: &Buf, so: usize, dst: &Buf, d_o: usize, slots: usize| {
             let n = u(slots * KVD * 2 / 16);
             b.dispatch(
@@ -449,6 +450,7 @@ impl Text {
             return Err(EngineError("embed_tokens not quantised".into()));
         };
         let ea = [u(t), u(ew), u(es), u(eb)];
+        b.tag("prefill.embed");
         b.dispatch(
             "embed_tokens",
             &[
@@ -464,10 +466,15 @@ impl Text {
         );
         let tu = u(t);
         for (li, l) in self.layers.iter().enumerate() {
+            b.tag("prefill.rmsnorm1");
             self.rmsnorm(&b, w, &h, &hn, t, l.ln1, None);
+            b.tag("prefill.q_proj");
             gemm(&b, w, l.q, None, (&hn, 0), (&q, 0), None, t, Act::None, true)?;
+            b.tag("prefill.k_proj");
             gemm(&b, w, l.k, None, (&hn, 0), (&k, 0), None, t, Act::None, true)?;
+            b.tag("prefill.v_proj");
             gemm(&b, w, l.v, None, (&hn, 0), (&v, 0), None, t, Act::None, true)?;
+            b.tag("prefill.rope_kv_store");
             b.dispatch(
                 "rope_text",
                 &[
@@ -484,6 +491,7 @@ impl Text {
                 (ROPE_GROUPS, t, 1),
                 64,
             );
+            b.tag("prefill.attention");
             b.dispatch(
                 "attn_text_prefill",
                 &[
@@ -497,24 +505,33 @@ impl Text {
                 (blocks.len(), 16, 1),
                 128,
             );
+            b.tag("prefill.o_proj");
             gemm(&b, w, l.o, None, (&att, 0), (&h, 0), Some((&h, 0)), t, Act::None, true)?;
+            b.tag("prefill.rmsnorm2");
             self.rmsnorm(&b, w, &h, &hn, t, l.ln2, None);
+            b.tag("prefill.gate_proj");
             gemm(&b, w, l.gate, None, (&hn, 0), (&g, 0), None, t, Act::None, true)?;
+            b.tag("prefill.up_proj");
             gemm(&b, w, l.up, None, (&hn, 0), (&up, 0), None, t, Act::None, true)?;
             let n = u(t * FF);
+            b.tag("prefill.swiglu");
             b.dispatch(
                 "swiglu",
                 &[Arg::Buf(&g, 0), Arg::Buf(&up, 0), Arg::Buf(&g, 0), Arg::Bytes(pod_bytes(&n))],
                 ((t * FF).div_ceil(256), 1, 1),
                 256,
             );
+            b.tag("prefill.down_proj");
             gemm(&b, w, l.down, None, (&g, 0), (&h, 0), Some((&h, 0)), t, Act::None, true)?;
         }
         // Final norm on each sequence's last row only, then lm_head (qmm path:
         // MLX computes the prefill logits for all rows with quantized_matmul).
+        b.tag("prefill.final_norm");
         self.rmsnorm(&b, w, &h, &hn, nseq, self.norm, Some(&last_b));
+        b.tag("prefill.lm_head");
         gemm(&b, w, self.lm_head, None, (&hn, 0), (&logits, 0), None, nseq, Act::None, true)?;
         let vu = u(self.vocab);
+        b.tag("prefill.argmax");
         b.dispatch("argmax_rows", &[Arg::Buf(&logits, 0), Arg::Buf(&next, 0), Arg::Bytes(pod_bytes(&vu))], (nseq, 1, 1), 1024);
         let prefill_gpu_s = b.finish()?;
         let first_logits = want_first_logits.then(|| read_buf::<u16>(&logits, 0, nseq * self.vocab));
@@ -601,6 +618,7 @@ impl Text {
             // by a barrier (barriers are ignored by the serial encoder).
             let b = gpu.begin_on(Queue::Main, opts.concurrent)?;
             let ea = [mu, u(ew), u(es), u(eb)];
+            b.tag("decode.embed");
             b.dispatch(
                 "embed_tokens",
                 &[
@@ -616,12 +634,17 @@ impl Text {
             );
             b.barrier();
             for (li, l) in self.layers.iter().enumerate() {
+                b.tag("decode.rmsnorm1");
                 self.rmsnorm(&b, w, &h, &hn, m, l.ln1, None);
                 b.barrier();
+                b.tag("decode.q_proj");
                 self.qmv(&b, w, l.q, &hn, &q, None, m);
+                b.tag("decode.k_proj");
                 self.qmv(&b, w, l.k, &hn, &k, None, m);
+                b.tag("decode.v_proj");
                 self.qmv(&b, w, l.v, &hn, &v, None, m);
                 b.barrier();
+                b.tag("decode.rope_kv_store");
                 b.dispatch(
                     "rope_text",
                     &[
@@ -639,6 +662,7 @@ impl Text {
                     64,
                 );
                 b.barrier();
+                b.tag("decode.attn_partial");
                 b.dispatch(
                     "attn_decode_part",
                     &[
@@ -655,6 +679,7 @@ impl Text {
                     256,
                 );
                 b.barrier();
+                b.tag("decode.attn_merge");
                 b.dispatch(
                     "attn_decode_merge",
                     &[
@@ -668,14 +693,19 @@ impl Text {
                     128,
                 );
                 b.barrier();
+                b.tag("decode.o_proj");
                 self.qmv(&b, w, l.o, &att, &h, Some(&h), m);
                 b.barrier();
+                b.tag("decode.rmsnorm2");
                 self.rmsnorm(&b, w, &h, &hn, m, l.ln2, None);
                 b.barrier();
+                b.tag("decode.gate_proj");
                 self.qmv(&b, w, l.gate, &hn, &g, None, m);
+                b.tag("decode.up_proj");
                 self.qmv(&b, w, l.up, &hn, &up, None, m);
                 b.barrier();
                 let n = u(m * FF);
+                b.tag("decode.swiglu");
                 b.dispatch(
                     "swiglu",
                     &[Arg::Buf(&g, 0), Arg::Buf(&up, 0), Arg::Buf(&g, 0), Arg::Bytes(pod_bytes(&n))],
@@ -683,16 +713,20 @@ impl Text {
                     256,
                 );
                 b.barrier();
+                b.tag("decode.down_proj");
                 self.qmv(&b, w, l.down, &g, &h, Some(&h), m);
                 b.barrier();
             }
+            b.tag("decode.final_norm");
             self.rmsnorm(&b, w, &h, &hn, m, self.norm, None);
             b.barrier();
             if opts.fused_head {
                 self.head_argmax(&b, w, &hn, &head_part, &next, m);
             } else {
+                b.tag("decode.lm_head");
                 self.qmv(&b, w, self.lm_head, &hn, &logits, None, m);
                 b.barrier();
+                b.tag("decode.argmax");
                 b.dispatch(
                     "argmax_rows",
                     &[Arg::Buf(&logits, 0), Arg::Buf(&next, 0), Arg::Bytes(pod_bytes(&vu))],
@@ -735,6 +769,7 @@ impl Text {
         };
         let ntg = out / 32;
         let (kernel, mb) = if m <= 2 { ("head_argmax1", 1) } else { ("head_argmax4", 4) };
+        b.tag("decode.lm_head_argmax");
         b.dispatch(
             kernel,
             &[Arg::Buf(x, 0), Arg::Buf(&w.buf, 0), Arg::Buf(part, 0), Arg::Bytes(pod_bytes(&a))],
@@ -743,6 +778,7 @@ impl Text {
         );
         b.barrier();
         let n = u(ntg);
+        b.tag("decode.argmax_partials");
         b.dispatch("argmax_partials", &[Arg::Buf(part, 0), Arg::Buf(next, 0), Arg::Bytes(pod_bytes(&n))], (m, 1, 1), 1024);
     }
 }

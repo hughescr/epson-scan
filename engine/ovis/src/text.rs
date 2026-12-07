@@ -553,15 +553,20 @@ impl Text {
     fn prefill_layer(&self, e: &Enc, wb: &Buf, pb: &PrefillBuf, slots: &Slots, layer: &Layer) {
         let rows = pb.pages * pb.l;
         let wa = |off| Arg { buf: wb, off };
+        e.tag("prefill.in_norm");
         self.rmsnorm(e, wb, (&pb.h).into(), layer.in_norm, (&pb.xn).into(), rows, 1, 0);
         let xn: Arg = (&pb.xn).into();
         match &layer.mixer {
             Mixer::Gdn { idx, qkv, z, a, b, conv_w, a_log, dt_bias, norm_w, out } => {
+                e.tag("prefill.gdn.qkv_proj");
                 self.qgemm(e, wb, xn, HIDDEN, *qkv, Epi::Store, (&pb.a).into(), QKV, rows);
+                e.tag("prefill.gdn.z_proj");
                 self.qgemm(e, wb, xn, HIDDEN, *z, Epi::Store, (&pb.bb).into(), ZDIM, rows);
+                e.tag("prefill.gdn.b_a_proj");
                 self.qgemm(e, wb, xn, HIDDEN, *b, Epi::Store, at(&pb.ab, 0), 32, rows);
                 self.qgemm(e, wb, xn, HIDDEN, *a, Epi::Store, at(&pb.ab, 16 * 4), 32, rows);
                 let cp = GdnConvParams { l: u(pb.l), eps_n: EPS / 128.0 };
+                e.tag("prefill.gdn.conv");
                 e.dispatch(
                     &self.p.gdn_conv,
                     &[(&pb.a).into(), wa(*conv_w), (&pb.ab).into(), wa(*a_log), wa(*dt_bias), (&pb.c).into(), (&pb.gb).into()],
@@ -570,8 +575,10 @@ impl Text {
                     128,
                 );
                 let sp = ConvSaveParams { l: u(pb.l), layer: u(*idx) };
+                e.tag("prefill.gdn.conv_save");
                 e.dispatch(&self.p.conv_save, &[(&pb.a).into(), (&slots.conv).into(), (&pb.slots).into()], &sp, (3, pb.pages, 1), 256);
                 let scp = ScanParams { l: u(pb.l), layer: u(*idx), slot_stride: u(SLOT_STATE) };
+                e.tag("prefill.gdn.scan");
                 e.dispatch(
                     &self.p.gdn_scan,
                     &[(&pb.c).into(), (&pb.gb).into(), (&pb.d).into(), (&slots.state).into(), (&pb.slots).into()],
@@ -580,14 +587,19 @@ impl Text {
                     64,
                 );
                 let gp = GatedNormParams { eps: EPS, ldz: u(ZDIM) };
+                e.tag("prefill.gdn.gated_norm");
                 e.dispatch(&self.p.gated_norm, &[(&pb.d).into(), (&pb.bb).into(), wa(*norm_w)], &gp, (GDN_HEADS, rows, 1), 128);
+                e.tag("prefill.gdn.out_proj");
                 self.qgemm(e, wb, (&pb.d).into(), ZDIM, *out, Epi::Add((&pb.h).into(), HIDDEN), (&pb.h).into(), HIDDEN, rows);
             }
             Mixer::Attn { idx, q, k, v, o, q_norm, k_norm } => {
+                e.tag("prefill.attn.q_proj");
                 self.qgemm(e, wb, xn, HIDDEN, *q, Epi::Store, (&pb.a).into(), 4096, rows);
+                e.tag("prefill.attn.k_v_proj");
                 self.qgemm(e, wb, xn, HIDDEN, *k, Epi::Store, at(&pb.bb, 0), 1024, rows);
                 self.qgemm(e, wb, xn, HIDDEN, *v, Epi::Store, at(&pb.bb, 512 * 4), 1024, rows);
                 let pp = PrepParams { l: u(pb.l), cap: u(slots.cap), layer: u(*idx), eps: EPS };
+                e.tag("prefill.attn.qknorm_rope_kv_store");
                 e.dispatch(
                     &self.p.attn_prep,
                     &[
@@ -607,6 +619,7 @@ impl Text {
                     256,
                 );
                 let fp = FaParams { l: u(pb.l), cap: u(slots.cap), layer: u(*idx), scale: (HEAD_DIM as f32).powf(-0.5) };
+                e.tag("prefill.attn.attention");
                 e.dispatch(
                     &self.p.attn_prefill,
                     &[(&pb.c).into(), (&slots.kc).into(), (&slots.vc).into(), (&pb.a).into(), (&pb.d).into(), (&pb.slots).into()],
@@ -614,12 +627,17 @@ impl Text {
                     (pb.l.div_ceil(32), ATT_HEADS, pb.pages),
                     128,
                 );
+                e.tag("prefill.attn.o_proj");
                 self.qgemm(e, wb, (&pb.d).into(), ZDIM, *o, Epi::Add((&pb.h).into(), HIDDEN), (&pb.h).into(), HIDDEN, rows);
             }
         }
+        e.tag("prefill.post_norm");
         self.rmsnorm(e, wb, (&pb.h).into(), layer.post_norm, (&pb.xn).into(), rows, 1, 0);
+        e.tag("prefill.mlp.gate");
         self.qgemm(e, wb, xn, HIDDEN, layer.gate, Epi::Store, (&pb.a).into(), MLP, rows);
+        e.tag("prefill.mlp.up_silu_mul");
         self.qgemm(e, wb, xn, HIDDEN, layer.up, Epi::SiluMul((&pb.a).into(), MLP), (&pb.a).into(), MLP, rows);
+        e.tag("prefill.mlp.down");
         self.qgemm(e, wb, (&pb.a).into(), MLP, layer.down, Epi::Add((&pb.h).into(), HIDDEN), (&pb.h).into(), HIDDEN, rows);
     }
 
@@ -658,6 +676,7 @@ impl Text {
                 e = cmd.encoder();
             }
         }
+        e.tag("prefill.final_norm_lm_head_argmax");
         self.lm_argmax(&e, wb, &pb.h, pb.l, pb.l - 1, &pb.last, &pb.pv, &pb.pi, &pb.tok, pb.pages);
         if let Some(c) = capture {
             let logits = gpu.buffer(pb.pages * self.vocab() * 4);
@@ -887,6 +906,7 @@ impl Text {
         let wa = |off| Arg { buf: wb, off };
         let rp: Arg = (&db.rp[par]).into();
         let q = self.embed;
+        e.tag("decode.embed");
         e.dispatch(
             &self.p.embed_rows,
             &[(&db.tok[1 - par]).into(), rp, wa(q.w), wa(q.s), wa(q.b), (&db.h).into()],
@@ -897,19 +917,25 @@ impl Text {
         let h: Arg = (&db.h).into();
         let xn: Arg = (&db.xn).into();
         for layer in &self.layers {
+            e.tag("decode.in_norm");
             self.rmsnorm(e, wb, h, layer.in_norm, xn, rows, 1, 0);
             match &layer.mixer {
                 Mixer::Gdn { idx, qkv, z, a, b, conv_w, a_log, dt_bias, norm_w, out } => {
                     if self.fused_decode {
+                        e.tag("decode.gdn.qkv_z_proj");
                         self.qmv_pair(e, wb, xn, *qkv, *z, ((&db.a).into(), QKV), ((&db.bb).into(), ZDIM), false, rows);
+                        e.tag("decode.gdn.b_a_proj");
                         self.qmv_pair(e, wb, xn, *b, *a, (at(&db.ab, 0), 32), (at(&db.ab, 16 * 4), 32), false, rows);
                     } else {
+                        e.tag("decode.gdn.qkv_z_proj");
                         self.qmv(e, wb, xn, HIDDEN, *qkv, Epi::Store, (&db.a).into(), QKV, rows);
                         self.qmv(e, wb, xn, HIDDEN, *z, Epi::Store, (&db.bb).into(), ZDIM, rows);
+                        e.tag("decode.gdn.b_a_proj");
                         self.qmv(e, wb, xn, HIDDEN, *b, Epi::Store, at(&db.ab, 0), 32, rows);
                         self.qmv(e, wb, xn, HIDDEN, *a, Epi::Store, at(&db.ab, 16 * 4), 32, rows);
                     }
                     let cp = GdnDecParams { layer: u(*idx), eps_n: EPS / 128.0 };
+                    e.tag("decode.gdn.conv");
                     e.dispatch(
                         &self.p.gdn_conv_dec,
                         &[(&db.a).into(), wa(*conv_w), (&db.ab).into(), wa(*a_log), wa(*dt_bias), (&db.c).into(), (&db.gb).into(), (&slots.conv).into(), rp],
@@ -918,6 +944,7 @@ impl Text {
                         128,
                     );
                     let sp = ScanParams { l: 1, layer: u(*idx), slot_stride: u(SLOT_STATE) };
+                    e.tag("decode.gdn.state_step");
                     e.dispatch(
                         &self.p.gdn_step_dec,
                         &[(&db.c).into(), (&db.gb).into(), (&db.d).into(), (&slots.state).into(), rp],
@@ -926,11 +953,15 @@ impl Text {
                         64,
                     );
                     let gp = GatedNormParams { eps: EPS, ldz: u(ZDIM) };
+                    e.tag("decode.gdn.gated_norm");
                     e.dispatch(&self.p.gated_norm, &[(&db.d).into(), (&db.bb).into(), wa(*norm_w)], &gp, (GDN_HEADS, rows, 1), 128);
+                    e.tag("decode.gdn.out_proj");
                     self.qmv(e, wb, (&db.d).into(), ZDIM, *out, Epi::Add(h, HIDDEN), h, HIDDEN, rows);
                 }
                 Mixer::Attn { idx, q, k, v, o, q_norm, k_norm } => {
+                    e.tag("decode.attn.q_proj");
                     self.qmv(e, wb, xn, HIDDEN, *q, Epi::Store, (&db.a).into(), 4096, rows);
+                    e.tag("decode.attn.k_v_proj");
                     if self.fused_decode {
                         self.qmv_pair(e, wb, xn, *k, *v, (at(&db.bb, 0), 1024), (at(&db.bb, 512 * 4), 1024), false, rows);
                     } else {
@@ -938,6 +969,7 @@ impl Text {
                         self.qmv(e, wb, xn, HIDDEN, *v, Epi::Store, at(&db.bb, 512 * 4), 1024, rows);
                     }
                     let pp = PrepParams { l: 1, cap: u(slots.cap), layer: u(*idx), eps: EPS };
+                    e.tag("decode.attn.qknorm_rope_kv_store");
                     e.dispatch(
                         &self.p.attn_prep_dec,
                         &[
@@ -957,6 +989,7 @@ impl Text {
                     );
                     let ap =
                         DecAttnParams { cap: u(slots.cap), layer: u(*idx), chunk: u(ATTN_CHUNK), nsplit: u(db.nsplit), scale: (HEAD_DIM as f32).powf(-0.5) };
+                    e.tag("decode.attn.attn_partial");
                     e.dispatch(
                         &self.p.attn_dec,
                         &[(&db.qd).into(), (&slots.kc).into(), (&slots.vc).into(), rp, (&db.part).into()],
@@ -964,19 +997,25 @@ impl Text {
                         (db.nsplit, KV_HEADS, rows),
                         128,
                     );
+                    e.tag("decode.attn.attn_combine_gate");
                     e.dispatch(&self.p.attn_dec_combine, &[(&db.part).into(), (&db.a).into(), rp, (&db.d).into()], &ap, (ATT_HEADS, rows, 1), 256);
+                    e.tag("decode.attn.o_proj");
                     self.qmv(e, wb, (&db.d).into(), ZDIM, *o, Epi::Add(h, HIDDEN), h, HIDDEN, rows);
                 }
             }
+            e.tag("decode.post_norm");
             self.rmsnorm(e, wb, h, layer.post_norm, xn, rows, 1, 0);
+            e.tag("decode.mlp.gate_up_silu");
             if self.fused_decode {
                 self.qmv_pair(e, wb, xn, layer.gate, layer.up, ((&db.a).into(), MLP), ((&db.a).into(), MLP), true, rows);
             } else {
                 self.qmv(e, wb, xn, HIDDEN, layer.gate, Epi::Store, (&db.a).into(), MLP, rows);
                 self.qmv(e, wb, xn, HIDDEN, layer.up, Epi::SiluMul((&db.a).into(), MLP), (&db.a).into(), MLP, rows);
             }
+            e.tag("decode.mlp.down");
             self.qmv(e, wb, (&db.a).into(), MLP, layer.down, Epi::Add(h, HIDDEN), h, HIDDEN, rows);
         }
+        e.tag("decode.final_norm_lm_head_argmax");
         self.lm_argmax(e, wb, &db.h, 1, 0, &db.xn, &db.pv, &db.pi, &db.tok[par], rows);
     }
 

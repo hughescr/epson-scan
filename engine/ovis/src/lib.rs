@@ -11,6 +11,7 @@
 pub mod config;
 pub mod pipeline;
 pub mod preprocess;
+pub mod profile;
 pub mod prompt;
 pub mod refdump;
 pub mod score;

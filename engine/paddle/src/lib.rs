@@ -9,6 +9,7 @@ pub mod api;
 pub mod config;
 pub mod num;
 pub mod preprocess;
+pub mod profile;
 pub mod reference;
 pub mod serve;
 pub mod sys;
