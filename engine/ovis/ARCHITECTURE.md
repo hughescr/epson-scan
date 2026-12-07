@@ -6,9 +6,13 @@ fixed documented prompt, thinking disabled, greedy decoding, many pages per
 call, throughput over latency, deterministic output. Not part of the root
 crate. Licence GPL-3.0-or-later.
 
-Status: preprocessing, the vision encoder and the visual-token embedding run
-on Metal for a batch of pages and match the reference (see "Parity"). The text
-decoder is not implemented yet (see section 6).
+Status: the whole pipeline runs on Metal with no Python: JPEG/PNG in, page
+text out (`Engine::read_pages`, binary `ovis-read`). Preprocessing, vision
+encoder, embedding, text prefill and batched greedy decode match mlx-vlm
+(section 3.2): greedy tokens are identical to mlx-vlm's on every synthetic
+page tested, for decode batches of 1, 2, 3 and 8, and the detokenised text is
+byte-identical. A page's text does not depend on the other pages in its job.
+Speed and remaining work: sections 3.3, 4 and 6.
 
 ## 1. What the model is
 
@@ -205,21 +209,59 @@ card-resolution numbers above.
 | 1048576 (1024^2) | 72x54 | 972 | 0.13 | 0.18 | = card | 0.9999 | differs (0.98) |
 | 589824 (768^2) | 54x40 | 540 | 0.065 | 0.10 | = card | 0.9999 | differs (0.98) |
 
-Decode time does not change with resolution (same output length). The
-codes page carries masked identifiers. Printed shapes (asterisks-asterisks-
-digits) versus the page's `***-**-5336` and `****-****-****-7781`:
+Decode time does not change with resolution (same output length). "differs"
+for the codes page at 4194304 is mlx-vlm's bf16 path; its f32 path, and the
+engine, give the card-resolution text there (section 3.2).
 
-| max_pixels | SSN-like field as printed | card-number field |
-|---|---|---|
-| 16777216, 8294400 | `***-***-5336` (one extra asterisk) | printed as `____` (lost) |
-| 4194304 | `****-***-5336` (whole page rendered as an HTML table) | `****-****-****-7781` (correct) |
-| 2359296 | `***-***-5336` | correct |
-| 1048576, 1638400 | `****-***-5336` | correct |
-| 589824 | `****-5336` | correct |
+### 2.4 Accuracy against ground truth (6 synthetic pages, documented prompt)
 
-No setting reproduced `***-**-5336` exactly. Lower resolution is not simply
-worse here: the card resolution lost the card number that the lower settings
-kept.
+Pages (`ref/render_pages.sh`, ground truth `ref/fixtures/<page>.txt`):
+letter, dense (9 pt minutes), codes (K-1 style form), **small** (8 pt
+conditions of carriage), **table** (ruled 12-month table of numbers),
+**ids** (masked SSNs, 16-digit masked card numbers, a 12-asterisk account
+number, `K-1`, dates in three formats, amounts, a percentage, a code).
+Metric: word errors (substitutions + deletions + insertions) after removing
+Markdown/HTML layout (`src/score.rs`); case, punctuation and every asterisk
+count. Engine output with greedy decoding, `ovis-read --truth`; mlx-vlm
+output scored with `ovis-wer`.
+
+| page (reference words) | 8294400 (2880^2, card) | 4194304 (2048^2) | 2359296 (1536^2) |
+|---|---|---|---|
+| letter (196) | 2 | 2 | 2 |
+| dense (613) | 0 | 0 | 0 |
+| codes (90) | 2 | 2 (mlx-vlm bf16: 1) | 1 |
+| small, 8 pt (313) | 2 | 2 | 2 |
+| table (113) | 2 | 2 | 2 |
+| ids (70) | 4 | 3 | 3 |
+| **total (1395)** | **12** | **11** | **10** |
+
+Engine and mlx-vlm texts are identical in every cell except codes at
+4194304 (explained in 3.2). The errors, all identical across resolutions
+except where noted:
+- Space lost before `$` after a word: `remains$250`, `minimum$12.00).`,
+  `forward:$23.49.` (one substitution + one deletion each; letter, small,
+  table). Also in mlx-vlm's output; a model habit, not resolution.
+- Every figure in the 12x5 table, the 8 pt text, dates, amounts, `K-1`,
+  `7Q4-X18-KM2` and `19.99% APR`: correct at all three resolutions.
+- Masked identifiers, the asterisk question:
+
+| field on the page | 8294400 | 4194304 | 2359296 |
+|---|---|---|---|
+| `***-**-5336` (codes and ids pages) | `***-***-5336` | `***-***-5336` (mlx-vlm bf16, codes page: `****-***-5336`) | `***-***-5336` |
+| `***-**-0418` (ids) | `***-***-0418` | `***-***-0418` | `***-***-0418` |
+| `****-****-****-7781` (codes page) | `____` (lost) | `____` (lost) | correct |
+| `****-****-****-7781` (ids page) | `*****-*****-*****-7781` | correct | correct |
+| `**** **** **** 2290` (ids) | correct | correct | correct |
+| `************4410` (ids, 12 asterisks) | `*****4410` | `****4410` | `****4410` |
+
+So `***-**-5336` is **never** printed with the right number of asterisks:
+the engine (and mlx-vlm's reference-precision path) prints three in the
+middle group instead of two at every resolution tested. The digits are
+always right. Asterisk runs of 4 separated by spaces are copied exactly;
+longer runs are not. Lower resolution was not worse on any of these pages:
+1536^2 had the fewest errors (10 of 1395 words), and the two lower
+resolutions keep the 16-digit masked card number that the card resolution
+loses or garbles. These are synthetic, clean renders; real scans may differ.
 
 ## 3. Engine slice (this crate)
 
@@ -233,8 +275,14 @@ kept.
 | `src/preprocess.rs` | JPEG decode, `smart_resize`, Pillow-exact bicubic resize (fixed point), normalise, patchify in merge-block order, position-table interpolation, 2D RoPE angles. CPU, one thread per page. |
 | `src/prompt.rs` | Fixed prompt ids and MRoPE positions for a grid. |
 | `src/vision.rs` + `src/kernels/vision.metal` | ViT + merger + token embedding on Metal for a batch of pages sharing one grid. |
-| `src/refdump.rs`, `tests/parity.rs` | Reference-dump reader and the parity tests. |
-| `src/bin/bench.rs` | Per-phase timings, per-op profile, optional dump of visual tokens. |
+| `src/text.rs` + `src/kernels/text.metal` | Text decoder: batched prefill (int8 GEMM, DeltaNet scan, causal flash attention) writing per-page decode slots (KV cache, DeltaNet and conv state), and the batched greedy decode loop. |
+| `src/tokenizer.rs` | Byte-level BPE detokeniser from `tokenizer.json`, and the model card's post-processing (strip, image-tag filter, truncated-repeat clean-up; ported from the card, Apache-2.0). |
+| `src/pipeline.rs` | `Engine::read_pages`: grouping by grid, waves of decode slots, CPU preprocessing overlapped with GPU work, per-page errors, per-phase timings. |
+| `src/score.rs` | Word errors against ground truth (`ref/fixtures/*.txt`) after removing Markdown/HTML layout. |
+| `src/refdump.rs`, `tests/parity.rs`, `tests/text_parity.rs`, `tests/detok.rs` | Reference-dump reader and the parity tests (vision, text, detokeniser). |
+| `src/bin/ovis-read.rs` | Images to text with per-phase timings, repeat-page determinism check, optional reference and ground-truth comparison. |
+| `src/bin/ovis-wer.rs` | Word errors of any text file (for example mlx-vlm output) against ground truth. |
+| `src/bin/bench.rs` | Per-phase vision timings, per-op profiles of the vision block (`--profile`), text prefill layers and decode steps (`--profile-text`), optional dump of visual tokens. |
 
 Kernels: tiled GEMM with bias, residual and GELU epilogues (f32, and an
 f16-operand variant with f32 accumulation reading bf16 weights directly);
@@ -242,6 +290,35 @@ LayerNorm; RoPE + head split; flash attention with scores, softmax and
 accumulator in registers (structure after MLX's steel attention); quantised
 embedding lookup with the visual-token scatter. `Precision::Mixed` (default)
 uses f16 operands; `Precision::F32` is the reference-precision path.
+
+Text kernels (`text.metal`):
+- Prefill: `qgemm` (64x64x32 tiles; int8 weights dequantised to f16 in the
+  tile loader, f32 accumulation; store, residual-add and SwiGLU epilogues),
+  `rmsnorm`, DeltaNet causal conv + gates (`gdn_conv`), the sequential packed
+  delta-rule scan ported from mlx-vlm's Metal kernel (`gdn_scan`, f32 state),
+  `gated_norm`, q/k norm + MRoPE + KV-cache write (`attn_prep`), causal flash
+  attention for head dim 256 with the sigmoid-gate epilogue (`attn_prefill`).
+  The DeltaNet layers use the sequential form, not the chunked form.
+- Decode: int8 matrix-vector products batched over up to 8 rows per
+  threadgroup with f32 dequantisation and accumulation (`qmv`, and
+  `qmv_pair`, which issues two products of the same input, or gate+up with
+  SwiGLU, as one dispatch), single-step conv/delta-rule kernels, split-K
+  attention over 256-key chunks plus a combine kernel, and the lm_head fused
+  with argmax (`qmv_argmax` + `argmax_reduce`; ties go to the lower id).
+- Decode loop (`Text::decode`): rows address their slot through a small
+  per-step table, so finished rows drop out (compaction) without moving
+  state; buffers are allocated once; the next token never leaves the GPU;
+  two command buffers are in flight, so a stop is seen one step late and the
+  extra step is discarded.
+
+**Batch invariance.** Every kernel computes a row's values with the same
+operations in the same order whatever the other rows are: matrix-vector
+products keep one FMA chain per (row, output); attention splits are fixed
+256-key chunks, not a function of batch size; the argmax tie-break is fixed.
+So a page's tokens do not depend on batch size, position in the job, or the
+prefill batch. Tested: identical tokens at decode batch 1, 2, 3 and 8
+(`tests/text_parity.rs`); identical texts for repeats of a page at every
+position of a 7-page job with prefill batch 2 and 4 decode rows (`ovis-read`).
 
 ### 3.2 Parity (against mlx-vlm with all parameters widened to f32)
 
@@ -262,11 +339,44 @@ run as one batch.
 Test tolerances: F32 2e-3 on every stage; Mixed 3e-2 on outputs, 6e-2 on the
 pre-merger residual.
 
-**End-to-end tokens.** The engine's Mixed visual tokens for the three pages
-(engine preprocessing from the JPEG, engine JPEG decoder) were fed into
-mlx-vlm's text decoder (`ovis_ref.py crossdecode`). Greedy output was
-**token-identical** to mlx-vlm's own run on all three pages (333, 687 and 212
-tokens).
+**Text decoder** (`tests/text_parity.rs`; input is the reference's f32
+`inputs_embeds`, so the stage is isolated; same metric):
+
+| page (prompt rows) | layer 0 | layer 3 | layer 23 | last-position logits | mlx-vlm bf16 logits vs f32, for scale |
+|---|---|---|---|---|---|
+| upright, 435 | 6.7e-5 (rms 1.2e-5) | 3.4e-4 | 6.1e-4 (2.7e-4) | 2.5e-4 (1.6e-3) | 4.7e-3 .. 9.1e-3 (rms 2.5e-2 .. 3.4e-2) on these cases |
+| rotated, 607 | 8.5e-5 | 2.0e-4 | 5.5e-4 | 2.9e-4 | |
+| letter, 8083 | 4.7e-5 (1.0e-5) | 2.1e-4 | 1.0e-3 (2.2e-4) | 2.4e-4 (1.2e-3) | |
+| dense, 8083 | 4.4e-5 | 2.9e-4 | 8.6e-4 | 2.4e-4 | |
+| codes, 8083 | 4.7e-5 | 1.9e-4 | 1.8e-3 (2.8e-4) | 3.7e-4 (2.2e-3) | |
+
+The engine's prefill is 10-20x closer to the f32 reference than mlx-vlm's
+own bf16 path. Test tolerances: 2e-3 for the small cases, 3e-2 for the pages
+(three pages in one prefill batch).
+
+**Greedy tokens** (prefill + batched decode, against mlx-vlm's single-page
+greedy run; the reference's bf16 and f32 runs give the same tokens):
+
+| decode batch | rows | result |
+|---|---|---|
+| 2 | upright + rotated (different prompt lengths) | identical, 24 + 24 tokens |
+| 1 | letter | identical, 333 tokens |
+| 2 | letter, dense | identical |
+| 3 | letter, dense, codes | identical, 333 / 687 / 212 |
+| 8 | the 3 pages repeated (8 rows) | identical on all 8 rows |
+
+**Detokeniser** (`tests/detok.rs`): the reference tokens of all 14 cases
+(7 inputs x bf16/f32) decode to text byte-identical to Hugging Face
+`tokenizer.decode`.
+
+**End to end** (`ovis-read`, engine preprocessing from the JPEG, Mixed
+vision): raw output text identical to mlx-vlm's on 17 of 18 (page,
+resolution) pairs of section 2.3. The exception is the codes page at
+`max_pixels = 4194304`: mlx-vlm's default bf16 path renders it as an HTML
+table (343 tokens), while the engine prints plain lines (212 tokens). There,
+**mlx-vlm's own f32 path gives exactly the engine's text**, and so does the
+engine with an f32 vision encoder (`--vision-f32`): the bf16 rounding in
+mlx-vlm flips a near-tie; the engine follows the reference-precision result.
 
 ### 3.3 Timings
 
@@ -303,6 +413,62 @@ block, min of runs):
 | step that mattered most: full unrolling of fragment loops | 0.913 (not unrolled) | 0.320 (unrolled) |
 | 12 ViT blocks, one page | 14.74 | 4.46 |
 
+### 3.4 End-to-end timings (engine vs mlx-vlm)
+
+Seconds per page, min of runs, synthetic 2545x3328 pages (letter 333,
+dense 687, codes 212-222 output tokens; mean 411). The GPU was shared with
+another agent's continuous benchmark throughout; the table below is the
+final back-to-back re-measurement in the quietest window (engine 8-page job
+min of 3, engine 1-page job min of 3, mlx-vlm min of 3 per page; mlx-vlm
+processes one page per call, so its per-page time is the same for any job
+size). Engine GPU phases are command-buffer GPU time; "total" is wall time
+of the whole job divided by pages.
+
+| max_pixels | system | CPU prep | vision | prefill | decode | total s/page |
+|---|---|---|---|---|---|---|
+| 8294400 (card) | mlx-vlm, mean of 3 pages | 0.13 | 4.21 | 1.49 | 2.04 | **8.02** |
+| 8294400 | engine, 1-page job (letter) | 0.12 | 5.17 | 1.84 | 1.91 | 9.17 (mlx-vlm letter: 7.58) |
+| 8294400 | engine, 8-page job | 0.13 (0.015 not overlapped) | 4.88 | 1.84 | 0.79 | **7.60** |
+| 2359296 (1536^2) | mlx-vlm, mean of 3 pages | 0.07 | 0.42 | 0.38 | 1.95 | **2.87** |
+| 2359296 | engine, 1-page job (letter) | 0.07 | 0.49 | 0.42 | 1.79 | 2.80 (mlx-vlm letter: 2.46) |
+| 2359296 | engine, 8-page job | 0.08 (0.009 not overlapped) | 0.49 | 0.42 | 0.65 | **1.58** |
+
+From the longer, more contended suite (same commands, `timing2.sh` in the
+scratch directory; engine 32-page jobs min of 2 without warm-up, decode rows
+16): 32 pages at card resolution 9.7 s/page (decode 1.14), at 2048^2
+3.9 s/page (vision 1.58, prefill 1.11, decode 1.15), at 1536^2 1.8 s/page
+(decode 0.75). mlx-vlm at 2048^2 in that window: vision 1.50, prefill 0.85.
+Those windows were 20-50% slower for both systems; compare only within a row
+group.
+
+What this shows:
+- **Decode** is where batching pays: 0.65-0.79 s per page in an 8-page job
+  vs 1.9-2.0 s one page at a time (engine or mlx-vlm). One row alone, the
+  engine decodes at 174-185 tok/s vs mlx-vlm's 199-213 tok/s (about 13%
+  slower).
+- **Vision and prefill** are at best at parity with mlx-vlm: in the final
+  window the engine was 15-25% slower on both at card resolution (4.9 vs
+  4.2 s, 1.8 vs 1.5 s), 15% at 1536^2. Earlier quiet measurements put the
+  vision encoder at parity (section 3.3); the gap is within the spread seen
+  on this shared GPU, but no measurement shows the engine faster there.
+- **End to end**, an 8-page job is 1.8x faster than mlx-vlm per page at
+  1536^2 (1.58 vs 2.87 s) and about 5% faster at card resolution (7.60 vs
+  8.02 s), where the vision encoder dominates. A 1-page job is no faster
+  than mlx-vlm.
+- Resolution dominates everything else: card -> 1536^2 cuts the engine's
+  8-page job from 7.6 to 1.6 s per page.
+
+Decode step before/after for the paired products (`bench --profile-text`,
+interleaved runs, min of 5, GPU s per step at context 8083):
+
+| rows | separate | paired |
+|---|---|---|
+| 1 | 0.00572 | 0.00548 |
+| 2 | 0.00613 | 0.00588 |
+| 4 | 0.00787 | 0.00736 |
+| 8 | 0.01112 | 0.01032 |
+| 16 | 0.01638 | 0.01664 |
+
 ## 4. Ranked opportunities
 
 Seconds are per 2545x3328 page on the M3 Max unless stated. "Measured" means
@@ -311,13 +477,15 @@ moved, not yet built.
 
 | # | opportunity | status | gain per page | notes |
 |---|---|---|---|---|
-| 1 | Batched greedy decode (all pages of a job in one decode loop, per-row stop) | expected | decode 1.2-3.6 s -> about 0.3-0.6 s | Decode is weight-read bound: each step reads about 0.8 GB of int8 weights for one token at batch 1 (188 tok/s measured). At batch B the weights are read once per step for B tokens; the KV read is about 0.1 GB per page per step. B = 8 gives about 4-6x aggregate tokens/s. |
-| 2 | Input resolution | measured (mlx-vlm) | 3.5-4 s at 4015 tokens; 4.9 s at 2214 tokens | Section 2.3. Vision attention is quadratic in patches. Text identical on 2 of 3 synthetic pages down to 2214 tokens; the codes page changes. Reserved for the orchestrator; needs an accuracy check on real pages. |
-| 3 | Prefill on f16 tensor tiles (dequantise int8 to f16 once at load, or in the GEMM tile loader) | expected | prefill 1.6-1.8 s -> about 1.0 s | Prefill is compute bound (8 TFLOP linear). The engine's f16-operand ViT GEMMs already reach 6.6-7.2 TFLOP/s (measured); at that rate the linear part is about 1.2 s and the 6 attention layers about 0.25 s. |
-| 4 | Vision encoder | measured (engine) | 4.54 s vs mlx-vlm 4.74 s: about 4%, within run-to-run noise | Engine attention 0.295-0.306 s/block vs MLX fused attention 0.28-0.29 s on the same shape and window. Remaining: fuse rope_split into the qkv GEMM epilogue, LayerNorm into the GEMM prologue, and run two pages' blocks back to back to hide tails. Expected 5-10%. |
-| 5 | Fused lm_head + argmax in decode | expected | about 30% of each decode step | `lm_head` is 254M of the 751M parameters read per step. A fused int8 GEMV + argmax returns one int per row instead of 248320 logits. |
-| 6 | Overlap CPU preprocessing with GPU work | expected | 0.15 s | JPEG decode + resize + patchify is 0.12-0.16 s per page on the CPU (parallel per page); pipelining hides it. |
-| 7 | Shared-prefix prefill | expected | none | Only 4 tokens precede the image; the 123 prompt tokens come after it and depend on it. Not worth building. |
+| 1 | Batched greedy decode (all pages of a job in one decode loop, per-row stop) | **built, measured** | decode per page: 1.9 s alone -> 0.79 s (card) / 0.65 s (1536^2) in an 8-page job (section 3.4) | GPU s per step at context 8083 (shared GPU, min of runs): 5.2 ms at 1 row, 7.2 ms at 4, 10.5 ms at 8, 16.2 ms at 16, i.e. 1.0 ms per row-token at 16 rows vs 5.2 ms alone. Attention over the KV cache grows with rows and context; the weight reads do not. |
+| 2 | Input resolution | measured (engine and mlx-vlm) | card -> 1536^2: vision 5.0 -> 0.5 s, prefill 1.9 -> 0.43 s per page | Sections 2.4 and 3.4. Accuracy on the 6 synthetic pages was not worse at lower resolution. Reserved for the orchestrator; needs real scans. |
+| 3 | Prefill with int8 dequantised to f16 in the GEMM tile loader | **built, measured** | prefill 1.7-1.8 s per page vs mlx-vlm 1.5-1.6 s: no gain (10-20% slower) | Per layer (one page, GPU s): DeltaNet layer 0.062 (GEMMs 0.051 at about 6.8 TFLOP/s, scan 0.008), attention layer 0.087 (attention 0.042). The estimate of about 1.0 s was wrong: mlx-vlm's int8 matmul is already as fast. Further gain needs a faster GEMM (section 6). |
+| 4 | Vision encoder | measured (engine) | 4.54 s vs mlx-vlm 4.74 s: about 4%, within run-to-run noise | Engine attention 0.295-0.306 s/block vs MLX fused attention 0.28-0.29 s on the same shape and window. Remaining: fuse rope_split into the qkv GEMM epilogue, LayerNorm into the GEMM prologue. Expected 5-10%. |
+| 5 | Fused lm_head + argmax in decode | **built, measured** | lm_head + argmax 0.77 ms per step at 1 row, 1.04 ms at 8 | 254 MB of int8 weights per step at about 330 GB/s: close to the memory bandwidth. Returns one id per row. |
+| 6 | Overlap CPU preprocessing with GPU work | **built, measured** | 0.12-0.16 s per page hidden | In an 8-page job only the first page's preparation (0.13 s) is not overlapped. |
+| 7 | Paired decode products (qkv+z, b+a, k+v, gate+up with SwiGLU as one dispatch each) | **built, measured** | 4-7% per decode step at 1-8 rows; none measurable at 16 | Same results bit for bit (token parity re-run). Interleaved before/after in section 3.4. |
+| 8 | Activations staged in threadgroup memory for decode products (8 simdgroups per threadgroup) | tried, reverted | about 2x slower | Too few threadgroups for N = 1024 outputs, plus barriers. |
+| 9 | Shared-prefix prefill | not worth building | none | Only 4 tokens precede the image; the 123 prompt tokens come after it and depend on it. |
 
 **int8 vs dequantise-to-f16.** For decode (bandwidth bound), keep int8: f16
 weights would double the bytes per step (about 1.5 GB vs 0.8 GB). For prefill
@@ -369,6 +537,26 @@ cargo test --release -- --nocapture --test-threads 1
 cargo clippy --release --all-targets && cargo fmt --check
 ./target/release/bench --runs 5 --profile ref/fixtures/page_letter.jpg
 ./target/release/bench --runs 5 --profile --pages 3 --dump-vision $S/vis_mixed $F/page_letter.jpg $F/page_dense.jpg $F/page_codes.jpg
+./target/release/bench --runs 5 --profile-text ref/fixtures/page_letter.jpg   # prefill ops, decode steps per batch size
+
+# Engine end to end: text identical to the reference dump, per-phase timings
+./target/release/ovis-read --raw --ref $S/refdump/bf16 $F/page_letter.jpg $F/page_dense.jpg $F/page_codes.jpg
+# Job sizes 1 / 8 / 32 (pages cycle through the images; repeats must match)
+./target/release/ovis-read --raw --pages 32 --runs 3 --max-pixels 8294400 $F/page_letter.jpg $F/page_dense.jpg $F/page_codes.jpg
+$S/venv/bin/python -I ref/ovis_ref.py bench $F/page_letter.jpg $F/page_dense.jpg $F/page_codes.jpg \
+  --max-pixels 8294400 --runs 5 --out $S/timing/mlx_8294400.json
+
+# Accuracy against ground truth at three resolutions (section 2.4)
+P6="$F/page_letter.jpg $F/page_dense.jpg $F/page_codes.jpg $F/page_small.jpg $F/page_table.jpg $F/page_ids.jpg"
+for mp in 8294400 4194304 2359296; do
+  ./target/release/ovis-read --raw --truth --max-pixels $mp --out $S/acc/engine_$mp $P6
+done
+$S/venv/bin/python -I ref/ovis_ref.py sweep $P6 --max-pixels-list 8294400 4194304 2359296 \
+  --ref $S/refdump/bf16 --save-text $S/acc/mlx --out $S/acc/mlx_sweep.json
+./target/release/ovis-wer $F/page_ids.txt $S/acc/mlx/page_ids_jpg_8294400.md
+# mlx-vlm's f32 path on the one page where its bf16 path differs from the engine
+$S/venv/bin/python -I ref/ovis_ref.py dump $F/page_codes.jpg --max-pixels 4194304 --out $S/refdump_2048 --f32
+./target/release/ovis-read --raw --vision-f32 --max-pixels 4194304 $F/page_codes.jpg
 
 # End-to-end token check of the engine's visual tokens through mlx-vlm's decoder
 $S/venv/bin/python -I ref/ovis_ref.py crossdecode $F/page_letter.jpg $F/page_dense.jpg $F/page_codes.jpg \
@@ -380,28 +568,31 @@ opened read-only); `OVIS_REF_DIR` overrides the dump directory.
 
 ## 6. Next
 
-In order; each step ends at a tested boundary with token identity against
-mlx-vlm on the synthetic pages (`refdump/*/tokens.i32`).
+Each step must keep token identity against mlx-vlm on the synthetic pages
+(`cargo test --release`) and the repeat-page check in `ovis-read`; any
+kernel change must keep the batch-invariance rules of section 3.1.
 
-1. **Text decoder, prefill.** int8 GEMM with f16 tile dequantisation
-   (expected about 1.0-1.2 s per page vs mlx-vlm 1.63 s), RMSNorm, the 6
-   full-attention layers (causal flash attention, head dim 256, GQA 4:1,
-   interleaved MRoPE, sigmoid gate), and the 18 Gated DeltaNet layers in
-   chunked form (chunk 64: intra-chunk with matrix products, f32 state
-   between chunks). Parity: `layer0_out`, `layer3_out`, `layer23_out`,
-   `first_logits` dumps already exist.
-2. **Batched greedy decode.** One loop over all pages of a job: int8 GEMV
-   batched across rows, per-row KV cache (f16) and DeltaNet state (f32),
-   fused `lm_head` + argmax, per-row stop on 248044/248046 with compaction,
-   token buffer resident on the GPU, two command buffers in flight. Expected
-   decode cost 0.3-0.6 s per page at 8 pages (vs 1.7-3.5 s).
-3. **Detokeniser** (byte-level BPE decode table from `tokenizer.json`), and
-   the card's repetition cleanup for outputs over 8000 characters.
-4. Expected whole page at card resolution, 8 pages per job: vision 4.5 +
-   prefill about 1.1 + decode about 0.5 = **about 6 s per page vs 8.3-10.1 s
-   for mlx-vlm one page at a time** (25-40%). At 2048^2 pixels, about 2.5 s
-   per page. These are estimates, not measurements.
+1. **Resolution** (decision reserved for the orchestrator): the largest
+   lever by far (sections 2.4 and 3.3). Needs a check on real scans.
+2. **Continuous batching.** A wave of decode rows currently runs until its
+   longest page stops; refilling a finished row with the next page's prefill
+   removes the idle rows. Gain depends on the spread of page lengths.
+3. **Decode products.** Each simdgroup re-reads the batch rows' activations
+   for every 4 outputs; computing 8 outputs per simdgroup (or staging the
+   activations while keeping enough threadgroups) should cut the per-row
+   cost at 8-16 rows. Decode attention reads the f16 KV cache at about
+   150 GB/s; wider loads should roughly double that.
+4. **Prefill GEMM.** 64x64 tiles reach about 6.8 TFLOP/s; larger tiles
+   (128x64) or a better pipelined loader could save about 0.3 s per page at
+   card resolution.
+5. **Vision encoder.** At parity with MLX's fused attention; the remaining
+   ideas (rope_split fused into the qkv GEMM, LayerNorm into the GEMM
+   prologue) are worth 5-10% of the vision phase.
+6. **Memory.** KV slots are sized for `max_tokens` (default 16384, the
+   card's): 16 rows x (8083 + 16385) positions x 12 KiB = 4.8 GB. Passing a
+   realistic per-page limit (2048 tokens covers 900 words) cuts this to
+   about 2 GB.
 
-Python (`ref/ovis_ref.py`) is debt: it exists only as the reference oracle
-and should be deleted once the engine produces tokens on its own and the
-dumps are frozen.
+Python (`ref/ovis_ref.py`) is debt: the engine no longer needs it to run.
+It remains only to regenerate the reference dumps and the mlx-vlm baseline;
+delete it once the dumps are frozen as golden files.

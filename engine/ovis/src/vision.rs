@@ -442,12 +442,20 @@ impl Vision {
     /// Builds input embeddings `[pages][ids.len()][hidden]` for one prompt
     /// layout whose image tokens occupy `img_start..img_start + tokens`.
     pub fn embed(&self, gpu: &Gpu, w: &Weights, vb: &VisionBatch, ids: &[i32], img_start: usize) -> Result<(Vec<f32>, f64), String> {
+        let out = gpu.buffer(vb.pages * ids.len() * self.hidden * std::mem::size_of::<f32>());
+        let secs = self.embed_to(gpu, w, vb, ids, img_start, &out)?;
+        Ok((sys::read(&out, 0, vb.pages * ids.len() * self.hidden), secs))
+    }
+
+    /// As [`Vision::embed`], writing `[pages][ids.len()][hidden]` f32 into `out`
+    /// (e.g. the text prefill's residual stream); returns GPU seconds.
+    pub fn embed_to(&self, gpu: &Gpu, w: &Weights, vb: &VisionBatch, ids: &[i32], img_start: usize, out: &Buf) -> Result<f64, String> {
         let n_img = vb.grid.tokens();
         assert!(img_start + n_img <= ids.len());
         assert!(ids.iter().all(|&i| usize::try_from(i).is_ok_and(|i| i < self.vocab)), "token id out of range");
         let l = ids.len();
+        assert!(sys::len(out) >= vb.pages * l * self.hidden * std::mem::size_of::<f32>(), "embedding output buffer too small");
         let idb = gpu.buffer_from(ids);
-        let out = gpu.buffer(vb.pages * l * self.hidden * std::mem::size_of::<f32>());
         let wb = w.buf();
         let cmd = gpu.cmd();
         let e = cmd.encoder();
@@ -455,14 +463,13 @@ impl Vision {
         let wa = |off| Arg { buf: wb, off };
         e.dispatch(
             &self.p.embed,
-            &[(&idb).into(), wa(self.embed_q), wa(self.embed_s), wa(self.embed_b), (&vb.out).into(), (&out).into()],
+            &[(&idb).into(), wa(self.embed_q), wa(self.embed_s), wa(self.embed_b), (&vb.out).into(), out.into()],
             &p,
             (l, vb.pages, 1),
             256,
         );
         e.end();
         cmd.commit();
-        let secs = cmd.wait()?;
-        Ok((sys::read(&out, 0, vb.pages * l * self.hidden), secs))
+        cmd.wait()
     }
 }

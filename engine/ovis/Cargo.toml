@@ -16,6 +16,14 @@ path = "src/lib.rs"
 name = "bench"
 path = "src/bin/bench.rs"
 
+[[bin]]
+name = "ovis-read"
+path = "src/bin/ovis-read.rs"
+
+[[bin]]
+name = "ovis-wer"
+path = "src/bin/ovis-wer.rs"
+
 [dependencies]
 objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSError"] }

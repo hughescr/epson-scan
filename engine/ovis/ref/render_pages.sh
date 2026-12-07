@@ -98,4 +98,125 @@ individual return as shown in the partner instructions for Schedule K-1.
 Questions about this statement: call 1-800-555-0199, extension 4.' \
   -quality 95 "$OUT/page_codes.jpg"
 
+# 4. Small print: 8 pt serif, long lines (terms-and-conditions style).
+magick -size 2545x3328 "xc:$PAPER" -density 300 -fill "$INK" \
+  -font "$SERIF_B" -pointsize 10 -annotate +250+250 'General Conditions of Carriage' \
+  -font "$SERIF" -pointsize 8 -annotate +250+360 '1. These conditions apply to every consignment accepted by Fenwick & Lowe Freight Ltd from 1 June 2024. A consignment is accepted
+when the carrier signs the collection note, and not before. The sender warrants that the goods are packed to withstand ordinary handling
+and that the description, weight and value given on the note are accurate. The carrier may refuse any item that is dangerous, perishable
+or worth more than $25,000 per package, or may accept it only on special terms agreed in writing.
+
+2. Liability for loss or damage is limited to $18.40 per kilogram of the gross weight of the goods affected, unless the sender declared a
+higher value and paid the supplement shown in the tariff (0.85 percent of the declared value, minimum $12.00). The carrier is not liable
+for delay, for loss of market, or for any indirect loss, whether or not the carrier was told that such loss might arise.
+
+3. Claims must be made in writing within 7 days of delivery for visible damage, within 14 days for concealed damage, and within 28 days
+of the date of collection for non-delivery of a whole consignment. A claim does not entitle the sender to withhold payment of charges.
+Interest at 1.5 percent per month is payable on any account more than 30 days overdue.
+
+4. The carrier may sub-contract all or part of the carriage on these conditions. Every sub-contractor, servant and agent of the carrier
+has the benefit of these conditions as if a party to them. Nothing in these conditions excludes liability that cannot be excluded by law.
+
+5. These conditions are governed by the law of the State of Vermont. Notices to the carrier must be sent to the claims office at
+220 Mill Street, Burlington, VT 05401, quoting the consignment number shown on the collection note (for example FL-0042-77193).' \
+  -quality 95 "$OUT/page_small.jpg"
+
+# 5. Form with a ruled table of numbers (monospaced figures, right aligned).
+magick -size 2545x3328 "xc:$PAPER" -density 300 -fill "$INK" \
+  -font "$SANS_B" -pointsize 14 -annotate +250+250 'Meridian Water Cooperative - Statement of Account' \
+  -font "$SANS" -pointsize 10 -annotate +250+400 'Member: T. Okonkwo-Hale          Member no. 30-4417          Period: January to December 2024' \
+  -stroke "$INK" -strokewidth 3 -fill none -draw 'rectangle 250,520 2295,1560' \
+  -draw 'line 250,610 2295,610' -draw 'line 250,1450 2295,1450' \
+  -draw 'line 700,520 700,1560' -draw 'line 1100,520 1100,1560' -draw 'line 1500,520 1500,1560' -draw 'line 1900,520 1900,1560' \
+  -stroke none -fill "$INK" \
+  -font "$SANS_B" -pointsize 10 -annotate +290+585 'Month' -annotate +740+585 'Meter read' -annotate +1140+585 'Usage (kL)' \
+  -annotate +1540+585 'Rate ($/kL)' -annotate +1940+585 'Charge ($)' \
+  -font "$MONO" -pointsize 10 -interline-spacing 4 -gravity NorthWest \
+  -annotate +290+640 'January
+February
+March
+April
+May
+June
+July
+August
+September
+October
+November
+December' \
+  -gravity NorthEast \
+  -annotate +1485+640 '10,482
+10,495
+10,507
+10,521
+10,538
+10,557
+10,579
+10,600
+10,618
+10,633
+10,645
+10,658' \
+  -annotate +1085+640 '14
+13
+12
+14
+17
+19
+22
+21
+18
+15
+12
+13' \
+  -annotate +685+640 '3.215
+3.215
+3.215
+3.215
+3.215
+3.215
+3.340
+3.340
+3.340
+3.340
+3.340
+3.340' \
+  -annotate +290+640 '45.01
+41.80
+38.58
+45.01
+54.66
+61.09
+73.48
+70.14
+60.12
+50.10
+40.08
+43.42' \
+  -annotate +1085+1490 '190' -annotate +290+1490 '623.49' \
+  -gravity NorthWest -font "$SANS_B" -pointsize 10 -annotate +290+1490 'Total' \
+  -gravity None -font "$SANS" -pointsize 10 -annotate +250+1720 'Payments received: $600.00 on 15 January 2025. Balance carried forward: $23.49.
+Rates changed on 1 July 2024 by resolution 2024-07 of the board.' \
+  -quality 95 "$OUT/page_table.jpg"
+
+# 6. Identifiers: masked numbers, short codes, dates and amounts to copy exactly.
+magick -size 2545x3328 "xc:$PAPER" -density 300 -fill "$INK" \
+  -font "$SANS_B" -pointsize 14 -annotate +250+250 'Account Verification Summary' \
+  -font "$MONO" -pointsize 11 -annotate +250+420 'Taxpayer SSN:          ***-**-5336
+Spouse SSN:            ***-**-0418
+Form reference:        Schedule K-1 (Form 1065), line 14
+Card number:           ****-****-****-7781
+Debit card:            **** **** **** 2290
+Account number:        ************4410
+Statement date:        03/31/2025
+Payment due:           2025-04-15
+Date of birth:         07/14/1962
+Amount due:            $3,417.08
+Minimum payment:       $85.00
+Credit adjustment:     -$112.50
+Interest rate:         19.99% APR
+Confirmation code:     7Q4-X18-KM2' \
+  -font "$SANS" -pointsize 10 -annotate +250+1420 'Partners receive their K-1 by March 15. Amounts over $10,000.00 are reported on line 6b.' \
+  -quality 95 "$OUT/page_ids.jpg"
+
 identify "$OUT"/page_*.jpg

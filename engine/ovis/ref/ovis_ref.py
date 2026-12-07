@@ -283,7 +283,7 @@ def cmd_bench(args):
         summary["prefill_tok_per_s"] = rows[0]["prompt_tokens"] / summary["prefill_s"]["min"]
         # Stock mlx_vlm.generate on the same input, for comparison with the manual loop.
         stock = []
-        for _ in range(args.runs):
+        for _ in range(0 if args.skip_stock else args.runs):
             mx.reset_peak_memory()
             t0 = time.perf_counter()
             r = generate(model, processor, prompt_text, image=[path], max_tokens=args.max_tokens,
@@ -292,14 +292,15 @@ def cmd_bench(args):
                           "generation_tps": r.generation_tps,
                           "generation_tokens": r.generation_tokens,
                           "peak_memory_gb": r.peak_memory})
-        summary["stock_generate"] = {
-            "wall_s_min": min(s["wall_s"] for s in stock),
-            "wall_s_max": max(s["wall_s"] for s in stock),
-            "generation_tps_max": max(s["generation_tps"] for s in stock),
-            "prompt_tps_max": max(s["prompt_tps"] for s in stock),
-            "generation_tokens": stock[0]["generation_tokens"],
-            "peak_memory_gb": max(s["peak_memory_gb"] for s in stock),
-        }
+        if stock:
+            summary["stock_generate"] = {
+                "wall_s_min": min(s["wall_s"] for s in stock),
+                "wall_s_max": max(s["wall_s"] for s in stock),
+                "generation_tps_max": max(s["generation_tps"] for s in stock),
+                "prompt_tps_max": max(s["prompt_tps"] for s in stock),
+                "generation_tokens": stock[0]["generation_tokens"],
+                "peak_memory_gb": max(s["peak_memory_gb"] for s in stock),
+            }
         res["pages"][name] = summary
         print(name, json.dumps(summary), flush=True)
     with open(args.out, "w") as f:
@@ -550,6 +551,8 @@ def main():
             p.add_argument("--runs", type=int, default=5)
             p.add_argument("--batch", type=int, default=0)
             p.add_argument("--skip-single", action="store_true")
+            p.add_argument("--skip-stock", action="store_true",
+                           help="skip the stock mlx_vlm.generate runs (manual per-phase loop only)")
             p.add_argument("--ref", help="refdump/bf16 dir to compare batch texts against")
     args = ap.parse_args()
     {"dump": cmd_dump, "bench": cmd_bench, "asterisks": cmd_asterisks,

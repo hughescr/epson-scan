@@ -9,17 +9,24 @@
 //! adapted from erisinky (GPL-3.0-or-later, https://github.com/Eriskii/erisinky).
 
 pub mod config;
+pub mod pipeline;
 pub mod preprocess;
 pub mod prompt;
 pub mod refdump;
+pub mod score;
 pub mod sys;
+pub mod text;
+pub mod tokenizer;
 pub mod vision;
 pub mod weights;
 
 use std::path::{Path, PathBuf};
 
-/// Metal source for all kernels, compiled once at startup.
-pub const KERNELS: &str = include_str!("kernels/vision.metal");
+pub use pipeline::{Engine, Error, PageText, ReadOptions, Timings, read_pages};
+
+/// Metal source for all kernels, compiled once at startup (text.metal uses
+/// helpers defined in vision.metal).
+pub const KERNELS: &str = concat!(include_str!("kernels/vision.metal"), "\n", include_str!("kernels/text.metal"));
 
 /// Default model directory (LM Studio store, read-only).
 pub fn default_model_dir() -> PathBuf {
@@ -37,6 +44,7 @@ pub struct Model {
     pub gpu: sys::Gpu,
     pub cfg: config::Config,
     pub vision: vision::Vision,
+    pub text: text::Text,
     // Declared last so it drops after everything holding offsets into it.
     pub weights: weights::Weights,
 }
@@ -47,6 +55,7 @@ impl Model {
         let gpu = sys::Gpu::new(KERNELS)?;
         let weights = weights::Weights::open(&gpu, &dir.join("model.safetensors"))?;
         let vision = vision::Vision::new(&gpu, &weights, &cfg)?;
-        Ok(Model { gpu, cfg, vision, weights })
+        let text = text::Text::new(&gpu, &weights, &cfg)?;
+        Ok(Model { gpu, cfg, vision, text, weights })
     }
 }

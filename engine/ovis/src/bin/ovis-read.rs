@@ -1,0 +1,183 @@
+//! Reads page images to text with the engine and prints per-phase timings.
+//!
+//! Usage: ovis-read [--pages N] [--runs R] [--warmup W] [--batch B] [--rows R]
+//!                  [--max-pixels P] [--max-tokens T] [--raw] [--out DIR]
+//!                  [--ref REFDUMP_DIR] [--truth] [--vision-f32] IMAGE...
+//!
+//! `--vision-f32` runs the vision encoder at reference precision (about 3x
+//! slower) instead of the default f16-operand path.
+//!
+//! Pages cycle through the given images until there are N (default: one
+//! per image). The first W runs (default 1) are warm-up; timings are the
+//! minimum over the R measured runs (default 1). Repeats of the same image must produce the
+//! same text whatever their position in the job (checked and reported).
+//! `--ref` compares each image's raw text with `<dir>/<image_ext>/text.md`
+//! (an mlx-vlm reference dump). `--truth` scores each image's text against
+//! the ground truth `<image stem>.txt` next to the image (word errors).
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use ovis_engine::{Engine, ReadOptions, Timings};
+
+const USAGE: &str = "usage: ovis-read [--pages N] [--runs R] [--warmup W] [--batch B] [--rows R] [--max-pixels P] [--max-tokens T] [--raw] [--out DIR] [--ref DIR] [--truth] [--vision-f32] IMAGE...";
+
+struct Args {
+    pages: Option<usize>,
+    runs: usize,
+    warmup: usize,
+    opts: ReadOptions,
+    out: Option<String>,
+    refdir: Option<String>,
+    truth: bool,
+    vision_f32: bool,
+    images: Vec<String>,
+}
+
+fn num(v: Option<String>) -> Result<usize, String> {
+    v.ok_or(USAGE)?.parse().map_err(|e| format!("{e}"))
+}
+
+fn parse() -> Result<Args, String> {
+    let mut a =
+        Args { pages: None, runs: 1, warmup: 1, opts: ReadOptions::default(), out: None, refdir: None, truth: false, vision_f32: false, images: vec![] };
+    let mut it = std::env::args().skip(1);
+    while let Some(s) = it.next() {
+        match s.as_str() {
+            "--pages" => a.pages = Some(num(it.next())?),
+            "--runs" => a.runs = num(it.next())?.max(1),
+            "--warmup" => a.warmup = num(it.next())?,
+            "--batch" => a.opts.batch = num(it.next())?,
+            "--rows" => a.opts.decode_rows = num(it.next())?,
+            "--max-pixels" => a.opts.max_pixels = num(it.next())?,
+            "--max-tokens" => a.opts.max_tokens = num(it.next())?,
+            "--raw" => a.opts.postprocess = false,
+            "--out" => a.out = Some(it.next().ok_or(USAGE)?),
+            "--ref" => a.refdir = Some(it.next().ok_or(USAGE)?),
+            "--truth" => a.truth = true,
+            "--vision-f32" => a.vision_f32 = true,
+            "-h" | "--help" => return Err(USAGE.into()),
+            _ => a.images.push(s),
+        }
+    }
+    if a.images.is_empty() {
+        return Err(USAGE.into());
+    }
+    Ok(a)
+}
+
+fn stem(p: &str) -> String {
+    Path::new(p).file_name().map(|s| s.to_string_lossy().replace('.', "_")).unwrap_or_default()
+}
+
+fn main() -> Result<(), String> {
+    let args = parse()?;
+    let t = std::time::Instant::now();
+    let mut eng = Engine::load(&ovis_engine::default_model_dir()).map_err(|e| e.to_string())?;
+    if args.vision_f32 {
+        eng.model.vision.precision = ovis_engine::vision::Precision::F32;
+    }
+    let load_s = t.elapsed().as_secs_f64();
+    let files: Vec<Vec<u8>> = args.images.iter().map(|p| std::fs::read(p).map_err(|e| format!("{p}: {e}"))).collect::<Result<_, _>>()?;
+    let n = args.pages.unwrap_or(files.len());
+    let pages: Vec<&[u8]> = (0..n).map(|i| files[i % files.len()].as_slice()).collect();
+    println!(
+        "device {} | load {load_s:.3}s | {n} pages | max_pixels {} | batch {} | decode rows {} | max_tokens {}",
+        eng.model.gpu.device_name(),
+        args.opts.max_pixels,
+        args.opts.batch,
+        args.opts.decode_rows,
+        args.opts.max_tokens
+    );
+    let mut best: Option<Timings> = None;
+    let mut last = Vec::new();
+    for run in 0..args.warmup + args.runs {
+        let (res, tm) = eng.read_pages_timed(&pages, &args.opts);
+        if run >= args.warmup {
+            best = Some(match best {
+                None => tm,
+                Some(b) => Timings {
+                    cpu_prep: b.cpu_prep.min(tm.cpu_prep),
+                    prep_wait: b.prep_wait.min(tm.prep_wait),
+                    vision: b.vision.min(tm.vision),
+                    embed: b.embed.min(tm.embed),
+                    prefill: b.prefill.min(tm.prefill),
+                    decode_gpu: b.decode_gpu.min(tm.decode_gpu),
+                    decode_wall: b.decode_wall.min(tm.decode_wall),
+                    detok: b.detok.min(tm.detok),
+                    total: b.total.min(tm.total),
+                    ..b
+                },
+            });
+        }
+        last = res;
+    }
+    let b = best.expect("at least one run");
+    let per = |x: f64| x / n as f64;
+    println!("\n{:34} {:>10} {:>12}   (min over {} runs)", "phase", "job s", "s / page", args.runs);
+    for (name, v) in [
+        ("CPU decode+resize+patchify", b.cpu_prep),
+        ("  of which not overlapped", b.prep_wait),
+        ("vision encoder (GPU)", b.vision),
+        ("embedding (GPU)", b.embed),
+        ("text prefill (GPU)", b.prefill),
+        ("decode (GPU)", b.decode_gpu),
+        ("decode (wall)", b.decode_wall),
+        ("detokenise + clean-up (CPU)", b.detok),
+        ("total (wall)", b.total),
+    ] {
+        println!("{name:34} {v:10.3} {:12.4}", per(v));
+    }
+    println!(
+        "output tokens {} | decode steps {} | {:.0} tok/s aggregate decode",
+        b.out_tokens,
+        b.decode_steps,
+        b.out_tokens.saturating_sub(n) as f64 / b.decode_wall.max(1e-9)
+    );
+    // Per-image results and cross-position determinism.
+    let mut first_text: HashMap<usize, String> = HashMap::new();
+    let mut mismatches = 0;
+    for (i, r) in last.iter().enumerate() {
+        let img = i % files.len();
+        match r {
+            Ok(p) => {
+                if let Some(t0) = first_text.get(&img) {
+                    if *t0 != p.text {
+                        mismatches += 1;
+                        println!("page {i} ({}): text differs from the same image at an earlier position", args.images[img]);
+                    }
+                    continue;
+                }
+                first_text.insert(img, p.text.clone());
+                let mut line = format!("{:28} {} tokens, stopped {}, {} chars", stem(&args.images[img]), p.tokens.len(), p.stopped, p.text.chars().count());
+                if let Some(dir) = &args.refdir {
+                    let rp = Path::new(dir).join(stem(&args.images[img])).join("text.md");
+                    match std::fs::read_to_string(&rp) {
+                        Ok(want) => line += &format!(", raw identical to reference: {}", want == p.raw),
+                        Err(_) => line += ", (no reference)",
+                    }
+                }
+                if args.truth {
+                    let tp = Path::new(&args.images[img]).with_extension("txt");
+                    match std::fs::read_to_string(&tp) {
+                        Ok(truth) => {
+                            let e = ovis_engine::score::word_errors(&truth, &p.text);
+                            line += &format!(", word errors {}/{} ({:.2}%)", e.errors(), e.ref_words, 100.0 * e.rate());
+                        }
+                        Err(_) => line += ", (no ground truth)",
+                    }
+                }
+                println!("{line}");
+                if let Some(dir) = &args.out {
+                    let path = Path::new(dir).join(format!("{}.md", stem(&args.images[img])));
+                    std::fs::write(&path, &p.text).map_err(|e| format!("{}: {e}", path.display()))?;
+                }
+            }
+            Err(e) => println!("page {i} ({}): error {e}", args.images[img]),
+        }
+    }
+    if n > files.len() {
+        println!("repeated pages identical to their first occurrence: {}", if mismatches == 0 { "yes" } else { "NO" });
+    }
+    Ok(())
+}

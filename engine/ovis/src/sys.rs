@@ -165,6 +165,11 @@ impl Gpu {
     }
 }
 
+/// Length of a buffer in bytes.
+pub fn len(buf: &Buf) -> usize {
+    buf.length()
+}
+
 /// Copies `data` into `buf` at element offset `off`.
 pub fn write<T: Pod>(buf: &Buf, off: usize, data: &[T]) {
     let n = std::mem::size_of_val(data);

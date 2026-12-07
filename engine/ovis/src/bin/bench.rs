@@ -14,22 +14,25 @@ struct Args {
     pages: usize,
     runs: usize,
     profile: bool,
+    profile_text: bool,
     precision: Precision,
     mlx: Option<String>,
     dump_vision: Option<String>,
     images: Vec<String>,
 }
 
-const USAGE: &str = "usage: bench [--pages N] [--runs R] [--profile] [--precision f32|mixed] [--mlx bench_mlx.json] [--dump-vision DIR] IMAGE...";
+const USAGE: &str =
+    "usage: bench [--pages N] [--runs R] [--profile] [--profile-text] [--precision f32|mixed] [--mlx bench_mlx.json] [--dump-vision DIR] IMAGE...";
 
 fn parse() -> Result<Args, String> {
-    let mut a = Args { pages: 1, runs: 5, profile: false, precision: Precision::Mixed, mlx: None, dump_vision: None, images: vec![] };
+    let mut a = Args { pages: 1, runs: 5, profile: false, profile_text: false, precision: Precision::Mixed, mlx: None, dump_vision: None, images: vec![] };
     let mut it = std::env::args().skip(1);
     while let Some(s) = it.next() {
         match s.as_str() {
             "--pages" => a.pages = it.next().ok_or(USAGE)?.parse().map_err(|e| format!("{e}"))?,
             "--runs" => a.runs = it.next().ok_or(USAGE)?.parse().map_err(|e| format!("{e}"))?,
             "--profile" => a.profile = true,
+            "--profile-text" => a.profile_text = true,
             "--precision" => {
                 a.precision = match it.next().as_deref() {
                     Some("f32") => Precision::F32,
@@ -160,6 +163,74 @@ fn main() -> Result<(), String> {
         let total: f64 = prof.iter().map(|(_, s)| s).sum();
         for (name, s) in prof {
             println!("  {name:16} {s:9.4}  {:5.1}%", 100.0 * s / total);
+        }
+    }
+    if args.profile_text {
+        profile_text(&mut m, &vb, &ids, grid, args.runs)?;
+    }
+    Ok(())
+}
+
+/// Text prefill per-op profile (layers 0 and 3) on the encoded pages, then
+/// decode step time per batch size. Min over `runs`.
+fn profile_text(m: &mut Model, vb: &ovis_engine::vision::VisionBatch, ids: &[i32], grid: Grid, runs: usize) -> Result<(), String> {
+    use ovis_engine::text::{RowInit, Slots};
+    let (pos, _) = prompt::mrope_positions(grid.height / 2, grid.width / 2);
+    let l = ids.len();
+    let pb = m.text.prefill_buf(&m.gpu, vb.pages, &pos.concat());
+    let rows_max = 16;
+    let slots = Slots::new(&m.gpu, rows_max.max(vb.pages), l + 1024);
+    let mut whole = f64::INFINITY;
+    for _ in 0..runs {
+        m.vision.embed_to(&m.gpu, &m.weights, vb, ids, prompt::PREFIX.len(), &pb.h)?;
+        let slot_ids: Vec<usize> = (0..vb.pages).collect();
+        let (_, s) = m.text.prefill(&m.gpu, &m.weights, &pb, &slots, &slot_ids, None)?;
+        whole = whole.min(s);
+    }
+    println!("\ntext prefill, {} page(s) x {l} rows: {whole:.4} s GPU ({:.4} s/page), min of {runs}", vb.pages, whole / vb.pages as f64);
+    for li in [0usize, 3] {
+        let mut prof = m.text.profile_prefill_layer(&m.gpu, &m.weights, &pb, &slots, li)?;
+        for _ in 1..runs {
+            for (slot, (_, s)) in prof.iter_mut().zip(m.text.profile_prefill_layer(&m.gpu, &m.weights, &pb, &slots, li)?) {
+                slot.1 = slot.1.min(s);
+            }
+        }
+        println!("prefill layer {li} ops (GPU s, min of {runs}):");
+        for (name, s) in prof {
+            println!("  {name:22} {s:9.5}");
+        }
+    }
+    let db = m.text.decode_buf(&m.gpu, rows_max, slots.cap);
+    println!("decode step (GPU s, min of {runs}), context {l}; separate vs paired products, interleaved runs:");
+    for b in [1usize, 2, 4, 8, 16] {
+        let rows: Vec<RowInit> = (0..b).map(|s| RowInit { slot: s, first: 0, len: l, pos: 300, max_tokens: 2 }).collect();
+        let mut best = [f64::INFINITY; 2];
+        for _ in 0..runs {
+            for (fused, slot) in best.iter_mut().enumerate() {
+                m.text.fused_decode = fused == 1;
+                *slot = slot.min(m.text.profile_decode_step(&m.gpu, &m.weights, &slots, &db, &rows)?);
+            }
+        }
+        println!(
+            "  B={b:2}  separate {:.5} s/step | paired {:.5} s/step  {:.5} s/row-token  {:.0} tok/s",
+            best[0],
+            best[1],
+            best[1] / b as f64,
+            b as f64 / best[1]
+        );
+    }
+    m.text.fused_decode = true;
+    for b in [1usize, 8] {
+        let rows: Vec<RowInit> = (0..b).map(|s| RowInit { slot: s, first: 0, len: l, pos: 300, max_tokens: 2 }).collect();
+        let mut prof = m.text.profile_decode_ops(&m.gpu, &m.weights, &slots, &db, &rows, 20)?;
+        for _ in 1..runs {
+            for (slot, (_, s)) in prof.iter_mut().zip(m.text.profile_decode_ops(&m.gpu, &m.weights, &slots, &db, &rows, 20)?) {
+                slot.1 = slot.1.min(s);
+            }
+        }
+        println!("decode ops, B={b} (GPU ms per op, 20 back-to-back reps, min of {runs}):");
+        for (name, s) in prof {
+            println!("  {name:22} {:8.4}", s * 1e3);
         }
     }
     Ok(())
