@@ -916,6 +916,59 @@ version):
 These grants attach to the program's code signature, so a binary that is
 rebuilt unsigned or with a different identity may be asked again.
 
+## Synthetic OCR test set: `tools/synth`
+
+`tools/synth` is a separate Rust crate (its own `Cargo.toml` and `target/`; the
+`scand` crate does not depend on it). It renders 19 clean test pages with exact
+ground-truth text and degrades each one with seeded, individually applied
+stages that model scanner, paper, ink, marking and encoding defects. The same
+seed gives byte-identical output.
+
+```sh
+cd tools/synth
+cargo build --release
+./target/release/synth pages       # clean pages -> out/clean (needs zsh and ImageMagick `magick`)
+./target/release/synth generate    # 2242 variants -> out/ (about 1.2 GB, about 30 s on 6 cores)
+./target/release/synth stages      # every stage with its parameter range per severity
+```
+
+`out/` is git-ignored; nothing it contains is committed. `synth generate`
+takes `--pages`, `--stages`, `--severities mild,typical,harsh`,
+`--families clean,single,mix`, `--seed` and `--jobs`.
+
+Clean pages come from `pages/render.zsh`. Each page has `<page>.png`,
+`<page>.txt` (one truth line per text line) and `<page>.boxes.tsv` (one pixel
+box per truth line). `synth check-pages` reports ink that lies outside the
+boxes; the only such ink is ruled lines and frames.
+
+Each page yields 118 variants: one clean copy, 108 single-defect variants (36
+stages at 3 severities, for attributing an error to one defect) and 9 mixes
+(7 named recipes of mild and typical stages plus 2 seeded random ones).
+Variant ids are `<page>__clean`, `<page>__<stage>-<severity>` and
+`<page>__mix<N>-<recipe>`. Files are `out/variants/<page>/<id>.{jpg,png,json}`
+(1-bit output is PNG); `out/index.json` lists them all.
+
+Each `<id>.json` manifest records the clean page, the variant seed, the ordered
+stages with every parameter and its own seed, the output encoding, the
+transformed line boxes, and these truth fields:
+
+- `damaged_lines`: lines whose text a stage destroyed or covered (stain on
+  text, staple or torn corner, crop). `scoring_exclude_lines` lists the same
+  line numbers.
+- `overlapped_lines`: lines that a mark crosses while the text stays readable.
+- `inserted_text`: words that a stage added (rubber stamp wording).
+
+`synth replay MANIFEST --to FILE` rebuilds the image from the manifest and the
+clean page alone. `synth score --set out --readings DIR` compares
+`DIR/<variant>.txt` readings with the truth, leaves out damaged lines, strips
+inserted words, and prints word and character errors, digit-string and
+masked-number (`*` run) mismatches per variant and per stage and severity.
+
+Stages run in a fixed physical order (ink, marks, paper, geometry, sensor,
+encoding) whatever order a recipe lists them in. Run `cargo test`,
+`cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` inside
+`tools/synth` to check the crate.
+
 ## Development gate
 
 All five must pass before a change is done:
