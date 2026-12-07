@@ -532,3 +532,144 @@ fn job_params_come_from_the_para_request() {
     let raw = JobParams::from_para(&ParaParams::us_legal(300, ImageFormat::Raw));
     assert_eq!(raw.jpeg_quality, None);
 }
+
+// ---- opening a job an earlier run left behind (start-up recovery) -----------------------------
+
+#[test]
+fn a_job_directory_can_be_opened_again_with_its_manifest_and_sides() {
+    let scratch = Scratch::new("spool-open");
+    let mut spool = new_spool(&scratch);
+    write_side(&mut spool, Side::A, &jpeg(40), 7);
+    write_side(&mut spool, Side::B, &jpeg(10), 7);
+    spool
+        .set_phase(Phase::Failed, Some("stalled".to_owned()))
+        .unwrap();
+    let before = spool.manifest().clone();
+    drop(spool);
+
+    let reopened = Spool::open(&job_dir(&scratch)).unwrap();
+    assert_eq!(reopened.manifest(), &before);
+    assert_eq!(reopened.dir(), job_dir(&scratch));
+    let sides: Vec<_> = reopened.completed().collect();
+    assert_eq!(sides.len(), 2);
+    assert_eq!(reopened.read_side(sides[0]).unwrap(), jpeg(40));
+    // It is a spool like any other: it can be finished and removed.
+    reopened.remove().unwrap();
+    assert!(!job_dir(&scratch).exists());
+}
+
+#[test]
+fn a_job_directory_in_use_cannot_be_opened_until_its_spool_is_dropped() {
+    let scratch = Scratch::new("spool-lock");
+    let spool = new_spool(&scratch);
+    let err = Spool::open(&job_dir(&scratch)).err().expect("locked");
+    assert!(
+        matches!(&err, SpoolError::Locked(p) if *p == job_dir(&scratch)),
+        "{err}"
+    );
+    // A second open is locked out too, and neither touched the manifest.
+    let again = Spool::open(&job_dir(&scratch)).err().expect("still locked");
+    assert!(matches!(again, SpoolError::Locked(_)));
+    drop(spool);
+    let first = Spool::open(&job_dir(&scratch)).unwrap();
+    // While this one is open, others are locked out.
+    assert!(matches!(
+        Spool::open(&job_dir(&scratch)).err().expect("locked"),
+        SpoolError::Locked(_)
+    ));
+    drop(first);
+    assert!(Spool::open(&job_dir(&scratch)).is_ok());
+}
+
+#[test]
+fn a_missing_or_unreadable_manifest_is_a_manifest_error_and_changes_nothing() {
+    let scratch = Scratch::new("spool-open-bad");
+    let dir = scratch.path("spool").join("job-x");
+    fs::create_dir_all(&dir).unwrap();
+    assert!(matches!(
+        Spool::open(&dir).err().expect("no manifest"),
+        SpoolError::Manifest(_) | SpoolError::Io { .. }
+    ));
+    for text in ["", "{", "[1,2]", "{\"version\":1}", "{\"version\":2}"] {
+        fs::write(dir.join(MANIFEST_NAME), text).unwrap();
+        assert!(
+            matches!(
+                Spool::open(&dir).err().expect("bad manifest"),
+                SpoolError::Manifest(_)
+            ),
+            "{text:?}"
+        );
+        assert_eq!(fs::read_to_string(dir.join(MANIFEST_NAME)).unwrap(), text);
+    }
+    assert!(Spool::open(&scratch.path("nope")).is_err());
+}
+
+#[test]
+fn opening_deletes_a_leftover_part_file_and_keeps_the_side_incomplete() {
+    let scratch = Scratch::new("spool-open-part");
+    let mut spool = new_spool(&scratch);
+    write_side(&mut spool, Side::A, &jpeg(40), 10);
+    spool.side_started(Side::B, start()).unwrap();
+    spool.data(Side::B, &jpeg(40)[..20]).unwrap();
+    spool.abort_open_sides();
+    drop(spool);
+    // As a crash leaves it: the part file is still there.
+    fs::write(
+        job_dir(&scratch).join("side-0002.jpg.part"),
+        [0xFF, 0xD8, 1, 2],
+    )
+    .unwrap();
+    let reopened = Spool::open(&job_dir(&scratch)).unwrap();
+    assert_eq!(reopened.completed().count(), 1);
+    assert!(!job_dir(&scratch).join("side-0002.jpg.part").exists());
+    assert!(!reopened.manifest().sides[1].complete);
+}
+
+#[test]
+fn opening_promotes_a_whole_side_the_manifest_did_not_record() {
+    let scratch = Scratch::new("spool-open-promote");
+    let mut spool = new_spool(&scratch);
+    write_side(&mut spool, Side::A, &jpeg(40), 10);
+    write_side(&mut spool, Side::B, &jpeg(30), 10);
+    let mut manifest = spool.manifest().clone();
+    drop(spool);
+    // The crash came between the rename and the manifest write.
+    manifest.sides[1].complete = false;
+    manifest.sides[1].bytes = 5;
+    fs::write(job_dir(&scratch).join(MANIFEST_NAME), manifest.to_json()).unwrap();
+
+    let reopened = Spool::open(&job_dir(&scratch)).unwrap();
+    assert_eq!(reopened.completed().count(), 2);
+    assert_eq!(reopened.manifest().sides[1].bytes, jpeg(30).len() as u64);
+    // And it was written down.
+    assert!(read_manifest(&scratch).sides[1].complete);
+}
+
+#[test]
+fn opening_does_not_promote_a_truncated_file_under_a_final_name() {
+    let scratch = Scratch::new("spool-open-truncated");
+    let mut spool = new_spool(&scratch);
+    write_side(&mut spool, Side::A, &jpeg(40), 10);
+    let mut manifest = spool.manifest().clone();
+    drop(spool);
+    manifest.sides[0].complete = false;
+    fs::write(job_dir(&scratch).join(MANIFEST_NAME), manifest.to_json()).unwrap();
+    // The file under the final name is cut off (no end marker).
+    fs::write(
+        job_dir(&scratch).join("side-0001.jpg"),
+        [0xFF, 0xD8, 1, 2, 3],
+    )
+    .unwrap();
+    let reopened = Spool::open(&job_dir(&scratch)).unwrap();
+    assert_eq!(reopened.completed().count(), 0);
+}
+
+#[test]
+fn a_new_spool_is_locked_from_the_start() {
+    let scratch = Scratch::new("spool-lock-create");
+    let spool = new_spool(&scratch);
+    assert!(matches!(
+        Spool::open(spool.dir()).err().expect("locked"),
+        SpoolError::Locked(_)
+    ));
+}

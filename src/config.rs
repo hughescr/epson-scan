@@ -1,0 +1,732 @@
+//! The daemon's configuration: defaults, then the file
+//! (`~/Library/Application Support/scand/config.json`), then the flags.
+//!
+//! The file is one JSON object. It holds the options of `scand scan` (the
+//! readers, the tiebreak tiers and context level, the output directory, the
+//! resolution, ...) and the daemon's own (settle delay, notifications, the
+//! scanner's name). A key this version does not know is an error, so a typo
+//! never silently does nothing. There are no secrets in it: it names models
+//! and directories, and `scand daemon --print-config` prints it whole.
+//!
+//! | key | meaning | default |
+//! |---|---|---|
+//! | `readers` | `--reader` specs | none |
+//! | `tiebreaks` | `--tiebreak` specs | none |
+//! | `tiebreak_context` | `document`, `paragraph` or `none` | `document` |
+//! | `out_dir` | where PDFs go | `~/Desktop` |
+//! | `spool_dir` | job spools | `~/Library/Application Support/scand/spool` |
+//! | `dpi` | 200, 300 or 600 | 300 |
+//! | `settle_seconds` | wait after paper is seen, before scanning | 5 |
+//! | `notify` | macOS notifications | false |
+//! | `workers`, `reader_timeout_seconds`, `allow_remote_readers` | as the flags | 8, 120, false |
+//! | `blank_check`, `blank_threshold`, `on_failure`, `keep_spool`, `strict` | as the flags | `ocr`, 0.0001, `publish-partial`, false, false |
+//! | `host` | bypass Bonjour: the scanner's address | none |
+//! | `escl_port`, `esci2_port` | the ports used with `host` | 443, 1865 |
+//! | `scanner_name` | the Bonjour instance name must contain this | `ES-C320W` |
+//! | `pin_file` | where the eSCL certificate pin is kept | `~/Library/Application Support/scand/escl-pin.json` |
+//! | `shutdown_wait_seconds` | how long a stop waits for a running job | 600 |
+
+use std::ffi::OsString;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::blank::{MAX_DARK_FRACTION, MAX_THRESHOLD};
+use crate::daemon::Timing;
+use crate::daemon::jobs::JobSettings;
+use crate::discover::{DEFAULT_ESCI2_PORT, DEFAULT_ESCL_PORT};
+use crate::escl::Target;
+use crate::escl::https::request_bytes;
+use crate::pipeline::DEFAULT_WORKERS;
+use crate::pipeline::cli::parse_tiebreaks;
+use crate::reader::{
+    DEFAULT_TIMEOUT, MAX_TIMEOUT_SECS, MIN_TIMEOUT_SECS, Reader, ReaderSpec, SpecOptions, distinct,
+    parse_spec,
+};
+use crate::scan::acquire::ADF_DPIS;
+use crate::scan::cli::DEFAULT_DPI;
+use crate::scan::job::{BlankCheck, OnFailure};
+use crate::tiebreak::Context;
+
+/// The config file, below the home directory.
+pub const CONFIG_RELATIVE: &str = "Library/Application Support/scand/config.json";
+
+/// Where PDFs go by default, below the home directory.
+const DEFAULT_OUT_DIR: &str = "Desktop";
+/// Where job spools go by default, below the home directory.
+const DEFAULT_SPOOL_DIR: &str = "Library/Application Support/scand/spool";
+/// Where the certificate pin is kept by default, below the home directory.
+const DEFAULT_PIN: &str = "Library/Application Support/scand/escl-pin.json";
+/// The settle delay when none is configured (`DESIGN.md` "Trigger": the
+/// design gives no number, so this is the brief's 5 s).
+const DEFAULT_SETTLE_SECONDS: f64 = 5.0;
+/// The longest settle delay accepted.
+const MAX_SETTLE_SECONDS: f64 = 3600.0;
+/// The Bonjour instance name of the ES-C320W contains this.
+const DEFAULT_SCANNER_NAME: &str = "ES-C320W";
+/// How long a stop waits for a running job, in seconds.
+const DEFAULT_SHUTDOWN_SECONDS: u64 = 600;
+/// The longest stop wait accepted.
+const MAX_SHUTDOWN_SECONDS: u64 = 86_400;
+
+/// Why a configuration is refused.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ConfigError {
+    /// The file could not be read.
+    Read {
+        path: PathBuf,
+        kind: std::io::ErrorKind,
+    },
+    /// The file is not JSON.
+    Json(String),
+    /// The JSON is not an object.
+    NotObject,
+    /// A key this version does not know.
+    UnknownKey(String),
+    /// A value of the wrong type or out of range.
+    Value { key: String, why: String },
+    /// A flag problem.
+    Flag(String),
+    /// There is no home directory for a default.
+    NoHome,
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Read { path, kind } => write!(f, "{}: cannot read ({kind})", path.display()),
+            Self::Json(why) => write!(f, "the config file is not valid JSON: {why}"),
+            Self::NotObject => f.write_str("the config file must hold one JSON object"),
+            Self::UnknownKey(key) => write!(f, "unknown config key {key:?}"),
+            Self::Value { key, why } => write!(f, "config key {key:?}: {why}"),
+            Self::Flag(why) => f.write_str(why),
+            Self::NoHome => f.write_str("there is no home directory (HOME is not set)"),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// Settings as given, each possibly absent: one layer of the configuration.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Raw {
+    pub readers: Option<Vec<String>>,
+    pub tiebreaks: Option<Vec<String>>,
+    pub tiebreak_context: Option<String>,
+    pub out_dir: Option<PathBuf>,
+    pub spool_dir: Option<PathBuf>,
+    pub dpi: Option<u32>,
+    pub settle_seconds: Option<f64>,
+    pub notify: Option<bool>,
+    pub workers: Option<usize>,
+    pub reader_timeout_seconds: Option<u64>,
+    pub allow_remote_readers: Option<bool>,
+    pub blank_check: Option<String>,
+    pub blank_threshold: Option<f64>,
+    pub on_failure: Option<String>,
+    pub keep_spool: Option<bool>,
+    pub strict: Option<bool>,
+    pub host: Option<String>,
+    pub escl_port: Option<u16>,
+    pub esci2_port: Option<u16>,
+    pub scanner_name: Option<String>,
+    pub pin_file: Option<PathBuf>,
+    pub shutdown_wait_seconds: Option<u64>,
+}
+
+/// Every key the file knows, in the order the printed form lists them.
+const KNOWN_KEYS: [&str; 22] = [
+    "readers",
+    "tiebreaks",
+    "tiebreak_context",
+    "out_dir",
+    "spool_dir",
+    "dpi",
+    "settle_seconds",
+    "notify",
+    "workers",
+    "reader_timeout_seconds",
+    "allow_remote_readers",
+    "blank_check",
+    "blank_threshold",
+    "on_failure",
+    "keep_spool",
+    "strict",
+    "host",
+    "escl_port",
+    "esci2_port",
+    "scanner_name",
+    "pin_file",
+    "shutdown_wait_seconds",
+];
+
+fn bad(key: &str, why: impl Into<String>) -> ConfigError {
+    ConfigError::Value {
+        key: key.to_owned(),
+        why: why.into(),
+    }
+}
+
+fn as_strings(key: &str, v: &Value) -> Result<Vec<String>, ConfigError> {
+    let items = v
+        .as_array()
+        .ok_or_else(|| bad(key, "must be a list of strings"))?;
+    items
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| bad(key, "must be a list of strings"))
+        })
+        .collect()
+}
+
+fn as_string(key: &str, v: &Value) -> Result<String, ConfigError> {
+    v.as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| bad(key, "must be a string"))
+}
+
+fn as_bool(key: &str, v: &Value) -> Result<bool, ConfigError> {
+    v.as_bool().ok_or_else(|| bad(key, "must be true or false"))
+}
+
+fn as_uint(key: &str, v: &Value) -> Result<u64, ConfigError> {
+    v.as_u64().ok_or_else(|| bad(key, "must be a whole number"))
+}
+
+fn as_number(key: &str, v: &Value) -> Result<f64, ConfigError> {
+    v.as_f64().ok_or_else(|| bad(key, "must be a number"))
+}
+
+fn as_port(key: &str, v: &Value) -> Result<u16, ConfigError> {
+    u16::try_from(as_uint(key, v)?).map_err(|_| bad(key, "must be a port number from 1 to 65535"))
+}
+
+impl Raw {
+    /// Read the config file's text.
+    ///
+    /// # Errors
+    /// [`ConfigError`] for text that is not a JSON object, an unknown key, or
+    /// a value of the wrong type.
+    pub fn from_json(text: &str) -> Result<Self, ConfigError> {
+        let value: Value =
+            serde_json::from_str(text).map_err(|e| ConfigError::Json(e.to_string()))?;
+        let Value::Object(map) = value else {
+            return Err(ConfigError::NotObject);
+        };
+        if let Some(key) = map.keys().find(|k| !KNOWN_KEYS.contains(&k.as_str())) {
+            return Err(ConfigError::UnknownKey(key.clone()));
+        }
+        let mut raw = Self::default();
+        for (key, v) in &map {
+            let key = key.as_str();
+            match key {
+                "readers" => raw.readers = Some(as_strings(key, v)?),
+                "tiebreaks" => raw.tiebreaks = Some(as_strings(key, v)?),
+                "tiebreak_context" => raw.tiebreak_context = Some(as_string(key, v)?),
+                "out_dir" => raw.out_dir = Some(PathBuf::from(as_string(key, v)?)),
+                "spool_dir" => raw.spool_dir = Some(PathBuf::from(as_string(key, v)?)),
+                "dpi" => {
+                    raw.dpi = Some(
+                        u32::try_from(as_uint(key, v)?)
+                            .map_err(|_| bad(key, "is not a resolution"))?,
+                    );
+                }
+                "settle_seconds" => raw.settle_seconds = Some(as_number(key, v)?),
+                "notify" => raw.notify = Some(as_bool(key, v)?),
+                "workers" => {
+                    raw.workers = Some(
+                        usize::try_from(as_uint(key, v)?).map_err(|_| bad(key, "is too large"))?,
+                    );
+                }
+                "reader_timeout_seconds" => raw.reader_timeout_seconds = Some(as_uint(key, v)?),
+                "allow_remote_readers" => raw.allow_remote_readers = Some(as_bool(key, v)?),
+                "blank_check" => raw.blank_check = Some(as_string(key, v)?),
+                "blank_threshold" => raw.blank_threshold = Some(as_number(key, v)?),
+                "on_failure" => raw.on_failure = Some(as_string(key, v)?),
+                "keep_spool" => raw.keep_spool = Some(as_bool(key, v)?),
+                "strict" => raw.strict = Some(as_bool(key, v)?),
+                // The printed form writes "no host" as null.
+                "host" if v.is_null() => {}
+                "host" => raw.host = Some(as_string(key, v)?),
+                "escl_port" => raw.escl_port = Some(as_port(key, v)?),
+                "esci2_port" => raw.esci2_port = Some(as_port(key, v)?),
+                "scanner_name" => raw.scanner_name = Some(as_string(key, v)?),
+                "pin_file" => raw.pin_file = Some(PathBuf::from(as_string(key, v)?)),
+                "shutdown_wait_seconds" => raw.shutdown_wait_seconds = Some(as_uint(key, v)?),
+                _ => return Err(ConfigError::UnknownKey(key.to_owned())),
+            }
+        }
+        Ok(raw)
+    }
+
+    /// `self` with every setting `over` has replacing `self`'s.
+    #[must_use]
+    pub fn overlaid(self, over: Raw) -> Self {
+        Self {
+            readers: over.readers.or(self.readers),
+            tiebreaks: over.tiebreaks.or(self.tiebreaks),
+            tiebreak_context: over.tiebreak_context.or(self.tiebreak_context),
+            out_dir: over.out_dir.or(self.out_dir),
+            spool_dir: over.spool_dir.or(self.spool_dir),
+            dpi: over.dpi.or(self.dpi),
+            settle_seconds: over.settle_seconds.or(self.settle_seconds),
+            notify: over.notify.or(self.notify),
+            workers: over.workers.or(self.workers),
+            reader_timeout_seconds: over.reader_timeout_seconds.or(self.reader_timeout_seconds),
+            allow_remote_readers: over.allow_remote_readers.or(self.allow_remote_readers),
+            blank_check: over.blank_check.or(self.blank_check),
+            blank_threshold: over.blank_threshold.or(self.blank_threshold),
+            on_failure: over.on_failure.or(self.on_failure),
+            keep_spool: over.keep_spool.or(self.keep_spool),
+            strict: over.strict.or(self.strict),
+            host: over.host.or(self.host),
+            escl_port: over.escl_port.or(self.escl_port),
+            esci2_port: over.esci2_port.or(self.esci2_port),
+            scanner_name: over.scanner_name.or(self.scanner_name),
+            pin_file: over.pin_file.or(self.pin_file),
+            shutdown_wait_seconds: over.shutdown_wait_seconds.or(self.shutdown_wait_seconds),
+        }
+    }
+}
+
+/// What `scand daemon` was asked, besides settings.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DaemonArgs {
+    /// `--config FILE`: required to exist.
+    pub config: Option<PathBuf>,
+    pub print_config: bool,
+    pub observe_only: bool,
+    /// `--duration SECS`: stop by itself after this long.
+    pub duration: Option<Duration>,
+    /// The settings the flags gave.
+    pub flags: Raw,
+}
+
+/// Parse the arguments after `daemon`.
+///
+/// # Errors
+/// [`ConfigError::Flag`] naming the offending option.
+#[allow(clippy::too_many_lines)] // one flat table of options
+pub fn parse_flags(args: &[OsString]) -> Result<DaemonArgs, ConfigError> {
+    let flag = |why: String| ConfigError::Flag(why);
+    let mut out = DaemonArgs {
+        config: None,
+        print_config: false,
+        observe_only: false,
+        duration: None,
+        flags: Raw::default(),
+    };
+    let (mut notify, mut no_notify) = (false, false);
+    let mut readers: Vec<String> = Vec::new();
+    let mut tiebreaks: Vec<String> = Vec::new();
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        let Some(option) = arg.to_str() else {
+            return Err(flag("an argument is not valid UTF-8".to_owned()));
+        };
+        if !option.starts_with("--") {
+            return Err(flag(format!("unexpected argument {option:?}")));
+        }
+        // The text after an option.
+        let mut value = || -> Result<String, ConfigError> {
+            rest.next()
+                .ok_or_else(|| flag(format!("{option} needs a value")))?
+                .to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| flag(format!("{option}: the value is not valid UTF-8")))
+        };
+        let number = |text: &str| -> Result<f64, ConfigError> {
+            text.parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| flag(format!("{option} needs a number, got {text:?}")))
+        };
+        let whole = |text: &str| -> Result<u64, ConfigError> {
+            text.parse::<u64>()
+                .map_err(|_| flag(format!("{option} needs a whole number, got {text:?}")))
+        };
+        let f = &mut out.flags;
+        match option {
+            "--config" => once(&mut out.config, option, PathBuf::from(value()?))?,
+            "--print-config" => out.print_config = true,
+            "--observe-only" => out.observe_only = true,
+            "--duration" => {
+                let text = value()?;
+                let secs = whole(&text)?;
+                if secs == 0 {
+                    return Err(flag(format!("{option} needs at least 1 second")));
+                }
+                once(&mut out.duration, option, Duration::from_secs(secs))?;
+            }
+            "--host" => once(&mut f.host, option, value()?)?,
+            "--escl-port" => {
+                let port = u16::try_from(whole(&value()?)?)
+                    .map_err(|_| flag(format!("{option} is not a port number")))?;
+                once(&mut f.escl_port, option, port)?;
+            }
+            "--esci2-port" => {
+                let port = u16::try_from(whole(&value()?)?)
+                    .map_err(|_| flag(format!("{option} is not a port number")))?;
+                once(&mut f.esci2_port, option, port)?;
+            }
+            "--settle" => once(&mut f.settle_seconds, option, number(&value()?)?)?,
+            "--notify" => notify = true,
+            "--no-notify" => no_notify = true,
+            "--scanner-name" => once(&mut f.scanner_name, option, value()?)?,
+            "--pin-file" => once(&mut f.pin_file, option, PathBuf::from(value()?))?,
+            "--shutdown-wait" => once(&mut f.shutdown_wait_seconds, option, whole(&value()?)?)?,
+            "--dpi" => {
+                let dpi = u32::try_from(whole(&value()?)?)
+                    .map_err(|_| flag(format!("{option} is not a resolution")))?;
+                once(&mut f.dpi, option, dpi)?;
+            }
+            "--out-dir" => once(&mut f.out_dir, option, PathBuf::from(value()?))?,
+            "--spool-dir" => once(&mut f.spool_dir, option, PathBuf::from(value()?))?,
+            "--reader" => readers.push(value()?),
+            "--tiebreak" => tiebreaks.push(value()?),
+            "--tiebreak-context" => once(&mut f.tiebreak_context, option, value()?)?,
+            "--workers" => {
+                let n = usize::try_from(whole(&value()?)?)
+                    .map_err(|_| flag(format!("{option} is too large")))?;
+                once(&mut f.workers, option, n)?;
+            }
+            "--reader-timeout" => once(&mut f.reader_timeout_seconds, option, whole(&value()?)?)?,
+            "--allow-remote-readers" => f.allow_remote_readers = Some(true),
+            "--keep-spool" => f.keep_spool = Some(true),
+            "--on-failure" => once(&mut f.on_failure, option, value()?)?,
+            "--blank-check" => once(&mut f.blank_check, option, value()?)?,
+            "--blank-threshold" => once(&mut f.blank_threshold, option, number(&value()?)?)?,
+            "--strict" => f.strict = Some(true),
+            other => return Err(flag(format!("unknown option {other}"))),
+        }
+    }
+    if notify && no_notify {
+        return Err(flag(
+            "--notify and --no-notify cannot be used together".to_owned(),
+        ));
+    }
+    if notify {
+        out.flags.notify = Some(true);
+    } else if no_notify {
+        out.flags.notify = Some(false);
+    }
+    if !readers.is_empty() {
+        out.flags.readers = Some(readers);
+    }
+    if !tiebreaks.is_empty() {
+        out.flags.tiebreaks = Some(tiebreaks);
+    }
+    Ok(out)
+}
+
+/// Set a single-value option; a second occurrence is an error.
+fn once<T>(slot: &mut Option<T>, option: &str, value: T) -> Result<(), ConfigError> {
+    if slot.replace(value).is_some() {
+        return Err(ConfigError::Flag(format!("{option} was given twice")));
+    }
+    Ok(())
+}
+
+/// The readers, and the tiebreak tiers, of a configuration, built.
+type ReaderLists = (Vec<Box<dyn Reader>>, Vec<Box<dyn Reader>>);
+
+/// The effective configuration.
+// One field per setting, as in the file; the on/off settings are plain flags.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Config {
+    pub readers: Vec<String>,
+    pub tiebreaks: Vec<String>,
+    pub tiebreak_context: Context,
+    pub out_dir: PathBuf,
+    pub spool_dir: PathBuf,
+    pub dpi: u32,
+    pub settle: Duration,
+    pub notify: bool,
+    pub workers: usize,
+    pub reader_timeout: Duration,
+    pub allow_remote_readers: bool,
+    pub blank_check: BlankCheck,
+    pub blank_threshold: f64,
+    pub on_failure: OnFailure,
+    pub keep_spool: bool,
+    pub strict: bool,
+    pub host: Option<String>,
+    /// The eSCL status port with `host` (443).
+    pub escl_port: u16,
+    /// The ESC/I-2 port with `host` (1865).
+    pub esci2_port: u16,
+    pub scanner_name: String,
+    pub pin_file: PathBuf,
+    pub shutdown_wait: Duration,
+}
+
+impl Config {
+    /// Fill the defaults (below `home`) into `raw` and check every value.
+    ///
+    /// # Errors
+    /// [`ConfigError::Value`] naming the key; [`ConfigError::NoHome`] if a
+    /// default needs a home directory and `home` is `None`.
+    #[allow(clippy::too_many_lines)] // one check per key
+    pub fn resolve(raw: Raw, home: Option<&Path>) -> Result<Self, ConfigError> {
+        let below_home = |relative: &str| -> Result<PathBuf, ConfigError> {
+            home.map(|h| h.join(relative)).ok_or(ConfigError::NoHome)
+        };
+        let absolute = |key: &str, given: Option<PathBuf>, default: &str| match given {
+            Some(path) if path.is_absolute() => Ok(path),
+            Some(_) => Err(bad(key, "must be an absolute path")),
+            None => below_home(default),
+        };
+        let out_dir = absolute("out_dir", raw.out_dir, DEFAULT_OUT_DIR)?;
+        let spool_dir = absolute("spool_dir", raw.spool_dir, DEFAULT_SPOOL_DIR)?;
+        let pin_file = absolute("pin_file", raw.pin_file, DEFAULT_PIN)?;
+
+        let dpi = raw.dpi.unwrap_or(DEFAULT_DPI);
+        if !ADF_DPIS.contains(&dpi) {
+            return Err(bad("dpi", "must be 200, 300 or 600"));
+        }
+        let settle_seconds = raw.settle_seconds.unwrap_or(DEFAULT_SETTLE_SECONDS);
+        if !(settle_seconds.is_finite()
+            && settle_seconds > 0.0
+            && settle_seconds <= MAX_SETTLE_SECONDS)
+        {
+            return Err(bad(
+                "settle_seconds",
+                format!("must be more than 0 and at most {MAX_SETTLE_SECONDS}"),
+            ));
+        }
+        let workers = raw.workers.unwrap_or(DEFAULT_WORKERS);
+        if workers == 0 {
+            return Err(bad("workers", "must be at least 1"));
+        }
+        let timeout_seconds = raw
+            .reader_timeout_seconds
+            .unwrap_or(DEFAULT_TIMEOUT.as_secs());
+        if !(MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(&timeout_seconds) {
+            return Err(bad(
+                "reader_timeout_seconds",
+                format!("must be from {MIN_TIMEOUT_SECS} to {MAX_TIMEOUT_SECS}"),
+            ));
+        }
+        let blank_check = match raw.blank_check.as_deref() {
+            None | Some("ocr") => BlankCheck::Ocr,
+            Some("pixels") => BlankCheck::Pixels,
+            Some(_) => return Err(bad("blank_check", "must be \"ocr\" or \"pixels\"")),
+        };
+        let blank_threshold = raw.blank_threshold.unwrap_or(MAX_DARK_FRACTION);
+        if !(blank_threshold.is_finite() && (0.0..=MAX_THRESHOLD).contains(&blank_threshold)) {
+            return Err(bad(
+                "blank_threshold",
+                format!("must be a fraction from 0 to {MAX_THRESHOLD}"),
+            ));
+        }
+        let on_failure = match raw.on_failure.as_deref() {
+            None | Some("publish-partial") => OnFailure::PublishPartial,
+            Some("keep-spool") => OnFailure::KeepSpool,
+            Some(_) => {
+                return Err(bad(
+                    "on_failure",
+                    "must be \"publish-partial\" or \"keep-spool\"",
+                ));
+            }
+        };
+        let tiebreak_context = match raw.tiebreak_context.as_deref() {
+            None => Context::default(),
+            Some(text) => text
+                .parse()
+                .map_err(|e: String| bad("tiebreak_context", e))?,
+        };
+        let host = match raw.host {
+            None => None,
+            Some(host) => {
+                let target = Target {
+                    host: host.clone(),
+                    port: 1,
+                };
+                if request_bytes(&target).is_none() {
+                    return Err(bad("host", "must be a plain host name or address"));
+                }
+                Some(host)
+            }
+        };
+        let port = |key: &str, given: Option<u16>, default: u16| match given.unwrap_or(default) {
+            0 => Err(bad(key, "must be a port number from 1 to 65535")),
+            p => Ok(p),
+        };
+        let escl_port = port("escl_port", raw.escl_port, DEFAULT_ESCL_PORT)?;
+        let esci2_port = port("esci2_port", raw.esci2_port, DEFAULT_ESCI2_PORT)?;
+        let scanner_name = raw
+            .scanner_name
+            .unwrap_or_else(|| DEFAULT_SCANNER_NAME.to_owned());
+        if scanner_name.trim().is_empty() {
+            return Err(bad("scanner_name", "must not be empty"));
+        }
+        let shutdown_seconds = raw
+            .shutdown_wait_seconds
+            .unwrap_or(DEFAULT_SHUTDOWN_SECONDS);
+        if !(1..=MAX_SHUTDOWN_SECONDS).contains(&shutdown_seconds) {
+            return Err(bad(
+                "shutdown_wait_seconds",
+                format!("must be from 1 to {MAX_SHUTDOWN_SECONDS}"),
+            ));
+        }
+
+        let config = Self {
+            readers: raw.readers.unwrap_or_default(),
+            tiebreaks: raw.tiebreaks.unwrap_or_default(),
+            tiebreak_context,
+            out_dir,
+            spool_dir,
+            dpi,
+            settle: Duration::from_secs_f64(settle_seconds),
+            notify: raw.notify.unwrap_or(false),
+            workers,
+            reader_timeout: Duration::from_secs(timeout_seconds),
+            allow_remote_readers: raw.allow_remote_readers.unwrap_or(false),
+            blank_check,
+            blank_threshold,
+            on_failure,
+            keep_spool: raw.keep_spool.unwrap_or(false),
+            strict: raw.strict.unwrap_or(false),
+            host,
+            escl_port,
+            esci2_port,
+            scanner_name,
+            pin_file,
+            shutdown_wait: Duration::from_secs(shutdown_seconds),
+        };
+        // The reader specs are checked now, so a bad one is found at start-up
+        // and not at the first scan.
+        config.reader_lists()?;
+        Ok(config)
+    }
+
+    fn spec_options(&self) -> SpecOptions {
+        SpecOptions {
+            timeout: self.reader_timeout,
+            allow_remote: self.allow_remote_readers,
+        }
+    }
+
+    /// The readers and tiebreak tiers, built from their specs.
+    fn reader_lists(&self) -> Result<ReaderLists, ConfigError> {
+        let options = self.spec_options();
+        let specs = self
+            .readers
+            .iter()
+            .map(|spec| parse_spec(spec, &options))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| bad("readers", e.to_string()))?;
+        distinct(&specs).map_err(|e| bad("readers", e.to_string()))?;
+        let tiebreaks =
+            parse_tiebreaks(&self.tiebreaks, &options).map_err(|e| bad("tiebreaks", e))?;
+        Ok((specs.iter().map(ReaderSpec::build).collect(), tiebreaks))
+    }
+
+    /// The configuration as JSON text, in the file's own format.
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        let path = |p: &Path| json!(p.to_string_lossy());
+        let object = json!({
+            "readers": self.readers,
+            "tiebreaks": self.tiebreaks,
+            "tiebreak_context": self.tiebreak_context.to_string(),
+            "out_dir": path(&self.out_dir),
+            "spool_dir": path(&self.spool_dir),
+            "dpi": self.dpi,
+            "settle_seconds": self.settle.as_secs_f64(),
+            "notify": self.notify,
+            "workers": self.workers,
+            "reader_timeout_seconds": self.reader_timeout.as_secs(),
+            "allow_remote_readers": self.allow_remote_readers,
+            "blank_check": match self.blank_check {
+                BlankCheck::Ocr => "ocr",
+                BlankCheck::Pixels => "pixels",
+            },
+            "blank_threshold": self.blank_threshold,
+            "on_failure": match self.on_failure {
+                OnFailure::PublishPartial => "publish-partial",
+                OnFailure::KeepSpool => "keep-spool",
+            },
+            "keep_spool": self.keep_spool,
+            "strict": self.strict,
+            "host": self.host,
+            "escl_port": self.escl_port,
+            "esci2_port": self.esci2_port,
+            "scanner_name": self.scanner_name,
+            "pin_file": path(&self.pin_file),
+            "shutdown_wait_seconds": self.shutdown_wait.as_secs(),
+        });
+        let mut text = serde_json::to_string_pretty(&object).unwrap_or_default();
+        text.push('\n');
+        text
+    }
+
+    /// The loop's timing.
+    #[must_use]
+    pub fn timing(&self) -> Timing {
+        Timing {
+            settle: self.settle,
+            shutdown_wait: self.shutdown_wait,
+            ..Timing::default()
+        }
+    }
+
+    /// The settings of one job: the readers are built from their specs.
+    ///
+    /// # Errors
+    /// [`ConfigError::Value`] for a reader spec that does not parse.
+    pub fn job_settings(&self) -> Result<JobSettings, ConfigError> {
+        let (readers, tiebreaks) = self.reader_lists()?;
+        Ok(JobSettings {
+            out_dir: self.out_dir.clone(),
+            spool_dir: self.spool_dir.clone(),
+            dpi: self.dpi,
+            keep_spool: self.keep_spool,
+            on_failure: self.on_failure,
+            blank_threshold: self.blank_threshold,
+            blank_check: self.blank_check,
+            workers: self.workers,
+            strict: self.strict,
+            readers,
+            tiebreaks,
+            tiebreak_context: self.tiebreak_context,
+        })
+    }
+}
+
+/// Load the layers and resolve them: defaults, the file, the flags.
+///
+/// The file is `args.config` (which must exist) or the default path below
+/// `home` (which may be missing).
+///
+/// # Errors
+/// [`ConfigError`].
+pub fn load(args: &DaemonArgs, home: Option<&Path>) -> Result<Config, ConfigError> {
+    let file = match (&args.config, home) {
+        (Some(path), _) => Some((path.clone(), true)),
+        (None, Some(home)) => Some((home.join(CONFIG_RELATIVE), false)),
+        (None, None) => None,
+    };
+    let from_file = match file {
+        None => Raw::default(),
+        Some((path, required)) => match std::fs::read_to_string(&path) {
+            Ok(text) => Raw::from_json(&text)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !required => Raw::default(),
+            Err(e) => {
+                return Err(ConfigError::Read {
+                    path,
+                    kind: e.kind(),
+                });
+            }
+        },
+    };
+    Config::resolve(from_file.overlaid(args.flags.clone()), home)
+}
+
+#[cfg(test)]
+mod tests;

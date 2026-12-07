@@ -356,13 +356,168 @@ the page images**: it is as private as the scans themselves. The file is
 created new (an existing file is never overwritten) with mode 0600. Delete it,
 and the kept spool, when done.
 
+## Run in the background: `scand daemon`
+
+```sh
+scand daemon [--config FILE] [--print-config] [--observe-only] [--duration SECS] \
+    [--host HOST] [--settle SECS] [--notify | --no-notify] [--pin-file FILE] \
+    [--shutdown-wait SECS] [the settings of scand scan: --dpi, --out-dir, --spool-dir,
+    --reader, --tiebreak, --tiebreak-context, --workers, --reader-timeout,
+    --allow-remote-readers, --keep-spool, --on-failure, --blank-check,
+    --blank-threshold, --strict]
+```
+
+The daemon is the whole job of "put paper in the scanner and turn it on". It
+runs until it gets `SIGTERM` or `SIGINT` (Ctrl-C) and does this:
+
+1. **Finds the scanner** by Bonjour (`_uscan._tcp` for the status service,
+   `_scanner._tcp` for the scan service), using a small pure-Rust mDNS browser
+   (`mdns-sd`). `--host HOST` skips discovery: the scanner is then present
+   while its status answers.
+2. **Recovers.** Before it watches anything, it finishes every job left in the
+   spool by an earlier run (sides scanned, nothing published): the sides are
+   processed and published, marked `(incomplete)` if the scan itself did not
+   finish. A job whose `manifest.json` cannot be read is left alone and
+   reported by path. A job that another program has open right now is left
+   alone.
+3. **Watches the feeder** by asking the scanner's eSCL status page
+   (`GET /eSCL/ScannerStatus` over HTTPS) every 2 seconds, without taking the
+   scanner's lock. Three failed polls in a row (with waits growing to 30
+   seconds) mean the scanner went away. It reads `pwg:State` and
+   `scan:AdfState`: `ScannerAdfEmpty` and `ScannerAdfLoaded` are known; any
+   other value is logged once, as the literal protocol token, and counts as no
+   reading.
+4. **Runs the state machine** in `src/trigger.rs`: paper that stays in the
+   feeder for the settle delay (`--settle`, default 5 seconds) starts one scan
+   job (the same job as `scand scan`, on its own thread). One job runs at a
+   time. After a job, a document that finished and left the feeder empty waits
+   for the next paper; a failed job with paper still in the feeder blocks
+   further scans until the feeder is emptied, and the owner is told.
+5. **Stops cleanly.** On `SIGTERM` or `SIGINT` it stops polling. A running scan
+   is allowed to finish and release the scanner (up to `--shutdown-wait`, 600
+   seconds); if it has not been processed yet, its spool stays on disk and the
+   next start finishes it. A second signal ends the process at once.
+
+**The certificate.** The scanner's HTTPS certificate is self-signed. The status
+client does not check names, dates or a certificate authority. Instead it
+*pins* the certificate: the first time a status request gets a good answer, the
+SHA-256 hash of the scanner's certificate is saved in `--pin-file` (default
+`~/Library/Application Support/scand/escl-pin.json`, mode 0600); afterwards a
+different certificate is refused during the handshake, before any request is
+sent, and the daemon says so in its log. The handshake signature is still
+verified, so a peer must hold the private key of the pinned certificate. The
+only request this client sends is `GET /eSCL/ScannerStatus`; it follows no
+redirects. This is separate from the readers' HTTP client, which still has no
+TLS at all. To trust a replaced scanner certificate, delete the pin file.
+
+### Try it, in order
+
+1. **Look, never scan.** `scand daemon --observe-only --duration 60` runs the
+   discovery and the status polling and prints every state-machine step to
+   stderr (`ScannerAppeared(Empty)`, `FeederLoaded`, `StartSettleTimer`,
+   `SettleExpired`, ...). No job starts and the scanner's scan service is never
+   contacted. It does not touch the spool or the output directory; the only file
+it can write is the certificate pin file (see above). Put paper in, take it out, switch
+   the scanner off and on, and watch the log. (macOS asks once to allow
+   finding devices on the local network; see below.)
+2. **Run it in the foreground.** `scand daemon --out-dir ~/scand-test-out` with
+   paper in the feeder: after the settle delay one scan runs and one PDF
+   appears. Ctrl-C stops it.
+3. **Install it** (below).
+
+### The config file
+
+`~/Library/Application Support/scand/config.json` (or `--config FILE`, which
+must exist) holds the settings so that the background program needs no flags.
+Flags override the file; the file overrides the defaults. An unknown key is an
+error, and so is a wrong type. `scand daemon --print-config` prints the
+effective configuration as JSON and exits (there are no secrets in it; reader
+specs name models, never keys).
+
+```json
+{
+  "readers": ["lmstudio:MODEL"],
+  "tiebreaks": [],
+  "tiebreak_context": "document",
+  "out_dir": "/Users/Shared/Scans",
+  "dpi": 300,
+  "settle_seconds": 5,
+  "notify": false
+}
+```
+
+The keys are `readers`, `tiebreaks`, `tiebreak_context`, `out_dir`,
+`spool_dir`, `dpi`, `settle_seconds`, `notify`, `workers`,
+`reader_timeout_seconds`, `allow_remote_readers`, `blank_check`,
+`blank_threshold`, `on_failure`, `keep_spool`, `strict`, `host`, `escl_port`,
+`esci2_port`, `scanner_name`, `pin_file` and `shutdown_wait_seconds`. Each
+key is the flag of the same name (`settle_seconds` is `--settle`,
+`reader_timeout_seconds` is `--reader-timeout`, and so on), and the scan
+settings mean what they mean for `scand scan`; `host` is `--host` (`null` for
+discovery); `escl_port` and
+`esci2_port` default to 443 and 1865; `scanner_name` (default `ES-C320W`) is
+the Bonjour name to look for.
+
+### Install as a LaunchAgent
+
+```sh
+scand install-agent --dry-run      # prints the plist and the commands; writes nothing
+scand install-agent                # writes ~/Library/LaunchAgents/com.hughescr.scand.plist
+```
+
+The agent runs `<this program> daemon` with `RunAtLoad` and `KeepAlive`, and
+sends standard output and error to `~/Library/Logs/scand/scand.log`.
+`install-agent` writes the file and prints the `launchctl bootstrap` command
+to load it; it never loads it for you, so you decide when it starts. Install a
+copy of the binary somewhere stable first (not `target/`): a rebuild would
+change the program the agent runs, and macOS ties its permissions to the
+program. `scand uninstall-agent` removes the plist and prints the
+`launchctl bootout` command; the logs are kept. With `--config FILE`, the
+agent is told to read that file.
+
+### Logs
+
+One line per event, each with a local time stamp: the state-machine steps
+(state, event, new state, action), poll failures, job counts, recovery
+results, and paths. A log line never holds document text. Unknown `AdfState`
+values are logged as the scanner sent them (a protocol token, not a page). In
+the foreground the lines go to stderr; under launchd they land in
+`~/Library/Logs/scand/scand.log`. Nothing rotates the file yet.
+
+### macOS permissions
+
+The first time the daemon runs, macOS asks (the exact wording varies by
+version):
+
+- **Local Network**: "scand would like to find and connect to devices on your
+  local network". Allow it: the Bonjour search, the status poll and the scan
+  connection all need it. Without it the daemon sees no scanner and its status
+  polls fail. If it has been refused, turn it on in System Settings, Privacy &
+  Security, Local Network.
+- **Desktop folder**: "scand would like to access files in your Desktop
+  folder". The daemon checks that it can write the output directory when it
+  starts (it creates and removes a hidden file), so the question comes at
+  start-up, not after the first scan.
+- **Notifications** (only with `--notify`): a notice is posted with
+  `osascript`, so it appears as coming from the Script Editor and may need
+  allowing there. The text is fixed (what happened, and the document's file
+  name; never its words). The design notes that real notifications may need
+  an app bundle later; none is built, and the log line is always written.
+
+These grants attach to the program's code signature, so a binary that is
+rebuilt unsigned or with a different identity may be asked again.
+
 ## Development gate
 
-All four must pass before a change is done:
+All five must pass before a change is done:
 
 ```sh
 cargo build
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
+RUSTDOCFLAGS='-D warnings' cargo doc --no-deps
 ```
+
+The Apple Vision tests skip themselves inside the Claude command sandbox and
+print `SKIPPED:` lines; run `cargo test` outside it and expect none.

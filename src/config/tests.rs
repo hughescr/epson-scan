@@ -1,0 +1,522 @@
+//! Configuration: defaults, the file, flag overrides, unknown keys, bad
+//! values, and the printed form.
+
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use super::{Config, ConfigError, DaemonArgs, Raw, load, parse_flags};
+use crate::scan::job::{BlankCheck, OnFailure};
+use crate::testdir::Scratch;
+use crate::tiebreak::Context;
+
+fn os(args: &[&str]) -> Vec<OsString> {
+    args.iter().map(OsString::from).collect()
+}
+
+fn flags(args: &[&str]) -> DaemonArgs {
+    parse_flags(&os(args)).unwrap_or_else(|e| panic!("{e}: {args:?}"))
+}
+
+fn flag_error(args: &[&str]) -> String {
+    match parse_flags(&os(args)) {
+        Err(ConfigError::Flag(why)) => why,
+        other => panic!("expected a flag error for {args:?}, got {other:?}"),
+    }
+}
+
+fn home(dir: &Scratch) -> PathBuf {
+    let home = dir.path("home");
+    fs::create_dir_all(home.join("Library/Application Support/scand")).unwrap();
+    home
+}
+
+fn write_config(home: &Path, text: &str) {
+    fs::write(home.join(super::CONFIG_RELATIVE), text).unwrap();
+}
+
+fn value_error(text: &str) -> (String, String) {
+    let dir = Scratch::new("cfg-bad");
+    let home = home(&dir);
+    write_config(&home, text);
+    match load(&flags(&[]), Some(&home)) {
+        Err(ConfigError::Value { key, why }) => (key, why),
+        other => panic!("expected a value error for {text}, got {other:?}"),
+    }
+}
+
+// ---- defaults --------------------------------------------------------------------------------------
+
+#[test]
+fn with_no_file_and_no_flags_the_defaults_are_the_scan_defaults_below_home() {
+    let dir = Scratch::new("cfg-default");
+    let home = home(&dir);
+    let c = load(&flags(&[]), Some(&home)).unwrap();
+    assert_eq!(c.out_dir, home.join("Desktop"));
+    assert_eq!(
+        c.spool_dir,
+        home.join("Library/Application Support/scand/spool")
+    );
+    assert_eq!(
+        c.pin_file,
+        home.join("Library/Application Support/scand/escl-pin.json")
+    );
+    assert_eq!(c.dpi, 300);
+    assert_eq!(c.settle, Duration::from_secs(5));
+    assert!(!c.notify);
+    assert!(c.readers.is_empty() && c.tiebreaks.is_empty());
+    assert_eq!(c.tiebreak_context, Context::Document);
+    assert_eq!(c.workers, 8);
+    assert_eq!(c.reader_timeout, Duration::from_secs(120));
+    assert!(!c.allow_remote_readers && !c.keep_spool && !c.strict);
+    assert_eq!(c.blank_check, BlankCheck::Ocr);
+    assert!((c.blank_threshold - 0.0001).abs() < f64::EPSILON);
+    assert_eq!(c.on_failure, OnFailure::PublishPartial);
+    assert_eq!(c.host, None);
+    assert_eq!((c.escl_port, c.esci2_port), (443, 1865));
+    assert_eq!(c.scanner_name, "ES-C320W");
+    assert_eq!(c.shutdown_wait, Duration::from_secs(600));
+}
+
+#[test]
+fn a_missing_default_file_is_fine_and_a_missing_named_file_is_an_error() {
+    let dir = Scratch::new("cfg-missing");
+    let home = home(&dir);
+    assert!(load(&flags(&[]), Some(&home)).is_ok());
+    let named = dir.path("nope.json");
+    let args = flags(&["--config", named.to_str().unwrap()]);
+    assert!(matches!(
+        load(&args, Some(&home)),
+        Err(ConfigError::Read { .. })
+    ));
+}
+
+#[test]
+fn without_a_home_the_defaults_that_need_one_are_an_error_and_explicit_paths_are_not() {
+    assert_eq!(load(&flags(&[]), None), Err(ConfigError::NoHome));
+    let c = load(
+        &flags(&["--out-dir", "/o", "--spool-dir", "/s", "--pin-file", "/p"]),
+        None,
+    )
+    .unwrap();
+    assert_eq!(c.out_dir, PathBuf::from("/o"));
+}
+
+// ---- the file ----------------------------------------------------------------------------------------
+
+#[test]
+fn the_file_sets_every_documented_option() {
+    let dir = Scratch::new("cfg-file");
+    let home = home(&dir);
+    write_config(
+        &home,
+        r#"{
+            "readers": ["lmstudio:paddleocr-vl-1.8", "lmstudio:ovisocr2-mlx"],
+            "tiebreaks": ["claude:haiku"],
+            "tiebreak_context": "paragraph",
+            "out_dir": "/Users/Shared/Scans",
+            "spool_dir": "/Users/Shared/spool",
+            "dpi": 600,
+            "settle_seconds": 7.5,
+            "notify": true,
+            "workers": 4,
+            "reader_timeout_seconds": 60,
+            "allow_remote_readers": false,
+            "blank_check": "pixels",
+            "blank_threshold": 0.001,
+            "on_failure": "keep-spool",
+            "keep_spool": true,
+            "strict": true,
+            "host": "192.0.2.220",
+            "escl_port": 8443,
+            "esci2_port": 1866,
+            "scanner_name": "Scanner",
+            "pin_file": "/Users/Shared/pin.json",
+            "shutdown_wait_seconds": 30
+        }"#,
+    );
+    let c = load(&flags(&[]), Some(&home)).unwrap();
+    assert_eq!(
+        c.readers,
+        ["lmstudio:paddleocr-vl-1.8", "lmstudio:ovisocr2-mlx"]
+    );
+    assert_eq!(c.tiebreaks, ["claude:haiku"]);
+    assert_eq!(c.tiebreak_context, Context::Paragraph);
+    assert_eq!(c.out_dir, PathBuf::from("/Users/Shared/Scans"));
+    assert_eq!(c.spool_dir, PathBuf::from("/Users/Shared/spool"));
+    assert_eq!(c.dpi, 600);
+    assert_eq!(c.settle, Duration::from_millis(7500));
+    assert!(c.notify);
+    assert_eq!(c.workers, 4);
+    assert_eq!(c.reader_timeout, Duration::from_secs(60));
+    assert_eq!(c.blank_check, BlankCheck::Pixels);
+    assert!((c.blank_threshold - 0.001).abs() < f64::EPSILON);
+    assert_eq!(c.on_failure, OnFailure::KeepSpool);
+    assert!(c.keep_spool && c.strict);
+    assert_eq!(c.host.as_deref(), Some("192.0.2.220"));
+    assert_eq!((c.escl_port, c.esci2_port), (8443, 1866));
+    assert_eq!(c.scanner_name, "Scanner");
+    assert_eq!(c.pin_file, PathBuf::from("/Users/Shared/pin.json"));
+    assert_eq!(c.shutdown_wait, Duration::from_secs(30));
+}
+
+#[test]
+fn an_unknown_key_is_an_error_naming_it() {
+    for text in [
+        r#"{"dpii": 300}"#,
+        r#"{"dpi": 300, "Notify": true}"#,
+        r#"{"": 1}"#,
+    ] {
+        let dir = Scratch::new("cfg-unknown");
+        let home = home(&dir);
+        write_config(&home, text);
+        match load(&flags(&[]), Some(&home)) {
+            Err(ConfigError::UnknownKey(key)) => assert!(text.contains(&key), "{key} in {text}"),
+            other => panic!("{text}: {other:?}"),
+        }
+    }
+    assert_eq!(
+        Raw::from_json(r#"{"dpii": 300}"#).unwrap_err().to_string(),
+        "unknown config key \"dpii\""
+    );
+}
+
+#[test]
+fn text_that_is_not_one_json_object_is_an_error() {
+    for (text, want) in [
+        ("", "json"),
+        ("not json", "json"),
+        ("{\"dpi\": 300,}", "json"),
+        ("[]", "object"),
+        ("42", "object"),
+        ("null", "object"),
+    ] {
+        let err = Raw::from_json(text).unwrap_err();
+        match (&err, want) {
+            (ConfigError::Json(_), "json") | (ConfigError::NotObject, "object") => {}
+            _ => panic!("{text:?}: {err:?}"),
+        }
+    }
+}
+
+#[test]
+fn values_of_the_wrong_type_or_range_name_their_key() {
+    for (text, key) in [
+        (r#"{"dpi": "300"}"#, "dpi"),
+        (r#"{"dpi": 250}"#, "dpi"),
+        (r#"{"dpi": 300.5}"#, "dpi"),
+        (r#"{"settle_seconds": 0}"#, "settle_seconds"),
+        (r#"{"settle_seconds": -3}"#, "settle_seconds"),
+        (r#"{"settle_seconds": 100000}"#, "settle_seconds"),
+        (r#"{"settle_seconds": "5"}"#, "settle_seconds"),
+        (r#"{"notify": "yes"}"#, "notify"),
+        (r#"{"notify": 1}"#, "notify"),
+        (r#"{"readers": "lmstudio:x"}"#, "readers"),
+        (r#"{"readers": [1]}"#, "readers"),
+        (r#"{"readers": ["nonsense"]}"#, "readers"),
+        (
+            r#"{"readers": ["lmstudio:x", "openai:http://127.0.0.1:1234/v1#x"]}"#,
+            "readers",
+        ),
+        (
+            r#"{"readers": ["openai:http://example.com/v1#m"]}"#,
+            "readers",
+        ),
+        (r#"{"tiebreaks": ["page=lmstudio:x"]}"#, "tiebreaks"),
+        (r#"{"tiebreak_context": "everything"}"#, "tiebreak_context"),
+        (r#"{"workers": 0}"#, "workers"),
+        (r#"{"reader_timeout_seconds": 1}"#, "reader_timeout_seconds"),
+        (r#"{"blank_check": "eyes"}"#, "blank_check"),
+        (r#"{"blank_threshold": 0.9}"#, "blank_threshold"),
+        (r#"{"on_failure": "shrug"}"#, "on_failure"),
+        (r#"{"host": "a b"}"#, "host"),
+        (r#"{"host": ""}"#, "host"),
+        (r#"{"escl_port": 0}"#, "escl_port"),
+        (r#"{"esci2_port": 70000}"#, "esci2_port"),
+        (r#"{"scanner_name": ""}"#, "scanner_name"),
+        (r#"{"out_dir": "relative/dir"}"#, "out_dir"),
+        (r#"{"spool_dir": ""}"#, "spool_dir"),
+        (r#"{"pin_file": "pin.json"}"#, "pin_file"),
+        (r#"{"shutdown_wait_seconds": 0}"#, "shutdown_wait_seconds"),
+        (r#"{"keep_spool": null}"#, "keep_spool"),
+    ] {
+        let (got, why) = value_error(text);
+        assert_eq!(got, key, "{text}: {why}");
+        assert!(!why.is_empty());
+    }
+}
+
+// ---- flags -------------------------------------------------------------------------------------------
+
+#[test]
+fn flags_override_the_file_and_the_file_overrides_the_defaults() {
+    let dir = Scratch::new("cfg-override");
+    let home = home(&dir);
+    write_config(
+        &home,
+        r#"{"dpi": 600, "settle_seconds": 9, "notify": true,
+            "readers": ["lmstudio:a", "lmstudio:b"], "out_dir": "/file/out"}"#,
+    );
+    let c = load(
+        &flags(&[
+            "--dpi",
+            "200",
+            "--settle",
+            "2.5",
+            "--no-notify",
+            "--reader",
+            "lmstudio:c",
+            "--out-dir",
+            "/flag/out",
+        ]),
+        Some(&home),
+    )
+    .unwrap();
+    assert_eq!(c.dpi, 200);
+    assert_eq!(c.settle, Duration::from_millis(2500));
+    assert!(!c.notify, "--no-notify beats the file");
+    assert_eq!(
+        c.readers,
+        ["lmstudio:c"],
+        "flag readers replace the file's list"
+    );
+    assert_eq!(c.out_dir, PathBuf::from("/flag/out"));
+    // Untouched settings keep the file's, then the defaults.
+    let c = load(&flags(&["--dpi", "300"]), Some(&home)).unwrap();
+    assert_eq!(c.readers, ["lmstudio:a", "lmstudio:b"]);
+    assert!(c.notify);
+    assert_eq!(c.settle, Duration::from_secs(9));
+    assert_eq!(
+        c.spool_dir,
+        home.join("Library/Application Support/scand/spool")
+    );
+}
+
+#[test]
+fn a_named_config_file_replaces_the_default_one() {
+    let dir = Scratch::new("cfg-named");
+    let home = home(&dir);
+    write_config(&home, r#"{"dpi": 600}"#);
+    let named = dir.path("other.json");
+    fs::write(&named, r#"{"dpi": 200}"#).unwrap();
+    let c = load(&flags(&["--config", named.to_str().unwrap()]), Some(&home)).unwrap();
+    assert_eq!(c.dpi, 200);
+}
+
+#[test]
+fn every_daemon_flag_parses() {
+    let a = flags(&[
+        "--config",
+        "/c.json",
+        "--print-config",
+        "--observe-only",
+        "--duration",
+        "15",
+        "--host",
+        "scanner.local",
+        "--escl-port",
+        "8443",
+        "--esci2-port",
+        "1866",
+        "--settle",
+        "3",
+        "--notify",
+        "--scanner-name",
+        "Epson",
+        "--pin-file",
+        "/pin",
+        "--shutdown-wait",
+        "20",
+        "--dpi",
+        "200",
+        "--out-dir",
+        "/o",
+        "--spool-dir",
+        "/s",
+        "--reader",
+        "lmstudio:a",
+        "--reader",
+        "lmstudio:b",
+        "--tiebreak",
+        "claude:haiku",
+        "--tiebreak-context",
+        "none",
+        "--workers",
+        "2",
+        "--reader-timeout",
+        "30",
+        "--allow-remote-readers",
+        "--keep-spool",
+        "--on-failure",
+        "keep-spool",
+        "--blank-check",
+        "pixels",
+        "--blank-threshold",
+        "0.01",
+        "--strict",
+    ]);
+    assert_eq!(a.config, Some(PathBuf::from("/c.json")));
+    assert!(a.print_config && a.observe_only);
+    assert_eq!(a.duration, Some(Duration::from_secs(15)));
+    let f = &a.flags;
+    assert_eq!(f.host.as_deref(), Some("scanner.local"));
+    assert_eq!((f.escl_port, f.esci2_port), (Some(8443), Some(1866)));
+    assert_eq!(f.settle_seconds, Some(3.0));
+    assert_eq!(f.notify, Some(true));
+    assert_eq!(f.scanner_name.as_deref(), Some("Epson"));
+    assert_eq!(
+        f.readers.as_deref(),
+        Some(&["lmstudio:a".to_owned(), "lmstudio:b".to_owned()][..])
+    );
+    assert_eq!(
+        f.tiebreaks.as_deref(),
+        Some(&["claude:haiku".to_owned()][..])
+    );
+    assert_eq!(f.tiebreak_context.as_deref(), Some("none"));
+    assert_eq!(f.allow_remote_readers, Some(true));
+    assert_eq!(f.keep_spool, Some(true));
+    assert_eq!(f.strict, Some(true));
+    assert_eq!(f.shutdown_wait_seconds, Some(20));
+    // With no flags nothing is set.
+    assert_eq!(flags(&[]).flags, Raw::default());
+}
+
+#[test]
+fn bad_flags_are_errors_that_name_the_flag() {
+    assert!(flag_error(&["--bogus"]).contains("--bogus"));
+    assert!(flag_error(&["stray"]).contains("stray"));
+    assert!(flag_error(&["--dpi"]).contains("--dpi"));
+    assert!(flag_error(&["--dpi", "abc"]).contains("--dpi"));
+    assert!(flag_error(&["--dpi", "300", "--dpi", "600"]).contains("--dpi"));
+    assert!(flag_error(&["--duration", "0"]).contains("--duration"));
+    assert!(flag_error(&["--duration", "-1"]).contains("--duration"));
+    assert!(flag_error(&["--settle", "nan"]).contains("--settle"));
+    assert!(flag_error(&["--notify", "--no-notify"]).contains("--notify"));
+    assert!(flag_error(&["--workers", "x"]).contains("--workers"));
+}
+
+#[test]
+fn flag_values_are_checked_like_file_values_when_resolved() {
+    let dir = Scratch::new("cfg-flagvalues");
+    let home = home(&dir);
+    for (args, key) in [
+        (&["--reader", "nonsense"][..], "readers"),
+        (&["--host", "a b"], "host"),
+        (&["--out-dir", "rel"], "out_dir"),
+        (&["--blank-threshold", "7"], "blank_threshold"),
+        (&["--dpi", "250"], "dpi"),
+        (&["--tiebreak-context", "x"], "tiebreak_context"),
+        (&["--on-failure", "x"], "on_failure"),
+        (&["--workers", "0"], "workers"),
+        (&["--settle", "0"], "settle_seconds"),
+    ] {
+        match load(&flags(args), Some(&home)) {
+            Err(ConfigError::Value { key: got, .. }) => assert_eq!(got, key, "{args:?}"),
+            other => panic!("{args:?}: {other:?}"),
+        }
+    }
+}
+
+// ---- the printed form ---------------------------------------------------------------------------------
+
+#[test]
+fn the_printed_configuration_is_json_in_the_files_own_format_and_loads_back_the_same() {
+    let dir = Scratch::new("cfg-print");
+    let home = home(&dir);
+    write_config(
+        &home,
+        r#"{"readers": ["lmstudio:a"], "dpi": 200, "settle_seconds": 3.5, "notify": true}"#,
+    );
+    let c = load(&flags(&["--keep-spool"]), Some(&home)).unwrap();
+    let text = c.to_json();
+    let raw = Raw::from_json(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+    let again = Config::resolve(raw, Some(&home)).unwrap();
+    assert_eq!(again, c, "{text}");
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let object = value.as_object().unwrap();
+    for key in [
+        "readers",
+        "tiebreaks",
+        "tiebreak_context",
+        "out_dir",
+        "spool_dir",
+        "dpi",
+        "settle_seconds",
+        "notify",
+        "workers",
+        "reader_timeout_seconds",
+        "allow_remote_readers",
+        "blank_check",
+        "blank_threshold",
+        "on_failure",
+        "keep_spool",
+        "strict",
+        "host",
+        "escl_port",
+        "esci2_port",
+        "scanner_name",
+        "pin_file",
+        "shutdown_wait_seconds",
+    ] {
+        assert!(object.contains_key(key), "{key} missing from {text}");
+    }
+    assert_eq!(object.len(), 22, "{text}");
+    assert_eq!(object["settle_seconds"], serde_json::json!(3.5));
+    assert_eq!(
+        object["out_dir"],
+        serde_json::json!(home.join("Desktop").to_str().unwrap())
+    );
+    assert_eq!(object["host"], serde_json::Value::Null);
+    assert!(text.ends_with('\n'));
+}
+
+// ---- derived values ------------------------------------------------------------------------------------
+
+#[test]
+fn the_loop_timing_takes_the_settle_delay_and_the_shutdown_wait() {
+    let dir = Scratch::new("cfg-timing");
+    let home = home(&dir);
+    let c = load(
+        &flags(&["--settle", "12", "--shutdown-wait", "45"]),
+        Some(&home),
+    )
+    .unwrap();
+    let t = c.timing();
+    assert_eq!(t.settle, Duration::from_secs(12));
+    assert_eq!(t.shutdown_wait, Duration::from_secs(45));
+    assert_eq!(t.poll, Duration::from_secs(2));
+    assert_eq!(t.poll_max, Duration::from_secs(30));
+    assert_eq!(t.max_failures, 3);
+}
+
+#[test]
+fn job_settings_build_the_readers_from_their_specs() {
+    let dir = Scratch::new("cfg-jobs");
+    let home = home(&dir);
+    let c = load(
+        &flags(&[
+            "--reader",
+            "lmstudio:paddleocr-vl-1.8",
+            "--reader",
+            "lmstudio:ovisocr2-mlx",
+            "--tiebreak",
+            "claude:haiku",
+            "--dpi",
+            "200",
+        ]),
+        Some(&home),
+    )
+    .unwrap();
+    let s = c.job_settings().unwrap();
+    let names: Vec<&str> = s.readers.iter().map(|r| r.name()).collect();
+    assert_eq!(
+        names,
+        ["lmstudio:paddleocr-vl-1.8", "lmstudio:ovisocr2-mlx"]
+    );
+    assert_eq!(s.tiebreaks.len(), 1);
+    assert_eq!(s.dpi, 200);
+    assert_eq!(s.out_dir, home.join("Desktop"));
+    assert_eq!(s.on_failure, OnFailure::PublishPartial);
+    assert_eq!(s.tiebreak_context, Context::Document);
+}

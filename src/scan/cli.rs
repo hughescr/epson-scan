@@ -478,7 +478,7 @@ fn resolve_dirs(args: &Args, home: Option<&Path>) -> Result<(PathBuf, PathBuf), 
 /// Prove the output directory is one this program can write in, by staging
 /// (and removing) a file there. The permission prompt macOS shows for the
 /// Desktop comes now, not after a scan.
-fn check_out_dir(dir: &Path) -> Result<(), String> {
+pub(crate) fn check_out_dir(dir: &Path) -> Result<(), String> {
     match fs::metadata(dir) {
         Ok(meta) if meta.is_dir() => {}
         Ok(_) => return Err(format!("--out-dir {}: not a directory", dir.display())),
@@ -506,7 +506,7 @@ fn open_record(path: &Path) -> Result<File, String> {
 
 /// Create the job's spool directory, named by the start time (`20261206-143012`,
 /// then `-2`, `-3`, ... if that is taken).
-fn create_spool(
+pub(crate) fn create_spool(
     root: &Path,
     started: DateTime<FixedOffset>,
     params: JobParams,

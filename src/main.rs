@@ -2,8 +2,10 @@ use std::any::Any;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::panic;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
+use scand::daemon;
 use scand::esci2::probe;
 use scand::pipeline::cli;
 use scand::scan;
@@ -52,6 +54,32 @@ fn install_panic_hook(show_text: bool) {
     }));
 }
 
+/// The background-service commands (`daemon`, `install-agent`,
+/// `uninstall-agent`); `None` for any other command.
+fn agent_command(args: &[OsString]) -> Option<u8> {
+    let command = args.first()?.to_str()?;
+    let run: fn(&[OsString], &daemon::cli::Env, &mut dyn io::Write, &mut dyn io::Write) -> u8 =
+        match command {
+            "daemon" => daemon::cli::run_daemon,
+            "install-agent" => daemon::cli::run_install,
+            "uninstall-agent" => daemon::cli::run_uninstall,
+            _ => return None,
+        };
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            eprintln!("scand {command}: cannot find this program's own path: {e}");
+            return Some(1);
+        }
+    };
+    let env = daemon::cli::Env {
+        home: std::env::var_os("HOME").map(PathBuf::from),
+        exe,
+        uid: rustix::process::getuid().as_raw(),
+    };
+    Some(run(&args[1..], &env, &mut io::stdout(), &mut io::stderr()))
+}
+
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     install_panic_hook(
@@ -71,6 +99,9 @@ fn main() -> ExitCode {
             &mut io::stdout(),
             &mut io::stderr(),
         ));
+    }
+    if let Some(code) = agent_command(&args) {
+        return ExitCode::from(code);
     }
     ExitCode::from(probe::run(
         &args,

@@ -16,13 +16,28 @@
 //! the readers disputed is in [`tiebreak`]. The one-shot `scand scan` command
 //! (scan the feeder, spool the sides, drop blank ones, process and publish one
 //! PDF) is in [`scan`]; its job spool is in [`spool`] and its blank-side rule
-//! in [`blank`].
+//! in [`blank`]. The background service that ties these together, `scand
+//! daemon`, is in [`daemon`]: it finds the scanner ([`discover`]), watches its
+//! feeder ([`escl`]), drives the trigger state machine and runs the scan job,
+//! finishes jobs left in the spool at start-up, and tells the owner
+//! ([`notify`]); its settings are in [`config`] and its `LaunchAgent` in
+//! [`agent`].
 
+// Tests assert emptiness with `assert!(x.is_empty())`; comparing against an
+// empty literal of the right type adds noise, not information.
+#![cfg_attr(test, allow(clippy::assert_is_empty))]
+
+pub mod agent;
 pub mod blank;
+pub mod config;
 pub mod correct;
+pub mod daemon;
+pub mod discover;
 pub mod esci2;
+pub mod escl;
 pub mod imageio;
 pub mod layout;
+pub mod notify;
 pub mod pdf;
 pub mod pipeline;
 pub mod publish;

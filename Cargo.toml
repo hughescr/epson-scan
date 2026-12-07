@@ -45,8 +45,25 @@ rustix = { version = "1.1", default-features = false, features = ["std", "fs", "
 # (`scand scan`): the system's time zone, which rustix and std cannot give
 # without `unsafe`. Only the clock and formatting; no serde, no wasm shims.
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+# Bonjour discovery of the scanner (`_uscan._tcp`, `_scanner._tcp`): a small
+# pure-Rust mDNS browser on its own thread, no async runtime (src/discover).
+mdns-sd = { version = "0.22", default-features = false }
+# TLS for the one eSCL status GET (src/escl/https.rs), with the `ring` crypto
+# provider only. A separate client from the plain-HTTP reader client: the
+# readers stay without TLS. Certificates are checked by a pin, not by CAs.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# SHA-256 of the scanner's certificate for the pin; already in the tree
+# through rustls.
+ring = "0.17"
+# SIGTERM and SIGINT set the daemon's stop flag (`flag::register`, which only
+# stores to an atomic and is async-signal-safe). rustix has no handler API
+# and the crate allows `unsafe` nowhere outside its wrapper files.
+signal-hook = { version = "0.4", default-features = false }
 
 [dev-dependencies]
+# A self-signed certificate for the in-process TLS server of the eSCL client
+# tests (ring only, no PEM).
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 # Independent PDF reader for the round-trip test of the PDF writer.
 lopdf = { version = "0.48", default-features = false }
 # Inflates the writer's hand-made zlib streams in tests.

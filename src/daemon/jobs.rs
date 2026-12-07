@@ -1,0 +1,405 @@
+//! The real job runner: one job on its own thread, and the job's body.
+//!
+//! One job at a time is structural: [`ThreadJobs`] owns its one running slot,
+//! and [`ThreadJobs::start`] refuses ([`StartError::Busy`]) while the slot is
+//! taken. The state machine's `Scanning` state prevents a second start as
+//! well; this is the second lock.
+//!
+//! # Stopping
+//!
+//! A stop request (the daemon's stop flag) never interrupts the scan: the
+//! scanner must be released cleanly, and a half-fed sheet is the worst thing
+//! to leave in it. The job checks the flag once the scan is over and the
+//! pages are on disk. If it is set and there are pages, the job ends with
+//! [`JobEnd::Interrupted`] and leaves the spool for start-up recovery
+//! ([`super::recover`]): that is quick, and the next start finishes the
+//! document.
+
+use std::io::{self, Read, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
+use std::thread::{Builder, JoinHandle};
+use std::time::Duration;
+
+use chrono::{DateTime, FixedOffset};
+
+use super::{JobEnd, JobRunner, JobTarget, Log, StartError};
+use crate::esci2::session::{ScanLimits, sleep_idle};
+use crate::pipeline::cli::{Recognize, vision_recognize};
+use crate::reader::Reader;
+use crate::scan::acquire::{Acquired, acquire, scan_params};
+use crate::scan::cli::{check_out_dir, connect_scanner, create_spool};
+use crate::scan::job::{BlankCheck, OnFailure, Settings, finish};
+use crate::scan::name::{NoSuggestion, local_now};
+use crate::scan::outcome::{
+    Document, Failure, JobResult, Link, NoDocument, ScanEnd, ScannerStatus, SpoolFate,
+};
+use crate::spool::{JobParams, Phase};
+use crate::tiebreak::Context;
+use crate::trigger::Feeder;
+
+/// Everything a job needs from the configuration.
+pub struct JobSettings {
+    pub out_dir: PathBuf,
+    pub spool_dir: PathBuf,
+    pub dpi: u32,
+    pub keep_spool: bool,
+    pub on_failure: OnFailure,
+    pub blank_threshold: f64,
+    pub blank_check: BlankCheck,
+    pub workers: usize,
+    pub strict: bool,
+    pub readers: Vec<Box<dyn Reader>>,
+    pub tiebreaks: Vec<Box<dyn Reader>>,
+    pub tiebreak_context: Context,
+}
+
+impl JobSettings {
+    /// The settings in the form `scan::job::finish` takes. Never shows
+    /// document text.
+    #[must_use]
+    pub fn scan_settings(&self, dpi: f64) -> Settings<'_> {
+        Settings {
+            out_dir: &self.out_dir,
+            name: None,
+            keep_spool: self.keep_spool,
+            on_failure: self.on_failure,
+            blank_threshold: self.blank_threshold,
+            blank_check: self.blank_check,
+            dpi,
+            workers: self.workers,
+            readers: &self.readers,
+            tiebreaks: &self.tiebreaks,
+            tiebreak_context: self.tiebreak_context,
+            strict: self.strict,
+            show_text: false,
+        }
+    }
+}
+
+/// How a job reaches the outside world: tests supply fakes.
+pub struct JobHooks<'a, C> {
+    pub connect: C,
+    pub recognize: Recognize<'a>,
+    pub now: &'a dyn Fn() -> DateTime<FixedOffset>,
+    pub idle: &'a mut dyn FnMut(),
+}
+
+/// Lines written to a writer become log lines (`finish` reports its progress
+/// to a [`Write`]).
+pub(super) struct LineLog<'a> {
+    log: &'a dyn Log,
+    partial: Vec<u8>,
+}
+
+impl<'a> LineLog<'a> {
+    pub(super) fn new(log: &'a dyn Log) -> Self {
+        Self {
+            log,
+            partial: Vec::new(),
+        }
+    }
+}
+
+impl Write for LineLog<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        for &b in bytes {
+            if b == b'\n' {
+                self.emit();
+            } else {
+                self.partial.push(b);
+            }
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl LineLog<'_> {
+    fn emit(&mut self) {
+        let text = String::from_utf8_lossy(&self.partial);
+        let text: String = text.chars().filter(|c| !c.is_control()).collect();
+        if !text.is_empty() {
+            self.log.line(&text);
+        }
+        self.partial.clear();
+    }
+}
+
+impl Drop for LineLog<'_> {
+    fn drop(&mut self) {
+        self.emit();
+    }
+}
+
+/// A result for a job that ended before it reached the scanner.
+fn not_started(why: String) -> JobResult {
+    JobResult {
+        job_id: String::new(),
+        scan: ScanEnd::Failed(Failure::NotStarted(why)),
+        // The scanner was not asked anything: the caller must look.
+        scanner: ScannerStatus {
+            link: Link::Up,
+            feeder: None,
+        },
+        sides_scanned: 0,
+        blank_dropped: Vec::new(),
+        document: Document::NotPublished(NoDocument::NothingScanned),
+        spool: SpoolFate::Removed,
+        warnings: Vec::new(),
+    }
+}
+
+/// The job body: set up, connect, scan, and (unless `stop` is set once the
+/// scan is on disk) process and publish.
+pub fn run_job<C, T>(
+    settings: &JobSettings,
+    stop: &AtomicBool,
+    target: &JobTarget,
+    hooks: JobHooks<'_, C>,
+    log: &dyn Log,
+) -> JobEnd
+where
+    C: FnOnce(&str, u16) -> io::Result<T>,
+    T: Read + Write,
+{
+    let started = (hooks.now)();
+    let done = |result: JobResult| JobEnd::Done(Box::new(result));
+
+    // What can be checked without the scanner, before the scanner: a Desktop
+    // permission prompt comes now, not after a scan.
+    if let Err(why) = check_out_dir(&settings.out_dir) {
+        log.line(&format!("the job cannot start: {why}"));
+        return done(not_started(why));
+    }
+    let para = scan_params(settings.dpi);
+    let mut spool = match create_spool(&settings.spool_dir, started, JobParams::from_para(&para)) {
+        Ok(spool) => spool,
+        Err(e) => {
+            let why = format!("cannot create the job spool: {e}");
+            log.line(&format!("the job cannot start: {why}"));
+            return done(not_started(why));
+        }
+    };
+    log.line(&format!(
+        "job {}: connecting to the scanner",
+        spool.manifest().job_id
+    ));
+
+    let JobHooks {
+        connect,
+        recognize,
+        idle,
+        ..
+    } = hooks;
+    let acquired = match connect(&target.host, target.port) {
+        Err(e) => {
+            let failure = Failure::Unreachable(e.kind());
+            let _ = spool.set_phase(Phase::Failed, Some(failure.kind()));
+            Acquired {
+                end: ScanEnd::Failed(failure),
+                scanner: ScannerStatus {
+                    link: Link::Lost,
+                    feeder: None,
+                },
+                warnings: Vec::new(),
+            }
+        }
+        Ok(io) => acquire(io, &mut spool, &para, ScanLimits::default(), &mut *idle),
+    };
+
+    // Told to stop while the scan ran: the scan is done and the scanner is
+    // released. Leave processing for the next start.
+    if stop.load(Ordering::SeqCst) && spool.completed().count() > 0 {
+        let dir = spool.dir().to_path_buf();
+        drop(spool);
+        log.line(&format!(
+            "the daemon is stopping: {} is left for start-up recovery",
+            dir.display()
+        ));
+        return JobEnd::Interrupted { spool: dir };
+    }
+
+    let mut lines = LineLog::new(log);
+    let result = finish(
+        spool,
+        acquired,
+        &settings.scan_settings(f64::from(settings.dpi)),
+        recognize,
+        &NoSuggestion,
+        started,
+        &mut lines,
+    );
+    drop(lines);
+    done(result)
+}
+
+/// The function a job thread runs.
+pub type JobFn = Arc<dyn Fn(&JobTarget) -> JobEnd + Send + Sync>;
+
+/// The production job: the real scanner connection, Apple Vision and the
+/// system clock.
+#[must_use]
+pub fn real_job(settings: Arc<JobSettings>, stop: Arc<AtomicBool>, log: Arc<dyn Log>) -> JobFn {
+    Arc::new(move |target| {
+        let mut idle = sleep_idle;
+        run_job(
+            &settings,
+            &stop,
+            target,
+            JobHooks {
+                connect: |host: &str, port: u16| connect_scanner(host, port),
+                recognize: &vision_recognize,
+                now: &local_now,
+                idle: &mut idle,
+            },
+            &*log,
+        )
+    })
+}
+
+struct Running {
+    rx: Receiver<JobEnd>,
+    handle: JoinHandle<()>,
+}
+
+/// Runs [`JobFn`]s on threads, one at a time.
+pub struct ThreadJobs {
+    job: JobFn,
+    running: Option<Running>,
+}
+
+impl ThreadJobs {
+    #[must_use]
+    pub fn new(job: JobFn) -> Self {
+        Self { job, running: None }
+    }
+
+    /// The end of a job whose thread ended without sending one.
+    fn lost_end() -> JobEnd {
+        JobEnd::Done(Box::new(JobResult {
+            scan: ScanEnd::Failed(Failure::Protocol(
+                "internal error: the job thread ended without a result".to_owned(),
+            )),
+            ..not_started(String::new())
+        }))
+    }
+
+    /// Collect a finished job: join its thread and free the slot.
+    fn take(&mut self, end: Option<JobEnd>) -> JobEnd {
+        if let Some(running) = self.running.take() {
+            let _ = running.handle.join();
+        }
+        end.unwrap_or_else(Self::lost_end)
+    }
+}
+
+impl JobRunner for ThreadJobs {
+    fn start(&mut self, target: &JobTarget) -> Result<(), StartError> {
+        if self.running.is_some() {
+            return Err(StartError::Busy);
+        }
+        let (tx, rx) = mpsc::channel();
+        let job = Arc::clone(&self.job);
+        let target = target.clone();
+        let handle = Builder::new()
+            .name("scand-job".to_owned())
+            .spawn(move || {
+                let end = catch_unwind(AssertUnwindSafe(|| job(&target))).unwrap_or_else(|_| {
+                    JobEnd::Done(Box::new(JobResult {
+                        scan: ScanEnd::Failed(Failure::Protocol(
+                            "internal error: the job thread panicked".to_owned(),
+                        )),
+                        // Whatever the scanner was doing is unknown: the
+                        // caller must look.
+                        ..not_started(String::new())
+                    }))
+                });
+                let _ = tx.send(end);
+            })
+            .map_err(|e| StartError::Spawn(e.kind()))?;
+        self.running = Some(Running { rx, handle });
+        Ok(())
+    }
+
+    fn try_result(&mut self) -> Option<JobEnd> {
+        let received = self.running.as_ref()?.rx.try_recv();
+        match received {
+            Ok(end) => Some(self.take(Some(end))),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(self.take(None)),
+        }
+    }
+
+    fn is_busy(&self) -> bool {
+        self.running.is_some()
+    }
+
+    fn wait(&mut self, bound: Duration) -> Option<JobEnd> {
+        let received = self.running.as_ref()?.rx.recv_timeout(bound);
+        match received {
+            Ok(end) => Some(self.take(Some(end))),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => Some(self.take(None)),
+        }
+    }
+}
+
+/// `--observe-only`: a job that is "started" and ends at once with the
+/// feeder found empty, without touching the scanner.
+#[derive(Default)]
+pub struct ObserveJobs {
+    pending: bool,
+    started: usize,
+}
+
+impl ObserveJobs {
+    /// How many jobs the state machine asked for (none was run).
+    #[must_use]
+    pub fn asked(&self) -> usize {
+        self.started
+    }
+}
+
+impl JobRunner for ObserveJobs {
+    fn start(&mut self, _target: &JobTarget) -> Result<(), StartError> {
+        if self.pending {
+            return Err(StartError::Busy);
+        }
+        self.pending = true;
+        self.started += 1;
+        Ok(())
+    }
+
+    fn try_result(&mut self) -> Option<JobEnd> {
+        if !std::mem::take(&mut self.pending) {
+            return None;
+        }
+        Some(JobEnd::Done(Box::new(JobResult {
+            job_id: "observe-only".to_owned(),
+            scan: ScanEnd::EmptyFeeder,
+            scanner: ScannerStatus {
+                link: Link::Up,
+                feeder: Some(Feeder::Empty),
+            },
+            ..not_started(String::new())
+        })))
+    }
+
+    fn is_busy(&self) -> bool {
+        self.pending
+    }
+
+    fn wait(&mut self, _bound: Duration) -> Option<JobEnd> {
+        self.try_result()
+    }
+}
+
+#[cfg(test)]
+mod tests;

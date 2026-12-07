@@ -300,11 +300,15 @@ pub enum SpoolError {
     Io { path: PathBuf, source: io::Error },
     /// A manifest could not be read.
     Manifest(String),
+    /// Another process (or another handle in this one) holds the job
+    /// directory open: a job is running in it right now.
+    Locked(PathBuf),
 }
 
 impl fmt::Display for SpoolError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Locked(path) => write!(f, "{}: the job is in use", path.display()),
             Self::Exists(path) => write!(f, "{}: the job directory already exists", path.display()),
             Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
             Self::Manifest(why) => write!(f, "unreadable manifest: {why}"),
@@ -369,6 +373,19 @@ impl OpenSide {
     }
 }
 
+/// Open the job directory and take its exclusive lock without waiting.
+fn lock_dir(dir: &Path) -> Result<File, SpoolError> {
+    let handle = File::open(dir).map_err(|e| io_error(dir, e))?;
+    match rustix::fs::flock(
+        &handle,
+        rustix::fs::FlockOperation::NonBlockingLockExclusive,
+    ) {
+        Ok(()) => Ok(handle),
+        Err(rustix::io::Errno::WOULDBLOCK) => Err(SpoolError::Locked(dir.to_path_buf())),
+        Err(e) => Err(io_error(dir, e.into())),
+    }
+}
+
 fn io_error(path: &Path, source: io::Error) -> SpoolError {
     SpoolError::Io {
         path: path.to_path_buf(),
@@ -393,6 +410,12 @@ pub struct Spool {
     manifest: Manifest,
     open: [Option<OpenSide>; 2],
     sheet: u32,
+    /// The job directory, held open with an exclusive `flock` for as long as
+    /// the spool lives: it says "a job is running here" to a start-up
+    /// recovery in another process, and the system drops it when the process
+    /// dies, so a crashed job's spool is never mistaken for a live one.
+    #[allow(dead_code)] // never read: it is held, and dropping it unlocks
+    lock: Option<File>,
 }
 
 impl Spool {
@@ -427,6 +450,14 @@ impl Spool {
             }
             Err(e) => return Err(io_error(&dir, e)),
         }
+        let lock = match lock_dir(&dir) {
+            Ok(lock) => lock,
+            Err(e) => {
+                // The directory is this call's own and holds nothing.
+                let _ = fs::remove_dir(&dir);
+                return Err(e);
+            }
+        };
         let spool = Self {
             dir,
             manifest: Manifest {
@@ -440,11 +471,75 @@ impl Spool {
             },
             open: [None, None],
             sheet: 0,
+            lock: Some(lock),
         };
         if let Err(e) = spool.write_manifest() {
             // The directory is this call's own and holds nothing else.
             let _ = fs::remove_dir_all(&spool.dir);
             return Err(e);
+        }
+        Ok(spool)
+    }
+
+    /// Open a job directory an earlier run left behind, for recovery.
+    ///
+    /// The directory is locked exclusively (and stays locked until the
+    /// spool is dropped), so a job that is running in it right now, in any
+    /// process, makes this fail with [`SpoolError::Locked`] and is never
+    /// touched. A side the manifest calls incomplete is repaired: a leftover
+    /// `.part` file is deleted, and a file under the side's final name that
+    /// is a whole JPEG (the program died between the rename and the manifest
+    /// write) makes the side complete again.
+    ///
+    /// # Errors
+    /// [`SpoolError::Locked`], [`SpoolError::Manifest`] for a missing or
+    /// unreadable manifest, [`SpoolError::Io`] otherwise.
+    pub fn open(dir: &Path) -> Result<Self, SpoolError> {
+        let lock = lock_dir(dir)?;
+        let manifest_path = dir.join(MANIFEST_NAME);
+        let text = fs::read_to_string(&manifest_path).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                bad("there is no manifest")
+            } else {
+                io_error(&manifest_path, e)
+            }
+        })?;
+        let mut manifest = Manifest::from_json(&text)?;
+        let mut changed = false;
+        // Files a crash can leave: unfinished side data and a half-written
+        // manifest. Neither is a record of anything.
+        let entries = fs::read_dir(dir).map_err(|e| io_error(dir, e))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| io_error(dir, e))?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.ends_with(".part") || name == MANIFEST_TEMP {
+                fs::remove_file(entry.path()).map_err(|e| io_error(&entry.path(), e))?;
+            }
+        }
+        for side in manifest.sides.iter_mut().filter(|s| !s.complete) {
+            let path = dir.join(&side.file);
+            // The program died between the rename and the manifest write: a
+            // whole JPEG under the final name is a completed side.
+            if let Ok(bytes) = fs::read(&path)
+                && bytes.starts_with(&JPEG_START)
+                && crate::pipeline::jpeg_is_complete(&bytes)
+            {
+                side.complete = true;
+                side.bytes = bytes.len() as u64;
+                changed = true;
+            }
+        }
+        let sheet = manifest.sides.iter().map(|s| s.sheet).max().unwrap_or(0);
+        let spool = Self {
+            dir: dir.to_path_buf(),
+            manifest,
+            open: [None, None],
+            sheet,
+            lock: Some(lock),
+        };
+        if changed {
+            spool.write_manifest()?;
         }
         Ok(spool)
     }

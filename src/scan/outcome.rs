@@ -90,6 +90,15 @@ pub enum Failure {
     /// The spool could not store a side (a full disk, or data that is not a
     /// whole JPEG).
     Spool(String),
+    /// The job could not be set up and the scanner was never contacted (the
+    /// output directory is not writable, the spool could not be created). The
+    /// text is a path and an error kind, never document text. Used by the
+    /// daemon, which has no exit status to report this with.
+    NotStarted(String),
+    /// A job an earlier run left in the spool, finished at start-up: the scan
+    /// phase did not end normally (the program stopped during it) or the
+    /// manifest says it failed.
+    Interrupted,
 }
 
 fn show_code(code: [u8; 4]) -> String {
@@ -130,6 +139,8 @@ impl Failure {
             Self::ConnectionLost(kind) => format!("connection lost: {kind}"),
             Self::Protocol(_) => "protocol error".to_owned(),
             Self::Spool(_) => "spool error".to_owned(),
+            Self::NotStarted(_) => "not started".to_owned(),
+            Self::Interrupted => "interrupted".to_owned(),
         }
     }
 }
@@ -161,6 +172,10 @@ impl fmt::Display for Failure {
             }
             Self::Protocol(why) => write!(f, "the scanner broke the protocol: {why}"),
             Self::Spool(why) => write!(f, "the spool could not store a side: {why}"),
+            Self::NotStarted(why) => write!(f, "the job could not be set up: {why}"),
+            Self::Interrupted => {
+                f.write_str("the scan did not end normally (the program stopped during it)")
+            }
         }
     }
 }

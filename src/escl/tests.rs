@@ -1,0 +1,325 @@
+//! The eSCL status parser (from XML fixtures built from the element names in
+//! `DESIGN.md`: `<pwg:State>`, `<scan:AdfState>`), the token sanitiser and
+//! the certificate pin file.
+
+use std::fs;
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+
+use super::parse::{MAX_BODY, parse_status};
+use super::pin::{PinFile, to_hex};
+use super::{AdfState, EsclStatus, MAX_TOKEN_CHARS, ParseError, PwgState, sanitise_token};
+use crate::testdir::Scratch;
+use crate::trigger::Feeder;
+
+/// The document as the ES-C320W sends it with an empty feeder (the design's
+/// observed values), in the usual layout.
+const OBSERVED_EMPTY: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<scan:ScannerStatus xmlns:pwg="http://www.pwg.org/schemas/2010/12/sm" xmlns:scan="http://schemas.hp.com/imaging/escl/2011/05/03" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <pwg:Version>2.9</pwg:Version>
+  <pwg:State>Idle</pwg:State>
+  <scan:AdfState>ScannerAdfEmpty</scan:AdfState>
+</scan:ScannerStatus>
+"#;
+
+fn doc(state: &str, adf: &str) -> String {
+    format!(
+        "<scan:ScannerStatus xmlns:pwg=\"p\" xmlns:scan=\"s\"><pwg:Version>2.9</pwg:Version>\
+         <pwg:State>{state}</pwg:State><scan:AdfState>{adf}</scan:AdfState></scan:ScannerStatus>"
+    )
+}
+
+fn status(xml: &str) -> EsclStatus {
+    parse_status(xml.as_bytes()).unwrap_or_else(|e| panic!("{e}: {xml}"))
+}
+
+fn adf(xml: &str) -> AdfState {
+    status(xml).adf
+}
+
+// ---- parsing: the values ---------------------------------------------------------------
+
+#[test]
+fn the_observed_empty_feeder_reply_parses() {
+    assert_eq!(
+        status(OBSERVED_EMPTY),
+        EsclStatus {
+            state: PwgState::Idle,
+            adf: AdfState::Empty
+        }
+    );
+}
+
+#[test]
+fn the_expected_loaded_value_is_loaded() {
+    let s = status(&doc("Idle", "ScannerAdfLoaded"));
+    assert_eq!(s.adf, AdfState::Loaded);
+    assert_eq!(s.adf.feeder(), Some(Feeder::Loaded));
+    assert_eq!(AdfState::Empty.feeder(), Some(Feeder::Empty));
+}
+
+#[test]
+fn every_pwg_state_is_known_and_others_keep_their_token() {
+    for (token, want) in [
+        ("Idle", PwgState::Idle),
+        ("Processing", PwgState::Processing),
+        ("Testing", PwgState::Testing),
+        ("Stopped", PwgState::Stopped),
+        ("Down", PwgState::Down),
+        ("Napping", PwgState::Unknown("Napping".to_owned())),
+    ] {
+        let got = status(&doc(token, "ScannerAdfEmpty")).state;
+        assert_eq!(got, want);
+        assert_eq!(got.token(), token);
+    }
+}
+
+#[test]
+fn any_other_adf_value_is_unknown_with_its_literal_and_gives_no_reading() {
+    for token in [
+        "ScannerAdfJam",
+        "ScannerAdfHatchOpen",
+        "ScannerAdfMultipickDetected",
+        "ScannerAdfProcessing",
+        "loaded",
+    ] {
+        let got = adf(&doc("Idle", token));
+        assert_eq!(got, AdfState::Unknown(token.to_owned()));
+        assert_eq!(got.feeder(), None, "{token}");
+    }
+}
+
+#[test]
+fn a_reply_without_an_adf_state_is_missing_not_empty() {
+    let xml = "<scan:ScannerStatus><pwg:State>Idle</pwg:State></scan:ScannerStatus>";
+    assert_eq!(adf(xml), AdfState::Missing);
+    assert_eq!(AdfState::Missing.feeder(), None);
+    // An element with no text has no token either.
+    for empty in [
+        "<scan:AdfState/>",
+        "<scan:AdfState></scan:AdfState>",
+        "<scan:AdfState>  </scan:AdfState>",
+    ] {
+        let xml =
+            format!("<scan:ScannerStatus><pwg:State>Idle</pwg:State>{empty}</scan:ScannerStatus>");
+        assert_eq!(adf(&xml), AdfState::Missing, "{empty}");
+    }
+}
+
+// ---- parsing: layout and namespace variations --------------------------------------------
+
+#[test]
+fn whitespace_around_values_and_between_elements_does_not_matter() {
+    let xml = "\r\n\t<scan:ScannerStatus>\r\n\r\n  <pwg:State>\n\t Idle \r\n</pwg:State>\n\
+               <scan:AdfState>\n  ScannerAdfLoaded\n</scan:AdfState >\n</scan:ScannerStatus >\n\n";
+    assert_eq!(
+        status(xml),
+        EsclStatus {
+            state: PwgState::Idle,
+            adf: AdfState::Loaded
+        }
+    );
+}
+
+#[test]
+fn the_prefixes_are_not_significant_only_the_local_names() {
+    for xml in [
+        // Other prefixes.
+        "<ns0:ScannerStatus xmlns:ns0=\"s\" xmlns:ns1=\"p\"><ns1:State>Idle</ns1:State>\
+         <ns0:AdfState>ScannerAdfEmpty</ns0:AdfState></ns0:ScannerStatus>",
+        // A default namespace, no prefixes at all.
+        "<ScannerStatus xmlns=\"http://schemas.hp.com/imaging/escl/2011/05/03\"><State>Idle</State>\
+         <AdfState>ScannerAdfEmpty</AdfState></ScannerStatus>",
+        // Prefixes swapped between the two elements.
+        "<a:ScannerStatus><b:State>Idle</b:State><c:AdfState>ScannerAdfEmpty</c:AdfState></a:ScannerStatus>",
+    ] {
+        assert_eq!(
+            status(xml),
+            EsclStatus {
+                state: PwgState::Idle,
+                adf: AdfState::Empty
+            },
+            "{xml}"
+        );
+    }
+}
+
+#[test]
+fn element_order_attributes_comments_and_cdata_are_tolerated() {
+    let xml = "<?xml version='1.0'?><!-- made by a scanner -->\
+        <scan:ScannerStatus xmlns:scan='s' id=\"1\" note='a &gt; b'>\
+        <scan:AdfState lang=\"en\" ><![CDATA[ScannerAdfLoaded]]></scan:AdfState>\
+        <!-- <pwg:State>Down</pwg:State> -->\
+        <pwg:State kind='x'>Processing</pwg:State></scan:ScannerStatus>";
+    assert_eq!(
+        status(xml),
+        EsclStatus {
+            state: PwgState::Processing,
+            adf: AdfState::Loaded
+        }
+    );
+}
+
+#[test]
+fn state_elements_deeper_in_the_document_are_not_the_scanners_state() {
+    let xml = "<scan:ScannerStatus><pwg:State>Idle</pwg:State>\
+        <scan:Jobs><pwg:JobInfo><pwg:State>Down</pwg:State>\
+        <scan:AdfState>ScannerAdfJam</scan:AdfState></pwg:JobInfo></scan:Jobs>\
+        <scan:AdfState>ScannerAdfEmpty</scan:AdfState></scan:ScannerStatus>";
+    assert_eq!(
+        status(xml),
+        EsclStatus {
+            state: PwgState::Idle,
+            adf: AdfState::Empty
+        }
+    );
+}
+
+#[test]
+fn a_hostile_value_is_sanitised_and_bounded() {
+    let evil = format!("Jam\u{1b}[31m\nLine two{}", "x".repeat(500));
+    let got = adf(&doc("Idle", &evil));
+    let AdfState::Unknown(token) = got else {
+        panic!("not unknown");
+    };
+    assert_eq!(token.chars().count(), MAX_TOKEN_CHARS);
+    assert!(token.starts_with("Jam??31m?Line"), "{token}");
+    assert!(token.chars().all(|c| c.is_ascii_graphic()), "{token}");
+}
+
+#[test]
+fn sanitise_keeps_protocol_characters_replaces_the_rest_and_truncates() {
+    assert_eq!(
+        sanitise_token("ScannerAdf_Jam-2.1:x"),
+        "ScannerAdf_Jam-2.1:x"
+    );
+    assert_eq!(sanitise_token("a b\u{e9}\u{1b}\"<"), "a?b????");
+    assert_eq!(sanitise_token(&"y".repeat(100)).len(), MAX_TOKEN_CHARS);
+    assert_eq!(sanitise_token(""), "");
+}
+
+// ---- parsing: malformed input -------------------------------------------------------------
+
+#[test]
+fn malformed_input_is_an_error_never_a_panic() {
+    let cases: [(&[u8], ParseError); 15] = [
+        (b"", ParseError::Empty),
+        (b"  \r\n\t ", ParseError::Empty),
+        (b"just some text", ParseError::Empty),
+        (b"\xff\xfe\x00<\x00s\x00", ParseError::NotText),
+        (b"<html><body>404 Not Found</body></html>", ParseError::WrongRoot),
+        (b"<scan:ScannerStatus><pwg:State>Idle</pwg:State>", ParseError::Malformed),
+        (b"<scan:ScannerStatus><pwg:State>Idle</scan:State></scan:ScannerStatus>", ParseError::Malformed),
+        (b"<scan:ScannerStatus></pwg:State></scan:ScannerStatus>", ParseError::Malformed),
+        (b"<scan:ScannerStatus><pwg:State", ParseError::Malformed),
+        (b"<scan:ScannerStatus><pwg:State>Idle</pwg:State></scan:ScannerStatus><x>", ParseError::Malformed),
+        (b"<scan:ScannerStatus/>", ParseError::MissingState),
+        (b"<scan:ScannerStatus><scan:AdfState>ScannerAdfEmpty</scan:AdfState></scan:ScannerStatus>", ParseError::MissingState),
+        (b"<!DOCTYPE x [<!ENTITY a \"b\">]><scan:ScannerStatus><pwg:State>Idle</pwg:State></scan:ScannerStatus>", ParseError::Doctype),
+        (b"<scan:ScannerStatus><pwg:State>Idle<</pwg:State></scan:ScannerStatus>", ParseError::Malformed),
+        (b"<scan:ScannerStatus><!-- never closed <pwg:State>Idle</pwg:State></scan:ScannerStatus>", ParseError::Malformed),
+    ];
+    for (input, want) in cases {
+        assert_eq!(
+            parse_status(input),
+            Err(want),
+            "{:?}",
+            String::from_utf8_lossy(input)
+        );
+    }
+}
+
+#[test]
+fn an_oversized_reply_is_refused_before_it_is_read() {
+    let mut big = doc("Idle", "ScannerAdfEmpty").into_bytes();
+    big.extend(std::iter::repeat_n(b' ', MAX_BODY));
+    assert_eq!(parse_status(&big), Err(ParseError::TooLarge));
+}
+
+#[test]
+fn deeply_nested_input_does_not_overflow_the_stack() {
+    let mut xml = String::from("<scan:ScannerStatus>");
+    for _ in 0..5000 {
+        xml.push_str("<a>");
+    }
+    for _ in 0..5000 {
+        xml.push_str("</a>");
+    }
+    xml.push_str("</scan:ScannerStatus>");
+    assert!(parse_status(xml.as_bytes()).is_err());
+}
+
+#[test]
+fn every_prefix_of_a_good_document_parses_or_errors_without_panicking() {
+    let bytes = OBSERVED_EMPTY.as_bytes();
+    let mut ok = 0;
+    for end in 0..=bytes.len() {
+        if parse_status(&bytes[..end]).is_ok() {
+            ok += 1;
+        }
+    }
+    // Only the whole document (and the whole without its trailing newline)
+    // is a status document.
+    assert!((1..=2).contains(&ok), "{ok}");
+}
+
+// ---- the pin file ------------------------------------------------------------------------------
+
+#[test]
+fn a_missing_pin_file_is_no_pin() {
+    let dir = Scratch::new("pin-missing");
+    assert_eq!(PinFile::new(&dir.path("pin.json")).load().unwrap(), None);
+}
+
+#[test]
+fn a_stored_pin_loads_back_and_is_owner_only() {
+    let dir = Scratch::new("pin-store");
+    let path = dir.path("sub/pin.json");
+    let pin = PinFile::new(&path);
+    let fingerprint = [0xab_u8; 32];
+    pin.store_new(&fingerprint).unwrap();
+    assert_eq!(pin.load().unwrap(), Some(fingerprint));
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains(&to_hex(&fingerprint)), "{text}");
+}
+
+#[test]
+fn a_pin_is_never_replaced() {
+    let dir = Scratch::new("pin-twice");
+    let pin = PinFile::new(&dir.path("pin.json"));
+    pin.store_new(&[1; 32]).unwrap();
+    let err = pin.store_new(&[2; 32]).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(pin.load().unwrap(), Some([1; 32]));
+}
+
+#[test]
+fn a_pin_file_that_is_not_a_pin_is_invalid_data_not_no_pin() {
+    let dir = Scratch::new("pin-bad");
+    for text in [
+        "",
+        "not json",
+        "{}",
+        "{\"version\":1,\"sha256\":\"abc\"}",
+        "{\"version\":2,\"sha256\":\"00\"}",
+    ] {
+        let path = dir.path("pin.json");
+        fs::write(&path, text).unwrap();
+        let err = PinFile::new(&path).load().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{text:?}");
+    }
+}
+
+#[test]
+fn hex_is_lower_case_and_64_digits() {
+    let mut fingerprint = [0_u8; 32];
+    fingerprint[0] = 0x0f;
+    fingerprint[31] = 0xa0;
+    let hex = to_hex(&fingerprint);
+    assert_eq!(hex.len(), 64);
+    assert!(hex.starts_with("0f00") && hex.ends_with("00a0"), "{hex}");
+}
