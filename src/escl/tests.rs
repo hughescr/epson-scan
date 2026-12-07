@@ -183,18 +183,38 @@ fn a_hostile_value_is_sanitised_and_bounded() {
         panic!("not unknown");
     };
     assert_eq!(token.chars().count(), MAX_TOKEN_CHARS);
-    assert!(token.starts_with("Jam??31m?Line"), "{token}");
-    assert!(token.chars().all(|c| c.is_ascii_graphic()), "{token}");
+    assert!(token.starts_with("Jam\\x1B[31m\\x0ALine two"), "{token}");
+    assert!(token.ends_with("..."), "{token}");
+    assert!(
+        token.chars().all(|c| c.is_ascii_graphic() || c == ' '),
+        "{token}"
+    );
 }
 
 #[test]
-fn sanitise_keeps_protocol_characters_replaces_the_rest_and_truncates() {
+fn untrusted_text_keeps_printable_ascii_escapes_the_rest_and_is_bounded() {
     assert_eq!(
         sanitise_token("ScannerAdf_Jam-2.1:x"),
         "ScannerAdf_Jam-2.1:x"
     );
-    assert_eq!(sanitise_token("a b\u{e9}\u{1b}\"<"), "a?b????");
-    assert_eq!(sanitise_token(&"y".repeat(100)).len(), MAX_TOKEN_CHARS);
+    assert_eq!(
+        sanitise_token("a b\u{e9}\u{1b}\"<\\"),
+        "a b\\xC3\\xA9\\x1B\"<\\\\"
+    );
+    assert_eq!(
+        crate::escl::render_untrusted("line\r\nnext"),
+        "line\\x0D\\x0Anext"
+    );
+    let long = sanitise_token(&"y".repeat(100));
+    assert_eq!(long.len(), MAX_TOKEN_CHARS);
+    assert!(long.ends_with("..."));
+    // Escapes are never cut in half.
+    let escaped = crate::escl::render_untrusted(&"\n".repeat(30));
+    assert!(escaped.len() <= MAX_TOKEN_CHARS);
+    assert!(
+        escaped.trim_end_matches("...").ends_with("\\x0A"),
+        "{escaped}"
+    );
     assert_eq!(sanitise_token(""), "");
 }
 
@@ -295,6 +315,60 @@ fn a_pin_is_never_replaced() {
     let err = pin.store_new(&[2; 32]).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
     assert_eq!(pin.load().unwrap(), Some([1; 32]));
+}
+
+#[test]
+fn a_symlinked_pin_dangling_or_not_is_an_error_not_no_pin() {
+    let dir = Scratch::new("pin-link");
+    let real = PinFile::new(&dir.path("real/pin.json"));
+    real.store_new(&[3; 32]).unwrap();
+    let link = dir.path("pin.json");
+    std::os::unix::fs::symlink(dir.path("real/pin.json"), &link).unwrap();
+    let err = PinFile::new(&link).load().unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+    let dangling = dir.path("dangling.json");
+    std::os::unix::fs::symlink(dir.path("nowhere.json"), &dangling).unwrap();
+    let pin = PinFile::new(&dangling);
+    assert_eq!(
+        pin.load().unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    // Nor is a pin written through it.
+    assert!(pin.store_new(&[4; 32]).is_err());
+    assert!(!dir.path("nowhere.json").exists());
+}
+
+#[test]
+fn a_pin_directory_others_can_write_to_is_refused() {
+    let dir = Scratch::new("pin-dir");
+    let pin = PinFile::new(&dir.path("pins/pin.json"));
+    pin.store_new(&[5; 32]).unwrap();
+    assert_eq!(
+        fs::metadata(dir.path("pins")).unwrap().permissions().mode() & 0o777,
+        0o700,
+        "created owner-only"
+    );
+    fs::set_permissions(dir.path("pins"), fs::Permissions::from_mode(0o777)).unwrap();
+    assert_eq!(
+        pin.load().unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    fs::set_permissions(dir.path("pins"), fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn a_race_to_pin_the_same_certificate_is_not_an_error() {
+    let dir = Scratch::new("pin-race");
+    let pin = PinFile::new(&dir.path("pin.json"));
+    assert_eq!(pin.store_new(&[6; 32]).unwrap(), super::pin::Stored::New);
+    assert_eq!(pin.store_new(&[6; 32]).unwrap(), super::pin::Stored::Same);
+    let leftovers: Vec<_> = fs::read_dir(dir.path("."))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
 }
 
 #[test]

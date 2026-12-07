@@ -36,9 +36,39 @@
 //! `--blank-check pixels` the pixel rule alone decides. A side that cannot be
 //! decoded is kept. Only side indices are reported, never anything read from
 //! a page.
+//!
+//! # Before anything is decoded
+//!
+//! Every completed side's JPEG frame header is read (a prefix of the file,
+//! no decoding) and checked against the pixel limits of
+//! [`crate::spool::check_frame`], and the kept sides together must fit the
+//! job's byte limit: the pages are held in memory together for OCR and the
+//! PDF writer (bounded-memory publishing of very long documents is not
+//! built), so a job over the limit fails with a clear error instead of
+//! exhausting memory. Either failure keeps the spool.
+//!
+//! # Exactly-once publication
+//!
+//! Processing is counted in the manifest before it begins
+//! ([`Spool::begin_attempt`]) and uncounted when it ends without a crash, so
+//! a job whose processing crashed the program twice is quarantined by
+//! start-up recovery. Before the PDF becomes visible the manifest records
+//! the name about to be taken and the PDF's SHA-256 and length (the publish
+//! intent); after the rename the output directory is flushed, then the
+//! manifest says `published`, and only then is the spool deleted. Any
+//! failure in that chain keeps the spool, and the intent lets the next start
+//! recognise the published PDF instead of publishing it twice.
+//!
+//! # Stopping
+//!
+//! With [`Settings::stop`] set, the flag is checked at each phase boundary
+//! (before the blank check, before the pipeline, before publishing). A stop
+//! there ends processing cleanly: nothing is published, the spool is kept
+//! and the job stays open for the next start ([`NoDocument::Deferred`]).
 
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use chrono::{DateTime, FixedOffset};
@@ -50,9 +80,9 @@ use crate::blank::{self, THUMB_SIDE};
 use crate::imageio::DecodedImage;
 use crate::pipeline::PreparedPage;
 use crate::pipeline::cli::{PageSettings, Recognize, prepare_pages, write_document};
-use crate::publish::Staging;
+use crate::publish::{PublishError, Staging};
 use crate::reader::Reader;
-use crate::spool::Spool;
+use crate::spool::{Cleanup, JobState, PublishIntent, SideRecord, Spool, check_side_file};
 use crate::tiebreak::Context;
 
 /// How many blank candidates are confirmed in one call to Vision: bounds the
@@ -97,6 +127,8 @@ pub struct Settings<'a> {
     pub tiebreak_context: Context,
     pub strict: bool,
     pub show_text: bool,
+    /// The daemon's stop flag, checked at phase boundaries.
+    pub stop: Option<&'a AtomicBool>,
 }
 
 /// Turn a finished scan into a published document and a [`JobResult`]. See
@@ -122,6 +154,8 @@ pub fn finish(
         settings,
         err,
         warnings: Vec::new(),
+        attempt_open: false,
+        cleanup_ok: false,
     };
     for warning in warnings {
         job.warn(warning);
@@ -182,9 +216,38 @@ struct Job<'a, 'e> {
     settings: &'a Settings<'a>,
     err: &'e mut dyn Write,
     warnings: Vec<String>,
+    /// A processing attempt is counted in the manifest and not yet ended.
+    attempt_open: bool,
+    /// The publication is durable and recorded: the spool may go.
+    cleanup_ok: bool,
 }
 
 impl Job<'_, '_> {
+    /// Whether a stop was asked for (checked at phase boundaries).
+    fn stopping(&self) -> bool {
+        self.settings.stop.is_some_and(|s| s.load(Ordering::SeqCst))
+    }
+
+    /// The checks that need no decoding: every completed side's frame header
+    /// within the pixel limits, and the sides together within the job's
+    /// byte limit.
+    fn check_sides(&self) -> Result<(), String> {
+        let limits = self.spool.limits();
+        let mut total = 0_u64;
+        for side in self.spool.completed() {
+            check_side_file(&self.spool.side_path(side), limits.side_bytes)
+                .map_err(|e| format!("side {}: {e}", side.index))?;
+            total = total.saturating_add(side.bytes);
+        }
+        if total > limits.job_bytes {
+            return Err(format!(
+                "the sides total {total} bytes, over the job limit of {} bytes; \
+                 a document this large is not built (the spool is kept)",
+                limits.job_bytes
+            ));
+        }
+        Ok(())
+    }
     /// A progress line on stderr: counts, indices, timings and paths only.
     fn say(&mut self, line: &str) {
         let _ = writeln!(self.err, "{line}");
@@ -209,9 +272,27 @@ impl Job<'_, '_> {
         started: DateTime<FixedOffset>,
         clock: Instant,
     ) -> (Document, Vec<usize>) {
+        if self.stopping() {
+            self.say("stopping: processing is left for the next start");
+            return (NoDocument::Deferred.into(), Vec::new());
+        }
+        if let Err(why) = self.check_sides() {
+            self.say(&format!("could not publish: {why}"));
+            return (NoDocument::Failed(why).into(), Vec::new());
+        }
+        if let Err(e) = self.spool.begin_attempt() {
+            let why = format!("the manifest cannot count the attempt: {e}");
+            self.say(&format!("could not publish: {why}"));
+            return (NoDocument::Failed(why).into(), Vec::new());
+        }
+        self.attempt_open = true;
         let blank = self.drop_blank_sides(recognize);
         if let Err(e) = self.spool.mark_blank(&blank) {
             self.warn(format!("the manifest could not be updated: {e}"));
+        }
+        if self.stopping() {
+            self.say("stopping: processing is left for the next start");
+            return (NoDocument::Deferred.into(), blank);
         }
         if !blank.is_empty() {
             let list: Vec<String> = blank.iter().map(ToString::to_string).collect();
@@ -222,11 +303,11 @@ impl Job<'_, '_> {
                 list.join(", ")
             ));
         }
-        let kept: Vec<(usize, PathBuf)> = self
+        let kept: Vec<SideRecord> = self
             .spool
             .completed()
             .filter(|s| !blank.contains(&s.index))
-            .map(|s| (s.index, self.spool.side_path(s)))
+            .cloned()
             .collect();
         if kept.is_empty() {
             self.say("every side was blank; nothing is published");
@@ -253,35 +334,37 @@ impl Job<'_, '_> {
             max_dark_fraction: self.settings.blank_threshold,
             ..blank::Params::default()
         };
-        let sides: Vec<(usize, PathBuf)> = self
-            .spool
-            .completed()
-            .map(|s| (s.index, self.spool.side_path(s)))
-            .collect();
+        let sides: Vec<SideRecord> = self.spool.completed().cloned().collect();
         let mut candidates = Vec::new();
-        for (index, path) in sides {
-            match judge(&path, &params) {
-                Ok(true) => candidates.push((index, path)),
+        for side in sides {
+            let judged = self
+                .spool
+                .read_side(&side)
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| judge(&bytes, &params));
+            match judged {
+                Ok(true) => candidates.push(side),
                 Ok(false) => {}
                 Err(why) => self.warn(format!(
-                    "side {index}: the blank check could not run ({why}); the side is kept"
+                    "side {}: the blank check could not run ({why}); the side is kept",
+                    side.index
                 )),
             }
         }
         if self.settings.blank_check == BlankCheck::Pixels {
-            return candidates.into_iter().map(|(index, _)| index).collect();
+            return candidates.into_iter().map(|side| side.index).collect();
         }
         let mut dropped = Vec::new();
         for batch in candidates.chunks(CONFIRM_BATCH) {
             let mut images = Vec::with_capacity(batch.len());
             let mut readable = Vec::with_capacity(batch.len());
-            for (index, path) in batch {
-                match std::fs::read(path) {
+            for side in batch {
+                match self.spool.read_side(side) {
                     Ok(bytes) => {
                         images.push(bytes);
-                        readable.push(*index);
+                        readable.push(side.index);
                     }
-                    Err(e) => self.warn(format!("side {index}: {e}; the side is kept")),
+                    Err(e) => self.warn(format!("side {}: {e}; the side is kept", side.index)),
                 }
             }
             if images.is_empty() {
@@ -301,10 +384,49 @@ impl Job<'_, '_> {
         dropped
     }
 
+    /// Publish the staged PDF under `dest` or the next free name, recording
+    /// the intent (name, hash, length) in the manifest before the name
+    /// becomes visible. Returns the name and whether its folder entry is
+    /// durable.
+    fn make_visible(
+        &mut self,
+        mut staged: Staging,
+        dest: &Path,
+    ) -> Result<(std::path::PathBuf, bool), String> {
+        let (sha256, bytes) = staged.digest().map_err(|e| {
+            format!(
+                "{}: cannot read the staged document back: {e}",
+                dest.display()
+            )
+        })?;
+        let spool = &mut self.spool;
+        let published = staged.publish_numbered_with(dest, &mut |candidate| {
+            spool
+                .set_intent(PublishIntent {
+                    path: candidate.to_path_buf(),
+                    sha256,
+                    bytes,
+                })
+                .map_err(io::Error::other)
+        });
+        match published {
+            Ok(path) => Ok((path, true)),
+            Err(PublishError::NotDurable { path, source }) => {
+                self.warn(format!(
+                    "{}: its folder could not be flushed to disk ({source}); the spool is kept \
+                     and the next start finishes it without publishing again",
+                    path.display()
+                ));
+                Ok((path, false))
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     /// Run the page pipeline on the kept sides and publish the PDF.
     fn publish(
         &mut self,
-        kept: &[(usize, PathBuf)],
+        kept: &[SideRecord],
         incomplete: bool,
         recognize: Recognize<'_>,
         suggester: &dyn NameSuggester,
@@ -313,7 +435,11 @@ impl Job<'_, '_> {
     ) -> Result<Document, String> {
         let images = kept
             .iter()
-            .map(|(_, path)| std::fs::read(path).map_err(|e| format!("{}: {e}", path.display())))
+            .map(|side| {
+                self.spool
+                    .read_side(side)
+                    .map_err(|e| format!("side {}: {e}", side.index))
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let settings = self.settings;
         let pages = prepare_pages(
@@ -330,13 +456,17 @@ impl Job<'_, '_> {
             },
             self.err,
         )?;
-        for ((index, _), page) in kept.iter().zip(&pages) {
+        for (side, page) in kept.iter().zip(&pages) {
             let line = if settings.show_text {
-                format!("side {index}: {}", page.summary.with_text())
+                format!("side {}: {}", side.index, page.summary.with_text())
             } else {
-                format!("side {index}: {}", page.summary)
+                format!("side {}: {}", side.index, page.summary)
             };
             self.say(&line);
+        }
+        if self.stopping() {
+            self.say("stopping: processing is left for the next start");
+            return Ok(NoDocument::Deferred.into());
         }
 
         let name = choose_name(
@@ -357,7 +487,7 @@ impl Job<'_, '_> {
             &dest,
             self.err,
         )?;
-        let path = staged.publish_numbered(&dest).map_err(|e| e.to_string())?;
+        let (path, durable) = self.make_visible(staged, &dest)?;
         self.say(&format!(
             "published {}: {} {}{} in {:.1} s",
             path.display(),
@@ -370,8 +500,16 @@ impl Job<'_, '_> {
             },
             clock.elapsed().as_secs_f64()
         ));
-        if let Err(e) = self.spool.set_published(&path) {
-            self.warn(format!("the manifest could not be updated: {e}"));
+        if durable {
+            self.spool.end_attempt();
+            self.attempt_open = false;
+            match self.spool.set_published(&path) {
+                Ok(()) => self.cleanup_ok = true,
+                Err(e) => self.warn(format!(
+                    "the manifest could not record the publication ({e}); the spool is kept \
+                     and the next start finishes it without publishing again"
+                )),
+            }
         }
         Ok(Document::Published {
             path,
@@ -380,33 +518,74 @@ impl Job<'_, '_> {
         })
     }
 
-    /// What becomes of the spool: deleted after a successful publish unless
-    /// `--keep-spool`; deleted when it never held a side (unless
-    /// `--keep-spool`); otherwise kept, and its path said.
+    /// What becomes of the spool: deleted after a publish that is durable
+    /// and recorded, unless `--keep-spool`; deleted when it never held a side
+    /// (unless `--keep-spool`); otherwise kept, its state recorded (`held`,
+    /// `all-blank`, or still open after a failure or a stop), and its path
+    /// said.
     fn settle(mut self, document: &Document, sides_scanned: usize) -> (SpoolFate, Vec<String>) {
         let dir = self.spool.dir().to_path_buf();
         let nothing_to_lose = sides_scanned == 0;
-        let published = matches!(document, Document::Published { .. });
-        if (published || nothing_to_lose) && !self.settings.keep_spool {
-            match self.spool.remove() {
-                Ok(()) => return (SpoolFate::Removed, self.warnings),
-                Err(e) => {
-                    let _ = writeln!(self.err, "warning: the spool could not be removed: {e}");
-                    self.warnings
-                        .push(format!("the spool could not be removed: {e}"));
+        let keep = self.settings.keep_spool;
+        if self.attempt_open {
+            self.spool.end_attempt();
+        }
+        let remove = match document {
+            Document::Published { .. } => self.cleanup_ok && !keep,
+            Document::NotPublished(_) => nothing_to_lose && !keep,
+        };
+        if remove {
+            let Job {
+                spool,
+                err,
+                mut warnings,
+                ..
+            } = self;
+            let mut warn = |text: String| {
+                let _ = writeln!(err, "warning: {text}");
+                warnings.push(text);
+            };
+            match spool.remove() {
+                Ok(Cleanup::Removed) => return (SpoolFate::Removed, warnings),
+                Ok(Cleanup::LeftInPlace { dir, foreign }) => {
+                    warn(format!(
+                        "{}: the job's files are deleted, but the folder holds other files \
+                         ({}) and is left in place",
+                        dir.display(),
+                        foreign.join(", ")
+                    ));
+                    return (SpoolFate::Kept(dir), warnings);
                 }
+                Err(e) => warn(format!("the spool could not be removed: {e}")),
             }
+            let _ = writeln!(err, "kept the spool: {}", dir.display());
+            return (SpoolFate::Kept(dir), warnings);
+        }
+        let state = match document {
+            // `set_published` recorded it (or could not, and the intent
+            // covers it).
+            Document::Published { .. } => None,
+            Document::NotPublished(NoDocument::NothingScanned | NoDocument::KeptByPolicy) => {
+                Some(JobState::Held)
+            }
+            Document::NotPublished(NoDocument::AllBlank) => Some(JobState::AllBlank),
+            Document::NotPublished(NoDocument::Failed(_) | NoDocument::Deferred) => {
+                Some(JobState::Open)
+            }
+        };
+        if let Some(state) = state
+            && let Err(e) = self.spool.set_state(state)
+        {
+            self.warn(format!("the manifest could not be updated: {e}"));
         }
         let _ = writeln!(self.err, "kept the spool: {}", dir.display());
         (SpoolFate::Kept(dir), self.warnings)
     }
 }
 
-/// Whether the pixel rule calls the side at `path` a blank candidate.
-fn judge(path: &Path, params: &blank::Params) -> Result<bool, String> {
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    let image = DecodedImage::decode(&bytes).map_err(|e| e.to_string())?;
-    drop(bytes);
+/// Whether the pixel rule calls the side (its JPEG bytes) a blank candidate.
+fn judge(bytes: &[u8], params: &blank::Params) -> Result<bool, String> {
+    let image = DecodedImage::decode(bytes).map_err(|e| e.to_string())?;
     let thumb = image
         .thumbnail_gray(THUMB_SIDE)
         .map_err(|e| e.to_string())?;

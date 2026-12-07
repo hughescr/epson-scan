@@ -238,7 +238,7 @@ fn sigterm_and_sigint_stop_the_daemon_cleanly() {
             &[
                 "daemon",
                 "--observe-only",
-                "--host",
+                "--scanner-address",
                 "127.0.0.1",
                 "--escl-port",
                 &port,
@@ -276,7 +276,7 @@ fn a_daemon_that_cannot_write_its_output_directory_says_so_and_exits_1() {
         &home,
         &[
             "daemon",
-            "--host",
+            "--scanner-address",
             "127.0.0.1",
             "--escl-port",
             &port,
@@ -391,7 +391,7 @@ fn observe_only_prints_the_transitions_and_never_starts_a_job_or_writes_a_scan_d
         &[
             "daemon",
             "--observe-only",
-            "--host",
+            "--scanner-address",
             "127.0.0.1",
             "--escl-port",
             &port,

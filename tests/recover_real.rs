@@ -25,7 +25,7 @@ use scand::notify::{Notice, Notifier};
 use scand::reader::{ReadError, Reader};
 use scand::scan::job::{BlankCheck, OnFailure};
 use scand::scan::outcome::Document;
-use scand::spool::{JobParams, Phase, Spool};
+use scand::spool::{JobInfo, JobParams, Origin, Phase, Spool, SpoolLimits};
 use scand::tiebreak::Context;
 use scand::vision::{self, TextRecognizer, VisionError};
 
@@ -108,7 +108,7 @@ fn started() -> DateTime<FixedOffset> {
 
 /// A job directory as an earlier run left it: a text page front and a blank
 /// back, in this phase.
-fn leave_job(root: &Path, id: &str, phase: Phase) -> PathBuf {
+fn leave_job(root: &Path, out: &Path, id: &str, phase: Phase) -> PathBuf {
     let mut spool = Spool::create(
         root,
         id,
@@ -117,6 +117,14 @@ fn leave_job(root: &Path, id: &str, phase: Phase) -> PathBuf {
             300,
             ImageFormat::Jpeg { quality: 95 },
         )),
+        JobInfo {
+            origin: Origin::Daemon,
+            out_dir: out.to_path_buf(),
+            name: None,
+            on_failure: OnFailure::PublishPartial,
+            keep_spool: false,
+        },
+        roomy(),
     )
     .expect("create");
     for (side, bytes) in [
@@ -182,6 +190,16 @@ fn settings(out: &Path, spool: &Path) -> JobSettings {
         readers: vec![Box::new(Fake("fake-a")), Box::new(Fake("fake-b"))],
         tiebreaks: Vec::new(),
         tiebreak_context: Context::Document,
+        limits: roomy(),
+    }
+}
+
+/// The default limits without the free-space floor (a test machine's disk
+/// may be fuller than 1 GiB short).
+fn roomy() -> SpoolLimits {
+    SpoolLimits {
+        min_free_bytes: 0,
+        ..SpoolLimits::default()
     }
 }
 
@@ -219,7 +237,7 @@ fn recovery_publishes_a_scanned_job_with_real_vision_and_removes_its_spool() {
     let dir = Dir::new("recover-scanned");
     let (out, spool) = (dir.0.join("out"), dir.0.join("spool"));
     fs::create_dir(&out).unwrap();
-    let job = leave_job(&spool, "job-a", Phase::Scanned);
+    let job = leave_job(&spool, &out, "job-a", Phase::Scanned);
 
     let (report, notices, log) = recover_all(&spool, &settings(&out, &spool));
     assert_eq!(report.recovered.len(), 1, "{log:?}");
@@ -262,7 +280,7 @@ fn recovery_marks_a_job_cut_off_in_its_scan_as_incomplete() {
     let dir = Dir::new("recover-cut");
     let (out, spool) = (dir.0.join("out"), dir.0.join("spool"));
     fs::create_dir(&out).unwrap();
-    let job = leave_job(&spool, "job-b", Phase::Scanning);
+    let job = leave_job(&spool, &out, "job-b", Phase::Scanning);
 
     let (report, notices, log) = recover_all(&spool, &settings(&out, &spool));
     let expected = out.join("Scan 2026-12-06 14.30.12 (incomplete).pdf");

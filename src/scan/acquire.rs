@@ -78,6 +78,12 @@ pub fn acquire<T: Read + Write, I: FnMut()>(
     idle: I,
 ) -> Acquired {
     let mut warnings = Vec::new();
+    // The spool's side limit is the one that speaks (its error names the
+    // limit); the session's own bound stays as a backstop one side later.
+    let limits = ScanLimits {
+        max_sides: limits.max_sides.min(spool.limits().sides.saturating_add(1)),
+        ..limits
+    };
     let mut session = match Session::open(io) {
         Ok(session) => session,
         Err(error) => {

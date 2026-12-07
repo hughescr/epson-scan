@@ -331,7 +331,7 @@ fn a05_scan_job_output_holds_no_document_text() {
     use scand::scan::job::{BlankCheck, OnFailure, Settings, finish};
     use scand::scan::name::NoSuggestion;
     use scand::scan::outcome::{Link, ScanEnd, ScannerStatus};
-    use scand::spool::{JobParams, MANIFEST_NAME, Spool};
+    use scand::spool::{JobInfo, JobParams, MANIFEST_NAME, Origin, Spool, SpoolLimits};
     use scand::trigger::Feeder;
 
     let fixture = |dir: &str, name: &str| {
@@ -357,6 +357,17 @@ fn a05_scan_job_output_holds_no_document_text() {
         "job",
         started,
         JobParams::from_para(&scan_params(300)),
+        JobInfo {
+            origin: Origin::Manual,
+            out_dir: out.clone(),
+            name: None,
+            on_failure: OnFailure::PublishPartial,
+            keep_spool: true,
+        },
+        SpoolLimits {
+            min_free_bytes: 0,
+            ..SpoolLimits::default()
+        },
     )
     .unwrap();
     for (side, bytes) in [(Side::A, &text_side), (Side::B, &blank_side)] {
@@ -403,6 +414,7 @@ fn a05_scan_job_output_holds_no_document_text() {
         tiebreak_context: tiebreak::Context::default(),
         strict: false,
         show_text: false,
+        stop: None,
     };
     let text_page = vision::Page {
         width: 900,

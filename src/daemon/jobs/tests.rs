@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::fs;
 use std::io;
+use std::net::SocketAddr;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -21,15 +22,14 @@ use crate::esci2::token::Side;
 use crate::scan::job::{BlankCheck, OnFailure};
 use crate::scan::outcome::{Document, Failure, JobResult, ScanEnd, SpoolFate};
 use crate::scan::testkit::{BLANK, FakeVision, TEXT_A, pdf_page_count, pdf_page_text};
-use crate::spool::{MANIFEST_NAME, Manifest, Phase};
+use crate::spool::{FreeSpace, MANIFEST_NAME, Manifest, Phase, SpoolLimits};
 use crate::testdir::Scratch;
 use crate::tiebreak::Context;
 use crate::trigger::{Event, Feeder, ScannerAfterJob};
 
 fn target() -> JobTarget {
     JobTarget {
-        host: "192.0.2.220".to_owned(),
-        port: 1865,
+        addr: "192.0.2.220:1865".parse().unwrap(),
     }
 }
 
@@ -76,7 +76,7 @@ fn a_finished_job_frees_the_slot_for_the_next() {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let seen = calls.clone();
     let job: JobFn = Arc::new(move |t: &JobTarget| {
-        seen.lock().unwrap().push(t.clone());
+        seen.lock().unwrap().push(*t);
         JobEnd::Done(Box::new(finished_result()))
     });
     let mut jobs = ThreadJobs::new(job);
@@ -166,6 +166,10 @@ impl Env {
             readers: Vec::new(),
             tiebreaks: Vec::new(),
             tiebreak_context: Context::Document,
+            limits: SpoolLimits {
+                min_free_bytes: 0,
+                ..SpoolLimits::default()
+            },
         };
         Self { scratch, settings }
     }
@@ -194,10 +198,20 @@ struct Ran {
     end: JobEnd,
     log: Vec<String>,
     handle: Option<Handle>,
-    connects: Vec<(String, u16)>,
+    connects: Vec<SocketAddr>,
 }
 
 fn run(env: &Env, stop: &AtomicBool, steps: Option<Vec<crate::esci2::testutil::Step>>) -> Ran {
+    run_with_free(env, stop, steps, None)
+}
+
+fn run_with_free(
+    env: &Env,
+    stop: &AtomicBool,
+    steps: Option<Vec<crate::esci2::testutil::Step>>,
+    free_space: Option<FreeSpace>,
+) -> Ran {
+    let mut free_space = free_space;
     let vision = FakeVision::standard();
     let handle = RefCell::new(None);
     let connects = RefCell::new(Vec::new());
@@ -210,8 +224,8 @@ fn run(env: &Env, stop: &AtomicBool, steps: Option<Vec<crate::esci2::testutil::S
         stop,
         &target(),
         JobHooks {
-            connect: |host: &str, port: u16| {
-                connects.borrow_mut().push((host.to_owned(), port));
+            connect: |addr: SocketAddr| {
+                connects.borrow_mut().push(addr);
                 match steps {
                     Some(steps) => {
                         let (fake, h) = Fake::new(steps);
@@ -224,6 +238,7 @@ fn run(env: &Env, stop: &AtomicBool, steps: Option<Vec<crate::esci2::testutil::S
             recognize: &recognize,
             now: &now,
             idle: &mut idle,
+            free_space: free_space.take(),
         },
         &log,
     );
@@ -247,7 +262,7 @@ fn a_job_scans_the_feeder_and_publishes_one_pdf() {
     let env = Env::new();
     let stop = AtomicBool::new(false);
     let ran = run(&env, &stop, Some(two_sides()));
-    assert_eq!(ran.connects, [("192.0.2.220".to_owned(), 1865)]);
+    assert_eq!(ran.connects, ["192.0.2.220:1865".parse().unwrap()]);
     let result = done(ran.end);
     assert!(result.is_finished(), "{result:?}");
     let name = "Scan 2026-12-06 14.30.12.pdf";
@@ -321,6 +336,71 @@ fn a_stop_before_any_page_arrived_has_nothing_to_leave() {
         Event::JobFinished(ScannerAfterJob::Present(Feeder::Empty))
     );
     assert!(env.spools().is_empty());
+}
+
+#[test]
+fn a_spool_disk_below_the_free_space_floor_fails_the_job_before_the_scanner_is_contacted() {
+    let mut env = Env::new();
+    env.settings.limits.min_free_bytes = 1 << 30;
+    let stop = AtomicBool::new(false);
+    let ran = run_with_free(
+        &env,
+        &stop,
+        Some(two_sides()),
+        Some(Box::new(|_| Ok(1 << 20))),
+    );
+    assert!(ran.connects.is_empty(), "the scanner was not contacted");
+    let result = done(ran.end);
+    assert!(
+        matches!(&result.scan, ScanEnd::Failed(Failure::NotStarted(why)) if why.contains("free")),
+        "{result:?}"
+    );
+    assert!(env.spools().is_empty(), "{:?}", env.spools());
+}
+
+#[test]
+fn a_publish_that_fails_logs_its_error_and_never_the_page_text() {
+    use crate::publish::fault::{self, Point};
+    // The sentinel is document text: the page's own words, as Vision reads
+    // them. Neither the failing run nor a good one puts it in a log line, as
+    // the real log writes it.
+    const SENTINEL: &str = "Invoice received";
+    let env = Env::new();
+    let stop = AtomicBool::new(false);
+    fault::reset();
+    fault::fail_at(Point::IntentRecorded, 0);
+    let ran = run(&env, &stop, Some(two_sides()));
+    fault::reset();
+    let result = done(ran.end);
+    assert!(
+        matches!(result.document, Document::NotPublished(_)),
+        "{result:?}"
+    );
+    assert!(env.out_names().is_empty(), "{:?}", env.out_names());
+    assert_eq!(env.spools().len(), 1, "the pages are kept");
+    assert!(
+        ran.log.iter().any(|l| l.contains("injected failure")),
+        "the error reached the log: {:?}",
+        ran.log
+    );
+    let read = crate::scan::testkit::FakeVision::standard()
+        .recognize(&[crate::scan::testkit::TEXT_A.to_vec()]);
+    assert!(
+        format!("{read:?}").contains(SENTINEL),
+        "the sentinel is on the page"
+    );
+    let clean = run(&env, &stop, Some(two_sides()));
+    assert!(matches!(
+        done(clean.end).document,
+        Document::Published { .. }
+    ));
+    for line in ran.log.iter().chain(&clean.log) {
+        let written = crate::daemon::cli::log_safe(line);
+        assert!(
+            !written.contains("Invoice") && !written.contains("received"),
+            "{written}"
+        );
+    }
 }
 
 #[test]

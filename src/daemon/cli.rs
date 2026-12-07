@@ -3,7 +3,8 @@
 //!
 //! ```text
 //! scand daemon [--config FILE] [--print-config] [--observe-only] [--duration SECS]
-//!              [--host HOST] [--escl-port N] [--esci2-port N] [--settle SECS]
+//!              [--scanner-address IP] [--scanner-fingerprint HEX]
+//!              [--escl-port N] [--esci2-port N] [--settle SECS]
 //!              [--notify | --no-notify] [--scanner-name TEXT] [--pin-file FILE]
 //!              [--shutdown-wait SECS] [--dpi N] [--out-dir DIR] [--spool-dir DIR]
 //!              [--reader SPEC]... [--tiebreak SPEC]... [--tiebreak-context LEVEL]
@@ -37,6 +38,7 @@
 
 use std::ffi::OsString;
 use std::io::{self, Write};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,7 +48,7 @@ use chrono::SecondsFormat;
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::flag;
 
-use super::jobs::{ObserveJobs, ThreadJobs, real_job};
+use super::jobs::{JobSettings, ObserveJobs, ThreadJobs, real_job};
 use super::recover::recover;
 use super::{Clock, Daemon, Log, Parts, Shutdown};
 use crate::agent;
@@ -68,7 +70,8 @@ const EXIT_FAILED: u8 = 1;
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 
 const DAEMON_USAGE: &str = "usage: scand daemon [--config FILE] [--print-config] [--observe-only] [--duration SECS]\n  \
-[--host HOST] [--escl-port N] [--esci2-port N] [--settle SECS] [--notify | --no-notify]\n  \
+[--scanner-address IP] [--scanner-fingerprint HEX] [--escl-port N] [--esci2-port N]\n  \
+[--settle SECS] [--notify | --no-notify]\n  \
 [--scanner-name TEXT] [--pin-file FILE] [--shutdown-wait SECS] [--dpi N] [--out-dir DIR]\n  \
 [--spool-dir DIR] [--reader SPEC]... [--tiebreak SPEC]... [--tiebreak-context LEVEL]\n  \
 [--workers N] [--reader-timeout SECS] [--allow-remote-readers] [--keep-spool]\n  \
@@ -91,8 +94,27 @@ struct StderrLog;
 impl Log for StderrLog {
     fn line(&self, text: &str) {
         let stamp = local_now().to_rfc3339_opts(SecondsFormat::Secs, false);
-        let _ = writeln!(io::stderr().lock(), "{stamp} {text}");
+        let _ = writeln!(io::stderr().lock(), "{stamp} {}", log_safe(text));
     }
+}
+
+/// A log line with every control character (CR and LF included) written as
+/// `\xNN`: whatever reached the text, one message stays one line.
+#[must_use]
+pub fn log_safe(text: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            let mut buf = [0_u8; 4];
+            for b in c.encode_utf8(&mut buf).bytes() {
+                let _ = write!(out, "\\x{b:02X}");
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Real time, with an optional end (`--duration`).
@@ -143,14 +165,12 @@ pub fn run_daemon(args: &[OsString], env: &Env, out: &mut dyn Write, err: &mut d
     serve(&parsed, &config, err)
 }
 
-/// The scanner source: the fixed `--host`, or a Bonjour browser. `None` (with
-/// the reason on `err`) if Bonjour cannot start.
+/// The scanner source: the fixed `scanner_address`, or a Bonjour browser.
+/// `None` (with the reason on `err`) if Bonjour cannot start.
 fn start_discovery(config: &Config, err: &mut dyn Write) -> Option<Box<dyn Discovery>> {
-    if let Some(host) = &config.host {
+    if let Some(ip) = config.scanner_address {
         return Some(Box::new(StaticHost::new(Endpoint {
-            host: host.clone(),
-            escl_port: config.escl_port,
-            esci2_port: config.esci2_port,
+            status: SocketAddr::new(ip, config.escl_port),
         })));
     }
     match MdnsDiscovery::start(&config.scanner_name) {
@@ -160,7 +180,7 @@ fn start_discovery(config: &Config, err: &mut dyn Write) -> Option<Box<dyn Disco
                 err,
                 "scand daemon: {e}\n\
                  (macOS asks once for permission to find devices on the local network; \
-                 see the README, or give --host)"
+                 see the README, or give --scanner-address)"
             );
             None
         }
@@ -197,30 +217,26 @@ fn serve(args: &DaemonArgs, config: &Config, err: &mut dyn Write) -> u8 {
         std::process::id()
     ));
 
+    // Pages an earlier run left in the spool are finished before anything
+    // else, so that nothing scanned is ever lost: on a worker thread, before
+    // discovery starts, under the same stop policy as a job (it stops between
+    // jobs and at phase boundaries; a stop waits for it at most
+    // `shutdown_wait_seconds`).
+    if !observe_only && run_recovery(&settings, config, &stop, &dyn_log) == RecoveryEnd::Abandoned {
+        log.line("stopped with start-up recovery still running");
+        return 0;
+    }
+    if stop.load(Ordering::SeqCst) {
+        log.line("stopped");
+        return 0;
+    }
+
     let Some(mut discovery) = start_discovery(config, err) else {
         return EXIT_FAILED;
     };
-    let mut status = HttpsStatusClient::new(&config.pin_file, STATUS_TIMEOUT);
-    let mut notifier = Fanout(vec![Box::new(LogNotifier::new(Arc::clone(&dyn_log)))]);
-    if config.notify {
-        notifier.0.push(Box::new(MacNotifier::new(
-            MacNotifier::spawning(),
-            Arc::clone(&dyn_log),
-        )));
-    }
-
-    // Pages an earlier run left in the spool are finished before anything
-    // else, so that nothing scanned is ever lost.
-    if !observe_only {
-        recover(
-            &config.spool_dir,
-            &settings,
-            &vision_recognize,
-            &stop,
-            &mut notifier,
-            &*log,
-        );
-    }
+    let mut status = HttpsStatusClient::new(&config.pin_file, STATUS_TIMEOUT)
+        .with_fingerprint(config.scanner_fingerprint);
+    let mut notifier = make_notifier(config.notify, &dyn_log);
 
     let mut observe_jobs = ObserveJobs::default();
     let mut thread_jobs = ThreadJobs::new(real_job(
@@ -251,6 +267,7 @@ fn serve(args: &DaemonArgs, config: &Config, err: &mut dyn Write) -> u8 {
             &stop,
         );
         daemon.set_observe_only(observe_only);
+        daemon.set_esci2_port(config.esci2_port);
         daemon.run()
     };
     match outcome.shutdown {
@@ -262,6 +279,78 @@ fn serve(args: &DaemonArgs, config: &Config, err: &mut dyn Write) -> u8 {
         Shutdown::WaitExpired => log.line("stopped with a scan still running"),
     }
     0
+}
+
+/// The notifiers: the log, and the Notification Centre when enabled.
+fn make_notifier(notify: bool, log: &Arc<dyn Log>) -> Fanout {
+    let mut notifier = Fanout(vec![Box::new(LogNotifier::new(Arc::clone(log)))]);
+    if notify {
+        notifier.0.push(Box::new(MacNotifier::new(
+            MacNotifier::spawning(),
+            Arc::clone(log),
+        )));
+    }
+    notifier
+}
+
+/// How start-up recovery ended.
+#[derive(Debug, PartialEq, Eq)]
+enum RecoveryEnd {
+    Finished,
+    /// A stop came and the wait for recovery ran out.
+    Abandoned,
+}
+
+/// Run start-up recovery on its own thread; wait for it, and after a stop
+/// wait at most the shutdown wait.
+fn run_recovery(
+    settings: &Arc<JobSettings>,
+    config: &Config,
+    stop: &Arc<AtomicBool>,
+    log: &Arc<dyn Log>,
+) -> RecoveryEnd {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spool_dir = config.spool_dir.clone();
+    let notify = config.notify;
+    let (worker_settings, worker_stop, worker_log) =
+        (Arc::clone(settings), Arc::clone(stop), Arc::clone(log));
+    let spawned = std::thread::Builder::new()
+        .name("scand-recovery".to_owned())
+        .spawn(move || {
+            let mut notifier = make_notifier(notify, &worker_log);
+            recover(
+                &spool_dir,
+                &worker_settings,
+                &vision_recognize,
+                &worker_stop,
+                &mut notifier,
+                &*worker_log,
+            );
+            let _ = tx.send(());
+        });
+    if let Err(e) = spawned {
+        log.line(&format!(
+            "start-up recovery could not start ({}); the spool is left for the next start",
+            e.kind()
+        ));
+        return RecoveryEnd::Finished;
+    }
+    loop {
+        match rx.recv_timeout(super::TICK) {
+            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return RecoveryEnd::Finished;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if stop.load(Ordering::SeqCst) {
+            return match rx.recv_timeout(config.shutdown_wait) {
+                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    RecoveryEnd::Finished
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => RecoveryEnd::Abandoned,
+            };
+        }
+    }
 }
 
 /// `SIGTERM` and `SIGINT` set `stop`; a second one ends the process.
@@ -333,17 +422,20 @@ pub fn run_install(args: &[OsString], env: &Env, out: &mut dyn Write, err: &mut 
         duration: None,
         flags: Raw::default(),
     };
-    if let Err(e) = load(&check, env.home.as_deref()) {
-        let _ = writeln!(
-            err,
-            "scand install-agent: the configuration is not usable: {e}"
-        );
-        return if matches!(e, ConfigError::Read { .. }) {
-            EXIT_FAILED
-        } else {
-            EXIT_USAGE
-        };
-    }
+    let checked = match load(&check, env.home.as_deref()) {
+        Ok(checked) => checked,
+        Err(e) => {
+            let _ = writeln!(
+                err,
+                "scand install-agent: the configuration is not usable: {e}"
+            );
+            return if matches!(e, ConfigError::Read { .. } | ConfigError::Untrusted { .. }) {
+                EXIT_FAILED
+            } else {
+                EXIT_USAGE
+            };
+        }
+    };
     if env.exe.components().any(|c| c.as_os_str() == "target") {
         let _ = writeln!(
             err,
@@ -357,6 +449,7 @@ pub fn run_install(args: &[OsString], env: &Env, out: &mut dyn Write, err: &mut 
         &env.exe,
         config.as_deref(),
         env.uid,
+        checked.shutdown_wait.as_secs(),
         dry_run,
         out,
     ) {

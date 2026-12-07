@@ -10,9 +10,43 @@
 //! workers finish what is queued and exit.
 
 use std::collections::VecDeque;
+use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, ScopedJoinHandle};
 use std::time::{Duration, Instant};
+
+#[cfg(test)]
+thread_local! {
+    /// Test only: the worker number whose start fails.
+    pub(crate) static FAIL_SPAWN_AT: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Start worker `n` on `scope`, failing (not panicking) when the system
+/// cannot create the thread.
+///
+/// # Errors
+/// The thread creation's error.
+pub(super) fn spawn_worker<'scope, F, T>(
+    scope: &'scope thread::Scope<'scope, '_>,
+    n: usize,
+    body: F,
+) -> io::Result<ScopedJoinHandle<'scope, T>>
+where
+    F: FnOnce() -> T + Send + 'scope,
+    T: Send + 'scope,
+{
+    #[cfg(test)]
+    if FAIL_SPAWN_AT.with(std::cell::Cell::get) == Some(n) {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "test: thread creation refused",
+        ));
+    }
+    let _ = n;
+    thread::Builder::new().spawn_scoped(scope, body)
+}
 
 use super::ReadOutcome;
 use crate::reader::sanitise::MAX_READING;

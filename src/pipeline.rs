@@ -538,6 +538,8 @@ pub enum PipelineError {
         /// The writer's error.
         error: PdfError,
     },
+    /// A reader worker thread could not be created.
+    Spawn(std::io::ErrorKind),
 }
 
 impl fmt::Display for PipelineError {
@@ -552,6 +554,7 @@ impl fmt::Display for PipelineError {
                 error,
             } => write!(f, "page {}: {error}", page + 1),
             Self::Pdf { page: None, error } => write!(f, "{error}"),
+            Self::Spawn(kind) => write!(f, "a reader worker thread could not start ({kind})"),
         }
     }
 }
@@ -1186,15 +1189,27 @@ where
     let workers = if readers.is_empty() {
         0
     } else {
-        options.workers.max(1)
+        options.workers.clamp(1, cli::MAX_WORKERS)
     };
 
-    let (recognized, mut done, crops) = thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers)
-            .map(|_| scope.spawn(|| queue.work(readers, t0)))
-            .collect();
-        // However the producer ends, the workers are told to finish.
+    let scoped = thread::scope(|scope| {
+        // However the producer ends (a worker that cannot start included),
+        // the workers are told to finish: the guard exists before the first
+        // worker does.
         let closer = CloseOnDrop(&queue);
+        let mut handles = Vec::with_capacity(workers);
+        for n in 0..workers {
+            match pool::spawn_worker(scope, n, || queue.work(readers, t0)) {
+                Ok(handle) => handles.push(handle),
+                Err(e) => {
+                    drop(closer);
+                    for handle in handles {
+                        let _ = handle.join();
+                    }
+                    return Err(PipelineError::Spawn(e.kind()));
+                }
+            }
+        }
 
         for (page, image) in images.iter().enumerate() {
             for &reader in &page_readers {
@@ -1234,8 +1249,9 @@ where
                 Err(panic) => std::panic::resume_unwind(panic),
             }
         }
-        (recognized, done, crops)
+        Ok((recognized, done, crops))
     });
+    let (recognized, mut done, crops) = scoped?;
     if recognized.len() != images.len() {
         return Err(PipelineError::PageCount {
             expected: images.len(),

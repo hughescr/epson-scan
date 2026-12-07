@@ -146,12 +146,17 @@ pub(crate) fn parse_timeout(text: &str) -> Result<Duration, String> {
         })
 }
 
-/// The value of `--workers`: a whole number of at least 1.
+/// The most reader worker threads (`--workers`, `workers`).
+pub const MAX_WORKERS: usize = 64;
+
+/// The value of `--workers`: a whole number from 1 to [`MAX_WORKERS`].
 pub(crate) fn parse_workers(text: &str) -> Result<usize, String> {
     text.parse::<usize>()
         .ok()
-        .filter(|&n| n >= 1)
-        .ok_or_else(|| format!("--workers needs a whole number of at least 1, got {text:?}"))
+        .filter(|n| (1..=MAX_WORKERS).contains(n))
+        .ok_or_else(|| {
+            format!("--workers needs a whole number from 1 to {MAX_WORKERS}, got {text:?}")
+        })
 }
 
 /// The value of `--dpi`: a number from [`MIN_DPI`] to [`MAX_DPI`].

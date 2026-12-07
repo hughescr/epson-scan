@@ -960,6 +960,8 @@ fn record_writes_an_owner_only_transcript_that_replays_the_session() {
         "replayed",
         started(),
         JobParams::from_para(&scan_params(300)),
+        crate::spool::test_info(&scratch.path("out")),
+        crate::spool::test_limits(),
     )
     .unwrap();
     let mut replay = Replay::parse(&text).unwrap();

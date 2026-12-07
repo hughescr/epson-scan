@@ -12,6 +12,7 @@ use std::path::PathBuf;
 
 use crate::esci2::session::SessionError;
 use crate::esci2::token::DeviceError;
+use crate::spool::LimitError;
 use crate::trigger::{Event, Feeder, ScannerAfterJob};
 
 /// The program finished its job: a complete document is published.
@@ -90,6 +91,11 @@ pub enum Failure {
     /// The spool could not store a side (a full disk, or data that is not a
     /// whole JPEG).
     Spool(String),
+    /// A limit stopped the scan (a side or the job too large, too many
+    /// sides, the deadline, the free-space floor) or refused a side (over
+    /// the pixel limits): the scanner is treated as misbehaving, like a
+    /// device error. The text is the limit, never document text.
+    Limit(String),
     /// The job could not be set up and the scanner was never contacted (the
     /// output directory is not writable, the spool could not be created). The
     /// text is a path and an error kind, never document text. Used by the
@@ -101,8 +107,12 @@ pub enum Failure {
     Interrupted,
 }
 
+/// A device error code as it is shown: it comes off the network, so it goes
+/// through [`crate::escl::render_untrusted_bytes`] (trailing spaces trimmed
+/// first).
 fn show_code(code: [u8; 4]) -> String {
-    String::from_utf8_lossy(&code).trim_end().to_owned()
+    let end = code.iter().rposition(|&b| b != b' ').map_or(0, |at| at + 1);
+    crate::escl::render_untrusted_bytes(&code[..end])
 }
 
 impl Failure {
@@ -116,7 +126,10 @@ impl Failure {
             SessionError::Cancelled => (Self::Cancelled, Link::Up),
             SessionError::Stalled { .. } => (Self::Stalled, Link::Up),
             SessionError::LockRefused { .. } => (Self::Busy, Link::Up),
-            SessionError::Sink(e) => (Self::Spool(e.to_string()), Link::Up),
+            SessionError::Sink(e) => match LimitError::from_io(e) {
+                Some(limit) => (Self::Limit(limit.to_string()), Link::Up),
+                None => (Self::Spool(e.to_string()), Link::Up),
+            },
             SessionError::Protocol(_)
             | SessionError::Token(_)
             | SessionError::Frame(_)
@@ -139,6 +152,7 @@ impl Failure {
             Self::ConnectionLost(kind) => format!("connection lost: {kind}"),
             Self::Protocol(_) => "protocol error".to_owned(),
             Self::Spool(_) => "spool error".to_owned(),
+            Self::Limit(_) => "limit exceeded".to_owned(),
             Self::NotStarted(_) => "not started".to_owned(),
             Self::Interrupted => "interrupted".to_owned(),
         }
@@ -172,6 +186,7 @@ impl fmt::Display for Failure {
             }
             Self::Protocol(why) => write!(f, "the scanner broke the protocol: {why}"),
             Self::Spool(why) => write!(f, "the spool could not store a side: {why}"),
+            Self::Limit(why) => write!(f, "the scan was stopped by a limit: {why}"),
             Self::NotStarted(why) => write!(f, "the job could not be set up: {why}"),
             Self::Interrupted => {
                 f.write_str("the scan did not end normally (the program stopped during it)")
@@ -203,6 +218,9 @@ pub enum NoDocument {
     /// Processing or publishing failed; the text is an error kind and a path,
     /// never document text.
     Failed(String),
+    /// A stop request arrived at a phase boundary: processing was left for
+    /// the next start, and the spool is kept.
+    Deferred,
 }
 
 /// What became of the pages.

@@ -6,8 +6,8 @@ use std::path::PathBuf;
 
 use super::jobs::ObserveJobs;
 use super::testkit::{
-    EMPTY, FAIL, LOADED, Reading, Run, Scenario, appeared, connection_lost, jammed,
-    jammed_after_two_sides, s, scanned_ok,
+    EMPTY, FAIL, FINGERPRINT, LOADED, Reading, Run, Scenario, appeared, connection_lost,
+    endpoint_at, jammed, jammed_after_two_sides, s, scanned_ok,
 };
 use super::{JobEnd, Shutdown, Timing};
 use crate::discover::DiscoveryEvent;
@@ -56,8 +56,7 @@ fn power_on_with_paper_waits_the_settle_delay_then_runs_one_job() {
     assert_eq!(run.start_times(), [s(5)]);
     assert_eq!(run.time_of(JobFinished(Present(Empty))), s(15));
     // Exactly one job, aimed at the scanner's ESC/I-2 port.
-    assert_eq!(run.started[0].1.host, "192.0.2.220");
-    assert_eq!(run.started[0].1.port, 1865);
+    assert_eq!(run.started[0].1.addr, "192.0.2.220:1865".parse().unwrap());
     assert_eq!(run.outcome.state, Waiting);
     assert_eq!(run.outcome.shutdown, Shutdown::NoJob);
     // The finished document is announced.
@@ -652,4 +651,150 @@ fn log_lines_carry_states_events_times_and_tokens_only() {
         assert!(line.chars().all(|c| !c.is_control()), "{line:?}");
         assert!(line.len() < 300, "{line:?}");
     }
+}
+
+#[test]
+fn the_real_log_writes_every_control_character_as_an_escape_so_a_message_stays_one_line() {
+    let line = super::cli::log_safe("jam\r\nFAKE 2026 job started\u{1b}[2J\t\u{85}end");
+    assert_eq!(
+        line,
+        "jam\\x0D\\x0AFAKE 2026 job started\\x1B[2J\\x09\\xC2\\x85end"
+    );
+    assert!(!line.chars().any(char::is_control));
+}
+
+// ---- enrolment and the job's address (item 1) ---------------------------------------------------------------
+
+#[test]
+fn the_first_pin_is_logged_once_on_an_enrolled_line_with_fingerprint_and_address() {
+    let run = Scenario::until(10)
+        .discover(0, appeared())
+        .status(0, EMPTY)
+        .enrols()
+        .run();
+    let hex = crate::escl::pin::to_hex(&FINGERPRINT);
+    let enrolled: Vec<&String> = run
+        .lines
+        .iter()
+        .filter(|l| l.starts_with("ENROLLED"))
+        .collect();
+    assert_eq!(enrolled.len(), 1, "{:?}", run.lines);
+    assert!(enrolled[0].contains(&hex), "{enrolled:?}");
+    assert!(enrolled[0].contains("192.0.2.220:443"), "{enrolled:?}");
+    assert!(enrolled[0].contains("delete the pin file"), "{enrolled:?}");
+}
+
+#[test]
+fn observe_only_prints_the_certificate_fingerprint_once() {
+    let mut jobs = ObserveJobs::default();
+    let run = Scenario::until(10)
+        .discover(0, appeared())
+        .status(0, EMPTY)
+        .observe_only()
+        .run_with(&mut jobs);
+    let hex = crate::escl::pin::to_hex(&FINGERPRINT);
+    assert_eq!(run.lines_with(&hex), 1, "{:?}", run.lines);
+}
+
+#[test]
+fn a_job_goes_to_the_verified_address_on_the_esci2_port_not_to_a_new_unverified_one() {
+    // The scanner is verified at .220 and reads Loaded, then an announcement
+    // moves it to .99 just before the settle delay ends, and before .99 can
+    // be polled (forced polls are a second apart). The machine still holds
+    // the Loaded reading, so it asks for a job: none may start, at either
+    // address, until an address proves the pin again.
+    let run = Scenario::until(20)
+        .timing(Timing {
+            settle: std::time::Duration::from_millis(800),
+            ..Timing::default()
+        })
+        .discover(0, appeared())
+        .discover_ms(400, DiscoveryEvent::Appeared(endpoint_at("192.0.2.99:443")))
+        .status(0, LOADED)
+        .impostor("192.0.2.99:443")
+        .run();
+    no_job_started(&run);
+    assert!(
+        run.polled.contains(&"192.0.2.99:443".parse().unwrap()),
+        "{:?}",
+        run.polled
+    );
+    assert_eq!(
+        run.lines_with("no address has a verified certificate"),
+        1,
+        "{:?}",
+        run.lines
+    );
+}
+
+#[test]
+fn a_withdrawn_announcement_clears_the_verified_address() {
+    let run = Scenario::until(20)
+        .discover(0, appeared())
+        .discover(1, DiscoveryEvent::Disappeared)
+        .status(0, LOADED)
+        .run();
+    no_job_started(&run);
+}
+
+// ---- discovery churn (item 12) ----------------------------------------------------------------------------
+
+#[test]
+fn a_storm_of_announcements_forces_at_most_one_poll_a_second() {
+    let mut scenario = Scenario::until(5).status(0, EMPTY);
+    for i in 0..50 {
+        scenario = scenario.discover_ms(i * 40, appeared());
+    }
+    let run = scenario.run();
+    // 50 announcements in 2 s: the polls they force are at least 1 s
+    // apart.
+    let times: Vec<_> = run.polls.iter().map(|(at, _)| *at).collect();
+    for pair in times.windows(2) {
+        assert!(pair[1].saturating_sub(pair[0]) >= s(1), "{times:?}");
+    }
+    assert!(times.len() <= 5, "{times:?}");
+    // The endpoint did not change: it was logged once.
+    assert_eq!(run.lines_with("announced at"), 1);
+}
+
+#[test]
+fn the_next_poll_is_measured_from_the_end_of_a_slow_poll() {
+    let run = Scenario::until(30)
+        .discover(0, appeared())
+        .status(0, EMPTY)
+        .polls_take_ms(1500)
+        .run();
+    let times: Vec<_> = run.polls.iter().map(|(at, _)| *at).collect();
+    assert!(times.len() >= 3, "{times:?}");
+    for pair in times.windows(2) {
+        // A 2 s interval after a poll that took 1.5 s.
+        assert!(
+            pair[1].saturating_sub(pair[0]) >= s(2) + std::time::Duration::from_millis(1500),
+            "{times:?}"
+        );
+    }
+}
+
+// ---- shutdown (item 13) ---------------------------------------------------------------------------------
+
+#[test]
+fn a_stop_that_arrives_just_before_a_job_would_start_starts_no_job() {
+    // Polls every second; the settle delay ends at 5 s, in the same pass of
+    // the loop as the poll during which the stop arrives.
+    let run = Scenario::until(30)
+        .timing(Timing {
+            poll: s(1),
+            ..Timing::default()
+        })
+        .discover(0, appeared())
+        .status(0, LOADED)
+        .stop_during_poll_at(s(5))
+        .run();
+    no_job_started(&run);
+    assert_eq!(
+        run.lines_with("the service is stopping"),
+        1,
+        "{:?}",
+        run.lines
+    );
 }

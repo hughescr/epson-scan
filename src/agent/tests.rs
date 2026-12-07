@@ -105,7 +105,7 @@ fn a_dry_run_prints_the_plist_and_the_commands_and_writes_nothing() {
     let home = dir.path("home");
     fs::create_dir(&home).unwrap();
     let mut out = Vec::new();
-    let plan = install(Some(&home), Path::new(EXE), None, 501, true, &mut out).unwrap();
+    let plan = install(Some(&home), Path::new(EXE), None, 501, 600, true, &mut out).unwrap();
     assert_eq!(
         plan.plist_path,
         home.join("Library/LaunchAgents/com.hughescr.scand.plist")
@@ -156,6 +156,7 @@ fn install_writes_the_plist_and_the_log_directory_and_prints_the_commands() {
         Path::new(EXE),
         Some(Path::new("/c.json")),
         502,
+        120,
         false,
         &mut out,
     )
@@ -173,9 +174,10 @@ fn install_writes_the_plist_and_the_log_directory_and_prints_the_commands() {
             .to_str()
             .unwrap()
     );
+    assert_eq!(json["ExitTimeOut"], 150, "the shutdown wait plus 30 s");
     assert_eq!(
         fs::metadata(&plan.plist_path).unwrap().permissions().mode() & 0o777,
-        0o644
+        0o600
     );
     assert!(plan.log_dir.is_dir());
     let out = text(out);
@@ -206,6 +208,7 @@ fn installing_again_replaces_the_plist() {
         Path::new("/old/scand"),
         None,
         501,
+        600,
         false,
         &mut Vec::new(),
     )
@@ -215,6 +218,7 @@ fn installing_again_replaces_the_plist() {
         Path::new("/new/scand"),
         None,
         501,
+        600,
         false,
         &mut Vec::new(),
     )
@@ -234,6 +238,7 @@ fn uninstall_removes_the_plist_keeps_the_logs_and_prints_the_bootout() {
         Path::new(EXE),
         None,
         501,
+        600,
         false,
         &mut Vec::new(),
     )
@@ -258,7 +263,7 @@ fn uninstall_removes_the_plist_keeps_the_logs_and_prints_the_bootout() {
 #[test]
 fn without_a_home_directory_nothing_is_attempted() {
     assert!(matches!(
-        install(None, Path::new(EXE), None, 501, false, &mut Vec::new()),
+        install(None, Path::new(EXE), None, 501, 600, false, &mut Vec::new()),
         Err(AgentError::NoHome)
     ));
     assert!(matches!(
@@ -277,10 +282,88 @@ fn a_relative_program_path_is_refused_because_launchd_would_run_it_from_nowhere(
         Path::new("target/debug/scand"),
         None,
         501,
+        600,
         false,
         &mut Vec::new(),
     )
     .unwrap_err();
     assert!(matches!(err, AgentError::NoExe(_)), "{err}");
     assert!(dir.names_in(&home).is_empty());
+}
+
+fn try_install(home: &Path, exe: &Path, config: Option<&Path>) -> Result<String, AgentError> {
+    let mut out = Vec::new();
+    install(Some(home), exe, config, 501, 600, false, &mut out).map(|_| text(out))
+}
+
+#[test]
+fn a_path_with_a_control_character_or_not_utf8_is_refused_not_altered() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = Scratch::new("agent-badpath");
+    let home = dir.path("home");
+    fs::create_dir(&home).unwrap();
+    for exe in ["/opt/sc\nand", "/opt/sc\u{7}and", "/opt/sc\u{9b}and"] {
+        let err = try_install(&home, Path::new(exe), None).unwrap_err();
+        assert!(matches!(err, AgentError::BadPath(_)), "{exe:?}: {err}");
+    }
+    let config = Path::new("/c\r.json");
+    assert!(matches!(
+        try_install(&home, Path::new(EXE), Some(config)).unwrap_err(),
+        AgentError::BadPath(_)
+    ));
+    let not_utf8 = Path::new(std::ffi::OsStr::from_bytes(b"/opt/\xff/scand"));
+    assert!(matches!(
+        try_install(&home, not_utf8, None).unwrap_err(),
+        AgentError::BadPath(_)
+    ));
+    let weird_home = dir.path("ho\tme");
+    fs::create_dir(&weird_home).unwrap();
+    assert!(matches!(
+        try_install(&weird_home, Path::new(EXE), None).unwrap_err(),
+        AgentError::BadPath(_)
+    ));
+    assert!(dir.names_in(&home).is_empty(), "nothing was written");
+}
+
+#[test]
+fn the_printed_launchctl_command_quotes_the_plist_path_for_the_shell() {
+    let dir = Scratch::new("agent-quote");
+    let home = dir.path("my home's");
+    fs::create_dir(&home).unwrap();
+    let out = try_install(&home, Path::new(EXE), None).unwrap();
+    let plist = home.join("Library/LaunchAgents/com.hughescr.scand.plist");
+    let quoted = format!("'{}'", plist.to_str().unwrap().replace('\'', "'\\''"));
+    assert!(
+        out.contains(&format!("launchctl bootstrap gui/501 {quoted}")),
+        "{out}"
+    );
+    assert_eq!(super::shell_quote("/plain/path.plist"), "/plain/path.plist");
+    assert_eq!(super::shell_quote("a b"), "'a b'");
+    assert_eq!(super::shell_quote("$(x)"), "'$(x)'");
+}
+
+#[test]
+fn directories_others_can_write_to_and_a_symlinked_log_file_are_refused() {
+    let dir = Scratch::new("agent-trust");
+    let home = dir.path("home");
+    fs::create_dir(&home).unwrap();
+    let agents = home.join("Library/LaunchAgents");
+    fs::create_dir_all(&agents).unwrap();
+    fs::set_permissions(&agents, fs::Permissions::from_mode(0o777)).unwrap();
+    let err = try_install(&home, Path::new(EXE), None).unwrap_err();
+    assert!(matches!(err, AgentError::Untrusted { .. }), "{err}");
+    assert!(dir.names_in(&agents).is_empty());
+    fs::set_permissions(&agents, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let logs = home.join("Library/Logs/scand");
+    fs::set_permissions(&logs, fs::Permissions::from_mode(0o777)).unwrap();
+    let err = try_install(&home, Path::new(EXE), None).unwrap_err();
+    assert!(matches!(err, AgentError::Untrusted { .. }), "{err}");
+    fs::set_permissions(&logs, fs::Permissions::from_mode(0o700)).unwrap();
+
+    std::os::unix::fs::symlink(dir.path("elsewhere"), logs.join(LOG_FILE)).unwrap();
+    let err = try_install(&home, Path::new(EXE), None).unwrap_err();
+    assert!(matches!(err, AgentError::Untrusted { .. }), "{err}");
+    fs::remove_file(logs.join(LOG_FILE)).unwrap();
+    assert!(try_install(&home, Path::new(EXE), None).is_ok());
 }

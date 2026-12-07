@@ -125,8 +125,8 @@ Scanning therefore stays on ESC/I-2: the prototype driver works and gives
 quality control. eSCL is used for status only.
 
 The self-signed eSCL certificate is accepted for this scanner only: it is
-pinned on first contact rather than turning off certificate checks (see The
-daemon).
+pinned (on first contact, or against a fingerprint the owner sets) rather than
+turning off certificate checks (see The daemon).
 
 ### Buttons
 
@@ -172,8 +172,9 @@ All integers big-endian.
    left. `STAT` spells the error token `ERR`, `IMG ` spells it `err`; both
    are checked in the reply header and in the data block. A scan is bounded
    by `ScanLimits`: 2400 polls in a row that bring no data and no page event
-   (two minutes at one poll per 50 ms) end it as stalled, and one job may
-   start at most 2000 sides.
+   (two minutes at one poll per 50 ms) end it as stalled. The job's own side,
+   size, time and disk limits end it too (see Acquisition limits); the
+   session's bound of 2000 sides is only a backstop behind them.
 7. **Finish.** `FIN `, then unlock (type `0x2101`) and close. Always unlock,
    also on error. Once the lock request has been written, even partly, the
    scanner may hold our lock whatever happened to the reply, and a scanner
@@ -243,10 +244,21 @@ outside thing is injected (clock, discovery, status source, job runner,
 notifier, log), so tests drive it with a virtual clock and scripted timelines.
 
 - **Discovery.** The `mdns-sd` crate (pure Rust, no `dns-sd` child process)
-  browses `_uscan._tcp` for the status service and `_scanner._tcp` for the
-  scan service. The scanner's Bonjour name must contain `ES-C320W` (the
-  `scanner_name` setting). `--host` skips discovery and treats the scanner as
-  present while its status answers.
+  browses `_uscan._tcp`, the status service, and nothing else. The scanner's
+  Bonjour name must contain `ES-C320W` (the `scanner_name` setting). Any device
+  on the network can send an announcement, so only an address on the local
+  network is accepted: IPv4 private or link-local, or IPv6 unique local or
+  link-local (with its interface kept). Loopback, unspecified, multicast,
+  public and IPv4-mapped addresses are ignored. Identical announcements are
+  merged, and discovery forces at most one extra status poll a second.
+  `--scanner-address IP` (config `scanner_address`, a numeric address only; no
+  name is resolved) skips discovery and treats the scanner as present while
+  its status answers.
+- **Scan connection.** The port the scanner advertises for its scan service
+  (`_scanner._tcp`) is ignored. A job connects to the numeric address on which the latest status
+  poll verified the pinned certificate, on port 1865 (`esci2_port`) unless
+  configured. When the announced address changes or the announcement goes, no
+  job starts until the new address has proved the certificate.
 - **Status polling.** `GET /eSCL/ScannerStatus` every 2 seconds while the
   scanner answers. After a failed poll the wait doubles, up to 30 seconds.
   Three failed polls in a row, or Bonjour withdrawing the announcement, send
@@ -257,14 +269,30 @@ notifier, log), so tests drive it with a virtual clock and scripted timelines.
   client (a separate minimal HTTPS client on `rustls`, a Rust TLS library; the
   readers' HTTP client has no TLS) pins it: it trusts the first certificate and
   holds the scanner to it afterwards, as SSH does. The first certificate is
-  accepted, and its SHA-256 hash is written to the pin file (owner-only) only
-  after the scanner has also given a good status reply on that connection.
-  Afterwards a different certificate fails the handshake before any request
-  byte is sent. The handshake signature is still verified, so the peer must
-  hold the pinned certificate's private key. Names, validity dates and
-  certificate authorities are not checked. The only request ever sent is the
-  status `GET`, with no redirects and no retries. To accept a replaced
-  certificate, delete the pin file.
+  accepted, and its SHA-256 hash is written to the pin file (owner-only, in a
+  directory made 0700) only after the scanner has also given a good status
+  reply on that connection. The first pin is logged once on a line that starts
+  `ENROLLED`, with the fingerprint and the address. `--observe-only` also
+  prints the fingerprint the scanner presents. To avoid trusting whatever
+  answers first, the owner can set `scanner_fingerprint` (64 hex digits, from
+  a trusted run): first contact must then present exactly that certificate,
+  so there is no trust on first use. Afterwards a different certificate fails
+  the handshake before any request byte is sent. The handshake signature is
+  still verified, so the peer must hold the pinned certificate's private key.
+  Names, validity dates and certificate authorities are not checked. The only
+  request ever sent is the status `GET`, with no redirects and no retries, and
+  one 5-second deadline covers the whole request: connect, handshake and every
+  read. A pin file that is a symbolic link (even a dangling one), is not a
+  regular file, is malformed, or sits in a directory that others can write to
+  or that another user owns is an error, never "no pin": the daemon fails
+  closed and contacts nothing. To accept a replaced certificate, delete the pin
+  file (and update `scanner_fingerprint` if it is set).
+- **No protection for the scan itself.** ESC/I-2 is plaintext and
+  unauthenticated. The pin protects only the status channel. Sending the job to
+  the address on which the certificate was verified is not authentication:
+  someone on the network path, or who takes over the scanner's address, can
+  read the page data or replace it. Run the daemon only on a network you
+  trust.
 - **Settle.** When the settle delay is over, the machine hears
   `SettleExpired` only if the latest poll read the feeder as loaded. If the
   latest poll cannot say, the feeder is read once more at the deadline, and
@@ -275,31 +303,91 @@ notifier, log), so tests drive it with a virtual clock and scripted timelines.
   It never starts a scan and never ends a jam. At the first answer after
   absence it counts as empty. After a job that did not end well it counts as
   paper still in the feeder, so the machine goes to Blocked.
-- **Start-up recovery.** Before it watches anything, the daemon finishes every
-  job left in the spool. A job with no readable manifest, a job another
-  program has open, and a job already published are left alone. A job with no
-  complete side is removed. Any other job is processed and published, marked
-  incomplete if its scan did not finish. `--observe-only` skips recovery.
-- **Shutdown.** `SIGTERM` or `SIGINT` stops the polling. A running scan is
-  never interrupted, because a half-fed sheet is the worst thing to leave in
-  the scanner. The daemon waits up to 600 seconds (`shutdown_wait_seconds`)
-  for the scan to end. Once the pages are on disk, the job skips processing
+- **Start-up recovery.** Before discovery starts, the daemon finishes the jobs
+  an earlier run of the daemon left open in the spool. It runs on its own
+  thread, and a stop request interrupts it between jobs and between
+  processing phases. A stop that arrives during recovery waits at most the
+  shutdown wait for it. The rules:
+  - Only jobs the daemon made (origin `daemon`) whose state is `open` are
+    processed, each with the output folder, name and failure policy recorded
+    in its own manifest. Jobs made by `scand scan`, and jobs that are `held`
+    (kept by `--keep-spool` or `--on-failure keep-spool`) or `all-blank`, are
+    left untouched and listed by path.
+  - A job whose publish intent names a file that exists with the recorded
+    SHA-256 and length is recorded as published and cleaned up. It is never
+    published again. If the file is missing, the job is published again.
+  - A job whose processing was begun twice without ending (the program died
+    during it; the attempt count is written before each attempt) is
+    quarantined: left in place, never retried automatically, and listed by
+    path.
+  - A job with any file the manifest does not explain (a side file it does not
+    record), a recorded side that is missing, a length that differs, or a
+    file that cannot be read is preserved whole and listed by path: nothing of
+    it is published or deleted. Only a consistent job with no side file at all
+    is removed as empty.
+  - A job with no readable manifest, or a version-1 manifest (written before
+    the job record existed), is left untouched and listed by path. A spool
+    root or job directory that fails the trust checks is not touched at all,
+    and neither is a job that another program has open right now.
+
+  The document is marked incomplete if the scan did not finish.
+  `--observe-only` skips recovery.
+- **Shutdown.** `SIGTERM` or `SIGINT` stops the polling, and no new job
+  starts: the stop flag is checked again just before a job is dispatched. A
+  running scan is never interrupted, because a half-fed sheet is the worst
+  thing to leave in the scanner. The daemon waits up to 600 seconds for the
+  scan to end (`shutdown_wait_seconds`, default 600, and 600 is also the
+  largest value allowed). Once the pages are on disk, the job skips processing
   and leaves the spool for the next start. A second signal ends the process
   at once.
 - **Config.** `~/Library/Application Support/scand/config.json` holds the
   settings, so the background program needs no flags. Defaults come first,
   then the file, then the flags. An unknown key or a wrong type is an error.
-  It holds no secrets: reader specs name models, never keys. `--print-config`
-  shows the effective settings.
+  The file must be a regular file (not reached through a symbolic link), owned
+  by the owner, not writable by group or others, and at most 256 KiB; its
+  directory must be owned by the owner and not writable by group or others.
+  Otherwise it is refused, not read. It holds no secrets: reader specs name
+  models, never keys. `--print-config` shows the effective settings. Besides
+  the scan settings, the keys include `scanner_address`, `scanner_fingerprint`,
+  `escl_port`, `esci2_port`, `scanner_name`, `pin_file`, `shutdown_wait_seconds`
+  (1 to 600), `workers` (1 to 64) and the acquisition limits below.
+- **Acquisition limits.** A scan that reaches any of these stops cleanly,
+  releases the scanner and keeps the sides already complete. The daemon takes
+  the values from the config file; `scand scan` uses the defaults.
+
+  | Key | Default | Limit |
+  |---|---|---|
+  | `max_side_mib` | 64 | the size of one side |
+  | `max_job_mib` | 4096 | all sides of one job |
+  | `max_sides` | 400 | the number of sides (at most 9999) |
+  | `scan_deadline_seconds` | 1800 | the time one acquisition may take |
+  | `min_free_mib` | 1024 | free space on the spool's disk, checked before the job and at least every 16 MiB written |
+
+  Before any side is decoded or sent to Vision, its JPEG frame header is read
+  (no decoding), and a side that is more than 40,000 pixels wide or tall, or
+  more than 250 megapixels in all, fails the job as a device error. The sides
+  before it stay. The in-memory step after the scan is bounded by the job
+  limit; a job above it fails with a clear error and keeps its spool.
 - **Notifier.** Every notice goes to the log. With `--notify`, a macOS
   notification is also posted through `osascript`, with fixed text and the
   document's file name, never its words. It is a stand-in until an app bundle
   proves necessary (see macOS permissions and packaging).
+- **Log text.** A log line never holds document text. Every string that came
+  off the network (an unknown `AdfState` value, a device error code, a Bonjour
+  name) is written as printable ASCII, with every other byte as `\xNN`, and cut
+  to at most 64 characters. The log writer also escapes every control
+  character, so a CR or LF can never start a second line.
 - **LaunchAgent.** `scand install-agent` writes
   `~/Library/LaunchAgents/com.hughescr.scand.plist` (`RunAtLoad`, `KeepAlive`,
-  output to `~/Library/Logs/scand/scand.log`, `ExitTimeOut` 630 seconds, a
-  margin over the shutdown wait) and prints the `launchctl bootstrap` command.
-  It never loads the agent itself. `scand uninstall-agent` removes the plist.
+  output to `~/Library/Logs/scand/scand.log`, `ExitTimeOut` the effective
+  shutdown wait plus 30 seconds, so launchd does not kill a job that is still
+  releasing the scanner) and prints the `launchctl bootstrap` command. The
+  plist is written with mode 0600 through a new, uniquely named temporary file
+  that is then renamed into place. A path that is not valid UTF-8 or holds a
+  control character is refused, and so is a `~/Library/LaunchAgents` or log
+  folder that is not owned by the owner or is writable by group or others, or a
+  log file that is a symbolic link. It never loads the agent itself.
+  `scand uninstall-agent` removes the plist.
   `--observe-only` runs the whole loop except the job and the spool, for a
   first look with the real scanner.
 
@@ -328,9 +416,16 @@ One job per feeder load:
    an existing file (macOS `renamex_np` with `RENAME_EXCL`); on a name
    collision, add a numeric suffix (` (2)`, ` (3)`, …) and retry. The library
    does this in `Staging::publish_numbered`, which `scand scan` and the daemon
-   use; `scand process` fails on a name clash instead of numbering.
+   use; `scand process` fails on a name clash instead of numbering. Before the
+   rename, the job records the name it is about to take and the SHA-256 and
+   length of the staged PDF in its manifest (the publish intent), so a restart
+   can tell whether that name already holds this job's PDF and never
+   publishes it twice.
 9. **Notify:** a macOS notification on success, jam, or failure.
-10. **Clean up.** Delete the spool only after the PDF is safely on the Desktop.
+10. **Clean up.** Delete the spool only after the PDF is safely on the Desktop:
+    the output folder's entry is flushed to disk, then the manifest says
+    `published`, and only then are the job's files removed. If the folder
+    cannot be flushed or the publication cannot be recorded, the spool stays.
 
 ### Spool (built)
 
@@ -339,18 +434,35 @@ One job is one directory, `<job-id>`, created fresh and owner-only under
 
 - `side-NNNN.jpg`, one per complete side, `NNNN` counting from 1. A side is
   written as `side-NNNN.jpg.part` as its data arrives. It is renamed only
-  after the page ended, the data starts and ends with the JPEG markers and the
-  bytes are on disk (`fsync`). A name without `.part` therefore always holds a
-  whole JPEG. Each chunk goes straight to disk, so scanning holds no side in
-  memory.
-- `manifest.json`, rewritten atomically whenever it changes: the format
-  version, job id, start time, scan parameters, the job's phase (`scanning`,
-  `scanned` or `failed`), the failure kind, the published path once there is
-  one, and per side its number, sheet, face (front or back), size, `complete`
-  and `blank`. It holds counts and kinds only, never page text.
+  after the page ended, the data starts and ends with the JPEG markers, its
+  frame header is within the pixel limits and the bytes are on disk (`fsync`).
+  A name without `.part` therefore always holds a whole JPEG. Each chunk goes
+  straight to disk, so scanning holds no side in memory.
+- `manifest.json`, rewritten atomically (temporary file, `fsync`, rename)
+  whenever it changes. Version 2 holds: the job id, start time and scan
+  parameters; the job record, that is who made the job (`daemon` or
+  `manual`), the output folder and name, the `--on-failure` policy and the
+  keep-spool flag; the job's phase (`scanning`, `scanned` or `failed`) and
+  failure kind; the job's state (`open`, or the end states `held`,
+  `all-blank` and `published`); the number of processing attempts that have
+  not ended; the publish intent (the name about to be taken, and the PDF's
+  SHA-256 and length); the published path once there is one; and per side its
+  number, sheet, face (front or back), size, `complete` and `blank`. It holds
+  counts and kinds only, never page text. A side's file name is never stored:
+  it is derived from the side's number.
+
+Trust checks guard every read of a spool. The spool root and each job
+directory must be owned by the owner and not writable by group or others. A
+manifest and the sides are opened without following symbolic links and must be
+regular files. Anything else is refused, not used. Each file is created
+exclusively with mode 0600, and each rename or create that matters is followed
+by an `fsync` of the directory, in commit order: a side's rename before the
+manifest that records it, and the output folder before the spool is deleted.
+Deleting a spool removes only the files the job made; any other file is
+reported by path and left, with the directory.
 
 After the scan, as in `scand process`, the kept sides are held in memory
-together for OCR and the PDF writer.
+together for OCR and the PDF writer, bounded by the job size limit.
 
 ### Blank sides (built)
 
@@ -370,7 +482,8 @@ does not catch it either.
 ### `scand scan` (built)
 
 `scand scan HOST` is one job from the feeder to a published PDF
-(`src/scan/`): one ESC/I-2 session, `STAT`, a duplex colour JPEG `PARA`,
+(`src/scan/`). It resolves a host name itself, unlike the daemon (see Open
+questions). It runs one ESC/I-2 session: `STAT`, a duplex colour JPEG `PARA`,
 `TRDT`, `IMG ` polls into the spool, then `FIN ` and unlock on every path.
 The same job body serves the daemon. It ends in one outcome (`JobResult`):
 whether the job finished or failed, whether the scanner is still reachable,
@@ -395,7 +508,8 @@ failure before a publish.
 ### Failure rules
 
 - **Scanned pages are never lost.** The spool stays until the PDF is saved. At
-  start-up, the daemon finishes any job left in the spool and reports it.
+  start-up, the daemon finishes the open jobs it made and reports every other
+  job left in the spool by path.
 - **Reader or hosted-model failure.** A failed reader call costs only that
   reading, and a word is replaced only where two readings still agree; where
   they do not, Vision's word stays. A failed or timed-out tiebreak request
@@ -512,7 +626,7 @@ read down each column in turn.
 2. **Blind reads, in parallel.** A reader never sees Vision's text. (Tested:
    when shown Vision's draft, Haiku copied the "B-l" error on the PNG; blind
    reads got "B-1" every time.) Reader calls of both scopes share one pool of
-   worker threads (8 by default). A failed call, or a crop that cannot be
+   worker threads (8 by default; 1 to 64 allowed). A failed call, or a crop that cannot be
    cut, costs only its own reading.
 3. **Alignment and guardrail.** Each reading is aligned, word by word, to the
    Vision words it covers: a page reading covers every word, a block reading
@@ -786,13 +900,16 @@ work: seconds per page of 12 block crops, for jobs of 1, 4 and 16 pages.
 |---|---|---|---|
 | our engine | 2.75 | 2.45 | 2.70 |
 | mlx-vlm, one crop at a time | 3.38 | 3.40 | 3.38 |
-| our engine, crops capped to about 200 dpi (`--scale 0.6667`) | 1.32 | 0.96 | 0.87 |
 
-The engine is 1.2–1.4 times faster than mlx-vlm at full resolution, and
-2.6–3.9 times faster with the crops capped at about 200 dpi. LM Studio takes
-3.0–3.6 s for one page (quiet re-measure, 2026-12-06). The engine's peak memory
-on a 12-block page is 773 MB, because the weights are mapped from LM Studio's
-file; mlx-vlm peaks at 2203 MB. Load time is 0.05–0.19 s against 0.41 s
+The engine is 1.2–1.4 times faster than mlx-vlm at full resolution. LM Studio
+takes 3.0–3.6 s for one page (quiet re-measure, 2026-12-06). Capping the
+crops (`--scale`, a cap on each crop's pixel count; the engine never takes a
+crop below the model's documented minimum of 112,896 pixels) shortens one page
+of 12 letter blocks from about 3.0 s to 1.9 s at `--scale 0.6667` (about 200
+dpi) and 1.8 s at `--scale 0.5` (about 150 dpi). The capped timings for jobs of
+4 and 16 pages have not been re-measured. The engine's peak memory on a
+12-block page is 773 MB, because the weights are mapped from LM Studio's file;
+mlx-vlm peaks at 2203 MB. Load time is 0.05–0.19 s against 0.41 s
 (`engine/paddle/ARCHITECTURE.md`, section 6).
 
 ### OvisOCR2 engine
@@ -861,15 +978,17 @@ time and not deterministic across batch size.
   124 × 64 px word becomes 612 patches, about 15 times what its own pixels
   would give), and block crops stay near native 300 dpi, so 12 blocks cost
   14,528 patches against 4960 for the whole page. Capping crops at about 200
-  dpi cuts the patches by 61 % on the synthetic set below. For OvisOCR2, an
+  dpi cuts the patches by 43 % on the synthetic set below (50,540 to 28,964)
+  and by 37 % on the 12 letter blocks (14,528 to 9,160). For OvisOCR2, an
   8-page job takes 8.0 s per page at the card resolution and 1.6 s at 1536².
 
 Accuracy evidence so far is synthetic, plus one real page:
 
-- PaddleOCR-VL: 34 synthetic crops (987 words), summed word errors 10 at the
-  current rules, 9 with crops capped at 200 dpi, and 13 at 150 dpi, which
-  lost a group of a masked card number
-  (`engine/paddle/ARCHITECTURE.md`, section 9).
+- PaddleOCR-VL: 34 synthetic crops (987 words), summed word errors 10 of 987
+  at full resolution, with `--scale 0.6667` and with `--scale 0.5`, the caps
+  making the same errors in the same crops. The runs took about 8.1 s, 4.8 s
+  and 3.9 s. The crops are clean synthetic text, so a cap needs a check on
+  real pages first (`engine/paddle/ARCHITECTURE.md`, section 9).
 - OvisOCR2: 6 synthetic pages (1395 words), 12 word errors at 2880², 11 at
   2048² and 10 at 1536², the lower resolutions keeping a masked card number
   that the card resolution loses (`engine/ovis/ARCHITECTURE.md`, section 2.4).
@@ -1122,6 +1241,14 @@ first needs them:
   engines). The provisional defaults (PaddleOCR-VL crops at about 200 dpi,
   OvisOCR2 at 2048² max pixels) await more real pages.
 - Log rotation: nothing rotates `~/Library/Logs/scand/scand.log`.
+- Manual `scand scan HOST` still resolves a host name itself; only the daemon
+  takes a numeric address.
+- The recovery worker's abandonment after the shutdown wait (a stop arrives
+  and recovery does not end in time) has no direct test.
+- The LaunchAgent plist is now written with mode 0600; that has not been tried
+  with a real `launchctl bootstrap`.
+- If `statvfs` fails, the free-space check passes and the scan goes on. Only a
+  failed write ends it.
 
 ## Prototype
 

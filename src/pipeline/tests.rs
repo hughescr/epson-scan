@@ -1073,6 +1073,35 @@ fn a_vision_failure_fails_the_run_naming_the_page() {
 }
 
 #[test]
+fn a_worker_that_cannot_start_closes_the_queue_and_fails_the_run_instead_of_hanging() {
+    let readers: Vec<Box<dyn Reader>> = vec![Box::new(Fixed("a", Some(READING_PARAGRAPH)))];
+    let images = vec![TINY_JPEG.to_vec()];
+    let recognized = std::cell::Cell::new(false);
+    pool::FAIL_SPAWN_AT.with(|f| f.set(Some(1)));
+    let result = prepare(
+        &images,
+        || {
+            recognized.set(true);
+            vec![Ok(paragraph())]
+        },
+        &readers,
+        &Options {
+            workers: 3,
+            ..Options::default()
+        },
+    );
+    pool::FAIL_SPAWN_AT.with(|f| f.set(None));
+    assert!(
+        matches!(
+            result,
+            Err(PipelineError::Spawn(std::io::ErrorKind::WouldBlock))
+        ),
+        "{result:?}"
+    );
+    assert!(!recognized.get(), "nothing was sent to Vision");
+}
+
+#[test]
 fn a_recognizer_that_returns_the_wrong_number_of_pages_is_an_error_not_a_panic() {
     let images = vec![TINY_JPEG.to_vec()];
     let result = prepare(&images, Vec::new, &[], &Options::default());

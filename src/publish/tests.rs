@@ -241,3 +241,131 @@ fn a_fresh_private_dir_is_new_or_empty_and_owner_only() {
     assert!(!is_fresh_dir_candidate(&dir.path("link")));
     assert!(create_fresh_private_dir(&dir.path("link")).is_err());
 }
+
+// ---- exactly-once publication (secfix item 5) and durability (item 6) -----------------------------
+
+#[test]
+fn in_the_hard_link_fallback_a_successful_link_is_publication_even_if_the_old_name_stays() {
+    let dir = Scratch::new("linkfallback");
+    let locked = dir.path("locked");
+    fs::create_dir(&locked).unwrap();
+    let from = locked.join("staged.part");
+    fs::write(&from, "pdf").unwrap();
+    // The old name cannot be removed: its directory is read-only.
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+    let to = dir.path("out.pdf");
+    let result = super::rename_no_replace_with(&from, &to, |_, _| {
+        Err(std::io::Error::from_raw_os_error(
+            rustix::io::Errno::NOTSUP.raw_os_error(),
+        ))
+    });
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(result.is_ok(), "the link published the file: {result:?}");
+    assert_eq!(fs::read_to_string(&to).unwrap(), "pdf");
+}
+
+#[test]
+fn the_staged_digest_is_the_sha256_and_length_of_what_was_written() {
+    let dir = Scratch::new("digest");
+    let mut s = staged(&dir, "out.pdf", "hello, scanner");
+    let (sha, len) = s.digest().unwrap();
+    assert_eq!(len, 14);
+    let want = ring::digest::digest(&ring::digest::SHA256, b"hello, scanner");
+    assert_eq!(&sha[..], want.as_ref());
+    // Writing goes on at the end after a digest.
+    s.file().write_all(b"!").unwrap();
+    assert_eq!(s.digest().unwrap().1, 15);
+}
+
+#[test]
+fn the_intent_is_recorded_for_the_free_name_just_before_the_rename() {
+    let dir = Scratch::new("intent");
+    fs::write(dir.path("out.pdf"), "taken").unwrap();
+    let s = staged(&dir, "out.pdf", "new");
+    let mut seen = Vec::new();
+    let path = s
+        .publish_numbered_with(&dir.path("out.pdf"), &mut |candidate| {
+            // Called before the rename: the name is still free.
+            assert!(!candidate.exists());
+            seen.push(candidate.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(path, dir.path("out (2).pdf"));
+    assert_eq!(seen, [dir.path("out (2).pdf")], "a taken name is skipped");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+}
+
+#[test]
+fn a_failed_intent_publishes_nothing() {
+    let dir = Scratch::new("intentfail");
+    let s = staged(&dir, "out.pdf", "new");
+    let error = s
+        .publish_numbered_with(&dir.path("out.pdf"), &mut |_| {
+            Err(std::io::Error::other("disk full"))
+        })
+        .unwrap_err();
+    assert!(matches!(error, PublishError::Intent { .. }), "{error:?}");
+    assert!(dir.names().is_empty(), "{:?}", dir.names());
+}
+
+#[test]
+fn a_publish_whose_folder_cannot_be_flushed_says_so_and_is_still_published() {
+    use super::fault::{self, Point};
+    fault::reset();
+    let dir = Scratch::new("notdurable");
+    let s = staged(&dir, "out.pdf", "new");
+    fault::fail_at(Point::SyncOutDir, 0);
+    let error = s.publish_numbered(&dir.path("out.pdf")).unwrap_err();
+    fault::reset();
+    match error {
+        PublishError::NotDurable { path, .. } => assert_eq!(path, dir.path("out.pdf")),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(fs::read_to_string(dir.path("out.pdf")).unwrap(), "new");
+}
+
+#[test]
+fn trust_checks_refuse_symlinks_foreign_owners_and_group_writable_directories() {
+    use super::{check_owned_dir, check_private_dir, current_uid, open_regular_nofollow};
+    let dir = Scratch::new("trust");
+    let uid = current_uid();
+    let private = dir.path("private");
+    fs::create_dir(&private).unwrap();
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+    check_private_dir(&private, uid).unwrap();
+    assert!(
+        check_private_dir(&private, uid + 1).is_err(),
+        "foreign owner"
+    );
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(check_private_dir(&private, uid).is_err(), "group-writable");
+    // The Desktop check judges the owner only.
+    check_owned_dir(&private, uid).unwrap();
+    assert!(check_owned_dir(&private, uid + 1).is_err());
+    symlink(&private, dir.path("link")).unwrap();
+    assert!(
+        check_private_dir(&dir.path("link"), uid).is_err(),
+        "symlink"
+    );
+
+    fs::write(dir.path("file"), "x").unwrap();
+    symlink(dir.path("file"), dir.path("filelink")).unwrap();
+    symlink(dir.path("gone"), dir.path("dangling")).unwrap();
+    assert!(open_regular_nofollow(&dir.path("file"), 10).is_ok());
+    assert!(
+        open_regular_nofollow(&dir.path("file"), 0).is_err(),
+        "too large"
+    );
+    for link in ["filelink", "dangling"] {
+        let e = open_regular_nofollow(&dir.path(link), 10).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{link}");
+    }
+    assert_eq!(
+        open_regular_nofollow(&dir.path("missing"), 10)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert!(open_regular_nofollow(&private, 10).is_err(), "a directory");
+}

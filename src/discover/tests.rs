@@ -1,49 +1,57 @@
 //! Discovery on canned mDNS data: the pure browser, the translation from the
-//! `mdns-sd` crate's events, and the static `--host` source.
+//! `mdns-sd` crate's events, and the static `scanner_address` source.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6};
 
 use mdns_sd::{ServiceEvent, ServiceInfo};
 
-use super::mdns::{Browser, Kind, SCANNER, ServiceNotice, USCAN, notice_from_event};
-use super::{Discovery, DiscoveryEvent, Endpoint, StaticHost};
+use super::mdns::{Announced, Browser, ServiceNotice, USCAN, choose_addr, notice_from_event};
+use super::{Discovery, DiscoveryEvent, Endpoint, StaticHost, acceptable_announced};
 
 const USCAN_NAME: &str = "ES-C320W Scanner._uscan._tcp.local.";
-const SCANNER_NAME: &str = "ES-C320W Scanner._scanner._tcp.local.";
 const SCANNER_IP: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 220);
 
-fn resolved(kind: Kind, label: &str, addrs: &[IpAddr], port: u16) -> ServiceNotice {
-    let suffix = match kind {
-        Kind::Uscan => "_uscan._tcp.local.",
-        Kind::Scanner => "_scanner._tcp.local.",
-    };
+fn plain(ip: &str) -> Announced {
+    Announced {
+        ip: ip.parse().unwrap(),
+        scope: 0,
+    }
+}
+
+fn resolved(label: &str, addrs: &[Announced], port: u16) -> ServiceNotice {
     ServiceNotice::Resolved {
-        kind,
-        instance: format!("{label}.{suffix}"),
+        instance: format!("{label}._uscan._tcp.local."),
         label: label.to_owned(),
         addrs: addrs.to_vec(),
         port,
     }
 }
 
-fn uscan(addrs: &[IpAddr], port: u16) -> ServiceNotice {
-    resolved(Kind::Uscan, "ES-C320W Scanner", addrs, port)
+fn uscan(addrs: &[Announced], port: u16) -> ServiceNotice {
+    resolved("ES-C320W Scanner", addrs, port)
 }
 
-fn endpoint(host: &str, escl: u16, esci2: u16) -> DiscoveryEvent {
+fn appeared(addr: &str) -> DiscoveryEvent {
     DiscoveryEvent::Appeared(Endpoint {
-        host: host.to_owned(),
-        escl_port: escl,
-        esci2_port: esci2,
+        status: addr.parse().unwrap(),
     })
 }
 
-fn v4() -> IpAddr {
-    IpAddr::V4(SCANNER_IP)
+fn v4() -> Announced {
+    Announced {
+        ip: IpAddr::V4(SCANNER_IP),
+        scope: 0,
+    }
 }
 
 fn browser() -> Browser {
     Browser::new("ES-C320W")
+}
+
+fn removed(instance: &str) -> ServiceNotice {
+    ServiceNotice::Removed {
+        instance: instance.to_owned(),
+    }
 }
 
 // ---- the browser -------------------------------------------------------------------------------
@@ -53,61 +61,42 @@ fn the_scanner_appears_when_its_escl_service_resolves() {
     let mut b = browser();
     assert_eq!(
         b.on_notice(uscan(&[v4()], 443)),
-        [endpoint("192.168.1.220", 443, 1865)]
+        [appeared("192.168.1.220:443")]
     );
 }
 
 #[test]
-fn the_esci2_port_is_taken_from_the_scanner_service_when_it_is_announced() {
+fn an_identical_announcement_is_coalesced_and_a_changed_one_is_announced() {
     let mut b = browser();
-    // The ESC/I-2 service resolves first: nothing to do yet (no status port).
-    assert!(
-        b.on_notice(resolved(Kind::Scanner, "ES-C320W Scanner", &[v4()], 1866))
-            .is_empty()
+    assert_eq!(b.on_notice(uscan(&[v4()], 443)).len(), 1);
+    for _ in 0..100 {
+        assert!(b.on_notice(uscan(&[v4()], 443)).is_empty());
+    }
+    assert_eq!(
+        b.on_notice(uscan(&[plain("192.168.1.221")], 443)),
+        [appeared("192.168.1.221:443")]
     );
     assert_eq!(
-        b.on_notice(uscan(&[v4()], 443)),
-        [endpoint("192.168.1.220", 443, 1866)]
+        b.on_notice(uscan(&[plain("192.168.1.221")], 8443)),
+        [appeared("192.168.1.221:8443")]
     );
-    // It changes later: the endpoint is announced again with the new port.
-    assert_eq!(
-        b.on_notice(resolved(Kind::Scanner, "ES-C320W Scanner", &[v4()], 1865)),
-        [endpoint("192.168.1.220", 443, 1865)]
-    );
-}
-
-#[test]
-fn a_scanner_service_with_no_escl_service_is_not_an_appearance() {
-    let mut b = browser();
-    assert!(
-        b.on_notice(resolved(Kind::Scanner, "ES-C320W Scanner", &[v4()], 1865))
-            .is_empty()
-    );
-}
-
-#[test]
-fn a_re_announcement_is_announced_again_so_the_feeder_is_read_again() {
-    let mut b = browser();
-    let first = b.on_notice(uscan(&[v4()], 443));
-    assert_eq!(b.on_notice(uscan(&[v4()], 443)), first);
 }
 
 #[test]
 fn only_a_service_whose_name_matches_is_the_scanner_ignoring_case() {
     let mut b = browser();
     assert!(
-        b.on_notice(resolved(Kind::Uscan, "HP LaserJet 4200", &[v4()], 443))
+        b.on_notice(resolved("HP LaserJet 4200", &[v4()], 443))
             .is_empty()
     );
     assert!(
-        !b.on_notice(resolved(Kind::Uscan, "es-c320w scanner", &[v4()], 443))
+        !b.on_notice(resolved("es-c320w scanner", &[v4()], 443))
             .is_empty()
     );
-    // The match text is the owner's: another scanner's name works too.
     let mut other = Browser::new("laserjet");
     assert!(
         !other
-            .on_notice(resolved(Kind::Uscan, "HP LaserJet 4200", &[v4()], 443))
+            .on_notice(resolved("HP LaserJet 4200", &[v4()], 443))
             .is_empty()
     );
 }
@@ -117,81 +106,106 @@ fn removal_of_the_resolved_instance_is_a_disappearance() {
     let mut b = browser();
     b.on_notice(uscan(&[v4()], 443));
     assert_eq!(
-        b.on_notice(ServiceNotice::Removed {
-            kind: Kind::Uscan,
-            instance: USCAN_NAME.to_owned()
-        }),
+        b.on_notice(removed(USCAN_NAME)),
         [DiscoveryEvent::Disappeared]
     );
-    // And it can come back.
     assert_eq!(
         b.on_notice(uscan(&[v4()], 443)),
-        [endpoint("192.168.1.220", 443, 1865)]
+        [appeared("192.168.1.220:443")]
     );
 }
 
 #[test]
 fn removals_that_are_not_the_status_service_in_use_change_nothing() {
     let mut b = browser();
-    // Before anything resolved.
-    assert!(
-        b.on_notice(ServiceNotice::Removed {
-            kind: Kind::Uscan,
-            instance: USCAN_NAME.to_owned()
-        })
-        .is_empty()
-    );
+    assert!(b.on_notice(removed(USCAN_NAME)).is_empty());
     b.on_notice(uscan(&[v4()], 443));
-    // The other service going away, or another instance.
-    assert!(
-        b.on_notice(ServiceNotice::Removed {
-            kind: Kind::Scanner,
-            instance: SCANNER_NAME.to_owned()
-        })
-        .is_empty()
-    );
-    assert!(
-        b.on_notice(ServiceNotice::Removed {
-            kind: Kind::Uscan,
-            instance: "Other._uscan._tcp.local.".to_owned()
-        })
-        .is_empty()
-    );
-    // Still there: the real removal still works.
+    assert!(b.on_notice(removed("Other._uscan._tcp.local.")).is_empty());
     assert_eq!(
-        b.on_notice(ServiceNotice::Removed {
-            kind: Kind::Uscan,
-            instance: USCAN_NAME.to_owned()
-        }),
+        b.on_notice(removed(USCAN_NAME)),
         [DiscoveryEvent::Disappeared]
     );
 }
 
 #[test]
-fn an_ipv4_address_is_preferred_and_the_lowest_is_chosen() {
-    let mut b = browser();
-    let link_local: IpAddr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1).into();
-    let high: IpAddr = Ipv4Addr::new(192, 168, 1, 221).into();
+fn only_private_or_link_local_unicast_addresses_are_accepted() {
+    let ok = [
+        ("10.1.2.3", 0),
+        ("172.16.0.1", 0),
+        ("192.168.1.9", 0),
+        ("169.254.10.10", 0),
+        ("fd12:3456::1", 0),
+        ("fe80::1", 4),
+    ];
+    for (ip, scope) in ok {
+        assert!(acceptable_announced(ip.parse().unwrap(), scope), "{ip}");
+    }
+    let refused = [
+        ("127.0.0.1", 0),
+        ("0.0.0.0", 0),
+        ("224.0.0.251", 0),
+        ("255.255.255.255", 0),
+        ("8.8.8.8", 0),
+        ("100.64.0.1", 0),
+        ("::1", 0),
+        ("::", 0),
+        ("ff02::fb", 0),
+        ("2001:db8::5", 0),
+        ("::ffff:10.0.0.1", 0),
+        // Link-local without its interface cannot be reached.
+        ("fe80::1", 0),
+    ];
+    for (ip, scope) in refused {
+        assert!(!acceptable_announced(ip.parse().unwrap(), scope), "{ip}");
+    }
+}
+
+#[test]
+fn ipv4_is_preferred_then_unique_local_then_scoped_link_local() {
+    let ll = Announced {
+        ip: "fe80::1".parse().unwrap(),
+        scope: 7,
+    };
+    let ula = plain("fd00::9");
+    let public = plain("8.8.8.8");
+    let loopback = plain("127.0.0.1");
     assert_eq!(
-        b.on_notice(uscan(&[link_local, high, v4()], 443)),
-        [endpoint("192.168.1.220", 443, 1865)]
+        choose_addr(
+            &[ll, ula, public, loopback, plain("192.168.1.221"), v4()],
+            443
+        ),
+        Some("192.168.1.220:443".parse().unwrap())
+    );
+    assert_eq!(
+        choose_addr(&[ll, ula, public], 443),
+        Some("[fd00::9]:443".parse().unwrap())
+    );
+    assert_eq!(
+        choose_addr(&[ll, public], 443),
+        Some(SocketAddr::V6(SocketAddrV6::new(
+            "fe80::1".parse().unwrap(),
+            443,
+            0,
+            7
+        ))),
+        "the interface is kept"
+    );
+    assert_eq!(
+        choose_addr(&[public, loopback, plain("fe80::2")], 443),
+        None
     );
 }
 
 #[test]
-fn a_global_ipv6_address_is_used_in_brackets_and_a_link_local_one_never() {
+fn an_announcement_with_no_acceptable_address_changes_nothing() {
     let mut b = browser();
-    let global: IpAddr = "2001:db8::5".parse().unwrap();
-    let link_local: IpAddr = "fe80::1".parse().unwrap();
-    assert_eq!(
-        b.on_notice(uscan(&[link_local, global], 443)),
-        [endpoint("[2001:db8::5]", 443, 1865)]
+    b.on_notice(uscan(&[v4()], 443));
+    // A hostile announcement pointing at a public or loopback address.
+    assert!(
+        b.on_notice(uscan(&[plain("8.8.8.8"), plain("127.0.0.1")], 443))
+            .is_empty()
     );
-    // Only a link-local address (it needs a zone to connect): not usable.
-    let mut c = browser();
-    assert!(c.on_notice(uscan(&[link_local], 443)).is_empty());
-    let mut d = browser();
-    assert!(d.on_notice(uscan(&[], 443)).is_empty());
+    assert!(b.on_notice(uscan(&[], 443)).is_empty());
 }
 
 #[test]
@@ -222,20 +236,12 @@ fn a_resolved_event_becomes_a_notice_with_the_unescaped_name() {
     assert_eq!(
         notice_from_event(&event),
         Some(ServiceNotice::Resolved {
-            kind: Kind::Uscan,
             instance: USCAN_NAME.to_owned(),
             label: "ES-C320W Scanner".to_owned(),
             addrs: vec![v4()],
             port: 443
         })
     );
-    let event = ServiceEvent::ServiceResolved(Box::new(
-        info(SCANNER, "ES-C320W Scanner", 1865).as_resolved_service(),
-    ));
-    let Some(ServiceNotice::Resolved { kind, port, .. }) = notice_from_event(&event) else {
-        panic!("not a notice");
-    };
-    assert_eq!((kind, port), (Kind::Scanner, 1865));
 }
 
 #[test]
@@ -245,26 +251,27 @@ fn a_removed_event_becomes_a_removed_notice_and_the_rest_are_not_notices() {
             USCAN.to_owned(),
             USCAN_NAME.to_owned()
         )),
-        Some(ServiceNotice::Removed {
-            kind: Kind::Uscan,
-            instance: USCAN_NAME.to_owned()
-        })
+        Some(removed(USCAN_NAME))
     );
     for event in [
         ServiceEvent::SearchStarted(USCAN.to_owned()),
         ServiceEvent::ServiceFound(USCAN.to_owned(), USCAN_NAME.to_owned()),
         ServiceEvent::SearchStopped(USCAN.to_owned()),
         ServiceEvent::ServiceRemoved(
-            "_http._tcp.local.".to_owned(),
-            "x._http._tcp.local.".to_owned(),
+            "_scanner._tcp.local.".to_owned(),
+            "ES-C320W Scanner._scanner._tcp.local.".to_owned(),
         ),
     ] {
         assert_eq!(notice_from_event(&event), None, "{event:?}");
     }
-    let other = ServiceEvent::ServiceResolved(Box::new(
-        info("_http._tcp.local.", "ES-C320W Web", 80).as_resolved_service(),
-    ));
-    assert_eq!(notice_from_event(&other), None);
+    // The `_scanner` (ESC/I-2) service is not used: its port is not steered
+    // by announcements.
+    for ty in ["_http._tcp.local.", "_scanner._tcp.local."] {
+        let other = ServiceEvent::ServiceResolved(Box::new(
+            info(ty, "ES-C320W Scanner", 1866).as_resolved_service(),
+        ));
+        assert_eq!(notice_from_event(&other), None, "{ty}");
+    }
 }
 
 #[test]
@@ -273,7 +280,7 @@ fn the_whole_chain_from_a_crate_event_to_a_discovery_event() {
     let events = [
         ServiceEvent::SearchStarted(USCAN.to_owned()),
         ServiceEvent::ServiceResolved(Box::new(
-            info(SCANNER, "ES-C320W Scanner", 1865).as_resolved_service(),
+            info(USCAN, "ES-C320W Scanner", 443).as_resolved_service(),
         )),
         ServiceEvent::ServiceResolved(Box::new(
             info(USCAN, "ES-C320W Scanner", 443).as_resolved_service(),
@@ -287,23 +294,18 @@ fn the_whole_chain_from_a_crate_event_to_a_discovery_event() {
         .collect();
     assert_eq!(
         got,
-        [
-            endpoint("192.168.1.220", 443, 1865),
-            DiscoveryEvent::Disappeared
-        ]
+        [appeared("192.168.1.220:443"), DiscoveryEvent::Disappeared]
     );
 }
 
-// ---- --host --------------------------------------------------------------------------------------
+// ---- scanner_address --------------------------------------------------------------------------
 
 #[test]
 fn a_static_host_appears_once_and_never_disappears() {
     let ep = Endpoint {
-        host: "192.168.1.220".to_owned(),
-        escl_port: 443,
-        esci2_port: 1865,
+        status: "192.168.1.220:443".parse().unwrap(),
     };
-    let mut s = StaticHost::new(ep.clone());
+    let mut s = StaticHost::new(ep);
     assert_eq!(s.poll(), [DiscoveryEvent::Appeared(ep)]);
     assert!(s.poll().is_empty());
     assert!(s.poll().is_empty());

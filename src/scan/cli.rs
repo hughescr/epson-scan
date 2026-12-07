@@ -57,7 +57,7 @@ use crate::pipeline::cli::{
 };
 use crate::publish::{Staging, create_private_file};
 use crate::reader::{DEFAULT_TIMEOUT, Reader, ReaderSpec, SpecOptions, distinct, parse_spec};
-use crate::spool::{JobParams, Phase, Spool, SpoolError};
+use crate::spool::{JobInfo, JobParams, Origin, Phase, Spool, SpoolError, SpoolLimits};
 use crate::tiebreak::Context;
 
 /// Where the PDF goes when `--out-dir` is not given, below the home
@@ -297,17 +297,25 @@ fn parse_on_failure(text: &str) -> Result<OnFailure, String> {
 pub fn connect_scanner(host: &str, port: u16) -> io::Result<TcpStream> {
     let mut last = io::Error::new(io::ErrorKind::NotFound, "the name resolves to no address");
     for address in (host, port).to_socket_addrs()? {
-        match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
-            Ok(stream) => {
-                stream.set_read_timeout(Some(SCAN_READ_TIMEOUT))?;
-                stream.set_write_timeout(Some(CONNECT_TIMEOUT))?;
-                stream.set_nodelay(true)?;
-                return Ok(stream);
-            }
+        match connect_addr(address) {
+            Ok(stream) => return Ok(stream),
             Err(e) => last = e,
         }
     }
     Err(last)
+}
+
+/// Connect to the scanner's ESC/I-2 port at a numeric address (no
+/// resolver), with the scan's socket timeouts.
+///
+/// # Errors
+/// The connection's error.
+pub fn connect_addr(address: std::net::SocketAddr) -> io::Result<TcpStream> {
+    let stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)?;
+    stream.set_read_timeout(Some(SCAN_READ_TIMEOUT))?;
+    stream.set_write_timeout(Some(CONNECT_TIMEOUT))?;
+    stream.set_nodelay(true)?;
+    Ok(stream)
 }
 
 /// Everything a run needs from outside the program, so tests can supply
@@ -341,6 +349,26 @@ pub fn run(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         },
     )
     .0
+}
+
+/// What becomes of the scanned sides, as the options say.
+fn job_settings<'a>(parsed: &'a Args, out_dir: &'a Path) -> Settings<'a> {
+    Settings {
+        out_dir,
+        name: parsed.name.as_deref(),
+        keep_spool: parsed.keep_spool,
+        on_failure: parsed.on_failure,
+        blank_threshold: parsed.blank_threshold,
+        blank_check: parsed.blank_check,
+        dpi: f64::from(parsed.dpi),
+        workers: parsed.workers,
+        readers: &parsed.readers,
+        tiebreaks: &parsed.tiebreaks,
+        tiebreak_context: parsed.tiebreak_context,
+        strict: parsed.strict,
+        show_text: parsed.show_text,
+        stop: None,
+    }
 }
 
 /// [`run`] with the outside world supplied. Returns the exit status and, if a
@@ -393,7 +421,20 @@ where
         }
     };
     let para = scan_params(parsed.dpi);
-    let mut spool = match create_spool(&spool_dir, started, JobParams::from_para(&para)) {
+    let info = JobInfo {
+        origin: Origin::Manual,
+        out_dir: out_dir.clone(),
+        name: parsed.name.clone(),
+        on_failure: parsed.on_failure,
+        keep_spool: parsed.keep_spool,
+    };
+    let mut spool = match create_spool(
+        &spool_dir,
+        started,
+        JobParams::from_para(&para),
+        &info,
+        SpoolLimits::default(),
+    ) {
         Ok(spool) => spool,
         Err(e) => {
             discard_record(&record);
@@ -426,21 +467,7 @@ where
         Ok(io) => scan_session(io, record, &mut spool, &para, idle),
     };
 
-    let settings = Settings {
-        out_dir: &out_dir,
-        name: parsed.name.as_deref(),
-        keep_spool: parsed.keep_spool,
-        on_failure: parsed.on_failure,
-        blank_threshold: parsed.blank_threshold,
-        blank_check: parsed.blank_check,
-        dpi: f64::from(parsed.dpi),
-        workers: parsed.workers,
-        readers: &parsed.readers,
-        tiebreaks: &parsed.tiebreaks,
-        tiebreak_context: parsed.tiebreak_context,
-        strict: parsed.strict,
-        show_text: parsed.show_text,
-    };
+    let settings = job_settings(&parsed, &out_dir);
     let result = finish(
         spool, acquired, &settings, recognize, suggester, started, err,
     );
@@ -472,18 +499,25 @@ fn resolve_dirs(args: &Args, home: Option<&Path>) -> Result<(PathBuf, PathBuf), 
         Some(dir) => dir.clone(),
         None => below_home(DEFAULT_SPOOL_DIR, "--spool-dir")?,
     };
-    Ok((out, spool))
+    // The job records where its document goes: an absolute path.
+    let absolute = |dir: PathBuf, option: &str| {
+        std::path::absolute(&dir).map_err(|e| format!("{option} {}: {e}", dir.display()))
+    };
+    Ok((absolute(out, "--out-dir")?, absolute(spool, "--spool-dir")?))
 }
 
 /// Prove the output directory is one this program can write in, by staging
 /// (and removing) a file there. The permission prompt macOS shows for the
-/// Desktop comes now, not after a scan.
+/// Desktop comes now, not after a scan. The directory must belong to this
+/// user (its mode is whatever macOS made it).
 pub(crate) fn check_out_dir(dir: &Path) -> Result<(), String> {
     match fs::metadata(dir) {
         Ok(meta) if meta.is_dir() => {}
         Ok(_) => return Err(format!("--out-dir {}: not a directory", dir.display())),
         Err(e) => return Err(format!("--out-dir {}: {e}", dir.display())),
     }
+    crate::publish::check_owned_dir(dir, crate::publish::current_uid())
+        .map_err(|e| format!("--out-dir: {e}"))?;
     Staging::create_beside(&dir.join(".scand-write-check.pdf"))
         .map(drop)
         .map_err(|e| format!("--out-dir {}: cannot write there: {e}", dir.display()))
@@ -510,6 +544,8 @@ pub(crate) fn create_spool(
     root: &Path,
     started: DateTime<FixedOffset>,
     params: JobParams,
+    info: &JobInfo,
+    limits: SpoolLimits,
 ) -> Result<Spool, SpoolError> {
     let base = started.format("%Y%m%d-%H%M%S").to_string();
     let mut attempt = 1;
@@ -519,7 +555,7 @@ pub(crate) fn create_spool(
         } else {
             format!("{base}-{attempt}")
         };
-        match Spool::create(root, &id, started, params) {
+        match Spool::create(root, &id, started, params, info.clone(), limits) {
             Err(SpoolError::Exists(path)) if attempt >= JOB_ID_ATTEMPTS => {
                 return Err(SpoolError::Exists(path));
             }

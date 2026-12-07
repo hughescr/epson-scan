@@ -44,12 +44,17 @@ pub(crate) const LOADED: Reading = Reading::Adf("ScannerAdfLoaded");
 pub(crate) const FAIL: Reading = Reading::Fail;
 
 pub(crate) fn endpoint() -> Endpoint {
+    endpoint_at("192.0.2.220:443")
+}
+
+pub(crate) fn endpoint_at(addr: &str) -> Endpoint {
     Endpoint {
-        host: "192.0.2.220".to_owned(),
-        escl_port: 443,
-        esci2_port: 1865,
+        status: addr.parse().unwrap(),
     }
 }
+
+/// The certificate fingerprint the scripted scanner presents.
+pub(crate) const FINGERPRINT: [u8; 32] = [0xAB; 32];
 
 pub(crate) fn appeared() -> DiscoveryEvent {
     DiscoveryEvent::Appeared(endpoint())
@@ -142,6 +147,17 @@ struct Shared {
     running: Option<(Duration, JobEnd)>,
     spawn_fails: bool,
     notices: Vec<Notice>,
+    /// The first successful poll pins the certificate (enrolment).
+    enrols: bool,
+    /// How long each status poll takes.
+    poll_takes: Duration,
+    /// The addresses polled, in order.
+    polled: Vec<std::net::SocketAddr>,
+    /// A stop request arrives during the first poll at or after this time.
+    stop_during_poll_at: Option<Duration>,
+    stop: Option<Rc<AtomicBool>>,
+    /// Addresses whose certificate does not match the pin.
+    impostors: Vec<std::net::SocketAddr>,
 }
 
 type World = Rc<RefCell<Shared>>;
@@ -172,9 +188,31 @@ struct ScriptedScanner {
 }
 
 impl StatusSource for ScriptedScanner {
-    fn status(&mut self, _target: &Target) -> Result<EsclStatus, StatusError> {
+    fn take_enrolment(&mut self) -> Option<[u8; 32]> {
         let mut w = self.world.borrow_mut();
+        std::mem::take(&mut w.enrols).then_some(FINGERPRINT)
+    }
+
+    fn verified_fingerprint(&self) -> Option<[u8; 32]> {
+        Some(FINGERPRINT)
+    }
+
+    fn status(&mut self, target: &Target) -> Result<EsclStatus, StatusError> {
+        let mut w = self.world.borrow_mut();
+        w.polled.push(target.addr);
         let now = w.now;
+        if w.stop_during_poll_at.is_some_and(|at| now >= at) {
+            w.stop_during_poll_at = None;
+            if let Some(stop) = &w.stop {
+                stop.store(true, Ordering::SeqCst);
+            }
+        }
+        let takes = w.poll_takes;
+        w.now += takes;
+        if w.impostors.contains(&target.addr) {
+            w.polls.push((now, false));
+            return Err(StatusError::PinMismatch);
+        }
         let reading = w
             .status
             .iter()
@@ -232,7 +270,7 @@ impl JobRunner for ScriptedJobs {
             .jobs
             .pop_front()
             .expect("the scenario scripted no job for this start");
-        w.started.push((now, target.clone()));
+        w.started.push((now, *target));
         w.running = Some((now + takes, end));
         Ok(())
     }
@@ -309,6 +347,8 @@ pub(crate) struct Run {
     pub started: Vec<(Duration, JobTarget)>,
     /// When each status poll was made, and whether it was answered.
     pub polls: Vec<(Duration, bool)>,
+    /// The address each status poll went to.
+    pub polled: Vec<std::net::SocketAddr>,
     pub end_time: Duration,
 }
 
@@ -399,6 +439,43 @@ impl Scenario {
         self
     }
 
+    /// The first successful poll enrols the scanner's certificate.
+    pub(crate) fn enrols(self) -> Self {
+        self.world.borrow_mut().enrols = true;
+        self
+    }
+
+    /// The host at this address presents a certificate other than the
+    /// pinned one.
+    pub(crate) fn impostor(self, addr: &str) -> Self {
+        self.world
+            .borrow_mut()
+            .impostors
+            .push(addr.parse().unwrap());
+        self
+    }
+
+    /// Each status poll takes this long (in milliseconds of virtual time).
+    pub(crate) fn polls_take_ms(self, ms: u64) -> Self {
+        self.world.borrow_mut().poll_takes = Duration::from_millis(ms);
+        self
+    }
+
+    /// A stop request arrives during the first poll at or after `at`.
+    pub(crate) fn stop_during_poll_at(self, at: Duration) -> Self {
+        self.world.borrow_mut().stop_during_poll_at = Some(at);
+        self
+    }
+
+    /// Discovery says this at a time given in milliseconds.
+    pub(crate) fn discover_ms(self, at_ms: u64, event: DiscoveryEvent) -> Self {
+        self.world
+            .borrow_mut()
+            .discovery
+            .push_back((Duration::from_millis(at_ms), event));
+        self
+    }
+
     /// Run with the scripted jobs.
     pub(crate) fn run(self) -> Run {
         let mut jobs = ScriptedJobs {
@@ -410,6 +487,7 @@ impl Scenario {
     /// Run with other jobs (the observe-only runner).
     pub(crate) fn run_with(self, jobs: &mut dyn JobRunner) -> Run {
         let stop = Rc::new(AtomicBool::new(false));
+        self.world.borrow_mut().stop = Some(stop.clone());
         let mut clock = VirtualClock {
             world: self.world.clone(),
             stop: stop.clone(),
@@ -448,6 +526,7 @@ impl Scenario {
             notices: w.notices.clone(),
             started: w.started.clone(),
             polls: w.polls.clone(),
+            polled: w.polled.clone(),
             end_time: w.now,
         }
     }

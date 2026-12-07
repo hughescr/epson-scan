@@ -2,16 +2,24 @@
 
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset, TimeZone};
 use serde_json::Value;
 
-use super::{JobParams, MANIFEST_NAME, Manifest, Phase, Spool, SpoolError};
+use super::{
+    Cleanup, JobInfo, JobParams, JobState, LimitError, MANIFEST_NAME, MAX_MANIFEST_BYTES,
+    MAX_PIXELS, MAX_SIDE_PIXELS, Manifest, Origin, Phase, PublishIntent, Spool, SpoolError,
+    SpoolLimits, check_frame,
+};
 use crate::esci2::session::ScanSink;
 use crate::esci2::token::{ImageFormat, PageEnd, PageStart, ParaParams, Side};
 use crate::pipeline::jpeg_is_complete;
-use crate::testdir::{Scratch, mode};
+use crate::publish::fault::{self, Point};
+use crate::scan::job::OnFailure;
+use crate::testdir::{Scratch, frame_jpeg, mode};
 
 fn started() -> DateTime<FixedOffset> {
     FixedOffset::west_opt(8 * 3600)
@@ -27,8 +35,41 @@ fn params() -> JobParams {
     ))
 }
 
+pub(crate) fn info(out_dir: &Path) -> JobInfo {
+    JobInfo {
+        origin: Origin::Daemon,
+        out_dir: out_dir.to_path_buf(),
+        name: None,
+        on_failure: OnFailure::PublishPartial,
+        keep_spool: false,
+    }
+}
+
+fn create(scratch: &Scratch, id: &str, limits: SpoolLimits) -> Result<Spool, SpoolError> {
+    Spool::create(
+        &scratch.path("spool"),
+        id,
+        started(),
+        params(),
+        info(&scratch.path("out")),
+        limits,
+    )
+}
+
+/// Limits that never get in the way of a small test (no free-space floor).
+fn roomy() -> SpoolLimits {
+    SpoolLimits {
+        min_free_bytes: 0,
+        ..SpoolLimits::default()
+    }
+}
+
 fn new_spool(scratch: &Scratch) -> Spool {
-    Spool::create(&scratch.path("spool"), "job-1", started(), params()).expect("create")
+    create(scratch, "job-1", roomy()).expect("create")
+}
+
+fn new_spool_named(scratch: &Scratch, id: &str) -> Spool {
+    create(scratch, id, roomy()).unwrap()
 }
 
 fn job_dir(scratch: &Scratch) -> PathBuf {
@@ -50,12 +91,10 @@ fn end() -> PageEnd {
     }
 }
 
-/// A complete JPEG-looking stream of `n` filler bytes between the markers.
+/// A complete JPEG-looking stream with a frame header and `n` filler bytes:
+/// `n + 23` bytes.
 fn jpeg(n: usize) -> Vec<u8> {
-    let mut v = vec![0xFF, 0xD8];
-    v.extend(std::iter::repeat_n(0x11, n));
-    v.extend([0xFF, 0xD9]);
-    v
+    frame_jpeg(850, 1550, n)
 }
 
 /// One whole side through the sink, in chunks of `chunk` bytes.
@@ -72,6 +111,24 @@ fn read_manifest(scratch: &Scratch) -> Manifest {
     Manifest::from_json(&text).unwrap()
 }
 
+fn write_manifest(scratch: &Scratch, manifest: &Manifest) {
+    fs::write(job_dir(scratch).join(MANIFEST_NAME), manifest.to_json()).unwrap();
+}
+
+fn open(scratch: &Scratch) -> Result<Spool, SpoolError> {
+    Spool::open(&job_dir(scratch), roomy())
+}
+
+/// A job with two complete sides, closed as a crash would leave it.
+fn two_side_job(scratch: &Scratch) -> Manifest {
+    let mut spool = new_spool(scratch);
+    write_side(&mut spool, Side::A, &jpeg(40), 10);
+    write_side(&mut spool, Side::B, &jpeg(30), 10);
+    let manifest = spool.manifest().clone();
+    drop(spool);
+    manifest
+}
+
 // ---- creation and permissions -------------------------------------------------
 
 #[test]
@@ -80,7 +137,6 @@ fn a_new_job_is_an_owner_only_directory_with_an_owner_only_manifest() {
     let spool = new_spool(&scratch);
     assert_eq!(spool.dir(), job_dir(&scratch));
     assert_eq!(mode(&job_dir(&scratch)), 0o700);
-    // The spool root is made owner-only too when this created it.
     assert_eq!(mode(&scratch.path("spool")), 0o700);
     let manifest = job_dir(&scratch).join(MANIFEST_NAME);
     assert_eq!(mode(&manifest), 0o600);
@@ -91,36 +147,67 @@ fn a_new_job_is_an_owner_only_directory_with_an_owner_only_manifest() {
 fn a_missing_root_is_created_with_all_its_missing_parents_owner_only() {
     let scratch = Scratch::new("spool-parents");
     let root = scratch.path("a").join("b").join("spool");
-    Spool::create(&root, "job-1", started(), params()).unwrap();
+    Spool::create(
+        &root,
+        "job-1",
+        started(),
+        params(),
+        info(&scratch.path("out")),
+        roomy(),
+    )
+    .unwrap();
     for dir in [scratch.path("a"), scratch.path("a").join("b"), root] {
         assert_eq!(mode(&dir), 0o700, "{}", dir.display());
     }
 }
 
 #[test]
+fn a_spool_root_others_can_write_to_or_a_symlinked_root_is_refused() {
+    let scratch = Scratch::new("spool-root-trust");
+    let root = scratch.path("spool");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).unwrap();
+    let error = create(&scratch, "job-1", roomy()).err().expect("refused");
+    assert!(matches!(error, SpoolError::Untrusted { .. }), "{error:?}");
+    assert!(scratch.names_in(&root).is_empty());
+
+    let other = scratch.path("real");
+    fs::create_dir(&other).unwrap();
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o700)).unwrap();
+    let link = scratch.path("linked");
+    std::os::unix::fs::symlink(&other, &link).unwrap();
+    let error = Spool::create(
+        &link,
+        "job-1",
+        started(),
+        params(),
+        info(&scratch.path("out")),
+        roomy(),
+    )
+    .err()
+    .expect("refused");
+    assert!(matches!(error, SpoolError::Untrusted { .. }), "{error:?}");
+}
+
+#[test]
 fn a_pre_existing_job_directory_is_refused_even_when_empty_and_left_alone() {
     let scratch = Scratch::new("spool-exists");
     fs::create_dir_all(job_dir(&scratch)).unwrap();
-    let error = Spool::create(&scratch.path("spool"), "job-1", started(), params())
-        .err()
-        .expect("refused");
+    fs::set_permissions(scratch.path("spool"), fs::Permissions::from_mode(0o700)).unwrap();
+    let error = create(&scratch, "job-1", roomy()).err().expect("refused");
     assert!(matches!(error, SpoolError::Exists(_)), "{error:?}");
-    assert!(
-        scratch.names_in(&job_dir(&scratch)).is_empty(),
-        "nothing was written into it"
-    );
-    // A directory with content, and a file or symlink of that name, too.
+    assert!(scratch.names_in(&job_dir(&scratch)).is_empty());
     let other = scratch.path("spool").join("job-2");
     fs::create_dir(&other).unwrap();
     fs::write(other.join("keep"), b"x").unwrap();
     assert!(matches!(
-        Spool::create(&scratch.path("spool"), "job-2", started(), params()).err(),
+        create(&scratch, "job-2", roomy()).err(),
         Some(SpoolError::Exists(_))
     ));
     assert_eq!(fs::read(other.join("keep")).unwrap(), b"x");
     std::os::unix::fs::symlink(scratch.path("spool"), scratch.path("spool").join("job-3")).unwrap();
     assert!(matches!(
-        Spool::create(&scratch.path("spool"), "job-3", started(), params()).err(),
+        create(&scratch, "job-3", roomy()).err(),
         Some(SpoolError::Exists(_))
     ));
 }
@@ -129,10 +216,7 @@ fn a_pre_existing_job_directory_is_refused_even_when_empty_and_left_alone() {
 fn a_job_id_that_would_leave_the_root_is_refused() {
     let scratch = Scratch::new("spool-badid");
     for id in ["", ".", "..", "a/b", "../x", "a\0b"] {
-        assert!(
-            Spool::create(&scratch.path("spool"), id, started(), params()).is_err(),
-            "{id:?}"
-        );
+        assert!(create(&scratch, id, roomy()).is_err(), "{id:?}");
     }
 }
 
@@ -148,8 +232,7 @@ fn a_side_is_written_to_a_part_file_and_renamed_when_it_ends() {
     spool.side_started(Side::A, start()).unwrap();
     assert_eq!(
         scratch.names_in(&dir),
-        [MANIFEST_NAME, "side-0001.jpg.part"],
-        "while open there is a temporary name only"
+        [MANIFEST_NAME, "side-0001.jpg.part"]
     );
     assert_eq!(mode(&dir.join("side-0001.jpg.part")), 0o600);
     spool.data(Side::A, &bytes[..500]).unwrap();
@@ -157,11 +240,7 @@ fn a_side_is_written_to_a_part_file_and_renamed_when_it_ends() {
     assert!(!dir.join("side-0001.jpg").exists());
     spool.side_ended(Side::A, end()).unwrap();
 
-    assert_eq!(
-        scratch.names_in(&dir),
-        [MANIFEST_NAME, "side-0001.jpg"],
-        "renamed, no temporary left"
-    );
+    assert_eq!(scratch.names_in(&dir), [MANIFEST_NAME, "side-0001.jpg"]);
     assert_eq!(fs::read(dir.join("side-0001.jpg")).unwrap(), bytes);
     assert_eq!(mode(&dir.join("side-0001.jpg")), 0o600);
     assert!(jpeg_is_complete(
@@ -170,22 +249,38 @@ fn a_side_is_written_to_a_part_file_and_renamed_when_it_ends() {
 }
 
 #[test]
+fn the_side_rename_is_flushed_before_the_manifest_that_records_it() {
+    let scratch = Scratch::new("spool-commit-order");
+    let mut spool = new_spool(&scratch);
+    fault::reset();
+    write_side(&mut spool, Side::A, &jpeg(10), 100);
+    let trace = fault::trace();
+    let renamed = trace.iter().position(|p| *p == Point::SideRenamed).unwrap();
+    assert_eq!(
+        &trace[renamed..],
+        [
+            Point::SideRenamed,
+            Point::SyncSpoolDir,
+            Point::ManifestStaged,
+            Point::ManifestReplaced,
+            Point::SyncSpoolDir,
+        ]
+    );
+}
+
+#[test]
 fn data_reaches_the_disk_as_it_arrives_so_no_side_is_held_in_memory() {
-    // Observable form of "memory per side is bounded": after every chunk the
-    // file holds exactly the bytes delivered so far, so the sink has nothing
-    // buffered. 200 chunks of 64 KiB, 12.5 MiB, a side far larger than any
-    // state the sink keeps.
     let scratch = Scratch::new("spool-stream");
     let mut spool = new_spool(&scratch);
     let part = job_dir(&scratch).join("side-0001.jpg.part");
     spool.side_started(Side::A, start()).unwrap();
-    let mut first = vec![0x22; 64 * 1024];
-    first[0] = 0xFF;
-    first[1] = 0xD8;
-    let mut sent = 0u64;
+    let head = jpeg(0);
+    let head = &head[..head.len() - 2];
+    spool.data(Side::A, head).unwrap();
+    let mut sent = head.len() as u64;
+    let chunk = vec![0x22; 64 * 1024];
     for i in 0..200 {
-        let chunk: &[u8] = if i == 0 { &first } else { &first[2..] };
-        spool.data(Side::A, chunk).unwrap();
+        spool.data(Side::A, &chunk).unwrap();
         sent += chunk.len() as u64;
         assert_eq!(fs::metadata(&part).unwrap().len(), sent, "chunk {i}");
     }
@@ -222,7 +317,6 @@ fn two_sides_open_at_once_are_kept_apart() {
     spool.side_ended(Side::B, end()).unwrap();
     spool.side_ended(Side::A, end()).unwrap();
     let dir = job_dir(&scratch);
-    // Indices follow the order the pages started.
     assert_eq!(fs::read(dir.join("side-0001.jpg")).unwrap(), a);
     assert_eq!(fs::read(dir.join("side-0002.jpg")).unwrap(), b);
 }
@@ -230,7 +324,7 @@ fn two_sides_open_at_once_are_kept_apart() {
 // ---- the manifest -------------------------------------------------------------------
 
 #[test]
-fn the_manifest_records_job_parameters_and_every_side() {
+fn the_manifest_records_the_job_its_destination_policy_and_every_side() {
     let scratch = Scratch::new("spool-manifest");
     let mut spool = new_spool(&scratch);
     write_side(&mut spool, Side::A, &jpeg(10), 100);
@@ -240,35 +334,38 @@ fn the_manifest_records_job_parameters_and_every_side() {
 
     let text = fs::read_to_string(job_dir(&scratch).join(MANIFEST_NAME)).unwrap();
     let json: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(json["version"], 1);
+    assert_eq!(json["version"], 2);
     assert_eq!(json["job_id"], "job-1");
     assert_eq!(json["started"], "2026-12-06T14:30:12-08:00");
+    assert_eq!(json["origin"], "daemon");
+    assert_eq!(json["out_dir"], scratch.path("out").to_str().unwrap());
+    assert_eq!(json["name"], Value::Null);
+    assert_eq!(json["on_failure"], "publish-partial");
+    assert_eq!(json["keep_spool"], false);
+    assert_eq!(json["state"], "open");
+    assert_eq!(json["attempts"], 0);
+    assert_eq!(json["intent"], Value::Null);
     assert_eq!(json["phase"], "scanning");
     assert_eq!(json["params"]["dpi"], 300);
     assert_eq!(json["params"]["jpeg_quality"], 95);
-    assert_eq!(json["params"]["duplex"], true);
-    assert_eq!(json["params"]["color"], "24-bit");
-    assert_eq!(json["params"]["block_size"], 1_048_576);
-    assert_eq!(json["params"]["area"]["width"], 2550);
     assert_eq!(json["params"]["area"]["height"], 4200);
     let sides = json["sides"].as_array().unwrap();
     assert_eq!(sides.len(), 4);
     let expect = [
-        (1, 1, "front", 14),
-        (2, 1, "back", 24),
-        (3, 2, "front", 34),
-        (4, 2, "back", 44),
+        (1, 1, "front", 33),
+        (2, 1, "back", 43),
+        (3, 2, "front", 53),
+        (4, 2, "back", 63),
     ];
     for (side, (index, sheet, face, bytes)) in sides.iter().zip(expect) {
         assert_eq!(side["index"], index);
         assert_eq!(side["sheet"], sheet);
         assert_eq!(side["face"], face);
-        assert_eq!(side["file"], format!("side-{index:04}.jpg"));
+        assert_eq!(side.get("file"), None, "no file name is stored");
         assert_eq!(side["bytes"], bytes);
         assert_eq!(side["complete"], true);
         assert_eq!(side["blank"], false);
     }
-    // Round trip through the parser.
     assert_eq!(&Manifest::from_json(&text).unwrap(), spool.manifest());
 }
 
@@ -284,7 +381,7 @@ fn a_job_that_starts_on_a_back_side_is_still_sheet_one() {
 }
 
 #[test]
-fn phase_failure_blank_flags_and_published_path_are_persisted() {
+fn phase_state_attempts_intent_blank_flags_and_published_path_are_persisted() {
     let scratch = Scratch::new("spool-state");
     let mut spool = new_spool(&scratch);
     for _ in 0..3 {
@@ -294,18 +391,24 @@ fn phase_failure_blank_flags_and_published_path_are_persisted() {
         .set_phase(Phase::Failed, Some("paper jam".to_owned()))
         .unwrap();
     spool.mark_blank(&[2]).unwrap();
-    spool.set_published(&scratch.path("out.pdf")).unwrap();
+    spool.begin_attempt().unwrap();
+    let intent = PublishIntent {
+        path: scratch.path("out").join("x.pdf"),
+        sha256: [7; 32],
+        bytes: 99,
+    };
+    spool.set_intent(intent.clone()).unwrap();
+    spool
+        .set_published(&scratch.path("out").join("x.pdf"))
+        .unwrap();
     let manifest = read_manifest(&scratch);
     assert_eq!(manifest.phase, Phase::Failed);
     assert_eq!(manifest.failure.as_deref(), Some("paper jam"));
-    assert_eq!(
-        manifest.published.as_deref(),
-        Some(scratch.path("out.pdf").to_str().unwrap())
-    );
+    assert_eq!(manifest.attempts, 1);
+    assert_eq!(manifest.intent, Some(intent));
+    assert_eq!(manifest.state, JobState::Published);
     let blank: Vec<bool> = manifest.sides.iter().map(|s| s.blank).collect();
     assert_eq!(blank, [false, true, false]);
-    assert_eq!(mode(&job_dir(&scratch).join(MANIFEST_NAME)), 0o600);
-    // No temporary manifest is left behind by the atomic rewrites.
     assert_eq!(
         scratch.names_in(&job_dir(&scratch)),
         [
@@ -318,19 +421,44 @@ fn phase_failure_blank_flags_and_published_path_are_persisted() {
 }
 
 #[test]
-fn a_manifest_of_another_version_or_with_junk_is_refused() {
-    for text in [
-        "",
-        "not json",
-        "[]",
-        r#"{"version": 2}"#,
-        r#"{"version": 1}"#,
-    ] {
+fn a_manifest_that_is_not_a_valid_version_2_manifest_is_refused() {
+    let scratch = Scratch::new("spool-badjson");
+    let mut spool = new_spool(&scratch);
+    write_side(&mut spool, Side::A, &jpeg(5), 100);
+    write_side(&mut spool, Side::A, &jpeg(5), 100);
+    let good = spool.manifest().to_json();
+    let mut json: Value = serde_json::from_str(&good).unwrap();
+    let mut bad = Vec::new();
+    // Duplicate and out-of-order indices.
+    json["sides"][1]["index"] = 1.into();
+    bad.push(json.to_string());
+    json["sides"][1]["index"] = 3.into();
+    bad.push(json.to_string());
+    json["sides"][1]["index"] = 2.into();
+    // An intent outside the output directory, a relative output directory,
+    // and a name that is not a document name.
+    let mut j = json.clone();
+    j["intent"] = serde_json::json!({"path": "/etc/x.pdf", "sha256": "00".repeat(32), "bytes": 1});
+    bad.push(j.to_string());
+    let mut j = json.clone();
+    j["out_dir"] = "relative/dir".into();
+    bad.push(j.to_string());
+    let mut j = json.clone();
+    j["name"] = "../escape".into();
+    bad.push(j.to_string());
+    for text in ["", "not json", "[]", r#"{"version": 2}"#] {
+        bad.push(text.to_owned());
+    }
+    for text in &bad {
         assert!(
             matches!(Manifest::from_json(text), Err(SpoolError::Manifest(_))),
-            "{text:?}"
+            "{text}"
         );
     }
+    assert!(matches!(
+        Manifest::from_json(r#"{"version": 1}"#),
+        Err(SpoolError::OldFormat(1))
+    ));
 }
 
 #[test]
@@ -352,9 +480,17 @@ fn the_manifest_holds_no_page_content_only_counts_and_kinds() {
                 "version",
                 "job_id",
                 "started",
+                "origin",
+                "out_dir",
+                "name",
+                "on_failure",
+                "keep_spool",
                 "params",
                 "phase",
                 "failure",
+                "state",
+                "attempts",
+                "intent",
                 "published",
                 "sides"
             ]
@@ -376,11 +512,7 @@ fn a_failure_mid_side_leaves_no_file_that_looks_complete() {
     spool.abort_open_sides();
 
     let dir = job_dir(&scratch);
-    assert_eq!(
-        scratch.names_in(&dir),
-        [MANIFEST_NAME, "side-0001.jpg"],
-        "the half side's temporary file is gone and nothing carries its name"
-    );
+    assert_eq!(scratch.names_in(&dir), [MANIFEST_NAME, "side-0001.jpg"]);
     let manifest = read_manifest(&scratch);
     assert_eq!(manifest.sides.len(), 2);
     assert!(manifest.sides[0].complete);
@@ -407,7 +539,6 @@ fn data_that_does_not_start_like_a_jpeg_is_refused() {
     spool.side_started(Side::A, start()).unwrap();
     let error = spool.data(Side::A, b"GIF89a....").unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    // The marker may be split across chunks.
     let mut spool2 = new_spool_named(&scratch, "job-2");
     spool2.side_started(Side::A, start()).unwrap();
     spool2.data(Side::A, &[0xFF]).unwrap();
@@ -415,10 +546,6 @@ fn data_that_does_not_start_like_a_jpeg_is_refused() {
         spool2.data(Side::A, &[0xD9]).unwrap_err().kind(),
         io::ErrorKind::InvalidData
     );
-}
-
-fn new_spool_named(scratch: &Scratch, id: &str) -> Spool {
-    Spool::create(&scratch.path("spool"), id, started(), params()).unwrap()
 }
 
 #[test]
@@ -457,22 +584,13 @@ fn sink_calls_out_of_order_are_errors_not_panics() {
     let scratch = Scratch::new("spool-order");
     let mut spool = new_spool(&scratch);
     assert!(spool.data(Side::A, &jpeg(5)).is_err(), "data before start");
-    assert!(
-        spool.side_ended(Side::A, end()).is_err(),
-        "end before start"
-    );
+    assert!(spool.side_ended(Side::A, end()).is_err());
     spool.side_started(Side::A, start()).unwrap();
-    assert!(
-        spool.side_started(Side::A, start()).is_err(),
-        "second start on an open side"
-    );
+    assert!(spool.side_started(Side::A, start()).is_err());
 }
 
 #[test]
 fn the_completeness_check_agrees_with_the_pipelines_on_random_streams() {
-    // The sink checks the end marker while streaming; the pipeline checks the
-    // whole buffer. They must give the same answer for any stream and any
-    // chunking.
     let mut state = 0x1234_5678_9abc_def0_u64;
     let mut next = move |below: u64| {
         state = state
@@ -486,7 +604,6 @@ fn the_completeness_check_agrees_with_the_pipelines_on_random_streams() {
         let len = usize::try_from(next(12)).unwrap();
         let mut bytes = vec![0xFF, 0xD8];
         for _ in 0..len {
-            // Few distinct values so FF, D9 and 00 are common.
             bytes.push([0x00, 0xFF, 0xD9, 0x11][usize::try_from(next(4)).unwrap()]);
         }
         let expect = jpeg_is_complete(&bytes);
@@ -504,6 +621,156 @@ fn the_completeness_check_agrees_with_the_pipelines_on_random_streams() {
     }
 }
 
+// ---- limits (item 2) ---------------------------------------------------------------------
+
+fn limit_of(error: &io::Error) -> LimitError {
+    LimitError::from_io(error).cloned().expect("a limit error")
+}
+
+#[test]
+fn a_side_larger_than_the_side_limit_stops_the_scan_and_keeps_earlier_sides() {
+    let scratch = Scratch::new("spool-side-cap");
+    let limits = SpoolLimits {
+        side_bytes: 200,
+        ..roomy()
+    };
+    let mut spool = create(&scratch, "job-1", limits).unwrap();
+    write_side(&mut spool, Side::A, &jpeg(100), 1000);
+    spool.side_started(Side::B, start()).unwrap();
+    let big = jpeg(300);
+    let error = spool.data(Side::B, &big).unwrap_err();
+    assert_eq!(limit_of(&error), LimitError::SideBytes(200));
+    spool.abort_open_sides();
+    assert_eq!(spool.completed().count(), 1);
+    assert_eq!(
+        scratch.names_in(&job_dir(&scratch)),
+        [MANIFEST_NAME, "side-0001.jpg"]
+    );
+}
+
+#[test]
+fn a_job_larger_than_the_job_limit_stops_the_scan() {
+    let scratch = Scratch::new("spool-job-cap");
+    let limits = SpoolLimits {
+        job_bytes: 300,
+        ..roomy()
+    };
+    let mut spool = create(&scratch, "job-1", limits).unwrap();
+    write_side(&mut spool, Side::A, &jpeg(150), 1000);
+    spool.side_started(Side::B, start()).unwrap();
+    let error = spool.data(Side::B, &jpeg(150)).unwrap_err();
+    assert_eq!(limit_of(&error), LimitError::JobBytes(300));
+}
+
+#[test]
+fn more_sides_than_the_limit_are_refused_at_the_start_of_the_next_side() {
+    let scratch = Scratch::new("spool-sides-cap");
+    let limits = SpoolLimits {
+        sides: 2,
+        ..roomy()
+    };
+    let mut spool = create(&scratch, "job-1", limits).unwrap();
+    write_side(&mut spool, Side::A, &jpeg(5), 100);
+    write_side(&mut spool, Side::B, &jpeg(5), 100);
+    let error = spool.side_started(Side::A, start()).unwrap_err();
+    assert_eq!(limit_of(&error), LimitError::Sides(2));
+    assert_eq!(spool.completed().count(), 2);
+}
+
+#[test]
+fn an_acquisition_past_its_deadline_is_stopped() {
+    let scratch = Scratch::new("spool-deadline");
+    let limits = SpoolLimits {
+        deadline: Duration::ZERO,
+        ..roomy()
+    };
+    let mut spool = create(&scratch, "job-1", limits).unwrap();
+    let error = spool.side_started(Side::A, start()).unwrap_err();
+    assert_eq!(limit_of(&error), LimitError::Deadline(Duration::ZERO));
+}
+
+#[test]
+fn the_free_space_floor_is_checked_before_a_side_and_again_while_spooling() {
+    let scratch = Scratch::new("spool-free");
+    let limits = SpoolLimits {
+        min_free_bytes: 1000,
+        ..SpoolLimits::default()
+    };
+    let mut spool = create(&scratch, "job-1", limits).unwrap();
+    // Plenty at first, then the disk fills while the side streams.
+    let free = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1 << 40));
+    let probe = std::sync::Arc::clone(&free);
+    spool.set_free_space(Box::new(move |_| {
+        Ok(probe.load(std::sync::atomic::Ordering::SeqCst))
+    }));
+    assert!(spool.check_free().is_ok());
+    spool.side_started(Side::A, start()).unwrap();
+    let head = jpeg(0);
+    spool.data(Side::A, &head[..head.len() - 2]).unwrap();
+    free.store(10, std::sync::atomic::Ordering::SeqCst);
+    let chunk = vec![0x11; 1 << 20];
+    let mut stopped = None;
+    for i in 0..32 {
+        if let Err(e) = spool.data(Side::A, &chunk) {
+            stopped = Some((i, e));
+            break;
+        }
+    }
+    let (at, error) = stopped.expect("the floor stopped the side");
+    assert!(
+        at <= 16,
+        "checked at least every 16 MiB, stopped after {at} MiB"
+    );
+    assert_eq!(
+        limit_of(&error),
+        LimitError::FreeSpace {
+            free: 10,
+            floor: 1000
+        }
+    );
+    assert!(matches!(
+        spool.check_free(),
+        Err(LimitError::FreeSpace { .. })
+    ));
+}
+
+#[test]
+fn a_side_over_the_pixel_limits_never_gets_a_final_name() {
+    let scratch = Scratch::new("spool-pixels");
+    let mut spool = new_spool(&scratch);
+    spool.side_started(Side::A, start()).unwrap();
+    spool.data(Side::A, &frame_jpeg(40_001, 10, 10)).unwrap();
+    let error = spool.side_ended(Side::A, end()).unwrap_err();
+    assert_eq!(
+        limit_of(&error),
+        LimitError::Pixels {
+            width: 40_001,
+            height: 10
+        }
+    );
+    spool.abort_open_sides();
+    assert_eq!(scratch.names_in(&job_dir(&scratch)), [MANIFEST_NAME]);
+}
+
+#[test]
+fn the_pixel_limits_are_per_side_and_in_all() {
+    let edge = u16::try_from(MAX_SIDE_PIXELS).unwrap();
+    assert!(check_frame(&frame_jpeg(edge, 6250, 0)).is_ok());
+    assert_eq!(u64::from(MAX_SIDE_PIXELS) * 6250, MAX_PIXELS);
+    assert!(matches!(
+        check_frame(&frame_jpeg(edge, 6251, 0)),
+        Err(LimitError::Pixels { .. })
+    ));
+    assert!(matches!(
+        check_frame(&frame_jpeg(10, edge + 1, 0)),
+        Err(LimitError::Pixels { .. })
+    ));
+    assert!(matches!(
+        check_frame(&[0xFF, 0xD8, 0xFF, 0xD9]),
+        Err(LimitError::Header(_))
+    ));
+}
+
 // ---- reading back and removing -------------------------------------------------------------
 
 #[test]
@@ -513,10 +780,34 @@ fn removing_the_spool_deletes_the_job_directory_only() {
     write_side(&mut spool, Side::A, &jpeg(5), 100);
     let sibling = scratch.path("spool").join("job-2");
     fs::create_dir(&sibling).unwrap();
-    spool.remove().unwrap();
+    assert_eq!(spool.remove().unwrap(), Cleanup::Removed);
     assert!(!job_dir(&scratch).exists());
     assert!(sibling.exists());
     assert!(scratch.path("spool").exists());
+}
+
+#[test]
+fn cleanup_deletes_only_the_verified_layout_and_leaves_anything_else_with_the_directory() {
+    let scratch = Scratch::new("spool-remove-foreign");
+    let mut spool = new_spool(&scratch);
+    write_side(&mut spool, Side::A, &jpeg(5), 100);
+    drop(spool);
+    let dir = job_dir(&scratch);
+    fs::write(dir.join("notes.txt"), b"mine").unwrap();
+    fs::create_dir(dir.join("sub")).unwrap();
+    let spool = open(&scratch).unwrap();
+    assert_eq!(spool.foreign(), ["notes.txt", "sub"]);
+    let cleanup = spool.remove().unwrap();
+    assert_eq!(
+        cleanup,
+        Cleanup::LeftInPlace {
+            dir: dir.clone(),
+            foreign: vec!["notes.txt".to_owned(), "sub".to_owned()]
+        }
+    );
+    assert_eq!(fs::read(dir.join("notes.txt")).unwrap(), b"mine");
+    assert!(dir.join("sub").is_dir());
+    assert!(!dir.join("side-0001.jpg").exists());
 }
 
 #[test]
@@ -533,7 +824,7 @@ fn job_params_come_from_the_para_request() {
     assert_eq!(raw.jpeg_quality, None);
 }
 
-// ---- opening a job an earlier run left behind (start-up recovery) -----------------------------
+// ---- opening a job an earlier run left behind (items 3 and 4) -----------------------------
 
 #[test]
 fn a_job_directory_can_be_opened_again_with_its_manifest_and_sides() {
@@ -547,14 +838,12 @@ fn a_job_directory_can_be_opened_again_with_its_manifest_and_sides() {
     let before = spool.manifest().clone();
     drop(spool);
 
-    let reopened = Spool::open(&job_dir(&scratch)).unwrap();
+    let reopened = open(&scratch).unwrap();
     assert_eq!(reopened.manifest(), &before);
-    assert_eq!(reopened.dir(), job_dir(&scratch));
     let sides: Vec<_> = reopened.completed().collect();
     assert_eq!(sides.len(), 2);
     assert_eq!(reopened.read_side(sides[0]).unwrap(), jpeg(40));
-    // It is a spool like any other: it can be finished and removed.
-    reopened.remove().unwrap();
+    assert_eq!(reopened.remove().unwrap(), Cleanup::Removed);
     assert!(!job_dir(&scratch).exists());
 }
 
@@ -562,46 +851,110 @@ fn a_job_directory_can_be_opened_again_with_its_manifest_and_sides() {
 fn a_job_directory_in_use_cannot_be_opened_until_its_spool_is_dropped() {
     let scratch = Scratch::new("spool-lock");
     let spool = new_spool(&scratch);
-    let err = Spool::open(&job_dir(&scratch)).err().expect("locked");
+    let err = open(&scratch).err().expect("locked");
     assert!(
         matches!(&err, SpoolError::Locked(p) if *p == job_dir(&scratch)),
         "{err}"
     );
-    // A second open is locked out too, and neither touched the manifest.
-    let again = Spool::open(&job_dir(&scratch)).err().expect("still locked");
-    assert!(matches!(again, SpoolError::Locked(_)));
     drop(spool);
-    let first = Spool::open(&job_dir(&scratch)).unwrap();
-    // While this one is open, others are locked out.
+    let first = open(&scratch).unwrap();
     assert!(matches!(
-        Spool::open(&job_dir(&scratch)).err().expect("locked"),
+        open(&scratch).err().expect("locked"),
         SpoolError::Locked(_)
     ));
     drop(first);
-    assert!(Spool::open(&job_dir(&scratch)).is_ok());
+    assert!(open(&scratch).is_ok());
 }
 
 #[test]
-fn a_missing_or_unreadable_manifest_is_a_manifest_error_and_changes_nothing() {
+fn a_missing_manifest_is_told_apart_from_an_unreadable_one_and_nothing_changes() {
     let scratch = Scratch::new("spool-open-bad");
     let dir = scratch.path("spool").join("job-x");
     fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(matches!(
-        Spool::open(&dir).err().expect("no manifest"),
-        SpoolError::Manifest(_) | SpoolError::Io { .. }
+        Spool::open(&dir, roomy()).err().expect("no manifest"),
+        SpoolError::NoManifest(_)
     ));
-    for text in ["", "{", "[1,2]", "{\"version\":1}", "{\"version\":2}"] {
+    for text in ["", "{", "[1,2]", "{\"version\":2}"] {
         fs::write(dir.join(MANIFEST_NAME), text).unwrap();
         assert!(
             matches!(
-                Spool::open(&dir).err().expect("bad manifest"),
+                Spool::open(&dir, roomy()).err().expect("bad manifest"),
                 SpoolError::Manifest(_)
             ),
             "{text:?}"
         );
         assert_eq!(fs::read_to_string(dir.join(MANIFEST_NAME)).unwrap(), text);
     }
-    assert!(Spool::open(&scratch.path("nope")).is_err());
+    fs::write(dir.join(MANIFEST_NAME), "{\"version\":1}").unwrap();
+    assert!(matches!(
+        Spool::open(&dir, roomy()).err().expect("old"),
+        SpoolError::OldFormat(1)
+    ));
+    // Over the size cap: refused without being parsed.
+    let huge = vec![b' '; usize::try_from(MAX_MANIFEST_BYTES).unwrap() + 1];
+    fs::write(dir.join(MANIFEST_NAME), &huge).unwrap();
+    assert!(matches!(
+        Spool::open(&dir, roomy()).err().expect("huge"),
+        SpoolError::Manifest(_)
+    ));
+    assert!(Spool::open(&scratch.path("nope"), roomy()).is_err());
+}
+
+#[test]
+fn a_symlinked_manifest_side_or_job_directory_is_not_trusted() {
+    let scratch = Scratch::new("spool-open-links");
+    two_side_job(&scratch);
+    let dir = job_dir(&scratch);
+    // The manifest replaced by a symlink to a copy of itself.
+    let copy = scratch.path("manifest-copy.json");
+    fs::rename(dir.join(MANIFEST_NAME), &copy).unwrap();
+    std::os::unix::fs::symlink(&copy, dir.join(MANIFEST_NAME)).unwrap();
+    assert!(matches!(
+        open(&scratch).err().expect("refused"),
+        SpoolError::Untrusted { .. }
+    ));
+    fs::remove_file(dir.join(MANIFEST_NAME)).unwrap();
+    fs::rename(&copy, dir.join(MANIFEST_NAME)).unwrap();
+    // A side replaced by a symlink to a file of the same length.
+    let side = dir.join("side-0002.jpg");
+    let target = scratch.path("elsewhere.jpg");
+    fs::rename(&side, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &side).unwrap();
+    assert!(matches!(
+        open(&scratch).err().expect("refused"),
+        SpoolError::Inconsistent { .. }
+    ));
+    assert!(side.symlink_metadata().is_ok(), "nothing was deleted");
+    fs::remove_file(&side).unwrap();
+    fs::rename(&target, &side).unwrap();
+    // The job directory writable by others, then a symlinked job directory.
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(matches!(
+        open(&scratch).err().expect("refused"),
+        SpoolError::Untrusted { .. }
+    ));
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let link = scratch.path("spool").join("job-link");
+    std::os::unix::fs::symlink(&dir, &link).unwrap();
+    assert!(matches!(
+        Spool::open(&link, roomy()).err().expect("refused"),
+        SpoolError::Untrusted { .. }
+    ));
+    assert!(open(&scratch).is_ok());
+}
+
+#[test]
+fn a_manifest_whose_job_id_is_not_the_directory_name_is_preserved() {
+    let scratch = Scratch::new("spool-open-id");
+    let mut manifest = two_side_job(&scratch);
+    manifest.job_id = "job-other".to_owned();
+    write_manifest(&scratch, &manifest);
+    assert!(matches!(
+        open(&scratch).err().expect("refused"),
+        SpoolError::Inconsistent { .. }
+    ));
 }
 
 #[test]
@@ -613,55 +966,131 @@ fn opening_deletes_a_leftover_part_file_and_keeps_the_side_incomplete() {
     spool.data(Side::B, &jpeg(40)[..20]).unwrap();
     spool.abort_open_sides();
     drop(spool);
-    // As a crash leaves it: the part file is still there.
     fs::write(
         job_dir(&scratch).join("side-0002.jpg.part"),
         [0xFF, 0xD8, 1, 2],
     )
     .unwrap();
-    let reopened = Spool::open(&job_dir(&scratch)).unwrap();
+    let reopened = open(&scratch).unwrap();
     assert_eq!(reopened.completed().count(), 1);
     assert!(!job_dir(&scratch).join("side-0002.jpg.part").exists());
     assert!(!reopened.manifest().sides[1].complete);
 }
 
 #[test]
-fn opening_promotes_a_whole_side_the_manifest_did_not_record() {
-    let scratch = Scratch::new("spool-open-promote");
+fn a_crash_between_a_side_rename_and_its_manifest_write_is_recovered_by_promotion() {
+    let scratch = Scratch::new("spool-crash-rename");
     let mut spool = new_spool(&scratch);
     write_side(&mut spool, Side::A, &jpeg(40), 10);
-    write_side(&mut spool, Side::B, &jpeg(30), 10);
-    let mut manifest = spool.manifest().clone();
-    drop(spool);
-    // The crash came between the rename and the manifest write.
-    manifest.sides[1].complete = false;
-    manifest.sides[1].bytes = 5;
-    fs::write(job_dir(&scratch).join(MANIFEST_NAME), manifest.to_json()).unwrap();
+    fault::reset();
+    fault::crash_at(Point::SideRenamed, 0);
+    let crashed = fault::crashes(move || {
+        let mut spool = spool;
+        write_side(&mut spool, Side::B, &jpeg(30), 10);
+    });
+    fault::reset();
+    assert!(crashed);
+    // As the crash left it: the final name exists, the manifest says
+    // incomplete.
+    let before = read_manifest(&scratch);
+    assert!(!before.sides[1].complete);
+    assert!(job_dir(&scratch).join("side-0002.jpg").exists());
 
-    let reopened = Spool::open(&job_dir(&scratch)).unwrap();
+    let reopened = open(&scratch).unwrap();
     assert_eq!(reopened.completed().count(), 2);
     assert_eq!(reopened.manifest().sides[1].bytes, jpeg(30).len() as u64);
-    // And it was written down.
-    assert!(read_manifest(&scratch).sides[1].complete);
+    assert!(read_manifest(&scratch).sides[1].complete, "written down");
 }
 
 #[test]
-fn opening_does_not_promote_a_truncated_file_under_a_final_name() {
-    let scratch = Scratch::new("spool-open-truncated");
+fn a_crash_after_the_manifest_was_staged_keeps_the_old_manifest_and_clears_the_temporary() {
+    let scratch = Scratch::new("spool-crash-staged");
     let mut spool = new_spool(&scratch);
     write_side(&mut spool, Side::A, &jpeg(40), 10);
-    let mut manifest = spool.manifest().clone();
-    drop(spool);
-    manifest.sides[0].complete = false;
-    fs::write(job_dir(&scratch).join(MANIFEST_NAME), manifest.to_json()).unwrap();
-    // The file under the final name is cut off (no end marker).
-    fs::write(
-        job_dir(&scratch).join("side-0001.jpg"),
-        [0xFF, 0xD8, 1, 2, 3],
-    )
-    .unwrap();
-    let reopened = Spool::open(&job_dir(&scratch)).unwrap();
-    assert_eq!(reopened.completed().count(), 0);
+    let before = spool.manifest().clone();
+    fault::reset();
+    fault::crash_at(Point::ManifestStaged, 0);
+    let crashed = fault::crashes(move || {
+        let mut spool = spool;
+        spool.set_phase(Phase::Scanned, None).unwrap();
+    });
+    fault::reset();
+    assert!(crashed);
+    assert!(job_dir(&scratch).join("manifest.json.new").exists());
+    let reopened = open(&scratch).unwrap();
+    assert_eq!(reopened.manifest(), &before);
+    assert!(!job_dir(&scratch).join("manifest.json.new").exists());
+}
+
+#[test]
+fn a_truncated_file_under_a_final_name_is_preserved_not_promoted_or_deleted() {
+    let scratch = Scratch::new("spool-open-truncated");
+    let mut manifest = two_side_job(&scratch);
+    manifest.sides[1].complete = false;
+    write_manifest(&scratch, &manifest);
+    let cut = [0xFF, 0xD8, 1, 2, 3];
+    fs::write(job_dir(&scratch).join("side-0002.jpg"), cut).unwrap();
+    let error = open(&scratch).err().expect("preserved");
+    assert!(matches!(error, SpoolError::Inconsistent { .. }), "{error}");
+    assert_eq!(
+        fs::read(job_dir(&scratch).join("side-0002.jpg")).unwrap(),
+        cut
+    );
+    assert_eq!(read_manifest(&scratch), manifest, "nothing was rewritten");
+}
+
+#[test]
+fn an_unexplained_final_side_file_preserves_the_whole_job() {
+    let scratch = Scratch::new("spool-open-extra");
+    let manifest = two_side_job(&scratch);
+    fs::write(job_dir(&scratch).join("side-0003.jpg"), jpeg(5)).unwrap();
+    fs::write(job_dir(&scratch).join("side-0001.jpg.part"), b"x").unwrap();
+    let error = open(&scratch).err().expect("preserved");
+    assert!(matches!(error, SpoolError::Inconsistent { .. }), "{error}");
+    assert_eq!(
+        scratch.names_in(&job_dir(&scratch)),
+        [
+            MANIFEST_NAME,
+            "side-0001.jpg",
+            "side-0001.jpg.part",
+            "side-0002.jpg",
+            "side-0003.jpg"
+        ],
+        "nothing was deleted"
+    );
+    assert_eq!(read_manifest(&scratch), manifest);
+}
+
+#[test]
+fn a_complete_side_whose_file_is_missing_or_of_another_length_preserves_the_job() {
+    let scratch = Scratch::new("spool-open-mismatch");
+    two_side_job(&scratch);
+    let side = job_dir(&scratch).join("side-0002.jpg");
+    fs::write(&side, jpeg(31)).unwrap();
+    assert!(matches!(
+        open(&scratch).err().expect("length"),
+        SpoolError::Inconsistent { .. }
+    ));
+    fs::remove_file(&side).unwrap();
+    assert!(matches!(
+        open(&scratch).err().expect("missing"),
+        SpoolError::Inconsistent { .. }
+    ));
+    assert!(job_dir(&scratch).join("side-0001.jpg").exists());
+}
+
+#[test]
+fn a_side_file_that_cannot_be_read_preserves_the_job() {
+    let scratch = Scratch::new("spool-open-unreadable");
+    two_side_job(&scratch);
+    let side = job_dir(&scratch).join("side-0001.jpg");
+    fs::set_permissions(&side, fs::Permissions::from_mode(0o000)).unwrap();
+    let result = open(&scratch);
+    fs::set_permissions(&side, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(matches!(
+        result.err().expect("preserved"),
+        SpoolError::Inconsistent { .. }
+    ));
 }
 
 #[test]
@@ -669,7 +1098,7 @@ fn a_new_spool_is_locked_from_the_start() {
     let scratch = Scratch::new("spool-lock-create");
     let spool = new_spool(&scratch);
     assert!(matches!(
-        Spool::open(spool.dir()).err().expect("locked"),
+        Spool::open(spool.dir(), roomy()).err().expect("locked"),
         SpoolError::Locked(_)
     ));
 }

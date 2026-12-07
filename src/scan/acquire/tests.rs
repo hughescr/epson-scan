@@ -43,6 +43,8 @@ fn new_spool(scratch: &Scratch) -> Spool {
         "job-1",
         started,
         JobParams::from_para(&scan_params(300)),
+        crate::spool::test_info(&scratch.path("out")),
+        crate::spool::test_limits(),
     )
     .unwrap()
 }

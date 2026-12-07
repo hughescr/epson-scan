@@ -13,9 +13,20 @@
 //! pages are on disk. If it is set and there are pages, the job ends with
 //! [`JobEnd::Interrupted`] and leaves the spool for start-up recovery
 //! ([`super::recover`]): that is quick, and the next start finishes the
-//! document.
+//! document. Processing itself checks the flag again at each phase boundary
+//! (before the blank check, before recognition, before publishing) and
+//! leaves the spool for the next start when it is set.
+//!
+//! # Limits
+//!
+//! Before the scanner is contacted the spool's filesystem must have the
+//! configured free space; during the scan the spool enforces the byte, side,
+//! deadline and free-space limits ([`crate::spool::SpoolLimits`]). A limit
+//! ends the scan cleanly (the scanner is released) as a device failure, with
+//! the completed sides kept.
 
 use std::io::{self, Read, Write};
+use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,13 +42,13 @@ use crate::esci2::session::{ScanLimits, sleep_idle};
 use crate::pipeline::cli::{Recognize, vision_recognize};
 use crate::reader::Reader;
 use crate::scan::acquire::{Acquired, acquire, scan_params};
-use crate::scan::cli::{check_out_dir, connect_scanner, create_spool};
+use crate::scan::cli::{check_out_dir, connect_addr, create_spool};
 use crate::scan::job::{BlankCheck, OnFailure, Settings, finish};
 use crate::scan::name::{NoSuggestion, local_now};
 use crate::scan::outcome::{
     Document, Failure, JobResult, Link, NoDocument, ScanEnd, ScannerStatus, SpoolFate,
 };
-use crate::spool::{JobParams, Phase};
+use crate::spool::{FreeSpace, JobInfo, JobParams, Origin, Phase, SpoolLimits};
 use crate::tiebreak::Context;
 use crate::trigger::Feeder;
 
@@ -55,6 +66,8 @@ pub struct JobSettings {
     pub readers: Vec<Box<dyn Reader>>,
     pub tiebreaks: Vec<Box<dyn Reader>>,
     pub tiebreak_context: Context,
+    /// The acquisition budgets (bytes, sides, deadline, free space).
+    pub limits: SpoolLimits,
 }
 
 impl JobSettings {
@@ -76,6 +89,33 @@ impl JobSettings {
             tiebreak_context: self.tiebreak_context,
             strict: self.strict,
             show_text: false,
+            stop: None,
+        }
+    }
+
+    /// The settings for a job recovered from the spool: its own recorded
+    /// destination, name and policies, and this program's processing
+    /// settings.
+    #[must_use]
+    pub fn recovery_settings<'a>(&'a self, info: &'a JobInfo, dpi: f64) -> Settings<'a> {
+        Settings {
+            out_dir: &info.out_dir,
+            name: info.name.as_deref(),
+            keep_spool: info.keep_spool,
+            on_failure: info.on_failure,
+            ..self.scan_settings(dpi)
+        }
+    }
+
+    /// The record a new daemon job starts with.
+    #[must_use]
+    pub fn job_info(&self) -> JobInfo {
+        JobInfo {
+            origin: Origin::Daemon,
+            out_dir: self.out_dir.clone(),
+            name: None,
+            on_failure: self.on_failure,
+            keep_spool: self.keep_spool,
         }
     }
 }
@@ -86,6 +126,8 @@ pub struct JobHooks<'a, C> {
     pub recognize: Recognize<'a>,
     pub now: &'a dyn Fn() -> DateTime<FixedOffset>,
     pub idle: &'a mut dyn FnMut(),
+    /// How the spool's free space is measured (`None`: the filesystem's).
+    pub free_space: Option<FreeSpace>,
 }
 
 /// Lines written to a writer become log lines (`finish` reports its progress
@@ -166,7 +208,7 @@ pub fn run_job<C, T>(
     log: &dyn Log,
 ) -> JobEnd
 where
-    C: FnOnce(&str, u16) -> io::Result<T>,
+    C: FnOnce(SocketAddr) -> io::Result<T>,
     T: Read + Write,
 {
     let started = (hooks.now)();
@@ -179,7 +221,13 @@ where
         return done(not_started(why));
     }
     let para = scan_params(settings.dpi);
-    let mut spool = match create_spool(&settings.spool_dir, started, JobParams::from_para(&para)) {
+    let mut spool = match create_spool(
+        &settings.spool_dir,
+        started,
+        JobParams::from_para(&para),
+        &settings.job_info(),
+        settings.limits,
+    ) {
         Ok(spool) => spool,
         Err(e) => {
             let why = format!("cannot create the job spool: {e}");
@@ -187,18 +235,31 @@ where
             return done(not_started(why));
         }
     };
+    let JobHooks {
+        connect,
+        recognize,
+        idle,
+        free_space,
+        ..
+    } = hooks;
+    if let Some(probe) = free_space {
+        spool.set_free_space(probe);
+    }
+    // The free-space floor, before the scanner is asked for anything.
+    if let Err(limit) = spool.check_free() {
+        let why = limit.to_string();
+        log.line(&format!("the job cannot start: {why}"));
+        if let Err(e) = spool.remove() {
+            log.line(&format!("the empty job spool could not be removed: {e}"));
+        }
+        return done(not_started(why));
+    }
     log.line(&format!(
         "job {}: connecting to the scanner",
         spool.manifest().job_id
     ));
 
-    let JobHooks {
-        connect,
-        recognize,
-        idle,
-        ..
-    } = hooks;
-    let acquired = match connect(&target.host, target.port) {
+    let acquired = match connect(target.addr) {
         Err(e) => {
             let failure = Failure::Unreachable(e.kind());
             let _ = spool.set_phase(Phase::Failed, Some(failure.kind()));
@@ -227,10 +288,14 @@ where
     }
 
     let mut lines = LineLog::new(log);
+    let job_settings = Settings {
+        stop: Some(stop),
+        ..settings.scan_settings(f64::from(settings.dpi))
+    };
     let result = finish(
         spool,
         acquired,
-        &settings.scan_settings(f64::from(settings.dpi)),
+        &job_settings,
         recognize,
         &NoSuggestion,
         started,
@@ -254,10 +319,11 @@ pub fn real_job(settings: Arc<JobSettings>, stop: Arc<AtomicBool>, log: Arc<dyn 
             &stop,
             target,
             JobHooks {
-                connect: |host: &str, port: u16| connect_scanner(host, port),
+                connect: connect_addr,
                 recognize: &vision_recognize,
                 now: &local_now,
                 idle: &mut idle,
+                free_space: None,
             },
             &*log,
         )
@@ -307,7 +373,7 @@ impl JobRunner for ThreadJobs {
         }
         let (tx, rx) = mpsc::channel();
         let job = Arc::clone(&self.job);
-        let target = target.clone();
+        let target = *target;
         let handle = Builder::new()
             .name("scand-job".to_owned())
             .spawn(move || {

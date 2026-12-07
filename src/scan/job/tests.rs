@@ -53,6 +53,8 @@ fn spool_with(scratch: &Scratch, sides: &[&[u8]], torn: bool) -> Spool {
             300,
             ImageFormat::Jpeg { quality: 95 },
         )),
+        crate::spool::test_info(&scratch.path("out")),
+        crate::spool::test_limits(),
     )
     .expect("create");
     let start = PageStart {
@@ -137,6 +139,7 @@ fn settings(out_dir: &Path) -> Settings<'_> {
         tiebreak_context: crate::tiebreak::Context::default(),
         strict: false,
         show_text: false,
+        stop: None,
     }
 }
 
@@ -202,6 +205,61 @@ impl Dirs {
             Vec::new()
         }
     }
+}
+
+// ---- the checks before any decode (item 2) ------------------------------------------------------------
+
+#[test]
+fn a_side_whose_frame_is_over_the_pixel_limits_fails_the_job_before_any_decode_or_vision() {
+    let d = dirs();
+    let vision = FakeVision::standard();
+    let spool = spool_with(&d.scratch, &[TEXT_A, TEXT_B], false);
+    let dir = spool.dir().to_path_buf();
+    // The second side's file now claims 50,000 by 50,000 pixels (the same
+    // length, so the record still matches it).
+    let huge = crate::testdir::frame_jpeg(50_000, 50_000, TEXT_B.len() - 23);
+    assert_eq!(huge.len(), TEXT_B.len());
+    fs::write(dir.join("side-0002.jpg"), &huge).unwrap();
+    let ran = run(spool, complete(), &settings(&d.out), &vision);
+    assert!(
+        matches!(
+            ran.result.document,
+            Document::NotPublished(NoDocument::Failed(_))
+        ),
+        "{:?}",
+        ran.result.document
+    );
+    assert_eq!(vision.calls(), 0, "Vision was never asked");
+    assert!(d.out_names().is_empty());
+    assert!(dir.join("side-0001.jpg").exists(), "the sides are kept");
+    assert!(ran.stderr.contains("side 2"), "{}", ran.stderr);
+}
+
+#[test]
+fn sides_over_the_job_limit_fail_cleanly_and_keep_the_spool() {
+    let d = dirs();
+    let vision = FakeVision::standard();
+    let spool = spool_with(&d.scratch, &[TEXT_A, TEXT_B], false);
+    let dir = spool.dir().to_path_buf();
+    let job_bytes = u64::try_from(TEXT_A.len()).unwrap();
+    // The same job, reopened with a job limit below its two sides' total.
+    drop(spool);
+    let spool = Spool::open(
+        &dir,
+        crate::spool::SpoolLimits {
+            job_bytes,
+            ..crate::spool::test_limits()
+        },
+    )
+    .unwrap();
+    let ran = run(spool, complete(), &settings(&d.out), &vision);
+    assert!(matches!(
+        ran.result.document,
+        Document::NotPublished(NoDocument::Failed(_))
+    ));
+    assert_eq!(vision.calls(), 0);
+    assert!(ran.stderr.contains("job limit"), "{}", ran.stderr);
+    assert!(dir.join("side-0002.jpg").exists());
 }
 
 // ---- the good path ---------------------------------------------------------------------------------

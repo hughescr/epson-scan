@@ -36,6 +36,62 @@ fn write_config(home: &Path, text: &str) {
     fs::write(home.join(super::CONFIG_RELATIVE), text).unwrap();
 }
 
+#[test]
+fn a_config_file_that_is_not_trusted_is_refused_not_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Scratch::new("cfg-trust");
+    let home = home(&dir);
+    let file = home.join(super::CONFIG_RELATIVE);
+    let untrusted = |home: &Path| match load(&flags(&[]), Some(home)) {
+        Err(ConfigError::Untrusted { .. }) => {}
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    write_config(&home, r#"{"dpi": 600}"#);
+    assert_eq!(load(&flags(&[]), Some(&home)).unwrap().dpi, 600);
+
+    // Writable by group or others.
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o666)).unwrap();
+    untrusted(&home);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    // Its directory writable by others.
+    let parent = file.parent().unwrap();
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o777)).unwrap();
+    untrusted(&home);
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
+    // Reached through a symlink (dangling or not).
+    let real = dir.path("real.json");
+    fs::rename(&file, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &file).unwrap();
+    untrusted(&home);
+    fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(dir.path("missing.json"), &file).unwrap();
+    untrusted(&home);
+    fs::remove_file(&file).unwrap();
+    // Not a regular file.
+    fs::create_dir(&file).unwrap();
+    untrusted(&home);
+    fs::remove_dir(&file).unwrap();
+    // Too large.
+    let big = format!("{{\"dpi\": 600{}}}", " ".repeat(256 * 1024));
+    write_config(&home, &big);
+    untrusted(&home);
+    // A named file is checked the same way.
+    let named = dir.path("named.json");
+    fs::write(&named, "{}").unwrap();
+    fs::set_permissions(&named, fs::Permissions::from_mode(0o622)).unwrap();
+    assert!(matches!(
+        load(&flags(&["--config", named.to_str().unwrap()]), Some(&home)),
+        Err(ConfigError::Untrusted { .. })
+    ));
+    // Owned by another user: checked as a uid that is not this one.
+    write_config(&home, "{}");
+    let other = crate::publish::current_uid() + 1;
+    assert!(matches!(
+        super::load_as(&flags(&[]), Some(&home), other),
+        Err(ConfigError::Untrusted { .. })
+    ));
+}
+
 fn value_error(text: &str) -> (String, String) {
     let dir = Scratch::new("cfg-bad");
     let home = home(&dir);
@@ -73,10 +129,17 @@ fn with_no_file_and_no_flags_the_defaults_are_the_scan_defaults_below_home() {
     assert_eq!(c.blank_check, BlankCheck::Ocr);
     assert!((c.blank_threshold - 0.0001).abs() < f64::EPSILON);
     assert_eq!(c.on_failure, OnFailure::PublishPartial);
-    assert_eq!(c.host, None);
+    assert_eq!(c.scanner_address, None);
+    assert_eq!(c.scanner_fingerprint, None);
     assert_eq!((c.escl_port, c.esci2_port), (443, 1865));
     assert_eq!(c.scanner_name, "ES-C320W");
     assert_eq!(c.shutdown_wait, Duration::from_secs(600));
+    assert_eq!(c.limits, crate::spool::SpoolLimits::default());
+    assert_eq!(c.limits.side_bytes, 64 << 20);
+    assert_eq!(c.limits.job_bytes, 4 << 30);
+    assert_eq!(c.limits.sides, 400);
+    assert_eq!(c.limits.deadline, Duration::from_mins(30));
+    assert_eq!(c.limits.min_free_bytes, 1 << 30);
 }
 
 #[test]
@@ -128,12 +191,18 @@ fn the_file_sets_every_documented_option() {
             "on_failure": "keep-spool",
             "keep_spool": true,
             "strict": true,
-            "host": "192.0.2.220",
+            "scanner_address": "192.0.2.220",
             "escl_port": 8443,
             "esci2_port": 1866,
+            "scanner_fingerprint": "AB:CD:ef:01:23:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef:01:23:45:67:89",
             "scanner_name": "Scanner",
             "pin_file": "/Users/Shared/pin.json",
-            "shutdown_wait_seconds": 30
+            "shutdown_wait_seconds": 30,
+            "max_side_mib": 32,
+            "max_job_mib": 1024,
+            "max_sides": 100,
+            "scan_deadline_seconds": 600,
+            "min_free_mib": 2048
         }"#,
     );
     let c = load(&flags(&[]), Some(&home)).unwrap();
@@ -154,7 +223,16 @@ fn the_file_sets_every_documented_option() {
     assert!((c.blank_threshold - 0.001).abs() < f64::EPSILON);
     assert_eq!(c.on_failure, OnFailure::KeepSpool);
     assert!(c.keep_spool && c.strict);
-    assert_eq!(c.host.as_deref(), Some("192.0.2.220"));
+    assert_eq!(c.scanner_address, Some("192.0.2.220".parse().unwrap()));
+    assert_eq!(
+        c.scanner_fingerprint.map(|f| crate::escl::pin::to_hex(&f)),
+        Some("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789".to_owned())
+    );
+    assert_eq!(c.limits.side_bytes, 32 << 20);
+    assert_eq!(c.limits.job_bytes, 1 << 30);
+    assert_eq!(c.limits.sides, 100);
+    assert_eq!(c.limits.deadline, Duration::from_secs(600));
+    assert_eq!(c.limits.min_free_bytes, 2 << 30);
     assert_eq!((c.escl_port, c.esci2_port), (8443, 1866));
     assert_eq!(c.scanner_name, "Scanner");
     assert_eq!(c.pin_file, PathBuf::from("/Users/Shared/pin.json"));
@@ -230,8 +308,26 @@ fn values_of_the_wrong_type_or_range_name_their_key() {
         (r#"{"blank_check": "eyes"}"#, "blank_check"),
         (r#"{"blank_threshold": 0.9}"#, "blank_threshold"),
         (r#"{"on_failure": "shrug"}"#, "on_failure"),
-        (r#"{"host": "a b"}"#, "host"),
-        (r#"{"host": ""}"#, "host"),
+        (r#"{"workers": 65}"#, "workers"),
+        (r#"{"scanner_address": "scanner.local"}"#, "scanner_address"),
+        (r#"{"scanner_address": ""}"#, "scanner_address"),
+        (r#"{"scanner_address": "[10.0.0.1]"}"#, "scanner_address"),
+        (r#"{"scanner_address": "0.0.0.0"}"#, "scanner_address"),
+        (r#"{"scanner_address": "224.0.0.251"}"#, "scanner_address"),
+        (
+            r#"{"scanner_address": "::ffff:10.0.0.1"}"#,
+            "scanner_address",
+        ),
+        (r#"{"scanner_address": "fe80::1"}"#, "scanner_address"),
+        (r#"{"scanner_fingerprint": "abc"}"#, "scanner_fingerprint"),
+        (r#"{"scanner_fingerprint": "zz"}"#, "scanner_fingerprint"),
+        (r#"{"shutdown_wait_seconds": 601}"#, "shutdown_wait_seconds"),
+        (r#"{"max_side_mib": 0}"#, "max_side_mib"),
+        (r#"{"max_job_mib": 0}"#, "max_job_mib"),
+        (r#"{"max_sides": 0}"#, "max_sides"),
+        (r#"{"max_sides": 10000}"#, "max_sides"),
+        (r#"{"scan_deadline_seconds": 0}"#, "scan_deadline_seconds"),
+        (r#"{"min_free_mib": 0}"#, "min_free_mib"),
         (r#"{"escl_port": 0}"#, "escl_port"),
         (r#"{"esci2_port": 70000}"#, "esci2_port"),
         (r#"{"scanner_name": ""}"#, "scanner_name"),
@@ -313,8 +409,10 @@ fn every_daemon_flag_parses() {
         "--observe-only",
         "--duration",
         "15",
-        "--host",
-        "scanner.local",
+        "--scanner-address",
+        "192.0.2.220",
+        "--scanner-fingerprint",
+        "00",
         "--escl-port",
         "8443",
         "--esci2-port",
@@ -360,7 +458,8 @@ fn every_daemon_flag_parses() {
     assert!(a.print_config && a.observe_only);
     assert_eq!(a.duration, Some(Duration::from_secs(15)));
     let f = &a.flags;
-    assert_eq!(f.host.as_deref(), Some("scanner.local"));
+    assert_eq!(f.scanner_address.as_deref(), Some("192.0.2.220"));
+    assert_eq!(f.scanner_fingerprint.as_deref(), Some("00"));
     assert_eq!((f.escl_port, f.esci2_port), (Some(8443), Some(1866)));
     assert_eq!(f.settle_seconds, Some(3.0));
     assert_eq!(f.notify, Some(true));
@@ -388,6 +487,16 @@ fn bad_flags_are_errors_that_name_the_flag() {
     assert!(flag_error(&["stray"]).contains("stray"));
     assert!(flag_error(&["--dpi"]).contains("--dpi"));
     assert!(flag_error(&["--dpi", "abc"]).contains("--dpi"));
+    for workers in ["0", "65", "100000"] {
+        assert!(
+            flag_error(&["--workers", workers]).contains("1 to 64"),
+            "{workers}"
+        );
+    }
+    assert!(
+        flag_error(&["--host", "10.0.0.1"]).contains("--host"),
+        "--host is gone"
+    );
     assert!(flag_error(&["--dpi", "300", "--dpi", "600"]).contains("--dpi"));
     assert!(flag_error(&["--duration", "0"]).contains("--duration"));
     assert!(flag_error(&["--duration", "-1"]).contains("--duration"));
@@ -402,13 +511,12 @@ fn flag_values_are_checked_like_file_values_when_resolved() {
     let home = home(&dir);
     for (args, key) in [
         (&["--reader", "nonsense"][..], "readers"),
-        (&["--host", "a b"], "host"),
+        (&["--scanner-address", "scanner.local"], "scanner_address"),
         (&["--out-dir", "rel"], "out_dir"),
         (&["--blank-threshold", "7"], "blank_threshold"),
         (&["--dpi", "250"], "dpi"),
         (&["--tiebreak-context", "x"], "tiebreak_context"),
         (&["--on-failure", "x"], "on_failure"),
-        (&["--workers", "0"], "workers"),
         (&["--settle", "0"], "settle_seconds"),
     ] {
         match load(&flags(args), Some(&home)) {
@@ -452,22 +560,29 @@ fn the_printed_configuration_is_json_in_the_files_own_format_and_loads_back_the_
         "on_failure",
         "keep_spool",
         "strict",
-        "host",
+        "scanner_address",
         "escl_port",
         "esci2_port",
+        "scanner_fingerprint",
         "scanner_name",
         "pin_file",
         "shutdown_wait_seconds",
+        "max_side_mib",
+        "max_job_mib",
+        "max_sides",
+        "scan_deadline_seconds",
+        "min_free_mib",
     ] {
         assert!(object.contains_key(key), "{key} missing from {text}");
     }
-    assert_eq!(object.len(), 22, "{text}");
+    assert_eq!(object.len(), 28, "{text}");
     assert_eq!(object["settle_seconds"], serde_json::json!(3.5));
     assert_eq!(
         object["out_dir"],
         serde_json::json!(home.join("Desktop").to_str().unwrap())
     );
-    assert_eq!(object["host"], serde_json::Value::Null);
+    assert_eq!(object["scanner_address"], serde_json::Value::Null);
+    assert_eq!(object["scanner_fingerprint"], serde_json::Value::Null);
     assert!(text.ends_with('\n'));
 }
 

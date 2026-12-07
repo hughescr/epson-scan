@@ -9,8 +9,14 @@
 //!
 //! Protocol tokens (`ScannerAdfEmpty`, `Idle`, ...) are not document text, but
 //! they come off the network: a value this program does not know is kept as
-//! a [`sanitise_token`]d copy (bounded, protocol characters only) so it can be
-//! logged without letting a device write arbitrary bytes into the log.
+//! a [`render_untrusted`] copy (printable ASCII kept, every other byte written
+//! `\xNN`, at most [`MAX_TOKEN_CHARS`] characters) so it can be logged without
+//! letting a device write arbitrary bytes, CR or LF into the log.
+//!
+//! The certificate pin authenticates the status channel only. The scan itself
+//! runs over ESC/I-2, which is plaintext and unauthenticated: connecting to
+//! the address on which the pinned certificate was last verified is not
+//! authentication, and anyone on the path can read or replace the page data.
 
 pub mod https;
 pub mod parse;
@@ -18,8 +24,10 @@ pub mod pin;
 
 use std::fmt;
 use std::io;
+use std::net::SocketAddr;
 
 use crate::trigger::Feeder;
+use pin::Fingerprint;
 
 /// The only path this program ever requests from the scanner.
 pub const STATUS_PATH: &str = "/eSCL/ScannerStatus";
@@ -90,12 +98,12 @@ pub struct EsclStatus {
     pub adf: AdfState,
 }
 
-/// Where to ask: a host name or address and the HTTPS port (443 on the
-/// ES-C320W, `_uscan._tcp`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Where to ask: a numeric socket address (an IPv6 link-local one keeps its
+/// interface) with the HTTPS port (443 on the ES-C320W, `_uscan._tcp`).
+/// Never a name: nothing here goes through a resolver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Target {
-    pub host: String,
-    pub port: u16,
+    pub addr: SocketAddr,
 }
 
 /// Why a status reply was refused.
@@ -136,8 +144,6 @@ impl std::error::Error for ParseError {}
 /// Why a status request failed.
 #[derive(Debug)]
 pub enum StatusError {
-    /// The host is not a plain host name or address (nothing was sent).
-    BadTarget,
     /// The connection or a read or write failed.
     Io(io::ErrorKind),
     /// The TLS handshake failed (the text is rustls's error kind, never
@@ -156,7 +162,6 @@ pub enum StatusError {
 impl fmt::Display for StatusError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::BadTarget => f.write_str("the scanner address is not a plain host name"),
             Self::Io(kind) => write!(f, "network error ({kind})"),
             Self::Tls(why) => write!(f, "TLS error ({why})"),
             Self::PinMismatch => f.write_str(
@@ -187,24 +192,64 @@ pub trait StatusSource {
     /// # Errors
     /// [`StatusError`] for anything that is not a good status reply.
     fn status(&mut self, target: &Target) -> Result<EsclStatus, StatusError>;
+
+    /// The certificate fingerprint pinned by the latest successful status
+    /// request, if that request was the first contact (enrolment). Taken:
+    /// it is given once.
+    fn take_enrolment(&mut self) -> Option<Fingerprint> {
+        None
+    }
+
+    /// The certificate fingerprint verified by the latest successful status
+    /// request.
+    fn verified_fingerprint(&self) -> Option<Fingerprint> {
+        None
+    }
 }
 
-/// A copy of a protocol token that is safe to log: at most
-/// [`MAX_TOKEN_CHARS`] characters, and any character that no eSCL token
-/// uses (anything but ASCII letters, digits, `_`, `-`, `.`, `:`) replaced by
-/// `?`.
+/// A copy of a string that came off the network (a protocol token, a device
+/// error code, a Bonjour name), safe to log: printable ASCII kept as it is,
+/// every other byte written as `\xNN` (and a backslash as `\\`, so the
+/// rendering is unambiguous), and the result at most [`MAX_TOKEN_CHARS`]
+/// characters, ending in `...` when it was cut. No control character (CR or
+/// LF included) and no look-alike character reaches a log line.
+#[must_use]
+pub fn render_untrusted(raw: &str) -> String {
+    render_untrusted_bytes(raw.as_bytes())
+}
+
+/// [`render_untrusted`] of raw bytes.
+#[must_use]
+pub fn render_untrusted_bytes(raw: &[u8]) -> String {
+    let piece = |b: u8| match b {
+        b'\\' => "\\\\".to_owned(),
+        0x20..=0x7E => char::from(b).to_string(),
+        _ => format!("\\x{b:02X}"),
+    };
+    let whole: usize = raw.iter().map(|&b| piece(b).len()).sum();
+    let room = if whole > MAX_TOKEN_CHARS {
+        MAX_TOKEN_CHARS - 3
+    } else {
+        MAX_TOKEN_CHARS
+    };
+    let mut out = String::with_capacity(MAX_TOKEN_CHARS);
+    for &b in raw {
+        let p = piece(b);
+        if out.len() + p.len() > room {
+            break;
+        }
+        out.push_str(&p);
+    }
+    if whole > MAX_TOKEN_CHARS {
+        out.push_str("...");
+    }
+    out
+}
+
+/// A protocol token as it is logged: [`render_untrusted`].
 #[must_use]
 pub fn sanitise_token(raw: &str) -> String {
-    raw.chars()
-        .take(MAX_TOKEN_CHARS)
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':') {
-                c
-            } else {
-                '?'
-            }
-        })
-        .collect()
+    render_untrusted(raw)
 }
 
 #[cfg(test)]

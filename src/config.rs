@@ -20,14 +20,30 @@
 //! | `notify` | macOS notifications | false |
 //! | `workers`, `reader_timeout_seconds`, `allow_remote_readers` | as the flags | 8, 120, false |
 //! | `blank_check`, `blank_threshold`, `on_failure`, `keep_spool`, `strict` | as the flags | `ocr`, 0.0001, `publish-partial`, false, false |
-//! | `host` | bypass Bonjour: the scanner's address | none |
-//! | `escl_port`, `esci2_port` | the ports used with `host` | 443, 1865 |
+//! | `scanner_address` | bypass Bonjour: the scanner's numeric IP address | none |
+//! | `escl_port` | the eSCL status port with `scanner_address` | 443 |
+//! | `esci2_port` | the ESC/I-2 port (Bonjour's `_scanner` port is ignored) | 1865 |
+//! | `scanner_fingerprint` | the SHA-256 of the scanner's certificate, in hex: first contact must match it | none (trust on first use) |
 //! | `scanner_name` | the Bonjour instance name must contain this | `ES-C320W` |
 //! | `pin_file` | where the eSCL certificate pin is kept | `~/Library/Application Support/scand/escl-pin.json` |
-//! | `shutdown_wait_seconds` | how long a stop waits for a running job | 600 |
+//! | `shutdown_wait_seconds` | how long a stop waits for a running job (at most 600) | 600 |
+//! | `max_side_mib` | the largest side, in MiB | 64 |
+//! | `max_job_mib` | the largest job (all its sides), in MiB | 4096 |
+//! | `max_sides` | the most sides in one job (at most 9999) | 400 |
+//! | `scan_deadline_seconds` | the longest one acquisition may take | 1800 |
+//! | `min_free_mib` | the least free space on the spool's disk, checked before and during a scan | 1024 |
+//!
+//! # Trust
+//!
+//! The file steers where the program writes and which scanner it trusts, so
+//! it is read only if it is a regular file (opened without following a
+//! symlink), owned by this user, not writable by group or others, and at
+//! most [`MAX_CONFIG_BYTES`]; its directory must also be owned by this user
+//! and not writable by group or others.
 
 use std::ffi::OsString;
 use std::fmt;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -37,10 +53,10 @@ use crate::blank::{MAX_DARK_FRACTION, MAX_THRESHOLD};
 use crate::daemon::Timing;
 use crate::daemon::jobs::JobSettings;
 use crate::discover::{DEFAULT_ESCI2_PORT, DEFAULT_ESCL_PORT};
-use crate::escl::Target;
-use crate::escl::https::request_bytes;
+use crate::escl::pin::{Fingerprint, parse_fingerprint, to_hex};
 use crate::pipeline::DEFAULT_WORKERS;
-use crate::pipeline::cli::parse_tiebreaks;
+use crate::pipeline::cli::{MAX_WORKERS, parse_tiebreaks};
+use crate::publish::{check_private_dir, current_uid, read_regular_nofollow};
 use crate::reader::{
     DEFAULT_TIMEOUT, MAX_TIMEOUT_SECS, MIN_TIMEOUT_SECS, Reader, ReaderSpec, SpecOptions, distinct,
     parse_spec,
@@ -48,6 +64,7 @@ use crate::reader::{
 use crate::scan::acquire::ADF_DPIS;
 use crate::scan::cli::DEFAULT_DPI;
 use crate::scan::job::{BlankCheck, OnFailure};
+use crate::spool::{MAX_SIDE_INDEX, SpoolLimits};
 use crate::tiebreak::Context;
 
 /// The config file, below the home directory.
@@ -69,7 +86,13 @@ const DEFAULT_SCANNER_NAME: &str = "ES-C320W";
 /// How long a stop waits for a running job, in seconds.
 const DEFAULT_SHUTDOWN_SECONDS: u64 = 600;
 /// The longest stop wait accepted.
-const MAX_SHUTDOWN_SECONDS: u64 = 86_400;
+pub const MAX_SHUTDOWN_SECONDS: u64 = 600;
+/// The largest config file read.
+pub const MAX_CONFIG_BYTES: u64 = 256 * 1024;
+/// The largest value accepted for a MiB limit (1 TiB).
+const MAX_MIB: u64 = 1 << 20;
+/// The longest acquisition deadline accepted (a day).
+const MAX_DEADLINE_SECONDS: u64 = 86_400;
 
 /// Why a configuration is refused.
 #[derive(Debug, PartialEq, Eq)]
@@ -91,12 +114,17 @@ pub enum ConfigError {
     Flag(String),
     /// There is no home directory for a default.
     NoHome,
+    /// The file (or its directory) is not one this program may trust.
+    Untrusted { path: PathBuf, why: String },
 }
 
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Read { path, kind } => write!(f, "{}: cannot read ({kind})", path.display()),
+            Self::Untrusted { path, why } => {
+                write!(f, "{}: the config file is refused: {why}", path.display())
+            }
             Self::Json(why) => write!(f, "the config file is not valid JSON: {why}"),
             Self::NotObject => f.write_str("the config file must hold one JSON object"),
             Self::UnknownKey(key) => write!(f, "unknown config key {key:?}"),
@@ -128,16 +156,22 @@ pub struct Raw {
     pub on_failure: Option<String>,
     pub keep_spool: Option<bool>,
     pub strict: Option<bool>,
-    pub host: Option<String>,
+    pub scanner_address: Option<String>,
     pub escl_port: Option<u16>,
     pub esci2_port: Option<u16>,
+    pub scanner_fingerprint: Option<String>,
     pub scanner_name: Option<String>,
     pub pin_file: Option<PathBuf>,
     pub shutdown_wait_seconds: Option<u64>,
+    pub max_side_mib: Option<u64>,
+    pub max_job_mib: Option<u64>,
+    pub max_sides: Option<u64>,
+    pub scan_deadline_seconds: Option<u64>,
+    pub min_free_mib: Option<u64>,
 }
 
 /// Every key the file knows, in the order the printed form lists them.
-const KNOWN_KEYS: [&str; 22] = [
+const KNOWN_KEYS: [&str; 28] = [
     "readers",
     "tiebreaks",
     "tiebreak_context",
@@ -154,12 +188,18 @@ const KNOWN_KEYS: [&str; 22] = [
     "on_failure",
     "keep_spool",
     "strict",
-    "host",
+    "scanner_address",
     "escl_port",
     "esci2_port",
+    "scanner_fingerprint",
     "scanner_name",
     "pin_file",
     "shutdown_wait_seconds",
+    "max_side_mib",
+    "max_job_mib",
+    "max_sides",
+    "scan_deadline_seconds",
+    "min_free_mib",
 ];
 
 fn bad(key: &str, why: impl Into<String>) -> ConfigError {
@@ -249,14 +289,20 @@ impl Raw {
                 "on_failure" => raw.on_failure = Some(as_string(key, v)?),
                 "keep_spool" => raw.keep_spool = Some(as_bool(key, v)?),
                 "strict" => raw.strict = Some(as_bool(key, v)?),
-                // The printed form writes "no host" as null.
-                "host" if v.is_null() => {}
-                "host" => raw.host = Some(as_string(key, v)?),
+                // The printed form writes "not set" as null.
+                "scanner_address" | "scanner_fingerprint" if v.is_null() => {}
+                "scanner_address" => raw.scanner_address = Some(as_string(key, v)?),
+                "scanner_fingerprint" => raw.scanner_fingerprint = Some(as_string(key, v)?),
                 "escl_port" => raw.escl_port = Some(as_port(key, v)?),
                 "esci2_port" => raw.esci2_port = Some(as_port(key, v)?),
                 "scanner_name" => raw.scanner_name = Some(as_string(key, v)?),
                 "pin_file" => raw.pin_file = Some(PathBuf::from(as_string(key, v)?)),
                 "shutdown_wait_seconds" => raw.shutdown_wait_seconds = Some(as_uint(key, v)?),
+                "max_side_mib" => raw.max_side_mib = Some(as_uint(key, v)?),
+                "max_job_mib" => raw.max_job_mib = Some(as_uint(key, v)?),
+                "max_sides" => raw.max_sides = Some(as_uint(key, v)?),
+                "scan_deadline_seconds" => raw.scan_deadline_seconds = Some(as_uint(key, v)?),
+                "min_free_mib" => raw.min_free_mib = Some(as_uint(key, v)?),
                 _ => return Err(ConfigError::UnknownKey(key.to_owned())),
             }
         }
@@ -283,12 +329,18 @@ impl Raw {
             on_failure: over.on_failure.or(self.on_failure),
             keep_spool: over.keep_spool.or(self.keep_spool),
             strict: over.strict.or(self.strict),
-            host: over.host.or(self.host),
+            scanner_address: over.scanner_address.or(self.scanner_address),
             escl_port: over.escl_port.or(self.escl_port),
             esci2_port: over.esci2_port.or(self.esci2_port),
+            scanner_fingerprint: over.scanner_fingerprint.or(self.scanner_fingerprint),
             scanner_name: over.scanner_name.or(self.scanner_name),
             pin_file: over.pin_file.or(self.pin_file),
             shutdown_wait_seconds: over.shutdown_wait_seconds.or(self.shutdown_wait_seconds),
+            max_side_mib: over.max_side_mib.or(self.max_side_mib),
+            max_job_mib: over.max_job_mib.or(self.max_job_mib),
+            max_sides: over.max_sides.or(self.max_sides),
+            scan_deadline_seconds: over.scan_deadline_seconds.or(self.scan_deadline_seconds),
+            min_free_mib: over.min_free_mib.or(self.min_free_mib),
         }
     }
 }
@@ -362,7 +414,8 @@ pub fn parse_flags(args: &[OsString]) -> Result<DaemonArgs, ConfigError> {
                 }
                 once(&mut out.duration, option, Duration::from_secs(secs))?;
             }
-            "--host" => once(&mut f.host, option, value()?)?,
+            "--scanner-address" => once(&mut f.scanner_address, option, value()?)?,
+            "--scanner-fingerprint" => once(&mut f.scanner_fingerprint, option, value()?)?,
             "--escl-port" => {
                 let port = u16::try_from(whole(&value()?)?)
                     .map_err(|_| flag(format!("{option} is not a port number")))?;
@@ -391,7 +444,9 @@ pub fn parse_flags(args: &[OsString]) -> Result<DaemonArgs, ConfigError> {
             "--tiebreak-context" => once(&mut f.tiebreak_context, option, value()?)?,
             "--workers" => {
                 let n = usize::try_from(whole(&value()?)?)
-                    .map_err(|_| flag(format!("{option} is too large")))?;
+                    .ok()
+                    .filter(|n| (1..=MAX_WORKERS).contains(n))
+                    .ok_or_else(|| flag(format!("{option} must be from 1 to {MAX_WORKERS}")))?;
                 once(&mut f.workers, option, n)?;
             }
             "--reader-timeout" => once(&mut f.reader_timeout_seconds, option, whole(&value()?)?)?,
@@ -455,14 +510,35 @@ pub struct Config {
     pub on_failure: OnFailure,
     pub keep_spool: bool,
     pub strict: bool,
-    pub host: Option<String>,
-    /// The eSCL status port with `host` (443).
+    /// The scanner's numeric address (skips Bonjour).
+    pub scanner_address: Option<IpAddr>,
+    /// The eSCL status port with `scanner_address` (443).
     pub escl_port: u16,
-    /// The ESC/I-2 port with `host` (1865).
+    /// The ESC/I-2 port (1865), on the address whose certificate was
+    /// verified.
     pub esci2_port: u16,
+    /// The certificate the scanner must present on first contact.
+    pub scanner_fingerprint: Option<Fingerprint>,
     pub scanner_name: String,
     pub pin_file: PathBuf,
     pub shutdown_wait: Duration,
+    pub limits: SpoolLimits,
+}
+
+/// Whether `ip` may be configured as the scanner's address: a unicast
+/// address (not unspecified, multicast, broadcast or IPv4-mapped), and not an
+/// IPv6 link-local one, which needs an interface to be reached.
+#[must_use]
+pub fn usable_configured_address(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => !(v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast()),
+        IpAddr::V6(v6) => {
+            !(v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.to_ipv4_mapped().is_some()
+                || v6.is_unicast_link_local())
+        }
+    }
 }
 
 impl Config {
@@ -500,8 +576,8 @@ impl Config {
             ));
         }
         let workers = raw.workers.unwrap_or(DEFAULT_WORKERS);
-        if workers == 0 {
-            return Err(bad("workers", "must be at least 1"));
+        if !(1..=MAX_WORKERS).contains(&workers) {
+            return Err(bad("workers", format!("must be from 1 to {MAX_WORKERS}")));
         }
         let timeout_seconds = raw
             .reader_timeout_seconds
@@ -540,18 +616,62 @@ impl Config {
                 .parse()
                 .map_err(|e: String| bad("tiebreak_context", e))?,
         };
-        let host = match raw.host {
+        let scanner_address = match raw.scanner_address {
             None => None,
-            Some(host) => {
-                let target = Target {
-                    host: host.clone(),
-                    port: 1,
-                };
-                if request_bytes(&target).is_none() {
-                    return Err(bad("host", "must be a plain host name or address"));
-                }
-                Some(host)
+            Some(text) => {
+                let ip = text
+                    .parse::<IpAddr>()
+                    .ok()
+                    .filter(|ip| usable_configured_address(*ip))
+                    .ok_or_else(|| {
+                        bad(
+                            "scanner_address",
+                            "must be a numeric unicast IP address (no host name; \
+                             an IPv6 link-local address is not accepted)",
+                        )
+                    })?;
+                Some(ip)
             }
+        };
+        let scanner_fingerprint = match raw.scanner_fingerprint {
+            None => None,
+            Some(text) => Some(parse_fingerprint(&text).ok_or_else(|| {
+                bad(
+                    "scanner_fingerprint",
+                    "must be the certificate's SHA-256 as 64 hex digits (colons allowed)",
+                )
+            })?),
+        };
+        let mib = |key: &str, given: Option<u64>, default: u64| -> Result<u64, ConfigError> {
+            let value = given.unwrap_or(default >> 20);
+            if !(1..=MAX_MIB).contains(&value) {
+                return Err(bad(key, format!("must be from 1 to {MAX_MIB}")));
+            }
+            Ok(value << 20)
+        };
+        let defaults = SpoolLimits::default();
+        let max_sides = raw.max_sides.unwrap_or(defaults.sides as u64);
+        if !(1..=MAX_SIDE_INDEX as u64).contains(&max_sides) {
+            return Err(bad(
+                "max_sides",
+                format!("must be from 1 to {MAX_SIDE_INDEX}"),
+            ));
+        }
+        let deadline = raw
+            .scan_deadline_seconds
+            .unwrap_or(defaults.deadline.as_secs());
+        if !(1..=MAX_DEADLINE_SECONDS).contains(&deadline) {
+            return Err(bad(
+                "scan_deadline_seconds",
+                format!("must be from 1 to {MAX_DEADLINE_SECONDS}"),
+            ));
+        }
+        let limits = SpoolLimits {
+            side_bytes: mib("max_side_mib", raw.max_side_mib, defaults.side_bytes)?,
+            job_bytes: mib("max_job_mib", raw.max_job_mib, defaults.job_bytes)?,
+            sides: usize::try_from(max_sides).unwrap_or(defaults.sides),
+            deadline: Duration::from_secs(deadline),
+            min_free_bytes: mib("min_free_mib", raw.min_free_mib, defaults.min_free_bytes)?,
         };
         let port = |key: &str, given: Option<u16>, default: u16| match given.unwrap_or(default) {
             0 => Err(bad(key, "must be a port number from 1 to 65535")),
@@ -592,12 +712,14 @@ impl Config {
             on_failure,
             keep_spool: raw.keep_spool.unwrap_or(false),
             strict: raw.strict.unwrap_or(false),
-            host,
+            scanner_address,
             escl_port,
             esci2_port,
+            scanner_fingerprint,
             scanner_name,
             pin_file,
             shutdown_wait: Duration::from_secs(shutdown_seconds),
+            limits,
         };
         // The reader specs are checked now, so a bad one is found at start-up
         // and not at the first scan.
@@ -654,12 +776,18 @@ impl Config {
             },
             "keep_spool": self.keep_spool,
             "strict": self.strict,
-            "host": self.host,
+            "scanner_address": self.scanner_address.map(|ip| ip.to_string()),
             "escl_port": self.escl_port,
             "esci2_port": self.esci2_port,
+            "scanner_fingerprint": self.scanner_fingerprint.as_ref().map(to_hex),
             "scanner_name": self.scanner_name,
             "pin_file": path(&self.pin_file),
             "shutdown_wait_seconds": self.shutdown_wait.as_secs(),
+            "max_side_mib": self.limits.side_bytes >> 20,
+            "max_job_mib": self.limits.job_bytes >> 20,
+            "max_sides": self.limits.sides,
+            "scan_deadline_seconds": self.limits.deadline.as_secs(),
+            "min_free_mib": self.limits.min_free_bytes >> 20,
         });
         let mut text = serde_json::to_string_pretty(&object).unwrap_or_default();
         text.push('\n');
@@ -695,6 +823,7 @@ impl Config {
             readers,
             tiebreaks,
             tiebreak_context: self.tiebreak_context,
+            limits: self.limits,
         })
     }
 }
@@ -707,6 +836,14 @@ impl Config {
 /// # Errors
 /// [`ConfigError`].
 pub fn load(args: &DaemonArgs, home: Option<&Path>) -> Result<Config, ConfigError> {
+    load_as(args, home, current_uid())
+}
+
+/// [`load`] as the user `uid` (the file and its directory must be theirs).
+///
+/// # Errors
+/// [`ConfigError`].
+pub fn load_as(args: &DaemonArgs, home: Option<&Path>, uid: u32) -> Result<Config, ConfigError> {
     let file = match (&args.config, home) {
         (Some(path), _) => Some((path.clone(), true)),
         (None, Some(home)) => Some((home.join(CONFIG_RELATIVE), false)),
@@ -714,18 +851,69 @@ pub fn load(args: &DaemonArgs, home: Option<&Path>) -> Result<Config, ConfigErro
     };
     let from_file = match file {
         None => Raw::default(),
-        Some((path, required)) => match std::fs::read_to_string(&path) {
+        Some((path, required)) => match read_trusted(&path, uid) {
             Ok(text) => Raw::from_json(&text)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !required => Raw::default(),
-            Err(e) => {
+            Err(ReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound && !required => {
+                Raw::default()
+            }
+            Err(ReadError::Io(e)) => {
                 return Err(ConfigError::Read {
                     path,
                     kind: e.kind(),
                 });
             }
+            Err(ReadError::Untrusted(why)) => return Err(ConfigError::Untrusted { path, why }),
         },
     };
     Config::resolve(from_file.overlaid(args.flags.clone()), home)
+}
+
+enum ReadError {
+    Io(std::io::Error),
+    Untrusted(String),
+}
+
+/// The config file's text, if the file and its directory pass the checks of
+/// the module documentation.
+fn read_trusted(path: &Path, uid: u32) -> Result<String, ReadError> {
+    let untrusted = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::InvalidData => {
+            ReadError::Untrusted(e.to_string())
+        }
+        _ => ReadError::Io(e),
+    };
+    // A missing file is not judged; a missing directory means a missing file.
+    let meta = std::fs::symlink_metadata(path).map_err(ReadError::Io)?;
+    if meta.file_type().is_symlink() {
+        return Err(ReadError::Untrusted(
+            "it is reached through a symbolic link".to_owned(),
+        ));
+    }
+    let dir = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    check_private_dir(dir, uid).map_err(untrusted)?;
+    let file = crate::publish::open_regular_nofollow(path, MAX_CONFIG_BYTES).map_err(untrusted)?;
+    let meta = file.metadata().map_err(ReadError::Io)?;
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != uid {
+            return Err(ReadError::Untrusted(format!(
+                "owned by user id {}, not by this user ({uid})",
+                meta.uid()
+            )));
+        }
+        if meta.mode() & 0o022 != 0 {
+            return Err(ReadError::Untrusted(format!(
+                "writable by group or others (mode {:o}); run chmod go-w on it",
+                meta.mode() & 0o7777
+            )));
+        }
+    }
+    drop(file);
+    let bytes = read_regular_nofollow(path, MAX_CONFIG_BYTES).map_err(untrusted)?;
+    String::from_utf8(bytes).map_err(|_| ReadError::Untrusted("it is not UTF-8 text".to_owned()))
 }
 
 #[cfg(test)]

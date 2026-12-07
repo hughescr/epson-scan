@@ -4,11 +4,26 @@
 //! and keeps running (`DESIGN.md` "Components"). This module writes (or
 //! removes) `~/Library/LaunchAgents/<label>.plist` and tells the owner the
 //! `launchctl` commands to run. It never runs `launchctl` itself.
+//!
+//! # Refusals
+//!
+//! Every path written into the plist or printed (the program, the config
+//! file, the log file, the plist) must be valid UTF-8 without control
+//! characters: such a path is refused, never altered. The printed
+//! `launchctl` commands quote their arguments for the shell. The plist is
+//! written to a uniquely named temporary file created exclusively, then
+//! renamed into place. The `LaunchAgents` and log directories must be owned
+//! by this user and not writable by group or others, and the log file must
+//! not be a symlink. launchd's `ExitTimeOut` is the daemon's shutdown wait
+//! plus [`EXIT_MARGIN`] seconds.
 
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs::{self, DirBuilder};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::publish::{check_private_dir, create_private_file, current_uid, sync_dir};
 
 /// The agent's label. The design names none; this is the reverse-DNS form of
 /// the project's namespace.
@@ -36,11 +51,12 @@ pub struct AgentSpec {
     pub exit_timeout: u64,
 }
 
-/// How long launchd waits after SIGTERM before it kills the daemon, in
-/// seconds: the daemon's default wait for a running scan (600 s) and a margin.
-pub const EXIT_TIMEOUT: u64 = 630;
+/// What launchd's `ExitTimeOut` adds to the daemon's shutdown wait, in
+/// seconds.
+pub const EXIT_MARGIN: u64 = 30;
 
-/// `text` as XML character data or an attribute-free string element.
+/// `text` as XML character data or an attribute-free string element. The
+/// text has passed [`usable_text`]: no control characters.
 fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -50,12 +66,30 @@ fn escape(text: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
-            // Not allowed in XML 1.0 at all.
-            c if c.is_control() && !matches!(c, '\t' | '\n' | '\r') => {}
             c => out.push(c),
         }
     }
     out
+}
+
+/// A path as text, if it is UTF-8 without control characters.
+fn usable_text(path: &Path) -> Option<&str> {
+    path.to_str()
+        .filter(|text| !text.chars().any(char::is_control))
+}
+
+/// `text` quoted for a POSIX shell (single quotes; a single quote inside is
+/// written `'\''`).
+#[must_use]
+pub fn shell_quote(text: &str) -> String {
+    if !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_'))
+    {
+        return text.to_owned();
+    }
+    format!("'{}'", text.replace('\'', "'\\''"))
 }
 
 /// The plist as XML text.
@@ -114,6 +148,13 @@ pub enum AgentError {
     NoHome,
     /// The executable's path is not known.
     NoExe(io::ErrorKind),
+    /// A path is not valid UTF-8, or holds a control character.
+    BadPath(PathBuf),
+    /// A directory or file is not one this program may trust.
+    Untrusted {
+        path: PathBuf,
+        why: String,
+    },
     Io {
         path: PathBuf,
         source: io::Error,
@@ -125,6 +166,12 @@ impl std::fmt::Display for AgentError {
         match self {
             Self::NoHome => f.write_str("there is no home directory (HOME is not set)"),
             Self::NoExe(kind) => write!(f, "cannot find this program's own path ({kind})"),
+            Self::BadPath(path) => write!(
+                f,
+                "{}: the path is not UTF-8 or holds a control character; it is refused",
+                path.display()
+            ),
+            Self::Untrusted { path, why } => write!(f, "{}: refused: {why}", path.display()),
             Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
         }
     }
@@ -142,6 +189,7 @@ pub fn install(
     exe: &Path,
     config: Option<&Path>,
     uid: u32,
+    shutdown_wait_secs: u64,
     dry_run: bool,
     out: &mut dyn Write,
 ) -> Result<Plan, AgentError> {
@@ -155,8 +203,22 @@ pub fn install(
         exe: exe.to_path_buf(),
         config: config.map(Path::to_path_buf),
         log_file: plan.log_dir.join(LOG_FILE),
-        exit_timeout: EXIT_TIMEOUT,
+        exit_timeout: shutdown_wait_secs.saturating_add(EXIT_MARGIN),
     };
+    for path in [
+        Some(spec.exe.as_path()),
+        spec.config.as_deref(),
+        Some(spec.log_file.as_path()),
+        Some(plan.plist_path.as_path()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if usable_text(path).is_none() {
+            return Err(AgentError::BadPath(path.to_path_buf()));
+        }
+    }
+    let plist_text = shell_quote(usable_text(&plan.plist_path).unwrap_or_default());
     let xml = plist_xml(&spec);
     let say = |result: io::Result<()>| result.map_err(|e| io_error(&plan.plist_path, e));
     if dry_run {
@@ -176,9 +238,8 @@ pub fn install(
     }
     say(writeln!(
         out,
-        "To start the agent now and at every login, run:\n  launchctl bootstrap gui/{uid} {}\n\n\
-         To stop it and unload it, run:\n  launchctl bootout gui/{uid}/{LABEL}",
-        plan.plist_path.display()
+        "To start the agent now and at every login, run:\n  launchctl bootstrap gui/{uid} {plist_text}\n\n\
+         To stop it and unload it, run:\n  launchctl bootout gui/{uid}/{LABEL}"
     ))?;
     Ok(plan)
 }
@@ -223,14 +284,41 @@ fn io_error(path: &Path, source: io::Error) -> AgentError {
     }
 }
 
-/// Create the log directory and write the plist: whole, to a temporary file
-/// first, then renamed over any older one.
+/// A trust check's error as an agent error.
+fn trust_error(path: &Path, e: io::Error) -> AgentError {
+    if e.kind() == io::ErrorKind::PermissionDenied {
+        AgentError::Untrusted {
+            path: path.to_path_buf(),
+            why: e.to_string(),
+        }
+    } else {
+        io_error(path, e)
+    }
+}
+
+/// Create the log directory and write the plist: whole, to a uniquely named
+/// temporary file created exclusively, then renamed over any older one.
 fn write_plist(plan: &Plan, xml: &str) -> Result<(), AgentError> {
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let uid = current_uid();
     DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&plan.log_dir)
         .map_err(|e| io_error(&plan.log_dir, e))?;
+    check_private_dir(&plan.log_dir, uid).map_err(|e| trust_error(&plan.log_dir, e))?;
+    let log_file = plan.log_dir.join(LOG_FILE);
+    match fs::symlink_metadata(&log_file) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(AgentError::Untrusted {
+                path: log_file,
+                why: "the log file is a symbolic link".to_owned(),
+            });
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_error(&log_file, e)),
+    }
     let agents = plan
         .plist_path
         .parent()
@@ -240,20 +328,22 @@ fn write_plist(plan: &Plan, xml: &str) -> Result<(), AgentError> {
         .mode(0o755)
         .create(agents)
         .map_err(|e| io_error(agents, e))?;
+    check_private_dir(agents, uid).map_err(|e| trust_error(agents, e))?;
     let mut temp = plan.plist_path.clone().into_os_string();
-    temp.push(".new");
+    temp.push(format!(
+        ".new-{}-{}",
+        std::process::id(),
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    ));
     let temp = PathBuf::from(temp);
-    let _ = fs::remove_file(&temp);
-    let written = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o644)
-        .open(&temp)
+    let written = create_private_file(&temp)
         .and_then(|mut file| {
             file.write_all(xml.as_bytes())?;
+            // launchd reads it as this user; others need not.
             file.sync_all()
         })
-        .and_then(|()| fs::rename(&temp, &plan.plist_path));
+        .and_then(|()| fs::rename(&temp, &plan.plist_path))
+        .and_then(|()| sync_dir(agents));
     if let Err(e) = written {
         let _ = fs::remove_file(&temp);
         return Err(io_error(&plan.plist_path, e));

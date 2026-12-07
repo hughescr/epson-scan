@@ -3,16 +3,19 @@
 //!
 //! What these prove: the client sends exactly one `GET /eSCL/ScannerStatus`
 //! and nothing else (the server records every byte it receives after the
-//! handshake), it accepts the scanner's self-signed certificate on first
-//! contact and pins it, it refuses a different certificate afterwards without
-//! sending a request, and bad replies, timeouts and refused connections are
-//! errors, not hangs.
+//! handshake, and every connection it accepts, scripted or not), it accepts
+//! the scanner's self-signed certificate on first contact and pins it (or
+//! only the configured one), it refuses a different certificate afterwards
+//! without sending a request, a redirect is not followed (its target sees no
+//! connection), an endless reply is cut off early (the server counts what it
+//! managed to send), one deadline bounds a peer that sends a byte at a time,
+//! and bad replies, timeouts and refused connections are errors, not hangs.
 
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -96,23 +99,34 @@ enum Reply {
     Bytes(Vec<u8>),
     /// Read the request and say nothing for this long.
     Silent(Duration),
+    /// These bytes one at a time, with this pause before each.
+    Dribble(Vec<u8>, Duration),
+    /// A `200` head and then `x` without end, counting the bytes that were
+    /// sent before the client went away.
+    Endless(Arc<AtomicUsize>),
 }
 
 fn ok(body: &str) -> Reply {
-    Reply::Bytes(
-        format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        )
-        .into_bytes(),
-    )
+    Reply::Bytes(ok_bytes(body))
 }
 
-/// A TLS server on a loopback port. For each connection it records every
-/// byte the client sends after the handshake (empty if the handshake fails).
+fn ok_bytes(body: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+/// A TLS server on a loopback port. It accepts every connection until it is
+/// finished: the scripted ones are served, and for each it records every
+/// byte the client sent after the handshake (empty if the handshake
+/// failed); any connection beyond the script is recorded too, with the raw
+/// bytes it carried, so "nothing was contacted" is observed, not assumed.
 struct Server {
-    port: u16,
+    addr: SocketAddr,
     received: Arc<Mutex<Vec<Vec<u8>>>>,
+    done: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -121,44 +135,69 @@ impl Server {
         Self::start_with(server_config(identity, false), replies)
     }
 
+    /// A listener that serves nothing and counts every connection.
+    fn counting() -> Self {
+        Self::start_with(server_config(&identity(), false), Vec::new())
+    }
+
     fn start_with(config: Arc<ServerConfig>, replies: Vec<Reply>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let addr = listener.local_addr().unwrap();
         let received = Arc::new(Mutex::new(Vec::new()));
+        let done = Arc::new(AtomicBool::new(false));
         let log = Arc::clone(&received);
+        let finished = Arc::clone(&done);
         let handle = thread::spawn(move || {
-            for reply in replies {
+            let mut replies = replies.into_iter();
+            loop {
                 let Ok((tcp, _)) = listener.accept() else {
                     return;
                 };
-                let bytes = serve_one(&config, tcp, &reply);
+                if finished.load(Ordering::SeqCst) {
+                    return;
+                }
+                let bytes = match replies.next() {
+                    Some(reply) => serve_one(&config, tcp, &reply),
+                    None => drain_raw(tcp),
+                };
                 log.lock().unwrap().push(bytes);
             }
         });
         Self {
-            port,
+            addr,
             received,
+            done,
             handle: Some(handle),
         }
     }
 
     fn target(&self) -> Target {
-        Target {
-            host: "127.0.0.1".to_owned(),
-            port: self.port,
-        }
+        Target { addr: self.addr }
     }
 
-    /// Wait for every scripted connection to be served and return what each
-    /// one received.
+    /// Stop accepting and return what each connection received, in order.
     fn finish(mut self) -> Vec<Vec<u8>> {
+        // Let a connection that is on its way arrive first.
+        thread::sleep(Duration::from_millis(100));
+        self.done.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
         self.handle.take().unwrap().join().unwrap();
         self.received.lock().unwrap().clone()
     }
 }
 
+fn drain_raw(mut tcp: TcpStream) -> Vec<u8> {
+    let _ = tcp.set_read_timeout(Some(Duration::from_millis(300)));
+    let mut got = Vec::new();
+    let _ = tcp.read_to_end(&mut got);
+    got
+}
+
 fn serve_one(config: &Arc<ServerConfig>, tcp: TcpStream, reply: &Reply) -> Vec<u8> {
     tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    // Each small write leaves at once (no Nagle delay): a dribbling reply
+    // really arrives a byte at a time.
+    tcp.set_nodelay(true).unwrap();
     let conn = ServerConnection::new(Arc::clone(config)).unwrap();
     let mut tls = StreamOwned::new(conn, tcp);
     let mut got = Vec::new();
@@ -176,6 +215,28 @@ fn serve_one(config: &Arc<ServerConfig>, tcp: TcpStream, reply: &Reply) -> Vec<u
             let _ = tls.flush();
         }
         Reply::Silent(wait) => thread::sleep(*wait),
+        Reply::Dribble(bytes, pause) => {
+            for b in bytes {
+                thread::sleep(*pause);
+                if tls.write_all(&[*b]).and_then(|()| tls.flush()).is_err() {
+                    return got;
+                }
+            }
+        }
+        Reply::Endless(sent) => {
+            let _ = tls.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+            let chunk = [b'x'; 16 * 1024];
+            let _ = tls.sock.set_write_timeout(Some(Duration::from_secs(2)));
+            // Stop at 64 MiB whatever happens: the client must have gone
+            // long before.
+            while sent.load(Ordering::SeqCst) < 64 * 1024 * 1024 {
+                if tls.write_all(&chunk).and_then(|()| tls.flush()).is_err() {
+                    break;
+                }
+                sent.fetch_add(chunk.len(), Ordering::SeqCst);
+            }
+            return got;
+        }
     }
     // Everything else the client sends before it closes is recorded too.
     tls.conn.send_close_notify();
@@ -194,9 +255,10 @@ fn client(dir: &Scratch) -> HttpsStatusClient {
     HttpsStatusClient::new(&dir.path("pin.json"), Duration::from_secs(5))
 }
 
-fn expected_request(port: u16) -> Vec<u8> {
+fn expected_request(addr: SocketAddr) -> Vec<u8> {
     format!(
-        "GET /eSCL/ScannerStatus HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: text/xml\r\nConnection: close\r\n\r\n"
+        "GET /eSCL/ScannerStatus HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept: text/xml\r\nConnection: close\r\n\r\n",
+        addr.port()
     )
     .into_bytes()
 }
@@ -221,77 +283,29 @@ fn the_client_sends_exactly_one_get_of_the_status_path_and_nothing_else() {
     assert_eq!(received.len(), 1, "one connection");
     assert_eq!(
         String::from_utf8_lossy(&received[0]),
-        String::from_utf8(expected_request(target.port)).unwrap()
+        String::from_utf8(expected_request(target.addr)).unwrap()
     );
     // And that is what the public builder says it sends.
-    assert_eq!(
-        request_bytes(&target).unwrap(),
-        expected_request(target.port)
+    assert_eq!(request_bytes(&target), expected_request(target.addr));
+}
+
+#[test]
+fn the_host_header_is_the_numeric_address_and_the_default_port_is_left_out() {
+    let text = |addr: &str| {
+        String::from_utf8(request_bytes(&Target {
+            addr: addr.parse().unwrap(),
+        }))
+        .unwrap()
+    };
+    assert!(
+        text("192.0.2.220:443").contains("\r\nHost: 192.0.2.220\r\n"),
+        "{}",
+        text("192.0.2.220:443")
     );
-}
-
-#[test]
-fn the_default_port_is_left_out_of_the_host_header() {
-    let target = Target {
-        host: "scanner.local".to_owned(),
-        port: 443,
-    };
-    let text = String::from_utf8(request_bytes(&target).unwrap()).unwrap();
-    assert!(text.contains("\r\nHost: scanner.local\r\n"), "{text}");
-    let target = Target {
-        host: "192.0.2.220".to_owned(),
-        port: 8443,
-    };
-    let text = String::from_utf8(request_bytes(&target).unwrap()).unwrap();
-    assert!(text.contains("\r\nHost: 192.0.2.220:8443\r\n"), "{text}");
-}
-
-#[test]
-fn a_host_that_could_inject_a_header_or_a_path_is_refused_and_nothing_is_sent() {
-    let id = identity();
-    let server = Server::start(&id, vec![]);
-    let dir = Scratch::new("badhost");
-    let mut c = client(&dir);
-    for host in [
-        "",
-        "a b",
-        "evil\r\nX-Injected: 1",
-        "host/../path",
-        "host?x=1",
-        "ho\0st",
-        "h\u{e9}st",
-        "host@evil",
-        "host#frag",
-    ] {
-        let target = Target {
-            host: host.to_owned(),
-            port: server.port,
-        };
-        assert!(request_bytes(&target).is_none(), "{host:?}");
-        assert!(
-            matches!(c.status(&target), Err(StatusError::BadTarget)),
-            "{host:?}"
-        );
-    }
-    assert!(server.finish().is_empty(), "nothing was connected to");
-}
-
-#[test]
-fn a_bracketed_ipv6_literal_and_a_dotted_name_are_plain_hosts() {
-    for host in [
-        "[::1]",
-        "[fe80::1]",
-        "Scanner.local.",
-        "Scanner.local",
-        "192.0.2.220",
-        "scan-ner_1",
-    ] {
-        let target = Target {
-            host: host.to_owned(),
-            port: 443,
-        };
-        assert!(request_bytes(&target).is_some(), "{host}");
-    }
+    assert!(text("192.0.2.220:8443").contains("\r\nHost: 192.0.2.220:8443\r\n"));
+    assert!(text("[fd00::5]:443").contains("\r\nHost: [fd00::5]\r\n"));
+    // The interface of a link-local address is not part of the header.
+    assert!(text("[fe80::1%1]:8443").contains("\r\nHost: [fe80::1]:8443\r\n"));
 }
 
 // ---- replies -------------------------------------------------------------------------------------
@@ -325,6 +339,8 @@ fn a_chunked_reply_and_a_reply_without_a_length_are_read_whole() {
 #[test]
 fn an_error_status_a_redirect_and_garbage_are_errors_and_a_redirect_is_not_followed() {
     let id = identity();
+    // Where the redirect points: it counts every connection.
+    let elsewhere = Server::counting();
     let status_line = |line: &str| {
         Reply::Bytes(
             format!("{line}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi").into_bytes(),
@@ -336,8 +352,11 @@ fn an_error_status_a_redirect_and_garbage_are_errors_and_a_redirect_is_not_follo
             status_line("HTTP/1.1 404 Not Found"),
             status_line("HTTP/1.1 503 Service Unavailable"),
             Reply::Bytes(
-                b"HTTP/1.1 301 Moved\r\nLocation: https://127.0.0.1:1/other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    .to_vec(),
+                format!(
+                    "HTTP/1.1 301 Moved\r\nLocation: https://{}/eSCL/ScannerStatus\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    elsewhere.addr
+                )
+                .into_bytes(),
             ),
             Reply::Bytes(b"this is not http at all\r\n\r\n".to_vec()),
             ok("<html>not a status document</html>"),
@@ -351,25 +370,33 @@ fn an_error_status_a_redirect_and_garbage_are_errors_and_a_redirect_is_not_follo
     }
     assert!(matches!(c.status(&target), Err(StatusError::Parse(_))));
     let received = server.finish();
-    assert_eq!(received.len(), 5, "no redirect was followed, no retry made");
+    assert_eq!(received.len(), 5, "no retry was made");
     for request in received {
-        assert_eq!(request, expected_request(target.port));
+        assert_eq!(request, expected_request(target.addr));
     }
+    assert!(
+        elsewhere.finish().is_empty(),
+        "the redirect's target was never contacted"
+    );
 }
 
 #[test]
-fn a_reply_that_never_ends_is_cut_off_at_the_size_limit() {
+fn a_reply_that_never_ends_is_cut_off_early_at_the_size_limit() {
     let id = identity();
-    let mut huge = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
-    huge.extend(std::iter::repeat_n(b'x', 512 * 1024));
-    let server = Server::start(&id, vec![Reply::Bytes(huge)]);
+    let sent = Arc::new(AtomicUsize::new(0));
+    let server = Server::start(&id, vec![Reply::Endless(Arc::clone(&sent))]);
     let dir = Scratch::new("huge");
     let target = server.target();
-    assert!(matches!(
-        client(&dir).status(&target),
-        Err(StatusError::Http(_) | StatusError::Parse(_))
-    ));
+    let started = Instant::now();
+    let error = client(&dir).status(&target).unwrap_err();
+    assert!(matches!(error, StatusError::Http(_)), "{error:?}");
+    assert!(started.elapsed() < Duration::from_secs(5));
     let _ = server.finish();
+    // The client stops reading at its limit (128 KiB) and closes: the
+    // server's writes fail long before its 64 MiB. What it got out is the
+    // limit plus what the socket buffers on both sides absorbed.
+    let total = sent.load(Ordering::SeqCst);
+    assert!(total < 16 * 1024 * 1024, "the server sent {total} bytes");
 }
 
 #[test]
@@ -382,7 +409,7 @@ fn a_scanner_that_stops_answering_is_a_timeout_not_a_hang() {
     let mut c = HttpsStatusClient::new(&dir.path("pin.json"), Duration::from_millis(500));
     let error = c.status(&target).unwrap_err();
     assert!(
-        matches!(&error, StatusError::Io(k) if matches!(k, io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)),
+        matches!(&error, StatusError::Io(io::ErrorKind::TimedOut)),
         "{error:?}"
     );
     assert!(
@@ -394,35 +421,55 @@ fn a_scanner_that_stops_answering_is_a_timeout_not_a_hang() {
 }
 
 #[test]
+fn a_peer_that_sends_one_byte_at_a_time_is_cut_off_at_the_one_deadline() {
+    // Every read makes progress well inside any per-read timeout, so only an
+    // absolute deadline over the whole request ends it: the whole reply
+    // would take about 40 s.
+    let id = identity();
+    let server = Server::start(
+        &id,
+        vec![Reply::Dribble(
+            ok_bytes(STATUS_XML),
+            Duration::from_millis(100),
+        )],
+    );
+    let dir = Scratch::new("dribble");
+    let target = server.target();
+    let started = Instant::now();
+    let mut c = HttpsStatusClient::new(&dir.path("pin.json"), Duration::from_secs(1));
+    let error = c.status(&target).unwrap_err();
+    let took = started.elapsed();
+    assert!(
+        matches!(&error, StatusError::Io(io::ErrorKind::TimedOut)),
+        "{error:?}"
+    );
+    assert!(took < Duration::from_millis(1800), "{took:?}");
+    assert!(!dir.path("pin.json").exists(), "no status, no pin");
+    let _ = server.finish();
+}
+
+#[test]
 fn a_refused_connection_and_a_plain_http_server_are_errors() {
     let dir = Scratch::new("refused");
     let closed = {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
-    let target = Target {
-        host: "127.0.0.1".to_owned(),
-        port: closed,
+        l.local_addr().unwrap()
     };
     assert!(matches!(
-        client(&dir).status(&target),
+        client(&dir).status(&Target { addr: closed }),
         Err(StatusError::Io(io::ErrorKind::ConnectionRefused))
     ));
 
     // A server that speaks plain HTTP on the port.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let addr = listener.local_addr().unwrap();
     let handle = thread::spawn(move || {
         if let Ok((mut tcp, _)) = listener.accept() {
             let _ = tcp.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
             thread::sleep(Duration::from_millis(200));
         }
     });
-    let target = Target {
-        host: "127.0.0.1".to_owned(),
-        port,
-    };
-    let error = client(&dir).status(&target).unwrap_err();
+    let error = client(&dir).status(&Target { addr }).unwrap_err();
     assert!(
         matches!(error, StatusError::Tls(_) | StatusError::Io(_)),
         "{error:?}"
@@ -443,7 +490,7 @@ fn a_tls_1_2_only_scanner_works() {
 // ---- the certificate pin ---------------------------------------------------------------------------
 
 #[test]
-fn the_certificate_is_pinned_on_first_contact_and_accepted_again() {
+fn the_certificate_is_pinned_on_first_contact_reported_once_and_accepted_again() {
     let id = identity();
     let server = Server::start(&id, vec![ok(STATUS_XML), ok(STATUS_XML)]);
     let dir = Scratch::new("pin-first");
@@ -466,8 +513,14 @@ fn the_certificate_is_pinned_on_first_contact_and_accepted_again() {
             .unwrap()
             .contains(&to_hex(&want))
     );
-    // A new client (a restart of the daemon) reads the pin back.
-    client(&dir).status(&target).unwrap();
+    assert_eq!(c.take_enrolment(), Some(want), "the enrolment is reported");
+    assert_eq!(c.take_enrolment(), None, "once");
+    assert_eq!(c.verified_fingerprint(), Some(want));
+    // A new client (a restart of the daemon) reads the pin back, and that
+    // is not an enrolment.
+    let mut again = client(&dir);
+    again.status(&target).unwrap();
+    assert_eq!(again.take_enrolment(), None);
     let _ = server.finish();
 }
 
@@ -488,7 +541,7 @@ fn a_different_certificate_is_refused_and_no_request_is_sent_to_it() {
     assert_eq!(received.len(), 1);
     assert!(
         received[0].is_empty(),
-        "no request reached the impostor: {:?}",
+        "no application byte reached the impostor: {:?}",
         received[0]
     );
     // The pin is untouched.
@@ -496,6 +549,50 @@ fn a_different_certificate_is_refused_and_no_request_is_sent_to_it() {
         PinFile::new(&dir.path("pin.json")).load().unwrap(),
         Some(sha256(genuine.cert.as_ref()))
     );
+}
+
+#[test]
+fn a_configured_fingerprint_is_required_on_first_contact_with_no_trust_on_first_use() {
+    let genuine = identity();
+    let impostor = identity();
+    let dir = Scratch::new("pin-configured");
+    let configured = Some(sha256(genuine.cert.as_ref()));
+
+    let wrong = Server::start(&impostor, vec![ok(STATUS_XML)]);
+    let error = client(&dir)
+        .with_fingerprint(configured)
+        .status(&wrong.target())
+        .unwrap_err();
+    assert!(matches!(error, StatusError::PinMismatch), "{error:?}");
+    let received = wrong.finish();
+    assert!(received[0].is_empty(), "{:?}", received[0]);
+    assert!(!dir.path("pin.json").exists(), "nothing was pinned");
+
+    let right = Server::start(&genuine, vec![ok(STATUS_XML)]);
+    let mut c = client(&dir).with_fingerprint(configured);
+    c.status(&right.target()).unwrap();
+    assert_eq!(c.take_enrolment(), configured);
+    assert_eq!(
+        PinFile::new(&dir.path("pin.json")).load().unwrap(),
+        configured
+    );
+    let _ = right.finish();
+}
+
+#[test]
+fn a_pin_that_disagrees_with_the_configured_fingerprint_contacts_nothing() {
+    let genuine = identity();
+    let dir = Scratch::new("pin-disagree");
+    PinFile::new(&dir.path("pin.json"))
+        .store_new(&sha256(genuine.cert.as_ref()))
+        .unwrap();
+    let server = Server::start(&genuine, vec![]);
+    let error = client(&dir)
+        .with_fingerprint(Some([9; 32]))
+        .status(&server.target())
+        .unwrap_err();
+    assert!(matches!(error, StatusError::Pin(_)), "{error:?}");
+    assert!(server.finish().is_empty(), "no connection was made");
 }
 
 #[test]
@@ -520,5 +617,19 @@ fn a_damaged_pin_file_is_an_error_and_the_scanner_is_not_contacted() {
         client(&dir).status(&target),
         Err(StatusError::Pin(_))
     ));
-    assert_eq!(server.finish().len(), 0);
+    assert!(server.finish().is_empty(), "no connection was made");
+}
+
+#[test]
+fn a_symlinked_pin_file_is_an_error_and_the_scanner_is_not_contacted() {
+    let id = identity();
+    let server = Server::start(&id, vec![]);
+    let dir = Scratch::new("pin-symlink");
+    std::os::unix::fs::symlink(dir.path("elsewhere.json"), dir.path("pin.json")).unwrap();
+    assert!(matches!(
+        client(&dir).status(&server.target()),
+        Err(StatusError::Pin(_))
+    ));
+    assert!(server.finish().is_empty(), "no connection was made");
+    assert!(!dir.path("elsewhere.json").exists());
 }

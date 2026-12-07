@@ -50,3 +50,16 @@ impl Drop for Scratch {
 pub(crate) fn mode(path: &Path) -> u32 {
     fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
+
+/// A JPEG-shaped stream (not decodable): the start marker, a baseline frame
+/// header declaring `width` x `height` with three components, `filler`
+/// bytes of 0x11, and the end marker. 23 bytes plus the filler.
+pub(crate) fn frame_jpeg(width: u16, height: u16, filler: usize) -> Vec<u8> {
+    let mut v = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08];
+    v.extend(height.to_be_bytes());
+    v.extend(width.to_be_bytes());
+    v.extend([3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0]);
+    v.extend(std::iter::repeat_n(0x11, filler));
+    v.extend([0xFF, 0xD9]);
+    v
+}

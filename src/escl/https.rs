@@ -24,11 +24,26 @@
 //! - The certificate's name and validity dates are not checked (a printer's
 //!   certificate is often expired or named for another host).
 //!
+//! - With `scanner_fingerprint` configured, first contact must present that
+//!   certificate: there is no trust on first use. A pin file that disagrees
+//!   with the configured fingerprint fails closed.
+//! - A pin file that cannot be read (a symlink, not a regular file, not a
+//!   pin) fails closed before any connection is made.
+//!
 //! The only request ever built is [`request_bytes`]: `GET /eSCL/ScannerStatus`
 //! with fixed headers. Redirects are not followed and nothing is retried.
+//!
+//! # One deadline
+//!
+//! The client's timeout is one absolute deadline for the whole request:
+//! connect, every read and write of the TLS handshake, the request, and
+//! every read of the reply. Before each underlying socket operation the
+//! socket's timeout is set to the time left ([`DeadlineStream`]), so a peer
+//! that sends one byte at a time cannot stretch the request past it. The
+//! address is numeric: no resolver is asked.
 
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -42,7 +57,7 @@ use rustls::{
 };
 
 use super::parse::parse_status;
-use super::pin::{Fingerprint, PinFile};
+use super::pin::{Fingerprint, PinFile, Stored};
 use super::{EsclStatus, STATUS_PATH, StatusError, StatusSource, Target};
 
 /// The default HTTPS port: left out of the `Host` header.
@@ -51,37 +66,77 @@ const HTTPS_PORT: u16 = 443;
 /// The most bytes read from one reply (head and body).
 const MAX_REPLY: usize = 128 * 1024;
 
-/// Whether `host` is a plain host name, IPv4 address or bracketed IPv6
-/// address: nothing that could end the header line or change the request.
-fn plain_host(host: &str) -> bool {
-    if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
-        return !inner.is_empty()
-            && inner
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.');
-    }
-    !host.is_empty()
-        && host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+/// The exact bytes of the request for `target`. The `Host` header is the
+/// numeric address (an IPv6 one in brackets, without its interface).
+#[must_use]
+pub fn request_bytes(target: &Target) -> Vec<u8> {
+    let ip = match target.addr.ip() {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => format!("[{v6}]"),
+    };
+    let host = if target.addr.port() == HTTPS_PORT {
+        ip
+    } else {
+        format!("{ip}:{}", target.addr.port())
+    };
+    format!(
+        "GET {STATUS_PATH} HTTP/1.1\r\nHost: {host}\r\nAccept: text/xml\r\nConnection: close\r\n\r\n"
+    )
+    .into_bytes()
 }
 
-/// The exact bytes of the request for `target`, or `None` if its host is not
-/// a plain host name or address.
-#[must_use]
-pub fn request_bytes(target: &Target) -> Option<Vec<u8>> {
-    if !plain_host(&target.host) {
-        return None;
+/// A socket whose every read and write is bounded by what is left of one
+/// absolute deadline. See "One deadline" in the module documentation.
+pub struct DeadlineStream {
+    tcp: TcpStream,
+    deadline: Instant,
+}
+
+impl DeadlineStream {
+    #[must_use]
+    pub fn new(tcp: TcpStream, deadline: Instant) -> Self {
+        Self { tcp, deadline }
     }
-    let host = if target.port == HTTPS_PORT {
-        target.host.clone()
+
+    /// Set the socket's timeouts to the time left, or fail if none is.
+    fn arm(&self) -> io::Result<()> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the request's deadline passed",
+            ));
+        }
+        self.tcp.set_read_timeout(Some(left))?;
+        self.tcp.set_write_timeout(Some(left))
+    }
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.arm()?;
+        self.tcp.read(buf).map_err(timed_out)
+    }
+}
+
+impl Write for DeadlineStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.arm()?;
+        self.tcp.write(buf).map_err(timed_out)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
+/// A socket timeout reads as `WouldBlock` on macOS: it is the deadline.
+fn timed_out(e: io::Error) -> io::Error {
+    if e.kind() == io::ErrorKind::WouldBlock {
+        io::Error::new(io::ErrorKind::TimedOut, "the request's deadline passed")
     } else {
-        format!("{}:{}", target.host, target.port)
-    };
-    Some(
-        format!("GET {STATUS_PATH} HTTP/1.1\r\nHost: {host}\r\nAccept: text/xml\r\nConnection: close\r\n\r\n")
-            .into_bytes(),
-    )
+        e
+    }
 }
 
 /// What the verifier saw, for the caller to read after the handshake.
@@ -171,6 +226,9 @@ impl std::error::Error for PinMismatch {}
 pub struct HttpsStatusClient {
     pin: PinFile,
     timeout: Duration,
+    configured: Option<Fingerprint>,
+    enrolled: Option<Fingerprint>,
+    verified: Option<Fingerprint>,
 }
 
 impl HttpsStatusClient {
@@ -180,7 +238,17 @@ impl HttpsStatusClient {
         Self {
             pin: PinFile::new(pin_file),
             timeout,
+            configured: None,
+            enrolled: None,
+            verified: None,
         }
+    }
+
+    /// First contact must present this certificate (`scanner_fingerprint`).
+    #[must_use]
+    pub fn with_fingerprint(mut self, fingerprint: Option<Fingerprint>) -> Self {
+        self.configured = fingerprint;
+        self
     }
 }
 
@@ -202,45 +270,12 @@ fn io_error(e: &io::Error) -> StatusError {
     }
 }
 
-fn server_name(host: &str) -> ServerName<'static> {
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = bare.parse::<IpAddr>() {
-        return ServerName::IpAddress(ip.into());
-    }
-    let name = bare.trim_end_matches('.');
-    ServerName::try_from(name.to_owned())
-        .unwrap_or_else(|_| ServerName::try_from("scanner.local".to_owned()).expect("a valid name"))
-}
-
-fn connect(target: &Target, deadline: Instant) -> Result<TcpStream, StatusError> {
-    let bare = target.host.trim_start_matches('[').trim_end_matches(']');
-    let addrs = (bare, target.port)
-        .to_socket_addrs()
-        .map_err(|e| StatusError::Io(e.kind()))?;
-    let mut last = io::ErrorKind::NotFound;
-    for addr in addrs {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(StatusError::Io(io::ErrorKind::TimedOut));
-        }
-        match TcpStream::connect_timeout(&addr, left) {
-            Ok(tcp) => return Ok(tcp),
-            Err(e) => last = e.kind(),
-        }
-    }
-    Err(StatusError::Io(last))
-}
-
-/// Set the socket's timeouts to what is left of the request's time.
-fn arm(tcp: &TcpStream, deadline: Instant) -> Result<(), StatusError> {
+fn connect(addr: SocketAddr, deadline: Instant) -> Result<TcpStream, StatusError> {
     let left = deadline.saturating_duration_since(Instant::now());
     if left.is_zero() {
         return Err(StatusError::Io(io::ErrorKind::TimedOut));
     }
-    tcp.set_read_timeout(Some(left))
-        .map_err(|e| StatusError::Io(e.kind()))?;
-    tcp.set_write_timeout(Some(left))
-        .map_err(|e| StatusError::Io(e.kind()))
+    TcpStream::connect_timeout(&addr, left).map_err(|e| StatusError::Io(timed_out(e).kind()))
 }
 
 fn http_error(why: &str) -> StatusError {
@@ -250,8 +285,7 @@ fn http_error(why: &str) -> StatusError {
 /// Read the reply until it is complete, ends, or is too long. Returns the
 /// body of a `200` reply.
 fn read_reply(
-    stream: &mut rustls::Stream<'_, ClientConnection, TcpStream>,
-    deadline: Instant,
+    stream: &mut rustls::Stream<'_, ClientConnection, DeadlineStream>,
 ) -> Result<Vec<u8>, StatusError> {
     let mut data = Vec::new();
     let mut buf = [0_u8; 4096];
@@ -262,7 +296,6 @@ fn read_reply(
         if data.len() > MAX_REPLY {
             return Err(http_error("the reply is too long"));
         }
-        arm(stream.sock, deadline)?;
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => data.extend_from_slice(&buf[..n]),
@@ -363,18 +396,35 @@ fn dechunk(mut body: &[u8]) -> Result<Option<Vec<u8>>, ()> {
 }
 
 impl StatusSource for HttpsStatusClient {
+    fn take_enrolment(&mut self) -> Option<Fingerprint> {
+        self.enrolled.take()
+    }
+
+    fn verified_fingerprint(&self) -> Option<Fingerprint> {
+        self.verified
+    }
+
     fn status(&mut self, target: &Target) -> Result<EsclStatus, StatusError> {
-        let request = request_bytes(target).ok_or(StatusError::BadTarget)?;
+        self.verified = None;
+        let request = request_bytes(target);
+        let deadline = Instant::now() + self.timeout;
         let pinned = self
             .pin
             .load()
-            .map_err(|e| StatusError::Pin(format!("cannot read ({})", e.kind())))?;
-        let deadline = Instant::now() + self.timeout;
+            .map_err(|e| StatusError::Pin(format!("cannot read ({}): {e}", e.kind())))?;
+        let expected = match (pinned, self.configured) {
+            (Some(pin), Some(configured)) if pin != configured => {
+                return Err(StatusError::Pin(
+                    "the pin file and scanner_fingerprint name different certificates".to_owned(),
+                ));
+            }
+            (pin, configured) => pin.or(configured),
+        };
 
         let seen = Arc::new(Mutex::new(Seen::default()));
         let provider = Arc::new(provider());
         let verifier = PinningVerifier {
-            expected: pinned,
+            expected,
             algorithms: provider.signature_verification_algorithms,
             seen: Arc::clone(&seen),
         };
@@ -384,14 +434,16 @@ impl StatusSource for HttpsStatusClient {
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(verifier))
             .with_no_client_auth();
-        let mut conn = ClientConnection::new(Arc::new(config), server_name(&target.host))
-            .map_err(|e| StatusError::Tls(e.to_string()))?;
+        let mut conn = ClientConnection::new(
+            Arc::new(config),
+            ServerName::IpAddress(target.addr.ip().into()),
+        )
+        .map_err(|e| StatusError::Tls(e.to_string()))?;
 
-        let mut tcp = connect(target, deadline)?;
+        let mut tcp = DeadlineStream::new(connect(target.addr, deadline)?, deadline);
         // Handshake first, on its own: the pin is checked, and a mismatch
         // ends the connection, before a byte of the request is written.
         while conn.is_handshaking() {
-            arm(&tcp, deadline)?;
             if let Err(e) = conn.complete_io(&mut tcp) {
                 let mismatch = seen
                     .lock()
@@ -404,28 +456,30 @@ impl StatusSource for HttpsStatusClient {
                 });
             }
         }
-        arm(&tcp, deadline)?;
         let mut stream = rustls::Stream::new(&mut conn, &mut tcp);
         stream.write_all(&request).map_err(|e| io_error(&e))?;
         stream.flush().map_err(|e| io_error(&e))?;
-        let body = read_reply(&mut stream, deadline)?;
+        let body = read_reply(&mut stream)?;
         let status = parse_status(&body).map_err(StatusError::Parse)?;
 
+        let fingerprint = seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .fingerprint
+            .ok_or_else(|| StatusError::Tls("no certificate was seen".to_owned()))?;
         if pinned.is_none() {
-            let fingerprint = seen
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .fingerprint;
-            if let Some(fingerprint) = fingerprint {
-                match self.pin.store_new(&fingerprint) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                    Err(e) => {
-                        return Err(StatusError::Pin(format!("cannot write ({})", e.kind())));
-                    }
+            match self.pin.store_new(&fingerprint) {
+                Ok(Stored::New) => self.enrolled = Some(fingerprint),
+                Ok(Stored::Same) => {}
+                Err(e) => {
+                    return Err(StatusError::Pin(format!(
+                        "cannot write ({}): {e}",
+                        e.kind()
+                    )));
                 }
             }
         }
+        self.verified = Some(fingerprint);
         Ok(status)
     }
 }

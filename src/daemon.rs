@@ -31,6 +31,21 @@
 //!   `SettleExpired`;
 //! * the job's [`JobResult::trigger_event`], with a fresh poll as its
 //!   `polled` argument when the job is not certain of the scanner.
+//!
+//! # Where a job connects
+//!
+//! A job goes only to the address on which the latest successful status
+//! poll verified the pinned certificate, on the configured ESC/I-2 port
+//! (1865 unless set). A changed or withdrawn announcement clears that
+//! address, so no job starts until the new one has proved the certificate.
+//! This binds the job to the scanner's address; it does not authenticate
+//! ESC/I-2, which is plaintext (see [`crate::discover`]). The first
+//! certificate pinned is logged once on a line starting `ENROLLED`.
+//!
+//! Discovery may force an early poll at most once a second
+//! ([`FORCED_POLL_SPACING`]), and the next poll is timed from when the
+//! previous one ended. The stop flag is checked again just before a job is
+//! dispatched.
 
 pub mod cli;
 pub mod jobs;
@@ -41,12 +56,17 @@ pub(crate) mod testkit;
 use std::collections::HashSet;
 use std::fmt;
 use std::io;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use crate::discover::{Discovery, DiscoveryEvent, Endpoint};
-use crate::escl::{AdfState, StatusSource, Target, sanitise_token};
+use crate::discover::{DEFAULT_ESCI2_PORT, Discovery, DiscoveryEvent, Endpoint};
+use crate::escl::pin::to_hex;
+use crate::escl::{AdfState, StatusSource, Target};
+
+/// The least time between two polls that discovery forces.
+pub const FORCED_POLL_SPACING: Duration = Duration::from_secs(1);
 use crate::notify::{Notice, Notifier};
 use crate::scan::outcome::{Document, JobResult};
 use crate::trigger::{
@@ -99,11 +119,12 @@ pub trait Clock {
     fn sleep(&mut self, d: Duration);
 }
 
-/// Where the scan job connects (ESC/I-2).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Where the scan job connects (ESC/I-2): the numeric address whose eSCL
+/// certificate was just verified against the pin, on the configured
+/// ESC/I-2 port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JobTarget {
-    pub host: String,
-    pub port: u16,
+    pub addr: SocketAddr,
 }
 
 /// How a job thread ended.
@@ -250,8 +271,17 @@ pub struct Daemon<'a> {
     /// The machine's state (`trigger::step` is the only thing that changes
     /// it).
     state: State,
-    /// Where the scanner is announced (or `--host`), if it is.
+    /// Where the scanner is announced (or `scanner_address`), if it is.
     announced: Option<Endpoint>,
+    /// The status address on which the pinned certificate was last
+    /// verified (cleared when the announcement changes or goes).
+    verified: Option<SocketAddr>,
+    /// The ESC/I-2 port jobs use.
+    esci2_port: u16,
+    /// When discovery last forced a poll (at most one a second).
+    last_forced: Option<Duration>,
+    /// The certificate fingerprint has been shown (observe-only).
+    shown_fingerprint: bool,
     /// Whether the machine has been told the scanner is there.
     present: bool,
     /// Status polls that failed in a row.
@@ -280,6 +310,10 @@ impl<'a> Daemon<'a> {
             observe_only: false,
             state: State::Absent,
             announced: None,
+            verified: None,
+            esci2_port: DEFAULT_ESCI2_PORT,
+            last_forced: None,
+            shown_fingerprint: false,
             present: false,
             failures: 0,
             next_poll: None,
@@ -298,6 +332,11 @@ impl<'a> Daemon<'a> {
     /// in the feeder is not "scanned" again and again.
     pub fn set_observe_only(&mut self, on: bool) {
         self.observe_only = on;
+    }
+
+    /// The ESC/I-2 port jobs connect to (1865 unless configured).
+    pub fn set_esci2_port(&mut self, port: u16) {
+        self.esci2_port = port;
     }
 
     /// Run until the stop flag is set; then give a running job up to
@@ -344,17 +383,30 @@ impl<'a> Daemon<'a> {
     fn on_discovery(&mut self, event: DiscoveryEvent) {
         match event {
             DiscoveryEvent::Appeared(endpoint) => {
-                self.parts
-                    .log
-                    .line(&format!("the scanner is announced at {endpoint}"));
+                if self.announced != Some(endpoint) {
+                    self.parts
+                        .log
+                        .line(&format!("the scanner is announced at {endpoint}"));
+                    // A new address must prove the pinned certificate
+                    // before a job may go to it.
+                    self.verified = None;
+                }
                 self.announced = Some(endpoint);
-                // Read the feeder now, whether this is the first
-                // announcement or a repeated one.
-                self.next_poll = Some(self.parts.clock.now());
+                // Read the feeder soon, whether this is the first
+                // announcement or a repeated one: at most one poll a second
+                // is forced by discovery, however busy the network is.
+                let now = self.parts.clock.now();
+                let earliest = self.last_forced.map_or(now, |at| at + FORCED_POLL_SPACING);
+                let at = now.max(earliest);
+                if self.next_poll.is_none_or(|due| due > at) {
+                    self.next_poll = Some(at);
+                    self.last_forced = Some(at);
+                }
             }
             DiscoveryEvent::Disappeared => {
                 self.parts.log.line("the scanner's announcement is gone");
                 self.announced = None;
+                self.verified = None;
                 self.next_poll = None;
                 self.failures = 0;
                 self.last_poll = LastPoll::None;
@@ -385,18 +437,41 @@ impl<'a> Daemon<'a> {
 
     /// One status poll, now.
     fn poll(&mut self) {
-        let Some(endpoint) = self.announced.clone() else {
+        let Some(endpoint) = self.announced else {
             return;
         };
-        let now = self.parts.clock.now();
         let target = Target {
-            host: endpoint.host,
-            port: endpoint.escl_port,
+            addr: endpoint.status,
         };
-        match self.parts.status.status(&target) {
+        let polled = self.parts.status.status(&target);
+        // The next poll is timed from when this one ended, so a slow peer
+        // cannot make the polls run back to back.
+        let now = self.parts.clock.now();
+        match polled {
             Ok(status) => {
                 self.failures = 0;
                 self.next_poll = Some(now + self.timing.poll);
+                self.verified = Some(endpoint.status);
+                if let Some(fingerprint) = self.parts.status.take_enrolment() {
+                    self.parts.log.line(&format!(
+                        "ENROLLED: the scanner's certificate is now pinned: sha256 {} at {} \
+                         (to enrol another certificate, delete the pin file)",
+                        to_hex(&fingerprint),
+                        endpoint.status
+                    ));
+                    self.shown_fingerprint = true;
+                }
+                if self.observe_only
+                    && !self.shown_fingerprint
+                    && let Some(fingerprint) = self.parts.status.verified_fingerprint()
+                {
+                    self.shown_fingerprint = true;
+                    self.parts.log.line(&format!(
+                        "observe-only: the scanner at {} presents certificate sha256 {}",
+                        endpoint.status,
+                        to_hex(&fingerprint)
+                    ));
+                }
                 self.on_answer(&status.adf);
             }
             Err(error) => {
@@ -449,7 +524,8 @@ impl<'a> Daemon<'a> {
     /// An `AdfState` this program does not know is a protocol token, not
     /// document text: its literal is logged, once.
     fn log_unknown(&mut self, token: &str) {
-        let token = sanitise_token(token);
+        // The parser keeps unknown tokens already rendered (`render_untrusted`).
+        let token = token.to_owned();
         if self.logged_tokens.len() < MAX_LOGGED_TOKENS && self.logged_tokens.insert(token.clone())
         {
             self.parts.log.line(&format!(
@@ -510,10 +586,17 @@ impl<'a> Daemon<'a> {
 
     fn start_job(&mut self) {
         let now = self.parts.clock.now();
-        let Some(endpoint) = self.announced.clone() else {
+        if self.stop.load(Ordering::SeqCst) {
             self.parts
                 .log
-                .line("no job started: the scanner is not announced");
+                .line("no job started: the service is stopping");
+            self.hold(Pending::SpawnFailed);
+            return;
+        }
+        let Some(verified) = self.verified else {
+            self.parts.log.line(
+                "no job started: no address has a verified certificate (the scanner is not announced, or its address changed)",
+            );
             self.hold(Pending::SpawnFailed);
             return;
         };
@@ -522,10 +605,9 @@ impl<'a> Daemon<'a> {
                 .log
                 .line("observe-only: a job would start here (no scanner contact is made)");
         }
-        let target = JobTarget {
-            host: endpoint.host,
-            port: endpoint.esci2_port,
-        };
+        let mut addr = verified;
+        addr.set_port(self.esci2_port);
+        let target = JobTarget { addr };
         match self.parts.jobs.start(&target) {
             Ok(()) => {
                 // The polls keep their rhythm from the moment the job starts.
@@ -694,6 +776,9 @@ pub(crate) fn summarise(result: &JobResult) -> String {
         }
         Document::NotPublished(NoDocument::AllBlank) => "every side was blank".to_owned(),
         Document::NotPublished(NoDocument::Failed(why)) => format!("not published: {why}"),
+        Document::NotPublished(NoDocument::Deferred) => {
+            "processing left for the next start".to_owned()
+        }
     };
     format!(
         "job {}: scan {scan}, {} sides, {} blank, {document}",
