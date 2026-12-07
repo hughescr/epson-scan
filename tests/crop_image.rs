@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use flate2::read::ZlibDecoder;
 use scand::imageio::{DecodedImage, ImageError, PixelRect};
-use scand::pipeline::crop::{Cutter, ImageIoCutter};
+use scand::pipeline::crop::{Cutter, ImageIoCutter, ScaledRect};
 
 fn fixture(name: &str) -> Vec<u8> {
     let path = format!(
@@ -345,4 +345,121 @@ fn the_cutter_reports_an_undecodable_page_for_every_rectangle() {
     assert_eq!(cuts.len(), 2);
     assert!(cuts.iter().all(Result::is_err));
     assert_eq!(ImageIoCutter.cut(b"junk", &[]).len(), 0);
+}
+
+// ---- enlarged grayscale crops (the dispute tiebreaker) --------------------------
+
+#[test]
+fn an_enlarged_crop_is_a_grayscale_png_of_the_requested_size_times_the_factor() {
+    if !decoder_available() {
+        return;
+    }
+    let image = DecodedImage::decode(&fixture("upright.jpg")).unwrap();
+    for factor in [1, 2, 3, 4] {
+        let bytes = image.crop_png_scaled(rect(40, 55, 60, 30), factor).unwrap();
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "{factor}");
+        let png = read_png(&bytes);
+        assert_eq!(png.channels, 1, "grayscale at {factor}x");
+        assert_eq!(
+            (png.width, png.height),
+            (60 * factor as usize, 30 * factor as usize)
+        );
+    }
+}
+
+#[test]
+fn an_enlarged_crop_keeps_the_scan_s_own_pixels_in_flat_regions() {
+    if !decoder_available() {
+        return;
+    }
+    let image = DecodedImage::decode(&fixture("upright.jpg")).unwrap();
+    let area = rect(30, 40, 200, 100);
+    let plain = read_png(&image.crop_png(area).unwrap());
+    let big = read_png(&image.crop_png_scaled(area, 3).unwrap());
+    assert_eq!((big.width, big.height), (600, 300));
+    // Every source pixel whose four neighbours are equal to it sits in a flat
+    // region; the middle of its 3 x 3 block must keep its level. Black text
+    // and white paper must stay black and white, not turn grey.
+    let (mut flat, mut off) = (0usize, 0usize);
+    for y in 1..plain.height - 1 {
+        for x in 1..plain.width - 1 {
+            let level = plain.level(x, y);
+            let neighbours = [
+                plain.level(x - 1, y),
+                plain.level(x + 1, y),
+                plain.level(x, y - 1),
+                plain.level(x, y + 1),
+            ];
+            if neighbours.iter().all(|&n| n.abs_diff(level) < 4) {
+                flat += 1;
+                if big.level(3 * x + 1, 3 * y + 1).abs_diff(level) > 12 {
+                    off += 1;
+                }
+            }
+        }
+    }
+    assert!(flat > 5000, "the fixture has flat regions ({flat})");
+    assert!(
+        off * 100 < flat,
+        "{off} of {flat} flat pixels changed level"
+    );
+    // The text itself survives: the page has black pixels, and so does the crop.
+    assert!(
+        (0..big.height).any(|y| (0..big.width).any(|x| big.level(x, y) < 40)),
+        "no black text pixel in the enlarged crop"
+    );
+}
+
+#[test]
+fn an_enlargement_that_is_zero_too_large_or_too_wide_is_an_error() {
+    if !decoder_available() {
+        return;
+    }
+    let image = DecodedImage::decode(&fixture("upright.jpg")).unwrap();
+    let area = rect(0, 0, 100, 50);
+    for factor in [0, scand::imageio::MAX_SCALE + 1, u32::MAX] {
+        assert_eq!(
+            image.crop_png_scaled(area, factor),
+            Err(ImageError::BadScale(factor))
+        );
+    }
+    assert!(matches!(
+        image.crop_png_scaled(rect(890, 0, 20, 10), 2),
+        Err(ImageError::BadRect(_))
+    ));
+    assert!(matches!(
+        image.crop_png_scaled(rect(0, 0, 0, 10), 2),
+        Err(ImageError::BadRect(_))
+    ));
+}
+
+#[test]
+fn the_cutter_enlarges_each_rectangle_by_its_own_factor_from_one_decode() {
+    if !decoder_available() {
+        return;
+    }
+    let jobs = [
+        ScaledRect {
+            rect: rect(0, 0, 100, 50),
+            scale: 2,
+        },
+        ScaledRect {
+            rect: rect(5000, 5000, 10, 10),
+            scale: 2,
+        },
+        ScaledRect {
+            rect: rect(100, 100, 30, 20),
+            scale: 1,
+        },
+    ];
+    let cuts = ImageIoCutter.cut_scaled(&fixture("upright.jpg"), &jobs);
+    assert_eq!(cuts.len(), 3);
+    let first = read_png(cuts[0].as_ref().unwrap());
+    assert_eq!((first.width, first.height, first.channels), (200, 100, 1));
+    assert!(cuts[1].is_err());
+    let third = read_png(cuts[2].as_ref().unwrap());
+    assert_eq!((third.width, third.height), (30, 20));
+    let junk = ImageIoCutter.cut_scaled(b"junk", &jobs);
+    assert_eq!(junk.len(), 3);
+    assert!(junk.iter().all(Result::is_err));
 }

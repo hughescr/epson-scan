@@ -4,8 +4,16 @@
 //! scand process --out FILE.pdf [--reader SPEC]... [--workers N] [--dpi N]
 //!               [--expected FILE.json] [--dump-readings DIR]
 //!               [--reader-timeout SECS] [--allow-remote-readers]
-//!               [--show-text] [--strict] PAGE.jpg...
+//!               [--show-text] [--strict]
+//!               [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]
+//!               PAGE.jpg...
 //! ```
+//!
+//! After every page is prepared and before the PDF is written, each
+//! `--tiebreak` tier settles the disputes the readers left (see
+//! [`tiebreak`]); one `tiebreak request:` line per request
+//! (counts, sizes, context level, time, error kind) goes to stderr. With no
+//! `--tiebreak` nothing is sent anywhere.
 //!
 //! Words that Vision found but that the PDF's text layer lacks (a line with
 //! no usable geometry, a word with no width) are counted per page and
@@ -59,6 +67,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use super::crop::ImageIoCutter;
 use super::{
     DEFAULT_DPI, DEFAULT_WORKERS, MAX_DPI, MIN_DPI, Options, PreparedPage, expected_json,
     jpeg_is_complete, omissions, prepare, write_pdf,
@@ -68,13 +77,18 @@ use crate::reader::{
     DEFAULT_TIMEOUT, MAX_TIMEOUT_SECS, MIN_TIMEOUT_SECS, Reader, ReaderSpec, SpecOptions, distinct,
     parse_spec,
 };
+use crate::tiebreak::{self, Context};
 use crate::vision;
 
 const USAGE: &str = "usage: scand process --out FILE.pdf [--reader SPEC]... [--workers N] [--dpi N] [--expected FILE.json] [--dump-readings DIR]\n  \
-[--reader-timeout SECS] [--allow-remote-readers] [--show-text] [--strict] PAGE.jpg...\n  \
+[--reader-timeout SECS] [--allow-remote-readers] [--show-text] [--strict]\n  \
+[--tiebreak SPEC]... [--tiebreak-context document|paragraph|none] PAGE.jpg...\n  \
 SPEC is claude:<model>, openai:<base-url>#<model> or lmstudio:<model>,\n  \
 optionally prefixed page= (one call per page image) or block= (one call per\n  \
-layout block crop); a model with paddleocr in its id reads blocks, any other pages";
+layout block crop); a model with paddleocr in its id reads blocks, any other pages.\n  \
+--tiebreak SPEC (no scope prefix) settles the words the readers disputed, in order\n  \
+of tier; its requests hold pictures of lines of the page and, by default, the\n  \
+document's text";
 
 /// A parsed command line.
 pub struct Args {
@@ -103,6 +117,11 @@ pub struct Args {
     /// Refuse to publish a PDF whose text layer lacks any of Vision's words.
     /// Off: the PDF is published and the missing words are reported.
     pub strict: bool,
+    /// The tiebreaker tiers, in the order given. None: nothing is
+    /// tiebroken and nothing extra leaves the machine.
+    pub tiebreaks: Vec<Box<dyn Reader>>,
+    /// How much text a tiebreak request holds.
+    pub tiebreak_context: Context,
 }
 
 /// The value after an option.
@@ -127,6 +146,22 @@ fn parse_timeout(text: &str) -> Result<Duration, String> {
         })
 }
 
+/// The value of `--workers`: a whole number of at least 1.
+fn parse_workers(text: &str) -> Result<usize, String> {
+    text.parse::<usize>()
+        .ok()
+        .filter(|&n| n >= 1)
+        .ok_or_else(|| format!("--workers needs a whole number of at least 1, got {text:?}"))
+}
+
+/// The value of `--dpi`: a number from [`MIN_DPI`] to [`MAX_DPI`].
+fn parse_dpi(text: &str) -> Result<f64, String> {
+    text.parse::<f64>()
+        .ok()
+        .filter(|d| d.is_finite() && (MIN_DPI..=MAX_DPI).contains(d))
+        .ok_or_else(|| format!("--dpi needs a number from {MIN_DPI} to {MAX_DPI}, got {text:?}"))
+}
+
 /// Parse the arguments after `process`.
 ///
 /// # Errors
@@ -145,6 +180,8 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
     let mut dpi = DEFAULT_DPI;
     let mut expected = None;
     let mut dump_readings = None;
+    let mut tiebreak_specs: Vec<String> = Vec::new();
+    let mut tiebreak_context = Context::default();
 
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
@@ -158,6 +195,19 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
                         .into_owned(),
                 );
             }
+            "--tiebreak" => {
+                tiebreak_specs.push(
+                    next_value(&mut rest, "--tiebreak")?
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+            "--tiebreak-context" => {
+                tiebreak_context = next_value(&mut rest, "--tiebreak-context")?
+                    .to_string_lossy()
+                    .parse()
+                    .map_err(|e| format!("--tiebreak-context: {e}"))?;
+            }
             "--reader-timeout" => {
                 reader_timeout =
                     parse_timeout(&next_value(&mut rest, "--reader-timeout")?.to_string_lossy())?;
@@ -166,25 +216,9 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
             "--show-text" => show_text = true,
             "--strict" => strict = true,
             "--workers" => {
-                let n = next_value(&mut rest, "--workers")?
-                    .to_string_lossy()
-                    .into_owned();
-                workers = n.parse::<usize>().ok().filter(|&n| n >= 1).ok_or_else(|| {
-                    format!("--workers needs a whole number of at least 1, got {n:?}")
-                })?;
+                workers = parse_workers(&next_value(&mut rest, "--workers")?.to_string_lossy())?;
             }
-            "--dpi" => {
-                let n = next_value(&mut rest, "--dpi")?
-                    .to_string_lossy()
-                    .into_owned();
-                dpi = n
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|d| d.is_finite() && (MIN_DPI..=MAX_DPI).contains(d))
-                    .ok_or_else(|| {
-                        format!("--dpi needs a number from {MIN_DPI} to {MAX_DPI}, got {n:?}")
-                    })?;
-            }
+            "--dpi" => dpi = parse_dpi(&next_value(&mut rest, "--dpi")?.to_string_lossy())?,
             "--expected" => expected = Some(PathBuf::from(next_value(&mut rest, "--expected")?)),
             "--dump-readings" => {
                 dump_readings = Some(PathBuf::from(next_value(&mut rest, "--dump-readings")?));
@@ -212,6 +246,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
         .collect::<Result<Vec<_>, _>>()?;
     distinct(&specs).map_err(|e| format!("--reader: {e}"))?;
     let readers = specs.iter().map(ReaderSpec::build).collect();
+    let tiebreaks = parse_tiebreaks(&tiebreak_specs, &options)?;
     Ok(Args {
         out,
         readers,
@@ -224,7 +259,32 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
         dump_readings,
         show_text,
         strict,
+        tiebreaks,
+        tiebreak_context,
     })
+}
+
+/// The tiebreaker tiers of `--tiebreak` specs. They follow the reader grammar
+/// without a scope prefix (a tier gets all of a request's pictures in one
+/// call, whatever the model), the same loopback rule and the same duplicate
+/// check.
+fn parse_tiebreaks(
+    specs: &[String],
+    options: &SpecOptions,
+) -> Result<Vec<Box<dyn Reader>>, String> {
+    let tiers = specs
+        .iter()
+        .map(|spec| {
+            if spec.starts_with("page=") || spec.starts_with("block=") {
+                return Err(format!(
+                    "--tiebreak: {spec:?} has a scope prefix; a scope is only for --reader"
+                ));
+            }
+            parse_spec(spec, options).map_err(|e| format!("--tiebreak: {e}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    distinct(&tiers).map_err(|e| format!("--tiebreak: {e}"))?;
+    Ok(tiers.iter().map(ReaderSpec::build).collect())
 }
 
 /// What recognises a run's page images: one Vision result per image, in
@@ -429,13 +489,32 @@ fn run_checked(
         keep_readings: args.dump_readings.is_some(),
         ..Options::default()
     };
-    let pages = prepare(images, || recognize(images), &args.readers, &options).map_err(|e| {
-        if args.show_text {
-            e.reveal().to_string()
-        } else {
-            e.to_string()
+    let mut pages =
+        prepare(images, || recognize(images), &args.readers, &options).map_err(|e| {
+            if args.show_text {
+                e.reveal().to_string()
+            } else {
+                e.to_string()
+            }
+        })?;
+
+    // The disputes of the whole document go to the tiebreaker tiers, if any
+    // were asked for. With none, nothing is sent anywhere.
+    if !args.tiebreaks.is_empty() {
+        let report = tiebreak::run(
+            &mut pages,
+            images,
+            &args.tiebreaks,
+            &ImageIoCutter,
+            &tiebreak::Options {
+                context: args.tiebreak_context,
+                ..tiebreak::Options::default()
+            },
+        );
+        for request in &report.requests {
+            let _ = writeln!(err, "tiebreak request: {request}");
         }
-    })?;
+    }
 
     for (path, page) in args.pages.iter().zip(&pages) {
         if args.show_text {

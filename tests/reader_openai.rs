@@ -407,3 +407,112 @@ fn names_itself_after_its_spec() {
         "openai:http://127.0.0.1:1234/v1#paddleocr-vl-1.8"
     );
 }
+
+// ---- the multi-image request (the dispute tiebreaker) ------------------------
+
+mod multi {
+    use super::{
+        IMAGE, ReadError, Reader, Value, completion, completion_finishing, json, reader_at, serve,
+    };
+    use scand::reader::{ImagePart, MultiRequest};
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\nxyz";
+
+    fn request<'a>(images: &'a [ImagePart<'a>], text: &'a str) -> MultiRequest<'a> {
+        MultiRequest { images, text }
+    }
+
+    fn two_images() -> [ImagePart<'static>; 2] {
+        [
+            ImagePart {
+                bytes: IMAGE,
+                media_type: "image/jpeg",
+            },
+            ImagePart {
+                bytes: PNG,
+                media_type: "image/png",
+            },
+        ]
+    }
+
+    #[test]
+    fn posts_several_image_url_parts_then_the_text_in_one_user_message() {
+        let (base, stub) = serve("200 OK", Some(completion(r#"{"1": "A"}"#)));
+        let images = two_images();
+        let reply = reader_at(base, "some-model")
+            .ask(&request(&images, "Settle dispute 1."))
+            .unwrap();
+        assert_eq!(reply, r#"{"1": "A"}"#);
+
+        let sent = stub.join().unwrap();
+        assert_eq!(sent.start_line, "POST /v1/chat/completions HTTP/1.1");
+        let body: Value = serde_json::from_slice(&sent.body).expect("JSON body");
+        assert_eq!(body["model"], "some-model");
+        assert_eq!(body["temperature"], json!(0));
+        let messages = body["messages"].as_array().expect("messages");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["role"], "user");
+        let parts = messages[0]["content"].as_array().expect("content parts");
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0]["type"], "image_url");
+        assert_eq!(
+            parts[0]["image_url"]["url"],
+            "data:image/jpeg;base64,/9hhYmM="
+        );
+        assert_eq!(parts[1]["type"], "image_url");
+        assert_eq!(
+            parts[1]["image_url"]["url"],
+            "data:image/png;base64,iVBORw0KGgp4eXo="
+        );
+        assert_eq!(parts[2]["type"], "text");
+        assert_eq!(parts[2]["text"], "Settle dispute 1.");
+    }
+
+    #[test]
+    fn the_tiebreak_text_replaces_the_transcription_prompt_whatever_the_model() {
+        let (base, stub) = serve("200 OK", Some(completion("{}")));
+        let images = two_images();
+        reader_at(base, "PaddleOCR-VL-1.8")
+            .ask(&request(&images, "the question"))
+            .unwrap();
+        let body: Value = serde_json::from_slice(&stub.join().unwrap().body).unwrap();
+        assert_eq!(body["messages"][0]["content"][2]["text"], "the question");
+    }
+
+    #[test]
+    fn a_non_200_status_is_an_http_error() {
+        let (base, stub) = serve("503 Service Unavailable", Some("busy".to_owned()));
+        let images = two_images();
+        let result = reader_at(base, "m").ask(&request(&images, "q"));
+        assert!(
+            matches!(result, Err(ReadError::Http { status: 503, .. })),
+            "{result:?}"
+        );
+        stub.join().unwrap();
+    }
+
+    #[test]
+    fn a_reply_cut_off_by_the_length_limit_is_truncated() {
+        let (base, stub) = serve(
+            "200 OK",
+            Some(completion_finishing(
+                &json!("{\"1\": "),
+                Some(json!("length")),
+            )),
+        );
+        let images = two_images();
+        let result = reader_at(base, "m").ask(&request(&images, "q"));
+        assert!(matches!(result, Err(ReadError::Truncated(_))), "{result:?}");
+        stub.join().unwrap();
+    }
+
+    #[test]
+    fn a_server_that_never_answers_times_out() {
+        let (base, stub) = serve("200 OK", None);
+        let images = two_images();
+        let reader = reader_at(base, "m").with_timeout(std::time::Duration::from_millis(400));
+        let result = reader.ask(&request(&images, "q"));
+        assert!(matches!(result, Err(ReadError::Timeout(_))), "{result:?}");
+        let _ = stub.join();
+    }
+}

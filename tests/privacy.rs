@@ -8,8 +8,11 @@
 
 use std::time::Duration;
 
-use scand::pipeline::{Options, ReadOutcome, ReaderInfo, prepare_page};
-use scand::reader::{ReadError, Scope};
+use scand::imageio::PixelRect;
+use scand::pipeline::crop::{Cutter, ScaledRect};
+use scand::pipeline::{Options, PreparedPage, ReadOutcome, ReaderInfo, prepare_page};
+use scand::reader::{MultiRequest, ReadError, Reader, Scope};
+use scand::tiebreak;
 use scand::vision::{self, Point, Rect, VisionError};
 
 /// A word nobody would write by accident; any report that holds it leaks.
@@ -85,6 +88,11 @@ fn outcome(reader: &str, result: Result<String, ReadError>) -> ReadOutcome {
 /// replace one word, dispute another, fail with private diagnostics, and one
 /// that is garbage (dropped by the guardrail).
 fn busy_summary() -> scand::pipeline::PageSummary {
+    busy_page().summary
+}
+
+/// The prepared page behind [`busy_summary`].
+fn busy_page() -> PreparedPage {
     let vision =
         "Dear ZEBRAFISHA customer your ZEBRAFISHB balance is ZEBRAFISHC today and we thank you";
     let page = vision::Page {
@@ -129,7 +137,7 @@ fn busy_summary() -> scand::pipeline::PageSummary {
         outcome("r-six", Ok(format!("{SECRET} {SECRET} {SECRET} {SECRET}"))),
         outcome("r-seven", Ok(third.to_owned())),
     ];
-    prepare_page(&page, &readers, &outcomes, &Options::default()).summary
+    prepare_page(&page, &readers, &outcomes, &Options::default())
 }
 
 #[test]
@@ -151,6 +159,100 @@ fn a05_the_default_summary_holds_no_document_text() {
     assert!(text.contains("r-one") && text.contains("r-three"), "{text}");
     assert!(text.contains("500"), "{text}");
     assert!(text.contains("replaced"), "{text}");
+}
+
+/// Cuts a small PNG-looking blob for every crop.
+struct BlobCutter;
+
+impl Cutter for BlobCutter {
+    fn cut(&self, _image: &[u8], rects: &[PixelRect]) -> Vec<Result<Vec<u8>, String>> {
+        rects
+            .iter()
+            .map(|_| Ok(b"\x89PNG\r\n\x1a\nblob".to_vec()))
+            .collect()
+    }
+
+    fn cut_scaled(&self, image: &[u8], jobs: &[ScaledRect]) -> Vec<Result<Vec<u8>, String>> {
+        let rects: Vec<PixelRect> = jobs.iter().map(|j| j.rect).collect();
+        self.cut(image, &rects)
+    }
+}
+
+/// A tiebreaker that picks the second candidate of every dispute it is shown,
+/// and whose failures carry private text.
+struct SecondChoice {
+    fail: bool,
+}
+
+impl Reader for SecondChoice {
+    fn name(&self) -> &'static str {
+        "judge"
+    }
+
+    fn read(&self, _image: &[u8], _media_type: &str) -> Result<String, ReadError> {
+        Err(ReadError::Protocol("not used".to_owned()))
+    }
+
+    fn ask(&self, request: &MultiRequest<'_>) -> Result<String, ReadError> {
+        if self.fail {
+            return Err(ReadError::Http {
+                status: 503,
+                body: format!("{SECRET} body"),
+            });
+        }
+        let numbers: Vec<&str> = request
+            .text
+            .lines()
+            .filter_map(|l| l.strip_prefix("Dispute "))
+            .filter_map(|l| l.split(' ').next())
+            .collect();
+        let entries: Vec<String> = numbers.iter().map(|n| format!("\"{n}\": \"B\"")).collect();
+        Ok(format!("{{{}}}", entries.join(", ")))
+    }
+}
+
+fn tiebroken(fail: bool) -> (PreparedPage, tiebreak::Report) {
+    let mut pages = [busy_page()];
+    let tiers: Vec<Box<dyn Reader>> = vec![Box::new(SecondChoice { fail })];
+    let report = tiebreak::run(
+        &mut pages,
+        &[b"page".to_vec()],
+        &tiers,
+        &BlobCutter,
+        &tiebreak::Options::default(),
+    );
+    let [page] = pages;
+    (page, report)
+}
+
+#[test]
+fn a05_tiebreak_output_holds_no_document_text_unless_asked() {
+    for fail in [false, true] {
+        let (page, report) = tiebroken(fail);
+        assert!(!report.requests.is_empty(), "the fixture has disputes");
+        assert_ne!(page.summary.tiebreak.len(), 0);
+        assert_ne!(page.summary.tiebreak_records.len(), 0);
+        let mut shown = vec![page.summary.to_string()];
+        shown.extend(report.requests.iter().map(ToString::to_string));
+        shown.extend(page.summary.tiebreak.iter().map(ToString::to_string));
+        for text in &shown {
+            assert!(!text.contains(SECRET), "{text}");
+            assert!(!text.contains("QQQQQQQQ"), "{text}");
+            for word in ["Dear", "customer", "balance", "today", "your"] {
+                assert!(!text.contains(word), "{word} leaked: {text}");
+            }
+        }
+        let all = shown.join("\n");
+        assert!(all.contains("judge"), "{all}");
+        if fail {
+            assert!(all.contains("503"), "{all}");
+        }
+        // With the text asked for, the candidates and outcomes are listed.
+        let with_text = page.summary.with_text().to_string();
+        assert!(with_text.contains("tiebreak word"), "{with_text}");
+        assert!(with_text.contains(SECRET), "{with_text}");
+        assert!(with_text.contains("judge"), "{with_text}");
+    }
 }
 
 #[test]

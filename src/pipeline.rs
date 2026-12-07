@@ -29,8 +29,11 @@
 //!      0.5 ([`is_similar`]). Otherwise it is downgraded to a dispute
 //!      and counted as *held: dissimilar*. Two readers that agree on an
 //!      unrelated word are most likely both misaligned, not both right.
-//!    - `Dispute`: Vision's word, counted and reported. Resolving disputes is
-//!      not built yet.
+//!    - `Dispute`: Vision's word, counted and reported. With `--tiebreak`
+//!      tiers the disputes (and the replacements held back as dissimilar or by
+//!      the digit rule) are settled afterwards, over the page's
+//!      [`TextLayer`], by [`tiebreak::run`]; a dispute no tier settles keeps
+//!      Vision's word.
 //!    - **Digit rule.** A word whose Vision text or replacement contains an
 //!      ASCII digit is replaced only if at least two readers agree on the
 //!      replacement; otherwise it is *held* (Vision's word is kept and it is
@@ -63,6 +66,7 @@ pub mod cli;
 pub mod crop;
 mod pool;
 pub mod rows;
+pub mod textlayer;
 
 use std::fmt;
 use std::io::Write;
@@ -81,10 +85,11 @@ use crate::pdf::baseline::Fit;
 use crate::pdf::{self, Baseline, PageReport, PdfError, PdfWriter};
 use crate::reader::sanitise::sanitise;
 use crate::reader::{PADDLEOCR_MAX_PIXELS, ReadError, Reader, Scope};
+use crate::tiebreak::{self, TierStats};
 use crate::vision::{self, Point, VisionError};
 use crop::{Cutter, ImageIoCutter};
 use pool::{CloseOnDrop, Done, Job, Payload, Queue};
-use rows::{LineGroup, merge_rows};
+pub use textlayer::{TextLayer, WordEdit};
 
 /// Default number of reader calls in flight at once.
 pub const DEFAULT_WORKERS: usize = 8;
@@ -292,6 +297,13 @@ pub struct PageSummary {
     pub readers: Vec<ReaderStats>,
     /// The block crops cut for this page.
     pub crops: CropStats,
+    /// What each dispute tiebreak tier did on this page, in tier order (empty
+    /// without `--tiebreak`).
+    pub tiebreak: Vec<TierStats>,
+    /// Every dispute that went through the tiebreak, with the candidates and
+    /// what each tier did. Holds document text; printed only by
+    /// [`PageSummary::with_text`].
+    pub tiebreak_records: Vec<tiebreak::Record>,
     /// Anything else worth saying (a correction that could not run).
     pub warnings: Vec<String>,
 }
@@ -386,35 +398,7 @@ impl PageSummary {
             write_replacement(f, "held", r, "; not similar to Vision's word", show_text)?;
         }
         for d in &self.disputed {
-            let alternatives: Vec<String> = d
-                .alternatives
-                .iter()
-                .map(|a| {
-                    let readers = a.readers.join(", ");
-                    match (&a.text, show_text) {
-                        (Some(text), true) => format!("{text} ({readers})"),
-                        (None, true) => format!("<missing> ({readers})"),
-                        (_, false) => format!("({readers})"),
-                    }
-                })
-                .collect();
-            if show_text {
-                write!(
-                    f,
-                    "\n  disputed word {}: {} vs {}",
-                    d.word,
-                    d.vision,
-                    alternatives.join(" | ")
-                )?;
-            } else {
-                write!(
-                    f,
-                    "\n  disputed word {}: {} alternative(s) {}",
-                    d.word,
-                    d.alternatives.len(),
-                    alternatives.join(" | ")
-                )?;
-            }
+            write_dispute(f, d, show_text)?;
         }
         for d in &self.discarded {
             let reason = match (&d.private_reason, show_text) {
@@ -452,12 +436,54 @@ impl PageSummary {
                 r.wall.as_secs_f64()
             )?;
         }
+        for tier in &self.tiebreak {
+            write!(f, "\n  {tier}")?;
+        }
+        if show_text {
+            for record in &self.tiebreak_records {
+                f.write_str("\n  ")?;
+                record.write(f)?;
+            }
+        }
         Ok(())
     }
 }
 
+/// One disputed word's line of a page summary; its words only with `show_text`.
+fn write_dispute(f: &mut fmt::Formatter<'_>, d: &Dispute, show_text: bool) -> fmt::Result {
+    let alternatives: Vec<String> = d
+        .alternatives
+        .iter()
+        .map(|a| {
+            let readers = a.readers.join(", ");
+            match (&a.text, show_text) {
+                (Some(text), true) => format!("{text} ({readers})"),
+                (None, true) => format!("<missing> ({readers})"),
+                (_, false) => format!("({readers})"),
+            }
+        })
+        .collect();
+    if show_text {
+        write!(
+            f,
+            "\n  disputed word {}: {} vs {}",
+            d.word,
+            d.vision,
+            alternatives.join(" | ")
+        )
+    } else {
+        write!(
+            f,
+            "\n  disputed word {}: {} alternative(s) {}",
+            d.word,
+            d.alternatives.len(),
+            alternatives.join(" | ")
+        )
+    }
+}
+
 /// One page ready for the writer.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct PreparedPage {
     /// The text layer's lines, block by block in layout order.
     pub lines: Vec<pdf::Line>,
@@ -465,6 +491,27 @@ pub struct PreparedPage {
     pub summary: PageSummary,
     /// What every reader returned, as it came (for `--dump-readings`).
     pub readings: Vec<ReadOutcome>,
+    /// The page's words with their current text, kept so that the dispute
+    /// tiebreaker can read and correct them ([`PreparedPage::retext`]). Set
+    /// by [`prepare_page`]; `None` for a page built by hand.
+    pub text: Option<TextLayer>,
+}
+
+impl PreparedPage {
+    /// Apply tiebreak edits to the page's words and rebuild
+    /// [`lines`](Self::lines) from them. Returns how many words changed; 0
+    /// (and nothing rebuilt) for a page without a [`TextLayer`] or with no
+    /// effective edit. Positions stay Vision's.
+    pub fn retext(&mut self, edits: &[WordEdit]) -> usize {
+        let Some(text) = self.text.as_mut() else {
+            return 0;
+        };
+        let changed = text.apply(edits);
+        if changed > 0 {
+            self.lines = text.lines();
+        }
+        changed
+    }
 }
 
 /// Why a run failed.
@@ -630,46 +677,6 @@ fn corner_fit(corners: &[Point; 4]) -> Option<Fit> {
         },
         height,
     })
-}
-
-/// The PDF lines of a page, block by block, with each word's final text in
-/// `texts[line][word]` (indexed like `page.lines`).
-fn build_lines(page: &vision::Page, layout: &Layout, texts: &[Vec<String>]) -> Vec<pdf::Line> {
-    let mut lines = Vec::new();
-    for block in &layout.blocks {
-        let groups: Vec<LineGroup> = block
-            .lines
-            .iter()
-            .filter_map(|&i| Some((page.lines.get(i)?, texts.get(i)?)))
-            .filter(|(line, _)| !line.words.is_empty())
-            .map(|(line, words)| {
-                let words = line
-                    .words
-                    .iter()
-                    .zip(words)
-                    .map(|(w, text)| {
-                        pdf::Word::new(
-                            text.clone(),
-                            w.bounds.x,
-                            w.bounds.y,
-                            w.bounds.width,
-                            w.bounds.height,
-                        )
-                    })
-                    .collect();
-                match corner_fit(&line.corners) {
-                    Some(fit) => LineGroup::with_geometry(words, fit),
-                    None => LineGroup::new(words),
-                }
-            })
-            .collect();
-        lines.extend(
-            merge_rows(groups)
-                .into_iter()
-                .filter_map(LineGroup::into_line),
-        );
-    }
-    lines
 }
 
 /// The reason a reading was dropped by the guardrail.
@@ -977,16 +984,10 @@ pub fn prepare_page(
     }
     summary.readers = reader_stats(readers, outcomes, &dropped);
 
-    // Hand the final texts back to their lines, in the order they were numbered.
-    let mut texts: Vec<Vec<String>> = vec![Vec::new(); page.lines.len()];
-    let mut next = final_text.into_iter();
-    for &line in &layout.order {
-        if let Some(l) = page.lines.get(line) {
-            texts[line] = next.by_ref().take(l.words.len()).collect();
-        }
-    }
-
-    let lines = build_lines(page, &layout, &texts);
+    // The layer hands the final texts back to their lines, in the order they
+    // were numbered, and builds the PDF lines.
+    let text = TextLayer::new(page.clone(), layout, final_text);
+    let lines = text.lines();
     summary.lines = lines.len();
     PreparedPage {
         lines,
@@ -996,6 +997,7 @@ pub fn prepare_page(
         } else {
             Vec::new()
         },
+        text: Some(text),
     }
 }
 
@@ -1306,7 +1308,13 @@ pub fn omissions(pages: &[PreparedPage], reports: &[PageReport]) -> Vec<Omission
         .zip(reports)
         .enumerate()
         .filter_map(|(page, (prepared, report))| {
-            let words = prepared.summary.words.saturating_sub(report.words_written);
+            // Words the tiebreaker removed on purpose are not losses.
+            let removed = prepared.text.as_ref().map_or(0, TextLayer::removed);
+            let words = prepared
+                .summary
+                .words
+                .saturating_sub(removed)
+                .saturating_sub(report.words_written);
             (words > 0 || report.lines_skipped > 0).then_some(Omission {
                 page,
                 words,

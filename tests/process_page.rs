@@ -251,3 +251,133 @@ fn with_no_readers_the_text_layer_is_vision_s_own() {
     );
     assert_eq!(summary.replaced, Vec::new());
 }
+
+/// Reads "Rome" and "Roms" for the word Vision reads as "Roma": a dispute.
+const DISPUTE_A: &str = "Invoice received from Caf\u{e9} Rome\nTotal amount due is 42 dollars\nPlease remit payment within 30 days";
+const DISPUTE_B: &str = "Invoice received from Caf\u{e9} Roms\nTotal amount due is 42 dollars\nPlease remit payment within 30 days";
+
+/// A tiebreaker that checks the request it gets (one enlarged grayscale
+/// line picture, the instruction, the document with one gap) and picks the
+/// candidate "Rome".
+struct Judge {
+    asked: AtomicUsize,
+}
+
+impl Reader for Judge {
+    fn name(&self) -> &'static str {
+        "judge"
+    }
+
+    fn read(&self, _image: &[u8], _media_type: &str) -> Result<String, ReadError> {
+        Err(ReadError::Protocol("not a reader".to_owned()))
+    }
+
+    fn ask(&self, request: &scand::reader::MultiRequest<'_>) -> Result<String, ReadError> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(request.images.len(), 1);
+        let png = request.images[0].bytes;
+        assert_eq!(request.images[0].media_type, "image/png");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let text = request.text;
+        assert!(
+            text.contains("Invoice received from Caf\u{e9} [[1]]"),
+            "{text}"
+        );
+        assert!(text.contains("Total amount due is 42 dollars"), "{text}");
+        let letter = text
+            .lines()
+            .find_map(|l| l.strip_suffix(". \"Rome\""))
+            .expect("Rome is a candidate");
+        Ok(format!("{{\"1\": \"{letter}\"}}"))
+    }
+}
+
+#[test]
+fn a_tiebreaker_settles_a_real_disputed_word_from_a_real_line_picture() {
+    if !vision_available() {
+        eprintln!("skipped: Vision unavailable (sandbox)");
+        return;
+    }
+    let readers: Vec<Box<dyn Reader>> = vec![
+        Box::new(Fake {
+            name: "fake-a",
+            reply: Ok(DISPUTE_A),
+        }),
+        Box::new(Fake {
+            name: "fake-b",
+            reply: Ok(DISPUTE_B),
+        }),
+    ];
+    let images = vec![fixture("upright.jpg")];
+    let options = Options {
+        dpi: 72.0,
+        ..Options::default()
+    };
+    let mut pages = pipeline::prepare(
+        &images,
+        || vision::recognize_pages(&images, &vision::Options::default(), 1),
+        &readers,
+        &options,
+    )
+    .expect("pipeline");
+    assert_eq!(pages[0].summary.disputed.len(), 1, "{}", pages[0].summary);
+
+    let judge = Judge {
+        asked: AtomicUsize::new(0),
+    };
+    let report = scand::tiebreak::run(
+        &mut pages,
+        &images,
+        &[Box::new(judge) as Box<dyn Reader>],
+        &crop::ImageIoCutter,
+        &scand::tiebreak::Options::default(),
+    );
+    assert_eq!(report.requests.len(), 1, "{report:?}");
+    assert_eq!(report.requests[0].error, None);
+    let stats = &pages[0].summary.tiebreak[0];
+    assert_eq!((stats.sent, stats.to_other), (1, 1), "{stats}");
+
+    let (bytes, _) = pipeline::write_pdf(Vec::new(), &images, &pages, options.dpi).expect("pdf");
+    let doc = lopdf::Document::load_mem(&bytes).expect("a PDF lopdf can read");
+    let text = doc.extract_text(&[1]).expect("text");
+    assert!(text.contains("Caf\u{e9} Rome"), "{text:?}");
+    assert!(!text.contains("Roma"), "{text:?}");
+}
+
+#[test]
+fn the_line_picture_is_enlarged_grayscale_and_at_least_48_px_of_text() {
+    if !vision_available() {
+        eprintln!("skipped: Vision unavailable (sandbox)");
+        return;
+    }
+    let images = vec![fixture("upright.jpg")];
+    let page = vision::recognize_pages(&images, &vision::Options::default(), 1)
+        .remove(0)
+        .expect("vision");
+    // The word "Roma" is the last word of the first line.
+    let line = 0;
+    let word = page.lines[line].words.len() - 1;
+    assert_eq!(page.lines[line].words[word].text, "Roma");
+    let crop = scand::tiebreak::geometry::line_crop(&page, line, word).expect("a crop");
+    assert_eq!(crop.position, crop.count);
+    let text_height = page.lines[line].bounds.height;
+    assert!(
+        text_height * f64::from(crop.scale) >= 48.0 || crop.scale == 4,
+        "{text_height} x {}",
+        crop.scale
+    );
+    let cuts = crop::Cutter::cut_scaled(
+        &crop::ImageIoCutter,
+        &images[0],
+        &[crop::ScaledRect {
+            rect: crop.rect,
+            scale: crop.scale,
+        }],
+    );
+    let png = cuts.into_iter().next().unwrap().expect("cut");
+    let dim = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
+    assert_eq!(dim(16), crop.rect.width * crop.scale);
+    assert_eq!(dim(20), crop.rect.height * crop.scale);
+    // 8-bit grayscale.
+    assert_eq!((png[24], png[25]), (8, 0));
+}

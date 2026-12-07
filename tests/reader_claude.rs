@@ -252,3 +252,90 @@ fn a11_more_than_64_mib_of_stdout_in_one_call_is_an_error() {
         result.map(|r| r.map(|t| t.len()))
     );
 }
+
+// ---- the multi-image request (the dispute tiebreaker) ------------------------
+
+mod multi {
+    use super::{Duration, Instant, ReadError, Reader};
+    use scand::reader::claude::ClaudeReader;
+    use scand::reader::{ImagePart, MultiRequest};
+
+    fn script() -> String {
+        format!(
+            "{}/tests/fixtures/reader/fake-claude-multi.sh",
+            env!("CARGO_MANIFEST_DIR")
+        )
+    }
+
+    const A: &[u8] = b"\xff\xd8abc";
+    const B: &[u8] = b"\x89PNG\r\n\x1a\nxyz";
+    const C: &[u8] = b"\xff\xd8def";
+
+    fn reader(behaviour: &str) -> ClaudeReader {
+        ClaudeReader::new(behaviour, script())
+    }
+
+    fn ask(reader: &ClaudeReader) -> Result<String, ReadError> {
+        reader.ask(&MultiRequest {
+            images: &[
+                ImagePart {
+                    bytes: A,
+                    media_type: "image/jpeg",
+                },
+                ImagePart {
+                    bytes: B,
+                    media_type: "image/png",
+                },
+                ImagePart {
+                    bytes: C,
+                    media_type: "image/jpeg",
+                },
+            ],
+            text: "Settle dispute 1.",
+        })
+    }
+
+    #[test]
+    fn several_image_blocks_then_one_text_block_in_one_stdin_line() {
+        // The script exits 3 with a message, which surfaces here as an error,
+        // if the arguments or the line differ from the specified shape.
+        let text = ask(&reader("ok")).unwrap_or_else(|e| panic!("{}", e.reveal()));
+        assert_eq!(text, r#"{"1": "B"}"#);
+    }
+
+    #[test]
+    fn an_error_result_is_a_protocol_error() {
+        match ask(&reader("error")) {
+            Err(ReadError::Protocol(message)) => assert!(message.contains("model overloaded")),
+            other => panic!("expected a protocol error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_same_deadline_kills_the_child() {
+        let started = Instant::now();
+        let slow = reader("slow").with_timeout(Duration::from_millis(400));
+        let result = ask(&slow);
+        assert!(
+            matches!(result, Err(ReadError::Timeout(_))),
+            "expected a timeout, got {result:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_command_that_cannot_start_is_a_spawn_error() {
+        let missing = ClaudeReader::new("ok", "/nonexistent/claude-for-scand-tests");
+        assert!(matches!(ask(&missing), Err(ReadError::Spawn(_))));
+    }
+
+    #[test]
+    fn the_single_image_read_still_sends_the_transcription_command() {
+        // The multi-image script would refuse the transcription system prompt
+        // and the one-image shape; the original script accepts them.
+        let text = super::reader("ok")
+            .read(super::IMAGE, "image/jpeg")
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(text, "Complete Template B-1\nsecond line");
+    }
+}

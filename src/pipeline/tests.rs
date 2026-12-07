@@ -14,6 +14,7 @@ use crate::pdf;
 use crate::vision::{self, Point, Rect};
 
 mod blocks;
+mod textlayer;
 
 const TINY_JPEG: &[u8] = include_bytes!("../../tests/fixtures/tiny-baseline.jpg");
 

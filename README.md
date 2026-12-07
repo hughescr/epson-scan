@@ -48,7 +48,8 @@ slightly rotated line).
 ```sh
 scand process --out FILE.pdf [--reader SPEC]... [--workers N] [--dpi N] \
     [--expected FILE.json] [--dump-readings DIR] [--reader-timeout SECS] \
-    [--allow-remote-readers] [--show-text] [--strict] PAGE.jpg...
+    [--allow-remote-readers] [--show-text] [--strict] \
+    [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none] PAGE.jpg...
 ```
 
 Runs the whole OCR pipeline on scanner JPEGs and writes one searchable PDF
@@ -58,7 +59,7 @@ its blocks blind (see scope below), and `correct` merges the readings into
 Vision's words: a word is replaced only where two readers agree and the new text
 is similar to Vision's (normalised edit distance of at most 0.5); a
 disagreement, or an agreement on a dissimilar text, is a dispute and keeps
-Vision's word (the dispute-resolution step is not built yet); a word with an
+Vision's word unless a `--tiebreak` tier settles it (see below); a word with an
 ASCII digit needs two agreeing readers. With no `--reader` the text layer is
 Vision's own, in block order. A per-page summary goes to stderr: words,
 replaced, disputed, held (by the digit rule, or as dissimilar), discarded
@@ -72,15 +73,67 @@ heading survives. Lines that are stacked in one row (each overlapping the one
 before by more than half of the narrower line) are read top first, whatever
 their left edges.
 
+### Tiebreaking disputes
+
+`--tiebreak SPEC` (repeatable, in order) names a larger model that settles the
+words the readers disputed. `SPEC` has the reader grammar below without a scope
+prefix, and the same loopback rule (`--allow-remote-readers` opens a host other
+than this machine). With no `--tiebreak`, nothing is tiebroken and nothing
+extra leaves the machine. Per tier, over the disputes no earlier tier settled:
+
+- **Candidates.** Vision's text, then every distinct text that a reader read in
+  that place, including a replacement the correction step held back (dissimilar,
+  or by the digit rule). "Nothing is printed here" is a candidate only if at
+  least two readers read nothing there; choosing it removes the word from the
+  text layer. The tiebreaker may pick only among the candidates, or say "?"
+  (cannot tell); anything else is invalid and leaves the dispute open.
+- **One request per document**, split at 40 disputes (and 16 MiB of pictures).
+  It holds the instruction, then the document text with every disputed word
+  replaced by a numbered gap such as `[[7]]` (no candidate is ever shown in
+  place of a gap), then, per dispute, its number, a picture and its lettered
+  candidates. `--tiebreak-context` sets the text: `document` (the default; a
+  document over 200,000 characters falls back to paragraphs), `paragraph` (only
+  the layout block that holds each dispute) or `none` (pictures and candidates
+  only).
+- **Pictures.** The word's whole printed line, padded by a quarter of the
+  page's median line height and clamped to the page, cut from the original
+  JPEG (one decode per page for all of its pictures) and enlarged by a whole
+  factor up to 4 so that the line's text is at least 48 px high; a lossless
+  grayscale PNG. Nothing is drawn on it; the text says which word is meant
+  ("word k of n on this line, counting from the left").
+- **Digit rule.** A dispute whose Vision text or any candidate holds an ASCII
+  digit is asked in its own request with no document text at all, at every
+  context level, so that meaning cannot decide a digit.
+- **Answer.** One JSON object that maps each dispute number to a candidate
+  letter or `"?"`. One surrounding code fence is tolerated; anything else is
+  invalid and leaves every dispute of that request open for the next tier. A
+  failed or timed-out request never fails the document: its disputes go to the
+  next tier, and a dispute no tier settles keeps Vision's word.
+- **Applying.** A dispute settled on another candidate changes the word's text,
+  one settled on "nothing" removes the word; word positions stay Vision's. The
+  summary lists, per page and tier, the disputes sent, settled to Vision's word,
+  settled to another candidate, removed, cannot-tell, invalid and failed, the
+  request count and the wall time. Words removed on purpose are not counted as
+  missing from the text layer.
+
+A `claude:` tier runs the Claude Code CLI with the images in one stream-json
+user message; an `openai:` or `lmstudio:` tier sends the images as several
+`image_url` parts. Both keep the reader timeout, size caps and cleanup. Note
+that the default context sends the document's text to the tier's model, and
+every tier receives pictures of lines of the page: use `--tiebreak-context none`
+or a local tier to keep the text on this machine.
+
 ### Privacy
 
 The scans are private mail, so the program's own messages hold none of their
 text. The summaries and error messages hold counts, word and block indices,
 reader names, timings, HTTP status codes and classified error kinds, and not
 the words that were replaced or disputed, a reader's error body, or a CLI
-diagnostic. `--show-text` adds them (replaced and disputed words, raw reader
-diagnostics, the word and line of a Vision error) for debugging. Raw readings
-are held in memory only with `--dump-readings`.
+diagnostic. The tiebreak lines are counts, sizes, context levels and timings
+too. `--show-text` adds the words (replaced and disputed words, each
+tiebreak dispute with its candidates and outcome, raw reader diagnostics, the
+word and line of a Vision error) for debugging. Raw readings are held in memory
+only with `--dump-readings`.
 
 ### What is written, and where
 
@@ -172,7 +225,8 @@ otherwise; it covers a whole `claude` call and a whole HTTP request, both
 backends. `--workers` (default 8) bounds reader calls in flight, page and block
 calls together. `--dpi` (default 300) is the scan resolution. `--expected` also
 writes the JSON for `tools/pdf-text-check.swift`. The page image or a crop of it
-goes to each configured reader and nowhere else.
+goes to each configured reader, and the tiebreak request (above) to each
+`--tiebreak` tier, and nowhere else.
 
 ## Development gate
 

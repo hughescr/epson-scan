@@ -7,6 +7,10 @@
 //! [`OVISOCR2_PROMPT`](super::OVISOCR2_PROMPT) for `ovisocr`, the
 //! [`INSTRUCTION`](super::INSTRUCTION) otherwise). The reply's `choices[0].message.content` is the transcription.
 //!
+//! [`Reader::ask`] (the dispute tiebreaker) is the same request with one
+//! `image_url` part per image, in order, and then the caller's text part; the
+//! reply is checked in the same way.
+//!
 //! The base URL is an already-parsed [`Endpoint`], never a string handed to
 //! the HTTP client, and the endpoint is built by appending path segments (see
 //! [`super::endpoint`]).
@@ -38,7 +42,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 
 use super::endpoint::Endpoint;
-use super::{DEFAULT_TIMEOUT, ReadError, Reader, Scope, prompt_for};
+use super::{DEFAULT_TIMEOUT, MultiRequest, ReadError, Reader, Scope, prompt_for};
 
 /// How much of an error response's body is kept in [`ReadError::Http`].
 const BODY_EXCERPT: usize = 500;
@@ -118,17 +122,63 @@ impl OpenAiReader {
             "messages": [{
                 "role": "user",
                 "content": [
-                    {
-                        "type": "image_url",
-                        "image_url": {
-                            "url": format!("data:{media_type};base64,{}", STANDARD.encode(image)),
-                        },
-                    },
+                    image_part(image, media_type),
                     {"type": "text", "text": prompt_for(&self.model)},
                 ],
             }],
         })
         .to_string()
+    }
+
+    /// The body of a multi-image question: one user message with one
+    /// `image_url` part per image, in order, and then the text.
+    fn multi_request_body(&self, request: &MultiRequest<'_>) -> String {
+        let mut content: Vec<Value> = request
+            .images
+            .iter()
+            .map(|image| image_part(image.bytes, image.media_type))
+            .collect();
+        content.push(json!({"type": "text", "text": request.text}));
+        json!({
+            "model": self.model,
+            "temperature": 0,
+            "messages": [{"role": "user", "content": content}],
+        })
+        .to_string()
+    }
+
+    /// POST `body` and return the message text of the reply, under the one
+    /// deadline, the status check, the size cap and the finish-reason check
+    /// that apply to every call.
+    fn exchange(&self, body: String) -> Result<String, ReadError> {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(self.timeout))
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .proxy(None)
+            .build()
+            .into();
+        let mut response = agent
+            .post(&self.endpoint.chat_completions_url())
+            .header("Content-Type", "application/json")
+            .send(body)
+            .map_err(|e| self.transport_error(&e))?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Err(ReadError::Http {
+                status,
+                body: excerpt(response.body_mut()),
+            });
+        }
+        let bytes = response
+            .body_mut()
+            .with_config()
+            .limit(MAX_REPLY)
+            .read_to_vec()
+            .map_err(|e| self.transport_error(&e))?;
+        let body = String::from_utf8(bytes)
+            .map_err(|_| ReadError::Malformed("the body is not valid UTF-8".to_owned()))?;
+        message_text(&body)
     }
 
     fn transport_error(&self, error: &ureq::Error) -> ReadError {
@@ -209,33 +259,20 @@ impl Reader for OpenAiReader {
     }
 
     fn read(&self, image: &[u8], media_type: &str) -> Result<String, ReadError> {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(self.timeout))
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .proxy(None)
-            .build()
-            .into();
-        let mut response = agent
-            .post(&self.endpoint.chat_completions_url())
-            .header("Content-Type", "application/json")
-            .send(self.request_body(image, media_type))
-            .map_err(|e| self.transport_error(&e))?;
-        let status = response.status().as_u16();
-        if status != 200 {
-            return Err(ReadError::Http {
-                status,
-                body: excerpt(response.body_mut()),
-            });
-        }
-        let bytes = response
-            .body_mut()
-            .with_config()
-            .limit(MAX_REPLY)
-            .read_to_vec()
-            .map_err(|e| self.transport_error(&e))?;
-        let body = String::from_utf8(bytes)
-            .map_err(|_| ReadError::Malformed("the body is not valid UTF-8".to_owned()))?;
-        message_text(&body)
+        self.exchange(self.request_body(image, media_type))
     }
+
+    fn ask(&self, request: &MultiRequest<'_>) -> Result<String, ReadError> {
+        self.exchange(self.multi_request_body(request))
+    }
+}
+
+/// One `image_url` content part holding the image as a data URL.
+fn image_part(image: &[u8], media_type: &str) -> Value {
+    json!({
+        "type": "image_url",
+        "image_url": {
+            "url": format!("data:{media_type};base64,{}", STANDARD.encode(image)),
+        },
+    })
 }

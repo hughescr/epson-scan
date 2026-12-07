@@ -12,7 +12,8 @@
 //! that decodes a page and cuts the crops is in [`imageio`]. The end-to-end run from page JPEGs to a corrected
 //! searchable PDF, and the `scand process` command, are in [`pipeline`]. How
 //! output files are staged and published without replacing anything is in
-//! [`publish`].
+//! [`publish`]. The step that asks a larger hosted model to settle the words
+//! the readers disputed is in [`tiebreak`].
 
 pub mod correct;
 pub mod esci2;
@@ -22,5 +23,6 @@ pub mod pdf;
 pub mod pipeline;
 pub mod publish;
 pub mod reader;
+pub mod tiebreak;
 pub mod trigger;
 pub mod vision;

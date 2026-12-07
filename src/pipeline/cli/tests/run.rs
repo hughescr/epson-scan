@@ -11,6 +11,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use super::super::run_with;
 use crate::vision::{self, Point, Rect, VisionError};
@@ -519,10 +520,17 @@ fn a8_strict_is_quiet_when_every_word_is_in_the_text_layer() {
 /// A one-shot HTTP server on a free loopback port that reads one request and
 /// answers it. Returns the port.
 fn stub(status: &str, body: String) -> u16 {
+    stub_recording(status, body).0
+}
+
+/// [`stub`] that also keeps the request it was sent (head and body).
+fn stub_recording(status: &str, body: String) -> (u16, Arc<Mutex<Vec<u8>>>) {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let status = status.to_owned();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&seen);
     std::thread::spawn(move || {
         let Ok((mut stream, _)) = listener.accept() else {
             return;
@@ -556,13 +564,14 @@ fn stub(status: &str, body: String) -> u16 {
             }
             data.extend_from_slice(&chunk[..n]);
         }
+        *record.lock().unwrap() = data;
         let response = format!(
             "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         let _ = stream.write_all(response.as_bytes());
     });
-    port
+    (port, seen)
 }
 
 fn completion(text: &str) -> String {
@@ -703,4 +712,244 @@ fn a_run_that_goes_well_publishes_one_pdf_and_leaves_nothing_else() {
     assert_eq!(run.status, 0, "{}", run.stderr);
     assert_eq!(dir.names(), ["out.pdf", "p.jpg"]);
     assert!(fs::read(&out).unwrap().starts_with(b"%PDF-"));
+}
+
+// ---- the tiebreak step ------------------------------------------------------------
+
+/// The 30 x 40 page image holds one line of the text in boxes 2 px wide, so
+/// that every word's picture lies inside the image.
+fn tiny_page(text: &str) -> vision::Page {
+    let words: Vec<vision::Word> = text
+        .split(' ')
+        .enumerate()
+        .map(|(i, w)| {
+            let x = 0.5 + 2.2 * f(i);
+            let bounds = Rect {
+                x,
+                y: 5.0,
+                width: 2.0,
+                height: 10.0,
+            };
+            vision::Word {
+                text: w.to_owned(),
+                bounds,
+                corners: [
+                    Point { x, y: 5.0 },
+                    Point { x: x + 2.0, y: 5.0 },
+                    Point {
+                        x: x + 2.0,
+                        y: 15.0,
+                    },
+                    Point { x, y: 15.0 },
+                ],
+            }
+        })
+        .collect();
+    let right = 0.5 + 2.2 * f(words.len());
+    let bounds = Rect {
+        x: 0.5,
+        y: 5.0,
+        width: right - 0.5,
+        height: 10.0,
+    };
+    vision::Page {
+        width: 30,
+        height: 40,
+        lines: vec![vision::Line {
+            text: text.to_owned(),
+            candidates: vec![text.to_owned()],
+            bounds,
+            corners: [
+                Point { x: 0.5, y: 5.0 },
+                Point { x: right, y: 5.0 },
+                Point { x: right, y: 15.0 },
+                Point { x: 0.5, y: 15.0 },
+            ],
+            words,
+        }],
+    }
+}
+
+/// The two readers disagree with each other and with Vision about word 3.
+const FIRST_FIX: &str = "Please remit paymont within thirty days of receipt of this invoice today";
+const SECOND_FIX: &str = "Please remit paymant within thirty days of receipt of this invoice today";
+
+/// What the tiebreak tests start from: two readers that disagree about word 3
+/// (the second word of three alternatives), the tiebreaker at `tiebreak_port`
+/// and the sidecar JSON next to the PDF. Returns the arguments and the
+/// sidecar's path.
+fn tiebreak_args(dir: &Scratch, tiebreak: Option<u16>, extra: &[&str]) -> (Vec<OsString>, PathBuf) {
+    let page = dir.page("p.jpg");
+    let out = dir.path("out.pdf");
+    let expected = dir.path("expected.json");
+    let (a, b) = (
+        stub("200 OK", completion(FIRST_FIX)),
+        stub("200 OK", completion(SECOND_FIX)),
+    );
+    let mut args = vec![
+        OsString::from("--out"),
+        out.into_os_string(),
+        OsString::from("--expected"),
+        expected.clone().into_os_string(),
+    ];
+    for (port, model) in [(a, "m1"), (b, "m2")] {
+        args.push(OsString::from("--reader"));
+        args.push(OsString::from(format!(
+            "openai:http://127.0.0.1:{port}/v1#{model}"
+        )));
+    }
+    if let Some(port) = tiebreak {
+        args.push(OsString::from("--tiebreak"));
+        args.push(OsString::from(format!(
+            "openai:http://127.0.0.1:{port}/v1#judge"
+        )));
+    }
+    args.extend(extra.iter().map(OsString::from));
+    args.push(page.into_os_string());
+    (args, expected)
+}
+
+fn go_tiny(args: &[OsString]) -> Run {
+    go_page(args, &|| tiny_page(INVOICE), &|| {})
+}
+
+/// The words of the sidecar JSON, in order.
+fn expected_words(path: &Path) -> Vec<String> {
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    json["pages"][0]["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|l| l["words"].as_array().unwrap().iter())
+        .map(|w| w["text"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// The body of the one request a recording stub saw.
+fn request_body(seen: &Arc<Mutex<Vec<u8>>>) -> String {
+    let data = seen.lock().unwrap().clone();
+    let text = String::from_utf8_lossy(&data).into_owned();
+    text.split_once("\r\n\r\n")
+        .map_or(String::new(), |(_, body)| body.to_owned())
+}
+
+#[test]
+fn without_a_tiebreak_tier_nothing_is_asked_and_the_summary_says_nothing_of_it() {
+    let dir = Scratch::new("tb-none");
+    let (args, expected) = tiebreak_args(&dir, None, &[]);
+    let run = go_tiny(&args);
+    assert_eq!(run.status, 0, "{}", run.stderr);
+    assert!(run.stderr.contains("1 disputed"), "{}", run.stderr);
+    assert!(!run.stderr.contains("tiebreak"), "{}", run.stderr);
+    // Vision's word stands.
+    assert_eq!(expected_words(&expected)[2], "payment");
+}
+
+#[test]
+fn the_tiebreaker_settles_the_dispute_and_the_pdf_text_follows() {
+    let dir = Scratch::new("tb-settle");
+    let (port, seen) = stub_recording("200 OK", completion("{\"1\": \"B\"}"));
+    let (args, expected) = tiebreak_args(&dir, Some(port), &[]);
+    let run = go_tiny(&args);
+    assert_eq!(run.status, 0, "{}", run.stderr);
+    let body = request_body(&seen);
+    // Which word is candidate B depends on which reader answered first.
+    let chosen = if body.contains("B. \\\"paymont\\\"") {
+        "paymont"
+    } else {
+        "paymant"
+    };
+    let words = expected_words(&expected);
+    assert_eq!(words[2], chosen, "{words:?}");
+    assert_eq!(words.len(), 12);
+    assert!(
+        run.stderr.contains("1 to another candidate"),
+        "{}",
+        run.stderr
+    );
+    assert!(run.stderr.contains("1 requests"), "{}", run.stderr);
+    // The request: one image, the gap in the document text, no candidate in
+    // place of the gap.
+    assert_eq!(body.matches("data:image/png;base64,").count(), 1, "{body}");
+    assert!(body.contains("[[1]]"), "{body}");
+    assert!(body.contains("Please remit [[1]] within"), "{body}");
+    // No omission is reported for the page.
+    assert!(!run.stderr.contains("missing from"), "{}", run.stderr);
+}
+
+#[test]
+fn the_default_stderr_holds_no_word_of_the_disputes_and_show_text_lists_them() {
+    let dir = Scratch::new("tb-privacy");
+    let port = stub("200 OK", completion("{\"1\": \"B\"}"));
+    let (args, _) = tiebreak_args(&dir, Some(port), &[]);
+    let run = go_tiny(&args);
+    assert_eq!(run.status, 0, "{}", run.stderr);
+    for secret in ["payment", "paymont", "paymant", "Please", "invoice"] {
+        assert!(
+            !run.stderr.contains(secret),
+            "{secret} leaked:\n{}",
+            run.stderr
+        );
+    }
+    assert!(run.stderr.contains("tiebreak openai:"), "{}", run.stderr);
+
+    let dir = Scratch::new("tb-privacy-show");
+    let port = stub("200 OK", completion("{\"1\": \"B\"}"));
+    let (args, _) = tiebreak_args(&dir, Some(port), &["--show-text"]);
+    let run = go_tiny(&args);
+    assert_eq!(run.status, 0, "{}", run.stderr);
+    assert!(run.stderr.contains("tiebreak word 2"), "{}", run.stderr);
+    assert!(run.stderr.contains("payment"), "{}", run.stderr);
+    assert!(run.stderr.contains("paymont"), "{}", run.stderr);
+}
+
+#[test]
+fn a_failing_tiebreaker_never_fails_the_document() {
+    let dir = Scratch::new("tb-fail");
+    let port = stub("500 Internal Server Error", "LEAKED-BODY".to_owned());
+    let (args, expected) = tiebreak_args(&dir, Some(port), &[]);
+    let run = go_tiny(&args);
+    assert_eq!(run.status, 0, "{}", run.stderr);
+    assert!(run.stderr.contains("HTTP status 500"), "{}", run.stderr);
+    assert!(!run.stderr.contains("LEAKED-BODY"), "{}", run.stderr);
+    assert_eq!(expected_words(&expected)[2], "payment");
+    assert!(dir.path("out.pdf").exists());
+}
+
+#[test]
+fn an_answer_that_is_not_the_strict_shape_leaves_vision_s_word() {
+    let dir = Scratch::new("tb-prose");
+    let port = stub("200 OK", completion("I think it is B."));
+    let (args, expected) = tiebreak_args(&dir, Some(port), &[]);
+    let run = go_tiny(&args);
+    assert_eq!(run.status, 0, "{}", run.stderr);
+    assert!(run.stderr.contains("1 invalid"), "{}", run.stderr);
+    assert_eq!(expected_words(&expected)[2], "payment");
+}
+
+#[test]
+fn context_none_sends_no_document_text() {
+    let dir = Scratch::new("tb-context-none");
+    let (port, seen) = stub_recording("200 OK", completion("{\"1\": \"A\"}"));
+    let (args, expected) = tiebreak_args(&dir, Some(port), &["--tiebreak-context", "none"]);
+    let run = go_tiny(&args);
+    assert_eq!(run.status, 0, "{}", run.stderr);
+    let body = request_body(&seen);
+    assert!(!body.contains("Please"), "{body}");
+    assert!(!body.contains("[[1]]"), "{body}");
+    assert!(body.contains("image_url"), "{body}");
+    assert!(run.stderr.contains("1 to Vision's word"), "{}", run.stderr);
+    assert_eq!(expected_words(&expected)[2], "payment");
+}
+
+#[test]
+fn a_tiebreak_on_another_host_is_refused_before_any_ocr() {
+    let dir = Scratch::new("tb-remote");
+    let (mut args, _) = tiebreak_args(&dir, None, &[]);
+    args.insert(0, OsString::from("--tiebreak"));
+    args.insert(1, OsString::from("openai:http://api.example.com/v1#big"));
+    let run = go_tiny(&args);
+    assert_eq!(run.status, 2, "{}", run.stderr);
+    assert!(run.stderr.contains("api.example.com"), "{}", run.stderr);
+    assert_eq!(run.recognised, 0);
 }

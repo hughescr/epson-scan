@@ -26,7 +26,10 @@ use objc2_core_foundation::{
     CFBoolean, CFData, CFDictionary, CFMutableData, CFRetained, CFString, CGPoint, CGRect, CGSize,
     kCFBooleanTrue,
 };
-use objc2_core_graphics::CGImage;
+use objc2_core_graphics::{
+    CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext, CGImage,
+    CGImageAlphaInfo, CGInterpolationQuality,
+};
 use objc2_image_io::{CGImageDestination, CGImageSource, kCGImageSourceShouldCacheImmediately};
 
 /// A rectangle of whole pixels, origin at the image's top-left.
@@ -53,7 +56,16 @@ pub enum ImageError {
     BadRect(PixelRect),
     /// `CoreGraphics` could not cut or encode the crop.
     Encode,
+    /// The enlargement factor is 0, above [`MAX_SCALE`], or would make the
+    /// image larger than [`MAX_SCALED_SIDE`] pixels on a side.
+    BadScale(u32),
 }
+
+/// The largest enlargement factor [`DecodedImage::crop_png_scaled`] takes.
+pub const MAX_SCALE: u32 = 8;
+
+/// The longest side, in pixels, of an enlarged crop.
+pub const MAX_SCALED_SIDE: u32 = 16_384;
 
 impl fmt::Display for ImageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -66,6 +78,10 @@ impl fmt::Display for ImageError {
                 r.width, r.height, r.x, r.y
             ),
             Self::Encode => f.write_str("the crop could not be cut and encoded"),
+            Self::BadScale(factor) => write!(
+                f,
+                "enlargement by {factor} is not allowed (1 to {MAX_SCALE}, at most {MAX_SCALED_SIDE} pixels a side)"
+            ),
         }
     }
 }
@@ -130,12 +146,68 @@ impl DecodedImage {
         self.height
     }
 
+    /// The pixels of `rect`, enlarged by the whole number `factor` and
+    /// converted to 8-bit grayscale, as a PNG file. The enlargement
+    /// interpolates smoothly (`kCGInterpolationHigh`), so a flat region keeps
+    /// its level and edges stay crisp; nothing is sharpened or thresholded.
+    /// This is the picture the dispute tiebreaker is shown: cost to a model
+    /// depends on pixel count, not on colour, and the decision is about
+    /// glyph shapes.
+    ///
+    /// # Errors
+    /// [`ImageError::BadRect`] if the rectangle has no area or is not wholly
+    /// inside the image, [`ImageError::BadScale`] if `factor` is 0, above
+    /// [`MAX_SCALE`], or makes a side longer than [`MAX_SCALED_SIDE`],
+    /// [`ImageError::Encode`] if `CoreGraphics` fails.
+    pub fn crop_png_scaled(&self, rect: PixelRect, factor: u32) -> Result<Vec<u8>, ImageError> {
+        let side = |len: u32| {
+            len.checked_mul(factor)
+                .filter(|&s| (1..=MAX_SCALE).contains(&factor) && s <= MAX_SCALED_SIDE)
+        };
+        let source = self.crop(rect)?;
+        let (Some(width), Some(height)) = (side(rect.width), side(rect.height)) else {
+            return Err(ImageError::BadScale(factor));
+        };
+        let space = CGColorSpace::new_device_gray().ok_or(ImageError::Encode)?;
+        // SAFETY: `data` is null, so CoreGraphics allocates and owns the
+        // pixels; the size is at least 1 x 1 and the sides are bounded by
+        // `MAX_SCALED_SIDE`; 8 bits per component, one gray component, so
+        // `width` bytes a row; the bitmap info is `kCGImageAlphaNone`, which
+        // DeviceGray at 8 bits supports.
+        let context = unsafe {
+            CGBitmapContextCreate(
+                std::ptr::null_mut(),
+                usize::try_from(width).map_err(|_| ImageError::Encode)?,
+                usize::try_from(height).map_err(|_| ImageError::Encode)?,
+                8,
+                usize::try_from(width).map_err(|_| ImageError::Encode)?,
+                Some(&space),
+                CGImageAlphaInfo::None.0,
+            )
+        }
+        .ok_or(ImageError::Encode)?;
+        CGContext::set_interpolation_quality(Some(&context), CGInterpolationQuality::High);
+        let target = CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(f64::from(width), f64::from(height)),
+        );
+        CGContext::draw_image(Some(&context), target, Some(&source));
+        let scaled = CGBitmapContextCreateImage(Some(&context)).ok_or(ImageError::Encode)?;
+        encode_png(&scaled)
+    }
+
     /// The pixels of `rect` as a PNG file.
     ///
     /// # Errors
     /// [`ImageError::BadRect`] if the rectangle has no area or is not wholly
     /// inside the image, [`ImageError::Encode`] if `CoreGraphics` fails.
     pub fn crop_png(&self, rect: PixelRect) -> Result<Vec<u8>, ImageError> {
+        let crop = self.crop(rect)?;
+        encode_png(&crop)
+    }
+
+    /// The pixels of `rect`, sharing the decoded image's memory.
+    fn crop(&self, rect: PixelRect) -> Result<CFRetained<CGImage>, ImageError> {
         let inside = rect.width > 0
             && rect.height > 0
             && u64::from(rect.x) + u64::from(rect.width) <= u64::from(self.width)
@@ -147,21 +219,24 @@ impl DecodedImage {
             CGPoint::new(f64::from(rect.x), f64::from(rect.y)),
             CGSize::new(f64::from(rect.width), f64::from(rect.height)),
         );
-        let crop =
-            CGImage::with_image_in_rect(Some(&self.image), area).ok_or(ImageError::Encode)?;
-        let data = CFMutableData::new(None, 0).ok_or(ImageError::Encode)?;
-        // SAFETY: `data` is a live `CFMutableData` that the destination
-        // appends to; one image, `options` `None`.
-        let destination = unsafe {
-            CGImageDestination::with_data(&data, &CFString::from_static_str("public.png"), 1, None)
-        }
-        .ok_or(ImageError::Encode)?;
-        // SAFETY: `crop` is live; `properties` is `None`.
-        unsafe { destination.add_image(&crop, None) };
-        // SAFETY: the destination has its one image and is finalised once.
-        if !unsafe { destination.finalize() } {
-            return Err(ImageError::Encode);
-        }
-        Ok(data.to_vec())
+        CGImage::with_image_in_rect(Some(&self.image), area).ok_or(ImageError::Encode)
     }
+}
+
+/// `image` encoded as a PNG file.
+fn encode_png(image: &CGImage) -> Result<Vec<u8>, ImageError> {
+    let data = CFMutableData::new(None, 0).ok_or(ImageError::Encode)?;
+    // SAFETY: `data` is a live `CFMutableData` that the destination
+    // appends to; one image, `options` `None`.
+    let destination = unsafe {
+        CGImageDestination::with_data(&data, &CFString::from_static_str("public.png"), 1, None)
+    }
+    .ok_or(ImageError::Encode)?;
+    // SAFETY: `image` is live; `properties` is `None`.
+    unsafe { destination.add_image(image, None) };
+    // SAFETY: the destination has its one image and is finalised once.
+    if !unsafe { destination.finalize() } {
+        return Err(ImageError::Encode);
+    }
+    Ok(data.to_vec())
 }

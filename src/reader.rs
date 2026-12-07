@@ -165,6 +165,27 @@ impl fmt::Display for Scope {
     }
 }
 
+/// One image of a [`MultiRequest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImagePart<'a> {
+    /// The encoded image.
+    pub bytes: &'a [u8],
+    /// Its MIME type, such as `image/png`.
+    pub media_type: &'a str,
+}
+
+/// One request that holds several images and one text, for a model that is
+/// asked a question about them (the dispute tiebreaker; see
+/// [`tiebreak`](crate::tiebreak)). The images come first, in order, then the
+/// text, in one user message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MultiRequest<'a> {
+    /// The images, in the order the text refers to them.
+    pub images: &'a [ImagePart<'a>],
+    /// The instruction and question.
+    pub text: &'a str,
+}
+
 /// A model that transcribes one page image.
 pub trait Reader: Send + Sync {
     /// The spec-like label used in reports, such as `claude:haiku`.
@@ -190,6 +211,20 @@ pub trait Reader: Send + Sync {
     /// See [`ReadError`]. An error is final for this call; the caller does not
     /// retry.
     fn read(&self, image: &[u8], media_type: &str) -> Result<String, ReadError>;
+
+    /// Answer one question about several images: one user message with the
+    /// images, then the text. The same timeout, size caps, truncation checks
+    /// and process-group cleanup apply as for [`read`](Self::read). The
+    /// default refuses, for a reader that takes one image per call.
+    ///
+    /// # Errors
+    /// See [`ReadError`]; an error is final for this call.
+    fn ask(&self, request: &MultiRequest<'_>) -> Result<String, ReadError> {
+        let _ = request;
+        Err(ReadError::Protocol(
+            "this reader takes one image per call".to_owned(),
+        ))
+    }
 }
 
 /// Why a reader gave no text.

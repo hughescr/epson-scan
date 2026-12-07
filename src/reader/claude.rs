@@ -18,6 +18,10 @@
 //! message, whose `result` text is the transcription. Lines that are blank or
 //! not JSON, and messages of other types, are ignored.
 //!
+//! [`Reader::ask`] (the dispute tiebreaker) goes through the same process
+//! handling with its own system prompt and one stdin line that holds several
+//! `image` blocks, in order, and then one `text` block.
+//!
 //! # Process group and deadline
 //!
 //! The CLI may be a wrapper script whose descendants inherit its pipes, so
@@ -57,10 +61,14 @@ use base64::engine::general_purpose::STANDARD;
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::{Value, json};
 
-use super::{DEFAULT_TIMEOUT, INSTRUCTION, ReadError, Reader, Scope};
+use super::{DEFAULT_TIMEOUT, INSTRUCTION, MultiRequest, ReadError, Reader, Scope};
 
 /// The system prompt of every call.
 const SYSTEM_PROMPT: &str = "You transcribe scanned text exactly.";
+
+/// The system prompt of a multi-image question ([`Reader::ask`]).
+const ASK_SYSTEM_PROMPT: &str =
+    "You settle disputed words in scanned text by looking at the images.";
 
 /// How much of the end of the child's stderr is kept for error details.
 pub const STDERR_TAIL: usize = 4096;
@@ -137,7 +145,7 @@ impl ClaudeReader {
     }
 
     /// The command line after the program name.
-    fn arguments(&self) -> Vec<&str> {
+    fn arguments<'a>(&'a self, system_prompt: &'a str) -> Vec<&'a str> {
         vec![
             "-p",
             "--model",
@@ -152,7 +160,7 @@ impl ClaudeReader {
             "--disable-slash-commands",
             "--no-session-persistence",
             "--system-prompt",
-            SYSTEM_PROMPT,
+            system_prompt,
             "--input-format",
             "stream-json",
             "--output-format",
@@ -180,6 +188,31 @@ fn request_line(image: &[u8], media_type: &str) -> String {
                 {"type": "text", "text": INSTRUCTION},
             ],
         },
+    })
+    .to_string()
+}
+
+/// The one stdin line of a multi-image question: a user message with one
+/// `image` block per image, in order, and then one `text` block.
+fn multi_request_line(request: &MultiRequest<'_>) -> String {
+    let mut content: Vec<Value> = request
+        .images
+        .iter()
+        .map(|image| {
+            json!({
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": image.media_type,
+                    "data": STANDARD.encode(image.bytes),
+                },
+            })
+        })
+        .collect();
+    content.push(json!({"type": "text", "text": request.text}));
+    json!({
+        "type": "user",
+        "message": {"role": "user", "content": content},
     })
     .to_string()
 }
@@ -393,9 +426,23 @@ impl Reader for ClaudeReader {
     }
 
     fn read(&self, image: &[u8], media_type: &str) -> Result<String, ReadError> {
+        self.exchange(SYSTEM_PROMPT, request_line(image, media_type))
+    }
+
+    fn ask(&self, request: &MultiRequest<'_>) -> Result<String, ReadError> {
+        self.exchange(ASK_SYSTEM_PROMPT, multi_request_line(request))
+    }
+}
+
+impl ClaudeReader {
+    /// One CLI process: send `request` (one stream-json line, without its
+    /// newline) and return the result text. Both [`Reader::read`] and
+    /// [`Reader::ask`] go through here, so the deadline, the size caps and the
+    /// process-group cleanup are the same for both.
+    fn exchange(&self, system_prompt: &str, mut request: String) -> Result<String, ReadError> {
         let deadline = Instant::now() + self.timeout;
         let mut child = Command::new(&self.program)
-            .args(self.arguments())
+            .args(self.arguments(system_prompt))
             .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -412,7 +459,6 @@ impl Reader for ClaudeReader {
 
         // The request is built here, written there: an 8 MP image is several
         // megabytes of base64, more than a pipe buffer holds.
-        let mut request = request_line(image, media_type);
         request.push('\n');
         spawn_thread(move || {
             // A child that exits early gives a broken pipe; its output says why.

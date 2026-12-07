@@ -251,6 +251,84 @@ fn a_page_with_no_lines_has_no_rectangles() {
     );
 }
 
+/// A cutter that only knows the plain `cut`: it returns the rectangle's width
+/// as one byte per rectangle, except that it returns too few results when
+/// `short` is set.
+struct PlainCutter {
+    short: bool,
+}
+
+impl Cutter for PlainCutter {
+    fn cut(&self, _image: &[u8], rects: &[PixelRect]) -> Vec<Result<Vec<u8>, String>> {
+        let mut out: Vec<Result<Vec<u8>, String>> = rects
+            .iter()
+            .map(|r| Ok(vec![u8::try_from(r.width).unwrap_or(u8::MAX)]))
+            .collect();
+        if self.short {
+            out.pop();
+        }
+        out
+    }
+}
+
+#[test]
+fn the_default_scaled_cut_delegates_unscaled_jobs_to_cut() {
+    let jobs = [
+        ScaledRect {
+            rect: px(0, 0, 7, 3),
+            scale: 1,
+        },
+        ScaledRect {
+            rect: px(1, 1, 9, 3),
+            scale: 1,
+        },
+    ];
+    let cuts = PlainCutter { short: false }.cut_scaled(b"x", &jobs);
+    assert_eq!(cuts, [Ok(vec![7]), Ok(vec![9])]);
+}
+
+#[test]
+fn the_default_scaled_cut_refuses_an_enlargement_per_job_only() {
+    let jobs = [
+        ScaledRect {
+            rect: px(0, 0, 7, 3),
+            scale: 1,
+        },
+        ScaledRect {
+            rect: px(0, 0, 8, 3),
+            scale: 3,
+        },
+    ];
+    let cuts = PlainCutter { short: false }.cut_scaled(b"x", &jobs);
+    assert_eq!(cuts[0], Ok(vec![7]));
+    assert!(
+        cuts[1].as_ref().is_err_and(|e| e.contains("enlarge")),
+        "{cuts:?}"
+    );
+}
+
+#[test]
+fn the_default_scaled_cut_always_returns_one_result_per_job() {
+    let jobs = [
+        ScaledRect {
+            rect: px(0, 0, 7, 3),
+            scale: 1,
+        },
+        ScaledRect {
+            rect: px(0, 0, 8, 3),
+            scale: 1,
+        },
+    ];
+    let cuts = PlainCutter { short: true }.cut_scaled(b"x", &jobs);
+    assert_eq!(cuts.len(), 2);
+    assert_eq!(cuts[0], Ok(vec![7]));
+    assert!(cuts[1].is_err());
+    assert_eq!(
+        PlainCutter { short: false }.cut_scaled(b"x", &[]),
+        Vec::new()
+    );
+}
+
 #[test]
 fn an_unplaceable_line_gets_no_rectangle_and_costs_nothing_else() {
     let p = page(

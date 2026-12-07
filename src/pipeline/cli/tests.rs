@@ -5,6 +5,7 @@ use std::time::Duration;
 use super::{dump_readings, parse_args, run};
 use crate::pipeline::{DEFAULT_WORKERS, PageSummary, PreparedPage, ReadOutcome};
 use crate::reader::{ReadError, Scope};
+use crate::tiebreak::Context;
 
 mod run;
 
@@ -85,6 +86,7 @@ fn dumped_readings_are_one_file_per_page_and_successful_reader() {
         lines: Vec::new(),
         summary: PageSummary::default(),
         readings: texts,
+        ..PreparedPage::default()
     };
     let pages = [
         page(vec![
@@ -115,6 +117,7 @@ fn dumped_block_readings_carry_their_block_index() {
     let pages = [PreparedPage {
         lines: Vec::new(),
         summary: PageSummary::default(),
+        text: None,
         readings: vec![
             outcome(
                 "lmstudio:paddleocr-vl-1.8",
@@ -166,6 +169,7 @@ fn a16_dump_files_are_owner_only_in_an_owner_only_directory_and_never_collide() 
     let pages = [PreparedPage {
         lines: Vec::new(),
         summary: PageSummary::default(),
+        text: None,
         readings: vec![
             outcome("lmstudio:a/b", "first"),
             outcome("lmstudio:a_b", "second"),
@@ -252,6 +256,135 @@ fn defaults_are_no_readers_eight_workers_and_300_dpi() {
     assert_eq!(DEFAULT_WORKERS, 8);
     assert!((parsed.dpi - 300.0).abs() < f64::EPSILON);
     assert_eq!(parsed.expected, None);
+}
+
+#[test]
+fn by_default_there_are_no_tiebreak_tiers_and_the_context_is_the_document() {
+    let parsed = parse_args(&args(&["--out", "o.pdf", "a.jpg"])).unwrap();
+    assert!(parsed.tiebreaks.is_empty());
+    assert_eq!(parsed.tiebreak_context, Context::Document);
+}
+
+#[test]
+fn tiebreak_tiers_are_kept_in_the_order_given() {
+    let parsed = parse_args(&args(&[
+        "--out",
+        "o.pdf",
+        "--tiebreak",
+        "claude:haiku",
+        "--tiebreak",
+        "openai:http://127.0.0.1:9/v1#big",
+        "--tiebreak",
+        "lmstudio:qwen",
+        "--tiebreak-context",
+        "paragraph",
+        "a.jpg",
+    ]))
+    .unwrap();
+    let names: Vec<&str> = parsed.tiebreaks.iter().map(|r| r.name()).collect();
+    assert_eq!(
+        names,
+        [
+            "claude:haiku",
+            "openai:http://127.0.0.1:9/v1#big",
+            "lmstudio:qwen"
+        ]
+    );
+    assert_eq!(parsed.tiebreak_context, Context::Paragraph);
+}
+
+#[test]
+fn each_context_level_is_accepted_and_anything_else_is_a_usage_error() {
+    for (word, level) in [
+        ("document", Context::Document),
+        ("paragraph", Context::Paragraph),
+        ("none", Context::None),
+    ] {
+        let parsed = parse_args(&args(&[
+            "--out",
+            "o.pdf",
+            "--tiebreak-context",
+            word,
+            "a.jpg",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.tiebreak_context, level);
+    }
+    let message = error(&["--out", "o.pdf", "--tiebreak-context", "page", "a.jpg"]);
+    assert!(message.contains("--tiebreak-context"), "{message}");
+    assert!(message.contains("document, paragraph or none"), "{message}");
+    assert!(
+        error(&["--out", "o.pdf", "a.jpg", "--tiebreak-context"]).contains("--tiebreak-context")
+    );
+    assert!(error(&["--out", "o.pdf", "a.jpg", "--tiebreak"]).contains("--tiebreak"));
+}
+
+#[test]
+fn a_tiebreak_spec_takes_no_scope_prefix_and_must_be_a_known_kind() {
+    for bad in ["page=claude:haiku", "block=claude:haiku"] {
+        let message = error(&["--out", "o.pdf", "--tiebreak", bad, "a.jpg"]);
+        assert!(message.contains("--tiebreak"), "{message}");
+        assert!(message.contains("scope"), "{message}");
+    }
+    let message = error(&["--out", "o.pdf", "--tiebreak", "nonsense", "a.jpg"]);
+    assert!(
+        message.contains("--tiebreak") && message.contains("nonsense"),
+        "{message}"
+    );
+    assert!(error(&["--out", "o.pdf", "--tiebreak", "claude:", "a.jpg"]).contains("--tiebreak"));
+}
+
+#[test]
+fn a_tiebreak_tier_may_not_repeat() {
+    let message = error(&[
+        "--out",
+        "o.pdf",
+        "--tiebreak",
+        "claude:haiku",
+        "--tiebreak",
+        "claude:haiku",
+        "a.jpg",
+    ]);
+    assert!(message.contains("--tiebreak"), "{message}");
+}
+
+#[test]
+fn a_tiebreak_on_another_host_needs_the_remote_opt_in_like_a_reader() {
+    let spec = "openai:http://api.example.com/v1#big";
+    let message = error(&["--out", "o.pdf", "--tiebreak", spec, "a.jpg"]);
+    assert!(message.contains("--tiebreak"), "{message}");
+    assert!(message.contains("api.example.com"), "{message}");
+    // The opt-in may come after the spec, as for readers.
+    let parsed = parse_args(&args(&[
+        "--out",
+        "o.pdf",
+        "--tiebreak",
+        spec,
+        "--allow-remote-readers",
+        "a.jpg",
+    ]))
+    .unwrap();
+    assert_eq!(parsed.tiebreaks.len(), 1);
+    // A Claude tier is the child-process backend and needs no opt-in.
+    assert!(
+        parse_args(&args(&[
+            "--out",
+            "o.pdf",
+            "--tiebreak",
+            "claude:haiku",
+            "a.jpg"
+        ]))
+        .is_ok()
+    );
+}
+
+#[test]
+fn the_usage_text_documents_the_tiebreak_options() {
+    let mut err = Vec::new();
+    run(&args(&["a.jpg"]), &mut err);
+    let text = String::from_utf8(err).unwrap();
+    assert!(text.contains("--tiebreak SPEC"), "{text}");
+    assert!(text.contains("--tiebreak-context"), "{text}");
 }
 
 #[test]

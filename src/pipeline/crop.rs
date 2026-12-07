@@ -120,6 +120,16 @@ pub fn block_rects(
         .collect()
 }
 
+/// One enlarged crop to cut: a rectangle and the integer factor to enlarge it
+/// by (1 for none).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScaledRect {
+    /// The rectangle, in the page's pixels.
+    pub rect: PixelRect,
+    /// The enlargement factor, at least 1.
+    pub scale: u32,
+}
+
 /// Cuts a page image into block crops.
 pub trait Cutter: Sync {
     /// The lossless crop of every rectangle in `rects` from the encoded page
@@ -127,6 +137,24 @@ pub trait Cutter: Sync {
     /// encoded image or why it could not be made. All of a page's rectangles
     /// come in one call so that the page is decoded once.
     fn cut(&self, image: &[u8], rects: &[PixelRect]) -> Vec<Result<Vec<u8>, String>>;
+
+    /// Like [`cut`](Self::cut), enlarging each crop by its own integer factor
+    /// and encoding it as a grayscale PNG (the dispute tiebreaker's crops).
+    /// The default cuts unscaled crops through [`cut`](Self::cut) and refuses
+    /// any enlargement, for a cutter that cannot scale.
+    fn cut_scaled(&self, image: &[u8], jobs: &[ScaledRect]) -> Vec<Result<Vec<u8>, String>> {
+        let rects: Vec<PixelRect> = jobs.iter().map(|j| j.rect).collect();
+        let mut cuts = self.cut(image, &rects);
+        cuts.resize_with(jobs.len(), || {
+            Err("the cutter returned too few crops".to_owned())
+        });
+        for (cut, job) in cuts.iter_mut().zip(jobs) {
+            if job.scale != 1 {
+                *cut = Err("this cutter cannot enlarge".to_owned());
+            }
+        }
+        cuts
+    }
 }
 
 /// The real cutter: `ImageIO` decode, `CoreGraphics` crop, PNG encode.
@@ -141,6 +169,20 @@ impl Cutter for ImageIoCutter {
                 .map(|&r| decoded.crop_png(r).map_err(|e| e.to_string()))
                 .collect(),
             Err(e) => rects.iter().map(|_| Err(e.to_string())).collect(),
+        })
+    }
+
+    fn cut_scaled(&self, image: &[u8], jobs: &[ScaledRect]) -> Vec<Result<Vec<u8>, String>> {
+        objc2::rc::autoreleasepool(|_| match DecodedImage::decode(image) {
+            Ok(decoded) => jobs
+                .iter()
+                .map(|j| {
+                    decoded
+                        .crop_png_scaled(j.rect, j.scale)
+                        .map_err(|e| e.to_string())
+                })
+                .collect(),
+            Err(e) => jobs.iter().map(|_| Err(e.to_string())).collect(),
         })
     }
 }
