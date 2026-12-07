@@ -141,7 +141,7 @@ fn a_page_reader_and_a_block_reader_agree_across_scopes() {
 }
 
 #[test]
-fn a_page_reading_straight_across_is_dropped_and_the_block_readers_still_win() {
+fn a_page_reading_straight_across_is_kept_reordered_and_the_block_readers_still_win() {
     let page = flawed_columns();
     let across = (0..ROWS)
         .map(|r| format!("{} {}", cell('L', r).replace("B-l", "B-1"), cell('R', r)))
@@ -156,13 +156,21 @@ fn a_page_reading_straight_across_is_dropped_and_the_block_readers_still_win() {
     ];
     let prepared = prepare_one(&page, &outcomes);
     assert_eq!(prepared.summary.replaced.len(), 2);
-    let dropped: Vec<(&str, Option<usize>)> = prepared
+    assert_eq!(prepared.summary.discarded, Vec::new());
+    let kept: Vec<(&str, Option<usize>)> = prepared
         .summary
-        .discarded
+        .reordered
         .iter()
         .map(|d| (d.reader.as_str(), d.block))
         .collect();
-    assert_eq!(dropped, [("across", None)]);
+    assert_eq!(kept, [("across", None)]);
+    let across = prepared
+        .summary
+        .readers
+        .iter()
+        .find(|r| r.reader == "across")
+        .map(|r| (r.discarded, r.reordered));
+    assert_eq!(across, Some((0, 1)));
 }
 
 #[test]
@@ -250,6 +258,7 @@ fn reader_stats_count_calls_failures_and_discards_and_time_the_wall() {
             calls: 1,
             failed: 0,
             discarded: 0,
+            reordered: 0,
             wall: ms(40),
         }
     );
@@ -262,6 +271,7 @@ fn reader_stats_count_calls_failures_and_discards_and_time_the_wall() {
             calls: 2,
             failed: 1,
             discarded: 0,
+            reordered: 0,
             wall: ms(35),
         }
     );
@@ -275,6 +285,7 @@ fn reader_stats_count_calls_failures_and_discards_and_time_the_wall() {
             calls: 2,
             failed: 0,
             discarded: 1,
+            reordered: 0,
             wall: ms(43),
         }
     );
@@ -302,6 +313,7 @@ fn a_configured_reader_with_no_calls_on_a_page_is_still_listed_with_its_scope() 
                 calls: 0,
                 failed: 0,
                 discarded: 0,
+                reordered: 0,
                 wall: Duration::ZERO,
             },
             ReaderStats {
@@ -310,6 +322,7 @@ fn a_configured_reader_with_no_calls_on_a_page_is_still_listed_with_its_scope() 
                 calls: 0,
                 failed: 0,
                 discarded: 0,
+                reordered: 0,
                 wall: Duration::ZERO,
             },
         ]
@@ -979,8 +992,8 @@ fn the_summary_reports_scope_calls_failures_discards_and_wall_time_per_reader() 
         .summary
         .to_string();
     for needle in [
-        "reader p (page): calls 1, failed 0, discarded 0, wall 0.04s",
-        "reader b (block): calls 2, failed 1, discarded 0, wall 0.04s",
+        "reader p (page): calls 1, failed 0, discarded 0, re-ordered 0, wall 0.04s",
+        "reader b (block): calls 2, failed 1, discarded 0, re-ordered 0, wall 0.04s",
         "discarded b (block 1): failed: connection failed",
     ] {
         assert!(text.contains(needle), "summary lacks {needle:?}:\n{text}");

@@ -6,8 +6,11 @@
 //! 2. **Layout** groups the lines into blocks in reading order ([`layout`]),
 //!    and the page's words are numbered in that flattened order: all words of
 //!    the first block, then of the second, and so on. That is the order in
-//!    which a model reads a column-aware page, and the order
-//!    [`correct::correct`] expects the reading to follow.
+//!    which a model reads a column-aware page, and the order in which
+//!    [`correct::correct_with_layout`] first aligns every reading. It is
+//!    also given each line's word range and each block's line range
+//!    ([`Layout::line_ranges`]), to find another order of the lines for a
+//!    reading that does not follow this one.
 //! 3. **Readers** transcribe blind ([`crate::reader`]) at their [`Scope`]. A `page`
 //!    reader gets the whole page image, concurrently with Vision. A `block`
 //!    reader gets one lossless crop per layout block ([`crop`]): the block's
@@ -22,11 +25,19 @@
 //!    becomes a [`correct::Reading`]: a page reading spans every word, a block
 //!    reading only its block's words. A call that fails (or a crop that cannot
 //!    be cut) costs its own reading only.
-//! 4. **Correction** ([`correct::correct`]) decides for each word; the
-//!    decisions are applied by [`apply_decision`]:
+//! 4. **Correction** ([`correct::correct_with_layout`]) decides for each
+//!    word; the decisions are applied by [`decide_word`]:
+//!    - **Classes.** A reading that passes the guardrail in layout order is
+//!      class A; one that passes only in its own order of the lines is class
+//!      B and is reported as *kept re-ordered: confirms and disputes only*
+//!      (see [`correct`]'s docs, "Classes"). A replacement is applied only on
+//!      class-A votes: one whose supporters include a class-B reading, or on
+//!      a word where a class-B reading agrees with Vision, is a dispute.
+//!      [`correct::correct_with_layout`] never decides such a replacement;
+//!      [`decide_word`] checks it again where text changes.
 //!    - `Keep`: Vision's word.
 //!    - `Replace`: the replacement, except under the digit rule and the
-//!      similarity guard below.
+//!      similarity guard below ([`apply_decision`]).
 //!    - **Similarity guard.** A replacement is applied only if the character
 //!      edit distance between Vision's word and the replacement, divided by
 //!      the longer length (case-sensitive, after trimming), is at most
@@ -49,7 +60,8 @@
 //!      specify: a regroup (a merge or split with the same characters) counts
 //!      as the same text, so Vision's words and boxes stay; an insertion is a
 //!      reading word with no Vision word and is never placed. Both are
-//!      counted in the summary. No position is derived for any word.
+//!      counted in the summary, from class-A readings only. No position is
+//!      derived for any word.
 //! 5. **Lines.** Each block's lines are turned into PDF lines
 //!    ([`rows::LineGroup`]): fragments of one printed row are merged only
 //!    within a block ([`rows::merge_rows`]); an unmerged line takes its
@@ -87,7 +99,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::correct::{self, Decision, Outcome, Params, Reading, Source, Vote, WordVote};
+pub use crate::correct::is_similar;
+use crate::correct::{self, Class, Decision, Outcome, Params, Reading, Source, Vote, WordVote};
 use crate::imageio::{GrayImage, PixelRect};
 use crate::layout::{self, Layout};
 use crate::pdf::baseline::Fit;
@@ -253,6 +266,19 @@ pub struct DiscardedReading {
     pub private_reason: Option<String>,
 }
 
+/// A reading that failed the guardrail in Vision's order and was kept in its
+/// own order of Vision's lines ([`correct::Class::Reordered`]): it confirms
+/// and disputes words, and never makes a replacement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReorderedReading {
+    /// The reader's label.
+    pub reader: String,
+    /// The layout block of a block reading, `None` for a page reading.
+    pub block: Option<usize>,
+    /// The guardrail's counts in both orders. Safe to print.
+    pub reason: String,
+}
+
 /// What one reader did on one page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReaderStats {
@@ -267,6 +293,8 @@ pub struct ReaderStats {
     pub failed: usize,
     /// Readings the guardrail dropped.
     pub discarded: usize,
+    /// Readings kept in their own order of the lines (class B).
+    pub reordered: usize,
     /// Wall time from the first call's start to the last call's end (for a
     /// page reader, the one call's time; for a block reader the calls
     /// overlap).
@@ -329,6 +357,9 @@ pub struct PageSummary {
     pub held_dissimilar: Vec<Replacement>,
     /// Readings that failed or were dropped by the guardrail.
     pub discarded: Vec<DiscardedReading>,
+    /// Readings that failed the guardrail in Vision's order and were kept in
+    /// their own order of the lines: confirms and disputes only.
+    pub reordered: Vec<ReorderedReading>,
     /// Merges and splits that counted as the same text (not applied).
     pub regroups: usize,
     /// Reading words with no Vision word (not applied).
@@ -456,6 +487,20 @@ impl PageSummary {
                 None => write!(f, "\n  discarded {}: {reason}", d.reader)?,
             }
         }
+        for r in &self.reordered {
+            match r.block {
+                Some(b) => write!(
+                    f,
+                    "\n  kept re-ordered {} (block {b}): confirms and disputes only; {}",
+                    r.reader, r.reason
+                )?,
+                None => write!(
+                    f,
+                    "\n  kept re-ordered {}: confirms and disputes only; {}",
+                    r.reader, r.reason
+                )?,
+            }
+        }
         for w in &self.warnings {
             write!(f, "\n  warning: {w}")?;
         }
@@ -477,12 +522,13 @@ impl PageSummary {
         for r in &self.readers {
             write!(
                 f,
-                "\n  reader {} ({}): calls {}, failed {}, discarded {}, wall {:.2}s",
+                "\n  reader {} ({}): calls {}, failed {}, discarded {}, re-ordered {}, wall {:.2}s",
                 r.reader,
                 r.scope,
                 r.calls,
                 r.failed,
                 r.discarded,
+                r.reordered,
                 r.wall.as_secs_f64()
             )?;
         }
@@ -684,20 +730,38 @@ pub enum Applied {
     Dispute,
 }
 
-/// Whether a replacement `b` is similar enough to Vision's word `a` to be
-/// applied: the character edit distance of the two, after trimming
-/// surrounding whitespace and comparing case-sensitively, divided by the
-/// length (in characters) of the longer, is at most 0.5. Symmetric. Two empty
-/// words are similar; an empty and a non-empty word are not.
+/// Apply the class rule and then [`apply_decision`] to one Vision word: its
+/// text `vision`, its decision, and the votes on it
+/// ([`Outcome::votes_for`]). This is the decision [`prepare_page`] applies.
 ///
-/// A one-character word that changes at all is wholly different (1 / 1), so
-/// a single-character replacement such as `l` for `1` is never similar.
+/// A replacement is applied only on class-A votes ([`Class::InOrder`]): if a
+/// reading that supports it is class B, or a class-B reading votes `Same` on
+/// the word, it becomes [`Applied::Dispute`]. [`correct::correct_with_layout`]
+/// never decides such a replacement; this keeps the rule true at the point
+/// where text changes.
+///
+/// `decision` and `votes` must come from the same [`Outcome`], for the same
+/// word: `decision` is `outcome.decisions[n]` and `votes` is
+/// `outcome.votes_for(n)`. The class rule reads the classes of the readers
+/// the decision names from `votes`; with votes of another outcome or word it
+/// checks the wrong readings, and a replacement can pass that a class-B
+/// reading supports.
 #[must_use]
-pub fn is_similar(a: &str, b: &str) -> bool {
-    let (a, b) = (a.trim(), b.trim());
-    let longer = a.chars().count().max(b.chars().count());
-    // distance / longer <= 1 / 2, without a float.
-    correct::char_distance(a, b) * 2 <= longer
+pub fn decide_word(vision: &str, decision: &Decision, votes: &[WordVote]) -> Applied {
+    if let Decision::Replace { readings, .. } = decision {
+        let reordered = |reading: usize| {
+            votes
+                .iter()
+                .any(|v| v.reading == reading && v.class == Class::Reordered)
+        };
+        let reordered_same = votes
+            .iter()
+            .any(|v| v.class == Class::Reordered && v.vote == Vote::Same);
+        if reordered_same || readings.iter().any(|&r| reordered(r)) {
+            return Applied::Dispute;
+        }
+    }
+    apply_decision(vision, decision)
 }
 
 /// Apply the guards to one decision for the Vision word `vision`: a
@@ -791,10 +855,17 @@ struct Context<'a> {
 /// votes of the readings that cover it: each distinct different text, and
 /// "nothing here" (`None`), in order of first appearance, with the labels of
 /// the readers that said so. A reading that agreed with Vision is not an
-/// alternative.
+/// alternative. A text that only re-ordered (class-B) readings gave comes
+/// after every text with class-A support ([`class_a_first`]).
 fn alternatives_of(votes: &[WordVote], reader_names: &[&str]) -> Vec<Alternative> {
     let mut out: Vec<Alternative> = Vec::new();
-    for WordVote { reading, vote } in votes {
+    let mut in_order: Vec<bool> = Vec::new();
+    for WordVote {
+        reading,
+        vote,
+        class,
+    } in votes
+    {
         let text = match vote {
             Vote::Same => continue,
             Vote::Different(text) => Some(text.as_str()),
@@ -803,15 +874,68 @@ fn alternatives_of(votes: &[WordVote], reader_names: &[&str]) -> Vec<Alternative
         let reader = reader_names
             .get(*reading)
             .map_or_else(String::new, |name| (*name).to_owned());
-        match out.iter_mut().find(|a| a.text.as_deref() == text) {
-            Some(known) => known.readers.push(reader),
-            None => out.push(Alternative {
+        if let Some(known) = out.iter().position(|a| a.text.as_deref() == text) {
+            out[known].readers.push(reader);
+            in_order[known] |= *class == Class::InOrder;
+        } else {
+            out.push(Alternative {
                 text: text.map(str::to_owned),
                 readers: vec![reader],
-            }),
+            });
+            in_order.push(*class == Class::InOrder);
         }
     }
-    out
+    class_a_first(out, &in_order)
+}
+
+/// The alternatives of a word the correction step disputed: its candidates
+/// after the first, which is Vision's own text, each with the labels of the
+/// readers behind it, a text that only re-ordered (class-B) readings gave
+/// last ([`class_a_first`]). `votes` are the word's.
+fn dispute_alternatives(
+    candidates: &[correct::Candidate],
+    votes: &[WordVote],
+    reader_names: &[&str],
+) -> Vec<Alternative> {
+    let others = &candidates[candidates.len().min(1)..];
+    let in_order: Vec<bool> = others
+        .iter()
+        .map(|c| {
+            c.sources.iter().any(|s| match s {
+                Source::Reading(i) => votes
+                    .iter()
+                    .any(|v| v.reading == *i && v.class == Class::InOrder),
+                Source::Vision => false,
+            })
+        })
+        .collect();
+    let alternatives = others
+        .iter()
+        .map(|c| Alternative {
+            text: c.text.clone(),
+            readers: c
+                .sources
+                .iter()
+                .map(|s| match s {
+                    Source::Vision => "Vision".to_owned(),
+                    Source::Reading(i) => reader_names[*i].to_owned(),
+                })
+                .collect(),
+        })
+        .collect();
+    class_a_first(alternatives, &in_order)
+}
+
+/// `alternatives` with those whose flag in `in_order` is set (some class-A
+/// reading supports them) first, each group in its own order. The tiebreaker
+/// caps its candidates by cutting from the end, so this keeps a class-A
+/// candidate from being cut in favour of one only a re-ordered reading gave.
+fn class_a_first(alternatives: Vec<Alternative>, in_order: &[bool]) -> Vec<Alternative> {
+    let (first, last): (Vec<_>, Vec<_>) = alternatives
+        .into_iter()
+        .zip(in_order)
+        .partition(|(_, in_order)| **in_order);
+    first.into_iter().chain(last).map(|(a, _)| a).collect()
 }
 
 /// Turn the decisions of [`correct::correct`] into final word texts
@@ -833,7 +957,7 @@ fn apply_outcome(
             Decision::Replace { readings, .. } => names(readings),
             _ => Vec::new(),
         };
-        match apply_decision(vision, decision) {
+        match decide_word(vision, decision, outcome.votes_for(n)) {
             Applied::Keep => {}
             Applied::Replace(text) => {
                 final_text[n].clone_from(&text);
@@ -869,28 +993,18 @@ fn apply_outcome(
                 });
             }
             Applied::Dispute => {
-                if let Decision::Dispute { candidates } = decision {
-                    summary.disputed.push(Dispute {
-                        word: n,
-                        vision: vision.to_owned(),
-                        // The first candidate is Vision's own text.
-                        alternatives: candidates
-                            .iter()
-                            .skip(1)
-                            .map(|c| Alternative {
-                                text: c.text.clone(),
-                                readers: c
-                                    .sources
-                                    .iter()
-                                    .map(|s| match s {
-                                        Source::Vision => "Vision".to_owned(),
-                                        Source::Reading(i) => context.reader_names[*i].to_owned(),
-                                    })
-                                    .collect(),
-                            })
-                            .collect(),
-                    });
-                }
+                let alternatives = match decision {
+                    Decision::Dispute { candidates } => {
+                        dispute_alternatives(candidates, outcome.votes_for(n), context.reader_names)
+                    }
+                    // A replacement the class rule turned down.
+                    _ => alternatives_of(outcome.votes_for(n), context.reader_names),
+                };
+                summary.disputed.push(Dispute {
+                    word: n,
+                    vision: vision.to_owned(),
+                    alternatives,
+                });
             }
         }
     }
@@ -904,15 +1018,30 @@ fn apply_outcome(
             private_reason: None,
         });
     }
+    for r in &outcome.reordered {
+        let d = &r.in_order;
+        summary.reordered.push(ReorderedReading {
+            reader: context.reader_names[d.reading].to_owned(),
+            block: context.reading_blocks[d.reading],
+            reason: format!(
+                "{}; in its own order of the lines {} of {} words differ",
+                guardrail_reason(d, context.limit),
+                r.differing,
+                r.total
+            ),
+        });
+    }
 }
 
 /// The per-reader line of the summary: calls, failures, guardrail drops, and
 /// the wall time from the first call's start to the last call's end.
-/// `dropped` holds the label of every reading the guardrail discarded.
+/// `dropped` holds the label of every reading the guardrail discarded,
+/// `reordered` of every reading kept as class B.
 fn reader_stats(
     readers: &[ReaderInfo],
     outcomes: &[ReadOutcome],
     dropped: &[&str],
+    reordered: &[&str],
 ) -> Vec<ReaderStats> {
     readers
         .iter()
@@ -927,6 +1056,7 @@ fn reader_stats(
                 calls: mine.len(),
                 failed: mine.iter().filter(|o| o.result.is_err()).count(),
                 discarded: dropped.iter().filter(|n| **n == info.name).count(),
+                reordered: reordered.iter().filter(|n| **n == info.name).count(),
                 wall: first
                     .zip(last)
                     .map_or(Duration::ZERO, |(first, last)| last.saturating_sub(first)),
@@ -1054,6 +1184,7 @@ pub fn prepare_page(
     let words = flat_words(page, &layout);
     let counts: Vec<usize> = page.lines.iter().map(|l| l.words.len()).collect();
     let spans = layout.word_spans(&counts);
+    let (line_words, block_lines) = layout.line_ranges(&counts);
     let mut summary = PageSummary {
         words: words.len(),
         blocks: layout.blocks.len(),
@@ -1074,10 +1205,26 @@ pub fn prepare_page(
     );
 
     let mut final_text: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
+    let mut reordered: Vec<&str> = Vec::new();
     if !readings.is_empty() {
-        match correct::correct(&words, &readings, &options.params) {
+        let corrected = match correct::correct_with_layout(
+            &words,
+            &line_words,
+            &block_lines,
+            &readings,
+            &options.params,
+        ) {
+            // A layout that does not tile its words (never seen) costs the
+            // class-B readings only.
+            Err(correct::CorrectError::BadLayout) => {
+                correct::correct(&words, &readings, &options.params)
+            }
+            other => other,
+        };
+        match corrected {
             Ok(outcome) => {
                 dropped.extend(outcome.discarded.iter().map(|d| names[d.reading]));
+                reordered.extend(outcome.reordered.iter().map(|r| names[r.in_order.reading]));
                 apply_outcome(
                     &outcome,
                     &Context {
@@ -1093,7 +1240,7 @@ pub fn prepare_page(
             Err(e) => summary.warnings.push(format!("correction skipped: {e}")),
         }
     }
-    summary.readers = reader_stats(readers, outcomes, &dropped);
+    summary.readers = reader_stats(readers, outcomes, &dropped, &reordered);
 
     // The layer hands the final texts back to their lines, in the order they
     // were numbered, and builds the PDF lines.

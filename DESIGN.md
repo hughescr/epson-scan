@@ -757,21 +757,57 @@ read down each column in turn.
    engine batch item, or a crop that cannot be cut, costs only its own
    reading.
 3. **Alignment and guardrail.** Each reading is aligned, word by word, to the
-   Vision words it covers: a page reading covers every word, a block reading
-   only its block's words. The alignment follows word order, never line
-   breaks. A reading is discarded when more than 30 % of the words differ
-   from Vision's **and** more than 2 words differ: the percentage alone would
-   throw away one good fix in a three-word heading. Vision's confidence is not
-   an input. Positions always come from Vision's word boxes.
+   Vision words it covers, in layout order: a page reading covers every
+   word, a block reading only its block's words. The alignment follows word
+   order, never line breaks. A reading fails when more than 30 % of the words
+   differ from Vision's **and** more than 2 words differ: the percentage
+   alone would throw away one good fix in a three-word heading. Vision's
+   confidence is not an input. Positions always come from Vision's word
+   boxes. A reading that passes is **class A**. One that fails (a table read
+   row by row where Vision lists columns as blocks; "label: value" lines
+   where Vision lists a values block and a labels block) gets one more try:
+   the order in which it has Vision's lines is found block by block, it is
+   aligned once in that order, and the same guardrail applies, every word
+   counted. A reading whose span lies within one block is not tried (a
+   block's lines are found in the block's order, so the order cannot
+   change). If it passes it is **class B** (summary: *kept re-ordered:
+   confirms and disputes only*); otherwise it is discarded. A class-B
+   reading's words are placed by their text alone, so it votes `Same` where
+   it has Vision's word, a different text only where the pairing is
+   unambiguous (the two words are similar, the reading's text appears
+   nowhere in Vision's span, and Vision's text nowhere in the reading), and
+   never "missing"; its unmatched words are not listed as insertions.
+   Limits of class B:
+   - The guarantee is about automatic replacement before the tiebreaker: a
+     re-ordered reading's text can reach the PDF only if the tiebreaker,
+     looking at the image, picks it. Re-ordered readings can therefore cause
+     extra tiebreaker requests (word crops sent to the configured hosted
+     tier).
+   - A re-ordered reading's pairing is a text alignment, not confirmation of
+     the printed cell. Its `Same` can veto a valid fix (a reading that has
+     the same text in another cell still agrees with Vision's word), and its
+     dispute can name a neighbouring cell.
+   - A reading of another page, or one with substituted text, can pass the
+     second try when it shares most of its words with the page.
+   - A short reading can pass the guardrail in layout order as class A: it
+     fails only when more than 2 words differ, so two substitutions in an
+     interleaved reading of a few words meet the count floor whatever their
+     share. This limit exists independent of re-ordering.
 4. **Decisions.** Each Vision word gets one:
-   - **Keep:** no reading covers it, or every reading agrees with it.
-   - **Replace:** no reading agrees with Vision, and two or more readings
-     agree on one different text. The replacement is applied only if it is
+   - **Keep:** no reading votes on it, or every reading agrees with it.
+   - **Replace:** no reading agrees with Vision (class A or class B), and
+     exactly one distinct different text has two or more class-A votes.
+     Class-B votes never count toward a replacement and never make one; a
+     class-B reading that agrees with Vision stops it like any reader that
+     agrees. So the replacements are always a subset of what the class-A
+     readings alone make, with the same texts. The replacement is applied
+     only if it is
      similar to Vision's word (character edit distance at most half of the
      longer length). Two readers agreeing on an unrelated word are most
      likely both misaligned, so that case becomes a dispute.
    - **Dispute:** anything else where a reading differs, including a reading
-     that omits the word. Vision's word stays until the tiebreak below.
+     that omits the word, and a replacement a class-B reading stopped.
+     Vision's word stays until the tiebreak below.
    - **Digit rule:** a word whose Vision text or replacement contains a digit
      is replaced only if at least two readers agree on the replacement. The
      Replace rule already needs two agreeing readings, so today this rule
@@ -841,7 +877,11 @@ a larger one after it. With no tier, nothing is asked and nothing extra
 leaves the Mac. Each tier gets the disputes that no earlier tier settled.
 
 - **Candidates.** Vision's text, then every distinct text that a reader read
-  in that place, including a replacement the correction step held back (as
+  in that place, those with support from a reading in Vision's order (class
+  A) before those that only a re-ordered reading gave, each group in order
+  of first appearance (at most 26 candidates are kept, cut from the end, so
+  a class-A text is never cut for a class-B one), including a replacement
+  the correction step held back (as
   dissimilar, or by the digit rule). "Nothing is printed here" is a candidate
   only if at least two readers read nothing there; choosing it removes the
   word from the text layer. The tiebreaker may only choose among the

@@ -462,6 +462,47 @@ fn layout_word_spans_follow_the_flattened_order() {
     assert_eq!(layout.word_spans(&[3]), vec![0..3, 3..3]);
 }
 
+#[test]
+fn layout_line_ranges_follow_the_flattened_order() {
+    let lines = vec![
+        r(100.0, 100.0, 300.0), // 0, left, 3 words
+        r(500.0, 100.0, 300.0), // 1, right, 2 words
+        r(100.0, 124.0, 300.0), // 2, left, 4 words
+        r(500.0, 124.0, 300.0), // 3, right, 5 words
+    ];
+    let layout = run(&lines);
+    let (words, blocks) = layout.line_ranges(&[3, 2, 4, 5]);
+    // Lines in the order 0, 2, 1, 3; blocks of two lines each.
+    assert_eq!(words, vec![0..3, 3..7, 7..9, 9..14]);
+    assert_eq!(blocks, vec![0..2, 2..4]);
+    // The blocks' word ranges are the word spans.
+    let spans: Vec<_> = blocks
+        .iter()
+        .map(|b| words[b.start].start..words[b.end - 1].end)
+        .collect();
+    assert_eq!(spans, layout.word_spans(&[3, 2, 4, 5]));
+    // Missing counts are zero words.
+    assert_eq!(layout.line_ranges(&[3]).0, vec![0..3, 3..3, 3..3, 3..3]);
+}
+
+#[test]
+fn layout_word_counts_that_do_not_fit_a_usize_are_capped_not_a_panic() {
+    let lines = vec![
+        r(100.0, 100.0, 300.0),
+        r(500.0, 100.0, 300.0),
+        r(100.0, 124.0, 300.0),
+        r(500.0, 124.0, 300.0),
+    ];
+    let layout = run(&lines);
+    let max = usize::MAX;
+    // Lines in the order 0, 2, 1, 3: the total is at the cap after two.
+    let counts = [max - 1, 7, 5, max];
+    assert_eq!(layout.word_spans(&counts), vec![0..max, max..max]);
+    let (words, blocks) = layout.line_ranges(&counts);
+    assert_eq!(words, vec![0..max - 1, max - 1..max, max..max, max..max]);
+    assert_eq!(blocks, vec![0..2, 2..4]);
+}
+
 // ---- group 4: invariants over random rectangles ---------------------------
 
 struct Rng(u64);

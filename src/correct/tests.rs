@@ -281,11 +281,13 @@ fn correct_votes_are_recorded_per_word_per_reading() {
         [
             WordVote {
                 reading: 0,
-                vote: Vote::Different("B-1".into())
+                vote: Vote::Different("B-1".into()),
+                class: Class::InOrder,
             },
             WordVote {
                 reading: 1,
-                vote: Vote::Same
+                vote: Vote::Same,
+                class: Class::InOrder,
             },
         ]
     );
@@ -409,11 +411,13 @@ fn correct_a_vision_word_missing_from_every_reading_is_never_deleted() {
         [
             WordVote {
                 reading: 0,
-                vote: Vote::Missing
+                vote: Vote::Missing,
+                class: Class::InOrder,
             },
             WordVote {
                 reading: 1,
-                vote: Vote::Missing
+                vote: Vote::Missing,
+                class: Class::InOrder,
             },
         ]
     );
@@ -497,11 +501,13 @@ fn correct_merged_and_split_words_agree_with_vision() {
         [
             WordVote {
                 reading: 0,
-                vote: Vote::Same
+                vote: Vote::Same,
+                class: Class::InOrder,
             },
             WordVote {
                 reading: 1,
-                vote: Vote::Same
+                vote: Vote::Same,
+                class: Class::InOrder,
             }
         ]
     );
@@ -711,10 +717,10 @@ fn correct_rejects_bad_thresholds_and_spans() {
 
 // ---- property-style test (hand-rolled deterministic generator) -------------
 
-struct Rng(u64);
+pub(super) struct Rng(pub(super) u64);
 
 impl Rng {
-    fn next(&mut self) -> u64 {
+    pub(super) fn next(&mut self) -> u64 {
         // xorshift64*
         self.0 ^= self.0 >> 12;
         self.0 ^= self.0 << 25;
@@ -723,7 +729,7 @@ impl Rng {
     }
 
     #[allow(clippy::cast_possible_truncation)] // the modulus is below usize::MAX
-    fn below(&mut self, n: usize) -> usize {
+    pub(super) fn below(&mut self, n: usize) -> usize {
         (self.next() % n as u64) as usize
     }
 }
@@ -880,3 +886,7 @@ fn correct_property_votes_slots_and_identity() {
     assert!(kept > 100 && discarded > 0, "{seen:?}");
     assert!(regroups > 0 && insertions > 0 && changed > 0, "{seen:?}");
 }
+
+mod differential;
+mod reference;
+mod reordered;

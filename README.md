@@ -63,15 +63,32 @@ Vision's word unless a `--tiebreak` tier settles it (see below); a word with an
 ASCII digit needs two agreeing readers. With no `--reader` the text layer is
 Vision's own, in block order. A per-page summary goes to stderr: words,
 replaced, disputed, held (by the digit rule, or as dissimilar), discarded
-readings and why, the crops cut, and per reader the scope, calls made, calls
-failed, readings the guardrail dropped, and wall time. Details are in the module
+readings and why, readings kept re-ordered, the crops cut, and per reader the
+scope, calls made, calls failed, readings the guardrail dropped, readings kept
+re-ordered, and wall time. Details are in the module
 docs of `src/pipeline.rs`.
 
 The guardrail drops a reading only if it differs from Vision's words in more
 than 30 % of them **and** in more than 2 words, so one good fix in a short
-heading survives. Lines that are stacked in one row (each overlapping the one
-before by more than half of the narrower line) are read top first, whatever
-their left edges.
+heading survives. A reading that fails only because it takes Vision's lines in
+another order (a table read row by row where Vision has a block per column) is
+tried once more in its own order of the lines; if it passes there it is kept
+re-ordered, reported as such, and may only confirm Vision's words or raise
+disputes: it never makes or supports a replacement. A word is replaced only if
+exactly one distinct text has two or more votes from readings in Vision's
+order and no reading agrees with Vision's word. That guarantee is about
+automatic replacement before the tiebreaker: a re-ordered reading's text can
+reach the PDF only if the tiebreaker, looking at the image, picks it, so
+re-ordered readings can cause extra tiebreaker requests (word crops sent to
+the configured hosted tier). A re-ordered reading's pairing is a text
+alignment, not confirmation of the printed cell: its agreement can veto a valid
+fix, and its dispute can name a neighbouring cell. A reading of another page,
+or one with substituted text, can pass the second try. A short reading can
+pass the guardrail in Vision's order whatever its share of differing words
+(it fails only above 2 words), so two substitutions in a short interleaved
+reading can count; that limit does not depend on re-ordering. Lines that are
+stacked in one row (each overlapping the one before by more than half of the
+narrower line) are read top first, whatever their left edges.
 
 ### Tiebreaking disputes
 

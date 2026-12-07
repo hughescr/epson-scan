@@ -4,10 +4,13 @@
 //! disputed word the candidates are:
 //!
 //! 1. Vision's text, always first;
-//! 2. every distinct text that some reader read in that place, in order of
-//!    first appearance, including a replacement that the correction step held
-//!    back (because it is not similar to Vision's word, or by the digit
-//!    rule);
+//! 2. every distinct text that some reader read in that place, in the order
+//!    of the alternatives given (the pipeline puts every text with class-A
+//!    support before a text only re-ordered readings gave, each group in
+//!    order of first appearance, so the cap below never cuts a class-A text
+//!    in favour of a class-B one), including a replacement that the
+//!    correction step held back (because it is not similar to Vision's word,
+//!    or by the digit rule);
 //! 3. "nothing is printed here" ([`None`]), last, but only if at least two
 //!    different readers read nothing there: one reader that skipped a word is
 //!    a common slip, two are a finding. Choosing it removes the word from the

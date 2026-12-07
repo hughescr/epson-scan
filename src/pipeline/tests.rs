@@ -373,6 +373,53 @@ fn apply_decision_holds_digit_words_unless_two_readers_agree() {
 }
 
 #[test]
+fn decide_word_applies_a_replacement_only_on_class_a_votes() {
+    let replace = Decision::Replace {
+        text: "B-1".into(),
+        readings: vec![0, 1],
+    };
+    let vote = |reading: usize, vote: Vote, class: Class| WordVote {
+        reading,
+        vote,
+        class,
+    };
+    let fix = || Vote::Different("B-1".into());
+    let in_order = [
+        vote(0, fix(), Class::InOrder),
+        vote(1, fix(), Class::InOrder),
+    ];
+    assert_eq!(
+        decide_word("B-l", &replace, &in_order),
+        Applied::Replace("B-1".into())
+    );
+    // A class-B dissent with another text does not stop it.
+    let dissent = [
+        vote(0, fix(), Class::InOrder),
+        vote(1, fix(), Class::InOrder),
+        vote(2, Vote::Different("K-7".into()), Class::Reordered),
+    ];
+    assert_eq!(
+        decide_word("B-l", &replace, &dissent),
+        Applied::Replace("B-1".into())
+    );
+    // A class-B reading that agrees with Vision does.
+    let agrees = [
+        vote(0, fix(), Class::InOrder),
+        vote(1, fix(), Class::InOrder),
+        vote(2, Vote::Same, Class::Reordered),
+    ];
+    assert_eq!(decide_word("B-l", &replace, &agrees), Applied::Dispute);
+    // So does a class-B supporter.
+    let supporter = [
+        vote(0, fix(), Class::InOrder),
+        vote(1, fix(), Class::Reordered),
+    ];
+    assert_eq!(decide_word("B-l", &replace, &supporter), Applied::Dispute);
+    // Other decisions are apply_decision's.
+    assert_eq!(decide_word("x", &Decision::Keep, &[]), Applied::Keep);
+}
+
+#[test]
 fn a_failing_reader_costs_only_its_own_reading() {
     let prepared = prepare_one(
         &paragraph(),
@@ -564,7 +611,7 @@ fn words_are_numbered_in_layout_order_so_a_column_by_column_reading_aligns() {
 }
 
 #[test]
-fn a_reading_straight_across_the_columns_is_discarded_not_applied() {
+fn a_reading_straight_across_the_columns_is_kept_reordered_and_not_applied() {
     let vision_page = two_columns();
     let prepared = prepare_one(
         &vision_page,
@@ -574,13 +621,22 @@ fn a_reading_straight_across_the_columns_is_discarded_not_applied() {
             ok("across", &straight_across(true)),
         ],
     );
-    let discarded: Vec<&str> = prepared
+    assert_eq!(prepared.summary.discarded, Vec::new());
+    let reordered: Vec<&str> = prepared
         .summary
-        .discarded
+        .reordered
         .iter()
         .map(|d| d.reader.as_str())
         .collect();
-    assert_eq!(discarded, ["across"]);
+    assert_eq!(reordered, ["across"]);
+    assert!(
+        prepared
+            .summary
+            .to_string()
+            .contains("kept re-ordered across: confirms and disputes only"),
+        "{}",
+        prepared.summary
+    );
     // The two column readers still carry the fix.
     assert_eq!(
         prepared
@@ -603,9 +659,12 @@ fn the_across_reader_cannot_corrupt_text_even_when_it_is_the_only_help() {
             ok("across", &straight_across(true)),
         ],
     );
-    assert_eq!(prepared.summary.discarded.len(), 1);
-    // The surviving column reading is one reader, so the digit word is only
-    // disputed; every word is Vision's.
+    // The across reading is kept re-ordered: it agrees with the column
+    // reading on the fix, but a re-ordered reading never makes a
+    // replacement, so the digit word is only disputed; every word is
+    // Vision's.
+    assert_eq!(prepared.summary.discarded, Vec::new());
+    assert_eq!(prepared.summary.reordered.len(), 1);
     let vision_texts: Vec<String> = prepare_one(&vision_page, &[])
         .lines
         .iter()
@@ -1181,7 +1240,7 @@ fn the_summary_lists_counts_replacements_disputes_discards_and_timings() {
         "discarded c",
         "discarded d",
         "connection refused",
-        "reader a (page): calls 1, failed 0, discarded 0, wall 0.01s",
+        "reader a (page): calls 1, failed 0, discarded 0, re-ordered 0, wall 0.01s",
     ] {
         assert!(text.contains(needle), "summary lacks {needle:?}:\n{text}");
     }
@@ -1218,4 +1277,91 @@ fn the_summary_names_a_dispute_with_its_alternatives() {
         "{safe}"
     );
     assert!(!safe.contains("B-l") && !safe.contains("B-1"), "{safe}");
+}
+
+// ---- the candidates of a dispute: class A before class B -------------------------
+
+/// Vision's `100` and `amber` as two blocks, side by side.
+fn value_and_label() -> vision::Page {
+    page(vec![
+        text_line("100", 100.0, 100.0),
+        text_line("amber", 1500.0, 100.0),
+    ])
+}
+
+/// The tiebreaker's candidates for the page's first word after `outcomes`.
+fn candidates_of_word_zero(outcomes: &[ReadOutcome]) -> Vec<Option<String>> {
+    let prepared = prepare_one(&value_and_label(), outcomes);
+    assert_eq!(prepared.summary.replaced, Vec::new());
+    assert_eq!(prepared.summary.reordered.len(), 1, "{}", prepared.summary);
+    let dispute = prepared
+        .summary
+        .disputed
+        .iter()
+        .find(|d| d.word == 0)
+        .unwrap_or_else(|| panic!("word 0 is not disputed: {}", prepared.summary));
+    assert_eq!(dispute.vision, "100");
+    tiebreak::candidates::candidates(&dispute.vision, &dispute.alternatives)
+}
+
+#[test]
+fn a_text_only_a_re_ordered_reading_gave_comes_after_every_class_a_text() {
+    // The re-ordered reading comes first and says 109; class-A readers say
+    // 200 and 201.
+    let c = candidates_of_word_zero(&[
+        ok("moved", "amber 109 #"),
+        ok("a", "200 amber"),
+        ok("b", "201 amber"),
+    ]);
+    let texts: Vec<&str> = c.iter().map(|t| t.as_deref().unwrap()).collect();
+    assert_eq!(texts, ["100", "200", "201", "109"]);
+}
+
+#[test]
+fn the_candidate_cap_never_drops_a_class_a_text_for_a_class_b_one() {
+    let mut outcomes = vec![ok("moved", "amber 109 #")];
+    for n in 0..25 {
+        outcomes.push(ok(&format!("p{n}"), &format!("{} amber", 200 + n)));
+    }
+    let c = candidates_of_word_zero(&outcomes);
+    assert_eq!(c.len(), tiebreak::candidates::MAX_CANDIDATES);
+    let texts: Vec<&str> = c.iter().map(|t| t.as_deref().unwrap()).collect();
+    assert!(texts.contains(&"224"), "{texts:?}");
+    assert!(!texts.contains(&"109"), "{texts:?}");
+    assert_eq!(texts[0], "100");
+}
+
+#[test]
+fn alternatives_of_puts_class_a_texts_before_class_b_ones_and_joins_readers() {
+    let vote = |reading, text: &str, class| WordVote {
+        reading,
+        vote: Vote::Different(text.to_owned()),
+        class,
+    };
+    let votes = [
+        vote(0, "109", Class::Reordered),
+        vote(1, "200", Class::InOrder),
+        vote(2, "109", Class::InOrder),
+        vote(3, "109", Class::Reordered),
+        vote(4, "300", Class::Reordered),
+    ];
+    let names = ["b0", "a1", "a2", "b3", "b4"];
+    let alternatives = alternatives_of(&votes, &names);
+    let found: Vec<(&str, Vec<&str>)> = alternatives
+        .iter()
+        .map(|a| {
+            (
+                a.text.as_deref().unwrap(),
+                a.readers.iter().map(String::as_str).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("109", vec!["b0", "a2", "b3"]),
+            ("200", vec!["a1"]),
+            ("300", vec!["b4"]),
+        ]
+    );
 }

@@ -9,11 +9,14 @@
 //!    all lines of one block, then all of the next, avoids that.
 //! 2. **Text correction.** A language model reads an image of a region and
 //!    returns plain text, which is aligned to OCR words by word order (see
-//!    [`correct`](crate::correct): "interleaved columns"). A region that spans
-//!    two side-by-side blocks is read straight across while OCR lists the
-//!    blocks separately, and the alignment fails. Reading block-sized regions
-//!    avoids that; [`Layout::word_spans`] turns the blocks into the `span`s
-//!    a reading is anchored by, once words are numbered in [`Layout::order`].
+//!    [`correct`](crate::correct): "Classes"). A region that spans two
+//!    side-by-side blocks is read straight across while OCR lists the blocks
+//!    separately, and the alignment in layout order fails; such a reading
+//!    can only confirm and dispute. Reading block-sized regions avoids that;
+//!    [`Layout::word_spans`] turns the blocks into the `span`s a reading is
+//!    anchored by, and [`Layout::line_ranges`] gives the lines and blocks the
+//!    correction step looks for in a reading, once words are numbered in
+//!    [`Layout::order`].
 //!
 //! It is pure logic: no I/O, no Vision calls. The core ([`group_lines`])
 //! takes anything with a bounding box ([`LineBounds`]) and the page size, and
@@ -236,14 +239,15 @@ impl Layout {
     /// The block ranges in units of words, for numbering the page's words in
     /// [`Layout::order`]. `word_counts[i]` is the number of words of line
     /// `i` (a missing entry counts as zero); the result has one word range
-    /// per block, usable as a `span` for the correction step.
+    /// per block, usable as a `span` for the correction step. A running
+    /// total that would pass `usize::MAX` stays there.
     #[must_use]
     pub fn word_spans(&self, word_counts: &[usize]) -> Vec<Range<usize>> {
-        let mut starts = Vec::with_capacity(self.order.len() + 1);
-        let mut total = 0;
+        let mut starts = Vec::with_capacity(self.order.len().saturating_add(1));
+        let mut total = 0_usize;
         starts.push(0);
         for &line in &self.order {
-            total += word_counts.get(line).copied().unwrap_or(0);
+            total = total.saturating_add(word_counts.get(line).copied().unwrap_or(0));
             starts.push(total);
         }
         let at = |k: usize| starts.get(k).copied().unwrap_or(total);
@@ -251,6 +255,27 @@ impl Layout {
             .iter()
             .map(|b| at(b.range.start)..at(b.range.end))
             .collect()
+    }
+
+    /// The lines and blocks the correction step works with, with the page's
+    /// words numbered in [`Layout::order`]: one word range per entry of
+    /// `order` (the `k`th line in reading order), and one range of those
+    /// lines per block (its [`Block::range`]). `word_counts` is as for
+    /// [`Layout::word_spans`], and the running total is capped the same way.
+    #[must_use]
+    pub fn line_ranges(&self, word_counts: &[usize]) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+        let mut total = 0_usize;
+        let lines = self
+            .order
+            .iter()
+            .map(|&line| {
+                let start = total;
+                total = total.saturating_add(word_counts.get(line).copied().unwrap_or(0));
+                start..total
+            })
+            .collect();
+        let blocks = self.blocks.iter().map(|b| b.range.clone()).collect();
+        (lines, blocks)
     }
 }
 

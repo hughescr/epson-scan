@@ -1,7 +1,10 @@
 //! Word-level alignment of a model reading against a span of Vision words.
 //!
 //! A port of the prototype's `align.ts` (`alignWords`, `charDistance`,
-//! `lineChangeRatio`, `tokens`), extended with merge and split operations.
+//! `lineChangeRatio`, `tokens`), extended with merge and split operations,
+//! [`Aligner::align_lines`], which aligns against Vision lines taken in an
+//! order other than Vision's, and [`Aligner::anchor`], which finds where one
+//! block of Vision lines sits in a reading.
 //!
 //! # Cost model
 //!
@@ -43,6 +46,15 @@ fn table_cells(vision_words: usize, reading_words: usize) -> Option<usize> {
         .checked_add(1)
         .and_then(|a| reading_words.checked_add(1).and_then(|b| a.checked_mul(b)))
         .filter(|&c| c <= MAX_CELLS)
+}
+
+/// [`table_cells`], or the error for a table that is too large.
+fn cells_for(vision_words: usize, reading_words: usize) -> Result<usize, CorrectError> {
+    table_cells(vision_words, reading_words).ok_or(CorrectError::TooLarge {
+        cells: vision_words
+            .saturating_add(1)
+            .saturating_mul(reading_words.saturating_add(1)),
+    })
 }
 
 /// Whether [`Aligner::align`] accepts a Vision span of `vision_words` words
@@ -108,6 +120,22 @@ pub(super) fn ratio(num: usize, den: usize) -> f64 {
     to_f64(num) / to_f64(den)
 }
 
+/// Whether `b` is similar enough to `a` to stand for it: the character edit
+/// distance of the two, after trimming surrounding whitespace and comparing
+/// case-sensitively, divided by the length (in characters) of the longer, is
+/// at most 0.5. Symmetric. Two empty words are similar; an empty and a
+/// non-empty word are not.
+///
+/// A one-character word that changes at all is wholly different (1 / 1), so
+/// a single-character change such as `l` for `1` is never similar.
+#[must_use]
+pub fn is_similar(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim(), b.trim());
+    let longer = a.chars().count().max(b.chars().count());
+    // distance / longer <= 1 / 2, without a float.
+    char_distance(a, b) * 2 <= longer
+}
+
 /// Levenshtein over char slices with a caller-owned row buffer.
 fn char_distance_chars(a: &[char], b: &[char], row: &mut Vec<usize>) -> usize {
     row.clear();
@@ -136,13 +164,21 @@ struct Arena {
 }
 
 impl Arena {
-    fn fill<S: AsRef<str>>(&mut self, words: &[S]) {
+    fn clear(&mut self) {
         self.chars.clear();
         self.offsets.clear();
         self.offsets.push(0);
+    }
+
+    fn push(&mut self, word: &str) {
+        self.chars.extend(word.trim().chars());
+        self.offsets.push(self.chars.len());
+    }
+
+    fn fill<S: AsRef<str>>(&mut self, words: &[S]) {
+        self.clear();
         for w in words {
-            self.chars.extend(w.as_ref().trim().chars());
-            self.offsets.push(self.chars.len());
+            self.push(w.as_ref());
         }
     }
 
@@ -194,6 +230,24 @@ pub struct Aligner {
     /// Row buffer for the character-level distance.
     row: Vec<usize>,
     ops: Vec<Op>,
+    /// For [`Aligner::align_lines`] and [`Aligner::anchor`]: the line of each
+    /// Vision word loaded, so that a merge joins words of one line only.
+    /// Empty for [`Aligner::align`], whose merges may cross lines.
+    line_of: Vec<usize>,
+    /// [`Aligner::anchor`]: `true` at a word position `i` (0 to block words)
+    /// where one line of the block ends and another follows.
+    between_lines: Vec<bool>,
+    /// [`Aligner::anchor`]: each line's span in the reading.
+    spans: Vec<Option<Range<usize>>>,
+}
+
+/// Add reading words `words` to `span`, which becomes the smallest range
+/// holding both.
+fn widen(span: &mut Option<Range<usize>>, words: Range<usize>) {
+    *span = Some(match span.take() {
+        None => words,
+        Some(s) => s.start.min(words.start)..s.end.max(words.end),
+    });
 }
 
 impl Aligner {
@@ -222,14 +276,284 @@ impl Aligner {
         reading: &[B],
     ) -> Result<&[Op], CorrectError> {
         let (nv, nh) = (vision.len(), reading.len());
-        let cells = table_cells(nv, nh).ok_or(CorrectError::TooLarge {
-            cells: nv.saturating_add(1).saturating_mul(nh.saturating_add(1)),
-        })?;
+        let cells = cells_for(nv, nh)?;
         self.vision.fill(vision);
+        self.line_of.clear();
         self.reading.fill(reading);
         self.fill_table(nv, nh, cells);
         self.trace(nv, nh);
         Ok(&self.ops)
+    }
+
+    /// Align `reading` end to end against the Vision lines `lines` (ranges of
+    /// `vision`) taken as one sequence in the order given, which need not be
+    /// their order in `vision`. As [`Aligner::align`], with the same costs,
+    /// except that a merge joins words of one line only. Vision positions in
+    /// the ops count along that sequence: the first word of `lines[0]` is 0.
+    /// A line reaching past the end of `vision` counts only its words inside.
+    ///
+    /// # Errors
+    /// [`CorrectError::TooLarge`] if the cost table would exceed 16 million
+    /// cells. It is checked before anything is copied.
+    pub fn align_lines<A: AsRef<str>, B: AsRef<str>>(
+        &mut self,
+        vision: &[A],
+        lines: &[Range<usize>],
+        reading: &[B],
+    ) -> Result<&[Op], CorrectError> {
+        let line_words =
+            |l: &Range<usize>| vision.get(l.start.min(vision.len())..l.end.min(vision.len()));
+        let nv = lines.iter().fold(0_usize, |n, l| {
+            n.saturating_add(line_words(l).map_or(0, <[A]>::len))
+        });
+        let nh = reading.len();
+        let cells = cells_for(nv, nh)?;
+        self.vision.clear();
+        self.line_of.clear();
+        for (k, line) in lines.iter().enumerate() {
+            for w in line_words(line).unwrap_or(&[]) {
+                self.vision.push(w.as_ref());
+                self.line_of.push(k);
+            }
+        }
+        self.reading.fill(reading);
+        self.fill_table(nv, nh, cells);
+        self.trace(nv, nh);
+        Ok(&self.ops)
+    }
+
+    /// Whether Vision word `v` and reading word `h` of the last alignment
+    /// ([`Aligner::align`] or [`Aligner::align_lines`]; positions as in its
+    /// ops) are [`is_similar`]. Uses the aligner's buffers.
+    ///
+    /// # Panics
+    /// If `v` or `h` is not a word of the last alignment.
+    #[must_use]
+    pub fn similar(&mut self, v: usize, h: usize) -> bool {
+        let (a, b) = (self.vision.word(v), self.reading.word(h));
+        let longer = a.len().max(b.len());
+        // The distance is at least the difference in length.
+        if (longer - a.len().min(b.len())) * 2 > longer {
+            return false;
+        }
+        char_distance_chars(a, b, &mut self.row) * 2 <= longer
+    }
+
+    /// Find where one block of Vision lines sits in `reading`, which may also
+    /// hold other blocks' words, in any order around and between this
+    /// block's lines. The result is a guide to the order in which the reading
+    /// takes the lines, not an alignment to vote from.
+    ///
+    /// `lines` are ranges of `vision` (the part of a range past its end
+    /// counts as empty), the block's lines in order; their words are aligned
+    /// to the reading as one sequence with the costs of [`Aligner::align`],
+    /// except that:
+    ///
+    /// - reading words before the block's first paired word, and after its
+    ///   last, cost nothing (the block may start and end anywhere);
+    /// - between two of the block's lines, any number of reading words may be
+    ///   passed over for nothing (in a reading that goes across a table row
+    ///   by row, one column's cells are separated by the other columns');
+    /// - two different words pair only if they are [`is_similar`];
+    /// - a reading word with `claimed[h]` set (taken by an earlier block)
+    ///   cannot be paired, equal or substituted, nor be part of a merge or a
+    ///   split; a word beyond `claimed`'s end counts as unclaimed;
+    /// - a merge joins words of one line only.
+    ///
+    /// Where several ends cost the same, the leftmost wins. Every reading
+    /// word the block pairs is marked in `claimed`. Returns, for each of
+    /// `lines`, the smallest range of reading words holding every word paired
+    /// with that line (`None` if it paired none). The slice is valid until
+    /// the next call.
+    ///
+    /// # Errors
+    /// [`CorrectError::TooLarge`] if the block's words by the reading's words
+    /// exceed the 16 million cell limit. It is checked before anything is
+    /// copied.
+    pub fn anchor<A: AsRef<str>, B: AsRef<str>>(
+        &mut self,
+        vision: &[A],
+        lines: &[Range<usize>],
+        reading: &[B],
+        claimed: &mut [bool],
+    ) -> Result<&[Option<Range<usize>>], CorrectError> {
+        let line_words =
+            |l: &Range<usize>| vision.get(l.start.min(vision.len())..l.end.min(vision.len()));
+        let nv = lines.iter().fold(0_usize, |n, l| {
+            n.saturating_add(line_words(l).map_or(0, <[A]>::len))
+        });
+        let nh = reading.len();
+        let cells = cells_for(nv, nh)?;
+        self.vision.clear();
+        self.line_of.clear();
+        self.between_lines.clear();
+        self.between_lines.push(false);
+        for (k, line) in lines.iter().enumerate() {
+            for w in line_words(line).unwrap_or(&[]) {
+                self.vision.push(w.as_ref());
+                self.line_of.push(k);
+                self.between_lines.push(false);
+            }
+            if let Some(end) = self.between_lines.last_mut() {
+                *end = true;
+            }
+        }
+        // Only boundaries inside the block: the start is free anyway, and
+        // reading words after the block's end are not part of it.
+        self.between_lines[0] = false;
+        if let Some(end) = self.between_lines.last_mut() {
+            *end = false;
+        }
+        self.reading.fill(reading);
+        self.fill_anchor(nv, nh, cells, claimed);
+        let width = nh + 1;
+        let last_row = &self.cost[nv * width..(nv + 1) * width];
+        let mut end = 0;
+        for (j, &c) in last_row.iter().enumerate() {
+            if c < last_row[end] {
+                end = j;
+            }
+        }
+        self.trace_anchor(nv, nh, end, lines.len(), claimed);
+        Ok(&self.spans)
+    }
+
+    /// [`Aligner::fill_table`] for [`Aligner::anchor`].
+    fn fill_anchor(&mut self, nv: usize, nh: usize, cells: usize, claimed: &[bool]) {
+        let Self {
+            vision: va,
+            reading: ha,
+            cost,
+            back,
+            row,
+            line_of,
+            between_lines,
+            ..
+        } = self;
+        let width = nh + 1;
+        let taken = |j: usize| claimed.get(j).copied().unwrap_or(false);
+        cost.clear();
+        cost.resize(cells, 0.0);
+        back.clear();
+        back.resize(cells, DIAG);
+        // Row 0 costs nothing: the block may start anywhere in the reading.
+        back[1..width].fill(INS);
+        for i in 1..=nv {
+            cost[i * width] = to_f64(i) * GAP_COST;
+            back[i * width] = DEL;
+        }
+        for i in 1..=nv {
+            let a = va.word(i - 1);
+            let skip = if between_lines[i] { 0.0 } else { GAP_COST };
+            for j in 1..=nh {
+                let here = i * width + j;
+                let free = !taken(j - 1);
+                let b = ha.word(j - 1);
+                let mut best = f64::INFINITY;
+                let mut how = DIAG;
+                // Only words alike (equal, or similar as `is_similar` says)
+                // pair: an unlike word next to the block says nothing about
+                // where it is.
+                if free {
+                    if a == b {
+                        best = cost[here - width - 1];
+                    } else {
+                        let longest = a.len().max(b.len());
+                        let distance = char_distance_chars(a, b, row);
+                        if distance * 2 <= longest {
+                            best = cost[here - width - 1] + 1.0 + ratio(distance, longest);
+                        }
+                    }
+                }
+                let del = cost[here - width] + GAP_COST;
+                if del < best {
+                    best = del;
+                    how = DEL;
+                }
+                let ins = cost[here - 1] + skip;
+                if ins < best {
+                    best = ins;
+                    how = INS;
+                }
+                if free {
+                    // Merge: the last k Vision words, all of one line.
+                    for k in 2..=MAX_REGROUP.min(i) {
+                        if line_of[i - k] == line_of[i - 1] && va.joined(i - k, i) == b {
+                            let join = cost[here - k * width - 1] + regroup_cost(k);
+                            if join < best {
+                                best = join;
+                                how = MERGE[k];
+                            }
+                        }
+                    }
+                }
+                // Split: the last k reading words, none claimed.
+                for k in 2..=MAX_REGROUP.min(j) {
+                    if (j - k..j).all(|h| !taken(h)) && ha.joined(j - k, j) == a {
+                        let split = cost[here - width - k] + regroup_cost(k);
+                        if split < best {
+                            best = split;
+                            how = SPLIT[k];
+                        }
+                    }
+                }
+                cost[here] = best;
+                back[here] = how;
+            }
+        }
+    }
+
+    /// Walk [`Aligner::anchor`]'s back-pointers from `(nv, end)` to row 0,
+    /// claiming paired reading words and widening each line's span.
+    fn trace_anchor(
+        &mut self,
+        nv: usize,
+        nh: usize,
+        end: usize,
+        line_count: usize,
+        claimed: &mut [bool],
+    ) {
+        let Self {
+            back,
+            line_of,
+            spans,
+            ..
+        } = self;
+        let width = nh + 1;
+        spans.clear();
+        spans.resize(line_count, None);
+        let mut pair = |v: usize, words: Range<usize>| {
+            for h in words.clone() {
+                if let Some(c) = claimed.get_mut(h) {
+                    *c = true;
+                }
+            }
+            widen(&mut spans[line_of[v]], words);
+        };
+        let (mut i, mut j) = (nv, end);
+        while i > 0 {
+            match back[i * width + j] {
+                DIAG => {
+                    pair(i - 1, j - 1..j);
+                    i -= 1;
+                    j -= 1;
+                }
+                DEL => i -= 1,
+                INS => j -= 1,
+                code if code >= SPLIT[2] => {
+                    let k = regroup_words(code);
+                    pair(i - 1, j - k..j);
+                    i -= 1;
+                    j -= k;
+                }
+                code => {
+                    let k = regroup_words(code);
+                    pair(i - 1, j - 1..j);
+                    i -= k;
+                    j -= 1;
+                }
+            }
+        }
     }
 
     /// Fill the cost and back-pointer tables for `nv` by `nh` words.
@@ -240,8 +564,12 @@ impl Aligner {
             cost,
             back,
             row,
+            line_of,
             ..
         } = self;
+        // Merges may join words of different lines only when no lines were
+        // given (Vision's own order).
+        let one_line = |from: usize, to: usize| line_of.is_empty() || line_of[from] == line_of[to];
         let width = nh + 1;
         cost.clear();
         cost.resize(cells, 0.0);
@@ -279,7 +607,7 @@ impl Aligner {
                 }
                 // Merge: the last k Vision words are the reading's word.
                 for k in 2..=MAX_REGROUP.min(i) {
-                    if va.joined(i - k, i) == b {
+                    if one_line(i - k, i - 1) && va.joined(i - k, i) == b {
                         let join = cost[here - k * width - 1] + regroup_cost(k);
                         if join < best {
                             best = join;
