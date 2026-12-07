@@ -1,6 +1,6 @@
 //! `synth`: render the clean pages, generate the degraded set, score readings.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
@@ -8,8 +8,9 @@ use std::process::{Command, ExitCode};
 use serde_json::Value;
 
 use synth::docs;
+use synth::everyday::{self, Design, Pick};
 use synth::page::PageFamily;
-use synth::plan::{Family, Filter};
+use synth::plan::{Family, Filter, VariantType};
 use synth::score::{Score, TrapCounts, classify_trap, score, strip_inserted, variant_truth};
 use synth::set::{GenOptions, generate, replay};
 use synth::stage::{Kind, Severity};
@@ -23,15 +24,27 @@ USAGE
                                                      render the clean pages (stress: zsh + ImageMagick;
                                                      realistic: the built-in document generators + ImageMagick)
   synth docs     [--json]                            list the realistic documents, their pages and trap twins
-  synth generate [--clean DIR] [--out DIR] [--seed N] [--jobs N] [--family stress|realistic|all]
-                 [--pages a,b] [--stages a,b] [--severities mild,typical,harsh] [--families clean,single,mix]
+  synth generate [--set full|everyday] [--clean DIR] [--out DIR] [--seed N] [--jobs N]
+                 [--family stress|realistic|all] [--pages a,b] [--stages a,b] [--severities mild,typical,harsh]
+                 [--families clean,single,mix] [--everyday DIR]
+                                                     --set everyday renders the committed everyday subset
+                                                     (about 300 images; same ids, seeds and pixels as in the full set)
+  synth plan     [--set everyday|full] [--clean DIR] [--everyday DIR]
+                                                     list the variants of a set with the reason each is there
+  synth everyday [--update] [--everyday DIR]         summarise the everyday table and check it against the pages and
+                                                     rules; --update rewrites it after pages.tsv, stages.tsv or
+                                                     emphasis.txt changed (keeps every entry that is still valid)
   synth stages   [--json]                            stage list with parameter ranges per severity
   synth check-pages [--clean DIR]                    do the line boxes cover the ink
   synth replay MANIFEST [--clean DIR] --to FILE      rebuild a variant's image from its manifest alone
-  synth score    --set DIR --readings DIR            score DIR/<variant>.txt readings against the truth,
-                                                     leaving out the lines each manifest marks damaged
+  synth score    --set DIR --readings DIR [--subset everyday] [--everyday DIR]
+                                                     score DIR/<variant>.txt readings against the truth,
+                                                     leaving out the lines each manifest marks damaged;
+                                                     --subset everyday scores only the everyday variants
 
-Defaults: --clean out/clean, --out out (both under tools/synth), --seed 20241207, --jobs 6, --family all.
+Defaults: --clean out/clean, --out out (both under tools/synth), --seed 20241207, --jobs 6, --family all,
+--set full. With --set everyday: --out out-everyday and --clean out-everyday/clean (render them with
+`synth pages --clean out-everyday/clean`). --everyday DIR: the everyday data directory (default tools/synth/everyday).
 --family picks pages by id: the realistic documents are the ids that start with `rd_`, every other page is stress.";
 
 fn crate_dir() -> PathBuf {
@@ -155,6 +168,95 @@ fn list_docs(json: bool) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SetName {
+    Full,
+    Everyday,
+}
+
+fn parse_set(a: &mut Args, default: SetName) -> Result<SetName, String> {
+    match a.value("--set")?.as_deref() {
+        None => Ok(default),
+        Some("full") => Ok(SetName::Full),
+        Some("everyday") => Ok(SetName::Everyday),
+        Some(other) => Err(format!("--set: `{other}` is not full or everyday")),
+    }
+}
+
+/// The everyday design and its table, which must fit the current pages and rules.
+fn load_everyday(dir: &std::path::Path) -> Result<(Design, Vec<Pick>), String> {
+    let (design, picks) = Design::load(dir)?;
+    let bad = design.violations(&picks);
+    if bad.is_empty() {
+        return Ok((design, picks));
+    }
+    Err(format!(
+        "{}/table.tsv does not fit pages.tsv, stages.tsv and emphasis.txt ({} problems, first: {}); run `synth everyday --update`",
+        dir.display(),
+        bad.len(),
+        bad[0]
+    ))
+}
+
+fn variant_id(p: &Pick) -> String {
+    format!("{}__{}", p.page, p.ty.key())
+}
+
+fn plan_cmd(set: SetName, clean: &std::path::Path, dir: &std::path::Path) -> Result<(), String> {
+    println!("page\tvariant\ttype\tpage_family\twhy");
+    let page_family = |id: &str| if docs::is_realistic(id) { "realistic" } else { "stress" };
+    match set {
+        SetName::Everyday => {
+            let (design, picks) = load_everyday(dir)?;
+            for p in design.selection(&picks) {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}",
+                    p.page,
+                    variant_id(&p),
+                    p.ty.key(),
+                    page_family(&p.page),
+                    design.explain(&p, &picks)
+                );
+            }
+            for l in design.summary(&picks).lines() {
+                eprintln!("{l}");
+            }
+        }
+        SetName::Full => {
+            for page in page::list_ids(clean)? {
+                for t in std::iter::once(VariantType::Clean).chain(VariantType::non_clean()) {
+                    println!("{page}\t{page}__{}\t{}\t{}\tfull set", t.key(), t.key(), page_family(&page));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn everyday_cmd(update: bool, dir: &std::path::Path) -> Result<(), String> {
+    let (design, prev) = Design::load(dir)?;
+    let picks = if update {
+        let next = everyday::assign::update(&design, &prev)?;
+        let kept = next.iter().filter(|p| prev.contains(p)).count();
+        fs::write(dir.join("table.tsv"), everyday::format_table(design.seed, &next)).map_err(|e| e.to_string())?;
+        println!("table.tsv: {} entries, {kept} kept, {} new, {} dropped", next.len(), next.len() - kept, prev.len() - kept);
+        next
+    } else {
+        let bad = design.violations(&prev);
+        if !bad.is_empty() {
+            for b in &bad {
+                eprintln!("{b}");
+            }
+            return Err(format!("{} problems; run `synth everyday --update`", bad.len()));
+        }
+        prev
+    };
+    for l in design.summary(&picks).lines() {
+        println!("{l}");
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let mut argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.is_empty() || argv[0] == "-h" || argv[0] == "--help" {
@@ -163,7 +265,9 @@ fn run() -> Result<(), String> {
     }
     let cmd = argv.remove(0);
     let mut a = Args { rest: argv };
-    let clean = a.value("--clean")?.map_or_else(|| crate_dir().join("out/clean"), PathBuf::from);
+    let clean_arg = a.value("--clean")?.map(PathBuf::from);
+    let clean = clean_arg.clone().unwrap_or_else(|| crate_dir().join("out/clean"));
+    let everyday_dir = a.value("--everyday")?.map_or_else(|| crate_dir().join("everyday"), PathBuf::from);
     match cmd.as_str() {
         "pages" => {
             let family = parse_family(&mut a)?;
@@ -178,7 +282,10 @@ fn run() -> Result<(), String> {
             list_docs(json)
         }
         "generate" => {
-            let out_dir = a.value("--out")?.map_or_else(|| crate_dir().join("out"), PathBuf::from);
+            let set = parse_set(&mut a, SetName::Full)?;
+            let out_default = if set == SetName::Everyday { "out-everyday" } else { "out" };
+            let out_dir = a.value("--out")?.map_or_else(|| crate_dir().join(out_default), PathBuf::from);
+            let clean = clean_arg.unwrap_or_else(|| if set == SetName::Everyday { out_dir.join("clean") } else { clean });
             let seed = a.value("--seed")?.map_or(Ok(20_241_207), |s| s.parse::<u64>().map_err(|e| format!("--seed: {e}")))?;
             let jobs = a.value("--jobs")?.map_or(Ok(6), |s| s.parse::<usize>().map_err(|e| format!("--jobs: {e}")))?;
             let pages = a.list("--pages", |s| Some(s.to_string()))?;
@@ -194,7 +301,15 @@ fn run() -> Result<(), String> {
                 filter.families = v;
             }
             a.done()?;
-            let r = generate(&GenOptions { clean_dir: clean, out_dir: out_dir.clone(), seed, jobs, pages, family, filter })?;
+            let picks = match set {
+                SetName::Full => None,
+                SetName::Everyday => {
+                    let (design, picks) = load_everyday(&everyday_dir)?;
+                    Some(design.selection(&picks))
+                }
+            };
+            let r =
+                generate(&GenOptions { clean_dir: clean, out_dir: out_dir.clone(), seed, jobs, pages, family, filter, picks })?;
             println!(
                 "{} variants from {} pages, {:.1} MB, {:.1} s -> {}",
                 r.variants,
@@ -254,18 +369,37 @@ fn run() -> Result<(), String> {
             println!("{} bytes ({}) -> {to}", enc.bytes.len(), enc.format);
             Ok(())
         }
+        "plan" => {
+            let set = parse_set(&mut a, SetName::Everyday)?;
+            a.done()?;
+            plan_cmd(set, &clean, &everyday_dir)
+        }
+        "everyday" => {
+            let update = a.flag("--update");
+            a.done()?;
+            everyday_cmd(update, &everyday_dir)
+        }
         "score" => {
             let set = PathBuf::from(a.value("--set")?.ok_or("--set DIR is required")?);
             let readings = PathBuf::from(a.value("--readings")?.ok_or("--readings DIR is required")?);
+            let only: Option<BTreeSet<String>> = match a.value("--subset")?.as_deref() {
+                None | Some("full") => None,
+                Some("everyday") => {
+                    let (design, picks) = load_everyday(&everyday_dir)?;
+                    Some(design.selection(&picks).iter().map(variant_id).collect())
+                }
+                Some(other) => return Err(format!("--subset: `{other}` is not full or everyday")),
+            };
             a.done()?;
-            score_set(&set, &readings)
+            score_set(&set, &readings, only.as_ref())
         }
         other => Err(format!("unknown command `{other}`\n\n{USAGE}")),
     }
 }
 
 /// Overlapped lines are always scored; only damaged lines are left out of the truth.
-fn score_set(set: &std::path::Path, readings: &std::path::Path) -> Result<(), String> {
+/// `only`, when given, restricts the scored variants to those ids.
+fn score_set(set: &std::path::Path, readings: &std::path::Path, only: Option<&BTreeSet<String>>) -> Result<(), String> {
     let index: Value = serde_json::from_str(&fs::read_to_string(set.join("index.json")).map_err(|e| format!("index.json: {e}"))?)
         .map_err(|e| e.to_string())?;
     println!(
@@ -278,6 +412,9 @@ fn score_set(set: &std::path::Path, readings: &std::path::Path) -> Result<(), St
     let mut missing = 0usize;
     for v in index["variants"].as_array().ok_or("variants")? {
         let id = v["variant"].as_str().unwrap_or_default();
+        if only.is_some_and(|o| !o.contains(id)) {
+            continue;
+        }
         let Ok(reading) = fs::read_to_string(readings.join(format!("{id}.txt"))) else {
             missing += 1;
             continue;

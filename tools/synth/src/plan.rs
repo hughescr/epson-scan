@@ -177,40 +177,96 @@ fn build(
     VariantPlan { id, page: page.to_string(), family, label: label.to_string(), severity, bg: pick_bg(seed), seed, stages }
 }
 
-/// Every variant of the set for the given pages (ids sorted), filtered.
-pub fn plan_set(pages: &[String], master: u64, filter: &Filter) -> Vec<VariantPlan> {
-    let mut out = Vec::new();
-    for page in pages {
-        if filter.families.contains(&Family::Clean) {
-            out.push(build(page, format!("{page}__clean"), Family::Clean, "clean", None, master, &[]));
-        }
-        if filter.families.contains(&Family::Single) {
-            for &k in Kind::ALL.iter().filter(|k| filter.stages.contains(k)) {
-                for &s in Severity::ALL.iter().filter(|s| filter.severities.contains(s)) {
-                    out.push(build(
-                        page,
-                        format!("{page}__{}-{}", k.name(), s.name()),
-                        Family::Single,
-                        k.name(),
-                        Some(s),
-                        master,
-                        &[(k, s)],
-                    ));
-                }
-            }
-        }
-        if filter.families.contains(&Family::Mix) {
-            for (n, (name, picks)) in RECIPES.iter().enumerate() {
-                out.push(build(page, format!("{page}__mix{}-{name}", n + 1), Family::Mix, name, None, master, picks));
-            }
-            for r in 0..RANDOM_MIXES {
-                let id = format!("{page}__mix{}-random{}", RECIPES.len() + r + 1, r + 1);
-                let mut rng = Rng::new(derive(derive(master, &id), "recipe"));
-                out.push(build(page, id, Family::Mix, "random", None, master, &random_recipe(&mut rng)));
-            }
+/// What kind of variant a page gets, independent of the page: the part of a variant id after `<page>__`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum VariantType {
+    Clean,
+    /// One stage at one severity.
+    Single(Kind, Severity),
+    /// Mix number `n` (0-based): the named recipes first, then the seeded random ones.
+    Mix(usize),
+}
+
+impl VariantType {
+    pub fn family(self) -> Family {
+        match self {
+            VariantType::Clean => Family::Clean,
+            VariantType::Single(..) => Family::Single,
+            VariantType::Mix(_) => Family::Mix,
         }
     }
-    out
+
+    /// Stage name for a single-defect variant, recipe name for a mix (`random` for the random ones).
+    pub fn label(self) -> &'static str {
+        match self {
+            VariantType::Clean => "clean",
+            VariantType::Single(k, _) => k.name(),
+            VariantType::Mix(n) => RECIPES.get(n).map_or("random", |r| r.0),
+        }
+    }
+
+    pub fn severity(self) -> Option<Severity> {
+        match self {
+            VariantType::Single(_, s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// The id suffix: `clean`, `<stage>-<severity>`, `mix<N>-<recipe>` or `mix<N>-random<R>`.
+    pub fn key(self) -> String {
+        match self {
+            VariantType::Clean => "clean".to_string(),
+            VariantType::Single(k, s) => format!("{}-{}", k.name(), s.name()),
+            VariantType::Mix(n) if n < RECIPES.len() => format!("mix{}-{}", n + 1, RECIPES[n].0),
+            VariantType::Mix(n) => format!("mix{}-random{}", n + 1, n + 1 - RECIPES.len()),
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<VariantType> {
+        if key == "clean" {
+            return Some(VariantType::Clean);
+        }
+        Self::non_clean().into_iter().find(|t| t.key() == key)
+    }
+
+    /// Every variant type except `clean`, in the order of a page's variants: 36 stages x 3 severities, then the mixes.
+    pub fn non_clean() -> Vec<VariantType> {
+        let singles = Kind::ALL.iter().flat_map(|&k| Severity::ALL.map(|s| VariantType::Single(k, s)));
+        singles.chain((0..RECIPES.len() + RANDOM_MIXES).map(VariantType::Mix)).collect()
+    }
+}
+
+impl Filter {
+    pub fn admits(&self, t: VariantType) -> bool {
+        self.families.contains(&t.family())
+            && match t {
+                VariantType::Single(k, s) => self.stages.contains(&k) && self.severities.contains(&s),
+                _ => true,
+            }
+    }
+}
+
+/// The plan of one variant: pure in (page, type, master seed), so the same variant has the same id, seed
+/// and pixels whichever set it is generated for.
+pub fn plan_variant(page: &str, t: VariantType, master: u64) -> VariantPlan {
+    let id = format!("{page}__{}", t.key());
+    match t {
+        VariantType::Clean => build(page, id, Family::Clean, "clean", None, master, &[]),
+        VariantType::Single(k, s) => build(page, id, Family::Single, k.name(), Some(s), master, &[(k, s)]),
+        VariantType::Mix(n) if n < RECIPES.len() => build(page, id, Family::Mix, RECIPES[n].0, None, master, RECIPES[n].1),
+        VariantType::Mix(_) => {
+            let mut rng = Rng::new(derive(derive(master, &id), "recipe"));
+            let picks = random_recipe(&mut rng);
+            build(page, id, Family::Mix, "random", None, master, &picks)
+        }
+    }
+}
+
+/// Every variant of the set for the given pages (ids sorted), filtered.
+pub fn plan_set(pages: &[String], master: u64, filter: &Filter) -> Vec<VariantPlan> {
+    let types: Vec<VariantType> =
+        std::iter::once(VariantType::Clean).chain(VariantType::non_clean()).filter(|&t| filter.admits(t)).collect();
+    pages.iter().flat_map(|page| types.iter().map(move |&t| plan_variant(page, t, master))).collect()
 }
 
 /// Five to seven distinct stages, mostly mild, never both bleed and erosion, at most one file-format stage of each kind.

@@ -1,0 +1,24 @@
+# Which page tags a variant type needs, wants or avoids (see pages.tsv for the tags).
+#   needs   every page carrying the type has one of these tags (the stage is meaningless elsewhere)
+#   wants   at least one of the type's pages has one of these tags (the stage is invisible on large clean type)
+#   avoids  no page carrying the type has any of these tags
+# The key is a stage name (all three severities) or mix:<recipe> (mix:random covers both random mixes).
+# Stages and mixes not listed impose nothing.
+#
+# key	needs	wants	avoids
+resample_dpi	-	small_print	-
+jpeg_quality	-	small_print	-
+defocus	-	small_print	-
+broken_strokes	-	small_print	-
+colour_mode	-	small_print	-
+ink_bleed	-	small_print	-
+motion_blur	-	small_print	-
+salt_pepper	-	small_print	-
+thermal_fade	receipt	-	-
+dot_matrix	listing	-	-
+punch_holes	-	-	receipt
+staples	-	-	receipt
+mix:thermal_receipt	receipt	-	-
+mix:dot_matrix_listing	listing	-	-
+mix:stapled_bundle	-	-	receipt
+mix:annotated	-	-	receipt

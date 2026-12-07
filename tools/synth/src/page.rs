@@ -129,14 +129,20 @@ pub fn load_page(dir: &Path, id: &str) -> Result<Page, String> {
     Ok(Page { id: id.to_string(), w, h, rgb, truth, boxes })
 }
 
-/// Every page of a clean directory (`*.boxes.tsv` marks a page), sorted by id.
-pub fn load_all(dir: &Path) -> Result<BTreeMap<String, Arc<Page>>, String> {
+/// The ids of the pages of a clean directory (`*.boxes.tsv` marks a page), sorted.
+pub fn list_ids(dir: &Path) -> Result<Vec<String>, String> {
     let mut ids: Vec<String> = fs::read_dir(dir)
         .map_err(|e| format!("{}: {e}", dir.display()))?
         .filter_map(|e| e.ok()?.file_name().into_string().ok())
         .filter_map(|n| n.strip_suffix(".boxes.tsv").map(str::to_string))
         .collect();
     ids.sort();
+    Ok(ids)
+}
+
+/// Every page of a clean directory, sorted by id.
+pub fn load_all(dir: &Path) -> Result<BTreeMap<String, Arc<Page>>, String> {
+    let ids = list_ids(dir)?;
     if ids.is_empty() {
         return Err(format!("{}: no pages (run `synth pages` first)", dir.display()));
     }

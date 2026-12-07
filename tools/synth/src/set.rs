@@ -11,9 +11,10 @@ use std::time::Instant;
 use serde_json::{Value, json};
 
 use crate::apply::{Rendered, render};
+use crate::everyday::Pick;
 use crate::output::{Encoded, encode};
 use crate::page::{self, Page, PageFamily};
-use crate::plan::{Filter, VariantPlan, plan_set};
+use crate::plan::{Filter, VariantPlan, plan_set, plan_variant};
 use crate::stage::StageSpec;
 use crate::trap::Trap;
 
@@ -26,6 +27,9 @@ pub struct GenOptions {
     /// Which clean pages to use when `pages` is not given.
     pub family: PageFamily,
     pub filter: Filter,
+    /// A selection of the full set (the everyday subset) instead of every variant of `pages`: each entry is
+    /// planned exactly as in the full set. `pages`, `family` and `filter` then narrow the selection.
+    pub picks: Option<Vec<Pick>>,
 }
 
 pub struct GenReport {
@@ -111,8 +115,8 @@ fn write_variant(
 pub fn generate(opts: &GenOptions) -> Result<GenReport, String> {
     let t0 = Instant::now();
     let all = page::load_all(&opts.clean_dir)?;
-    let ids: Vec<String> = match &opts.pages {
-        Some(p) => {
+    let ids: Vec<String> = match (&opts.pages, &opts.picks) {
+        (Some(p), _) => {
             for id in p {
                 if !all.contains_key(id) {
                     return Err(format!("no clean page `{id}` in {}", opts.clean_dir.display()));
@@ -120,12 +124,29 @@ pub fn generate(opts: &GenOptions) -> Result<GenReport, String> {
             }
             p.clone()
         }
-        None => all.keys().filter(|id| opts.family.contains(id)).cloned().collect(),
+        (None, Some(picks)) => {
+            let wanted: std::collections::BTreeSet<&String> = picks.iter().map(|p| &p.page).collect();
+            if let Some(missing) = wanted.iter().find(|id| !all.contains_key(**id)) {
+                return Err(format!(
+                    "no clean page `{missing}` in {} (run `synth pages --clean` there)",
+                    opts.clean_dir.display()
+                ));
+            }
+            wanted.into_iter().filter(|id| opts.family.contains(id)).cloned().collect()
+        }
+        (None, None) => all.keys().filter(|id| opts.family.contains(id)).cloned().collect(),
     };
     if ids.is_empty() {
         return Err(format!("no clean pages of the requested family in {}", opts.clean_dir.display()));
     }
-    let plans = plan_set(&ids, opts.seed, &opts.filter);
+    let plans = match &opts.picks {
+        Some(picks) => picks
+            .iter()
+            .filter(|p| ids.contains(&p.page) && opts.filter.admits(p.ty))
+            .map(|p| plan_variant(&p.page, p.ty, opts.seed))
+            .collect(),
+        None => plan_set(&ids, opts.seed, &opts.filter),
+    };
     let (stress, realistic) = (same_family(&all, ""), same_family(&all, crate::docs::PREFIX));
     let mut traps = BTreeMap::new();
     for id in ids.iter().filter(|id| crate::docs::is_realistic(id)) {
@@ -159,7 +180,8 @@ pub fn generate(opts: &GenOptions) -> Result<GenReport, String> {
         index.push(v);
         bytes += b;
     }
-    let doc = json!({ "tool": "synth", "master_seed": opts.seed.to_string(), "pages": ids, "variants": index });
+    let set = if opts.picks.is_some() { "everyday" } else { "full" };
+    let doc = json!({ "tool": "synth", "set": set, "master_seed": opts.seed.to_string(), "pages": ids, "variants": index });
     fs::write(opts.out_dir.join("index.json"), serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
     Ok(GenReport { variants: plans.len(), pages: ids.len(), bytes, seconds: t0.elapsed().as_secs_f64() })

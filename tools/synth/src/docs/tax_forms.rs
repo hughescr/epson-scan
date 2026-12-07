@@ -71,7 +71,7 @@ pub fn w2(twin: bool) -> Vec<PageSpec> {
     ];
     if twin {
         c.trap(
-            "check_digit",
+            "tax_rate",
             "Box 6 Medicare tax withheld",
             &shown6,
             &m(box6),

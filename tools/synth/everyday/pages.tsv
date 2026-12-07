@@ -1,0 +1,78 @@
+# Every clean page of the set: page <TAB> document <TAB> suitability tags (comma separated, - for none).
+# A new page needs a row here (tests/everyday.rs checks this against the page generators), then
+# `synth everyday --update` extends table.tsv.
+#
+# Pages of one document never carry the same variant type; a trap twin shares its base page's document.
+# Tags (stages.tsv says which variant types need or want them):
+#   small_print  small type or dense digits: where resolution, blur, compression and stroke loss show first
+#   listing      statement, ledger or table layout: where line-printer and column effects are meaningful
+#   receipt      thermal receipt
+#
+# stress family (each page is its own document)
+blank_footer	blank_footer	-
+dense_table	dense_table	small_print,listing
+fine_5pt	fine_5pt	small_print
+grey_text	grey_text	-
+invoice_small	invoice_small	small_print,listing
+ledger_digits	ledger_digits	small_print,listing
+margin_stamp	margin_stamp	-
+mixed_columns	mixed_columns	listing
+page_codes	page_codes	-
+page_dense	page_dense	small_print
+page_ids	page_ids	-
+page_letter	page_letter	-
+page_small	page_small	small_print
+page_table	page_table	small_print,listing
+paragraph_gaps	paragraph_gaps	-
+receipt_narrow	receipt_narrow	small_print,receipt
+skew_neg	skew_neg	-
+skew_pos	skew_pos	-
+tiny_fields	tiny_fields	small_print
+# realistic family
+rd_1098	1098	small_print
+rd_1099div	1099div	small_print
+rd_1099int	1099int	small_print
+rd_1099int_trap	1099int	small_print
+rd_1099nec	1099nec	small_print
+rd_5071c	5071c	-
+rd_5071c_trap	5071c	-
+rd_bank_p1	bank	small_print,listing
+rd_bank_p2	bank	small_print,listing
+rd_bank_trap_p2	bank	small_print,listing
+rd_card_p1	card	listing
+rd_card_p2	card	small_print,listing
+rd_cp14_p1	cp14	-
+rd_cp14_p2	cp14	-
+rd_cp2000_p1	cp2000	-
+rd_cp2000_p2	cp2000	-
+rd_cp2000_p3	cp2000	-
+rd_cp2000_trap_p1	cp2000	-
+rd_eob	eob	small_print,listing
+rd_eob_trap	eob	small_print,listing
+rd_grocery	grocery	small_print,receipt
+rd_grocery_trap	grocery	small_print,receipt
+rd_hardware	hardware	small_print,receipt
+rd_hardware_trap	hardware	small_print,receipt
+rd_hoa	hoa	-
+rd_invoice	invoice	listing
+rd_invoice_trap	invoice	listing
+rd_k1	k1	small_print
+rd_lease	lease	-
+rd_medbill	medbill	small_print,listing
+rd_noa_p1	noa	-
+rd_noa_p2	noa	-
+rd_paystub	paystub	small_print,listing
+rd_paystub_trap	paystub	small_print,listing
+rd_pharmacy	pharmacy	small_print,receipt
+rd_pharmacy_trap	pharmacy	small_print,receipt
+rd_phone_p1	phone	small_print,listing
+rd_phone_p2	phone	small_print,listing
+rd_po	po	listing
+rd_proptax_p1	proptax	small_print,listing
+rd_proptax_p2	proptax	small_print,listing
+rd_restaurant	restaurant	small_print,receipt
+rd_utility_p1	utility	small_print,listing
+rd_utility_p2	utility	small_print,listing
+rd_vehreg	vehreg	small_print
+rd_w2	w2	small_print
+rd_w2_trap	w2	small_print

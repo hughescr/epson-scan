@@ -1,0 +1,5 @@
+# Stages to run harsh-only in the everyday subset, one stage name per line (see `synth stages`).
+# For a stage listed here the mild and typical variants leave the subset and the harsh variant goes on
+# six pages of six different documents instead of two, so the subset keeps its size. Fill this in from
+# measurement results (stages whose mild and typical severities never change a reading), then run
+# `synth everyday --update`. None listed: every stage keeps all three severities.
