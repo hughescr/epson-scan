@@ -24,11 +24,29 @@ path = "src/main.rs"
 lopdf = { version = "0.48", default-features = false }
 # Whole-file digest, to group exact duplicates across synced folders.
 sha2 = "0.11"
-# Per-page detail file.
+# Per-page detail file, the triage cache and the gallery's selection file.
 serde_json = "1"
+# Apple Vision text recognition (`scand::vision`) for `corpus triage`.
+# Everything runs on this Mac.
+scand = { path = "../.." }
+# PDF page rendering (CGPDFDocument into a bitmap context), JPEG and PNG
+# encoding, and the decode of an embedded JPEG, JPEG 2000 or CCITT page image
+# at its own pixels (ImageIO), in `src/cg.rs`, the one file allowed `unsafe`.
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFData", "CFURL", "CFString", "CFDictionary", "CFNumber", "CFCGTypes"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGPDFDocument", "CGPDFPage", "CGContext", "CGBitmapContext", "CGColorSpace", "CGImage", "CGDataProvider", "CGAffineTransform"] }
+objc2-image-io = { version = "0.3.2", default-features = false, features = ["std", "CGImageDestination", "CGImageSource", "objc2-core-graphics"] }
+# The triage cache, the sample and the selection file are typed records.
+serde = { version = "1", features = ["derive"] }
+# PNG encoding of an embedded image's raw samples (Flate, LZW or uncompressed)
+# at its native resolution.
+png = "0.18"
+
+[dev-dependencies]
+# Deflate for the raw page images of the synthetic scan PDFs in the tests.
+flate2 = "1"
 
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }

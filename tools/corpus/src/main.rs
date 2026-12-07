@@ -1,6 +1,8 @@
 //! `corpus --out DIR [--home DIR] [--exclude DIR]... [--threads N] [--limit N]
 //!         [--materialize [--fetch-concurrency N] [--fetch-timeout SECS] [--fetch-timeout-per-mib SECS]
 //!          [--max-downloads N] [--materialize-only]]`
+//!
+//! `corpus triage|sample|gallery|apply-selection ...`: the curation steps (see `corpus::curate`).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -89,6 +91,12 @@ fn gib(bytes: u64) -> f64 {
 }
 
 fn main() -> ExitCode {
+    let mut argv = std::env::args().skip(1);
+    if let Some(cmd) = argv.next()
+        && corpus::curate::COMMANDS.contains(&cmd.as_str())
+    {
+        return corpus::curate::main(&cmd, &argv.collect::<Vec<_>>());
+    }
     let args = match parse() {
         Ok(a) => a,
         Err(e) => {

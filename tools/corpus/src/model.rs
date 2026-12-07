@@ -55,6 +55,8 @@ pub struct ImageFact {
     /// `DCT`, `JPX`, `CCITT`, `JBIG2`, `Flate`, `LZW`, `RunLength`, `raw`.
     pub filter: &'static str,
     pub is_mask: bool,
+    /// The image's object, when it is an indirect object (for extracting it at its own pixels).
+    pub obj: Option<(u32, u16)>,
 }
 
 impl ImageFact {
@@ -395,6 +397,7 @@ mod tests {
             colour: "gray",
             filter: "DCT",
             is_mask: false,
+            obj: None,
         }
     }
 

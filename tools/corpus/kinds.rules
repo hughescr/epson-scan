@@ -1,0 +1,122 @@
+# Document kind rules for `corpus sample` (and `corpus gallery`, which shows the result).
+#
+# Tune this file and rerun `corpus sample --rules kinds.rules`; triage need not run again. The copy
+# built into the program is this file as it was when the program was compiled.
+#
+# One rule per line:   KIND  WEIGHT  SCOPE  TERMS
+#   KIND    a document kind; kinds are reported in the order they first appear here.
+#   WEIGHT  added to the kind's score per matching term (negative weights subtract).
+#   SCOPE   where the terms are looked for:
+#             title  large-type lines of the first two text pages, and the first five lines of page one
+#             first  all text of the first three non-blank pages triage read
+#             all    all text triage read
+#             stat   TERMS is a condition on whole-document statistics (below)
+#   TERMS   for text scopes, phrases separated by `|`, matched case-blind on word edges ("trust"
+#           does not match "trustee"); a phrase may hold punctuation ("by:", "1099-int").
+#           At most `cap` distinct phrases of one rule count (so a long list does not swamp).
+#           For `stat`, conditions joined by `&`: NAME OP NUMBER with OP one of >= <= > < =.
+#           NAME: pages scan_pages triaged words_per_page digit_share currency_per_page
+#           percents_per_page dates_per_page rules_per_page table_pages sig_pages stray_ink
+#           blank_share cover phone
+#
+# Settings:
+#   cap N         phrases counted per rule (default 3)
+#   min_score N   a best score under N makes the document `unknown`
+#   low_margin N  a lead over the second kind of less than N marks the kind low-confidence
+
+cap 3
+min_score 6
+low_margin 4
+
+trust                  8  title  revocable trust | living trust | family trust | irrevocable trust | trust agreement | declaration of trust | trust instrument | restatement of trust | amendment to trust | trust amendment | restated trust | certification of trust | certificate of trust | survivor's trust | bypass trust | qualified personal residence trust
+trust                  4  first  trustee | trustees | settlor | settlors | trustor | trustors | successor trustee | trust estate | trust property | the trust | co-trustee
+trust                  1  all    per stirpes | beneficiaries | trust estate | sub-trust
+trust                 -4  first  beginning balance | ending balance | account summary | statement period | portfolio summary
+
+will_estate            8  title  last will and testament | will and testament | codicil | power of attorney | durable power of attorney | advance health care directive | health care directive | living will | letters testamentary | pour-over will | pour over will | estate plan | memorandum of personal property
+will_estate            4  first  testator | testatrix | executor | executrix | personal representative | probate | decedent | estate of | attorney-in-fact | attorney in fact | my agent | my children | guardian
+will_estate            1  all    bequeath | i give | residue of my estate | heirs
+
+contract_agreement     6  title  agreement | contract | lease | rental agreement | addendum | amendment | memorandum of understanding | terms and conditions | engagement letter | non-disclosure | promissory note | loan agreement | employment agreement | consulting agreement | services agreement | settlement agreement | release | letter of intent
+contract_agreement     3  first  this agreement | the parties | hereinafter | whereas | in consideration of | governing law | effective date | entered into | hereby agree | the term | termination | landlord | tenant | lessor | lessee | borrower | lender
+contract_agreement     1  all    indemnify | indemnification | severability | entire agreement | counterparts | notices | assignment
+
+corporate_deal         8  title  stock purchase agreement | share purchase agreement | agreement and plan of merger | plan of merger | merger agreement | stock issuance | subscription agreement | capitalization table | cap table | written consent | unanimous written consent | action by written consent | stockholders agreement | shareholders agreement | stock option | option grant | notice of stock option grant | stock option agreement | restricted stock | convertible note | simple agreement for future equity | preferred stock | series a | series b | certificate of incorporation | bylaws | stock certificate | operating agreement | membership interest | warrant to purchase | investors' rights agreement | voting agreement | board resolution | minutes of the meeting
+corporate_deal         4  first  common stock | preferred stock | stockholder | stockholders | shareholder | shareholders | the company | the purchaser | board of directors | resolved | vesting | exercise price | fully diluted | capitalization | the closing | per share | shares of | option holder | optionee | the corporation
+corporate_deal         2  all    cap table | capitalization | fully diluted | pro rata | option pool | liquidation preference | conversion price | as-converted
+corporate_deal         2  stat   table_pages >= 1 & percents_per_page >= 1
+
+deed_real_estate       8  title  grant deed | quitclaim deed | quit claim deed | warranty deed | deed of trust | trust deed | deed | mortgage | title insurance | escrow instructions | closing disclosure | settlement statement | hud-1 | reconveyance | preliminary title report | residential purchase agreement | purchase contract | loan estimate | appraisal | homeowners association | covenants, conditions and restrictions
+deed_real_estate       4  first  grantor | grantee | parcel | apn | assessor's parcel | legal description | recording requested by | when recorded mail to | county recorder | escrow no | escrow number | real property | the premises | loan amount | property address | trustor | beneficiary | lot | tract
+deed_real_estate       1  all    documentary transfer tax | recorder | escrow | title company
+
+court_legal            8  title  superior court | district court | supreme court | court of appeal | bankruptcy court | in the matter of | summons | subpoena | judgment | notice of hearing | petition for | complaint for | stipulation | proof of service | case no | case number | small claims
+court_legal            4  first  plaintiff | defendant | petitioner | respondent | attorney for | the court | hon. | judge | hearing | department | docket | clerk of the court | filed | under penalty of perjury
+court_legal            1  all    court | counsel | order
+
+tax_form               8  title  form 1040 | 1040 | form w-2 | w-2 | 1099 | 1099-int | 1099-div | 1099-b | 1099-misc | 1099-nec | 1099-r | 1098 | 1098-t | schedule k-1 | k-1 | form 1065 | form 1120 | form 1041 | form 8949 | schedule a | schedule b | schedule c | schedule d | schedule e | wage and tax statement | form 540 | form w-9 | w-9 | form w-4 | form 709 | form 706 | form 990 | form 5498 | form 3922 | form 3921 | form 8879 | t4 | t5 | t4a
+tax_form               4  first  department of the treasury | internal revenue service | omb no | tax year | employer identification number | recipient's | payer's | federal income tax withheld | social security wages | adjusted gross income | for calendar year | copy b | for recipient | taxable income
+tax_form               1  stat   currency_per_page >= 5
+tax_form              -4  first  notice date | why you're getting this notice | why you are receiving this notice | response due | we changed your | amount you owe | notice of
+
+tax_notice_letter      8  title  notice of assessment | cp2000 | cp14 | cp 2000 | cp 14 | letter 5071c | 5071c | notice of deficiency | we changed your return | property tax bill | secured property tax | tax bill | notice of proposed assessment | proposed changes to your | we're proposing changes | we are proposing changes | balance due notice | notice of reassessment | notice cp
+tax_notice_letter      5  first  internal revenue service | franchise tax board | department of revenue | department of taxation | canada revenue agency | tax collector | assessor | notice date | amount you owe | you owe | pay by | your tax return | taxpayer identification number | tax period | notice number | response due | why you're getting this notice
+tax_notice_letter      2  first  dear | sincerely | if you have questions | call us
+
+bank_statement         6  title  account statement | bank statement | checking | savings | statement of account | checking account | savings account | money market
+bank_statement         6  first  beginning balance | ending balance | opening balance | closing balance | deposits and additions | deposits and other credits | withdrawals | checks paid | daily balance | statement period | account summary | interest earned | atm | debit card | overdraft | routing number | electronic withdrawals
+bank_statement         2  first  bank | credit union | n.a. | member fdic | fdic
+bank_statement         2  stat   currency_per_page >= 8
+bank_statement        -4  first  minimum payment due | credit limit | available credit | cash advance | purchase apr | card ending in
+
+brokerage_statement    6  title  brokerage | investment report | portfolio | investment account | retirement account | ira | 401(k) | account statement
+brokerage_statement    6  first  portfolio summary | holdings | market value | cost basis | unrealized gain | unrealized gain/loss | realized gain | securities | price per share | asset allocation | account value | member sipc | sipc | positions | mutual funds | equities | fixed income | estimated annual income | change in value | dividends | quantity
+brokerage_statement    2  first  fidelity | schwab | vanguard | merrill | e*trade | etrade | td ameritrade | morgan stanley | ubs | edward jones | pershing | wealthfront | betterment | robinhood
+brokerage_statement    2  stat   currency_per_page >= 8 & table_pages >= 1
+
+card_statement         6  title  credit card | rewards card | card statement | card account | visa signature | platinum card | cash rewards
+card_statement         8  first  credit card | card ending | card ending in | minimum payment | minimum payment due | payment due date | new balance | credit limit | available credit | cash advance | annual percentage rate | late payment warning | previous balance | credit line | interest charge
+card_statement         2  first  visa | mastercard | american express | discover | rewards | purchases
+
+utility_or_phone_bill  7  first  kwh | therms | meter | meter reading | usage | electric | electricity | gas service | water service | sewer | wireless | data usage | talk & text | minutes | internet | cable | service address | service period | billing period | your plan | line | devices
+utility_or_phone_bill  2  first  amount due | due date | current charges | previous balance | account number | autopay
+utility_or_phone_bill  2  stat   pages <= 6
+
+insurance              7  title  insurance | policy | declarations | declarations page | explanation of benefits | certificate of insurance | proof of insurance | insurance card | insurance identification card | renewal notice | coverage summary | summary of benefits
+insurance              4  first  policy number | policy no | policyholder | insured | named insured | premium | deductible | coverage | coverages | claim number | underwriter | policy period | liability | collision | comprehensive | carrier | member id | group number | this is not a bill
+insurance             -2  first  patient name | diagnosis
+
+medical                7  title  patient | medical record | lab results | laboratory report | prescription | discharge | visit summary | after visit summary | immunization | vaccination record | radiology | pathology | itemized statement | patient statement
+medical                4  first  patient | diagnosis | physician | provider | clinic | hospital | medical center | date of service | dates of service | procedure | cpt | icd | date of birth | mrn | pharmacy | dosage | refills | allergies | blood pressure | copay | rx
+medical                1  all    mg | tablet | specimen
+
+receipt                6  first  receipt | subtotal | sub total | total | change due | cash | card # | thank you for shopping | thank you for your purchase | items | cashier | register | tip | gratuity | server | auth code | approval code | sales tax | store #
+receipt                3  stat   pages <= 2 & words_per_page < 300
+receipt                1  stat   phone >= 1
+
+invoice                7  title  invoice | tax invoice | proforma invoice | purchase order | quote | quotation | estimate | work order | statement of charges
+invoice                5  first  invoice number | invoice no | invoice # | invoice date | bill to | ship to | remit to | terms | net 30 | po number | p.o. number | unit price | balance due | qty | description | amount
+invoice                1  stat   table_pages >= 1
+
+payroll                8  title  pay stub | paystub | earnings statement | pay statement | payroll | direct deposit advice | statement of earnings | payslip
+payroll                5  first  gross pay | net pay | ytd | year to date | earnings | deductions | federal withholding | fica | social security | medicare | pay period | pay date | hours | overtime | 401(k) | employee id | employee number
+payroll               -6  title  wage and tax statement
+
+government_id_or_certificate  8  title  passport | driver license | driver's license | birth certificate | certificate of birth | certificate of live birth | marriage certificate | certificate of marriage | marriage license | death certificate | certificate of death | social security card | identification card | permanent resident | naturalization | certificate of citizenship | vehicle registration | certificate of title | registration card | voter registration | diploma | certificate of completion
+government_id_or_certificate  4  first  department of motor vehicles | dmv | date of birth | place of birth | expires | issued | sex | eyes | hair | registrar | vital records | county clerk | license number | vin | plate | state of | united states of america
+government_id_or_certificate  2  stat   pages <= 2 & words_per_page < 200
+
+letter_correspondence  5  first  dear | sincerely | yours truly | very truly yours | best regards | kind regards | regards | cordially | respectfully | enclosure | enclosures | cc: | re: | thank you for your letter | we are writing
+letter_correspondence  2  stat   pages <= 4
+letter_correspondence -2  stat   table_pages >= 1
+
+mail_envelope_or_flyer 6  first  presorted | first-class mail | first class mail | u.s. postage | us postage | postage paid | permit no | return service requested | change service requested | address service requested | current resident | or current resident | prsrt std | ecrwss | limited time | call now | act now | special offer | % off | free estimate | grand opening
+mail_envelope_or_flyer 2  stat   pages <= 2 & words_per_page < 150
+
+handwritten_note       8  stat   stray_ink >= 0.08 & words_per_page < 80
+handwritten_note       4  stat   stray_ink >= 0.04 & words_per_page < 150
+handwritten_note       2  first  to do | notes | memo | reminder | shopping list
+
+form_other             4  first  please print | please complete | please type or print | check one | check all that apply | applicant | signature of applicant | for office use only | office use only | application | if yes | if no | yes no | mm/dd/yyyy | print name | date signed
+form_other             2  stat   rules_per_page >= 12
+form_other             1  stat   sig_pages >= 1 & pages <= 6

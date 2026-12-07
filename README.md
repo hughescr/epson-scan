@@ -1120,9 +1120,11 @@ folder from their structure alone and writes candidate lists for a private OCR
 test corpus: real scans (page size, image dpi, colour or bilevel, codec, whether
 an earlier OCR layer exists) and software-made documents (count features and a
 `likely_paperwork` score that separates statements, bills and letters from
-books, papers and slide decks). It reads PDFs with `lopdf` and never extracts or
-stores document text: the outputs hold paths, sizes, dates, numbers, class
-names, producer strings and one yes/no per keyword group.
+books, papers and slide decks). The survey reads PDFs with `lopdf` and never
+extracts or stores document text: its lists hold paths, sizes, dates, numbers,
+class names, producer strings and one yes/no per keyword group. (The curation
+commands further down do keep Vision's text of the pages they read, in the
+private output folder only.)
 
 ```sh
 cd tools/corpus
@@ -1165,9 +1167,73 @@ alone, at the end; those that still fail stay in `not_downloaded.tsv` as well.
 Progress goes to stderr as counts and bytes. A second run only fetches what is
 still a placeholder. `--max-downloads N` fetches only the N smallest
 placeholders, and `--materialize-only` downloads and exits without analysing or
-writing lists, to try the download on a few files first. Run `cargo test`,
-`cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` inside
-`tools/corpus` to check the crate.
+writing lists, to try the download on a few files first.
+
+Four more commands turn the lists into a reviewed sample of real scanned pages.
+They run on the survey folder, read the user's files read-only, use only Apple
+Vision on this Mac, and write everything under that (git-ignored) folder:
+
+```sh
+./target/release/corpus triage --dir ../../private/corpus      # Vision; needs read access to $HOME
+./target/release/corpus sample --dir ../../private/corpus [--rules kinds.rules] [--target-pages 400] [--seed 1]
+./target/release/corpus gallery --dir ../../private/corpus     # open private/corpus/gallery/index.html
+./target/release/corpus apply-selection --dir ../../private/corpus ../../private/corpus/selection.json
+```
+
+`triage` takes one copy of each scan document in `scans.tsv` (files in
+development checkouts are left out unless `--include-repos`), renders its scan
+pages at 150 dpi with CoreGraphics (all of them up to 40; past that the first 6,
+the last 6 and every k-th page between, at most 40 in all), reads them with
+Vision on up to 6 threads, and keeps each page's lines, word boxes, dark-pixel
+share, a coarse ink grid and its horizontal rules in `triage/cache/`, one JSON
+file per document keyed by the file's SHA-256. A second run reads only pages
+the cache lacks. `triage/index.tsv` maps paths to hashes and status;
+`triage/summary.txt` counts pages and failures. `sample` computes per-page
+features from the cache (word and line counts, digit share, amounts,
+percentages, dates, numbers aligned in columns, title-size type, text coverage,
+blank pages, signature cues: signing phrases, short rules and ink with no text
+near it, text angle), gives pages the roles `cover`, `first_text`, `signature`,
+`numbers`, `toc`, `blank` or `other`, and gives each document a kind (trust,
+will or estate, contract, corporate deal, deed, court paper, tax form, tax
+notice, bank, brokerage or card statement, bill, insurance, medical, receipt,
+invoice, payroll, ID or certificate, letter, mail or flyer, handwritten note,
+other form, or `unknown`) from the weighted keyword groups and statistics
+conditions in `tools/corpus/kinds.rules`, a data file built into the program
+that `--rules` replaces. It then proposes documents stratified by kind and
+capture source (phone, scanner, Mac or other; dpi group; colour mode): every
+kind first gets 3 documents where it has them, then kinds take turns adding
+one from a source they have fewer than `--per-stratum` (default 3) of, each
+choice preferring a new source, folder group, year and a confident kind, until
+`--target-pages` (default 400) is reached; near-duplicates (first-page
+shingles over 0.8 alike within a kind, such as monthly statements of one
+account) give at most 2 documents. A document with at most 6 scan pages is
+proposed whole; a longer one by its cover, first body page, up to 3 signature
+pages, its top numbers pages (3, or 6 for corporate deals, brokerage
+statements and tax forms) and one ordinary page. The choice is deterministic
+for a `--seed`. It writes `documents.tsv`, `sample.tsv`, `sample_summary.txt`
+(counts only) and `sample.json`. `gallery` writes `gallery/index.html` with
+JPEG thumbnails in `gallery/img/`: documents grouped by kind with their
+proposed pages pre-ticked, the other pages read in a collapsed strip, a
+per-document kind correction, drop and note, a per-kind "need more of these",
+filters by kind, source and role, running counts per kind, a list of
+candidates for kinds with fewer than 3 documents selected, keys `j`/`k`
+(document), `h`/`l` (page), `x` (toggle page) and `d` (drop), and an "Export
+selection" button that downloads `selection.json`. The review state is kept in
+the browser's local storage; the page loads nothing from the network.
+`apply-selection` writes `selected_pages.tsv` and one PNG per selected page in
+`selected/`, with `selected/manifest.tsv` (hash, page, pixel size, dpi, colour,
+codec, kind, role, and whether the pixels are the embedded image or a
+rendering). A page that is one page-sized JPEG, JPEG 2000, CCITT G4 or raw
+image is written at that image's own pixels, turned losslessly to upright when
+the page shows it turned; any other page is rendered at its image's dpi (300
+when it has none).
+
+`src/cg.rs` is the one file of the crate allowed `unsafe` (CoreGraphics and
+ImageIO calls). Run `cargo test`, `cargo clippy --all-targets -- -D warnings`
+and `cargo fmt --check` inside `tools/corpus` to check the crate; the tests
+build synthetic scanned documents (and use `tools/synth/out-realistic/clean`
+when it exists), and the Vision-backed ones print `SKIPPED:` inside the Claude
+command sandbox.
 
 ## Development gate
 

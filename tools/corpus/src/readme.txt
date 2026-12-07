@@ -87,6 +87,28 @@ pages.jsonl       One JSON line per analysed PDF: path, folder_group, class,
                   file, which are sampled. No text.
 summary.txt       Counts for the whole survey.
 
+CURATION FILES
+--------------
+Written later, by `corpus triage`, `corpus sample`, `corpus gallery` and
+`corpus apply-selection` (see the repository README). Unlike the lists above,
+some of these hold text that Apple Vision read from the pages, on this Mac only.
+triage/cache/       One JSON file per document (named by its SHA-256): the
+                    recognised lines and word boxes of each page read, and a few
+                    pixel measurements. Holds document text.
+triage/index.tsv    Path, SHA-256, status and pages read per document.
+documents.tsv       Every triaged document: kind, kind score, the runner-up
+                    kind, low_confidence, source stratum, page role counts,
+                    near-duplicate cluster, and whether it is proposed.
+sample.tsv          One row per proposed page: page, kind, role, why, stratum.
+sample_summary.txt  Counts per kind, source stratum and role.
+sample.json         What the gallery shows.
+gallery/index.html  The review page (open it in a browser); gallery/img/ holds
+                    its page images. "Export selection" downloads
+                    selection.json; save it in this folder.
+selected_pages.tsv  The pages chosen in the review, with the corrected kind.
+selected/           One PNG per chosen page at the scan's own resolution, and
+                    manifest.tsv.
+
 COLUMNS (scans.tsv and born_digital.tsv)
 ----------------------------------------
 path, location        Where it is. location is Desktop, Documents, Downloads,

@@ -246,6 +246,7 @@ fn image_fact(doc: &Document, d: &Dictionary, ctm: Matrix, page: (f64, f64, f64,
         colour,
         filter,
         is_mask,
+        obj: None,
     })
 }
 
@@ -434,7 +435,8 @@ impl<'a> Run<'a, '_> {
         let Some(Object::Stream(s)) = deref(doc, entry) else { return };
         match get_name(doc, &s.dict, &[b"Subtype"]) {
             Some(b"Image") => {
-                if let Some(img) = image_fact(doc, &s.dict, g.ctm, (self.bx, self.by, self.bw, self.bh)) {
+                if let Some(mut img) = image_fact(doc, &s.dict, g.ctm, (self.bx, self.by, self.bw, self.bh)) {
+                    img.obj = id;
                     let opaque = !s.dict.has(b"SMask") && !s.dict.has(b"Mask");
                     self.add_image(img, opaque);
                 }

@@ -6,17 +6,32 @@
 //! macOS only: discovery uses Spotlight and `stat` flags (cloud placeholders).
 
 pub mod analyze;
+pub mod apply;
+pub mod cg;
+pub mod curate;
 pub mod discover;
+pub mod features;
 pub mod fetch;
+pub mod gallery;
 pub mod images;
 pub mod interp;
+pub mod kinds;
+pub mod lists;
 pub mod matrix;
 pub mod model;
 pub mod names;
+pub mod ocr;
 pub mod report;
+pub mod roles;
 pub mod run;
+pub mod sample;
 pub mod textstats;
+pub mod triage;
 
+#[cfg(test)]
+mod curate_tests;
+#[cfg(test)]
+mod fixtures;
 #[cfg(test)]
 mod testpdf;
 #[cfg(test)]
