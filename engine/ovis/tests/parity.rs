@@ -102,7 +102,7 @@ fn run_vision(m: &mut Model, names: &[&str], precision: Precision, tol: f32, tol
     assert!(rcs.iter().all(|r| grid_of(r) == grid), "batch must share one grid");
     // Feed the reference pixels so each stage is checked in isolation.
     let pixels: Vec<f32> = rcs.iter().flat_map(ref_pixels_t0).collect();
-    let vb = m.vision.batch(&m.gpu, grid, rcs.len());
+    let vb = m.vision.batch(&m.gpu, grid, rcs.len()).unwrap();
     let mut cap = vision::Capture::default();
     m.vision.encode(&m.gpu, &m.weights, &vb, &pixels, Some(&mut cap)).unwrap();
     let toks = m.vision.read_tokens(&vb);

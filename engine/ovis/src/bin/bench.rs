@@ -66,7 +66,7 @@ fn main() -> Result<(), String> {
 
     let first = Rgb8::decode(pages[0])?;
     let grid = Grid::for_image(first.height, first.width, MIN_PIXELS, MAX_PIXELS);
-    let vb = m.vision.batch(&m.gpu, grid, args.pages);
+    let vb = m.vision.batch(&m.gpu, grid, args.pages)?;
     let ids = prompt::ids(grid.tokens());
     println!(
         "device {} | {} page(s) {}x{} -> grid {}x{} = {} patches, {} image tokens, prompt {} tokens | load {:.3}s | precision {:?}",
@@ -177,17 +177,18 @@ fn profile_text(m: &mut Model, vb: &ovis_engine::vision::VisionBatch, ids: &[i32
     use ovis_engine::text::{RowInit, Slots};
     let (pos, _) = prompt::mrope_positions(grid.height / 2, grid.width / 2);
     let l = ids.len();
-    let pb = m.text.prefill_buf(&m.gpu, vb.pages, &pos.concat());
+    let pages = vb.pages();
+    let pb = m.text.prefill_buf(&m.gpu, pages, &pos.concat())?;
     let rows_max = 16;
-    let slots = Slots::new(&m.gpu, rows_max.max(vb.pages), l + 1024);
+    let slots = Slots::new(&m.gpu, rows_max.max(pages), l + 1024)?;
     let mut whole = f64::INFINITY;
     for _ in 0..runs {
         m.vision.embed_to(&m.gpu, &m.weights, vb, ids, prompt::PREFIX.len(), &pb.h)?;
-        let slot_ids: Vec<usize> = (0..vb.pages).collect();
+        let slot_ids: Vec<usize> = (0..pages).collect();
         let (_, s) = m.text.prefill(&m.gpu, &m.weights, &pb, &slots, &slot_ids, None)?;
         whole = whole.min(s);
     }
-    println!("\ntext prefill, {} page(s) x {l} rows: {whole:.4} s GPU ({:.4} s/page), min of {runs}", vb.pages, whole / vb.pages as f64);
+    println!("\ntext prefill, {} page(s) x {l} rows: {whole:.4} s GPU ({:.4} s/page), min of {runs}", pages, whole / pages as f64);
     for li in [0usize, 3] {
         let mut prof = m.text.profile_prefill_layer(&m.gpu, &m.weights, &pb, &slots, li)?;
         for _ in 1..runs {
@@ -200,7 +201,7 @@ fn profile_text(m: &mut Model, vb: &ovis_engine::vision::VisionBatch, ids: &[i32
             println!("  {name:22} {s:9.5}");
         }
     }
-    let db = m.text.decode_buf(&m.gpu, rows_max, slots.cap);
+    let db = m.text.decode_buf(&m.gpu, rows_max, slots.cap())?;
     println!("decode step (GPU s, min of {runs}), context {l}; separate vs paired products, interleaved runs:");
     for b in [1usize, 2, 4, 8, 16] {
         let rows: Vec<RowInit> = (0..b).map(|s| RowInit { slot: s, first: 0, len: l, pos: 300, max_tokens: 2 }).collect();

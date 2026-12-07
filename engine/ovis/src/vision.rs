@@ -133,10 +133,15 @@ pub struct Vision {
     p: Pipelines,
 }
 
-/// Per-job scratch: all pages share `grid`, so every buffer is a fixed shape.
+/// Scratch for up to `cap_pages` pages of one `grid`, of which the next
+/// encode runs `pages` ([`VisionBatch::set_pages`]). Every kernel's extent
+/// and every offset (including the Q/K/V split of `big`) follow `pages`,
+/// never the capacity, and the GEMMs load rows past their M as zero, so a
+/// batch larger than the chunk gives the same results.
 pub struct VisionBatch {
     pub grid: Grid,
-    pub pages: usize,
+    pages: usize,
+    cap_pages: usize,
     pos: Buf,
     rope: Buf,
     pixels: Buf,
@@ -145,6 +150,19 @@ pub struct VisionBatch {
     qkv: Buf,
     big: Buf,
     pub out: Buf,
+}
+
+impl VisionBatch {
+    /// Pages the next encode runs.
+    pub fn pages(&self) -> usize {
+        self.pages
+    }
+
+    /// Runs the next encode on `n` pages (1 ..= the allocated capacity).
+    pub fn set_pages(&mut self, n: usize) {
+        assert!((1..=self.cap_pages).contains(&n), "{n} pages vs vision batch capacity {}", self.cap_pages);
+        self.pages = n;
+    }
 }
 
 /// GPU seconds per phase of one `encode` call.
@@ -255,12 +273,17 @@ impl Vision {
         })
     }
 
-    /// Allocates fixed-shape buffers for `pages` pages of `grid`.
-    pub fn batch(&self, gpu: &Gpu, grid: Grid, pages: usize) -> VisionBatch {
+    /// Allocates buffers for up to `pages` pages of `grid`.
+    pub fn batch(&self, gpu: &Gpu, grid: Grid, pages: usize) -> Result<VisionBatch, String> {
         let n = grid.patches();
         let rows = pages * n;
         let f = std::mem::size_of::<f32>();
-        let pos = gpu.buffer_from(&preprocess::interpolate_pos_embed(&self.pos_table, self.pos_side, D, grid));
+        let oom = |what: &str| format!("GPU memory: could not allocate the vision {what} for {pages} page(s) of {}x{} patches", grid.height, grid.width);
+        let buf = |dims: &[usize], what: &str| {
+            let len = dims.iter().try_fold(1usize, |a, &d| a.checked_mul(d)).ok_or_else(|| oom(what))?;
+            gpu.try_buffer(len).ok_or_else(|| oom(what))
+        };
+        let pos = gpu.try_buffer_from(&preprocess::interpolate_pos_embed(&self.pos_table, self.pos_side, D, grid)).ok_or_else(|| oom("position table"))?;
         let ang = preprocess::vision_rope_angles(grid, HEAD_DIM);
         let mut rope = vec![0f32; n * HEAD_DIM];
         for (i, a) in ang.as_chunks::<{ HEAD_DIM / 2 }>().0.iter().enumerate() {
@@ -269,18 +292,19 @@ impl Vision {
                 rope[i * HEAD_DIM + 32 + j] = t.sin();
             }
         }
-        VisionBatch {
+        Ok(VisionBatch {
             grid,
             pages,
+            cap_pages: pages,
             pos,
-            rope: gpu.buffer_from(&rope),
-            pixels: gpu.buffer(rows * PATCH_DIM * f),
-            x: gpu.buffer(rows * D * f),
-            ln: gpu.buffer(rows * D * f),
-            qkv: gpu.buffer(rows * 3 * D * f),
-            big: gpu.buffer(rows * MLP * f),
-            out: gpu.buffer(rows / 4 * OUT * f),
-        }
+            rope: gpu.try_buffer_from(&rope).ok_or_else(|| oom("rope table"))?,
+            pixels: buf(&[rows, PATCH_DIM, f], "pixels")?,
+            x: buf(&[rows, D, f], "activations")?,
+            ln: buf(&[rows, D, f], "activations")?,
+            qkv: buf(&[rows, 3 * D, f], "activations")?,
+            big: buf(&[rows, MLP, f], "activations")?,
+            out: buf(&[rows / 4, OUT, f], "output")?,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

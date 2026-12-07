@@ -281,14 +281,28 @@ impl Gpu {
     }
 
     /// Shared-storage buffer of `len` bytes, zero-filled by Metal.
+    /// Panics if Metal refuses the allocation; see [`Gpu::try_buffer`].
     pub fn buffer(&self, len: usize) -> Buf {
-        self.dev.newBufferWithLength_options(len.max(16), MTLResourceOptions::StorageModeShared).expect("Metal buffer allocation failed")
+        self.try_buffer(len).expect("Metal buffer allocation failed")
+    }
+
+    /// As [`Gpu::buffer`], `None` when the length exceeds the device's
+    /// largest buffer or Metal returns no buffer.
+    pub fn try_buffer(&self, len: usize) -> Option<Buf> {
+        if len > self.dev.maxBufferLength() {
+            return None;
+        }
+        self.dev.newBufferWithLength_options(len.max(16), MTLResourceOptions::StorageModeShared)
     }
 
     pub fn buffer_from<T: Pod>(&self, data: &[T]) -> Buf {
-        let b = self.buffer(std::mem::size_of_val(data));
+        self.try_buffer_from(data).expect("Metal buffer allocation failed")
+    }
+
+    pub fn try_buffer_from<T: Pod>(&self, data: &[T]) -> Option<Buf> {
+        let b = self.try_buffer(std::mem::size_of_val(data))?;
         write(&b, 0, data);
-        b
+        Some(b)
     }
 
     /// Wraps the whole mapping as a Metal buffer without copying.

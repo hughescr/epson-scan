@@ -508,22 +508,39 @@ pub fn model_hash(dir: &Path) -> Result<String, HashError> {
 
 // ------------------------------------------------------------ command line
 
-pub const USAGE: &str = "usage: ovis-serve [--model-dir DIR]";
+pub const USAGE: &str = "usage: ovis-serve [--model-dir DIR] [--kv-budget-mib N]";
 
-/// The command line after the program name: `Ok(None)` without `--model-dir`
-/// (use `default_model_dir()`), `Err(message)` for anything else.
-pub fn parse_args<I: Iterator<Item = std::ffi::OsString>>(mut args: I) -> Result<Option<PathBuf>, String> {
-    let mut dir = None;
+/// The parsed command line.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Args {
+    /// `--model-dir`; `None`: use `default_model_dir()`.
+    pub model_dir: Option<PathBuf>,
+    /// `--kv-budget-mib` in bytes; `None`: `ReadOptions::kv_budget`'s default.
+    pub kv_budget: Option<usize>,
+}
+
+/// The command line after the program name, or `Err(message)` for anything
+/// it does not accept (an unknown or repeated flag, a missing or bad value).
+pub fn parse_args<I: Iterator<Item = std::ffi::OsString>>(mut args: I) -> Result<Args, String> {
+    let mut out = Args::default();
     while let Some(a) = args.next() {
         match a.to_str() {
             Some("--model-dir") => {
                 let v = args.next().ok_or("--model-dir needs a directory")?;
-                if dir.replace(PathBuf::from(v)).is_some() {
+                if out.model_dir.replace(PathBuf::from(v)).is_some() {
                     return Err("--model-dir given twice".into());
+                }
+            }
+            Some("--kv-budget-mib") => {
+                let v = args.next().ok_or("--kv-budget-mib needs a number of MiB")?;
+                let mib = v.to_str().and_then(|s| s.parse::<usize>().ok()).filter(|&n| n >= 1).and_then(|n| n.checked_mul(1 << 20));
+                let bytes = mib.ok_or_else(|| format!("--kv-budget-mib needs a whole number of MiB from 1, got {}", clip(&v.to_string_lossy())))?;
+                if out.kv_budget.replace(bytes).is_some() {
+                    return Err("--kv-budget-mib given twice".into());
                 }
             }
             _ => return Err(format!("unexpected argument {}", clip(&a.to_string_lossy()))),
         }
     }
-    Ok(dir)
+    Ok(out)
 }

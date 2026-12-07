@@ -2,7 +2,9 @@
 //! stdin on stdout until stdin closes. Protocol: ARCHITECTURE.md, "Server
 //! protocol" (frames, limits, hello, request and reply JSON, exit statuses).
 //!
-//! Usage: ovis-serve [--model-dir DIR]
+//! Usage: ovis-serve [--model-dir DIR] [--kv-budget-mib N]
+//! `--kv-budget-mib` caps the KV cache of each decode wave
+//! (`ReadOptions::kv_budget`; default 5 GiB = 5120 MiB).
 //! stderr carries the load time and one line per request (counts and seconds);
 //! never recognised text or image data. No files are read except the model
 //! and none are written.
@@ -24,8 +26,8 @@ fn emit(header: &[u8]) {
 }
 
 fn main() -> ExitCode {
-    let model_dir = match serve::parse_args(std::env::args_os().skip(1)) {
-        Ok(dir) => dir.unwrap_or_else(default_model_dir),
+    let (model_dir, kv_budget) = match serve::parse_args(std::env::args_os().skip(1)) {
+        Ok(a) => (a.model_dir.unwrap_or_else(default_model_dir), a.kv_budget.unwrap_or(ReadOptions::default().kv_budget)),
         Err(msg) => {
             log(&msg);
             let _ = writeln!(std::io::stderr(), "{USAGE}");
@@ -62,7 +64,7 @@ fn main() -> ExitCode {
     let handler = |req: Request| -> Vec<ItemResult> {
         let pages: Vec<&[u8]> = req.items.iter().map(|i| i.data.as_slice()).collect();
         let defaults = ReadOptions::default();
-        let opts = ReadOptions { max_pixels: req.options.max_pixels.unwrap_or(defaults.max_pixels), decode_rows: pages.len().min(16), ..defaults };
+        let opts = ReadOptions { max_pixels: req.options.max_pixels.unwrap_or(defaults.max_pixels), decode_rows: pages.len().min(16), kv_budget, ..defaults };
         serve::map_page_results(engine.read_pages_timed(&pages, &opts).0)
     };
     let exit = serve::serve(std::io::stdin().lock(), std::io::stdout().lock(), &hello, log, handler);

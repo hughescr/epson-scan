@@ -35,9 +35,47 @@ const ARGMAX_SPAN: usize = 64;
 const EPS: f32 = 1e-6;
 /// Stop tokens: `<|im_end|>` and `<|endoftext|>`.
 pub const STOP: [i32; 2] = [crate::prompt::IM_END, crate::prompt::END_OF_TEXT];
+/// KV cache bytes per cached position of one slot: K and V, f16, for the 6
+/// attention layers x 2 KV heads x 256 dims (12 KiB).
+pub const KV_BYTES_PER_POSITION: usize = 2 * N_ATT * KV_HEADS * HEAD_DIM * 2;
 
 fn u(x: usize) -> u32 {
     u32::try_from(x).expect("dimension exceeds u32")
+}
+
+/// A GPU buffer of `len` bytes, or an error naming `what` (no panic).
+fn alloc(gpu: &Gpu, len: usize, what: &str) -> Result<Buf, String> {
+    gpu.try_buffer(len).ok_or_else(|| format!("GPU memory: could not allocate {len} bytes for {what}"))
+}
+
+/// `a * b * ...` or an error when it overflows.
+fn bytes(dims: &[usize], what: &str) -> Result<usize, String> {
+    dims.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d)).ok_or_else(|| format!("GPU memory: size of {what} overflows"))
+}
+
+/// Why a prefill produced no first tokens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepError {
+    /// A command buffer failed.
+    Gpu(String),
+    /// argmax returned an id outside the vocabulary (non-finite logits).
+    Token(String),
+}
+
+impl std::fmt::Display for StepError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StepError::Gpu(e) | StepError::Token(e) => f.write_str(e),
+        }
+    }
+}
+
+impl std::error::Error for StepError {}
+
+impl From<StepError> for String {
+    fn from(e: StepError) -> String {
+        e.to_string()
+    }
 }
 
 /// Binding of `buf` at byte offset `off`.
@@ -219,6 +257,13 @@ struct OneU32 {
     v: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EmbedRowParams {
+    d: u32,
+    vocab: u32,
+}
+
 /// Epilogue of a matrix product.
 #[derive(Clone, Copy)]
 enum Epi<'a> {
@@ -256,10 +301,16 @@ impl RowSel {
     }
 }
 
-/// Per-slot decode state for up to `n` pages of up to `cap` positions.
+/// Per-slot decode state, currently shaped as `n` slots of `cap` positions.
+/// The KV buffers hold `positions` cached positions in all and the
+/// recurrent buffers `rows` slots; [`Slots::shape`] lays out any `n <= rows`
+/// slots with `n * cap <= positions` over them (`cap` is the KV stride of a
+/// slot, so a new shape invalidates every slot's state).
 pub struct Slots {
-    pub n: usize,
-    pub cap: usize,
+    n: usize,
+    cap: usize,
+    rows: usize,
+    positions: usize,
     kc: Buf,
     vc: Buf,
     state: Buf,
@@ -267,9 +318,48 @@ pub struct Slots {
 }
 
 impl Slots {
-    pub fn new(gpu: &Gpu, n: usize, cap: usize) -> Slots {
-        let kv = n * N_ATT * KV_HEADS * cap * HEAD_DIM * 2;
-        Slots { n, cap, kc: gpu.buffer(kv), vc: gpu.buffer(kv), state: gpu.buffer(n * SLOT_STATE * 4), conv: gpu.buffer(n * CONV_STATE * 4) }
+    /// `n` slots of `cap` positions.
+    pub fn new(gpu: &Gpu, n: usize, cap: usize) -> Result<Slots, String> {
+        let positions = n.checked_mul(cap).ok_or("GPU memory: slot positions overflow")?;
+        let mut s = Slots::alloc(gpu, n, positions)?;
+        s.shape(n, cap)?;
+        Ok(s)
+    }
+
+    /// Up to `rows` slots and `positions` KV positions in all (shaped as
+    /// `rows` slots of `positions / rows` until [`Slots::shape`]).
+    pub fn alloc(gpu: &Gpu, rows: usize, positions: usize) -> Result<Slots, String> {
+        let kv = bytes(&[positions, KV_BYTES_PER_POSITION / 2], "KV cache")?;
+        Ok(Slots {
+            n: rows,
+            cap: positions / rows.max(1),
+            rows,
+            positions,
+            kc: alloc(gpu, kv, "the K cache")?,
+            vc: alloc(gpu, kv, "the V cache")?,
+            state: alloc(gpu, bytes(&[rows, SLOT_STATE, 4], "DeltaNet state")?, "DeltaNet state")?,
+            conv: alloc(gpu, bytes(&[rows, CONV_STATE, 4], "conv state")?, "conv state")?,
+        })
+    }
+
+    /// Lays out `n` slots of `cap` positions over the buffers.
+    pub fn shape(&mut self, n: usize, cap: usize) -> Result<(), String> {
+        if n > self.rows || n.checked_mul(cap).is_none_or(|p| p > self.positions) {
+            return Err(format!("{n} slots of {cap} positions exceed the allocation ({} slots, {} positions)", self.rows, self.positions));
+        }
+        self.n = n;
+        self.cap = cap;
+        Ok(())
+    }
+
+    /// Slots in the current shape.
+    pub fn n(&self) -> usize {
+        self.n
+    }
+
+    /// Positions per slot in the current shape (the KV stride of a slot).
+    pub fn cap(&self) -> usize {
+        self.cap
     }
 
     /// Bytes of GPU memory held.
@@ -278,9 +368,13 @@ impl Slots {
     }
 }
 
-/// Prefill scratch for `pages` pages of `l` positions each.
+/// Prefill scratch for up to `cap_pages` pages of `l` positions each, of
+/// which the next prefill runs `pages` ([`PrefillBuf::set_pages`]). Every
+/// kernel's extent and every offset follow `pages` and `l`, never the
+/// capacity, so a buffer larger than the chunk gives the same results.
 pub struct PrefillBuf {
-    pub pages: usize,
+    pages: usize,
+    cap_pages: usize,
     pub l: usize,
     /// Residual stream `[pages * l][1024]` f32; holds the input embeddings on entry.
     /// After `Text::prefill` only the last row of each page (`h[page * l + l - 1]`)
@@ -302,7 +396,21 @@ pub struct PrefillBuf {
     tok: Buf,
 }
 
-/// Decode scratch for up to `rows` rows per step.
+impl PrefillBuf {
+    /// Pages the next prefill runs.
+    pub fn pages(&self) -> usize {
+        self.pages
+    }
+
+    /// Runs the next prefill on `n` pages (1 ..= the allocated capacity).
+    pub fn set_pages(&mut self, n: usize) {
+        assert!((1..=self.cap_pages).contains(&n), "{n} pages vs prefill capacity {}", self.cap_pages);
+        self.pages = n;
+    }
+}
+
+/// Decode scratch for up to `rows` rows per step and slots of up to
+/// `nsplit * 256` positions.
 pub struct DecodeBuf {
     rows: usize,
     nsplit: usize,
@@ -461,55 +569,66 @@ impl Text {
         self.embed.n
     }
 
-    /// Allocates prefill scratch; `posid` is the `[3][l]` MRoPE table shared by all pages.
-    pub fn prefill_buf(&self, gpu: &Gpu, pages: usize, posid: &[i32]) -> PrefillBuf {
+    /// Allocates prefill scratch for up to `pages` pages; `posid` is the
+    /// `[3][l]` MRoPE table shared by all pages.
+    pub fn prefill_buf(&self, gpu: &Gpu, pages: usize, posid: &[i32]) -> Result<PrefillBuf, String> {
         let l = posid.len() / 3;
-        let rows = pages * l;
+        let rows = bytes(&[pages, l], "prefill rows")?;
         let f = 4;
         let nparts = self.vocab() / ARGMAX_SPAN;
-        PrefillBuf {
+        let b = |dims: &[usize], what: &str| alloc(gpu, bytes(dims, what)?, what);
+        Ok(PrefillBuf {
             pages,
+            cap_pages: pages,
             l,
-            h: gpu.buffer(rows * HIDDEN * f),
-            xn: gpu.buffer(rows * HIDDEN * f),
-            a: gpu.buffer(rows * QKV * f),
-            bb: gpu.buffer(rows * ZDIM * f),
+            h: b(&[rows, HIDDEN, f], "prefill h")?,
+            xn: b(&[rows, HIDDEN, f], "prefill xn")?,
+            a: b(&[rows, QKV, f], "prefill a")?,
+            bb: b(&[rows, ZDIM, f], "prefill bb")?,
             // Also holds attention Q as f16 [pages][8][l][256] plus one block of slack.
-            c: gpu.buffer((rows * QKV * f).max((pages * ATT_HEADS * l + 32) * HEAD_DIM * 2)),
-            d: gpu.buffer(rows * ZDIM * f),
-            ab: gpu.buffer(rows * 32 * f),
-            gb: gpu.buffer(rows * 32 * f),
-            posid: gpu.buffer_from(posid),
-            slots: gpu.buffer(pages * 4),
-            last: gpu.buffer(pages * HIDDEN * f),
-            pv: gpu.buffer(pages * nparts * f),
-            pi: gpu.buffer(pages * nparts * 4),
-            tok: gpu.buffer(pages * 4),
-        }
+            c: alloc(gpu, bytes(&[rows, QKV, f], "prefill c")?.max(bytes(&[rows * ATT_HEADS + 32, HEAD_DIM, 2], "prefill c")?), "prefill c")?,
+            d: b(&[rows, ZDIM, f], "prefill d")?,
+            ab: b(&[rows, 32, f], "prefill ab")?,
+            gb: b(&[rows, 32, f], "prefill gb")?,
+            posid: gpu.try_buffer_from(posid).ok_or("GPU memory: could not allocate the position table")?,
+            slots: b(&[pages, 4], "prefill slots")?,
+            last: b(&[pages, HIDDEN, f], "prefill last")?,
+            pv: b(&[pages, nparts, f], "prefill pv")?,
+            pi: b(&[pages, nparts, 4], "prefill pi")?,
+            tok: b(&[pages, 4], "prefill tok")?,
+        })
     }
 
-    pub fn decode_buf(&self, gpu: &Gpu, rows: usize, cap: usize) -> DecodeBuf {
+    /// Decode scratch for up to `rows` rows on slots of up to `cap` positions.
+    pub fn decode_buf(&self, gpu: &Gpu, rows: usize, cap: usize) -> Result<DecodeBuf, String> {
         let f = 4;
         let nsplit = cap.div_ceil(ATTN_CHUNK);
         let nparts = self.vocab() / ARGMAX_SPAN;
-        DecodeBuf {
+        let b = |dims: &[usize], what: &str| alloc(gpu, bytes(dims, what)?, what);
+        Ok(DecodeBuf {
             rows,
             nsplit,
-            h: gpu.buffer(rows * HIDDEN * f),
-            xn: gpu.buffer(rows * HIDDEN * f),
-            a: gpu.buffer(rows * QKV * f),
-            bb: gpu.buffer(rows * ZDIM * f),
-            c: gpu.buffer(rows * QKV * f),
-            d: gpu.buffer(rows * ZDIM * f),
-            ab: gpu.buffer(rows * 32 * f),
-            gb: gpu.buffer(rows * 32 * f),
-            qd: gpu.buffer(rows * ATT_HEADS * HEAD_DIM * f),
-            part: gpu.buffer(rows * ATT_HEADS * nsplit * 258 * f),
-            pv: gpu.buffer(rows * nparts * f),
-            pi: gpu.buffer(rows * nparts * 4),
-            tok: [gpu.buffer(rows * 4), gpu.buffer(rows * 4)],
-            rp: [gpu.buffer(rows * 16), gpu.buffer(rows * 16)],
-        }
+            h: b(&[rows, HIDDEN, f], "decode h")?,
+            xn: b(&[rows, HIDDEN, f], "decode xn")?,
+            a: b(&[rows, QKV, f], "decode a")?,
+            bb: b(&[rows, ZDIM, f], "decode bb")?,
+            c: b(&[rows, QKV, f], "decode c")?,
+            d: b(&[rows, ZDIM, f], "decode d")?,
+            ab: b(&[rows, 32, f], "decode ab")?,
+            gb: b(&[rows, 32, f], "decode gb")?,
+            qd: b(&[rows, ATT_HEADS, HEAD_DIM, f], "decode qd")?,
+            part: b(&[rows, ATT_HEADS, nsplit, 258, f], "decode attention splits")?,
+            pv: b(&[rows, nparts, f], "decode pv")?,
+            pi: b(&[rows, nparts, 4], "decode pi")?,
+            tok: [b(&[rows, 4], "decode tok")?, b(&[rows, 4], "decode tok")?],
+            rp: [b(&[rows, 16], "decode rows")?, b(&[rows, 16], "decode rows")?],
+        })
+    }
+
+    /// Splits of decode attention on `slots` (dispatch width and `part`
+    /// stride: one per 256 positions of the slot capacity).
+    fn nsplit(slots: &Slots) -> usize {
+        slots.cap.div_ceil(ATTN_CHUNK)
     }
 
     // ----- primitive encoders -------------------------------------------
@@ -699,7 +818,7 @@ impl Text {
         slots: &Slots,
         slot_ids: &[usize],
         mut capture: Option<&mut PrefillCapture>,
-    ) -> Result<(Vec<i32>, f64), String> {
+    ) -> Result<(Vec<i32>, f64), StepError> {
         assert_eq!(slot_ids.len(), pb.pages);
         assert!(pb.l >= 3 && pb.l <= slots.cap, "prompt length {} vs slot capacity {}", pb.l, slots.cap);
         assert!(slot_ids.iter().all(|&s| s < slots.n), "slot id out of range");
@@ -720,7 +839,7 @@ impl Text {
             {
                 e.end();
                 cmd.commit();
-                secs += cmd.wait()?;
+                secs += cmd.wait().map_err(StepError::Gpu)?;
                 c.layers.push((i, sys::read(&pb.h, 0, rows * HIDDEN)));
                 cmd = gpu.cmd();
                 e = cmd.encoder();
@@ -733,14 +852,33 @@ impl Text {
             self.qmv(&e, wb, (&pb.last).into(), HIDDEN, self.embed, Epi::Store, (&logits).into(), self.vocab(), pb.pages);
             e.end();
             cmd.commit();
-            secs += cmd.wait()?;
+            secs += cmd.wait().map_err(StepError::Gpu)?;
             c.logits = sys::read(&logits, 0, pb.pages * self.vocab());
         } else {
             e.end();
             cmd.commit();
-            secs += cmd.wait()?;
+            secs += cmd.wait().map_err(StepError::Gpu)?;
         }
-        Ok((sys::read(&pb.tok, 0, pb.pages), secs))
+        let toks: Vec<i32> = sys::read(&pb.tok, 0, pb.pages);
+        for (p, &t) in toks.iter().enumerate() {
+            self.check_token(t).map_err(|e| StepError::Token(format!("prefill page {p}: {e}")))?;
+        }
+        Ok((toks, secs))
+    }
+
+    /// `Ok` if `t` is a vocabulary id; argmax over non-finite logits yields
+    /// the sentinel `i32::MAX`.
+    fn check_token(&self, t: i32) -> Result<(), String> {
+        if usize::try_from(t).is_ok_and(|t| t < self.vocab()) { Ok(()) } else { Err(format!("argmax produced invalid token {t} (non-finite logits?)")) }
+    }
+
+    /// `Err` unless `rows` decode rows fit `db` on `slots`' current shape.
+    fn check_fit(db: &DecodeBuf, slots: &Slots, rows: usize) -> Result<(), String> {
+        let nsplit = Self::nsplit(slots);
+        if rows > db.rows || nsplit > db.nsplit {
+            return Err(format!("{rows} rows of {nsplit} attention splits exceed the decode buffer ({} rows, {} splits)", db.rows, db.nsplit));
+        }
+        Ok(())
     }
 
     /// GPU seconds of each op of prefill layer `li` (one command buffer per
@@ -840,6 +978,7 @@ impl Text {
         rows: &[RowInit],
         reps: usize,
     ) -> Result<Vec<(String, f64)>, String> {
+        Self::check_fit(db, slots, rows.len())?;
         let rp: Vec<i32> = rows.iter().enumerate().flat_map(|(j, r)| [r.slot as i32, r.len as i32, r.pos, j as i32]).collect();
         sys::write(&db.rp[0], 0, &rp);
         let wb = w.buf();
@@ -918,13 +1057,14 @@ impl Text {
                     256,
                 );
             })?);
-            let ap = DecAttnParams { cap: u(slots.cap), layer: u(*idx), chunk: u(ATTN_CHUNK), nsplit: u(db.nsplit), scale: (HEAD_DIM as f32).powf(-0.5) };
+            let nsplit = Self::nsplit(slots);
+            let ap = DecAttnParams { cap: u(slots.cap), layer: u(*idx), chunk: u(ATTN_CHUNK), nsplit: u(nsplit), scale: (HEAD_DIM as f32).powf(-0.5) };
             v.push(run("attn split", &|e| {
                 e.dispatch(
                     &self.p.attn_dec,
                     &[(&db.qd).into(), (&slots.kc).into(), (&slots.vc).into(), rpa, (&db.part).into()],
                     &ap,
-                    (db.nsplit, KV_HEADS, b),
+                    (nsplit, KV_HEADS, b),
                     128,
                 );
             })?);
@@ -940,6 +1080,7 @@ impl Text {
     /// GPU seconds of one decode step for `rows` rows already set up by a
     /// previous `decode` call (slots and buffers hold valid state). Profiling only.
     pub fn profile_decode_step(&self, gpu: &Gpu, w: &Weights, slots: &Slots, db: &DecodeBuf, rows: &[RowInit]) -> Result<f64, String> {
+        Self::check_fit(db, slots, rows.len())?;
         let rp: Vec<i32> = rows.iter().enumerate().flat_map(|(j, r)| [r.slot as i32, r.len as i32, r.pos, j as i32]).collect();
         sys::write(&db.rp[0], 0, &rp);
         let cmd = gpu.cmd();
@@ -960,7 +1101,7 @@ impl Text {
         e.dispatch(
             &self.p.embed_rows,
             &[(&db.tok[1 - par]).into(), rp, wa(q.w), wa(q.s), wa(q.b), (&db.h).into()],
-            &OneU32 { v: u(HIDDEN) },
+            &EmbedRowParams { d: u(HIDDEN), vocab: u(q.n) },
             (rows, 1, 1),
             256,
         );
@@ -1037,14 +1178,14 @@ impl Text {
                         (12, rows, 1),
                         256,
                     );
-                    let ap =
-                        DecAttnParams { cap: u(slots.cap), layer: u(*idx), chunk: u(ATTN_CHUNK), nsplit: u(db.nsplit), scale: (HEAD_DIM as f32).powf(-0.5) };
+                    let nsplit = Self::nsplit(slots);
+                    let ap = DecAttnParams { cap: u(slots.cap), layer: u(*idx), chunk: u(ATTN_CHUNK), nsplit: u(nsplit), scale: (HEAD_DIM as f32).powf(-0.5) };
                     e.tag("decode.attn.attn_partial");
                     e.dispatch(
                         &self.p.attn_dec,
                         &[(&db.qd).into(), (&slots.kc).into(), (&slots.vc).into(), rp, (&db.part).into()],
                         &ap,
-                        (db.nsplit, KV_HEADS, rows),
+                        (nsplit, KV_HEADS, rows),
                         128,
                     );
                     e.tag("decode.attn.attn_combine_gate");
@@ -1074,21 +1215,30 @@ impl Text {
     /// Returns each row's tokens: the prefill token first, the stop token
     /// (if reached) last. Steps are pipelined two deep; a finished row is
     /// noticed one step late and dropped from the following step.
+    ///
+    /// Every token is checked against the vocabulary before it is returned:
+    /// the prefill tokens before step 0 is committed, each step's tokens when
+    /// they are read back. Step n + 1 is committed before step n's tokens are
+    /// read back (its embedding reads them on the GPU), so it can run on an
+    /// invalid id; `embed_rows` clamps the id into the table, so that step
+    /// reads no memory out of bounds, and the error is returned only after it
+    /// completes, so no command buffer of this call outlives it. No step is
+    /// committed after an invalid token has been read back. An `Err` means
+    /// the state of every slot in `rows` is unusable.
     pub fn decode(&self, gpu: &Gpu, w: &Weights, slots: &Slots, db: &DecodeBuf, rows: &[RowInit]) -> Result<(Vec<Vec<i32>>, DecodeStats), String> {
         let t0 = std::time::Instant::now();
         let wb = w.buf();
-        let mut out: Vec<Vec<i32>> = rows.iter().map(|r| vec![r.first]).collect();
-        let finished = |o: &[i32], r: &RowInit| o.last().is_some_and(|t| STOP.contains(t)) || o.len() >= r.max_tokens;
-        let mut done: Vec<bool> = out.iter().zip(rows).map(|(o, r)| finished(o, r)).collect();
-        for r in rows {
+        for (i, r) in rows.iter().enumerate() {
             if r.slot >= slots.n || r.len + r.max_tokens + 1 > slots.cap {
                 return Err(format!("row {r:?} does not fit slots (n {}, cap {})", slots.n, slots.cap));
             }
+            self.check_token(r.first).map_err(|e| format!("row {i}, prefill token: {e}"))?;
         }
+        let mut out: Vec<Vec<i32>> = rows.iter().map(|r| vec![r.first]).collect();
+        let finished = |o: &[i32], r: &RowInit| o.last().is_some_and(|t| STOP.contains(t)) || o.len() >= r.max_tokens;
+        let mut done: Vec<bool> = out.iter().zip(rows).map(|(o, r)| finished(o, r)).collect();
         let mut cur: Vec<usize> = (0..rows.len()).filter(|&i| !done[i]).collect();
-        if cur.len() > db.rows {
-            return Err(format!("{} rows exceed decode buffer of {}", cur.len(), db.rows));
-        }
+        Self::check_fit(db, slots, cur.len())?;
         // Step 0 reads tok[1]: the prefill tokens, in `cur` order (src = identity).
         let first: Vec<i32> = cur.iter().map(|&i| rows[i].first).collect();
         sys::write(&db.tok[1], 0, &first);
@@ -1120,18 +1270,27 @@ impl Text {
                 step += 1;
             }
             if let Some((cmd, list, par)) = inflight.take() {
-                st.gpu_s += cmd.wait()?;
-                let toks: Vec<i32> = sys::read(&db.tok[par], 0, list.len());
-                for (j, &i) in list.iter().enumerate() {
-                    if done[i] {
-                        continue;
+                let read = cmd.wait().and_then(|s| {
+                    st.gpu_s += s;
+                    let toks: Vec<i32> = sys::read(&db.tok[par], 0, list.len());
+                    for (j, &i) in list.iter().enumerate() {
+                        if done[i] {
+                            continue;
+                        }
+                        let t = toks[j];
+                        self.check_token(t).map_err(|e| format!("row {i}: {e}"))?;
+                        out[i].push(t);
+                        done[i] = finished(&out[i], &rows[i]);
                     }
-                    let t = toks[j];
-                    if t < 0 || t as usize >= self.vocab() {
-                        return Err(format!("row {i}: argmax produced invalid token {t} (non-finite logits?)"));
+                    Ok(())
+                });
+                if let Err(e) = read {
+                    // The step committed above may still be running on these
+                    // buffers: let it finish before the caller reuses them.
+                    if let Some((cmd, _, _)) = this {
+                        let _ = cmd.wait();
                     }
-                    out[i].push(t);
-                    done[i] = finished(&out[i], &rows[i]);
+                    return Err(e);
                 }
             }
             match this {

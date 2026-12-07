@@ -827,7 +827,11 @@ kernel void argmax_reduce(device const float* pv [[buffer(0)]],
 
 // Decode input embeddings: token of row r is tok[rp[r].w] (the previous
 // step's output for this row). Grid (rows), 256 threads.
-struct EmbedRowParams { uint D; };
+// The id is clamped to the vocabulary: the host checks every token it reads
+// back, but the next step is already committed by then, so an invalid id
+// (the argmax sentinel 0x7fffffff from non-finite logits) must not index
+// past the table. The clamp leaves valid ids unchanged.
+struct EmbedRowParams { uint D; uint vocab; };
 
 kernel void embed_rows(device const int* tok [[buffer(0)]],
                        device const int4* rp [[buffer(1)]],
@@ -838,7 +842,7 @@ kernel void embed_rows(device const int* tok [[buffer(0)]],
                        constant EmbedRowParams& p [[buffer(6)]],
                        uint r [[threadgroup_position_in_grid]],
                        uint tid [[thread_index_in_threadgroup]]) {
-    const uint id = uint(tok[rp[r].w]);
+    const uint id = min(uint(tok[rp[r].w]), p.vocab - 1);
     const uint groups = p.D / 64;
     device float* dst = out + ulong(r) * p.D;
     for (uint i = tid; i < p.D; i += 256) {

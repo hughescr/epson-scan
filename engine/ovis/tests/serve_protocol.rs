@@ -3,7 +3,7 @@
 
 use ovis_engine::pipeline::{Error, PageText};
 use ovis_engine::serve::{
-    Exit, Fnv64, HashError, Hello, Item, ItemResult, MAX_HEADER, MAX_ITEM_BYTES, MAX_ITEMS, MAX_REQUEST_BYTES, Next, Options, Request, map_page_results,
+    Args, Exit, Fnv64, HashError, Hello, Item, ItemResult, MAX_HEADER, MAX_ITEM_BYTES, MAX_ITEMS, MAX_REQUEST_BYTES, Next, Options, Request, map_page_results,
     model_hash, parse_args, read_request, serve, write_frame,
 };
 use serde_json::{Value, json};
@@ -551,10 +551,20 @@ fn model_hash_errors() {
 #[test]
 fn command_line() {
     let args = |a: &[&str]| parse_args(a.iter().map(OsString::from));
-    assert_eq!(args(&[]), Ok(None));
-    assert_eq!(args(&["--model-dir", "/m"]), Ok(Some(PathBuf::from("/m"))));
+    assert_eq!(args(&[]), Ok(Args::default()));
+    assert_eq!(args(&["--model-dir", "/m"]), Ok(Args { model_dir: Some(PathBuf::from("/m")), kv_budget: None }));
+    assert_eq!(args(&["--kv-budget-mib", "2048", "--model-dir", "/m"]), Ok(Args { model_dir: Some(PathBuf::from("/m")), kv_budget: Some(2048 << 20) }));
     assert!(args(&["--model-dir"]).is_err());
     assert!(args(&["--model-dir", "/a", "--model-dir", "/b"]).is_err());
+    for bad in [
+        &["--kv-budget-mib"][..],
+        &["--kv-budget-mib", "0"],
+        &["--kv-budget-mib", "-1"],
+        &["--kv-budget-mib", "1.5"],
+        &["--kv-budget-mib", "1", "--kv-budget-mib", "2"],
+    ] {
+        assert!(args(bad).is_err(), "{bad:?}");
+    }
     assert!(args(&["--other"]).is_err());
     assert!(args(&["/m"]).is_err());
     assert!(args(&["--help"]).is_err());

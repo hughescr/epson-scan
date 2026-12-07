@@ -1,7 +1,7 @@
 //! Reads page images to text with the engine and prints per-phase timings.
 //!
 //! Usage: ovis-read [--pages N] [--runs R] [--warmup W] [--batch B] [--rows R]
-//!                  [--max-pixels P] [--max-tokens T] [--raw] [--out DIR]
+//!                  [--kv-budget-mib M] [--max-pixels P] [--max-tokens T] [--raw] [--out DIR]
 //!                  [--ref REFDUMP_DIR] [--truth] [--vision-f32] IMAGE...
 //!
 //! `--vision-f32` runs the vision encoder at reference precision (about 3x
@@ -27,7 +27,7 @@ use std::path::Path;
 
 use ovis_engine::{Engine, PageText, ReadOptions, Timings, profile};
 
-const USAGE: &str = "usage: ovis-read [--pages N] [--runs R] [--warmup W] [--batch B] [--rows R] [--max-pixels P] [--max-tokens T] [--raw] [--out DIR] [--ref DIR] [--truth] [--vision-f32] IMAGE...";
+const USAGE: &str = "usage: ovis-read [--pages N] [--runs R] [--warmup W] [--batch B] [--rows R] [--kv-budget-mib M] [--max-pixels P] [--max-tokens T] [--raw] [--out DIR] [--ref DIR] [--truth] [--vision-f32] IMAGE...";
 
 struct Args {
     pages: Option<usize>,
@@ -56,6 +56,7 @@ fn parse() -> Result<Args, String> {
             "--warmup" => a.warmup = num(it.next())?,
             "--batch" => a.opts.batch = num(it.next())?,
             "--rows" => a.opts.decode_rows = num(it.next())?,
+            "--kv-budget-mib" => a.opts.kv_budget = num(it.next())?.checked_mul(1 << 20).ok_or(USAGE)?,
             "--max-pixels" => a.opts.max_pixels = num(it.next())?,
             "--max-tokens" => a.opts.max_tokens = num(it.next())?,
             "--raw" => a.opts.postprocess = false,
@@ -193,9 +194,10 @@ fn main() -> Result<(), String> {
         }
     }
     println!(
-        "output tokens {} | decode steps {} | {:.0} tok/s aggregate decode",
+        "output tokens {} | decode steps {} in {} wave(s) | {:.0} tok/s aggregate decode",
         b.out_tokens,
         b.decode_steps,
+        b.waves,
         b.out_tokens.saturating_sub(n) as f64 / b.decode_wall.max(1e-9)
     );
     // Per-image results and cross-position determinism.
