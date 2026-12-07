@@ -6,6 +6,34 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
+/// Which clean pages: the original stress fixtures, the realistic documents (ids `rd_*`), or both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageFamily {
+    Stress,
+    Realistic,
+    All,
+}
+
+impl PageFamily {
+    pub fn from_name(s: &str) -> Option<PageFamily> {
+        match s {
+            "stress" => Some(PageFamily::Stress),
+            "realistic" => Some(PageFamily::Realistic),
+            "all" => Some(PageFamily::All),
+            _ => None,
+        }
+    }
+
+    pub fn contains(self, id: &str) -> bool {
+        let realistic = crate::docs::is_realistic(id);
+        match self {
+            PageFamily::Stress => !realistic,
+            PageFamily::Realistic => realistic,
+            PageFamily::All => true,
+        }
+    }
+}
+
 /// An axis-aligned pixel box, half-open (`x1`, `y1` exclusive).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rect {

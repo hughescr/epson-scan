@@ -12,9 +12,10 @@ use serde_json::{Value, json};
 
 use crate::apply::{Rendered, render};
 use crate::output::{Encoded, encode};
-use crate::page::{self, Page};
+use crate::page::{self, Page, PageFamily};
 use crate::plan::{Filter, VariantPlan, plan_set};
 use crate::stage::StageSpec;
+use crate::trap::Trap;
 
 pub struct GenOptions {
     pub clean_dir: PathBuf,
@@ -22,6 +23,8 @@ pub struct GenOptions {
     pub seed: u64,
     pub jobs: usize,
     pub pages: Option<Vec<String>>,
+    /// Which clean pages to use when `pages` is not given.
+    pub family: PageFamily,
     pub filter: Filter,
 }
 
@@ -69,10 +72,20 @@ pub fn manifest(plan: &VariantPlan, page: &Page, r: &Rendered, enc: &Encoded, fi
     })
 }
 
+type Pages = BTreeMap<String, Arc<Page>>;
+
+/// The pages a variant of `id` may draw on (show-through shows another page from behind): only pages of
+/// its own family, so adding realistic pages to a clean directory leaves every stress variant unchanged.
+pub fn same_family(all: &Pages, id: &str) -> Pages {
+    let own = crate::docs::is_realistic(id);
+    all.iter().filter(|(k, _)| crate::docs::is_realistic(k) == own).map(|(k, v)| (k.clone(), Arc::clone(v))).collect()
+}
+
 fn write_variant(
     plan: &VariantPlan,
     page: &Page,
-    pages: &BTreeMap<String, Arc<Page>>,
+    pages: &Pages,
+    traps: &BTreeMap<String, Trap>,
     opts: &GenOptions,
 ) -> Result<(Value, u64), String> {
     let r = render(page, pages, &plan.stages, plan.bg);
@@ -82,7 +95,11 @@ fn write_variant(
     let file = format!("{}.{}", plan.id, enc.ext);
     fs::write(dir.join(&file), &enc.bytes).map_err(|e| format!("{file}: {e}"))?;
     let rel = format!("variants/{}/{file}", plan.page);
-    let m = manifest(plan, page, &r, &enc, &rel, opts.seed);
+    let mut m = manifest(plan, page, &r, &enc, &rel, opts.seed);
+    // Only twin pages of the realistic family have a trap; every other manifest is unchanged.
+    if let Some(t) = traps.get(&page.id) {
+        m["trap"] = t.to_json();
+    }
     let text = serde_json::to_string_pretty(&m).map_err(|e| e.to_string())?;
     fs::write(dir.join(format!("{}.json", plan.id)), text).map_err(|e| e.to_string())?;
     let index = json!({ "variant": plan.id, "page": plan.page, "family": plan.family.name(), "label": plan.label,
@@ -103,9 +120,19 @@ pub fn generate(opts: &GenOptions) -> Result<GenReport, String> {
             }
             p.clone()
         }
-        None => all.keys().cloned().collect(),
+        None => all.keys().filter(|id| opts.family.contains(id)).cloned().collect(),
     };
+    if ids.is_empty() {
+        return Err(format!("no clean pages of the requested family in {}", opts.clean_dir.display()));
+    }
     let plans = plan_set(&ids, opts.seed, &opts.filter);
+    let (stress, realistic) = (same_family(&all, ""), same_family(&all, crate::docs::PREFIX));
+    let mut traps = BTreeMap::new();
+    for id in ids.iter().filter(|id| crate::docs::is_realistic(id)) {
+        if let Some(t) = crate::trap::load(&opts.clean_dir, id)? {
+            traps.insert(id.clone(), t);
+        }
+    }
     fs::create_dir_all(&opts.out_dir).map_err(|e| e.to_string())?;
     let pool = rayon::ThreadPoolBuilder::new().num_threads(opts.jobs.max(1)).build().map_err(|e| e.to_string())?;
     let done = AtomicUsize::new(0);
@@ -115,7 +142,8 @@ pub fn generate(opts: &GenOptions) -> Result<GenReport, String> {
         plans
             .par_iter()
             .map(|p| {
-                let r = write_variant(p, &all[&p.page], &all, opts);
+                let own = if crate::docs::is_realistic(&p.page) { &realistic } else { &stress };
+                let r = write_variant(p, &all[&p.page], own, &traps, opts);
                 let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                 if n.is_multiple_of(100) || n == total {
                     eprintln!("{n}/{total} variants");
@@ -145,7 +173,7 @@ pub fn replay(manifest_path: &Path, clean_dir: &Path) -> Result<(Rendered, Encod
     let bg = if m["scanner_background"].as_str() == Some("white") { "white" } else { "dark" };
     let specs: Vec<StageSpec> =
         m["stages"].as_array().ok_or("stages")?.iter().map(StageSpec::from_json).collect::<Result<_, _>>()?;
-    let pages = page::load_all(clean_dir)?;
+    let pages = same_family(&page::load_all(clean_dir)?, page_id);
     let page = pages.get(page_id).ok_or_else(|| format!("no clean page {page_id}"))?;
     let r = render(page, &pages, &specs, bg);
     let enc = encode(&r.image, &r.out);

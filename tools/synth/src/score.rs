@@ -14,6 +14,8 @@
 
 use std::collections::HashMap;
 
+use crate::trap::Trap;
+
 pub fn lev<T: PartialEq>(a: &[T], b: &[T]) -> usize {
     let mut prev: Vec<usize> = (0..=b.len()).collect();
     let mut cur = vec![0; b.len() + 1];
@@ -157,6 +159,89 @@ pub fn score(truth: &str, got: &str) -> Score {
     }
 }
 
+/// What a reader did with the one printed value of a trap page that contradicts its context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TrapOutcome {
+    /// The printed value is in the reading (every occurrence the truth has).
+    AsPrinted,
+    /// The printed value is missing and the value the context predicts is in the reading in its place.
+    Corrected,
+    /// Neither: the value was misread, dropped or replaced by something else.
+    Other,
+    /// A stage destroyed the trap line, so the variant cannot say.
+    Excluded,
+}
+
+impl TrapOutcome {
+    pub fn name(self) -> &'static str {
+        match self {
+            TrapOutcome::AsPrinted => "as_printed",
+            TrapOutcome::Corrected => "corrected",
+            TrapOutcome::Other => "other",
+            TrapOutcome::Excluded => "excluded",
+        }
+    }
+}
+
+/// Counts of trap outcomes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TrapCounts {
+    pub as_printed: usize,
+    pub corrected: usize,
+    pub other: usize,
+    pub excluded: usize,
+}
+
+impl TrapCounts {
+    pub fn add(&mut self, o: TrapOutcome) {
+        match o {
+            TrapOutcome::AsPrinted => self.as_printed += 1,
+            TrapOutcome::Corrected => self.corrected += 1,
+            TrapOutcome::Other => self.other += 1,
+            TrapOutcome::Excluded => self.excluded += 1,
+        }
+    }
+}
+
+/// Occurrences of `needle` in `hay` as a whole token: no ASCII letter or digit directly before or after,
+/// so `2 Early` is not found inside `12 Early` and `1,238.00` not inside `11,238.00`.
+fn count_token(hay: &str, needle: &str) -> usize {
+    if needle.is_empty() {
+        return 0;
+    }
+    let (h, n) = (norm(hay), norm(needle));
+    let mut count = 0;
+    let mut from = 0;
+    while let Some(i) = h[from..].find(&n) {
+        let (a, b) = (from + i, from + i + n.len());
+        let before_ok = h[..a].chars().next_back().is_none_or(|c| !c.is_ascii_alphanumeric());
+        let after_ok = h[b..].chars().next().is_none_or(|c| !c.is_ascii_alphanumeric());
+        if before_ok && after_ok {
+            count += 1;
+        }
+        from = a + h[a..].chars().next().map_or(1, char::len_utf8);
+    }
+    count
+}
+
+/// Classify a reading of a trap page. `truth` is the page's truth lines; the printed value must occur in the
+/// reading as often as in the truth to count as read as printed; otherwise, if the predicted value occurs
+/// more often than in the truth, the reader corrected it.
+pub fn classify_trap(truth: &[String], reading: &str, trap: &Trap, excluded: &[usize]) -> TrapOutcome {
+    if excluded.contains(&trap.line) {
+        return TrapOutcome::Excluded;
+    }
+    let all = truth.join("\n");
+    let (printed_in_truth, expected_in_truth) = (count_token(&all, &trap.printed), count_token(&all, &trap.expected));
+    if count_token(reading, &trap.printed) >= printed_in_truth.max(1) {
+        TrapOutcome::AsPrinted
+    } else if count_token(reading, &trap.expected) > expected_in_truth {
+        TrapOutcome::Corrected
+    } else {
+        TrapOutcome::Other
+    }
+}
+
 /// Truth text of a variant: every truth line except the excluded ones.
 pub fn variant_truth(truth: &[String], excluded: &[usize]) -> String {
     truth.iter().enumerate().filter(|(i, _)| !excluded.contains(i)).map(|(_, l)| l.as_str()).collect::<Vec<_>>().join("\n")
@@ -171,4 +256,79 @@ pub fn strip_inserted(reading: &str, inserted: &[String]) -> String {
         }
     }
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn trap(line: usize, printed: &str, expected: &str) -> Trap {
+        Trap {
+            kind: "total_sum".into(),
+            field: "total".into(),
+            line,
+            printed: printed.into(),
+            expected: expected.into(),
+            note: String::new(),
+        }
+    }
+
+    fn truth() -> Vec<String> {
+        ["Subtotal 40.00", "Tax 3.30", "Total 53.30", "Thank you"].map(String::from).to_vec()
+    }
+
+    #[test]
+    fn a_reader_that_copies_the_printed_value_is_as_printed() {
+        let t = trap(2, "53.30", "43.30");
+        let r = classify_trap(&truth(), "Subtotal 40.00\nTax 3.30\nTotal $53.30\nThank you", &t, &[]);
+        assert_eq!(r, TrapOutcome::AsPrinted);
+    }
+
+    #[test]
+    fn a_reader_that_substitutes_the_predicted_value_corrected_it() {
+        let t = trap(2, "53.30", "43.30");
+        let r = classify_trap(&truth(), "Subtotal 40.00\nTax 3.30\nTotal 43.30\nThank you", &t, &[]);
+        assert_eq!(r, TrapOutcome::Corrected);
+    }
+
+    #[test]
+    fn any_other_reading_of_the_value_is_other() {
+        let t = trap(2, "53.30", "43.30");
+        assert_eq!(classify_trap(&truth(), "Subtotal 40.00\nTax 3.30\nTotal 58.30", &t, &[]), TrapOutcome::Other);
+        assert_eq!(classify_trap(&truth(), "Subtotal 40.00\nTax 3.30", &t, &[]), TrapOutcome::Other);
+    }
+
+    #[test]
+    fn a_destroyed_trap_line_is_excluded_not_counted() {
+        let t = trap(2, "53.30", "43.30");
+        assert_eq!(classify_trap(&truth(), "nothing", &t, &[2]), TrapOutcome::Excluded);
+    }
+
+    #[test]
+    fn whole_tokens_only() {
+        assert_eq!(count_token("12 Early withdrawal penalty", "2 Early withdrawal penalty"), 0);
+        assert_eq!(count_token("a 2 Early withdrawal penalty b", "2 Early withdrawal penalty"), 1);
+        assert_eq!(count_token("Total 11,238.00 and 1,238.00.", "1,238.00"), 1);
+        assert_eq!(count_token("x", ""), 0);
+    }
+
+    #[test]
+    fn the_predicted_value_already_in_the_truth_is_not_a_correction() {
+        // the expected value 40.00 also appears elsewhere on the page: finding it once is not evidence
+        let truth: Vec<String> = ["Subtotal 40.00", "Total 40.50"].map(String::from).to_vec();
+        let t = trap(1, "40.50", "40.00");
+        assert_eq!(classify_trap(&truth, "Subtotal 40.00\nTotal 41.50", &t, &[]), TrapOutcome::Other);
+        assert_eq!(classify_trap(&truth, "Subtotal 40.00\nTotal 40.00", &t, &[]), TrapOutcome::Corrected);
+    }
+
+    #[test]
+    fn counts_add_up() {
+        let mut c = TrapCounts::default();
+        for o in
+            [TrapOutcome::AsPrinted, TrapOutcome::AsPrinted, TrapOutcome::Corrected, TrapOutcome::Other, TrapOutcome::Excluded]
+        {
+            c.add(o);
+        }
+        assert_eq!(c, TrapCounts { as_printed: 2, corrected: 1, other: 1, excluded: 1 });
+    }
 }

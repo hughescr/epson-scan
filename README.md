@@ -972,8 +972,8 @@ realistic pages it is also form grids, thermal-receipt shading and barcodes
 
 `synth docs` lists them (`--json` for tools). All names, numbers and
 addresses are invented: SSNs start 9xx, phone numbers are `555-01xx`, cities
-and ZIP codes are real and the streets are not, routing numbers and IBAN bank
-codes are in unassigned ranges. Real institutions appear only where the
+and ZIP codes are real and the streets are not, and the bank routing number
+has a Federal Reserve prefix that is not assigned. Real institutions appear only where the
 document needs one (IRS, CRA, a state DMV, the IRS form numbers). There are no
 logos or seals.
 

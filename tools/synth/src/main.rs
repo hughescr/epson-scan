@@ -7,17 +7,23 @@ use std::process::{Command, ExitCode};
 
 use serde_json::Value;
 
+use synth::docs;
+use synth::page::PageFamily;
 use synth::plan::{Family, Filter};
-use synth::score::{Score, score, strip_inserted, variant_truth};
+use synth::score::{Score, TrapCounts, classify_trap, score, strip_inserted, variant_truth};
 use synth::set::{GenOptions, generate, replay};
 use synth::stage::{Kind, Severity};
+use synth::trap::Trap;
 use synth::{check, page, params};
 
 const USAGE: &str = "synth: synthetic OCR test set (see tools/synth in the repository README)
 
 USAGE
-  synth pages    [--clean DIR]                       render the clean pages (zsh + ImageMagick)
-  synth generate [--clean DIR] [--out DIR] [--seed N] [--jobs N]
+  synth pages    [--clean DIR] [--family stress|realistic|all] [--pages a,b] [--jobs N]
+                                                     render the clean pages (stress: zsh + ImageMagick;
+                                                     realistic: the built-in document generators + ImageMagick)
+  synth docs     [--json]                            list the realistic documents, their pages and trap twins
+  synth generate [--clean DIR] [--out DIR] [--seed N] [--jobs N] [--family stress|realistic|all]
                  [--pages a,b] [--stages a,b] [--severities mild,typical,harsh] [--families clean,single,mix]
   synth stages   [--json]                            stage list with parameter ranges per severity
   synth check-pages [--clean DIR]                    do the line boxes cover the ink
@@ -25,7 +31,8 @@ USAGE
   synth score    --set DIR --readings DIR            score DIR/<variant>.txt readings against the truth,
                                                      leaving out the lines each manifest marks damaged
 
-Defaults: --clean out/clean, --out out (both under tools/synth), --seed 20241207, --jobs 6.";
+Defaults: --clean out/clean, --out out (both under tools/synth), --seed 20241207, --jobs 6, --family all.
+--family picks pages by id: the realistic documents are the ids that start with `rd_`, every other page is stress.";
 
 fn crate_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -81,6 +88,73 @@ fn family_from(s: &str) -> Option<Family> {
     [Family::Clean, Family::Single, Family::Mix].into_iter().find(|f| f.name() == s)
 }
 
+fn parse_family(a: &mut Args) -> Result<PageFamily, String> {
+    match a.value("--family")? {
+        None => Ok(PageFamily::All),
+        Some(s) => PageFamily::from_name(&s).ok_or_else(|| format!("--family: `{s}` is not stress, realistic or all")),
+    }
+}
+
+/// Stress pages come from `pages/render.zsh`, realistic ones from the document generators.
+fn render_pages(clean: &std::path::Path, family: PageFamily, only: Option<&[String]>, jobs: usize) -> Result<(), String> {
+    let wanted = |id: &str| family.contains(id) && only.is_none_or(|o| o.iter().any(|x| x == id));
+    let realistic: Vec<_> = docs::all_pages().into_iter().filter(|p| wanted(&p.id)).collect();
+    let stress_args: Vec<String> =
+        only.map_or_else(Vec::new, |o| o.iter().filter(|id| wanted(id) && !docs::is_realistic(id)).cloned().collect());
+    if let Some(o) = only {
+        let known: Vec<String> = docs::all_pages().into_iter().map(|p| p.id).collect();
+        if let Some(bad) = o.iter().find(|id| docs::is_realistic(id) && !known.contains(id)) {
+            return Err(format!("--pages: no realistic page `{bad}` (see `synth docs`)"));
+        }
+    }
+    // Stress pages: every page when no --pages, else the named stress pages (none named means none to draw).
+    let draw_stress = family != PageFamily::Realistic && (only.is_none() || !stress_args.is_empty());
+    if draw_stress {
+        let script = crate_dir().join("pages/render.zsh");
+        let st = Command::new("zsh").arg(&script).arg(clean).args(&stress_args).status().map_err(|e| format!("zsh: {e}"))?;
+        if !st.success() {
+            return Err(format!("{} failed", script.display()));
+        }
+    }
+    if !realistic.is_empty() {
+        docs::render::render_all(&realistic, clean, jobs)?;
+        println!("{} realistic pages -> {}", realistic.len(), clean.display());
+    }
+    Ok(())
+}
+
+fn list_docs(json: bool) -> Result<(), String> {
+    let mut rows = Vec::new();
+    for d in docs::registry() {
+        let base = docs::build(&d, false);
+        let twin = if d.has_twin { docs::build(&d, true) } else { Vec::new() };
+        rows.push((d.name, d.kind, base, twin));
+    }
+    if json {
+        let v: Vec<Value> = rows
+            .iter()
+            .map(|(n, k, b, t)| {
+                serde_json::json!({ "document": n, "type": k, "pages": b.iter().map(|p| &p.id).collect::<Vec<_>>(),
+                    "twin_pages": t.iter().map(|p| &p.id).collect::<Vec<_>>(),
+                    "traps": t.iter().filter_map(|p| p.trap.as_ref().map(|x| x.to_json())).collect::<Vec<_>>() })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?);
+        return Ok(());
+    }
+    println!("document\ttype\tpages\ttwin\ttrap");
+    for (n, k, b, t) in &rows {
+        let trap = t
+            .iter()
+            .filter_map(|p| p.trap.as_ref())
+            .map(|x| format!("{}: {} printed {} expected {}", x.kind, x.field, x.printed, x.expected))
+            .collect::<Vec<_>>()
+            .join("; ");
+        println!("{n}\t{k}\t{}\t{}\t{trap}", b.len(), if t.is_empty() { "-" } else { "yes" });
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let mut argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.is_empty() || argv[0] == "-h" || argv[0] == "--help" {
@@ -92,16 +166,23 @@ fn run() -> Result<(), String> {
     let clean = a.value("--clean")?.map_or_else(|| crate_dir().join("out/clean"), PathBuf::from);
     match cmd.as_str() {
         "pages" => {
+            let family = parse_family(&mut a)?;
+            let jobs = a.value("--jobs")?.map_or(Ok(6), |s| s.parse::<usize>().map_err(|e| format!("--jobs: {e}")))?;
+            let only = a.list("--pages", |s| Some(s.to_string()))?;
             a.done()?;
-            let script = crate_dir().join("pages/render.zsh");
-            let st = Command::new("zsh").arg(&script).arg(&clean).status().map_err(|e| format!("zsh: {e}"))?;
-            if st.success() { Ok(()) } else { Err(format!("{} failed", script.display())) }
+            render_pages(&clean, family, only.as_deref(), jobs)
+        }
+        "docs" => {
+            let json = a.flag("--json");
+            a.done()?;
+            list_docs(json)
         }
         "generate" => {
             let out_dir = a.value("--out")?.map_or_else(|| crate_dir().join("out"), PathBuf::from);
             let seed = a.value("--seed")?.map_or(Ok(20_241_207), |s| s.parse::<u64>().map_err(|e| format!("--seed: {e}")))?;
             let jobs = a.value("--jobs")?.map_or(Ok(6), |s| s.parse::<usize>().map_err(|e| format!("--jobs: {e}")))?;
             let pages = a.list("--pages", |s| Some(s.to_string()))?;
+            let family = parse_family(&mut a)?;
             let mut filter = Filter::default();
             if let Some(v) = a.list("--stages", Kind::from_name)? {
                 filter.stages = v;
@@ -113,7 +194,7 @@ fn run() -> Result<(), String> {
                 filter.families = v;
             }
             a.done()?;
-            let r = generate(&GenOptions { clean_dir: clean, out_dir: out_dir.clone(), seed, jobs, pages, filter })?;
+            let r = generate(&GenOptions { clean_dir: clean, out_dir: out_dir.clone(), seed, jobs, pages, family, filter })?;
             println!(
                 "{} variants from {} pages, {:.1} MB, {:.1} s -> {}",
                 r.variants,
@@ -191,6 +272,9 @@ fn score_set(set: &std::path::Path, readings: &std::path::Path) -> Result<(), St
         "variant\tpage\tfamily\tlabel\tseverity\texcluded\twords\tword_err\tbag_err\tchars\tchar_err\tdigit_strings\tdigit_missing\tdigit_extra\tstar_runs\tstar_missing\tstar_extra\tstar_char_delta"
     );
     let mut by_stage: BTreeMap<(String, String), Score> = BTreeMap::new();
+    let mut trap_rows: Vec<String> = Vec::new();
+    let mut trap_by: BTreeMap<(String, String), TrapCounts> = BTreeMap::new();
+    let mut trap_all = TrapCounts::default();
     let mut missing = 0usize;
     for v in index["variants"].as_array().ok_or("variants")? {
         let id = v["variant"].as_str().unwrap_or_default();
@@ -214,6 +298,22 @@ fn score_set(set: &std::path::Path, readings: &std::path::Path) -> Result<(), St
             .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
             .unwrap_or_default();
         let s = score(&variant_truth(&truth, &excluded), &strip_inserted(&reading, &inserted));
+        if !m["trap"].is_null() {
+            let trap = Trap::from_json(&m["trap"]).map_err(|e| format!("{id}: {e}"))?;
+            let outcome = classify_trap(&truth, &reading, &trap, &excluded);
+            let label = m["label"].as_str().unwrap_or_default().to_string();
+            let sev = m["severity"].as_str().unwrap_or("-").to_string();
+            trap_rows.push(format!(
+                "{id}\t{}\t{label}\t{sev}\t{}\t{}\t{}\t{}",
+                m["page"].as_str().unwrap_or_default(),
+                outcome.name(),
+                trap.kind,
+                trap.printed,
+                trap.expected
+            ));
+            trap_by.entry((label, sev)).or_default().add(outcome);
+            trap_all.add(outcome);
+        }
         let (label, sev) =
             (m["label"].as_str().unwrap_or_default().to_string(), m["severity"].as_str().unwrap_or("-").to_string());
         println!(
@@ -241,6 +341,21 @@ fn score_set(set: &std::path::Path, readings: &std::path::Path) -> Result<(), St
         println!(
             "{label}\t{sev}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             s.words, s.word_err, s.digit_strings, s.digit_missing, s.digit_extra, s.star_runs, s.star_missing, s.star_extra
+        );
+    }
+    if !trap_rows.is_empty() {
+        println!("\n== trap pages: what the reader did with the one printed value that contradicts its context");
+        println!("variant\tpage\tlabel\tseverity\toutcome\tkind\tprinted\texpected");
+        for r in &trap_rows {
+            println!("{r}");
+        }
+        println!("\n== trap outcomes per stage and severity: as_printed corrected other excluded");
+        for ((label, sev), c) in &trap_by {
+            println!("{label}\t{sev}\t{}\t{}\t{}\t{}", c.as_printed, c.corrected, c.other, c.excluded);
+        }
+        println!(
+            "all trap variants\t{} as_printed\t{} corrected\t{} other\t{} excluded",
+            trap_all.as_printed, trap_all.corrected, trap_all.other, trap_all.excluded
         );
     }
     if missing > 0 {

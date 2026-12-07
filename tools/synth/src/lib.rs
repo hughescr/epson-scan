@@ -7,7 +7,9 @@
 //! error can be traced to a defect and the variant rebuilt bit for bit.
 //!
 //! Layout of the crate:
-//! - [`page`]: clean pages (PNG, truth lines, line boxes).
+//! - [`page`]: clean pages (PNG, truth lines, line boxes). The stress family is drawn by
+//!   `pages/render.zsh`; [`docs`] draws the realistic family (documents with consistent arithmetic,
+//!   plus trap twins described by [`trap`]).
 //! - [`stage`], [`params`]: stage kinds, severities, parameter ranges, drawn specs.
 //! - [`apply`]: runs a spec on an image; [`stages`] holds the stage bodies.
 //! - [`plan`]: the set design (single-defect and realistic-mix variants).
@@ -22,6 +24,7 @@
 
 pub mod apply;
 pub mod check;
+pub mod docs;
 pub mod draw;
 pub mod image;
 pub mod jpeg;
@@ -34,3 +37,4 @@ pub mod score;
 pub mod set;
 pub mod stage;
 pub mod stages;
+pub mod trap;
