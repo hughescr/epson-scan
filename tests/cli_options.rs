@@ -51,6 +51,21 @@ fn the_engine_resolution_options_take_bounded_whole_numbers() {
 }
 
 #[test]
+fn the_page_input_options_take_off_or_a_bounded_print_size() {
+    for ok in ["0", "14", "16", "32"] {
+        parse(&["--ovis-glyph-px", ok]).unwrap_or_else(|e| panic!("{ok}: {e}"));
+    }
+    for bad in ["1", "13", "33", "-14", "x", "", "16.5", "1e1"] {
+        let error = parse(&["--ovis-glyph-px", bad]).expect_err(bad);
+        assert!(error.contains("--ovis-glyph-px"), "{bad}: {error}");
+    }
+    assert!(parse(&["--ovis-glyph-px"]).is_err());
+    // A switch with no value, on its own or with the print size.
+    parse(&["--ovis-compact"]).unwrap();
+    parse(&["--ovis-compact", "--ovis-glyph-px", "16"]).unwrap();
+}
+
+#[test]
 fn a06_allow_remote_readers_is_an_explicit_flag() {
     let spec = "openai:http://10.0.0.5:8080/v1#m";
     assert!(parse(&["--reader", spec]).is_err());

@@ -281,6 +281,19 @@ fn a_block_is_read_as_strips_and_its_reading_is_theirs_in_order() {
     assert_eq!((stats.calls, stats.failed), (2, 0));
     // The crops are the strips that were cut, not the blocks.
     assert_eq!((page.summary.crops.cut, page.summary.crops.failed), (4, 0));
+    // The summary says how many strips each block was cut into.
+    let strips: Vec<(usize, usize)> = page
+        .summary
+        .strips
+        .iter()
+        .map(|s| (s.block, s.strips))
+        .collect();
+    assert_eq!(strips, [(0, 2), (1, 2)]);
+    let text = page.summary.to_string();
+    assert!(
+        text.contains("\n  strips (s): block 0 in 2, block 1 in 2; 0 blocks read whole"),
+        "{text}"
+    );
     // The pixels once, then only the strips cut: no whole crop was needed.
     assert_eq!(cutter.gray_calls.load(Ordering::SeqCst), 1);
     assert_eq!(cutter.cut_calls.load(Ordering::SeqCst), 1);
@@ -472,6 +485,42 @@ fn a_strip_that_cannot_be_cut_fails_its_block_and_no_other() {
     assert_eq!((stats.calls, stats.failed), (2, 1));
     // Three of the four strips were cut; one was not.
     assert_eq!((page.summary.crops.cut, page.summary.crops.failed), (3, 1));
+    // The summary counts the blocks that were sent: not the left one.
+    let strips: Vec<(usize, usize)> = page
+        .summary
+        .strips
+        .iter()
+        .map(|s| (s.block, s.strips))
+        .collect();
+    assert_eq!(strips, [(1, 2)]);
+}
+
+#[test]
+fn a_block_whose_whole_crop_cannot_be_cut_is_not_noted_as_read_whole() {
+    let reader = Arc::new(StripReader::new("s", 48, small_floor()));
+    let readers: Vec<Box<dyn Reader>> = vec![Box::new(Shared(Arc::clone(&reader)))];
+    // No pixels, so no block is cut into strips; the left block's whole crop
+    // fails.
+    let cutter = InkCutter {
+        blind: true,
+        broken: Some((LEFT, 80)),
+        ..InkCutter::default()
+    };
+    let page = run(&readers, &cutter, DEFAULT_DPI, DEFAULT_CROP_BUDGET);
+    assert!(matches!(reading(&page, "s", 0), Err(ReadError::Image(_))));
+    assert!(reading(&page, "s", 1).is_ok());
+    let strips: Vec<(usize, usize)> = page
+        .summary
+        .strips
+        .iter()
+        .map(|s| (s.block, s.strips))
+        .collect();
+    assert_eq!(strips, [(1, 1)]);
+    let text = page.summary.to_string();
+    assert!(
+        text.contains("\n  strips (s): no block cut; 1 blocks read whole"),
+        "{text}"
+    );
 }
 
 #[test]

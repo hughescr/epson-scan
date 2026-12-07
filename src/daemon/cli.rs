@@ -11,6 +11,7 @@
 //!              [--workers N] [--reader-timeout SECS] [--allow-remote-readers]
 //!              [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]
 //!              [--paddle-min-pixels N] [--paddle-strip-lines N]
+//!              [--ovis-glyph-px N] [--ovis-compact]
 //!              [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS]
 //!              [--keep-spool] [--on-failure publish-partial|keep-spool]
 //!              [--blank-check ocr|pixels] [--blank-threshold X] [--strict]
@@ -79,7 +80,7 @@ const DAEMON_USAGE: &str = "usage: scand daemon [--config FILE] [--print-config]
 [--spool-dir DIR] [--reader SPEC]... [--tiebreak SPEC]... [--tiebreak-context LEVEL]\n  \
 [--workers N] [--reader-timeout SECS] [--allow-remote-readers]\n  \
 [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]\n  \
-[--paddle-min-pixels N] [--paddle-strip-lines N]\n  \
+[--paddle-min-pixels N] [--paddle-strip-lines N] [--ovis-glyph-px N] [--ovis-compact]\n  \
 [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS] [--keep-spool]\n  \
 [--on-failure publish-partial|keep-spool] [--blank-check ocr|pixels] [--blank-threshold X] [--strict]";
 

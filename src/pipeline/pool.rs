@@ -123,6 +123,29 @@ impl CropBudget {
         *used = used.saturating_sub(n);
         self.freed.notify_all();
     }
+
+    /// Take `n` bytes as [`take`](Self::take) does, held until the returned
+    /// [`Reservation`] is dropped: for working memory that is not a crop (a
+    /// page being reshaped).
+    pub(super) fn reserve(self: &Arc<Self>, n: usize, flush: impl FnMut()) -> Reservation {
+        self.take(n, flush);
+        Reservation {
+            budget: Arc::clone(self),
+            bytes: n,
+        }
+    }
+}
+
+/// Bytes of a [`CropBudget`] held for work in progress, given back on drop.
+pub(super) struct Reservation {
+    budget: Arc<CropBudget>,
+    bytes: usize,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.budget.give(self.bytes);
+    }
 }
 
 /// One block crop, counted in its [`CropBudget`] until it is dropped.

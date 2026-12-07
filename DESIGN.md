@@ -363,9 +363,9 @@ notifier, log), so tests drive it with a virtual clock and scripted timelines.
   `escl_port`, `esci2_port`, `scanner_name`, `pin_file`, `shutdown_wait_seconds`
   (1 to 600), `workers` (1 to 64), the file-name keys `name_model`,
   `name_context` and `name_timeout_seconds` (see Filename), the engine keys
-  `engine_dir`, `paddle_max_dpi`, `paddle_min_pixels`, `paddle_strip_lines`
-  and `ovis_max_pixels` (see Local model engines) and the acquisition limits
-  below.
+  `engine_dir`, `paddle_max_dpi`, `paddle_min_pixels`, `paddle_strip_lines`,
+  `ovis_max_pixels`, `ovis_glyph_px` and `ovis_compact` (see Local model
+  engines) and the acquisition limits below.
 - **Acquisition limits.** A scan that reaches any of these stops cleanly,
   releases the scanner and keeps the sides already complete. The daemon takes
   the values from the config file; `scand scan` uses the defaults.
@@ -1114,7 +1114,93 @@ can be mixed (`src/reader/engine.rs`).
   marker pair (`**` or `*`) split across a strip boundary is not unwrapped by
   the line-sensitive sanitiser and can raise a dispute against Vision's text.
   Only readers that ask for strips (`Reader::strip_policy`) get them, and
-  with none the flow of `queue_blocks` is unchanged.
+  with none the flow of `queue_blocks` is unchanged. The page summary says,
+  per strip reader, how many strips each block was cut into
+  (`PageSummary::strips`: counts only, no text).
+- **Page input.** Off by default, pending a check on real scans.
+  `--ovis-compact` (config `ovis_compact`) and `--ovis-glyph-px N`
+  (`ovis_glyph_px`, 0 = off or 14 to 32) are independent opt-ins of
+  `engine:ovis` that reshape each page before the engine reads it
+  (`Reader::page_policy`, `PagePolicy`; `pipeline/compact.rs` holds the pure
+  policy, `pipeline/pages.rs` the queueing). With neither option the reader's
+  requests are byte for byte what they were (a golden test in
+  `tests/engine_reader.rs` checks the header and the page bytes).
+  - *Ink and cuts.* A page whose median brightness is under 128 is never
+    touched. Otherwise the paper is found per 64 × 64 pixel tile as the median
+    of each of its red, green and blue values (so a locally white patch of a
+    grey page has white paper), and a tile whose median brightness is under 128
+    is ink as a whole. A pixel is ink if any channel is 16 or more from its
+    tile's paper (pale pencil and coloured ink count, not only dark ink); it
+    counts only if one of its 8 neighbours is ink too (dust is a single
+    pixel). Vision's line boxes, grown on every side by a quarter of the larger
+    of the line's text height (the mean of its two side edges, so a rotated
+    line has its own height) and its box's height (at most 200 px), count as
+    ink too, so the page is never cut through a line Vision saw. A row or
+    column is ink if it holds one counted ink pixel (a 1-px rule and a
+    two-pixel mark survive on both axes). The page is
+    cropped to the ink plus one median line height (the median text height of
+    Vision's lines with at least 3 characters); an interior blank run of rows
+    is shrunk to 1.5 line heights and a blank run of columns to 2.0, keeping
+    both ends of the run. No row or column of ink, and none inside a grown
+    line box, is dropped. If the compacted page would keep more than 90 % of
+    the area, compaction is skipped.
+  - *Print size.* A word's height is the mean of the two side edges of its
+    Vision quadrilateral (across its text, so a rotated word is measured by
+    its thickness), or its box's height if the quadrilateral gives none. The
+    smallest print is the 5th percentile of the word heights over words with
+    at least 2 alphanumeric characters; fewer than 5 such words, or no words,
+    leave the page as scanned. The scale is
+    `min(1, max(N / smallest print, 12 / least))`, where `least` is the
+    height of the smallest word with at least 1 alphanumeric character (a
+    legibility floor: the scaling never takes a word under 12 px); the pixel
+    count is the kept area times the scale squared, capped by
+    `ovis_max_pixels`, and not below the model's 448 × 448.
+  - *Exact grid.* The result is resized to a height and width that are
+    multiples of 32, with an area in [448², `ovis_max_pixels`], an aspect ratio
+    of at most 200:1, and that are a fixed point of the engine's own
+    `smart_resize` (written again here from its description; no engine source is
+    shared). `patchify` in the engine then finds the image already at the
+    grid's size and does not resize it again. The model's rounding is tried
+    first; if it misses, the four grids around the size asked for (each side
+    rounded down and up) are tried and the exact one nearest the asked size is
+    taken. No grid is larger than the kept pixels in either side, except that
+    kept pixels fewer than 448 × 448 are enlarged to the model's minimum. If no
+    such grid exists, the page is read as scanned. The kept rows and columns
+    are gathered from the decoded page (a shape that only scales keeps the
+    decoded raster as it is, no second copy) and scaled once with
+    `CoreGraphics` (`kCGInterpolationHigh`), then encoded as PNG (`imageio.rs`,
+    `RgbaImage`, `Cutter::reshape_page`).
+  - *Flow.* A page reading is plain text matched to Vision's words by order,
+    so no coordinate is mapped back. The policy needs Vision's words, so an
+    opted-in page is queued after Vision answers (the other page readers' pages
+    are queued before, so the engine reads while Vision works). The reshaping
+    runs on its own thread, with its own feed of the batch lane, beside the
+    cutting of the other readers' blocks, so neither waits for the other; its
+    pages are reshaped in batches of the reader's batch size (8 pages), by up
+    to 4 scoped threads. Before a page is decoded its header is read
+    (`Cutter::page_header`): a page with an orientation tag other than 1, one
+    whose header cannot be read, and one whose working bytes (width × height ×
+    4 × 2) pass 512 MiB are queued as scanned without a decode; any other page
+    reserves its working bytes from the run's crop budget (the producer waits
+    for room, the reservation is given back when the page is done), so the
+    pages reshaped at once are bounded by bytes as well as by threads. The
+    reshaped bytes are charged to the crop budget like a block crop. A page that
+    cannot be decoded or reshaped is queued as scanned. Once the run is
+    stopped (checked before each page) no further page is started; the pages
+    not started are queued as scanned, and the lane fails them as stopped
+    without reading them. There are no extra engine calls.
+  - *Diagnostics.* The page summary has a line per opted-in reader: the kept
+    fraction of the area, the smallest print in source pixels, the scale and
+    the grid, or the reason the page was left as scanned ("nothing to gain"
+    says whether the print needs no shrinking or the scaled page lands on the
+    same pixel limit as the page). The strips line of a strip reader counts only
+    the blocks that were sent to it: a block whose crop could not be cut is not
+    read whole.
+  - *Limits.* Compaction can change the structure the model reports (a table may
+    come back as separate lines). The ink test is local to a tile: scanner
+    edge shadows and show-through are untested. A reshaped page is not
+    the page Vision read, so nothing downstream may use the page's pixel
+    geometry for it.
 - **Refusals.** An engine reader and another reader of the same model family
   (a name heuristic; see `scand process`) are refused as a pair. An `engine:`
   spec is refused as a tiebreak tier and as the name model.
@@ -1244,7 +1330,8 @@ Accuracy evidence so far is synthetic, plus one real page:
 
 Provisional defaults, pending more real pages: PaddleOCR-VL crops capped at
 about 200 dpi, and OvisOCR2 at 2048² max pixels (the `--paddle-max-dpi` and
-`--ovis-max-pixels` defaults). Each server calls its library entry point
+`--ovis-max-pixels` defaults). The page input options (`--ovis-compact`,
+`--ovis-glyph-px`) are off by default. Each server calls its library entry point
 (`read_crops`, `read_pages`) once per batch. Speed work continues.
 
 ## PDF output

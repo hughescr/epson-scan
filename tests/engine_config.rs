@@ -9,11 +9,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use scand::config::{Config, Raw, parse_flags};
-use scand::reader::StripPolicy;
 use scand::reader::engine::{
-    DEFAULT_OVIS_MAX_PIXELS, DEFAULT_PADDLE_MAX_DPI, DEFAULT_PADDLE_MIN_PIXELS,
-    DEFAULT_PADDLE_STRIP_LINES,
+    DEFAULT_OVIS_GLYPH_PX, DEFAULT_OVIS_MAX_PIXELS, DEFAULT_PADDLE_MAX_DPI,
+    DEFAULT_PADDLE_MIN_PIXELS, DEFAULT_PADDLE_STRIP_LINES,
 };
+use scand::reader::{PagePolicy, StripPolicy};
 use serde_json::Value;
 
 static SERIAL: AtomicUsize = AtomicUsize::new(0);
@@ -449,5 +449,197 @@ fn the_command_lines_take_the_strip_options_and_refuse_strips_with_the_default_f
             "56448"
         ])
         .is_err()
+    );
+}
+
+// ---- the page input options of engine:ovis (off by default) -------------------
+
+#[test]
+fn the_page_input_options_default_to_off() {
+    let dirs = Dirs::new();
+    let c = resolve("{}", &dirs.home()).unwrap();
+    assert_eq!((c.ovis_glyph_px, c.ovis_compact), (0, false));
+    assert_eq!(DEFAULT_OVIS_GLYPH_PX, 0);
+    let printed: Value = serde_json::from_str(&c.to_json()).unwrap();
+    assert_eq!(printed["ovis_glyph_px"], 0);
+    assert_eq!(printed["ovis_compact"], false);
+    assert_eq!(resolve(&c.to_json(), &dirs.home()).unwrap(), c);
+    // An ovis reader with the defaults asks for no page reshaping.
+    let json = format!(
+        r#"{{"engine_dir": "{}", "readers": ["engine:ovis#{}"]}}"#,
+        dirs.engines().display(),
+        dirs.model()
+    );
+    let settings = resolve(&json, &dirs.home())
+        .unwrap()
+        .job_settings()
+        .unwrap();
+    assert_eq!(settings.readers[0].page_policy(), None);
+}
+
+#[test]
+fn each_page_input_option_alone_makes_the_reader_ask_for_reshaped_pages() {
+    let dirs = Dirs::new();
+    let policy = |options: &str| {
+        let json = format!(
+            r#"{{"engine_dir": "{}", {options} "readers": ["engine:ovis#{}"]}}"#,
+            dirs.engines().display(),
+            dirs.model()
+        );
+        let c = resolve(&json, &dirs.home()).unwrap();
+        assert_eq!(resolve(&c.to_json(), &dirs.home()).unwrap(), c);
+        c.job_settings().unwrap().readers[0].page_policy()
+    };
+    assert_eq!(
+        policy(r#""ovis_compact": true,"#),
+        Some(PagePolicy {
+            compact: true,
+            glyph_px: 0,
+            max_pixels: DEFAULT_OVIS_MAX_PIXELS
+        })
+    );
+    assert_eq!(
+        policy(r#""ovis_glyph_px": 16,"#),
+        Some(PagePolicy {
+            compact: false,
+            glyph_px: 16,
+            max_pixels: DEFAULT_OVIS_MAX_PIXELS
+        })
+    );
+    assert_eq!(
+        policy(r#""ovis_compact": true, "ovis_glyph_px": 14, "ovis_max_pixels": 2359296,"#),
+        Some(PagePolicy {
+            compact: true,
+            glyph_px: 14,
+            max_pixels: 2_359_296
+        })
+    );
+    // A paddle reader is not asked.
+    let json = format!(
+        r#"{{"engine_dir": "{}", "ovis_compact": true, "readers": ["engine:paddle#{}"]}}"#,
+        dirs.engines().display(),
+        dirs.model()
+    );
+    let settings = resolve(&json, &dirs.home())
+        .unwrap()
+        .job_settings()
+        .unwrap();
+    assert_eq!(settings.readers[0].page_policy(), None);
+}
+
+#[test]
+fn bad_page_input_values_name_their_key() {
+    let dirs = Dirs::new();
+    for (json, key) in [
+        (r#"{"ovis_glyph_px": 1}"#, "ovis_glyph_px"),
+        (r#"{"ovis_glyph_px": 13}"#, "ovis_glyph_px"),
+        (r#"{"ovis_glyph_px": 33}"#, "ovis_glyph_px"),
+        (r#"{"ovis_glyph_px": -1}"#, "ovis_glyph_px"),
+        (r#"{"ovis_glyph_px": 16.5}"#, "ovis_glyph_px"),
+        (r#"{"ovis_glyph_px": "16"}"#, "ovis_glyph_px"),
+        (r#"{"ovis_compact": "yes"}"#, "ovis_compact"),
+        (r#"{"ovis_compact": 1}"#, "ovis_compact"),
+    ] {
+        let error = resolve(json, &dirs.home()).expect_err(json);
+        assert!(error.contains(key), "{json}: {error}");
+    }
+    for ok in [0, 14, 16, 32] {
+        resolve(&format!(r#"{{"ovis_glyph_px": {ok}}}"#), &dirs.home()).unwrap();
+    }
+}
+
+#[test]
+fn the_daemon_flags_set_the_page_input_options() {
+    let dirs = Dirs::new();
+    let args = parse_flags(&os(&["--ovis-glyph-px", "18"])).unwrap();
+    assert_eq!(args.flags.ovis_glyph_px, Some(18));
+    assert_eq!(args.flags.ovis_compact, None);
+    let c = Config::resolve(args.flags, Some(&dirs.home())).unwrap();
+    assert_eq!((c.ovis_glyph_px, c.ovis_compact), (18, false));
+    let args = parse_flags(&os(&["--ovis-compact"])).unwrap();
+    assert_eq!(args.flags.ovis_compact, Some(true));
+    let c = Config::resolve(args.flags, Some(&dirs.home())).unwrap();
+    assert_eq!((c.ovis_glyph_px, c.ovis_compact), (0, true));
+    assert!(parse_flags(&os(&["--ovis-glyph-px", "20", "--ovis-glyph-px", "20"])).is_err());
+    for bad in ["13", "33", "x", "", "16.5"] {
+        let args = parse_flags(&os(&["--ovis-glyph-px", bad]));
+        if let Ok(args) = args {
+            assert!(
+                Config::resolve(args.flags, Some(&dirs.home())).is_err(),
+                "{bad}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_command_lines_take_the_page_input_options() {
+    let dirs = Dirs::new();
+    let engines = dirs.engines().display().to_string();
+    let spec = format!("engine:ovis#{}", dirs.model());
+    let process = |extra: &[&str]| {
+        let mut args = vec![
+            "--out",
+            "o.pdf",
+            "--engine-dir",
+            &engines,
+            "--reader",
+            &spec,
+        ];
+        args.extend_from_slice(extra);
+        args.push("page.jpg");
+        scand::pipeline::cli::parse_args(&os(&args))
+    };
+    let scan = |extra: &[&str]| {
+        let mut args = vec!["10.0.0.2", "--engine-dir", &engines, "--reader", &spec];
+        args.extend_from_slice(extra);
+        scand::scan::cli::parse_args(&os(&args))
+    };
+    // Neither option: pages as scanned.
+    assert_eq!(process(&[]).unwrap().readers[0].page_policy(), None);
+    assert_eq!(scan(&[]).unwrap().readers[0].page_policy(), None);
+    // Each alone, and both.
+    for (extra, compact, glyph_px) in [
+        (&["--ovis-compact"][..], true, 0),
+        (&["--ovis-glyph-px", "16"][..], false, 16),
+        (&["--ovis-compact", "--ovis-glyph-px", "16"][..], true, 16),
+        (&["--ovis-glyph-px", "14", "--ovis-compact"][..], true, 14),
+        (&["--ovis-glyph-px", "0", "--ovis-compact"][..], true, 0),
+    ] {
+        let want = Some(PagePolicy {
+            compact,
+            glyph_px,
+            max_pixels: DEFAULT_OVIS_MAX_PIXELS,
+        });
+        assert_eq!(process(extra).unwrap().readers[0].page_policy(), want);
+        assert_eq!(scan(extra).unwrap().readers[0].page_policy(), want);
+    }
+    // 0 is off.
+    assert_eq!(
+        process(&["--ovis-glyph-px", "0"]).unwrap().readers[0].page_policy(),
+        None
+    );
+    for bad in ["1", "13", "33", "-16", "x", "", "16.5"] {
+        let error = process(&["--ovis-glyph-px", bad]).err().expect(bad);
+        assert!(error.contains("--ovis-glyph-px"), "{bad}: {error}");
+        let error = scan(&["--ovis-glyph-px", bad]).err().expect(bad);
+        assert!(error.contains("--ovis-glyph-px"), "{bad}: {error}");
+    }
+    assert!(process(&["--ovis-glyph-px"]).is_err());
+    assert!(scan(&["--ovis-glyph-px"]).is_err());
+    // Given twice to `scand scan`.
+    assert!(scan(&["--ovis-glyph-px", "16", "--ovis-glyph-px", "16"]).is_err());
+    // The page size cap of the reader is the policy's cap.
+    let want = Some(PagePolicy {
+        compact: true,
+        glyph_px: 0,
+        max_pixels: 2_359_296,
+    });
+    assert_eq!(
+        process(&["--ovis-compact", "--ovis-max-pixels", "2359296"])
+            .unwrap()
+            .readers[0]
+            .page_policy(),
+        want
     );
 }

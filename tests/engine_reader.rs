@@ -1337,6 +1337,117 @@ fn default_options_send_the_requests_of_before() {
     assert_eq!(sent, ["crop:0|crop:1"]);
 }
 
+/// The same for the page reader: with no page input option, the request is
+/// the header and the page bytes that `engine:ovis` sent before the options
+/// existed, and the cutter is never asked to reshape anything.
+fn default_options_send_the_ovis_requests_of_before() {
+    let f = Fixture::new("echo");
+    let readers: Vec<Box<dyn Reader>> = vec![Box::new(f.reader(EngineKind::Ovis))];
+    let cutter = ReshapeCutter::default();
+    let images = [b"page".to_vec()];
+    let pages = run(&images, &|| vec![paragraph(false)], &readers, &cutter);
+    let log = f.log();
+    let headers: Vec<&str> = log
+        .iter()
+        .filter_map(|l| l.strip_prefix("ovis header "))
+        .collect();
+    // Captured from the reader before the page input options were added.
+    let golden = "{\"id\":0,\"items\":[{\"id\":0,\"len\":4}],\
+                  \"options\":{\"max_pixels\":4194304},\"type\":\"read\"}";
+    assert_eq!(headers, [golden]);
+    let sent: Vec<&str> = log
+        .iter()
+        .filter_map(|l| l.strip_prefix("ovis images "))
+        .collect();
+    assert_eq!(sent, ["page"]);
+    assert_eq!(cutter.reshaped.load(Ordering::SeqCst), 0);
+    assert!(matches!(pages[0].summary.page_inputs.as_slice(), []));
+}
+
+/// A cutter that reshapes every page into the bytes `reshaped` (after
+/// showing `decide` a white page of the size Vision reads), and counts the
+/// pages it reshaped.
+#[derive(Default)]
+struct ReshapeCutter {
+    reshaped: AtomicUsize,
+}
+
+impl Cutter for ReshapeCutter {
+    fn cut(&self, _image: &[u8], rects: &[PixelRect]) -> Vec<Result<Vec<u8>, String>> {
+        rects.iter().map(|_| Ok(b"crop".to_vec())).collect()
+    }
+
+    fn reshape_page(
+        &self,
+        _image: &[u8],
+        decide: &mut dyn FnMut(&scand::imageio::RgbaImage) -> Option<scand::imageio::PageShape>,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let white = scand::imageio::RgbaImage::new(3000, 3000, vec![255; 36_000_000]).unwrap();
+        Ok(decide(&white).map(|_| {
+            self.reshaped.fetch_add(1, Ordering::SeqCst);
+            b"reshaped".to_vec()
+        }))
+    }
+}
+
+/// With a page input option the engine is sent the reshaped page and the
+/// same options as ever (`max_pixels` is the reader's own), and each option
+/// works alone.
+fn each_page_input_option_alone_sends_a_reshaped_page() {
+    for (compact, glyph_px) in [(true, 0), (false, 16), (true, 16)] {
+        let f = Fixture::new("echo");
+        let reader = f
+            .reader(EngineKind::Ovis)
+            .with_ovis_compact(compact)
+            .with_ovis_glyph_px(glyph_px);
+        let readers: Vec<Box<dyn Reader>> = vec![Box::new(reader)];
+        let cutter = ReshapeCutter::default();
+        let images = [b"page".to_vec()];
+        let pages = run(&images, &|| vec![paragraph(false)], &readers, &cutter);
+        let log = f.log();
+        let headers: Vec<&str> = log
+            .iter()
+            .filter_map(|l| l.strip_prefix("ovis header "))
+            .collect();
+        let golden = "{\"id\":0,\"items\":[{\"id\":0,\"len\":8}],\
+                      \"options\":{\"max_pixels\":4194304},\"type\":\"read\"}";
+        assert_eq!(headers, [golden], "compact {compact}, glyph {glyph_px}");
+        let sent: Vec<&str> = log
+            .iter()
+            .filter_map(|l| l.strip_prefix("ovis images "))
+            .collect();
+        assert_eq!(sent, ["reshaped"]);
+        assert_eq!(cutter.reshaped.load(Ordering::SeqCst), 1);
+        let text = pages[0].summary.to_string();
+        assert!(text.contains("page input (engine:ovis): kept"), "{text}");
+    }
+}
+
+/// A page the cutter cannot reshape is read as scanned, with the request of
+/// before, and the summary says so.
+fn a_page_that_cannot_be_reshaped_is_sent_as_scanned() {
+    let f = Fixture::new("echo");
+    let reader = f.reader(EngineKind::Ovis).with_ovis_compact(true);
+    let readers: Vec<Box<dyn Reader>> = vec![Box::new(reader)];
+    let cutter = TextCutter {
+        text: None,
+        n: AtomicUsize::new(0),
+    };
+    let images = [b"page".to_vec()];
+    let pages = run(&images, &|| vec![paragraph(false)], &readers, &cutter);
+    let sent: Vec<String> = f
+        .log()
+        .iter()
+        .filter_map(|l| l.strip_prefix("ovis images ").map(str::to_owned))
+        .collect();
+    assert_eq!(sent, ["page"]);
+    let text = pages[0].summary.to_string();
+    assert!(
+        text.contains("page input (engine:ovis): left as scanned"),
+        "{text}"
+    );
+}
+
 // ---- strips and the input floor ------------------------------------------------
 
 /// Twelve lines of one block at 50 px pitch (boxes 100..140, 150..190, ...).
@@ -1722,6 +1833,9 @@ const TESTS: &[(&str, fn())] = tests![
     an_engine_cannot_be_a_tiebreak_tier,
     one_request_per_engine_per_document_chunk,
     default_options_send_the_requests_of_before,
+    default_options_send_the_ovis_requests_of_before,
+    each_page_input_option_alone_sends_a_reshaped_page,
+    a_page_that_cannot_be_reshaped_is_sent_as_scanned,
     strips_are_one_item_each_and_the_block_reads_as_its_strips_in_order,
     strips_count_against_the_engines_batch_limit,
     a_failed_strip_fails_its_block_and_the_server_lives_on,

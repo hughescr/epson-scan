@@ -363,6 +363,85 @@ Strips (`engine:paddle` only; off by default, pending a check on real scans):
   A conflicting pair is a usage error. A suggested setting to try:
   `--paddle-max-dpi 150 --paddle-min-pixels 56448 --paddle-strip-lines 4`.
   These options are off by default until they have been checked on real scans.
+  The run summary of each page says, per `engine:paddle` block, how many
+  strips the block was cut into (`strips (engine:paddle): block 0 in 3, block 1
+  in 2; 4 blocks read whole`). Only the blocks that were sent to the reader
+  are counted: a block whose crop could not be cut is not read whole, it
+  failed.
+
+Page input (`engine:ovis` only; off by default, pending a check on real scans).
+Each option works alone, and they work together:
+
+- `--ovis-compact` (`ovis_compact`, default off): read each page cropped to
+  its ink, with its blank bands shrunk. The paper is found per 64 x 64 pixel
+  tile (the median red, green and blue of the tile); a pixel is ink if any of
+  its channels is 16 or more levels from its tile's paper, so pale pencil
+  (grey 230 on white) and a coloured stamp are ink, and so is writing on a
+  white patch of a grey page. A tile whose median brightness is below 128 is
+  ink as a whole. An ink pixel counts only if one of its 8 neighbours is ink
+  too (a lone pixel is dust); a row or column with one counted ink pixel is
+  ink, so a 1-pixel rule and a two-pixel mark are kept. Vision's line boxes,
+  grown by a quarter of their text height, are ink too. The page is cropped to
+  the ink plus one median line height on each side. A blank run of rows
+  between two inked rows is shrunk to 1.5 line heights, and a blank run of
+  columns that spans the full height of the page to 2 line heights. A row or
+  column that holds ink, or that lies inside a grown line box, is never
+  removed. A footer under a large blank band and text running up the margin
+  are kept.
+- `--ovis-glyph-px N` (`ovis_glyph_px`, default 0 = off; 0 or 14 to 32): scale
+  the page so that its smallest print is N pixels tall. The height of a word
+  is measured across its text (a word running up the margin is measured by its
+  thickness, not its length). The smallest print is the 5th percentile of the
+  word heights, over the words with at least 2 letters or digits. The scale is
+  `min(1, max(N / height, 12 / least))`, where `least` is the height of the
+  smallest word with any letter or digit: a page is made smaller, never
+  larger, and the scaling never takes a word below 12 pixels (a small footnote
+  keeps the page at its own size). The page's pixel count is still capped by
+  `--ovis-max-pixels`, and the model's own minimum of 448 x 448 applies.
+
+The page is resized to an exact multiple-of-32 grid that the engine accepts as
+it is, so the engine does not resize it a second time; the grid nearest the
+size asked for is taken, and if there is no such grid, the page is read as
+scanned. The grid is never larger than the kept pixels in either side, except
+that a page of fewer than 448 x 448 pixels is enlarged to the model's
+minimum. A page is also read as scanned, and left untouched, when its median
+grey is below 128 (a dark page), Vision found no words, fewer than 5 words
+with 2 or more letters or digits were found, the page is not the size Vision
+read, the image carries an orientation tag other than upright, or reshaping it
+would take more than 512 MiB of memory (width x height x 8 bytes; the page is
+not decoded). Compaction alone is skipped when the compacted page would keep
+more than 90 % of the page's area; the scaling to the print size still
+applies. The run summary of each page says what was done (`page input
+(engine:ovis): kept 31 % of the area, smallest print 21.0 px, scale 0.76, grid
+80x104 patches (1280x1664 px)`; a patch is 16 px) or why the page was left as
+scanned (`page input (engine:ovis): left as scanned: ...`; "nothing to gain"
+says whether the print needs no shrinking or the scaled page lands on the same
+pixel limit as the page itself); it shows counts only, no text.
+
+Limits that are known and not yet checked on real scans:
+
+- Compaction can change the structure that the model reports. Rows of a table
+  that were far apart are now close together, and a table may come back as
+  separate lines instead of as a table.
+- Ink detection is local to a tile and not tested on real scans. Scanner edge
+  shadows and show-through from the other side of the page are not handled; a
+  shadow at the edge of a scan counts as ink and stops the crop there.
+- The reshaped page is scaled with the `CoreGraphics` high-quality
+  interpolation, and its PNG is what the engine reads.
+- A page waits for Vision before it is sent to the engine when either option
+  is on, because the policy needs Vision's words. Without the options the
+  engine reads while Vision works, as before. The pages are reshaped on their
+  own threads while the blocks for the other readers are cut, so neither
+  waits for the other. The memory a page takes to reshape (width x height x 8
+  bytes) is held in the 256 MiB crop budget while it is reshaped, so the pages
+  reshaped at once are bounded by bytes (and by 4 threads), and the reshaped
+  pages count against the same budget, the 8-page batch and the batch
+  deadline like any other crop. A page that cannot be decoded or reshaped is
+  read as scanned. Once a run is stopped no further page is started: the
+  pages not yet reshaped are handed to the engine's lane as scanned and fail
+  there as stopped, unread.
+- The reading is plain text that is matched to Vision's words by their order,
+  so nothing is mapped back to the page's own pixels.
 
 How they run: each engine is one child process per reader, started with the
 first batch of a run (or of the daemon's first document) and kept until
@@ -755,8 +834,8 @@ The keys are `readers`, `tiebreaks`, `tiebreak_context`, `out_dir`,
 `escl_port`, `esci2_port`, `scanner_fingerprint`, `scanner_name`, `pin_file`,
 `shutdown_wait_seconds`, `max_side_mib`, `max_job_mib`, `max_sides`,
 `scan_deadline_seconds`, `min_free_mib`, `engine_dir`, `paddle_max_dpi`,
-`paddle_min_pixels`, `paddle_strip_lines` and `ovis_max_pixels` (see **Local
-engine readers**). Each key is the flag of the same
+`paddle_min_pixels`, `paddle_strip_lines`, `ovis_max_pixels`, `ovis_glyph_px`
+and `ovis_compact` (see **Local engine readers**). Each key is the flag of the same
 name where there is one (`settle_seconds` is `--settle`,
 `reader_timeout_seconds` is `--reader-timeout`, and so on), and the scan
 settings mean what they mean for `scand scan`. `scanner_address` is a numeric

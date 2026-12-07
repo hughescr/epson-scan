@@ -16,12 +16,20 @@
 //! A cutter that is asked for a page's rectangles in one call cannot decode the
 //! page per block. Tests pass a fake cutter.
 //!
+//! [`Cutter::reshape_page`] is the same decode for a whole page: it lets the
+//! caller look at the page's colour pixels, then keeps the rows and columns
+//! that the caller chose and scales them to an exact size (the page input
+//! policy of `engine:ovis`, [`crate::pipeline::compact`]); a shape that only
+//! scales does not copy the page. [`Cutter::page_header`] gives the page's
+//! size and orientation without a decode, so the caller can reserve the
+//! memory first.
+//!
 //! [`strips`] cuts a block's rectangle into full-width strips of a few text
 //! lines for the readers that ask for them ([`crate::reader::StripPolicy`]).
 //! It is pure code on the block's pixels, which come from
 //! [`Cutter::cut_gray`].
 
-use crate::imageio::{DecodedImage, GrayImage, Mark, PixelRect};
+use crate::imageio::{DecodedImage, GrayImage, ImageHeader, Mark, PageShape, PixelRect, RgbaImage};
 use crate::layout::{self, Layout};
 use crate::vision;
 
@@ -160,6 +168,38 @@ pub trait Cutter: Sync {
             .collect()
     }
 
+    /// The size and orientation of the encoded page `image`, read from its
+    /// header without decoding it: what the page input policy needs to bound
+    /// the memory of a reshape and to leave a turned page alone. `Ok(None)`
+    /// (the default) if this cutter does not say; the page is then reshaped
+    /// without a reservation.
+    ///
+    /// # Errors
+    /// Why the header could not be read.
+    fn page_header(&self, image: &[u8]) -> Result<Option<ImageHeader>, String> {
+        let _ = image;
+        Ok(None)
+    }
+
+    /// Reshape one whole page for a page reader that asks for it
+    /// ([`crate::reader::PagePolicy`], [`crate::pipeline::compact`]): decode
+    /// `image` once, show `decide` its colour pixels, and if `decide` answers
+    /// with a [`PageShape`], return the page cut to its rows and columns and
+    /// scaled to its size, as a PNG. `Ok(None)` if `decide` answers `None`
+    /// (the page is sent as it is). The default cannot, and fails: the page
+    /// is then sent as scanned.
+    ///
+    /// # Errors
+    /// Why the page could not be decoded, cut or encoded.
+    fn reshape_page(
+        &self,
+        image: &[u8],
+        decide: &mut dyn FnMut(&RgbaImage) -> Option<PageShape>,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let _ = (image, decide);
+        Err("this cutter cannot reshape pages".to_owned())
+    }
+
     /// Like [`cut`](Self::cut), enlarging each crop by its own integer factor
     /// and encoding it as a grayscale PNG (the dispute tiebreaker's crops).
     /// The default cuts unscaled crops through [`cut`](Self::cut) and refuses
@@ -203,6 +243,41 @@ impl Cutter for ImageIoCutter {
                 .map(|&r| decoded.crop_gray(r).map_err(|e| e.to_string()))
                 .collect(),
             Err(e) => rects.iter().map(|_| Err(e.to_string())).collect(),
+        })
+    }
+
+    fn page_header(&self, image: &[u8]) -> Result<Option<ImageHeader>, String> {
+        ImageHeader::read(image)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    }
+
+    fn reshape_page(
+        &self,
+        image: &[u8],
+        decide: &mut dyn FnMut(&RgbaImage) -> Option<PageShape>,
+    ) -> Result<Option<Vec<u8>>, String> {
+        objc2::rc::autoreleasepool(|_| {
+            let rgba = DecodedImage::decode(image)
+                .and_then(|decoded| decoded.rgba())
+                .map_err(|e| e.to_string())?;
+            let Some(shape) = decide(&rgba) else {
+                return Ok(None);
+            };
+            // A shape that only scales keeps the page's own raster: no second
+            // copy of it.
+            let kept = if shape.keeps_all_of(rgba.width(), rgba.height()) {
+                rgba
+            } else {
+                let gathered = rgba
+                    .gather(&shape.rows, &shape.cols)
+                    .ok_or_else(|| "the kept rows and columns do not fit the page".to_owned())?;
+                drop(rgba);
+                gathered
+            };
+            kept.into_png_scaled(shape.width, shape.height)
+                .map(Some)
+                .map_err(|e| e.to_string())
         })
     }
 

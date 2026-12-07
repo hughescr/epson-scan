@@ -3,8 +3,10 @@
 //! time, with failures costing only their own items. Fake readers and a fake
 //! cutter; no model, no Vision.
 
+use std::time::Instant;
+
 use super::*;
-use crate::reader::{BatchItem, StripPolicy};
+use crate::reader::{BatchItem, PagePolicy, StripPolicy};
 
 /// How many batch calls of any [`Batcher`] sharing it run at once.
 #[derive(Default)]
@@ -49,6 +51,8 @@ struct Batcher {
     before: Option<Box<dyn Fn() + Send + Sync>>,
     /// The strips the reader asks for (`None`: whole blocks).
     strips: Option<StripPolicy>,
+    /// The page reshaping the reader asks for (`None`: pages as scanned).
+    pub(super) page_policy: Option<PagePolicy>,
 }
 
 impl Batcher {
@@ -66,6 +70,7 @@ impl Batcher {
             gate: Arc::clone(gate),
             before: None,
             strips: None,
+            page_policy: None,
         }
     }
 
@@ -89,6 +94,9 @@ impl Reader for Batcher {
     }
     fn strip_policy(&self) -> Option<StripPolicy> {
         self.strips
+    }
+    fn page_policy(&self) -> Option<PagePolicy> {
+        self.page_policy
     }
     fn begin_document(&self) {
         self.documents.fetch_add(1, Ordering::SeqCst);
@@ -228,6 +236,9 @@ impl<R: Reader> Reader for Shared<R> {
     }
     fn strip_policy(&self) -> Option<StripPolicy> {
         self.0.strip_policy()
+    }
+    fn page_policy(&self) -> Option<PagePolicy> {
+        self.0.page_policy()
     }
     fn begin_document(&self) {
         self.0.begin_document();
@@ -691,4 +702,548 @@ fn the_default_batch_call_reads_item_by_item_in_order() {
     assert_eq!(results[0].as_deref(), Ok("e:7"));
     assert!(matches!(results[1], Err(ReadError::Protocol(_))));
     assert_eq!(results[2].as_deref(), Ok("e:9"));
+}
+
+// ---- reshaped pages ------------------------------------------------------------
+
+/// A cutter that reshapes a page into the one byte `first byte + 100` (so a
+/// reader answers `name:101` for page 1), after showing `decide` a white
+/// 3000 x 3000 page. It notes whether it was called before Vision answered,
+/// and what shapes were decided.
+struct ReshapeCutter {
+    vision_done: Arc<AtomicBool>,
+    too_early: AtomicBool,
+    calls: AtomicUsize,
+    fail: bool,
+    shapes: Mutex<Vec<crate::imageio::PageShape>>,
+    /// What the header of every page says (`None`: the cutter does not say).
+    header: Option<crate::imageio::ImageHeader>,
+    /// How long a reshape takes.
+    nap: Duration,
+    /// How many reshapes run at once, and the most that did.
+    running: AtomicUsize,
+    peak: AtomicUsize,
+    /// When the first block was cut, and when the last reshape ended.
+    first_cut: Mutex<Option<Instant>>,
+    last_reshape: Mutex<Option<Instant>>,
+    /// Set when the first reshape starts (a stop flag to raise, if any).
+    stop_on_first: Option<Arc<AtomicBool>>,
+}
+
+impl ReshapeCutter {
+    fn new(vision_done: &Arc<AtomicBool>) -> Self {
+        Self {
+            vision_done: Arc::clone(vision_done),
+            too_early: AtomicBool::new(false),
+            calls: AtomicUsize::new(0),
+            fail: false,
+            shapes: Mutex::new(Vec::new()),
+            header: None,
+            nap: Duration::ZERO,
+            running: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            first_cut: Mutex::new(None),
+            last_reshape: Mutex::new(None),
+            stop_on_first: None,
+        }
+    }
+}
+
+impl Cutter for ReshapeCutter {
+    fn cut(&self, image: &[u8], rects: &[PixelRect]) -> Vec<Result<Vec<u8>, String>> {
+        self.first_cut
+            .lock()
+            .unwrap()
+            .get_or_insert_with(Instant::now);
+        FakeCutter::default().cut(image, rects)
+    }
+
+    fn page_header(&self, _image: &[u8]) -> Result<Option<crate::imageio::ImageHeader>, String> {
+        Ok(self.header)
+    }
+
+    fn reshape_page(
+        &self,
+        image: &[u8],
+        decide: &mut dyn FnMut(&crate::imageio::RgbaImage) -> Option<crate::imageio::PageShape>,
+    ) -> Result<Option<Vec<u8>>, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(now, Ordering::SeqCst);
+        if let Some(stop) = &self.stop_on_first {
+            stop.store(true, Ordering::SeqCst);
+        }
+        thread::sleep(self.nap);
+        self.running.fetch_sub(1, Ordering::SeqCst);
+        *self.last_reshape.lock().unwrap() = Some(Instant::now());
+        if !self.vision_done.load(Ordering::SeqCst) {
+            self.too_early.store(true, Ordering::SeqCst);
+        }
+        if self.fail {
+            return Err("no pixels".to_owned());
+        }
+        let white = crate::imageio::RgbaImage::new(3000, 3000, vec![255; 36_000_000]).unwrap();
+        Ok(decide(&white).map(|shape| {
+            self.shapes.lock().unwrap().push(shape);
+            vec![image[0] + 100]
+        }))
+    }
+}
+
+fn compacting() -> PagePolicy {
+    PagePolicy {
+        compact: true,
+        glyph_px: 0,
+        max_pixels: 4_194_304,
+    }
+}
+
+/// `pages` pages run through `readers` with `cutter`; `vision_done` is set
+/// when Vision answers.
+fn run_reshaped(
+    pages: u8,
+    readers: &[Box<dyn Reader>],
+    cutter: &ReshapeCutter,
+    vision_done: &Arc<AtomicBool>,
+) -> Vec<PreparedPage> {
+    let images: Vec<Vec<u8>> = (1..=pages).map(|p| vec![p]).collect();
+    prepare_with(
+        &images,
+        || {
+            vision_done.store(true, Ordering::SeqCst);
+            (0..pages).map(|_| Ok(two_columns())).collect()
+        },
+        readers,
+        &Options {
+            keep_readings: true,
+            ..Options::default()
+        },
+        cutter,
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_page_reader_with_a_policy_is_sent_reshaped_pages_once_vision_has_answered() {
+    let gate = Arc::new(Gate::default());
+    let mut engine = Batcher::new("pg", Scope::Page, 2, &gate);
+    engine.page_policy = Some(compacting());
+    let engine = Arc::new(engine);
+    let readers: Vec<Box<dyn Reader>> = vec![Box::new(Shared(Arc::clone(&engine)))];
+    let vision_done = Arc::new(AtomicBool::new(false));
+    let cutter = ReshapeCutter::new(&vision_done);
+    let pages = run_reshaped(3, &readers, &cutter, &vision_done);
+
+    // The reader's batches are its own size, whole document, and it never
+    // reads one item at a time.
+    assert_eq!(*engine.batches.lock().unwrap(), [2, 1]);
+    assert_eq!(engine.reads.load(Ordering::SeqCst), 0);
+    // Each page was reshaped, after Vision, once; the reader read the
+    // reshaped image.
+    assert_eq!(cutter.calls.load(Ordering::SeqCst), 3);
+    assert!(!cutter.too_early.load(Ordering::SeqCst));
+    for (p, page) in pages.iter().enumerate() {
+        assert_eq!(
+            page.readings[0].result.as_deref(),
+            Ok(format!("pg:{}", p + 101).as_str())
+        );
+        assert_eq!(page.summary.page_inputs.len(), 1);
+        assert_eq!(page.summary.page_inputs[0].reader, "pg");
+        let text = page.summary.to_string();
+        assert!(text.contains("\n  page input (pg): kept "), "{text}");
+        assert!(text.contains("smallest print 40.0 px"), "{text}");
+    }
+    // The shape is the plan of the module: an exact grid in the budget.
+    for shape in cutter.shapes.lock().unwrap().iter() {
+        assert_eq!((shape.width % 32, shape.height % 32), (0, 0));
+        assert!(!shape.rows.is_empty() && !shape.cols.is_empty());
+    }
+}
+
+#[test]
+fn a_page_the_cutter_cannot_reshape_is_read_as_scanned_and_says_so() {
+    let gate = Arc::new(Gate::default());
+    let mut engine = Batcher::new("pg", Scope::Page, 8, &gate);
+    engine.page_policy = Some(compacting());
+    let engine = Arc::new(engine);
+    let readers: Vec<Box<dyn Reader>> = vec![Box::new(Shared(Arc::clone(&engine)))];
+    let vision_done = Arc::new(AtomicBool::new(false));
+    let mut cutter = ReshapeCutter::new(&vision_done);
+    cutter.fail = true;
+    let pages = run_reshaped(2, &readers, &cutter, &vision_done);
+
+    assert_eq!(*engine.batches.lock().unwrap(), [2]);
+    for (p, page) in pages.iter().enumerate() {
+        // The page as scanned: its own first byte.
+        assert_eq!(
+            page.readings[0].result.as_deref(),
+            Ok(format!("pg:{}", p + 1).as_str())
+        );
+        assert_eq!(
+            page.summary.page_inputs[0].detail,
+            "left as scanned: the page could not be reshaped"
+        );
+    }
+}
+
+#[test]
+fn a_page_the_policy_leaves_alone_is_read_as_scanned_and_says_why() {
+    // The page is not the size Vision read: nothing is reshaped.
+    let gate = Arc::new(Gate::default());
+    let mut engine = Batcher::new("pg", Scope::Page, 8, &gate);
+    engine.page_policy = Some(compacting());
+    let engine = Arc::new(engine);
+    let readers: Vec<Box<dyn Reader>> = vec![Box::new(Shared(Arc::clone(&engine)))];
+    let vision_done = Arc::new(AtomicBool::new(false));
+    let cutter = ReshapeCutter::new(&vision_done);
+    let images: Vec<Vec<u8>> = vec![vec![1]];
+    let pages = prepare_with(
+        &images,
+        || {
+            vision_done.store(true, Ordering::SeqCst);
+            let mut small = two_columns();
+            small.width = 2999;
+            vec![Ok(small)]
+        },
+        &readers,
+        &Options {
+            keep_readings: true,
+            ..Options::default()
+        },
+        &cutter,
+    )
+    .unwrap();
+    assert_eq!(pages[0].readings[0].result.as_deref(), Ok("pg:1"));
+    assert_eq!(
+        pages[0].summary.page_inputs[0].detail,
+        "left as scanned: the page is not the size Vision read"
+    );
+    assert!(cutter.shapes.lock().unwrap().is_empty());
+}
+
+/// Whether a batch of `engine` started within `wait` of the start of
+/// Vision's work (run on a page reader's items; its `before` hook reports
+/// to `started`).
+fn batch_started_during_vision(policy: Option<PagePolicy>, wait: Duration) -> bool {
+    let gate = Arc::new(Gate::default());
+    let started = Arc::new(Finished::default());
+    let mut engine = Batcher::new("pg", Scope::Page, 8, &gate);
+    engine.page_policy = policy;
+    let reported = Arc::clone(&started);
+    engine.before = Some(Box::new(move || reported.add()));
+    let readers: Vec<Box<dyn Reader>> = vec![Box::new(Shared(Arc::new(engine)))];
+    let met = Arc::new(AtomicBool::new(false));
+    let saw = Arc::clone(&met);
+    let waits = Arc::clone(&started);
+    let images: Vec<Vec<u8>> = vec![vec![1], vec![2]];
+    let vision_done = Arc::new(AtomicBool::new(false));
+    let cutter = ReshapeCutter::new(&vision_done);
+    prepare_with(
+        &images,
+        || {
+            saw.store(waits.wait_for(1, wait), Ordering::SeqCst);
+            vision_done.store(true, Ordering::SeqCst);
+            (0..2).map(|_| Ok(two_columns())).collect()
+        },
+        &readers,
+        &Options::default(),
+        &cutter,
+    )
+    .unwrap();
+    met.load(Ordering::SeqCst)
+}
+
+#[test]
+fn without_a_policy_pages_go_to_the_engine_before_vision_answers() {
+    // As ever: the engine reads while Vision works.
+    assert!(batch_started_during_vision(None, Duration::from_secs(10)));
+    // A policy that asks for nothing is no policy.
+    let nothing = PagePolicy {
+        compact: false,
+        glyph_px: 0,
+        max_pixels: 4_194_304,
+    };
+    assert!(batch_started_during_vision(
+        Some(nothing),
+        Duration::from_secs(10)
+    ));
+}
+
+#[test]
+fn with_a_policy_pages_wait_for_vision() {
+    assert!(!batch_started_during_vision(
+        Some(compacting()),
+        Duration::from_millis(400)
+    ));
+}
+
+#[test]
+fn only_a_page_reader_is_reshaped() {
+    // A block reader that asks for reshaped pages gets its crops as ever.
+    let gate = Arc::new(Gate::default());
+    let mut engine = Batcher::new("bk", Scope::Block, 4, &gate);
+    engine.page_policy = Some(compacting());
+    let engine = Arc::new(engine);
+    let readers: Vec<Box<dyn Reader>> = vec![Box::new(Shared(Arc::clone(&engine)))];
+    let vision_done = Arc::new(AtomicBool::new(false));
+    let cutter = ReshapeCutter::new(&vision_done);
+    let pages = run_reshaped(1, &readers, &cutter, &vision_done);
+    assert_eq!(cutter.calls.load(Ordering::SeqCst), 0);
+    assert!(pages[0].summary.page_inputs.is_empty());
+    assert_eq!(*engine.batches.lock().unwrap(), [2]);
+}
+
+/// A header of a `side` x `side` page, upright.
+fn header(side: u32) -> crate::imageio::ImageHeader {
+    crate::imageio::ImageHeader {
+        width: side,
+        height: side,
+        orientation: None,
+    }
+}
+
+/// `pages` pages through a page reader with a policy, with `options` and
+/// `cutter` (which fails every reshape that gets as far as the decode, after
+/// the work it counts).
+fn run_reshaped_with(
+    pages: u8,
+    options: &Options,
+    cutter: &ReshapeCutter,
+    stop: Option<&AtomicBool>,
+) -> Vec<PreparedPage> {
+    let gate = Arc::new(Gate::default());
+    let mut engine = Batcher::new("pg", Scope::Page, 8, &gate);
+    engine.page_policy = Some(compacting());
+    let readers: Vec<Box<dyn Reader>> = vec![Box::new(Shared(Arc::new(engine)))];
+    let images: Vec<Vec<u8>> = (1..=pages).map(|p| vec![p]).collect();
+    prepare_stoppable(
+        &images,
+        || (0..pages).map(|_| Ok(two_columns())).collect(),
+        &readers,
+        options,
+        cutter,
+        stop,
+    )
+    .unwrap()
+}
+
+#[test]
+fn the_pages_in_flight_are_bounded_by_their_bytes() {
+    let vision_done = Arc::new(AtomicBool::new(true));
+    // A 3000 x 3000 page takes 72 000 000 bytes to reshape. With room for
+    // one of them (and 4 threads) the pages are reshaped one at a time ...
+    let mut cutter = ReshapeCutter::new(&vision_done);
+    cutter.header = Some(header(3000));
+    cutter.fail = true;
+    cutter.nap = Duration::from_millis(40);
+    let options = Options {
+        workers: 4,
+        crop_budget: 100_000_000,
+        keep_readings: true,
+        ..Options::default()
+    };
+    run_reshaped_with(6, &options, &cutter, None);
+    assert_eq!(cutter.calls.load(Ordering::SeqCst), 6);
+    assert_eq!(cutter.peak.load(Ordering::SeqCst), 1);
+    // ... and with room for several they overlap, up to the threads.
+    let mut cutter = ReshapeCutter::new(&vision_done);
+    cutter.header = Some(header(3000));
+    cutter.fail = true;
+    cutter.nap = Duration::from_millis(40);
+    let options = Options {
+        crop_budget: 1_000_000_000,
+        ..options
+    };
+    run_reshaped_with(6, &options, &cutter, None);
+    let peak = cutter.peak.load(Ordering::SeqCst);
+    assert!((2..=4).contains(&peak), "{peak}");
+}
+
+#[test]
+fn a_page_of_over_512_mib_is_sent_as_scanned_without_a_decode() {
+    let vision_done = Arc::new(AtomicBool::new(true));
+    let mut cutter = ReshapeCutter::new(&vision_done);
+    // 8192 x 8192 x 8 bytes = 512 MiB is the limit; one more row is over.
+    cutter.header = Some(crate::imageio::ImageHeader {
+        width: 8192,
+        height: 8193,
+        orientation: None,
+    });
+    let options = Options {
+        keep_readings: true,
+        ..Options::default()
+    };
+    let pages = run_reshaped_with(2, &options, &cutter, None);
+    assert_eq!(cutter.calls.load(Ordering::SeqCst), 0);
+    for (p, page) in pages.iter().enumerate() {
+        assert_eq!(
+            page.readings[0].result.as_deref(),
+            Ok(format!("pg:{}", p + 1).as_str())
+        );
+        let detail = &page.summary.page_inputs[0].detail;
+        assert!(
+            detail.starts_with("left as scanned: the page would take about 512 MiB"),
+            "{detail}"
+        );
+    }
+    // Exactly at the limit is reshaped.
+    let mut cutter = ReshapeCutter::new(&vision_done);
+    cutter.header = Some(crate::imageio::ImageHeader {
+        width: 8192,
+        height: 8192,
+        orientation: None,
+    });
+    cutter.fail = true;
+    run_reshaped_with(1, &options, &cutter, None);
+    assert_eq!(cutter.calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_page_with_an_orientation_other_than_up_is_sent_as_scanned() {
+    let vision_done = Arc::new(AtomicBool::new(true));
+    let options = Options {
+        keep_readings: true,
+        ..Options::default()
+    };
+    for (orientation, reshaped) in [
+        (Some(6), false),
+        (Some(3), false),
+        (Some(1), true),
+        (None, true),
+    ] {
+        let mut cutter = ReshapeCutter::new(&vision_done);
+        cutter.header = Some(crate::imageio::ImageHeader {
+            width: 3000,
+            height: 3000,
+            orientation,
+        });
+        let pages = run_reshaped_with(1, &options, &cutter, None);
+        let detail = &pages[0].summary.page_inputs[0].detail;
+        assert_eq!(
+            cutter.calls.load(Ordering::SeqCst),
+            usize::from(reshaped),
+            "{orientation:?}"
+        );
+        if reshaped {
+            assert!(detail.starts_with("kept "), "{detail}");
+        } else {
+            assert_eq!(
+                *detail,
+                format!(
+                    "left as scanned: the image is turned (orientation {})",
+                    orientation.unwrap()
+                )
+            );
+            // The reader read the page as scanned.
+            assert_eq!(pages[0].readings[0].result.as_deref(), Ok("pg:1"));
+        }
+    }
+}
+
+#[test]
+fn a_header_that_cannot_be_read_leaves_the_page_as_scanned() {
+    struct NoHeader(ReshapeCutter);
+    impl Cutter for NoHeader {
+        fn cut(&self, image: &[u8], rects: &[PixelRect]) -> Vec<Result<Vec<u8>, String>> {
+            self.0.cut(image, rects)
+        }
+        fn page_header(
+            &self,
+            _image: &[u8],
+        ) -> Result<Option<crate::imageio::ImageHeader>, String> {
+            Err("not an image".to_owned())
+        }
+    }
+    let vision_done = Arc::new(AtomicBool::new(true));
+    let cutter = NoHeader(ReshapeCutter::new(&vision_done));
+    let gate = Arc::new(Gate::default());
+    let mut engine = Batcher::new("pg", Scope::Page, 8, &gate);
+    engine.page_policy = Some(compacting());
+    let readers: Vec<Box<dyn Reader>> = vec![Box::new(Shared(Arc::new(engine)))];
+    let pages = prepare_with(
+        &[vec![1u8]],
+        || vec![Ok(two_columns())],
+        &readers,
+        &Options {
+            keep_readings: true,
+            ..Options::default()
+        },
+        &cutter,
+    )
+    .unwrap();
+    assert_eq!(
+        pages[0].summary.page_inputs[0].detail,
+        "left as scanned: the page could not be reshaped"
+    );
+    assert_eq!(pages[0].readings[0].result.as_deref(), Ok("pg:1"));
+}
+
+#[test]
+fn a_stopped_run_starts_no_more_pages() {
+    let vision_done = Arc::new(AtomicBool::new(true));
+    // Stopped before it starts: no page is reshaped.
+    let stopped = AtomicBool::new(true);
+    let cutter = ReshapeCutter::new(&vision_done);
+    let options = Options {
+        keep_readings: true,
+        ..Options::default()
+    };
+    let pages = run_reshaped_with(4, &options, &cutter, Some(&stopped));
+    assert_eq!(cutter.calls.load(Ordering::SeqCst), 0);
+    assert!(pages.iter().all(|p| p.summary.page_inputs.is_empty()));
+    assert!(
+        pages
+            .iter()
+            .all(|p| p.readings[0].result == Err(ReadError::Stopped))
+    );
+    // Stopped while the first page of a group is reshaped (one thread): the
+    // rest of the group, which is all one batch, is not started.
+    let flag = Arc::new(AtomicBool::new(false));
+    let mut cutter = ReshapeCutter::new(&vision_done);
+    cutter.stop_on_first = Some(Arc::clone(&flag));
+    cutter.nap = Duration::from_millis(30);
+    let options = Options {
+        workers: 1,
+        ..options
+    };
+    run_reshaped_with(5, &options, &cutter, Some(&flag));
+    assert_eq!(cutter.calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn block_cropping_does_not_wait_for_the_reshaping_of_pages() {
+    // A page reader that is reshaped (slowly) and a block reader beside it:
+    // the blocks are cut while the pages are being reshaped.
+    let gate = Arc::new(Gate::default());
+    let mut pages_engine = Batcher::new("pg", Scope::Page, 8, &gate);
+    pages_engine.page_policy = Some(compacting());
+    let blocks_engine = Batcher::new("bk", Scope::Block, 4, &gate);
+    let blocks_engine = Arc::new(blocks_engine);
+    let readers: Vec<Box<dyn Reader>> = vec![
+        Box::new(Shared(Arc::new(pages_engine))),
+        Box::new(Shared(Arc::clone(&blocks_engine))),
+    ];
+    let vision_done = Arc::new(AtomicBool::new(true));
+    let mut cutter = ReshapeCutter::new(&vision_done);
+    cutter.nap = Duration::from_millis(400);
+    cutter.fail = true;
+    let images: Vec<Vec<u8>> = vec![vec![1], vec![2]];
+    let pages = prepare_with(
+        &images,
+        || vec![Ok(two_columns()), Ok(two_columns())],
+        &readers,
+        &Options {
+            workers: 1,
+            keep_readings: true,
+            ..Options::default()
+        },
+        &cutter,
+    )
+    .unwrap();
+    let cut = cutter.first_cut.lock().unwrap().unwrap();
+    let reshaped = cutter.last_reshape.lock().unwrap().unwrap();
+    assert!(cut < reshaped, "the blocks were cut after the pages");
+    // Every reader still read everything.
+    assert_eq!(pages[0].readings.len(), 3);
+    assert_eq!(*blocks_engine.batches.lock().unwrap(), [4]);
 }

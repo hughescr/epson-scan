@@ -40,6 +40,8 @@
 //! | `paddle_min_pixels` | `--paddle-min-pixels`: the minimum input size of `engine:paddle` in pixels, 56448 to 112896 | 112896 (the model's own) |
 //! | `paddle_strip_lines` | `--paddle-strip-lines`: `engine:paddle` reads each block as strips of about this many text lines, 0 (off) or 3 to 6; needs `paddle_min_pixels` of at most 56448 | 0 (off) |
 //! | `ovis_max_pixels` | `--ovis-max-pixels`: `engine:ovis` reads pages scaled down to at most this many pixels, 200704 to 16777216 | 4194304 |
+//! | `ovis_glyph_px` | `--ovis-glyph-px`: `engine:ovis` reads each page scaled so that its smallest print is this many pixels tall, 0 (off) or 14 to 32 | 0 (off) |
+//! | `ovis_compact` | `--ovis-compact`: `engine:ovis` reads each page cropped to its ink with its blank bands shrunk | false |
 //!
 //! # Trust
 //!
@@ -67,10 +69,11 @@ use crate::pipeline::DEFAULT_WORKERS;
 use crate::pipeline::cli::{MAX_WORKERS, parse_tiebreaks};
 use crate::publish::{check_private_dir, current_uid, read_regular_nofollow};
 use crate::reader::engine::{
-    DEFAULT_OVIS_MAX_PIXELS, DEFAULT_PADDLE_MAX_DPI, DEFAULT_PADDLE_MIN_PIXELS,
-    DEFAULT_PADDLE_STRIP_LINES, EngineOptions, MAX_OVIS_MAX_PIXELS, MAX_PADDLE_MAX_DPI,
-    MAX_PADDLE_MIN_PIXELS, MAX_PADDLE_STRIP_LINES, MIN_OVIS_MAX_PIXELS, MIN_PADDLE_MAX_DPI,
-    MIN_PADDLE_MIN_PIXELS, MIN_PADDLE_STRIP_LINES,
+    DEFAULT_OVIS_COMPACT, DEFAULT_OVIS_GLYPH_PX, DEFAULT_OVIS_MAX_PIXELS, DEFAULT_PADDLE_MAX_DPI,
+    DEFAULT_PADDLE_MIN_PIXELS, DEFAULT_PADDLE_STRIP_LINES, EngineOptions, MAX_OVIS_GLYPH_PX,
+    MAX_OVIS_MAX_PIXELS, MAX_PADDLE_MAX_DPI, MAX_PADDLE_MIN_PIXELS, MAX_PADDLE_STRIP_LINES,
+    MIN_OVIS_GLYPH_PX, MIN_OVIS_MAX_PIXELS, MIN_PADDLE_MAX_DPI, MIN_PADDLE_MIN_PIXELS,
+    MIN_PADDLE_STRIP_LINES,
 };
 use crate::reader::{
     DEFAULT_TIMEOUT, MAX_TIMEOUT_SECS, MIN_TIMEOUT_SECS, Reader, ReaderSpec, SpecOptions, distinct,
@@ -191,10 +194,12 @@ pub struct Raw {
     pub paddle_min_pixels: Option<u64>,
     pub paddle_strip_lines: Option<u64>,
     pub ovis_max_pixels: Option<u64>,
+    pub ovis_glyph_px: Option<u64>,
+    pub ovis_compact: Option<bool>,
 }
 
 /// Every key the file knows, in the order the printed form lists them.
-const KNOWN_KEYS: [&str; 36] = [
+const KNOWN_KEYS: [&str; 38] = [
     "readers",
     "tiebreaks",
     "tiebreak_context",
@@ -231,6 +236,8 @@ const KNOWN_KEYS: [&str; 36] = [
     "paddle_min_pixels",
     "paddle_strip_lines",
     "ovis_max_pixels",
+    "ovis_glyph_px",
+    "ovis_compact",
 ];
 
 fn bad(key: &str, why: impl Into<String>) -> ConfigError {
@@ -343,6 +350,8 @@ impl Raw {
                 "paddle_min_pixels" => raw.paddle_min_pixels = Some(as_uint(key, v)?),
                 "paddle_strip_lines" => raw.paddle_strip_lines = Some(as_uint(key, v)?),
                 "ovis_max_pixels" => raw.ovis_max_pixels = Some(as_uint(key, v)?),
+                "ovis_glyph_px" => raw.ovis_glyph_px = Some(as_uint(key, v)?),
+                "ovis_compact" => raw.ovis_compact = Some(as_bool(key, v)?),
                 _ => return Err(ConfigError::UnknownKey(key.to_owned())),
             }
         }
@@ -389,6 +398,8 @@ impl Raw {
             paddle_min_pixels: over.paddle_min_pixels.or(self.paddle_min_pixels),
             paddle_strip_lines: over.paddle_strip_lines.or(self.paddle_strip_lines),
             ovis_max_pixels: over.ovis_max_pixels.or(self.ovis_max_pixels),
+            ovis_glyph_px: over.ovis_glyph_px.or(self.ovis_glyph_px),
+            ovis_compact: over.ovis_compact.or(self.ovis_compact),
         }
     }
 }
@@ -515,6 +526,8 @@ pub fn parse_flags(args: &[OsString]) -> Result<DaemonArgs, ConfigError> {
             "--paddle-min-pixels" => once(&mut f.paddle_min_pixels, option, whole(&value()?)?)?,
             "--paddle-strip-lines" => once(&mut f.paddle_strip_lines, option, whole(&value()?)?)?,
             "--ovis-max-pixels" => once(&mut f.ovis_max_pixels, option, whole(&value()?)?)?,
+            "--ovis-glyph-px" => once(&mut f.ovis_glyph_px, option, whole(&value()?)?)?,
+            "--ovis-compact" => f.ovis_compact = Some(true),
             other => return Err(flag(format!("unknown option {other}"))),
         }
     }
@@ -597,6 +610,12 @@ pub struct Config {
     pub paddle_strip_lines: u32,
     /// The pixel budget of one `engine:ovis` page.
     pub ovis_max_pixels: u64,
+    /// The height in pixels of the smallest print of an `engine:ovis` page at
+    /// the model's input; 0: off.
+    pub ovis_glyph_px: u32,
+    /// Whether `engine:ovis` pages are cropped to their ink with their blank
+    /// bands shrunk.
+    pub ovis_compact: bool,
 }
 
 /// Whether `ip` may be configured as the scanner's address: a unicast
@@ -831,6 +850,16 @@ impl Config {
                 format!("must be from {MIN_OVIS_MAX_PIXELS} to {MAX_OVIS_MAX_PIXELS}"),
             ));
         }
+        let ovis_glyph_px = raw
+            .ovis_glyph_px
+            .map_or(Some(DEFAULT_OVIS_GLYPH_PX), |n| u32::try_from(n).ok())
+            .filter(|n| *n == 0 || (MIN_OVIS_GLYPH_PX..=MAX_OVIS_GLYPH_PX).contains(n))
+            .ok_or_else(|| {
+                bad(
+                    "ovis_glyph_px",
+                    format!("must be 0 (off) or from {MIN_OVIS_GLYPH_PX} to {MAX_OVIS_GLYPH_PX}"),
+                )
+            })?;
 
         let config = Self {
             readers: raw.readers.unwrap_or_default(),
@@ -865,6 +894,8 @@ impl Config {
             paddle_min_pixels,
             paddle_strip_lines,
             ovis_max_pixels,
+            ovis_glyph_px,
+            ovis_compact: raw.ovis_compact.unwrap_or(DEFAULT_OVIS_COMPACT),
         };
         config
             .engine_options()
@@ -904,6 +935,8 @@ impl Config {
             paddle_min_pixels: self.paddle_min_pixels,
             paddle_strip_lines: self.paddle_strip_lines,
             ovis_max_pixels: self.ovis_max_pixels,
+            ovis_glyph_px: self.ovis_glyph_px,
+            ovis_compact: self.ovis_compact,
         }
     }
 
@@ -970,6 +1003,8 @@ impl Config {
             "paddle_min_pixels": self.paddle_min_pixels,
             "paddle_strip_lines": self.paddle_strip_lines,
             "ovis_max_pixels": self.ovis_max_pixels,
+            "ovis_glyph_px": self.ovis_glyph_px,
+            "ovis_compact": self.ovis_compact,
         });
         let mut text = serde_json::to_string_pretty(&object).unwrap_or_default();
         text.push('\n');

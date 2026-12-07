@@ -67,8 +67,10 @@
 //! [`sanitise`]: crate::reader::sanitise::sanitise
 
 pub mod cli;
+pub mod compact;
 pub mod crop;
 mod lane;
+mod pages;
 mod pool;
 pub mod rows;
 pub mod textlayer;
@@ -92,7 +94,7 @@ use crate::pdf::baseline::Fit;
 use crate::pdf::{self, Baseline, PageReport, PdfError, PdfWriter};
 use crate::reader::engine::pixel_scale;
 use crate::reader::sanitise::sanitise;
-use crate::reader::{PADDLEOCR_MAX_PIXELS, ReadError, Reader, Scope, StripPolicy};
+use crate::reader::{PADDLEOCR_MAX_PIXELS, PagePolicy, ReadError, Reader, Scope, StripPolicy};
 use crate::tiebreak::{self, TierStats};
 use crate::vision::{self, Point, VisionError};
 use crop::{Cutter, ImageIoCutter, strips};
@@ -285,6 +287,28 @@ pub struct CropStats {
     pub elapsed: Duration,
 }
 
+/// How many strips a block was cut into for one reader that cuts strips.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockStrips {
+    /// The reader's label.
+    pub reader: String,
+    /// The layout block.
+    pub block: usize,
+    /// The strips it was read as; 1: it was read whole (not cut).
+    pub strips: usize,
+}
+
+/// What a reader that asked for reshaped pages ([`PagePolicy`]) was sent for
+/// one page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageInput {
+    /// The reader's label.
+    pub reader: String,
+    /// What was done, or why the page was sent as scanned
+    /// ([`compact::Outcome`]); counts only.
+    pub detail: String,
+}
+
 /// What happened to one page.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PageSummary {
@@ -313,6 +337,12 @@ pub struct PageSummary {
     pub readers: Vec<ReaderStats>,
     /// The block crops cut for this page.
     pub crops: CropStats,
+    /// For every reader that cuts strips, the strips of each block that went
+    /// to it, in block order.
+    pub strips: Vec<BlockStrips>,
+    /// For every reader that asked for reshaped pages, what its page was
+    /// sent as.
+    pub page_inputs: Vec<PageInput>,
     /// What each dispute tiebreak tier did on this page, in tier order (empty
     /// without `--tiebreak`).
     pub tiebreak: Vec<TierStats>,
@@ -440,6 +470,10 @@ impl PageSummary {
                 self.crops.elapsed.as_secs_f64()
             )?;
         }
+        self.write_strips(f)?;
+        for input in &self.page_inputs {
+            write!(f, "\n  page input ({}): {}", input.reader, input.detail)?;
+        }
         for r in &self.readers {
             write!(
                 f,
@@ -460,6 +494,37 @@ impl PageSummary {
                 f.write_str("\n  ")?;
                 record.write(f)?;
             }
+        }
+        Ok(())
+    }
+}
+
+impl PageSummary {
+    /// One line per reader that cuts strips: the blocks that were cut and
+    /// into how many strips, and how many blocks were read whole.
+    fn write_strips(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut seen: Vec<&str> = Vec::new();
+        for entry in &self.strips {
+            if seen.contains(&entry.reader.as_str()) {
+                continue;
+            }
+            seen.push(&entry.reader);
+            let mine = || self.strips.iter().filter(|s| s.reader == entry.reader);
+            let cut: Vec<String> = mine()
+                .filter(|s| s.strips > 1)
+                .map(|s| format!("block {} in {}", s.block, s.strips))
+                .collect();
+            let whole = mine().filter(|s| s.strips <= 1).count();
+            let cut = if cut.is_empty() {
+                "no block cut".to_owned()
+            } else {
+                cut.join(", ")
+            };
+            write!(
+                f,
+                "\n  strips ({}): {cut}; {whole} blocks read whole",
+                entry.reader
+            )?;
         }
         Ok(())
     }
@@ -1107,7 +1172,8 @@ where
 /// readers go to `feed`, which sends a batch as soon as it is full. Each
 /// crop is taken from the run's [`CropBudget`] before it is queued (waiting
 /// for room if need be). Returns what the cutting cost, and the outcomes of
-/// the calls that could not be made because a crop could not be cut.
+/// the calls that could not be made because a crop could not be cut; the
+/// blocks that went to a strip reader are added to `strips`.
 fn queue_blocks<'a, B: AsRef<[u8]>>(
     page: usize,
     image: &'a B,
@@ -1115,6 +1181,7 @@ fn queue_blocks<'a, B: AsRef<[u8]>>(
     readers: &[Box<dyn Reader>],
     run: &Run<'_, 'a>,
     feed: &mut LaneFeed<'a, '_>,
+    strips: &mut Vec<BlockStrips>,
 ) -> (CropStats, Vec<Done>) {
     let block_readers = run.block_readers;
     let layout = layout::group_page(vision, &run.options.layout);
@@ -1138,7 +1205,7 @@ fn queue_blocks<'a, B: AsRef<[u8]>>(
             layout: &layout,
             wanted: &wanted,
         };
-        return queue_striped_blocks(&block, readers, &strippers, run, feed);
+        return queue_striped_blocks(&block, readers, &strippers, run, feed, strips);
     }
     let rects: Vec<PixelRect> = wanted.iter().map(|(_, r)| *r).collect();
     let started = Instant::now();
@@ -1375,7 +1442,9 @@ fn cut_crops(
 /// any other crop), and the block's reading is made from their readings by
 /// the lane ([`lane::Part`]). Every other reader gets the block's one crop,
 /// as ever. The page is decoded once for the blocks' pixels (only if a
-/// block could be cut) and once for all the crops.
+/// block could be cut) and once for all the crops. Every block that was sent
+/// to a strip reader is added to `notes` with the number of strips it was sent
+/// as (1: whole); a block whose crops could not be cut is not.
 #[allow(clippy::too_many_lines)] // one block at a time: whole crop, then strips
 fn queue_striped_blocks<'a, B: AsRef<[u8]>>(
     blocks: &Blocks<'_, 'a, B>,
@@ -1383,6 +1452,7 @@ fn queue_striped_blocks<'a, B: AsRef<[u8]>>(
     strippers: &[(usize, StripPolicy)],
     run: &Run<'_, 'a>,
     feed: &mut LaneFeed<'a, '_>,
+    notes: &mut Vec<BlockStrips>,
 ) -> (CropStats, Vec<Done>) {
     let page = blocks.page;
     let started = Instant::now();
@@ -1467,6 +1537,17 @@ fn queue_striped_blocks<'a, B: AsRef<[u8]>>(
                         },
                     );
                 }
+                // A strip reader that was sent the whole crop read the block
+                // whole.
+                for (&(reader, _), indices) in strippers.iter().zip(strip_at) {
+                    if indices.is_none() {
+                        notes.push(BlockStrips {
+                            reader: pool::safe_name(readers[reader].as_ref(), reader),
+                            block,
+                            strips: 1,
+                        });
+                    }
+                }
             }
             (None, Some(message)) => {
                 for &reader in run.block_readers.iter().chain(&whole_batchers) {
@@ -1494,6 +1575,11 @@ fn queue_striped_blocks<'a, B: AsRef<[u8]>>(
                 continue;
             }
             let count = pieces.len();
+            notes.push(BlockStrips {
+                reader: pool::safe_name(readers[reader].as_ref(), reader),
+                block,
+                strips: count,
+            });
             for (index, bytes) in pieces.into_iter().flatten().enumerate() {
                 run.budget.take(bytes.len(), || feed.flush());
                 feed.push(
@@ -1563,6 +1649,11 @@ impl<'a, 's> LaneFeed<'a, 's> {
         }
     }
 
+    /// The batch size of `reader` (at least 1).
+    fn limit(&self, reader: usize) -> usize {
+        self.limits[reader].unwrap_or(1)
+    }
+
     /// Add an item for `reader`; a full batch is sent at once.
     fn push(&mut self, reader: usize, item: lane::Item<'a>) {
         let limit = self.limits[reader].unwrap_or(1);
@@ -1613,6 +1704,40 @@ fn batch_limits(readers: &[Box<dyn Reader>]) -> Vec<Option<usize>> {
         .collect()
 }
 
+/// What a run noted of one page, for its summary.
+#[derive(Debug, Default)]
+struct PageNotes {
+    /// The strips of the blocks that went to a strip reader.
+    strips: Vec<BlockStrips>,
+    /// What each reader that asked for reshaped pages was sent.
+    inputs: Vec<PageInput>,
+}
+
+/// What each reader wants of its pages: its [`PagePolicy`], if it takes
+/// batches of `page` scope (the policy is a batch reader's) and asks for
+/// something; a panic in `page_policy` counts as `None`.
+fn page_policies(
+    readers: &[Box<dyn Reader>],
+    infos: &[ReaderInfo],
+    limits: &[Option<usize>],
+) -> Vec<Option<PagePolicy>> {
+    readers
+        .iter()
+        .zip(infos)
+        .zip(limits)
+        .map(|((reader, info), limit)| {
+            limit
+                .filter(|_| info.scope == Scope::Page)
+                .and_then(|_| {
+                    catch_unwind(AssertUnwindSafe(|| reader.page_policy()))
+                        .ok()
+                        .flatten()
+                })
+                .filter(|policy| policy.compact || policy.glyph_px > 0)
+        })
+        .collect()
+}
+
 /// What each reader wants of its blocks: its [`StripPolicy`], if it takes
 /// batches (the policy is a batch reader's); a panic in `strip_policy`
 /// counts as `None`.
@@ -1638,13 +1763,15 @@ fn strip_policies(
 /// one result per page, cut every page Vision read ([`queue_blocks`]); the
 /// batch readers' crops go to `feed` as they are cut, and what is left over
 /// is sent at the end. Returns each page's cutting statistics and the
-/// outcomes of the calls that could not be made.
+/// outcomes of the calls that could not be made; the strips each block was
+/// cut into go to the page's `notes`.
 fn cut_blocks<'a, B: AsRef<[u8]>>(
     images: &'a [B],
     recognized: &[Result<vision::Page, VisionError>],
     readers: &[Box<dyn Reader>],
     run: &Run<'_, 'a>,
     feed: &mut LaneFeed<'a, '_>,
+    notes: &mut [PageNotes],
 ) -> (Vec<CropStats>, Vec<Done>) {
     let mut crops = vec![CropStats::default(); images.len()];
     let mut done = Vec::new();
@@ -1654,7 +1781,15 @@ fn cut_blocks<'a, B: AsRef<[u8]>>(
     }
     for (page, (image, result)) in images.iter().zip(recognized).enumerate() {
         if let Ok(vision) = result {
-            let (stats, failed_calls) = queue_blocks(page, image, vision, readers, run, feed);
+            let (stats, failed_calls) = queue_blocks(
+                page,
+                image,
+                vision,
+                readers,
+                run,
+                feed,
+                &mut notes[page].strips,
+            );
             crops[page] = stats;
             done.extend(failed_calls);
         }
@@ -1737,6 +1872,7 @@ where
 /// Only if a worker thread of the pool panics, which is a bug. A panic of
 /// the batch lane, or a lane that cannot start, fails the lane's items
 /// instead.
+#[allow(clippy::too_many_lines)] // one run: queue, recognize, reshape, cut, collect
 pub fn prepare_stoppable<B, F>(
     images: &[B],
     recognize: F,
@@ -1754,6 +1890,19 @@ where
     let strips = strip_policies(readers, &limits);
     let [page_readers, block_readers, page_batchers, block_batchers] =
         reader_kinds(&infos, &limits);
+    // A page reader that wants its pages reshaped waits for Vision (the
+    // reshaping needs its words); the others do not.
+    let page_policies = page_policies(readers, &infos, &limits);
+    let (reshaped_pages, page_batchers): (Vec<usize>, Vec<usize>) = page_batchers
+        .into_iter()
+        .partition(|&reader| page_policies[reader].is_some());
+    let reshaped_pages: Vec<pages::Policed> = reshaped_pages
+        .into_iter()
+        .filter_map(|reader| {
+            let name = pool::safe_name(readers[reader].as_ref(), reader);
+            Some((reader, name, page_policies[reader]?))
+        })
+        .collect();
     for reader in readers {
         // A reader that panics here fails in its calls, not in the run.
         let _ = catch_unwind(AssertUnwindSafe(|| reader.begin_document()));
@@ -1767,7 +1916,8 @@ where
     } else {
         options.workers.clamp(1, cli::MAX_WORKERS)
     };
-    let batching = !(page_batchers.is_empty() && block_batchers.is_empty());
+    let batching =
+        !(page_batchers.is_empty() && block_batchers.is_empty() && reshaped_pages.is_empty());
 
     let scoped = thread::scope(|scope| {
         // However the producer ends (a worker that cannot start included),
@@ -1827,8 +1977,51 @@ where
             budget: &budget,
             strips: &strips,
         };
-        let (crops, mut done) = cut_blocks(images, &recognized, readers, &run, &mut feed);
-        let given = std::mem::take(&mut feed.given);
+        let mut notes: Vec<PageNotes> = images.iter().map(|_| PageNotes::default()).collect();
+        // The reshaping of the opted-in readers' pages runs beside the
+        // cutting of the other readers' blocks (its own thread and its own
+        // feed of the lane), so neither waits for the other.
+        let (crops, mut done, reshape_notes, reshape_given) = thread::scope(|inner| {
+            let reshape = || {
+                let mut own = LaneFeed::new(&to_lane, &limits);
+                let mut inputs: Vec<PageNotes> =
+                    images.iter().map(|_| PageNotes::default()).collect();
+                pages::queue_reshaped_pages(
+                    images,
+                    &recognized,
+                    &reshaped_pages,
+                    &run,
+                    &mut own,
+                    stop,
+                    &mut inputs,
+                );
+                (inputs, std::mem::take(&mut own.given))
+            };
+            let reshaping = (!reshaped_pages.is_empty())
+                .then(|| pool::spawn_worker(inner, workers + 1, reshape))
+                // A thread that cannot start: reshape here, before the blocks.
+                .map(|started| started.map_err(|_| ()));
+            let inline = match &reshaping {
+                Some(Err(())) => Some(reshape()),
+                _ => None,
+            };
+            let (crops, done) =
+                cut_blocks(images, &recognized, readers, &run, &mut feed, &mut notes);
+            let (inputs, given) = match (reshaping, inline) {
+                (Some(Ok(handle)), _) => match handle.join() {
+                    Ok(reshaped) => reshaped,
+                    Err(panic) => std::panic::resume_unwind(panic),
+                },
+                (_, Some(reshaped)) => reshaped,
+                (_, None) => (Vec::new(), Vec::new()),
+            };
+            (crops, done, inputs, given)
+        });
+        for (note, reshaped) in notes.iter_mut().zip(reshape_notes) {
+            note.inputs = reshaped.inputs;
+        }
+        let mut given = std::mem::take(&mut feed.given);
+        given.extend(reshape_given);
         drop(feed);
         drop(closer);
         drop(to_lane);
@@ -1850,10 +2043,17 @@ where
             Ok(finished) => done.extend(finished),
             Err(error) => done.extend(lane_failed(&given, readers, t0, &error)),
         }
-        Ok((recognized, done, crops))
+        Ok((recognized, done, crops, notes))
     });
-    let (recognized, done, crops) = scoped?;
-    assemble(images.len(), recognized, done, crops, &infos, options)
+    let (recognized, done, crops, notes) = scoped?;
+    assemble(
+        images.len(),
+        recognized,
+        done,
+        (crops, notes),
+        &infos,
+        options,
+    )
 }
 
 /// Queue every page item: the pool's page readers' calls, and the batching
@@ -1897,7 +2097,7 @@ fn assemble(
     pages: usize,
     recognized: Vec<Result<vision::Page, VisionError>>,
     done: Vec<Done>,
-    crops: Vec<CropStats>,
+    (crops, notes): (Vec<CropStats>, Vec<PageNotes>),
     infos: &[ReaderInfo],
     options: &Options,
 ) -> Result<Vec<PreparedPage>, PipelineError> {
@@ -1914,15 +2114,17 @@ fn assemble(
     recognized
         .into_iter()
         .zip(per_page)
-        .zip(crops)
+        .zip(crops.into_iter().zip(notes))
         .enumerate()
-        .map(|(page, ((vision, mut calls), crops))| {
+        .map(|(page, ((vision, mut calls), (crops, notes)))| {
             calls.sort_by_key(|(reader, o)| (*reader, o.block.map_or(0, |b| b + 1)));
             let outcomes: Vec<ReadOutcome> = calls.into_iter().map(|(_, o)| o).collect();
             match vision {
                 Ok(vision) => {
                     let mut prepared = prepare_page(&vision, infos, &outcomes, options);
                     prepared.summary.crops = crops;
+                    prepared.summary.strips = notes.strips;
+                    prepared.summary.page_inputs = notes.inputs;
                     Ok(prepared)
                 }
                 Err(error) => Err(PipelineError::Vision { page, error }),

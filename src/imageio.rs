@@ -17,6 +17,16 @@
 //! pixel is drawn over, so the part above the band is the plain crop exactly.
 //! It is drawn in the same call that cuts, so a page is still decoded once.
 //!
+//! [`DecodedImage::rgba`] copies the whole page as 8-bit colour
+//! ([`RgbaImage`]), for the page input policy of `engine:ovis`
+//! ([`crate::pipeline::compact`]): the policy measures its colour pixels
+//! ([`RgbaImage::pixels`]), [`RgbaImage::gather`] keeps the rows and
+//! columns the policy chose ([`PageShape`]), and
+//! [`RgbaImage::into_png_scaled`] scales them to the exact size and encodes a
+//! PNG. A [`RgbaImage`] is plain bytes and is `Send`. [`ImageHeader::read`]
+//! gives a page's size and orientation without decoding it, so that the
+//! caller can bound the memory the reshaping takes first.
+//!
 //! A [`DecodedImage`] holds `CoreGraphics` objects and stays on the thread
 //! that made it (it is not `Send`). The calls create autoreleased Objective-C
 //! objects; the caller wraps a batch in an `autoreleasepool`, as
@@ -28,10 +38,11 @@
 #![allow(unsafe_code)]
 
 use std::fmt;
+use std::ops::Range;
 
 use objc2_core_foundation::{
-    CFBoolean, CFData, CFDictionary, CFMutableData, CFRetained, CFString, CGPoint, CGRect, CGSize,
-    kCFBooleanTrue,
+    CFBoolean, CFData, CFDictionary, CFMutableData, CFNumber, CFRetained, CFString, CFType,
+    CGPoint, CGRect, CGSize, kCFBooleanTrue,
 };
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext, CGImage,
@@ -164,6 +175,286 @@ impl GrayImage {
     #[must_use]
     pub fn pixels(&self) -> &[u8] {
         &self.pixels
+    }
+}
+
+/// How a page is reshaped for a reader ([`crate::pipeline::compact`]): the
+/// rows and columns of the page that are kept, as ranges in the page's own
+/// pixels (in order, not overlapping), and the size the kept pixels are
+/// scaled to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageShape {
+    /// The kept rows, top to bottom.
+    pub rows: Vec<Range<u32>>,
+    /// The kept columns, left to right.
+    pub cols: Vec<Range<u32>>,
+    /// The width of the result in pixels.
+    pub width: u32,
+    /// The height of the result in pixels.
+    pub height: u32,
+}
+
+impl PageShape {
+    /// Whether the shape keeps every row and column of an image of `width` x
+    /// `height` (it only scales).
+    #[must_use]
+    pub fn keeps_all_of(&self, width: u32, height: u32) -> bool {
+        matches!(self.rows.as_slice(), [rows] if *rows == (0..height))
+            && matches!(self.cols.as_slice(), [cols] if *cols == (0..width))
+    }
+}
+
+/// What an image's header says, read without decoding the pixels: its size
+/// and its orientation, for the page input policy
+/// ([`crate::pipeline::compact`]), which must know how much memory a page
+/// takes, and whether it is upright, before it decodes the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageHeader {
+    /// Width in pixels, as stored.
+    pub width: u32,
+    /// Height in pixels, as stored.
+    pub height: u32,
+    /// The orientation tag (EXIF: 1 is upright, 2 to 8 are mirrored or
+    /// turned), if the image has one.
+    pub orientation: Option<u32>,
+}
+
+impl ImageHeader {
+    /// The header of the first image in `bytes` (JPEG, PNG, ...).
+    ///
+    /// # Errors
+    /// [`ImageError::Empty`] for no bytes, [`ImageError::Undecodable`] if
+    /// `ImageIO` cannot open them or finds no size in them.
+    pub fn read(bytes: &[u8]) -> Result<Self, ImageError> {
+        if bytes.is_empty() {
+            return Err(ImageError::Empty);
+        }
+        // SAFETY: `options` is `None`; the data ref is a live `CFData` we just
+        // made, and the source retains what it needs from it.
+        let source = unsafe { CGImageSource::with_data(&CFData::from_bytes(bytes), None) }
+            .ok_or(ImageError::Undecodable)?;
+        // SAFETY: index 0 of a live source; `options` is `None`.
+        let properties =
+            unsafe { source.properties_at_index(0, None) }.ok_or(ImageError::Undecodable)?;
+        let side = |name: &str| {
+            number(&properties, name)
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0)
+        };
+        Ok(Self {
+            width: side("PixelWidth").ok_or(ImageError::Undecodable)?,
+            height: side("PixelHeight").ok_or(ImageError::Undecodable)?,
+            orientation: number(&properties, "Orientation").and_then(|n| u32::try_from(n).ok()),
+        })
+    }
+
+    /// Whether the image is upright: it has no orientation tag, or the tag
+    /// is 1.
+    #[must_use]
+    pub fn is_upright(&self) -> bool {
+        matches!(self.orientation, None | Some(1))
+    }
+
+    /// The bytes [`DecodedImage::rgba`] and the work after it take for a page
+    /// of this size: the page as 8-bit colour, and a second raster of at most
+    /// that size (the kept rows and columns, or the scaled page). Saturates.
+    #[must_use]
+    pub fn working_bytes(&self) -> u64 {
+        u64::from(self.width)
+            .saturating_mul(u64::from(self.height))
+            .saturating_mul(4 * 2)
+    }
+}
+
+/// The integer `ImageIO` gives for the property `name` (the string value of a
+/// `kCGImageProperty...` key) in `properties`, if there is one.
+fn number(properties: &CFDictionary, name: &str) -> Option<i64> {
+    let key = CFString::from_str(name);
+    // SAFETY: the key is a live `CFString`, the type `ImageIO`'s property
+    // dictionaries are keyed by.
+    let raw = unsafe { properties.value(std::ptr::from_ref::<CFString>(&key).cast()) };
+    // SAFETY: a value that is present is a live CoreFoundation object owned
+    // by the dictionary, which `properties` keeps alive for as long as the
+    // reference is used here; a missing one is null, which `as_ref` maps to
+    // `None`.
+    let value: &CFType = unsafe { raw.cast::<CFType>().as_ref() }?;
+    value.downcast_ref::<CFNumber>()?.as_i64()
+}
+
+/// A colour image: 8-bit red, green, blue and an unused fourth byte per
+/// pixel, row by row from the top. This is the layout `CoreGraphics` draws
+/// RGB into (`kCGImageAlphaNoneSkipLast`); the fourth byte is not an alpha.
+/// Made by [`DecodedImage::rgba`], or by hand in tests of code that only
+/// needs pixels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RgbaImage {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+}
+
+impl RgbaImage {
+    /// An image of `width` x `height` pixels, or `None` if either is 0 or
+    /// `pixels` does not hold exactly `width * height * 4` bytes.
+    #[must_use]
+    pub fn new(width: u32, height: u32, pixels: Vec<u8>) -> Option<Self> {
+        let want = u64::from(width) * u64::from(height) * 4;
+        (width > 0 && height > 0 && u64::try_from(pixels.len()).ok() == Some(want)).then_some(
+            Self {
+                width,
+                height,
+                pixels,
+            },
+        )
+    }
+
+    /// Width in pixels.
+    #[must_use]
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Height in pixels.
+    #[must_use]
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// The pixels, `width * height * 4` bytes, row by row from the top.
+    #[must_use]
+    pub fn pixels(&self) -> &[u8] {
+        &self.pixels
+    }
+
+    /// The brightness of every pixel, `(299 r + 587 g + 114 b) / 1000`
+    /// (integer arithmetic, rounded down).
+    #[must_use]
+    pub fn luminance(&self) -> GrayImage {
+        let pixels = self
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| {
+                let sum = u32::from(p[0]) * 299 + u32::from(p[1]) * 587 + u32::from(p[2]) * 114;
+                // At most 255 * 1000 / 1000.
+                u8::try_from(sum / 1000).unwrap_or(u8::MAX)
+            })
+            .collect();
+        GrayImage {
+            width: self.width,
+            height: self.height,
+            pixels,
+        }
+    }
+
+    /// The image of the pixels in `rows` x `cols` (each range of the image's
+    /// own rows and columns, in order), or `None` if a range is empty, runs
+    /// past the image, or comes before the end of the one before it, or if
+    /// nothing is left.
+    #[must_use]
+    pub fn gather(&self, rows: &[Range<u32>], cols: &[Range<u32>]) -> Option<Self> {
+        let well_formed = |ranges: &[Range<u32>], limit: u32| {
+            let mut at = 0;
+            ranges.iter().all(|r| {
+                let ok = r.start >= at && r.end > r.start && r.end <= limit;
+                at = r.end;
+                ok
+            })
+        };
+        if !well_formed(rows, self.height) || !well_formed(cols, self.width) {
+            return None;
+        }
+        let count = |ranges: &[Range<u32>]| ranges.iter().map(|r| r.end - r.start).sum::<u32>();
+        let (width, height) = (count(cols), count(rows));
+        let stride = usize::try_from(self.width).ok()? * 4;
+        let mut pixels = Vec::with_capacity(
+            usize::try_from(width)
+                .ok()?
+                .checked_mul(usize::try_from(height).ok()?)?
+                .checked_mul(4)?,
+        );
+        for row in rows {
+            for y in row.clone() {
+                let line = &self.pixels[usize::try_from(y).ok()? * stride..][..stride];
+                for col in cols {
+                    pixels.extend_from_slice(
+                        &line[usize::try_from(col.start).ok()? * 4
+                            ..usize::try_from(col.end).ok()? * 4],
+                    );
+                }
+            }
+        }
+        Self::new(width, height, pixels)
+    }
+
+    /// The image scaled to `width` x `height` pixels (`CoreGraphics`,
+    /// `kCGInterpolationHigh`; no scaling at the image's own size), as a PNG
+    /// file. Consumes the image: its pixels are lent to `CoreGraphics` for
+    /// the call.
+    ///
+    /// # Errors
+    /// [`ImageError::BadScale`] if a side is 0 or above [`MAX_SCALED_SIDE`],
+    /// [`ImageError::Encode`] if `CoreGraphics` fails.
+    pub fn into_png_scaled(mut self, width: u32, height: u32) -> Result<Vec<u8>, ImageError> {
+        for side in [width, height] {
+            if side == 0 || side > MAX_SCALED_SIDE {
+                return Err(ImageError::BadScale(side));
+            }
+        }
+        let columns = usize::try_from(self.width).map_err(|_| ImageError::Encode)?;
+        let rows = usize::try_from(self.height).map_err(|_| ImageError::Encode)?;
+        let space = CGColorSpace::new_device_rgb().ok_or(ImageError::Encode)?;
+        // SAFETY: `pixels` holds `columns * rows * 4` bytes (checked by
+        // `RgbaImage::new`), 8 bits of three colour components and one
+        // skipped byte per pixel and `columns * 4` bytes a row, as passed;
+        // `self` owns the buffer and is alive until the end of the
+        // function, after the context and the images made from it are
+        // dropped; the bitmap info is `kCGImageAlphaNoneSkipLast`, which
+        // DeviceRGB at 8 bits supports.
+        let context = unsafe {
+            CGBitmapContextCreate(
+                self.pixels.as_mut_ptr().cast(),
+                columns,
+                rows,
+                8,
+                columns * 4,
+                Some(&space),
+                CGImageAlphaInfo::NoneSkipLast.0,
+            )
+        }
+        .ok_or(ImageError::Encode)?;
+        let source = CGBitmapContextCreateImage(Some(&context)).ok_or(ImageError::Encode)?;
+        if (width, height) == (self.width, self.height) {
+            return encode_png(&source);
+        }
+        let target_columns = usize::try_from(width).map_err(|_| ImageError::Encode)?;
+        let target_rows = usize::try_from(height).map_err(|_| ImageError::Encode)?;
+        // SAFETY: `data` is null, so CoreGraphics allocates and owns the
+        // pixels; the size is at least 1 x 1 and the sides are bounded by
+        // `MAX_SCALED_SIDE`; 8 bits per component and four bytes a pixel, so
+        // `width * 4` bytes a row; the bitmap info is
+        // `kCGImageAlphaNoneSkipLast`, which DeviceRGB at 8 bits supports.
+        let scaled_context = unsafe {
+            CGBitmapContextCreate(
+                std::ptr::null_mut(),
+                target_columns,
+                target_rows,
+                8,
+                target_columns * 4,
+                Some(&space),
+                CGImageAlphaInfo::NoneSkipLast.0,
+            )
+        }
+        .ok_or(ImageError::Encode)?;
+        CGContext::set_interpolation_quality(Some(&scaled_context), CGInterpolationQuality::High);
+        let target = CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(f64::from(width), f64::from(height)),
+        );
+        CGContext::draw_image(Some(&scaled_context), target, Some(&source));
+        let scaled = CGBitmapContextCreateImage(Some(&scaled_context)).ok_or(ImageError::Encode)?;
+        encode_png(&scaled)
     }
 }
 
@@ -398,6 +689,50 @@ impl DecodedImage {
         CGContext::draw_image(Some(&context), target, Some(&self.image));
         drop(context);
         GrayImage::new(width, height, pixels).ok_or(ImageError::Encode)
+    }
+
+    /// The whole page at its own size as 8-bit colour ([`RgbaImage`]), for
+    /// the page reshaper ([`crate::pipeline::compact`]). Pixels with no
+    /// opacity of their own (a PNG with transparency) come out white;
+    /// `CoreGraphics` converts the colour space.
+    ///
+    /// # Errors
+    /// [`ImageError::Encode`] if the pixel buffer cannot be made or
+    /// `CoreGraphics` fails.
+    pub fn rgba(&self) -> Result<RgbaImage, ImageError> {
+        let columns = usize::try_from(self.width).map_err(|_| ImageError::Encode)?;
+        let rows = usize::try_from(self.height).map_err(|_| ImageError::Encode)?;
+        let bytes = columns
+            .checked_mul(rows)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(ImageError::Encode)?;
+        let mut pixels = vec![u8::MAX; bytes];
+        let space = CGColorSpace::new_device_rgb().ok_or(ImageError::Encode)?;
+        // SAFETY: `pixels` holds `columns * rows * 4` bytes, 8 bits of three
+        // colour components and one skipped byte per pixel and `columns * 4`
+        // bytes a row, as passed; the context is the only user of the buffer
+        // and is dropped (end of the block) before `pixels` is read or
+        // moved; the bitmap info is `kCGImageAlphaNoneSkipLast`, which
+        // DeviceRGB at 8 bits supports.
+        let context = unsafe {
+            CGBitmapContextCreate(
+                pixels.as_mut_ptr().cast(),
+                columns,
+                rows,
+                8,
+                columns * 4,
+                Some(&space),
+                CGImageAlphaInfo::NoneSkipLast.0,
+            )
+        }
+        .ok_or(ImageError::Encode)?;
+        let target = CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(f64::from(self.width), f64::from(self.height)),
+        );
+        CGContext::draw_image(Some(&context), target, Some(&self.image));
+        drop(context);
+        RgbaImage::new(self.width, self.height, pixels).ok_or(ImageError::Encode)
     }
 
     /// The pixels of `rect` at their own size (no scaling) as 8-bit

@@ -44,6 +44,17 @@
 //! ([`Reader::strip_policy`]): each block is cut into pieces of a few lines,
 //! one batch item each, and the lane joins their readings.
 //!
+//! # Page input
+//!
+//! An `ovis` reader of `page` scope with `ovis_compact` or an
+//! `ovis_glyph_px` above 0 asks the pipeline for reshaped pages
+//! ([`Reader::page_policy`]): each page is cropped to its ink with its blank
+//! bands shrunk, and/or scaled so its smallest print is `ovis_glyph_px`
+//! pixels tall at the model's input, and sent on the exact grid the server
+//! would resize it to (so the server does not resize it again). The request
+//! is otherwise the same, `max_pixels` included. A page that cannot safely be
+//! reshaped is sent as scanned. See [`crate::pipeline::compact`].
+//!
 //! # Failure
 //!
 //! The server runs in its own process group. One deadline per batch
@@ -102,7 +113,9 @@ use serde_json::{Map, Value, json};
 
 use super::group::{self, Group};
 use super::sanitise::MAX_READING;
-use super::{BatchItem, DEFAULT_TIMEOUT, ReadError, Reader, Scope, SpecError, StripPolicy};
+use super::{
+    BatchItem, DEFAULT_TIMEOUT, PagePolicy, ReadError, Reader, Scope, SpecError, StripPolicy,
+};
 
 /// The protocol version this client speaks.
 pub const PROTOCOL: u64 = 1;
@@ -155,6 +168,19 @@ pub const MIN_OVIS_MAX_PIXELS: u64 = 200_704;
 
 /// The largest `ovis_max_pixels` accepted (4096 x 4096, the engine's limit).
 pub const MAX_OVIS_MAX_PIXELS: u64 = 16_777_216;
+
+/// The default of `ovis_glyph_px`: 0, no print-size scaling (a page is scaled
+/// only by the pixel budget).
+pub const DEFAULT_OVIS_GLYPH_PX: u32 = 0;
+
+/// The fewest `ovis_glyph_px` accepted besides 0.
+pub const MIN_OVIS_GLYPH_PX: u32 = 14;
+
+/// The most `ovis_glyph_px` accepted.
+pub const MAX_OVIS_GLYPH_PX: u32 = 32;
+
+/// The default of `ovis_compact`: off.
+pub const DEFAULT_OVIS_COMPACT: bool = false;
 
 /// The largest image sent as one item, in bytes (the protocol's limit; a
 /// server's hello may set a lower one).
@@ -349,6 +375,13 @@ pub struct EngineOptions {
     pub paddle_strip_lines: u32,
     /// The pixel budget of one `engine:ovis` page.
     pub ovis_max_pixels: u64,
+    /// The height in pixels of the smallest print of a page at the input of
+    /// `engine:ovis`; 0: pages are not scaled to their print size (the
+    /// default).
+    pub ovis_glyph_px: u32,
+    /// Whether `engine:ovis` reads pages cropped to their ink with blank
+    /// bands shrunk (off by default).
+    pub ovis_compact: bool,
 }
 
 impl Default for EngineOptions {
@@ -359,6 +392,8 @@ impl Default for EngineOptions {
             paddle_min_pixels: DEFAULT_PADDLE_MIN_PIXELS,
             paddle_strip_lines: DEFAULT_PADDLE_STRIP_LINES,
             ovis_max_pixels: DEFAULT_OVIS_MAX_PIXELS,
+            ovis_glyph_px: DEFAULT_OVIS_GLYPH_PX,
+            ovis_compact: DEFAULT_OVIS_COMPACT,
         }
     }
 }
@@ -410,6 +445,10 @@ pub struct EngineSpec {
     pub paddle_strip_lines: u32,
     /// The pixel budget of one `engine:ovis` page.
     pub ovis_max_pixels: u64,
+    /// The print size of `engine:ovis` pages in pixels; 0: off.
+    pub ovis_glyph_px: u32,
+    /// Whether `engine:ovis` pages are compacted.
+    pub ovis_compact: bool,
 }
 
 impl EngineSpec {
@@ -445,6 +484,8 @@ impl EngineSpec {
         .with_paddle_min_pixels(self.paddle_min_pixels)
         .with_paddle_strip_lines(self.paddle_strip_lines)
         .with_ovis_max_pixels(self.ovis_max_pixels)
+        .with_ovis_glyph_px(self.ovis_glyph_px)
+        .with_ovis_compact(self.ovis_compact)
     }
 }
 
@@ -498,6 +539,8 @@ pub(super) fn parse(
         paddle_min_pixels: options.paddle_min_pixels,
         paddle_strip_lines: options.paddle_strip_lines,
         ovis_max_pixels: options.ovis_max_pixels,
+        ovis_glyph_px: options.ovis_glyph_px,
+        ovis_compact: options.ovis_compact,
     })
 }
 
@@ -1190,6 +1233,8 @@ pub struct EngineReader {
     paddle_min_pixels: u32,
     paddle_strip_lines: u32,
     ovis_max_pixels: u64,
+    ovis_glyph_px: u32,
+    ovis_compact: bool,
     state: Mutex<State>,
 }
 
@@ -1215,6 +1260,8 @@ impl EngineReader {
             paddle_min_pixels: DEFAULT_PADDLE_MIN_PIXELS,
             paddle_strip_lines: DEFAULT_PADDLE_STRIP_LINES,
             ovis_max_pixels: DEFAULT_OVIS_MAX_PIXELS,
+            ovis_glyph_px: DEFAULT_OVIS_GLYPH_PX,
+            ovis_compact: DEFAULT_OVIS_COMPACT,
             state: Mutex::new(State {
                 server: None,
                 failures: 0,
@@ -1302,6 +1349,24 @@ impl EngineReader {
     #[must_use]
     pub fn with_ovis_max_pixels(mut self, pixels: u64) -> Self {
         self.ovis_max_pixels = pixels;
+        self
+    }
+
+    /// The height in pixels of the smallest print of an `ovis` page at the
+    /// model's input; 0 (the default) does not scale pages to their print
+    /// size. Used with [`page_policy`](Reader::page_policy).
+    #[must_use]
+    pub fn with_ovis_glyph_px(mut self, pixels: u32) -> Self {
+        self.ovis_glyph_px = pixels;
+        self
+    }
+
+    /// Whether an `ovis` reader reads pages cropped to their ink with blank
+    /// bands shrunk (off by default). Used with
+    /// [`page_policy`](Reader::page_policy).
+    #[must_use]
+    pub fn with_ovis_compact(mut self, compact: bool) -> Self {
+        self.ovis_compact = compact;
         self
     }
 
@@ -1695,6 +1760,23 @@ impl Reader for EngineReader {
                 max_lines: self.paddle_strip_lines,
                 floor_pixels: self.paddle_min_pixels,
                 max_dpi: self.paddle_max_dpi,
+            })
+    }
+
+    /// A page policy for an `ovis` reader of `page` scope with
+    /// `ovis_compact` or an `ovis_glyph_px` above 0: the pipeline sends each
+    /// page cropped, shrunk or scaled as [`crate::pipeline::compact`]
+    /// decides, within `ovis_max_pixels`. The request's options do not
+    /// change: the reshaped page is already on the grid the server would
+    /// resize it to.
+    fn page_policy(&self) -> Option<PagePolicy> {
+        (self.kind == EngineKind::Ovis
+            && self.scope == Scope::Page
+            && (self.ovis_compact || self.ovis_glyph_px > 0))
+            .then_some(PagePolicy {
+                compact: self.ovis_compact,
+                glyph_px: self.ovis_glyph_px,
+                max_pixels: self.ovis_max_pixels,
             })
     }
 

@@ -228,6 +228,22 @@ pub struct StripPolicy {
     pub max_dpi: u32,
 }
 
+/// How a batch reader of `page` scope wants its page images prepared (an
+/// opt-in input policy of `engine:ovis`, see [`crate::pipeline::compact`]):
+/// the pipeline sends the reshaped page, which only the reading of the page
+/// is made from (a reading is plain text, so nothing maps back to the
+/// scan). A page the policy cannot safely reshape is sent as scanned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PagePolicy {
+    /// Crop the page to its ink and shrink its blank bands.
+    pub compact: bool,
+    /// Scale the page so its smallest print is this many pixels tall at the
+    /// model's input; 0: no print-size scaling.
+    pub glyph_px: u32,
+    /// The reader's pixel budget per page: the reshaped page is never larger.
+    pub max_pixels: u64,
+}
+
 /// A model that transcribes one page image.
 pub trait Reader: Send + Sync {
     /// The spec-like label used in reports, such as `claude:haiku`.
@@ -267,6 +283,13 @@ pub trait Reader: Send + Sync {
     /// instead of the block (an opt-in input policy of `engine:paddle`).
     /// `None` (the default): one item per block crop, as always.
     fn strip_policy(&self) -> Option<StripPolicy> {
+        None
+    }
+
+    /// Whether this batch reader of `page` scope wants its pages reshaped
+    /// (an opt-in input policy of `engine:ovis`). `None` (the default): the
+    /// page is sent as scanned, and does not wait for Vision.
+    fn page_policy(&self) -> Option<PagePolicy> {
         None
     }
 

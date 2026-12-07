@@ -12,13 +12,18 @@
 //! the test prints a message and returns. Outside the sandbox a failed probe
 //! fails the tests.
 
+// A list of kept rows or columns is often one range.
+#![allow(clippy::single_range_in_vec_init)]
+
 use std::fs;
 use std::io::Read;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use flate2::read::ZlibDecoder;
-use scand::imageio::{DecodedImage, ImageError, MARK_BAND, MARK_BAR, MARK_GAP, Mark, PixelRect};
+use scand::imageio::{
+    DecodedImage, ImageError, MARK_BAND, MARK_BAR, MARK_GAP, Mark, PageShape, PixelRect, RgbaImage,
+};
 use scand::pipeline::crop::{Cutter, ImageIoCutter, ScaledRect};
 
 fn fixture(name: &str) -> Vec<u8> {
@@ -683,4 +688,204 @@ fn a_wide_line_is_cut_no_wider_than_4000_px_whatever_enlargement_its_text_wants(
         png.height,
         (crop.rect.height * crop.scale + MARK_BAND) as usize
     );
+}
+
+// ---- reshaped pages --------------------------------------------------------------
+
+/// A 6 x 4 colour image whose pixel (x, y) is `(10 x, 10 y, 0)`.
+fn gradient() -> RgbaImage {
+    let mut pixels = Vec::new();
+    for y in 0..4_u8 {
+        for x in 0..6_u8 {
+            pixels.extend_from_slice(&[10 * x, 10 * y, 0, 255]);
+        }
+    }
+    RgbaImage::new(6, 4, pixels).unwrap()
+}
+
+#[test]
+fn a_colour_image_needs_exactly_its_pixels() {
+    assert!(RgbaImage::new(2, 2, vec![0; 16]).is_some());
+    assert!(RgbaImage::new(2, 2, vec![0; 15]).is_none());
+    assert!(RgbaImage::new(0, 2, Vec::new()).is_none());
+    assert!(RgbaImage::new(2, 0, Vec::new()).is_none());
+}
+
+#[test]
+fn luminance_weighs_the_colours_and_rounds_down() {
+    let image = RgbaImage::new(
+        4,
+        1,
+        vec![
+            255, 255, 255, 0, // white
+            0, 0, 0, 255, // black
+            255, 0, 0, 0, // red: 299 * 255 / 1000 = 76
+            0, 0, 255, 0, // blue: 114 * 255 / 1000 = 29
+        ],
+    )
+    .unwrap();
+    let grey = image.luminance();
+    assert_eq!((grey.width(), grey.height()), (4, 1));
+    assert_eq!(grey.pixels(), [255, 0, 76, 29]);
+}
+
+#[test]
+fn gathering_keeps_the_ranges_in_order_and_refuses_bad_ones() {
+    let image = gradient();
+    let kept = image.gather(&[0..1, 3..4], &[1..3, 5..6]).unwrap();
+    assert_eq!((kept.width(), kept.height()), (3, 2));
+    let at = |x: usize, y: usize| &kept.pixels()[(y * 3 + x) * 4..][..3];
+    assert_eq!(at(0, 0), [10, 0, 0]);
+    assert_eq!(at(1, 0), [20, 0, 0]);
+    assert_eq!(at(2, 0), [50, 0, 0]);
+    assert_eq!(at(0, 1), [10, 30, 0]);
+    assert_eq!(at(2, 1), [50, 30, 0]);
+    // The whole image is the image.
+    assert_eq!(image.gather(&[0..4], &[0..6]), Some(image.clone()));
+    // Empty, out of order, overlapping, past the end, or nothing at all.
+    for (rows, cols) in [
+        (vec![1..1], vec![0..6]),
+        (vec![2..3, 0..1], vec![0..6]),
+        (vec![0..2, 1..3], vec![0..6]),
+        (vec![0..5], vec![0..6]),
+        (vec![0..4], vec![0..7]),
+        (vec![], vec![0..6]),
+        (vec![0..4], vec![]),
+    ] {
+        assert_eq!(image.gather(&rows, &cols), None, "{rows:?} {cols:?}");
+    }
+}
+
+#[test]
+fn a_page_is_reshaped_to_the_exact_size_that_was_asked_for() {
+    if !decoder_available() {
+        return;
+    }
+    let jpeg = fixture("upright.jpg");
+    // Keep the left half of the rows and the middle of the columns, and
+    // scale to a size that is neither of them.
+    let shape = PageShape {
+        rows: vec![0..180],
+        cols: vec![100..400, 500..800],
+        width: 448,
+        height: 224,
+    };
+    let mut seen = None;
+    let png = ImageIoCutter
+        .reshape_page(&jpeg, &mut |grey| {
+            seen = Some((grey.width(), grey.height()));
+            Some(shape.clone())
+        })
+        .unwrap()
+        .expect("a page");
+    // The page's own size, as Vision would have read it.
+    assert_eq!(seen, Some((900, 360)));
+    let png = read_png(&png);
+    assert_eq!((png.width, png.height), (448, 224));
+    // The text survives the scaling.
+    assert!(
+        (0..png.height).any(|y| (0..png.width).any(|x| png.level(x, y) < 80)),
+        "no black text pixel"
+    );
+    // The page itself, with nothing to do, comes back as nothing.
+    assert_eq!(ImageIoCutter.reshape_page(&jpeg, &mut |_| None), Ok(None));
+    // Ranges that do not fit the page are an error, not a panic.
+    let bad = PageShape {
+        rows: vec![0..361],
+        cols: vec![0..900],
+        width: 448,
+        height: 448,
+    };
+    assert!(
+        ImageIoCutter
+            .reshape_page(&jpeg, &mut |_| Some(bad.clone()))
+            .is_err()
+    );
+    assert!(
+        ImageIoCutter
+            .reshape_page(b"not an image", &mut |_| None)
+            .is_err()
+    );
+}
+
+/// `jpeg` with an EXIF segment that says `orientation`, put right after the
+/// start of image marker.
+fn with_orientation(jpeg: &[u8], orientation: u16) -> Vec<u8> {
+    let mut segment = vec![0xFF, 0xE1, 0x00, 0x22];
+    segment.extend_from_slice(b"Exif\0\0");
+    // A little-endian TIFF header, then one directory entry: tag 0x0112
+    // (orientation), type SHORT, count 1, the value; no next directory.
+    segment.extend_from_slice(&[b'I', b'I', 0x2A, 0x00, 8, 0, 0, 0, 1, 0]);
+    segment.extend_from_slice(&[0x12, 0x01, 3, 0, 1, 0, 0, 0]);
+    segment.extend_from_slice(&orientation.to_le_bytes());
+    segment.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    let mut out = jpeg[..2].to_vec();
+    out.extend_from_slice(&segment);
+    out.extend_from_slice(&jpeg[2..]);
+    out
+}
+
+#[test]
+fn a_header_gives_the_size_and_orientation_without_a_decode() {
+    if !decoder_available() {
+        return;
+    }
+    let jpeg = fixture("upright.jpg");
+    let header = ImageIoCutter.page_header(&jpeg).unwrap().unwrap();
+    assert_eq!((header.width, header.height), (900, 360));
+    assert!(header.is_upright(), "{header:?}");
+    assert_eq!(header.working_bytes(), 900 * 360 * 8);
+    // The same page tagged as turned, and as upright.
+    let turned = ImageIoCutter
+        .page_header(&with_orientation(&jpeg, 6))
+        .unwrap()
+        .unwrap();
+    assert_eq!(turned.orientation, Some(6), "{turned:?}");
+    assert!(!turned.is_upright());
+    assert_eq!((turned.width, turned.height), (900, 360));
+    let up = ImageIoCutter
+        .page_header(&with_orientation(&jpeg, 1))
+        .unwrap()
+        .unwrap();
+    assert!(up.is_upright(), "{up:?}");
+    // Not an image, and nothing at all.
+    assert!(ImageIoCutter.page_header(b"not an image").is_err());
+    assert!(ImageIoCutter.page_header(b"").is_err());
+}
+
+#[test]
+fn a_shape_that_only_scales_reshapes_the_page_whole() {
+    if !decoder_available() {
+        return;
+    }
+    let jpeg = fixture("upright.jpg");
+    let whole = PageShape {
+        rows: vec![0..360],
+        cols: vec![0..900],
+        width: 448,
+        height: 224,
+    };
+    assert!(whole.keeps_all_of(900, 360));
+    assert!(!whole.keeps_all_of(900, 361));
+    let png = ImageIoCutter
+        .reshape_page(&jpeg, &mut |_| Some(whole.clone()))
+        .unwrap()
+        .expect("a page");
+    let png = read_png(&png);
+    assert_eq!((png.width, png.height), (448, 224));
+}
+
+#[test]
+fn a_scale_that_is_zero_or_too_large_is_an_error() {
+    // No decoder needed: the size is checked first.
+    for side in [0, scand::imageio::MAX_SCALED_SIDE + 1] {
+        assert_eq!(
+            gradient().into_png_scaled(side, 4),
+            Err(ImageError::BadScale(side))
+        );
+        assert_eq!(
+            gradient().into_png_scaled(6, side),
+            Err(ImageError::BadScale(side))
+        );
+    }
 }

@@ -8,6 +8,7 @@
 //!               [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]
 //!               [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]
 //!               [--paddle-min-pixels N] [--paddle-strip-lines N]
+//!               [--ovis-glyph-px N] [--ovis-compact]
 //!               PAGE.jpg...
 //! ```
 //!
@@ -23,6 +24,11 @@
 //! ([`crop::strips`](super::crop::strips)). Strips need
 //! `--paddle-min-pixels` of at most 56448, else the command line is a usage
 //! error. Both are off by default.
+//! `--ovis-glyph-px` (0, off, the default, or 14 to 32) scales each page
+//! `engine:ovis` reads so that its smallest print is that many pixels tall,
+//! and `--ovis-compact` crops each page to its ink and shrinks its blank
+//! bands ([`compact`](super::compact)); each works alone, both are off by
+//! default, and a page that cannot safely be reshaped is read as scanned.
 //!
 //! After every page is prepared and before the PDF is written, each
 //! `--tiebreak` tier settles the disputes the readers left (see
@@ -89,9 +95,9 @@ use super::{
 };
 use crate::publish::{self, Staging};
 use crate::reader::engine::{
-    EngineOptions, MAX_OVIS_MAX_PIXELS, MAX_PADDLE_MAX_DPI, MAX_PADDLE_MIN_PIXELS,
-    MAX_PADDLE_STRIP_LINES, MIN_OVIS_MAX_PIXELS, MIN_PADDLE_MAX_DPI, MIN_PADDLE_MIN_PIXELS,
-    MIN_PADDLE_STRIP_LINES,
+    EngineOptions, MAX_OVIS_GLYPH_PX, MAX_OVIS_MAX_PIXELS, MAX_PADDLE_MAX_DPI,
+    MAX_PADDLE_MIN_PIXELS, MAX_PADDLE_STRIP_LINES, MIN_OVIS_GLYPH_PX, MIN_OVIS_MAX_PIXELS,
+    MIN_PADDLE_MAX_DPI, MIN_PADDLE_MIN_PIXELS, MIN_PADDLE_STRIP_LINES,
 };
 use crate::reader::{
     DEFAULT_TIMEOUT, MAX_TIMEOUT_SECS, MIN_TIMEOUT_SECS, Reader, ReaderSpec, SpecOptions, distinct,
@@ -104,7 +110,8 @@ const USAGE: &str = "usage: scand process --out FILE.pdf [--reader SPEC]... [--w
 [--reader-timeout SECS] [--allow-remote-readers] [--show-text] [--strict]\n  \
 [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]\n  \
 [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]\n  \
-[--paddle-min-pixels N] [--paddle-strip-lines N] PAGE.jpg...\n  \
+[--paddle-min-pixels N] [--paddle-strip-lines N] [--ovis-glyph-px N] [--ovis-compact]\n  \
+PAGE.jpg...\n  \
 SPEC is claude:<model>, openai:<base-url>#<model>, lmstudio:<model>, or a local\n  \
 engine engine:paddle[#<model-dir>] or engine:ovis[#<model-dir>] (its server program\n  \
 is beside scand or in --engine-dir), optionally prefixed page= (one call per page\n  \
@@ -114,7 +121,10 @@ reads blocks, any other pages.\n  \
 --paddle-min-pixels sets its minimum input size (56448 to 112896, default 112896);\n  \
 --paddle-strip-lines N reads each block as strips of about N lines (0 = off, or 3 to\n  \
 6; needs --paddle-min-pixels 56448; off by default);\n  \
---ovis-max-pixels caps engine:ovis's pixels per page (default 4194304).\n  \
+--ovis-max-pixels caps engine:ovis's pixels per page (default 4194304);\n  \
+--ovis-glyph-px N scales each page so its smallest print is N px tall (0 = off, or 14\n  \
+to 32; off by default); --ovis-compact crops each page to its ink and shrinks its\n  \
+blank bands (off by default); both wait for Vision before a page is sent.\n  \
 --tiebreak SPEC (no scope prefix) settles the words the readers disputed, in order\n  \
 of tier; its requests hold pictures of lines of the page and, by default, the\n  \
 document's text";
@@ -265,11 +275,25 @@ pub(crate) fn parse_ovis_max_pixels(text: &str) -> Result<u64, String> {
         })
 }
 
+/// The value of `--ovis-glyph-px`: 0 (off) or a whole number from
+/// [`MIN_OVIS_GLYPH_PX`] to [`MAX_OVIS_GLYPH_PX`].
+pub(crate) fn parse_ovis_glyph_px(text: &str) -> Result<u32, String> {
+    text.parse::<u32>()
+        .ok()
+        .filter(|n| *n == 0 || (MIN_OVIS_GLYPH_PX..=MAX_OVIS_GLYPH_PX).contains(n))
+        .ok_or_else(|| {
+            format!(
+                "--ovis-glyph-px needs 0 (off) or a whole number from {MIN_OVIS_GLYPH_PX} to {MAX_OVIS_GLYPH_PX}, got {text:?}"
+            )
+        })
+}
+
 /// The engine options of a command line: `--engine-dir`,
 /// `--paddle-max-dpi`, `--paddle-min-pixels`, `--paddle-strip-lines`,
-/// `--ovis-max-pixels`. `Ok(true)` if `option` was one of them (its value
-/// taken from `rest`). The options are not checked against each other here:
-/// the caller calls [`EngineOptions::check`] once every option is in.
+/// `--ovis-max-pixels`, `--ovis-glyph-px`, `--ovis-compact`. `Ok(true)` if
+/// `option` was one of them (its value taken from `rest`). The options are
+/// not checked against each other here: the caller calls
+/// [`EngineOptions::check`] once every option is in.
 pub(crate) fn engine_option(
     option: &str,
     rest: &mut std::slice::Iter<'_, OsString>,
@@ -295,6 +319,11 @@ pub(crate) fn engine_option(
             engines.ovis_max_pixels =
                 parse_ovis_max_pixels(&next_value(rest, option)?.to_string_lossy())?;
         }
+        "--ovis-glyph-px" => {
+            engines.ovis_glyph_px =
+                parse_ovis_glyph_px(&next_value(rest, option)?.to_string_lossy())?;
+        }
+        "--ovis-compact" => engines.ovis_compact = true,
         _ => return Ok(false),
     }
     Ok(true)

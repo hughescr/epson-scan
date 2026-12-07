@@ -637,12 +637,16 @@ fn the_printed_configuration_is_json_in_the_files_own_format_and_loads_back_the_
         "paddle_min_pixels",
         "paddle_strip_lines",
         "ovis_max_pixels",
+        "ovis_glyph_px",
+        "ovis_compact",
     ] {
         assert!(object.contains_key(key), "{key} missing from {text}");
     }
-    assert_eq!(object.len(), 36, "{text}");
+    assert_eq!(object.len(), 38, "{text}");
     assert_eq!(object["paddle_min_pixels"], serde_json::json!(112_896));
     assert_eq!(object["paddle_strip_lines"], serde_json::json!(0));
+    assert_eq!(object["ovis_glyph_px"], serde_json::json!(0));
+    assert_eq!(object["ovis_compact"], serde_json::json!(false));
     assert_eq!(object["name_model"], serde_json::Value::Null);
     assert_eq!(object["name_context"], serde_json::json!("first-page"));
     assert_eq!(object["name_timeout_seconds"], serde_json::json!(30));
