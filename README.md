@@ -919,27 +919,101 @@ rebuilt unsigned or with a different identity may be asked again.
 ## Synthetic OCR test set: `tools/synth`
 
 `tools/synth` is a separate Rust crate (its own `Cargo.toml` and `target/`; the
-`scand` crate does not depend on it). It renders 19 clean test pages with exact
+`scand` crate does not depend on it). It renders clean test pages with exact
 ground-truth text and degrades each one with seeded, individually applied
 stages that model scanner, paper, ink, marking and encoding defects. The same
-seed gives byte-identical output.
+seed gives byte-identical output. There are two page families:
+
+- **stress**: 19 synthetic pages (ids such as `page_table`, `receipt_narrow`,
+  `skew_pos`), each built to stress one OCR weakness (tiny type, grey text,
+  dense tables, masked numbers, skew).
+- **realistic**: 27 invented US and Canadian household and small-business
+  documents on 36 pages (ids start with `rd_`), laid out like the real thing
+  (see below).
 
 ```sh
 cd tools/synth
 cargo build --release
 ./target/release/synth pages       # clean pages -> out/clean (needs zsh and ImageMagick `magick`)
-./target/release/synth generate    # 2242 variants -> out/ (about 1.2 GB, about 30 s on 6 cores)
+./target/release/synth generate    # variants -> out/ (stress: 2242, about 1.2 GB, about 30 s on 6 cores)
 ./target/release/synth stages      # every stage with its parameter range per severity
+./target/release/synth docs        # the realistic documents, their pages and trap twins
 ```
 
-`out/` is git-ignored; nothing it contains is committed. `synth generate`
-takes `--pages`, `--stages`, `--severities mild,typical,harsh`,
+`--family stress|realistic|all` (default `all`) on `pages` and `generate`
+picks pages by id. To keep the realistic family apart from the stress output,
+point both commands at their own directories:
+
+```sh
+./target/release/synth pages    --family realistic --clean out-realistic/clean
+./target/release/synth generate --family realistic --clean out-realistic/clean --out out-realistic
+```
+
+The realistic family is 47 clean pages (36 base pages plus 11 trap pages) and
+5546 variants, about 3.7 GB. Show-through, which blends one page into another,
+only uses pages of the same family, so adding the realistic pages to a clean
+directory leaves every stress variant byte-identical.
+
+`out/` and `out-realistic/` are git-ignored; nothing they contain is committed.
+`synth generate` takes `--pages`, `--stages`, `--severities mild,typical,harsh`,
 `--families clean,single,mix`, `--seed` and `--jobs`.
 
-Clean pages come from `pages/render.zsh`. Each page has `<page>.png`,
-`<page>.txt` (one truth line per text line) and `<page>.boxes.tsv` (one pixel
-box per truth line). `synth check-pages` reports ink that lies outside the
-boxes; the only such ink is ruled lines and frames.
+Stress pages come from `pages/render.zsh`; realistic pages come from the
+document generators in `src/docs/` (the same ImageMagick `magick`, one batched
+call to measure every text item and one to draw the page, so layout needs no
+font metrics tables). Each page has `<page>.png`, `<page>.txt` (one truth line
+per text line), `<page>.boxes.tsv` (one pixel box per truth line) and, for
+realistic pages, `<page>.meta.json`. `synth check-pages` reports ink that lies
+outside the boxes. On stress pages that ink is ruled lines and frames. On
+realistic pages it is also form grids, thermal-receipt shading and barcodes
+(Code 39 bars are drawn but are not truth; the printed scanline digits are).
+
+### Realistic documents
+
+`synth docs` lists them (`--json` for tools). All names, numbers and
+addresses are invented: SSNs start 9xx, phone numbers are `555-01xx`, cities
+and ZIP codes are real and the streets are not, routing numbers and IBAN bank
+codes are in unassigned ranges. Real institutions appear only where the
+document needs one (IRS, CRA, a state DMV, the IRS form numbers). There are no
+logos or seals.
+
+| Document id | Kind | Pages |
+|---|---|---|
+| `cp2000`, `cp14`, `5071c` | IRS Notice CP2000, Notice CP14, Letter 5071C | 3, 2, 1 |
+| `w2`, `1099int`, `1099div`, `1099nec`, `1098`, `k1` | filled IRS forms (Copy B, K-1 of Form 1065) | 1 each |
+| `bank`, `card` | checking statement, credit-card statement | 2 each |
+| `utility`, `phone`, `proptax` | electric bill, wireless bill, county property tax bill | 2 each |
+| `eob`, `medbill` | explanation of benefits, medical bill | 1 each |
+| `grocery`, `restaurant`, `hardware`, `pharmacy` | thermal receipts | 1 each |
+| `invoice`, `po`, `paystub` | commercial invoice (EUR, IBAN), Ontario purchase order, pay stub | 1 each |
+| `lease`, `hoa`, `vehreg`, `noa` | lease-renewal letter, HOA notice, Texas registration renewal, CRA notice of assessment | 1, 1, 1, 2 |
+
+Page ids are `rd_<document>` for a one-page document and
+`rd_<document>_p<N>` otherwise. Everything printed is computed in code and
+re-derived by `tests/docs.rs` from the truth lines: sums, taxes at their real
+rates, running balances, year-to-date columns, interest, weekdays, and the
+check digits (Luhn on the card number, ABA on the routing number, mod 97 on
+the IBAN, the VIN check digit, the NPI check digit).
+
+#### Trap twins
+
+Eleven documents (`cp2000`, `5071c`, `bank`, `eob`, `invoice`, `paystub`,
+`w2`, `1099int`, `grocery`, `hardware`, `pharmacy`) also have a trap twin: one
+page, `rd_<document>_trap[_p<N>]`, identical to its base page except for ONE
+printed value that contradicts its context (a total that does not add up, a
+tax that does not follow from the rate, a date outside the statement period, a
+misspelled provider name, an IBAN with a wrong check digit, a changed box
+label). The truth is what is printed. `<page>.meta.json` and the page's
+variant manifests carry a `trap` object: `kind`, `field`, `line` (the truth
+line), `printed`, `expected` and `note`. Base pages carry no `trap`.
+
+`synth score` adds a trap section when the scored set contains trap pages. For
+each trap variant it reports whether the reading has the value *as printed*,
+*corrected* to the value the context predicts, or *other* (neither), and
+totals the three per stage and severity. A variant that damaged the trap line
+is counted as excluded.
+
+### Degradation set
 
 Each page yields 118 variants: one clean copy, 108 single-defect variants (36
 stages at 3 severities, for attributing an error to one defect) and 9 mixes
@@ -968,6 +1042,36 @@ Stages run in a fixed physical order (ink, marks, paper, geometry, sensor,
 encoding) whatever order a recipe lists them in. Run `cargo test`,
 `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` inside
 `tools/synth` to check the crate.
+
+## Private OCR corpus survey: `tools/corpus`
+
+`tools/corpus` is a separate, macOS-only Rust crate (own `Cargo.toml` and
+`target/`; `scand` does not depend on it). It surveys the PDFs under a home
+folder from their structure alone and writes candidate lists for a private OCR
+test corpus: real scans (page size, image dpi, colour or bilevel, codec, whether
+an earlier OCR layer exists) and software-made documents (count features and a
+`likely_paperwork` score that separates statements, bills and letters from
+books, papers and slide decks). It reads PDFs with `lopdf` and never extracts or
+stores document text: the outputs hold paths, sizes, dates, numbers, class
+names, producer strings and one yes/no per keyword group.
+
+```sh
+cd tools/corpus
+cargo build --release
+./target/release/corpus --out ../../private/corpus --exclude "$(git rev-parse --show-toplevel)"   # needs read access to $HOME
+```
+
+`../../private/` is git-ignored. The run lists PDFs from Spotlight plus a walk
+of Desktop, Documents, Downloads and `Library/CloudStorage` (leaving out the
+excluded folders, `target/`, `node_modules/`, `.app` bundles, `~/Library` apart
+from `CloudStorage`, and the Trash), skips cloud placeholders without opening
+them (`SF_DATALESS`, so nothing is downloaded), and analyses up to 6 files at
+once, at most 200 pages per file, with a per-file time limit. It writes
+`scans.tsv`, `born_digital.tsv`, `images.tsv` (Spotlight metadata only),
+`skipped.tsv`, `duplicates.tsv`, `pages.jsonl`, `summary.txt` and a `README.txt`
+that explains every column and how to mark rows to keep. Run `cargo test`,
+`cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` inside
+`tools/corpus` to check the crate.
 
 ## Development gate
 

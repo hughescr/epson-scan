@@ -1,0 +1,56 @@
+[package]
+name = "corpus"
+version = "0.1.0"
+edition = "2024"
+description = "Finds scanned and born-digital PDFs under a home folder, from PDF structure only, as candidates for a private OCR test corpus"
+license = "Apache-2.0"
+publish = false
+
+# Standalone: not a member of the root scand workspace, and scand does not
+# depend on it.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "corpus"
+path = "src/main.rs"
+
+[dependencies]
+# Structure reader: page tree, resources, image dictionaries, content streams,
+# font encodings. Image, font and embedded-file stream bodies are dropped as
+# they load (see `analyze::drop_bulk`), so a scan-heavy PDF costs little memory.
+lopdf = { version = "0.48", default-features = false }
+# Whole-file digest, to group exact duplicates across synced folders.
+sha2 = "0.11"
+# Per-page detail file.
+serde_json = "1"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# The numbers here are PDF coordinates, pixel counts and page counts: casts
+# between them are deliberate and bounded.
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+cast_lossless = "allow"
+too_many_lines = "allow"
+# A survey tool, not a library: no public-API documentation ceremony.
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+similar_names = "allow"
+many_single_char_names = "allow"
+
+[profile.release]
+opt-level = 3
+debug = 1
+
+[profile.test]
+opt-level = 2
