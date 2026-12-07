@@ -307,20 +307,33 @@ loses or garbles. These are synthetic, clean renders; real scans may differ.
 | `src/bin/bench.rs` | Per-phase vision timings, per-op profiles of the vision block (`--profile`), text prefill layers and decode steps (`--profile-text`), optional dump of visual tokens. |
 
 Kernels: tiled GEMM with bias, residual and GELU epilogues (f32, and an
-f16-operand variant with f32 accumulation reading bf16 weights directly);
+f16-operand variant with f32 accumulation reading bf16 weights directly:
+`gemm_h`, 64x64x32 tiles in 10 KB of threadgroup memory, both tiles
+row-major with 8-byte stores and the weight tile transposed on fragment
+load, epilogue straight from the accumulator fragments);
 LayerNorm; RoPE + head split; flash attention with scores, softmax and
 accumulator in registers (structure after MLX's steel attention); quantised
 embedding lookup with the visual-token scatter. `Precision::Mixed` (default)
 uses f16 operands; `Precision::F32` is the reference-precision path.
 
 Text kernels (`text.metal`):
-- Prefill: `qgemm` (64x64x32 tiles; int8 weights dequantised to f16 in the
-  tile loader, f32 accumulation; store, residual-add and SwiGLU epilogues),
+- Prefill: `qgemm` (the layout of `gemm_h`; int8 weights dequantised to
+  f16 in the tile loader, f32 accumulation; store, residual-add and SwiGLU
+  epilogues on the fragments),
   `rmsnorm`, DeltaNet causal conv + gates (`gdn_conv`), the sequential packed
   delta-rule scan ported from mlx-vlm's Metal kernel (`gdn_scan`, f32 state),
   `gated_norm`, q/k norm + MRoPE + KV-cache write (`attn_prep`), causal flash
   attention for head dim 256 with the sigmoid-gate epilogue (`attn_prefill`).
   The DeltaNet layers use the sequential form, not the chunked form.
+- Prefill encoding (`Text::prefill`): one serial compute encoder for the
+  24 layers. The last layer (23) is the only row-reduced one, because only
+  each page's last row is read by the final norm and lm_head. For that row
+  alone it runs the Q projection, the o projection, the post-norm and the
+  MLP. For every row it still runs the input norm, the K and V projections
+  (K/V go to the cache) and the Q norm and RoPE, and attention dispatches
+  one 32-query tile per head and page, of which one row is consumed. After
+  prefill only the last row of each page holds the final hidden state; the
+  full layer runs when a parity test captures its hidden states.
 - Decode: int8 matrix-vector products batched over up to 8 rows per
   threadgroup with f32 dequantisation and accumulation (`qmv`, and
   `qmv_pair`, which issues two products of the same input, or gate+up with
@@ -335,8 +348,10 @@ Text kernels (`text.metal`):
 
 **Batch invariance.** Every kernel computes a row's values with the same
 operations in the same order whatever the other rows are: matrix-vector
-products keep one FMA chain per (row, output); attention splits are fixed
-256-key chunks, not a function of batch size; the argmax tie-break is fixed.
+products keep one FMA chain per (row, output); the prefill GEMMs accumulate
+each output in 8-wide fragment steps in ascending k whatever the row's tile
+or the row count; attention splits are fixed 256-key chunks, not a function
+of batch size; the argmax tie-break is fixed.
 So a page's tokens do not depend on batch size, position in the job, or the
 prefill batch. Tested: identical tokens at decode batch 1, 2, 3 and 8
 (`tests/text_parity.rs`); identical texts for repeats of a page at every
@@ -404,7 +419,8 @@ mlx-vlm flips a near-tie; the engine follows the reference-precision result.
 
 One 2545x3328 page (letter), card resolution. Engine Mixed and mlx-vlm:
 cool GPU (150 s idle before each configuration), min of 5 and 12 runs,
-section 3.6; engine phases are GPU seconds from command-buffer timestamps,
+section 3.6 (engine phases split by the kernel-level profile); engine
+phases are GPU seconds from command-buffer timestamps,
 mlx-vlm phases are wall seconds around `mx.eval`. The F32 column and the
 engine CPU rows come from an earlier measurement on a shared GPU.
 
@@ -413,19 +429,19 @@ engine CPU rows come from an earlier measurement on a shared GPU.
 | load (mmap, no copy) | 0.05 s | 0.05 s | 0.77 s |
 | JPEG decode (CPU) | 0.012 | 0.014 | 0.013 |
 | resize + patchify (CPU) | 0.107 | 0.116 | 0.128 (preprocess) |
-| patch embed | 0.052 | 0.052 | in vision |
-| 12 ViT blocks | 4.21 | 15.2 | in vision |
-| merger | 0.026 | 0.28 | in vision |
-| **vision total** | **4.26-4.29** | 15.6 | **3.83** |
+| patch embed | 0.051 | 0.052 | in vision |
+| 12 ViT blocks | 3.96 | 15.2 | in vision |
+| merger | 0.018 | 0.28 | in vision |
+| **vision total** | **4.03** | 15.6 | **3.83** |
 | token embedding + scatter | 0.0002 | 0.0002 | 0.014 |
 
-Per ViT block (Mixed, one page): attention 0.287 s (80%), fc1 + GELU 0.021,
-fc2 0.020, qkv 0.015, proj 0.006, RoPE + split 0.0012, LayerNorm x2 0.001.
+Per ViT block (Mixed, one page): attention 0.287 s (87%), fc1 + GELU 0.0138,
+fc2 0.0131, qkv 0.0100, proj 0.0034, RoPE + split 0.0012, LayerNorm x2 0.001.
 MLX's fused attention on the same shape, cool GPU: 0.268 s (11.6 TFLOP/s,
 bf16 and f16 alike). The engine's attention runs at 10.8 TFLOP/s, its
-f16-operand GEMMs at 6.6-7.6. Of the 0.45 s vision gap to mlx-vlm,
-attention is 0.23 s (12 x 0.019) and the GEMMs, patch embedding and
-merger the other 0.22 s.
+f16-operand GEMMs at 10.9-11.4. The whole 0.20 s vision gap to mlx-vlm is
+the attention (12 x 0.019 = 0.23 s); GEMMs, patch embedding and merger
+together are faster than mlx-vlm's.
 
 Three pages in one batch: 5.6 s per page for the blocks (attention 0.37 s
 per page per block). Batching does not help the vision encoder: it is
@@ -437,9 +453,15 @@ block, min of runs):
 | change | before | after |
 |---|---|---|
 | f16-operand GEMM (vs f32 simdgroup GEMM) | qkv 0.159, fc1 0.193, fc2 0.197 | 0.015, 0.022, 0.020 |
+| f16-operand GEMM: f32 output tile staged in 16 KB of threadgroup memory (26 KB per threadgroup) and weight tile written transposed with scalar stores -> epilogue on the fragments, weight tile row-major with 8-byte stores, transposed on fragment load (10 KB); bit-identical outputs | qkv 0.0151, fc1 0.0208, fc2 0.0198, proj 0.0057 (6.6-7.6 TFLOP/s) | 0.0100, 0.0138, 0.0131, 0.0034 (10.9-11.4 TFLOP/s) |
 | attention: threadgroup-staged softmax (f32) -> register softmax, unrolled, f16, 64 queries per threadgroup | 0.618 | 0.306 |
 | step that mattered most: full unrolling of fragment loops | 0.913 (not unrolled) | 0.320 (unrolled) |
-| 12 ViT blocks, one page | 14.74 | 4.46 |
+| 12 ViT blocks, one page | 14.74 | 3.96 |
+
+Tried on the same GEMMs and not kept: prefetching the next k tile into
+registers during the fragment products (9-15% slower: register pressure);
+filling the weight fragments lane by lane instead of a transposed
+`simdgroup_load` (0.7% faster, within run-to-run spread).
 
 ### 3.4 End-to-end timings (engine vs mlx-vlm)
 
@@ -448,8 +470,8 @@ Seconds per page on a cool GPU: every configuration ran after 150 s idle
 warm-up, then min over the runs; the GPU showed 0% utilisation before each.
 mlx-vlm (`ovis_ref.py bench`, one page per call, so its per-page time is
 the same for any job size) runs the letter page (332 output tokens), 12
-runs at card resolution in two rounds interleaved with the engine, 6 runs
-at 2048^2. Engine 1-page job: letter (333 tokens), 5 runs. Engine 8-page
+runs at card resolution in two rounds, 6 runs at 2048^2. Engine 1-page
+job: letter (333 tokens), 5 runs. Engine 8-page
 job: the 6 synthetic pages plus letter and dense again (3670 tokens, mean
 459 per page; one decode wave of 765 steps), 5 runs. Engine phases are
 command-buffer GPU time, mlx-vlm phases are wall time around `mx.eval`;
@@ -458,29 +480,35 @@ command-buffer GPU time, mlx-vlm phases are wall time around `mx.eval`;
 | max_pixels | system | CPU prep | vision | prefill | decode | total s/page |
 |---|---|---|---|---|---|---|
 | 8294400 (2880^2, card) | mlx-vlm, letter | 0.14 | **3.83** | **1.38** | **1.64** (202 tok/s) | **7.05** |
-| 8294400 | engine, 1-page job (letter) | 0.12 | 4.26 | 1.67 | 1.74 (191 tok/s) | 7.90 |
-| 8294400 | engine, same, interleaved with mlx-vlm | | 4.29 | 1.65 | 1.81 | |
-| 8294400 | engine, 8-page job | 0.12 (0.015 not overlapped) | 4.31 | 1.66 | 0.78 | **6.82** |
+| 8294400 | engine, 1-page job (letter) | 0.12 | 4.03 | 1.16 | 1.84 (181 tok/s) | 7.23 |
+| 8294400 | engine, 8-page job | 0.12 (0.015 not overlapped) | 4.08 | 1.18 | 0.78 | **6.11** |
 | 4194304 (2048^2) | mlx-vlm, letter | 0.11 | **1.12** | **0.67** | **1.58** | **3.49** |
-| 4194304 | engine, 1-page job (letter) | 0.09 | 1.30 | 0.76 | 1.81 | 4.00 |
-| 4194304 | engine, 8-page job | 0.09 (0.011 not overlapped) | 1.30 | 0.76 | 0.72 | **2.82** |
+| 4194304 | engine, 1-page job (letter) | 0.09 | 1.17 | 0.54 | 1.81 | 3.64 |
+| 4194304 | engine, 8-page job | 0.09 (0.011 not overlapped) | 1.17 | 0.54 | 0.71 | **2.46** |
+
+The engine rows were measured in one cool-GPU session with the code at
+1ed191c (before the GEMM and layer-23 changes of section 3.6) run
+alongside: total s/page there 7.94 / 6.80 (card, 1 / 8 pages) and
+3.98 / 2.81 (2048^2), vision 4.29-4.30 and 1.30, prefill 1.65-1.66 and
+0.75-0.76, the same tokens.
 
 What this shows:
-- **Vision** is 12% slower than mlx-vlm at card resolution (4.29 vs
-  3.83 s, interleaved) and 16% at 2048^2. At card resolution 0.23 s of
-  the gap is the ViT attention (0.287 vs 0.268 s per block) and 0.22 s
-  the GEMMs and the rest (section 3.3).
-- **Prefill** is 19% slower at card resolution (1.65 vs 1.38 s) and 14%
-  at 2048^2: the int8 GEMMs at 6.9 TFLOP/s (section 3.6).
-- **Decode**, one row alone, is 6-14% slower (1.74-1.81 vs 1.64 s for
-  about 332 tokens). Batching is where the engine gains: 0.72-0.78 s per
+- **Vision** is 5% slower than mlx-vlm at card resolution (4.03 vs
+  3.83 s) and 4% at 2048^2. All of it is the ViT attention (0.287 vs
+  0.268 s per block, 0.23 s per page); the GEMMs and the rest are faster
+  than mlx-vlm's (section 3.3).
+- **Prefill** is 16% faster at card resolution (1.16 vs 1.38 s) and 19%
+  at 2048^2 (0.54 vs 0.67 s): int8 GEMMs at 10.6 TFLOP/s and layer 23
+  for the last row only (section 3.6).
+- **Decode**, one row alone, is 10-12% slower (1.81-1.84 vs 1.64 s for
+  about 332 tokens). Batching is where the engine gains: 0.71-0.78 s per
   page in an 8-page job, against 1.6 s one page at a time for mlx-vlm.
-- **End to end**, an 8-page job is 1.24x faster than mlx-vlm per page at
-  2048^2 (2.82 vs 3.49 s) and 1.03x at card resolution (6.82 vs 7.05 s),
-  where the vision encoder dominates. A 1-page job is 12-15% slower than
-  mlx-vlm.
+- **End to end**, an 8-page job is 1.42x faster than mlx-vlm per page at
+  2048^2 (2.46 vs 3.49 s) and 1.15x at card resolution (6.11 vs 7.05 s),
+  where the vision encoder dominates. A 1-page job is 3-4% slower than
+  mlx-vlm (7.23 vs 7.05 s, 3.64 vs 3.49 s).
 - Resolution dominates everything else: card -> 2048^2 cuts the engine's
-  8-page job from 6.8 to 2.8 s per page (section 2.4 for accuracy).
+  8-page job from 6.11 to 2.46 s per page (section 2.4 for accuracy).
 
 Decode step before/after for the paired products (`bench --profile-text`,
 interleaved runs, min of 5, GPU s per step at context 8083):
@@ -639,17 +667,19 @@ configuration after 150 s idle; GPU seconds per page):
 
 | phase | off | `cb` | kernel level | kernel level, union of spans |
 |---|---|---|---|---|
-| vision, 2880^2 | 4.264 | 4.296 | 4.290 | 4.281 |
-| prefill, 2880^2 | 1.666 | 1.652 | 1.608 | 1.605 |
-| decode, 2880^2 (333 steps, 1 row) | 1.741 | 1.843 | 2.225 | 1.898 |
-| vision, 2048^2 | 1.298 | 1.297 | 1.287 | 1.284 |
-| prefill, 2048^2 | 0.758 | 0.759 | 0.752 | 0.751 |
+| vision, 2880^2 | 4.033 | 4.033 | 4.037 | 4.028 |
+| prefill, 2880^2 | 1.156 | 1.156 | 1.148 | 1.144 |
+| decode, 2880^2 (333 steps, 1 row) | 1.838 | 1.818 | 2.255 | 1.922 |
+| vision, 2048^2 | 1.167 | 1.168 | 1.166 | 1.163 |
+| prefill, 2048^2 | 0.541 | 0.541 | 0.540 | 0.538 |
 
-Vision: none. Prefill is faster at kernel level because separate passes
-let the independent projections (GDN qkv/z/b/a, attention q/k/v) overlap,
-which the serial encoder forbids: that 0.058 s at 2880^2 is a measured
-gain on offer (section 4). Decode: 81,252 extra passes per page add about
-6 us each; decode rows give shares. Tokens are identical at every level
+Vision: none. Prefill is slightly faster at kernel level because separate
+passes let the independent projections (GDN qkv/z/b/a, attention q/k/v)
+overlap, which the serial encoder forbids; a concurrent encoder that
+allows it gained 0.004 s and was not kept (section 4, item 10). Decode
+(unchanged code; one row's decode varies 1.74-1.84 s between sessions):
+81,252 extra passes per page add about 6 us each; decode rows give
+shares. Tokens are identical at every level
 (digests `911dbcbe67e178da` one page, `d85d5881fa7642b4` 8 pages at
 2048^2, `25c0eee7cf83368b` 8 pages at 2880^2).
 
@@ -658,9 +688,9 @@ section 6: +5-10% after 60 s back to back, up to +50% without idle gaps).
 In 8-page jobs at 2880^2 the 40 per-page ViT times (5 runs) range from
 4.22 to 4.85 s with no pattern by position in the job, and one whole run
 stayed flat at 4.27 s; at 2048^2 one run drifted from 1.275 to 1.382 s
-while others stayed at 1.275. With idle gaps an 8-page job costs the same
-per page as a 1-page job (vision 4.309 vs 4.264 s at 2880^2, 1.2975 vs
-1.2975 s at 2048^2). The slower vision that earlier measurements showed in
+while others stayed at 1.275. With idle gaps an 8-page job costs about
+the same per page as a 1-page job (vision 4.08 vs 4.03 s at 2880^2,
+1.167 vs 1.167 s at 2048^2). The slower vision that earlier measurements showed in
 multi-page jobs on a hot GPU is this, not the code path and not the
 overlapped CPU preprocessing (the last page of a job, with no
 preprocessing beside it, is not faster).
@@ -670,58 +700,72 @@ attention FLOP = 4 x N^2 x 64 x 12 heads x 12 blocks):
 
 | class | calls/page | GPU s/page | share | FLOP/page | TFLOP/s |
 |---|---|---|---|---|---|
-| attention (`vit_attention_f16`) | 12 | 3.448 | 80.4% | 37.33 T | 10.8 |
-| fc1 + GELU | 12 | 0.249 | 5.8% | 1.802 T | 7.2 |
-| fc2 | 12 | 0.237 | 5.5% | 1.802 T | 7.6 |
-| qkv | 12 | 0.181 | 4.2% | 1.352 T | 7.5 |
-| proj | 12 | 0.068 | 1.6% | 0.451 T | 6.6 |
-| patch embed + position (f32 GEMM) | 1 | 0.052 | 1.2% | 0.038 T | 0.7 |
-| merger fc1 + GELU, fc2 | 2 | 0.026 | 0.6% | | |
-| RoPE + head split | 12 | 0.015 | 0.3% | | |
+| attention (`vit_attention_f16`) | 12 | 3.450 | 85.6% | 37.33 T | 10.8 |
+| fc1 + GELU | 12 | 0.165 | 4.1% | 1.802 T | 10.9 |
+| fc2 | 12 | 0.158 | 3.9% | 1.802 T | 11.4 |
+| qkv | 12 | 0.120 | 3.0% | 1.352 T | 11.3 |
+| proj | 12 | 0.041 | 1.0% | 0.451 T | 10.9 |
+| patch embed + position (f32 GEMM) | 1 | 0.051 | 1.3% | 0.038 T | 0.7 |
+| merger fc1 + GELU, fc2 | 2 | 0.018 | 0.4% | | |
+| RoPE + head split | 12 | 0.015 | 0.4% | | |
 | LayerNorm x 2, merger LayerNorm | 25 | 0.013 | 0.3% | | |
-| **total** | 100 | **4.287** | | 43.0 T | 10.0 |
+| **total** | 100 | **4.031** | | 43.0 T | 10.7 |
+
+Before the GEMM change (same method, 1ed191c): fc1 0.249, fc2 0.237, qkv
+0.181, proj 0.068 s (6.6-7.6 TFLOP/s), merger 0.026, total 4.285 s.
 
 Attention is 0.287 s per block, 7% slower than MLX's fused attention on
 this shape (0.268 s, cool GPU, section 3.3). Its memory traffic: each 64-query tile reads all of the head's K
 and V, 48 x N^2 bytes per block, 583 GB per page from cache (169 GB/s);
 compulsory DRAM traffic is about 2.9 GB per page. It is compute bound.
-The GEMMs run at 6.6-7.6 TFLOP/s where engine/paddle's GEMM reaches
-10.2-11.0 on similar shapes. `gemm_h` stages the 64 x 64 f32 output tile
-in 16 KB of threadgroup memory (about 26 KB per threadgroup in all, so
-about one threadgroup per core against about three for paddle's 10 KB),
-writes the weight tile transposed with scalar half stores, and reads f32
-activations; `qgemm` in `text.metal` has the same structure.
+The GEMMs run at 10.9-11.4 TFLOP/s, level with engine/paddle's GEMM
+(10.2-11.0). They used to run at 6.6-7.6: `gemm_h` (and `qgemm`) staged
+the 64 x 64 f32 output tile in 16 KB of threadgroup memory (about 26 KB
+per threadgroup in all, so about one threadgroup per core against about
+three for 10 KB) and wrote the weight tile transposed with scalar half
+stores. Both now keep the output in the accumulator fragments and write
+both tiles row-major with 8-byte stores (10 KB per threadgroup); the
+fragment products and their order are unchanged, and the outputs are
+bit-identical to the old kernels' on every GEMM shape of a page (checked
+on random inputs, residual and SwiGLU in place included).
 
-2048^2 (N = 16060): attention 0.868 s (67.6%, 10.95 TFLOP/s), fc1 0.121,
-fc2 0.120, qkv 0.088, proj 0.034 (6.7-7.8 TFLOP/s), patch embed 0.027,
-merger 0.013, RoPE 0.007, LayerNorm 0.006; total 1.284 s.
+2048^2 (N = 16060): attention 0.869 s (74.7%, 10.95 TFLOP/s), fc1 0.083,
+fc2 0.081, qkv 0.060, proj 0.021 (10.8-11.4 TFLOP/s), patch embed 0.028,
+merger 0.009, RoPE 0.007, LayerNorm 0.006; total 1.163 s (1.284 s before
+the GEMM change).
 
 **Prefill, 2880^2** (L = 8083 rows; GEMM FLOP = 2 x L x K x N_out x
-layers; attention FLOP = 4096 x L^2 x 6 layers, causal; kernel level, so
-independent projections overlap):
+layers, less Q, o_proj and the MLP of layer 23 for all but the last row;
+attention FLOP = 4096 x L^2 x 5 layers, causal, plus layer 23's last
+block; kernel level, so independent projections overlap):
 
 | class | calls/page | GPU s/page | share | FLOP/page | TFLOP/s |
 |---|---|---|---|---|---|
-| MLP gate / up + SiLU x mul / down | 72 | 0.195 / 0.219 / 0.216 | 39.1% | 4.27 T | 6.8 |
-| GDN in-projections qkv, z, b, a | 72 | 0.341 | 21.2% | 2.45 T | 7.2 |
-| full attention (`attn_prefill`) | 6 | 0.254 | 15.8% | 1.61 T | 6.3 |
-| GDN scan (sequential delta rule) | 18 | 0.145 | 9.0% | | |
-| GDN out_proj | 18 | 0.094 | 5.8% | 0.61 T | 6.5 |
-| attention q, k + v, o projections | 24 | 0.101 | 6.3% | 0.71 T | 7.0 |
-| GDN causal conv | 18 | 0.023 | 1.5% | | |
-| RMSNorm x 2, gated norm, q/k norm + RoPE + KV store, rest | 94 | 0.022 | 1.4% | | |
-| **total** | 322 | **1.611** | | 9.65 T | 6.0 |
+| MLP gate / up + SiLU x mul / down | 72 | 0.126 / 0.131 / 0.133 | 33.9% | 4.09 T | 10.5 |
+| GDN in-projections qkv, z, b, a | 72 | 0.221 | 19.2% | 2.45 T | 11.1 |
+| full attention (`attn_prefill`) | 6 | 0.220 | 19.1% | 1.34 T | 6.1 |
+| GDN scan (sequential delta rule) | 18 | 0.145 | 12.6% | | |
+| GDN out_proj | 18 | 0.059 | 5.2% | 0.61 T | 10.3 |
+| attention q, k + v, o projections | 24 | 0.058 | 5.1% | 0.61 T | 10.5 |
+| GDN causal conv | 18 | 0.024 | 2.1% | | |
+| RMSNorm x 2, gated norm, q/k norm + RoPE + KV store, rest | 94 | 0.022 | 1.9% | | |
+| **total** | 322 | **1.150** | | 9.10 T | 7.9 |
 
-All prefill GEMMs: 1.166 s for 8.04 T, 6.9 TFLOP/s. Full attention
+All prefill GEMMs: 0.729 s for 7.76 T, 10.6 TFLOP/s (before the GEMM
+change: 1.169 s for 8.04 T, 6.9 TFLOP/s; total 1.608 s). Full attention
 reads K/V from cache at about 197 GB/s. The last layer (23, full
-attention) computes Q, attention, o_proj, post-norm and MLP for all 8083
-rows although only the last row reaches the output (K/V of all rows are
-needed for the cache): 0.079 s per page at 2880^2, 0.030 s at 2048^2 (one
-sixth of the attention-layer costs plus one 24th of the MLP).
+attention) runs the Q projection, o projection, post-norm and MLP only for
+each page's last row, the only row the final norm reads, and dispatches one
+32-query attention tile of which one row is consumed; its input norm, K/V
+projections and Q norm/RoPE still run for all rows (section 3.1):
+unprofiled, 0.063 s less prefill per page
+at 2880^2 (1.219 -> 1.156 s) and 0.021 s at 2048^2 (0.562 -> 0.541 s),
+tokens unchanged.
 
-2048^2 (L = 4142): MLP 0.316 s (6.9 TFLOP/s), GDN in-projections 0.167,
-scan 0.074, attention 0.071 (5.9 TFLOP/s), attention projections 0.051,
-GDN out 0.046, conv 0.012; total 0.751 s.
+2048^2 (L = 4142): MLP 0.201 s (10.4 TFLOP/s), GDN in-projections 0.117
+(10.7), scan 0.074, attention 0.063 (5.6 TFLOP/s), GDN out 0.030,
+attention projections 0.030, conv 0.012; total 0.539 s (0.752 s before
+the GEMM and layer-23 changes).
 
 **Decode** (shares; seconds = share x unprofiled GPU time):
 
@@ -776,27 +820,28 @@ moved, not yet built.
 | # | opportunity | status | gain per page | notes |
 |---|---|---|---|---|
 | 1 | Batched greedy decode (all pages of a job in one decode loop, per-row stop) | **built, measured** | decode per page: 1.74-1.81 s alone -> 0.78 s (card) / 0.72 s (2048^2) in an 8-page job (section 3.4) | GPU s per step at context 8083 (shared GPU, min of runs): 5.2 ms at 1 row, 7.2 ms at 4, 10.5 ms at 8, 16.2 ms at 16, i.e. 1.0 ms per row-token at 16 rows vs 5.2 ms alone. Attention over the KV cache grows with rows and context; the weight reads do not. |
-| 2 | Input resolution | measured (engine and mlx-vlm) | card -> 2048^2: vision 4.26 -> 1.30 s, prefill 1.67 -> 0.76 s per page | Sections 2.4 and 3.4. Accuracy on the 6 synthetic pages was not worse at lower resolution. Reserved for the orchestrator; needs real scans. |
-| 3 | Prefill with int8 dequantised to f16 in the GEMM tile loader | **built, measured** | prefill 1.65 s per page vs mlx-vlm 1.38 s at card resolution, 0.76 vs 0.67 s at 2048^2 (cool GPU): 14-19% slower | All prefill GEMMs: 1.17 s for 8.0 TFLOP at 6.9 TFLOP/s; full attention 0.25 s, GDN scan 0.14 s (section 3.6). Gain needs a faster GEMM (section 6, item 4) and the prefill changes of item 5. |
-| 4 | Vision encoder | measured (engine and mlx-vlm, cool GPU) | 4.29 s vs mlx-vlm 3.83 s at card resolution (12% slower), 1.30 vs 1.12 s at 2048^2 | Attention 0.287 s/block vs MLX fused attention 0.268 s (0.23 s of the gap); GEMMs at 6.6-7.6 TFLOP/s, patch embedding and merger (0.22 s). LayerNorm and RoPE together are 0.025 s per page, so fusing them into the GEMMs gains under 1%. Section 6, item 4. |
+| 2 | Input resolution | measured (engine and mlx-vlm) | card -> 2048^2: vision 4.03 -> 1.17 s, prefill 1.16 -> 0.54 s per page | Sections 2.4 and 3.4. Accuracy on the 6 synthetic pages was not worse at lower resolution. Reserved for the orchestrator; needs real scans. |
+| 3 | Prefill with int8 dequantised to f16 in the GEMM tile loader; fragment epilogue; layer 23 for the last row only | **built, measured** | prefill 1.16 s per page vs mlx-vlm 1.38 s at card resolution, 0.54 vs 0.67 s at 2048^2 (cool GPU): 16-19% faster. The GEMM layout change alone: -0.43 s / -0.19 s per page; layer 23 last row: -0.063 / -0.021 s | All prefill GEMMs: 0.73 s for 7.8 TFLOP at 10.6 TFLOP/s; full attention 0.22 s, GDN scan 0.145 s (section 3.6). |
+| 4 | Vision encoder | measured (engine and mlx-vlm, cool GPU) | 4.03 s vs mlx-vlm 3.83 s at card resolution (5% slower), 1.17 vs 1.12 s at 2048^2; the GEMM layout change gave -0.26 / -0.13 s per page | Attention 0.287 s/block vs MLX fused attention 0.268 s (0.23 s, the whole gap); GEMMs at 10.9-11.4 TFLOP/s. LayerNorm and RoPE together are 0.025 s per page, so fusing them into the GEMMs gains under 1%. Section 6, item 4. |
 | 5 | Fused lm_head + argmax in decode | **built, measured** | lm_head + argmax 0.77 ms per step at 1 row, 1.04 ms at 8 | 254 MB of int8 weights per step at about 330 GB/s: close to the memory bandwidth. Returns one id per row. |
 | 6 | Overlap CPU preprocessing with GPU work | **built, measured** | 0.12-0.16 s per page hidden | In an 8-page job only the first page's preparation (0.13 s) is not overlapped. |
 | 7 | Paired decode products (qkv+z, b+a, k+v, gate+up with SwiGLU as one dispatch each) | **built, measured** | 4-7% per decode step at 1-8 rows; none measurable at 16 | Same results bit for bit (token parity re-run). Interleaved before/after in section 3.4. |
 | 8 | Activations staged in threadgroup memory for decode products (8 simdgroups per threadgroup) | tried, reverted | about 2x slower | Too few threadgroups for N = 1024 outputs, plus barriers. |
 | 9 | Shared-prefix prefill | not worth building | none | Only 4 tokens precede the image; the 123 prompt tokens come after it and depend on it. |
+| 10 | Concurrent prefill encoder (independent projections overlap, barriers between steps) | tried, reverted | 0.004 s per page at 2880^2 and at 2048^2 (1.156 -> 1.152, 0.541 -> 0.537 s), within run-to-run spread; tokens unchanged | With the faster GEMMs little overlap is left to win: kernel level (separate passes, which overlap) gives 1.150 s against 1.156 serial. Not worth the barrier bookkeeping and the race risk. |
 
 **int8 vs dequantise-to-f16.** For decode (bandwidth bound), keep int8: f16
 weights would double the bytes per step (about 1.5 GB vs 0.8 GB). For prefill
 (compute bound, 8083 rows per page), dequantising tiles to f16 inside the
 GEMM loader costs no extra memory and lets the f16 simdgroup path run at the
-measured 6.6-7.2 TFLOP/s; a one-time f16 copy of the text weights would cost
+measured 10.3-11.1 TFLOP/s; a one-time f16 copy of the text weights would cost
 about 1.5 GB. The vision tower is already bf16 in the file; the engine runs
 it with f16 operands and f32 accumulation (parity below).
 
 **Generic-runtime features this use lets the engine drop.**
 - Sampling, temperature, repetition penalties: greedy argmax only.
 - Tokeniser encode and chat templating: the prompt is fixed ids (`src/prompt.rs`); only a detokeniser is needed.
-- Variable image counts and sizes inside one batch: one page per sequence; pages of one job share a grid (all scans are the same size).
+- Variable image counts and sizes inside one batch: one page per sequence; pages of one prefill batch share a grid, and a request with mixed page shapes is split into one group per grid (`src/pipeline.rs`, `read_pages_timed`).
 - Video and the temporal axis of the ViT: folded into the patch weights.
 - Paged KV cache, prompt cache, speculative decoding, MTP heads (absent in this file anyway), MoE.
 - Streaming output, stop strings: stop on token ids 248044 and 248046 only.
@@ -897,28 +942,24 @@ kernel change must keep the batch-invariance rules of section 3.1.
    activations while keeping enough threadgroups) should cut the per-row
    cost at 8-16 rows. Decode attention reads the f16 KV cache at about
    150 GB/s; wider loads should roughly double that.
-4. **GEMMs, prefill and vision** (tokens unchanged if each output keeps its
-   order of accumulation). `qgemm` and `gemm_h` run at 6.6-7.6 TFLOP/s
-   (section 3.6) against 10.2-11.0 for engine/paddle's GEMM on similar
-   shapes. Their 64 x 64 output tile is staged in 16 KB of f32 threadgroup
-   memory, so about one threadgroup fits per core; the weight tile is
-   written transposed with scalar half stores. Reaching 10 TFLOP/s saves
-   about 0.36 s of prefill and 0.22 s of vision per page at 2880^2 (0.18
-   and 0.11 s at 2048^2), about the 0.22 s of the vision gap to mlx-vlm
-   that is not attention (section 3.3). The other 0.23 s is the ViT
-   attention itself, 7% slower per block than MLX's fused kernel.
-5. **Prefill structure** (tokens unchanged). In ranked order, seconds per
-   page at 2880^2 / 2048^2: compute only the last row after layer 23's K/V
-   store (Q, attention, o_proj, post-norm, MLP): 0.079 / 0.030; let the
-   independent projections (GDN qkv, z, b, a; attention q, k, v) run
-   concurrently, which the kernel-level profile measured: 0.058 / 0.006;
-   find the 11-30 ms delay between commit and GPU start of every prefill
-   command buffer; cut the 0.1 s of job setup outside command buffers.
-   Changes to numerics, each needing a parity decision: prefill attention
-   runs at 6.3 TFLOP/s against 10.8 for the vision attention (about
-   0.09 s at 2880^2); the patch embedding is an f32 GEMM at 0.7 TFLOP/s
-   (0.045 s; f16 operands); a chunked GDN scan in place of the sequential
-   one (0.145 s; about 0.1 s to gain, estimated).
+4. **Vision attention and GEMMs** (tokens unchanged if each output keeps
+   its order of accumulation). The whole remaining vision gap to mlx-vlm
+   (0.20 s at 2880^2) is the ViT attention, 7% slower per block than
+   MLX's fused kernel (0.23 s per page). `qgemm` and `gemm_h` run at
+   10.3-11.4 TFLOP/s (section 3.6); an independent report gives 12-13.3
+   TFLOP/s for a large half-precision GEMM on this chip (engine/paddle
+   section 6), so larger tiles (64 x 128) might save about 0.11 s of
+   prefill and 0.06 s of vision per page at 2880^2 (estimated). Prefetching
+   the next k tile into registers was 9-15% slower (section 3.3).
+5. **Prefill structure** (tokens unchanged): find the 11-30 ms delay
+   between commit and GPU start of every prefill command buffer; cut the
+   0.1 s of job setup outside command buffers. Changes to numerics, each
+   needing a parity decision: prefill attention runs at 6.1 TFLOP/s
+   against 10.8 for the vision attention (about 0.09 s at 2880^2); the
+   patch embedding is an f32 GEMM at 0.7 TFLOP/s (0.045 s; f16 operands);
+   a chunked GDN scan in place of the sequential one (0.145 s; about 0.1 s
+   to gain, estimated). Overlapping independent prefill projections was
+   measured at 0.004 s and not kept (section 4, item 10).
 6. **Memory.** KV slots are sized for `max_tokens` (default 16384, the
    card's): 16 rows x (8083 + 16385) positions x 12 KiB = 4.8 GB. Passing a
    realistic per-page limit (2048 tokens covers 900 words) cuts this to

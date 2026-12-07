@@ -27,7 +27,9 @@ constant constexpr uint GDN_STATE = 16 * 128 * 128;  // floats per DeltaNet laye
 //   C[M,N] = epi(A[M,K] . dequant(W)[N,K]^T)
 // W is MLX 8-bit affine: uint32 [N][K/4] (byte j of a word = element j),
 // scales and biases bf16 [N][K/64], w = scale * q + bias. Tiles 64x64x32,
-// 4 simdgroups (2x2) of 32x32. Requires K % 64 == 0; N is bounds-checked.
+// 4 simdgroups (2x2) of 32x32, laid out as `gemm_h` (vision.metal).
+// Requires K % 64 == 0, N even (N is bounds-checked), and lda, ldc, ldr and
+// the C and R bindings 8-byte aligned.
 // epi: 0 store, 1 C = acc + R (residual), 2 C = silu(R) * acc (SwiGLU).
 
 struct QGemmParams {
@@ -45,24 +47,22 @@ kernel void qgemm(device const float* A [[buffer(0)]],
                   constant QGemmParams& p [[buffer(6)]],
                   uint2 tg [[threadgroup_position_in_grid]],
                   uint tid [[thread_index_in_threadgroup]],
-                  uint sg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup half As[GBM * HAP];
-    threadgroup half Bs[GBK * HBP];
-    threadgroup float Cs[GBM * GBN];
+                  uint sg [[simdgroup_index_in_threadgroup]],
+                  uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup half As[GBM * HLD];
+    threadgroup half Ws[GBN * HLD];
     const uint m0 = tg.y * GBM, n0 = tg.x * GBN;
     const uint sm = (sg / 2) * 32, sn = (sg % 2) * 32;
     const uint kw = p.K / 4, kg = p.K / 64;
     simdgroup_float8x8 acc[4][4];
-    for (uint i = 0; i < 4; ++i)
-        for (uint j = 0; j < 4; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
+    UNROLL for (uint i = 0; i < 4; ++i)
+        UNROLL for (uint j = 0; j < 4; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
 
     for (uint k0 = 0; k0 < p.K; k0 += GBK) {
-        for (uint i = 0; i < 4; ++i) {
+        hgemm_load_a(A, p.lda, p.M, m0, k0, As, tid);
+        UNROLL for (uint i = 0; i < 4; ++i) {
             uint idx = tid + i * 128;
             uint r = idx / 8, c = (idx % 8) * 4;
-            uint row = m0 + r;
-            float4 a = row < p.M ? *(device const float4*)(A + ulong(row) * p.lda + k0 + c) : float4(0.0f);
-            *(threadgroup half4*)(As + r * HAP + c) = half4(a);
             uint n = n0 + r;
             half4 w = half4(0.0h);
             if (n < p.N) {
@@ -71,32 +71,32 @@ kernel void qgemm(device const float* A [[buffer(0)]],
                 float s = bf(S[gi]), b = bf(Z[gi]);
                 w = half4(float4(uint4(word & 0xffu, (word >> 8) & 0xffu, (word >> 16) & 0xffu, word >> 24)) * s + b);
             }
-            Bs[(c + 0) * HBP + r] = w.x;
-            Bs[(c + 1) * HBP + r] = w.y;
-            Bs[(c + 2) * HBP + r] = w.z;
-            Bs[(c + 3) * HBP + r] = w.w;
+            *(threadgroup half4*)(Ws + r * HLD + c) = w;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint kk = 0; kk < GBK; kk += 8) {
-            simdgroup_half8x8 a[4], b[4];
-            for (uint i = 0; i < 4; ++i) simdgroup_load(a[i], As + (sm + i * 8) * HAP + kk, HAP);
-            for (uint j = 0; j < 4; ++j) simdgroup_load(b[j], Bs + kk * HBP + sn + j * 8, HBP);
-            for (uint i = 0; i < 4; ++i)
-                for (uint j = 0; j < 4; ++j) simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
-        }
+        HGEMM_TILE(acc, As, Ws, sm, sn)
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    for (uint i = 0; i < 4; ++i)
-        for (uint j = 0; j < 4; ++j) simdgroup_store(acc[i][j], Cs + (sm + i * 8) * GBN + sn + j * 8, GBN);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint e = tid; e < GBM * GBN; e += 128) {
-        uint r = e / GBN, c = e % GBN;
-        uint row = m0 + r, col = n0 + c;
-        if (row >= p.M || col >= p.N) continue;
-        float v = Cs[e];
-        if (p.epi == 1) v += R[ulong(row) * p.ldr + col];
-        else if (p.epi == 2) v = silu(R[ulong(row) * p.ldr + col]) * v;
-        C[ulong(row) * p.ldc + col] = v;
+
+    const ushort2 fc = frag_coord(ushort(lane));
+    UNROLL for (uint i = 0; i < 4; ++i) {
+        const uint row = m0 + sm + i * 8 + fc.y;
+        if (row >= p.M) continue;
+        UNROLL for (uint j = 0; j < 4; ++j) {
+            const uint col = n0 + sn + j * 8 + fc.x;
+            if (col >= p.N) continue;
+            float2 v = float2(acc[i][j].thread_elements()[0], acc[i][j].thread_elements()[1]);
+            if (p.epi == 1) {
+                float2 r = *(device const float2*)(R + ulong(row) * p.ldr + col);
+                v.x += r.x;
+                v.y += r.y;
+            } else if (p.epi == 2) {
+                float2 r = *(device const float2*)(R + ulong(row) * p.ldr + col);
+                v.x = silu(r.x) * v.x;
+                v.y = silu(r.y) * v.y;
+            }
+            *(device float2*)(C + ulong(row) * p.ldc + col) = v;
+        }
     }
 }
 
@@ -429,7 +429,8 @@ kernel void attn_prep_dec(device const float* qp [[buffer(0)]],
 // cached K/V. Q fragments stay in registers; scores, softmax state and the
 // output accumulator are f32 fragments (structure as vit_attention).
 // Out: [rows][2048] f32 = softmax(QK^T/16) V * sigmoid(gate), gate from q_proj.
-struct FaParams { uint L; uint cap; uint layer; float scale; };
+// Grid x counts 32-query blocks from block qb0.
+struct FaParams { uint L; uint cap; uint layer; float scale; uint qb0; };
 
 kernel void attn_prefill(device const half* Q [[buffer(0)]],
                          device const half* Kc [[buffer(1)]],
@@ -446,7 +447,7 @@ kernel void attn_prefill(device const half* Q [[buffer(0)]],
     threadgroup half Ks[BK * LD];
     threadgroup half Vs[BK * LD];
     const uint h = tg.y, page = tg.z, kvh = h / 4;
-    const uint qb = tg.x * 32, q0 = qb + sg * 8;
+    const uint qb = (tg.x + p.qb0) * 32, q0 = qb + sg * 8;
     const ushort2 fc = frag_coord(lane);
     // Rows past L read the next head's (finite) rows; their outputs are dropped.
     device const half* qptr = Q + ((ulong(page) * 8 + h) * p.L + q0) * D;

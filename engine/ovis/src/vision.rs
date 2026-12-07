@@ -167,6 +167,18 @@ fn u(x: usize) -> u32 {
     u32::try_from(x).expect("dimension exceeds u32")
 }
 
+/// The GEMM kernels read bf16 weight matrices four elements (8 bytes) at a
+/// time, so a mapped matrix must start on an 8-byte boundary. The safetensors
+/// loader only guarantees 4, so this is checked at model load.
+fn check_gemm_align(name: &str, off: usize) -> Result<usize, String> {
+    if off.is_multiple_of(8) { Ok(off) } else { Err(format!("{name}: offset {off} not 8-byte aligned (vision GEMM kernels read weights 8 bytes at a time)")) }
+}
+
+/// `Weights::expect` for a bf16 matrix read by a GEMM kernel, plus the 8-byte alignment check.
+fn gemm_weight(w: &Weights, name: &str, shape: &[usize]) -> Result<usize, String> {
+    check_gemm_align(name, w.expect(name, DType::BF16, shape)?)
+}
+
 impl Vision {
     pub fn new(gpu: &Gpu, w: &Weights, cfg: &Config) -> Result<Vision, String> {
         let v = &cfg.vision_config;
@@ -195,15 +207,15 @@ impl Vision {
             blocks.push(Block {
                 norm1_w: w.expect(&n("norm1.weight"), DType::BF16, &[D])?,
                 norm1_b: w.expect(&n("norm1.bias"), DType::BF16, &[D])?,
-                qkv_w: w.expect(&n("attn.qkv.weight"), DType::BF16, &[3 * D, D])?,
+                qkv_w: gemm_weight(w, &n("attn.qkv.weight"), &[3 * D, D])?,
                 qkv_b: w.expect(&n("attn.qkv.bias"), DType::BF16, &[3 * D])?,
-                proj_w: w.expect(&n("attn.proj.weight"), DType::BF16, &[D, D])?,
+                proj_w: gemm_weight(w, &n("attn.proj.weight"), &[D, D])?,
                 proj_b: w.expect(&n("attn.proj.bias"), DType::BF16, &[D])?,
                 norm2_w: w.expect(&n("norm2.weight"), DType::BF16, &[D])?,
                 norm2_b: w.expect(&n("norm2.bias"), DType::BF16, &[D])?,
-                fc1_w: w.expect(&n("mlp.linear_fc1.weight"), DType::BF16, &[MLP, D])?,
+                fc1_w: gemm_weight(w, &n("mlp.linear_fc1.weight"), &[MLP, D])?,
                 fc1_b: w.expect(&n("mlp.linear_fc1.bias"), DType::BF16, &[MLP])?,
-                fc2_w: w.expect(&n("mlp.linear_fc2.weight"), DType::BF16, &[D, MLP])?,
+                fc2_w: gemm_weight(w, &n("mlp.linear_fc2.weight"), &[D, MLP])?,
                 fc2_b: w.expect(&n("mlp.linear_fc2.bias"), DType::BF16, &[D])?,
             });
         }
@@ -217,9 +229,9 @@ impl Vision {
             blocks,
             merger_norm_w: w.expect(&m("norm.weight"), DType::BF16, &[D])?,
             merger_norm_b: w.expect(&m("norm.bias"), DType::BF16, &[D])?,
-            merger_fc1_w: w.expect(&m("linear_fc1.weight"), DType::BF16, &[MERGED, MERGED])?,
+            merger_fc1_w: gemm_weight(w, &m("linear_fc1.weight"), &[MERGED, MERGED])?,
             merger_fc1_b: w.expect(&m("linear_fc1.bias"), DType::BF16, &[MERGED])?,
-            merger_fc2_w: w.expect(&m("linear_fc2.weight"), DType::BF16, &[OUT, MERGED])?,
+            merger_fc2_w: gemm_weight(w, &m("linear_fc2.weight"), &[OUT, MERGED])?,
             merger_fc2_b: w.expect(&m("linear_fc2.bias"), DType::BF16, &[OUT])?,
             pos_table: w.f32_of_bf16("vision_tower.pos_embed.weight")?,
             pos_side,
@@ -275,6 +287,11 @@ impl Vision {
     fn gemm(&self, e: &Enc, pso: &Pso, a: Arg, w: Arg, bias: Arg, res: Option<(Arg, usize)>, c: Arg, m: usize, n: usize, k: usize, act: Act) {
         assert!(k.is_multiple_of(32) && n.is_multiple_of(64), "gemm shape {m}x{n}x{k} not tile-aligned");
         let (r, res_rows) = res.unwrap_or((a, 0));
+        // A rows are read 16 bytes at a time and C and R two columns at a time (scratch
+        // buffers, aligned by construction). W is read 8 bytes at a time; its offset
+        // comes from the checkpoint and is validated at load by `gemm_weight`.
+        assert!(a.off.is_multiple_of(16) && c.off.is_multiple_of(8) && r.off.is_multiple_of(8), "gemm alignment");
+        debug_assert!(w.off.is_multiple_of(8), "gemm weight alignment (checked at load)");
         let p = GemmParams { m: u(m), n: u(n), k: u(k), lda: u(k), ldc: u(n), res_rows: u(res_rows), act: act as u32, has_bias: 1 };
         e.dispatch(pso, &[a, w, bias, r, c], &p, (n / 64, m.div_ceil(64), 1), 128);
     }
@@ -484,5 +501,20 @@ impl Vision {
         e.end();
         cmd.commit();
         cmd.wait()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_gemm_align;
+
+    #[test]
+    fn gemm_weight_offsets_must_be_8_aligned() {
+        assert_eq!(check_gemm_align("w", 0), Ok(0));
+        assert_eq!(check_gemm_align("w", 4096), Ok(4096));
+        for off in [4, 12, 8 * 1000 + 4] {
+            let err = check_gemm_align("vision_tower.blocks.3.attn.qkv.weight", off).unwrap_err();
+            assert!(err.contains("vision_tower.blocks.3.attn.qkv.weight") && err.contains(&off.to_string()), "{err}");
+        }
     }
 }

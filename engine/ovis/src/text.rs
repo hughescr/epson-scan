@@ -173,6 +173,8 @@ struct FaParams {
     cap: u32,
     layer: u32,
     scale: f32,
+    /// First 32-query block (grid x counts blocks from here).
+    qb0: u32,
 }
 
 #[repr(C)]
@@ -237,6 +239,23 @@ impl Epi<'_> {
     }
 }
 
+/// Rows of the prefill activations a step works on: row `i` of the
+/// selection is buffer row `first + i * step`, for `i < m`.
+#[derive(Clone, Copy)]
+struct RowSel {
+    m: usize,
+    first: usize,
+    step: usize,
+}
+
+impl RowSel {
+    /// Binding of the selection's first row in an f32 `[rows][width]`
+    /// buffer, and the leading dimension between selected rows.
+    fn of(self, buf: &Buf, width: usize) -> (Arg<'_>, usize) {
+        (at(buf, self.first * width * 4), self.step * width)
+    }
+}
+
 /// Per-slot decode state for up to `n` pages of up to `cap` positions.
 pub struct Slots {
     pub n: usize,
@@ -264,6 +283,9 @@ pub struct PrefillBuf {
     pub pages: usize,
     pub l: usize,
     /// Residual stream `[pages * l][1024]` f32; holds the input embeddings on entry.
+    /// After `Text::prefill` only the last row of each page (`h[page * l + l - 1]`)
+    /// holds the final hidden state; the other rows stop at layer 23's input
+    /// unless that layer was captured (`PrefillCapture::want`).
     pub h: Buf,
     xn: Buf,
     a: Buf,
@@ -494,11 +516,14 @@ impl Text {
 
     #[allow(clippy::too_many_arguments)]
     fn qgemm(&self, e: &Enc, wb: &Buf, a: Arg, lda: usize, q: Q8, epi: Epi, c: Arg, ldc: usize, m: usize) {
-        assert!(q.k.is_multiple_of(64));
+        assert!(q.k.is_multiple_of(64) && q.n.is_multiple_of(2));
         let (r, ldr) = match epi {
             Epi::Store => (c, 0),
             Epi::Add(r, l) | Epi::SiluMul(r, l) => (r, l),
         };
+        // The epilogue reads R and writes C two columns at a time.
+        assert!(lda.is_multiple_of(4) && a.off.is_multiple_of(16), "qgemm A alignment");
+        assert!(ldc.is_multiple_of(2) && ldr.is_multiple_of(2) && c.off.is_multiple_of(8) && r.off.is_multiple_of(8), "qgemm C/R alignment");
         let p = QGemmParams { m: u(m), n: u(q.n), k: u(q.k), lda: u(lda), ldc: u(ldc), ldr: u(ldr), epi: epi.code() };
         let wa = |off| Arg { buf: wb, off };
         e.dispatch(&self.p.qgemm, &[a, wa(q.w), wa(q.s), wa(q.b), r, c], &p, (q.n.div_ceil(64), m.div_ceil(64), 1), 128);
@@ -550,13 +575,23 @@ impl Text {
 
     // ----- prefill --------------------------------------------------------
 
-    fn prefill_layer(&self, e: &Enc, wb: &Buf, pb: &PrefillBuf, slots: &Slots, layer: &Layer) {
+    /// One prefill layer over all rows. With `last_only` (an attention
+    /// layer), K/V still go to the cache for every row, but Q, attention,
+    /// o_proj, the post-norm and the MLP run only for each page's last row:
+    /// the only row the final norm and lm_head read after the last layer.
+    /// That row's values are the same either way (every kernel computes a
+    /// row independently of the others); the other rows of `pb.h` are left
+    /// as the layer's input, and stale values in `pb.a` reach only queries
+    /// whose outputs are not read.
+    fn prefill_layer(&self, e: &Enc, wb: &Buf, pb: &PrefillBuf, slots: &Slots, layer: &Layer, last_only: bool) {
         let rows = pb.pages * pb.l;
         let wa = |off| Arg { buf: wb, off };
         e.tag("prefill.in_norm");
         self.rmsnorm(e, wb, (&pb.h).into(), layer.in_norm, (&pb.xn).into(), rows, 1, 0);
         let xn: Arg = (&pb.xn).into();
+        let sel = if last_only { RowSel { m: pb.pages, first: pb.l - 1, step: pb.l } } else { RowSel { m: rows, first: 0, step: 1 } };
         match &layer.mixer {
+            Mixer::Gdn { .. } if last_only => unreachable!("last_only on a DeltaNet layer"),
             Mixer::Gdn { idx, qkv, z, a, b, conv_w, a_log, dt_bias, norm_w, out } => {
                 e.tag("prefill.gdn.qkv_proj");
                 self.qgemm(e, wb, xn, HIDDEN, *qkv, Epi::Store, (&pb.a).into(), QKV, rows);
@@ -594,7 +629,8 @@ impl Text {
             }
             Mixer::Attn { idx, q, k, v, o, q_norm, k_norm } => {
                 e.tag("prefill.attn.q_proj");
-                self.qgemm(e, wb, xn, HIDDEN, *q, Epi::Store, (&pb.a).into(), 4096, rows);
+                let ((xq, ldx), (qa, ldq)) = (sel.of(&pb.xn, HIDDEN), sel.of(&pb.a, 4096));
+                self.qgemm(e, wb, xq, ldx, *q, Epi::Store, qa, ldq, sel.m);
                 e.tag("prefill.attn.k_v_proj");
                 self.qgemm(e, wb, xn, HIDDEN, *k, Epi::Store, at(&pb.bb, 0), 1024, rows);
                 self.qgemm(e, wb, xn, HIDDEN, *v, Epi::Store, at(&pb.bb, 512 * 4), 1024, rows);
@@ -618,32 +654,43 @@ impl Text {
                     (12, rows, 1),
                     256,
                 );
-                let fp = FaParams { l: u(pb.l), cap: u(slots.cap), layer: u(*idx), scale: (HEAD_DIM as f32).powf(-0.5) };
+                // Only the 32-query block holding the last row when last_only.
+                let (qb0, nqb) = if last_only { ((pb.l - 1) / 32, 1) } else { (0, pb.l.div_ceil(32)) };
+                let fp = FaParams { l: u(pb.l), cap: u(slots.cap), layer: u(*idx), scale: (HEAD_DIM as f32).powf(-0.5), qb0: u(qb0) };
                 e.tag("prefill.attn.attention");
                 e.dispatch(
                     &self.p.attn_prefill,
                     &[(&pb.c).into(), (&slots.kc).into(), (&slots.vc).into(), (&pb.a).into(), (&pb.d).into(), (&pb.slots).into()],
                     &fp,
-                    (pb.l.div_ceil(32), ATT_HEADS, pb.pages),
+                    (nqb, ATT_HEADS, pb.pages),
                     128,
                 );
                 e.tag("prefill.attn.o_proj");
-                self.qgemm(e, wb, (&pb.d).into(), ZDIM, *o, Epi::Add((&pb.h).into(), HIDDEN), (&pb.h).into(), HIDDEN, rows);
+                let ((d, ldd), (h, ldh)) = (sel.of(&pb.d, ZDIM), sel.of(&pb.h, HIDDEN));
+                self.qgemm(e, wb, d, ldd, *o, Epi::Add(h, ldh), h, ldh, sel.m);
             }
         }
+        // MLP input and intermediate are compact (sel.m rows); h is addressed through sel.
+        let (h, ldh) = sel.of(&pb.h, HIDDEN);
         e.tag("prefill.post_norm");
-        self.rmsnorm(e, wb, (&pb.h).into(), layer.post_norm, (&pb.xn).into(), rows, 1, 0);
+        self.rmsnorm(e, wb, (&pb.h).into(), layer.post_norm, (&pb.xn).into(), sel.m, sel.step, sel.first);
         e.tag("prefill.mlp.gate");
-        self.qgemm(e, wb, xn, HIDDEN, layer.gate, Epi::Store, (&pb.a).into(), MLP, rows);
+        self.qgemm(e, wb, xn, HIDDEN, layer.gate, Epi::Store, (&pb.a).into(), MLP, sel.m);
         e.tag("prefill.mlp.up_silu_mul");
-        self.qgemm(e, wb, xn, HIDDEN, layer.up, Epi::SiluMul((&pb.a).into(), MLP), (&pb.a).into(), MLP, rows);
+        self.qgemm(e, wb, xn, HIDDEN, layer.up, Epi::SiluMul((&pb.a).into(), MLP), (&pb.a).into(), MLP, sel.m);
         e.tag("prefill.mlp.down");
-        self.qgemm(e, wb, (&pb.a).into(), MLP, layer.down, Epi::Add((&pb.h).into(), HIDDEN), (&pb.h).into(), HIDDEN, rows);
+        self.qgemm(e, wb, (&pb.a).into(), MLP, layer.down, Epi::Add(h, ldh), h, ldh, sel.m);
     }
 
     /// Runs the 24 layers over `pb.h` (input embeddings of `pb.pages` pages),
     /// writing each page's decode state into `slot_ids[page]`, and returns
     /// the first output token of each page plus GPU seconds.
+    ///
+    /// The last layer (23) runs for each page's last row only, since that is
+    /// the only row the final norm and lm_head read. Afterwards `pb.h` holds
+    /// the final hidden state in the last row of each page only; the other
+    /// rows are layer 23's input, not its output. The full layer, and so a
+    /// complete `pb.h`, runs only when `capture` asks for layer 23.
     pub fn prefill(
         &self,
         gpu: &Gpu,
@@ -664,7 +711,10 @@ impl Text {
         let mut cmd = gpu.cmd();
         let mut e = cmd.encoder();
         for (i, layer) in self.layers.iter().enumerate() {
-            self.prefill_layer(&e, wb, pb, slots, layer);
+            // After the last layer only each page's last row is read, unless
+            // the caller captures that layer's hidden states.
+            let last_only = i + 1 == self.layers.len() && !capture.as_ref().is_some_and(|c| c.want.contains(&i));
+            self.prefill_layer(&e, wb, pb, slots, layer, last_only);
             if let Some(c) = capture.as_deref_mut()
                 && c.want.contains(&i)
             {
@@ -727,7 +777,7 @@ impl Text {
             }
         }
         // The mixer core as one buffer (it depends on the projections above).
-        let total = run("whole layer", &|e| self.prefill_layer(e, wb, pb, slots, layer))?;
+        let total = run("whole layer", &|e| self.prefill_layer(e, wb, pb, slots, layer, false))?;
         v.push(run("gemm gate 3584", &|e| self.qgemm(e, wb, xn, HIDDEN, layer.gate, Epi::Store, (&pb.a).into(), MLP, rows))?);
         v.push(run("gemm up+swiglu 3584", &|e| self.qgemm(e, wb, xn, HIDDEN, layer.up, Epi::SiluMul((&pb.a).into(), MLP), (&pb.a).into(), MLP, rows))?);
         v.push(run("gemm down 1024", &|e| self.qgemm(e, wb, (&pb.a).into(), MLP, layer.down, Epi::Add((&pb.d).into(), HIDDEN), (&pb.d).into(), HIDDEN, rows))?);
@@ -762,7 +812,7 @@ impl Text {
             }
             Mixer::Attn { idx, o, .. } => {
                 v.push(run("attention", &|e| {
-                    let fp = FaParams { l: u(pb.l), cap: u(slots.cap), layer: u(*idx), scale: (HEAD_DIM as f32).powf(-0.5) };
+                    let fp = FaParams { l: u(pb.l), cap: u(slots.cap), layer: u(*idx), scale: (HEAD_DIM as f32).powf(-0.5), qb0: 0 };
                     e.dispatch(
                         &self.p.attn_prefill,
                         &[(&pb.c).into(), (&slots.kc).into(), (&slots.vc).into(), (&pb.a).into(), (&pb.d).into(), (&pb.slots).into()],

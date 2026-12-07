@@ -34,6 +34,20 @@ inline float gelu_tanh(float x) {
 
 inline float gelu_erf(float x) { return 0.5f * x * (1.0f + erf_f(x * 0.7071067811865476f)); }
 
+// Loops over register-resident fragment arrays must be fully unrolled, or the
+// arrays are indexed dynamically and placed in (slow) private memory.
+#define UNROLL _Pragma("clang loop unroll(full)")
+
+// Elements of an 8x8 simdgroup fragment held by `lane`: row fm, columns fn
+// and fn + 1 (the layout MLX documents in steel/attn/mma.h). The 8 lanes
+// that share a row differ only in lane bits 0 and 3.
+inline ushort2 frag_coord(ushort lane) {
+    ushort qid = lane / 4;
+    ushort fm = (qid & 4) + ((lane / 2) % 4);
+    ushort fn = (qid & 2) * 2 + (lane % 2) * 2;
+    return ushort2(fn, fm);
+}
+
 // ---------------------------------------------------------------------------
 // GEMM: C[M,N] = act(A[M,K] . W[N,K]^T + bias[N]) + R[(row % res_rows), N]
 // Tiles 64x64x32, 4 simdgroups (2x2), each 32x32 = 4x4 8x8 fragments.
@@ -113,13 +127,41 @@ template [[host_name("gemm_f32")]] kernel void gemm<float>(
     constant GemmParams&, uint2, uint, uint);
 
 // Same contract as `gemm`, but tiles are staged in threadgroup memory as
-// half (A converted from f32, W from bf16) with f32 accumulation. The
-// weight tile is stored k-major so B fragments load without transposition.
-// Inputs to these GEMMs are LayerNorm/GELU/attention outputs whose
-// magnitudes stay far inside half range; the residual stream stays f32.
+// half (A converted from f32, W from bf16) with f32 accumulation. Inputs to
+// these GEMMs are LayerNorm/GELU/attention outputs whose magnitudes stay far
+// inside half range; the residual stream stays f32.
+//
+// Shared with `qgemm` (text.metal): both tiles are row-major with 32 k per
+// row (the weight tile n-major, as in memory, written with 8-byte stores and
+// transposed on fragment load), 10 KB of threadgroup memory in all, and the
+// epilogue runs on the accumulator fragments in registers (no staging of the
+// output tile). Each output element accumulates its k products in 8-wide
+// fragment steps in ascending k, so results do not depend on M, on the tile
+// a row falls in, or on the other rows.
+// Further requires lda, ldc and the C and R bindings to be 8-byte aligned.
 
-constant constexpr uint HAP = 40;  // A tile row stride (halves)
-constant constexpr uint HBP = 72;  // B tile row stride (halves)
+constant constexpr uint HLD = GBK + 8;  // tile row stride (halves)
+
+// As[r][c] = half(A[m0 + r][k0 + c]) for the 64 x 32 tile; rows >= M are 0.
+inline void hgemm_load_a(device const float* A, uint lda, uint M, uint m0, uint k0, threadgroup half* As, uint tid) {
+    UNROLL for (uint i = 0; i < 4; ++i) {
+        uint idx = tid + i * 128;
+        uint r = idx / 8, c = (idx % 8) * 4;
+        uint row = m0 + r;
+        float4 a = row < M ? *(device const float4*)(A + ulong(row) * lda + k0 + c) : float4(0.0f);
+        *(threadgroup half4*)(As + r * HLD + c) = half4(a);
+    }
+}
+
+// acc[i][j] += As[sm + 8i ..][kk ..] . Ws[sn + 8j ..][kk ..]^T for kk = 0, 8, 16, 24.
+#define HGEMM_TILE(acc, As, Ws, sm, sn)                                                                        \
+    UNROLL for (uint kk = 0; kk < GBK; kk += 8) {                                                            \
+        simdgroup_half8x8 fa[4], fb[4];                                                                      \
+        UNROLL for (uint i = 0; i < 4; ++i) simdgroup_load(fa[i], As + (sm + i * 8) * HLD + kk, HLD);         \
+        UNROLL for (uint j = 0; j < 4; ++j) simdgroup_load(fb[j], Ws + (sn + j * 8) * HLD + kk, HLD, ulong2(0, 0), true); \
+        UNROLL for (uint i = 0; i < 4; ++i)                                                                  \
+            UNROLL for (uint j = 0; j < 4; ++j) simdgroup_multiply_accumulate(acc[i][j], fa[i], fb[j], acc[i][j]); \
+    }
 
 template <typename WT>
 kernel void gemm_h(device const float* A [[buffer(0)]],
@@ -130,58 +172,60 @@ kernel void gemm_h(device const float* A [[buffer(0)]],
                    constant GemmParams& p [[buffer(5)]],
                    uint2 tg [[threadgroup_position_in_grid]],
                    uint tid [[thread_index_in_threadgroup]],
-                   uint sg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup half As[GBM * HAP];
-    threadgroup half Bs[GBK * HBP];
-    threadgroup float Cs[GBM * GBN];
+                   uint sg [[simdgroup_index_in_threadgroup]],
+                   uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup half As[GBM * HLD];
+    threadgroup half Ws[GBN * HLD];
     const uint m0 = tg.y * GBM, n0 = tg.x * GBN;
     const uint sm = (sg / 2) * 32, sn = (sg % 2) * 32;
     simdgroup_float8x8 acc[4][4];
-    for (uint i = 0; i < 4; ++i)
-        for (uint j = 0; j < 4; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
+    UNROLL for (uint i = 0; i < 4; ++i)
+        UNROLL for (uint j = 0; j < 4; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
 
     for (uint k0 = 0; k0 < p.K; k0 += GBK) {
-        for (uint i = 0; i < 4; ++i) {
+        hgemm_load_a(A, p.lda, p.M, m0, k0, As, tid);
+        UNROLL for (uint i = 0; i < 4; ++i) {
             uint idx = tid + i * 128;
             uint r = idx / 8, c = (idx % 8) * 4;
-            uint row = m0 + r;
-            float4 a = row < p.M ? *(device const float4*)(A + ulong(row) * p.lda + k0 + c) : float4(0.0f);
-            *(threadgroup half4*)(As + r * HAP + c) = half4(a);
             float4 w = wload4(W, (n0 + r) * p.K + k0 + c);
-            Bs[(c + 0) * HBP + r] = half(w.x);
-            Bs[(c + 1) * HBP + r] = half(w.y);
-            Bs[(c + 2) * HBP + r] = half(w.z);
-            Bs[(c + 3) * HBP + r] = half(w.w);
+            *(threadgroup half4*)(Ws + r * HLD + c) = half4(w);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint kk = 0; kk < GBK; kk += 8) {
-            simdgroup_half8x8 a[4], b[4];
-            for (uint i = 0; i < 4; ++i) simdgroup_load(a[i], As + (sm + i * 8) * HAP + kk, HAP);
-            for (uint j = 0; j < 4; ++j) simdgroup_load(b[j], Bs + kk * HBP + sn + j * 8, HBP);
-            for (uint i = 0; i < 4; ++i)
-                for (uint j = 0; j < 4; ++j) simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
-        }
+        HGEMM_TILE(acc, As, Ws, sm, sn)
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    for (uint i = 0; i < 4; ++i)
-        for (uint j = 0; j < 4; ++j) simdgroup_store(acc[i][j], Cs + (sm + i * 8) * GBN + sn + j * 8, GBN);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint e = tid; e < GBM * GBN; e += 128) {
-        uint r = e / GBN, c = e % GBN;
-        uint row = m0 + r, col = n0 + c;
+
+    const ushort2 fc = frag_coord(ushort(lane));
+    UNROLL for (uint i = 0; i < 4; ++i) {
+        const uint row = m0 + sm + i * 8 + fc.y;
         if (row >= p.M) continue;
-        float v = Cs[e];
-        if (p.has_bias) v += wload(bias, col);
-        if (p.act == 1) v = gelu_tanh(v);
-        else if (p.act == 2) v = gelu_erf(v);
-        if (p.res_rows) v += R[ulong(row % p.res_rows) * p.ldc + col];
-        C[ulong(row) * p.ldc + col] = v;
+        UNROLL for (uint j = 0; j < 4; ++j) {
+            const uint col = n0 + sn + j * 8 + fc.x;
+            float2 v = float2(acc[i][j].thread_elements()[0], acc[i][j].thread_elements()[1]);
+            if (p.has_bias) {
+                v.x += wload(bias, col);
+                v.y += wload(bias, col + 1);
+            }
+            if (p.act == 1) {
+                v.x = gelu_tanh(v.x);
+                v.y = gelu_tanh(v.y);
+            } else if (p.act == 2) {
+                v.x = gelu_erf(v.x);
+                v.y = gelu_erf(v.y);
+            }
+            if (p.res_rows) {
+                float2 r = *(device const float2*)(R + ulong(row % p.res_rows) * p.ldc + col);
+                v.x += r.x;
+                v.y += r.y;
+            }
+            *(device float2*)(C + ulong(row) * p.ldc + col) = v;
+        }
     }
 }
 
 template [[host_name("gemm_h_bf16")]] kernel void gemm_h<ushort>(
     device const float*, device const ushort*, device const ushort*, device const float*, device float*,
-    constant GemmParams&, uint2, uint, uint);
+    constant GemmParams&, uint2, uint, uint, uint);
 
 // ---------------------------------------------------------------------------
 // LayerNorm over rows of width D (bf16 weight and bias), 256 threads per row.
@@ -270,20 +314,6 @@ ROPE_SPLIT("vit_rope_split_f16", half)
 // Output head-interleaved: O[page*N + q][h*64 + d].
 
 struct AttnParams { uint N; uint H; float scale; };
-
-// Loops over register-resident fragment arrays must be fully unrolled, or the
-// arrays are indexed dynamically and placed in (slow) private memory.
-#define UNROLL _Pragma("clang loop unroll(full)")
-
-// Elements of an 8x8 simdgroup fragment held by `lane`: row fm, columns fn
-// and fn + 1 (the layout MLX documents in steel/attn/mma.h). The 8 lanes
-// that share a row differ only in lane bits 0 and 3.
-inline ushort2 frag_coord(ushort lane) {
-    ushort qid = lane / 4;
-    ushort fm = (qid & 4) + ((lane / 2) % 4);
-    ushort fn = (qid & 2) * 2 + (lane % 2) * 2;
-    return ushort2(fn, fm);
-}
 
 // T: storage and operand type of Q/K/V (float, or half on the mixed path);
 // scores, softmax and accumulation are always f32, and P is rounded to T for
