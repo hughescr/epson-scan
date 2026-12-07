@@ -825,6 +825,17 @@ fn expected_words(path: &Path) -> Vec<String> {
         .collect()
 }
 
+/// The words of the first page of the PDF at `path`, read back with `lopdf`
+/// (the text a PDF viewer would find, not what the program says it wrote).
+fn pdf_words(path: &Path) -> Vec<String> {
+    let doc = lopdf::Document::load_mem(&fs::read(path).unwrap()).expect("a PDF lopdf can read");
+    doc.extract_text(&[1])
+        .expect("text of page 1")
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
+}
+
 /// The body of the one request a recording stub saw.
 fn request_body(seen: &Arc<Mutex<Vec<u8>>>) -> String {
     let data = seen.lock().unwrap().clone();
@@ -859,9 +870,12 @@ fn the_tiebreaker_settles_the_dispute_and_the_pdf_text_follows() {
     } else {
         "paymant"
     };
-    let words = expected_words(&expected);
+    // The PDF itself, read back with lopdf, holds the chosen word; the
+    // sidecar agrees.
+    let words = pdf_words(&dir.path("out.pdf"));
     assert_eq!(words[2], chosen, "{words:?}");
-    assert_eq!(words.len(), 12);
+    assert_eq!(words.len(), 12, "{words:?}");
+    assert_eq!(expected_words(&expected), words);
     assert!(
         run.stderr.contains("1 to another candidate"),
         "{}",

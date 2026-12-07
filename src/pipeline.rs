@@ -78,7 +78,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::correct::{self, Decision, Outcome, Params, Reading, Source};
+use crate::correct::{self, Decision, Outcome, Params, Reading, Source, Vote, WordVote};
 use crate::imageio::PixelRect;
 use crate::layout::{self, Layout};
 use crate::pdf::baseline::Fit;
@@ -703,6 +703,33 @@ struct Context<'a> {
     limit: f64,
 }
 
+/// What the readings said instead of Vision's text for one word, from the
+/// votes of the readings that cover it: each distinct different text, and
+/// "nothing here" (`None`), in order of first appearance, with the labels of
+/// the readers that said so. A reading that agreed with Vision is not an
+/// alternative.
+fn alternatives_of(votes: &[WordVote], reader_names: &[&str]) -> Vec<Alternative> {
+    let mut out: Vec<Alternative> = Vec::new();
+    for WordVote { reading, vote } in votes {
+        let text = match vote {
+            Vote::Same => continue,
+            Vote::Different(text) => Some(text.as_str()),
+            Vote::Missing => None,
+        };
+        let reader = reader_names
+            .get(*reading)
+            .map_or_else(String::new, |name| (*name).to_owned());
+        match out.iter_mut().find(|a| a.text.as_deref() == text) {
+            Some(known) => known.readers.push(reader),
+            None => out.push(Alternative {
+                text: text.map(str::to_owned),
+                readers: vec![reader],
+            }),
+        }
+    }
+    out
+}
+
 /// Turn the decisions of [`correct::correct`] into final word texts
 /// (`final_text`, one per Vision word) and the page's summary.
 fn apply_outcome(
@@ -740,15 +767,15 @@ fn apply_outcome(
                 readers: supporters,
             }),
             Applied::Dissimilar(text) => {
-                // Downgraded to a dispute: Vision's word stays, the readers'
-                // text is the one alternative, and the hold is counted apart.
+                // Downgraded to a dispute: Vision's word stays, and the hold
+                // is counted apart. The dispute keeps every aligned vote for
+                // the word, not only the agreed text: a third reading (a
+                // digit, or "nothing here") must reach the tiebreaker, or
+                // the digit rule could be dodged.
                 summary.disputed.push(Dispute {
                     word: n,
                     vision: vision.to_owned(),
-                    alternatives: vec![Alternative {
-                        text: Some(text.clone()),
-                        readers: supporters.clone(),
-                    }],
+                    alternatives: alternatives_of(outcome.votes_for(n), context.reader_names),
                 });
                 summary.held_dissimilar.push(Replacement {
                     word: n,

@@ -7,7 +7,8 @@
 //! its layout, and the current text of every word (`None` once a word is
 //! removed); it can say where a word sits ([`TextLayer::locate`]), print the
 //! page's blocks with numbered gaps in place of chosen words
-//! ([`TextLayer::block_texts`]), take edits ([`TextLayer::apply`]) and
+//! ([`TextLayer::block_texts`], and as a model is shown them, with digits masked
+//! and angle and square brackets escaped, [`TextLayer::context_texts`]), take edits ([`TextLayer::apply`]) and
 //! rebuild the PDF lines ([`TextLayer::lines`]). Positions always stay
 //! Vision's: an edit changes a word's text or leaves it out, never moves it.
 //!
@@ -135,12 +136,46 @@ impl TextLayer {
     /// `n` instead of its text; a removed word is left out.
     #[must_use]
     pub fn block_texts(&self, gaps: &HashMap<usize, usize>) -> Vec<String> {
+        self.printed_blocks(gaps, &str::to_owned)
+    }
+
+    /// The block texts as a tiebreak request shows them to a model: like
+    /// [`block_texts`](Self::block_texts), but every ASCII digit of every
+    /// word is `#` (`12/31/2025` is `##/##/####`), and the characters `<`,
+    /// `>`, `[` and `]` of the page are the character references `&lt;`,
+    /// `&gt;`, `&#91;` and `&#93;`, so page text can neither close the data
+    /// section a request puts it in nor pass for a `[[n]]` gap.
+    #[must_use]
+    pub fn context_texts(&self, gaps: &HashMap<usize, usize>) -> Vec<String> {
+        self.printed_blocks(gaps, &|word| {
+            let mut out = String::with_capacity(word.len());
+            for c in word.chars() {
+                match c {
+                    '0'..='9' => out.push('#'),
+                    '<' => out.push_str("&lt;"),
+                    '>' => out.push_str("&gt;"),
+                    '[' => out.push_str("&#91;"),
+                    ']' => out.push_str("&#93;"),
+                    other => out.push(other),
+                }
+            }
+            out
+        })
+    }
+
+    /// [`block_texts`](Self::block_texts) with every printed word passed
+    /// through `print` (gaps are not).
+    fn printed_blocks(
+        &self,
+        gaps: &HashMap<usize, usize>,
+        print: &dyn Fn(&str) -> String,
+    ) -> Vec<String> {
         // Per block, per line, the words that are printed.
         let mut blocks: Vec<Vec<(usize, Vec<String>)>> = vec![Vec::new(); self.layout.blocks.len()];
         for (word, pos) in self.positions.iter().enumerate() {
             let printed = match gaps.get(&word) {
                 Some(number) => Some(format!("[[{number}]]")),
-                None => self.texts[word].clone(),
+                None => self.texts[word].as_deref().map(print),
             };
             let Some(block) = blocks.get_mut(pos.block) else {
                 continue;

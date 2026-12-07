@@ -87,23 +87,45 @@ extra leaves the machine. Per tier, over the disputes no earlier tier settled:
   least two readers read nothing there; choosing it removes the word from the
   text layer. The tiebreaker may pick only among the candidates, or say "?"
   (cannot tell); anything else is invalid and leaves the dispute open.
-- **One request per document**, split at 40 disputes (and 16 MiB of pictures).
-  It holds the instruction, then the document text with every disputed word
-  replaced by a numbered gap such as `[[7]]` (no candidate is ever shown in
-  place of a gap), then, per dispute, its number, a picture and its lettered
-  candidates. `--tiebreak-context` sets the text: `document` (the default; a
-  document over 200,000 characters falls back to paragraphs), `paragraph` (only
-  the layout block that holds each dispute) or `none` (pictures and candidates
-  only).
-- **Pictures.** The word's whole printed line, padded by a quarter of the
-  page's median line height and clamped to the page, cut from the original
-  JPEG (one decode per page for all of its pictures) and enlarged by a whole
-  factor up to 4 so that the line's text is at least 48 px high; a lossless
-  grayscale PNG. Nothing is drawn on it; the text says which word is meant
-  ("word k of n on this line, counting from the left").
+- **Requests.** The disputes of the document are asked in requests of at most
+  40 disputes and 40 pictures, at most 16 MiB of encoded pictures and at most
+  256 KiB of text. The fixed instructions are the *system* part of the request
+  (the Claude CLI's `--system-prompt`; an OpenAI `system` message). The *user*
+  part is data: the context text between `<document-text>` or
+  `<paragraph-text>` tags, then, per dispute, its number, its picture's number
+  and its lettered candidates. In the context text every disputed word is
+  replaced by a numbered gap such as `[[7]]`: a word that was ever disputed is
+  a gap in the text of every tier, asked or not and settled or not, so no
+  candidate is ever shown in place of a gap and a later tier cannot see an
+  earlier tier's answer. `--tiebreak-context` sets the text: `document` (the
+  default), `paragraph` (only the layout block that holds each dispute) or
+  `none` (no text). A request whose text would pass 256 KiB falls back from
+  `document` to `paragraph` to `none` for that request only (counted in the
+  summary, and the request line says so); if even the `none` text does not fit,
+  its disputes are not asked.
+- **Digit masking.** At the `document` and `paragraph` levels every ASCII
+  digit in the context text is replaced by `#` (`12/31/2025` is `##/##/####`,
+  `B-1` is `B-#`), and the instructions say so. The candidates and the
+  pictures are not masked.
 - **Digit rule.** A dispute whose Vision text or any candidate holds an ASCII
-  digit is asked in its own request with no document text at all, at every
+  digit is asked in its own request with no context text at all, at every
   context level, so that meaning cannot decide a digit.
+- **Pictures.** The word's whole printed line: the union of the line's word
+  boxes, padded by a quarter of the page's median line height. Horizontal
+  padding is clamped to the page; vertical padding stops midway in the gap to
+  any other line that overlaps the picture's columns, and is zero where lines
+  touch or overlap. Cut from the original JPEG as a lossless grayscale PNG and
+  enlarged by the smallest whole factor (at most 4) that makes the text 48 px
+  high, lowered (to 1) until no side passes 4000 px. The word in question is
+  marked by a solid black bar in a white band that is *added* under the
+  picture (24 px high; no scanned pixel is drawn over), as wide as the word;
+  the instructions say "the word in question is the one above the black bar".
+  A dispute is not asked, and is counted with its reason, if its word's box is
+  degenerate or mostly outside its line or the page, if another line's box
+  reaches into the picture by more than a tenth of the median line height, if
+  the picture is over 4000 px on a side even at 1x, or if one picture alone is
+  over 16 MiB. Pictures are cut for one batch of requests at a time and
+  dropped when the request returns.
 - **Answer.** One JSON object that maps each dispute number to a candidate
   letter or `"?"`. One surrounding code fence is tolerated; anything else is
   invalid and leaves every dispute of that request open for the next tier. A
@@ -118,10 +140,24 @@ extra leaves the machine. Per tier, over the disputes no earlier tier settled:
 
 A `claude:` tier runs the Claude Code CLI with the images in one stream-json
 user message; an `openai:` or `lmstudio:` tier sends the images as several
-`image_url` parts. Both keep the reader timeout, size caps and cleanup. Note
-that the default context sends the document's text to the tier's model, and
-every tier receives pictures of lines of the page: use `--tiebreak-context none`
-or a local tier to keep the text on this machine.
+`image_url` parts. Both keep the reader timeout, size caps and cleanup, and
+the timeout also covers building the request.
+
+What a tier receives. At every context level the tiebreaker receives the
+candidate readings and an image of each disputed word's line. `--tiebreak-context`
+only sets the surrounding text: `document` sends the text of the whole document
+(disputed words as gaps, digits as `#`), `paragraph` the text of the blocks that
+hold the disputes, and `none` omits only the surrounding text. The images of the
+lines still show the neighbouring words of those lines. To keep everything on
+this Mac use a local tier or no `--tiebreak`.
+
+Page text is untrusted: a scan could contain words that look like
+instructions. The fixed instructions are therefore the system part, the page
+text is a delimited data section in the user part, the characters `<`, `>`,
+`[` and `]` of the page are written as `&lt;`, `&gt;`, `&#91;` and `&#93;`
+so that page text can neither close the data section nor forge a gap, and an
+answer may only pick one of the dispute's own candidates. This reduces the risk
+that a page steers the model; it does not remove it.
 
 ### Privacy
 
@@ -225,7 +261,8 @@ otherwise; it covers a whole `claude` call and a whole HTTP request, both
 backends. `--workers` (default 8) bounds reader calls in flight, page and block
 calls together. `--dpi` (default 300) is the scan resolution. `--expected` also
 writes the JSON for `tools/pdf-text-check.swift`. The page image or a crop of it
-goes to each configured reader, and the tiebreak request (above) to each
+goes to each configured reader, and the tiebreak request (above: candidates,
+pictures of the disputed lines and, by level, masked text) to each
 `--tiebreak` tier, and nowhere else.
 
 ## Scan one job from the feeder

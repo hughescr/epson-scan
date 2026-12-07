@@ -5,8 +5,9 @@
 //! `"?"` for "cannot tell". The parse is strict:
 //!
 //! - One surrounding code fence (a first line of three backticks with an
-//!   optional language word, a last line of three backticks) is tolerated;
-//!   nothing else may come before or after the object.
+//!   optional language word, a last line of three backticks and nothing
+//!   else, so a fence glued to the end of the object is not one) is
+//!   tolerated; nothing else may come before or after the object.
 //! - The object's keys and values must all be strings with no escape sequence,
 //!   and no key may repeat.
 //! - Prose, a truncated object, an array, a number or any other shape makes
@@ -94,8 +95,10 @@ fn unfence(reply: &str) -> Option<&str> {
         .trim()
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    let body = body.trim_end().strip_suffix("```")?;
-    plain.then_some(body.trim())
+    // The closing fence is the whole of the last line: a fence glued to the
+    // end of the object (`{...}```) is not one.
+    let (inner, last) = body.trim_end().rsplit_once('\n')?;
+    (plain && last.trim() == "```").then_some(inner.trim())
 }
 
 /// The key and value of each entry of a JSON object whose keys and values

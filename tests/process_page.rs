@@ -283,7 +283,23 @@ impl Reader for Judge {
             text.contains("Invoice received from Caf\u{e9} [[1]]"),
             "{text}"
         );
-        assert!(text.contains("Total amount due is 42 dollars"), "{text}");
+        // Digits of the page are masked in the context text.
+        assert!(text.contains("Total amount due is ## dollars"), "{text}");
+        assert!(
+            text.contains("Please remit payment within ## days"),
+            "{text}"
+        );
+        assert!(!text.contains("42") && !text.contains("30"), "{text}");
+        assert!(
+            request
+                .system
+                .contains("The word in question is the one above the black bar"),
+            "{}",
+            request.system
+        );
+        // The picture has the white band for the bar under the line.
+        let height = u32::from_be_bytes(png[20..24].try_into().unwrap());
+        assert!(height > scand::imageio::MARK_BAND, "{height}");
         let letter = text
             .lines()
             .find_map(|l| l.strip_suffix(". \"Rome\""))
@@ -359,7 +375,13 @@ fn the_line_picture_is_enlarged_grayscale_and_at_least_48_px_of_text() {
     let word = page.lines[line].words.len() - 1;
     assert_eq!(page.lines[line].words[word].text, "Roma");
     let crop = scand::tiebreak::geometry::line_crop(&page, line, word).expect("a crop");
-    assert_eq!(crop.position, crop.count);
+    // The bar goes under the word's own columns, rounded outwards.
+    let bounds = page.lines[line].words[word].bounds;
+    assert_eq!(f64::from(crop.mark.x), bounds.x.floor().max(0.0));
+    assert_eq!(
+        f64::from(crop.mark.x + crop.mark.width),
+        (bounds.x + bounds.width).ceil()
+    );
     let text_height = page.lines[line].bounds.height;
     assert!(
         text_height * f64::from(crop.scale) >= 48.0 || crop.scale == 4,
@@ -372,12 +394,17 @@ fn the_line_picture_is_enlarged_grayscale_and_at_least_48_px_of_text() {
         &[crop::ScaledRect {
             rect: crop.rect,
             scale: crop.scale,
+            mark: Some(crop.mark),
         }],
     );
     let png = cuts.into_iter().next().unwrap().expect("cut");
     let dim = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
     assert_eq!(dim(16), crop.rect.width * crop.scale);
-    assert_eq!(dim(20), crop.rect.height * crop.scale);
+    // The white band that carries the black bar is under the crop.
+    assert_eq!(
+        dim(20),
+        crop.rect.height * crop.scale + scand::imageio::MARK_BAND
+    );
     // 8-bit grayscale.
     assert_eq!((png[24], png[25]), (8, 0));
 }

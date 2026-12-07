@@ -9,14 +9,27 @@
 //!    a reader produced for the place; "nothing is printed here" only if two
 //!    readers agree on it. The tiebreaker may only choose among them or say it
 //!    cannot tell; anything else is invalid and leaves the dispute unresolved.
-//! 2. **Pictures** ([`geometry`]): the word's whole printed line, enlarged up
-//!    to 4x, cut from the original JPEG (one decode per page for all of the
-//!    page's pictures), as a lossless grayscale PNG.
-//! 3. **Requests** ([`request`]): one request per document, chunked at 40
-//!    disputes, holding the instruction, the context text with every disputed
-//!    word a numbered gap (`--tiebreak-context`), and for each dispute its
-//!    number, its picture and its lettered candidates. Disputes with a digit
-//!    are asked apart, with no document text at all.
+//! 2. **Pictures** ([`geometry`]): the word's whole printed line (the union of
+//!    the line's word boxes), enlarged up to 4x and never past 4000 px on a
+//!    side, cut from the original JPEG as a lossless grayscale PNG with a
+//!    white band added under it that carries a black bar under the word in
+//!    question ([`Mark`](crate::imageio::Mark)). Vertical padding stops midway
+//!    to any other line that overlaps the picture's columns; a picture in
+//!    which another line's box reaches by more than a sliver (a tenth of the
+//!    median line height), or whose word box is unusable, or that is too
+//!    large, is not sent ([`NotSent`]).
+//! 3. **Requests** ([`request`]): the disputes in requests of at most 40
+//!    disputes and pictures, 16 MiB of encoded pictures and 256 KiB of text.
+//!    The fixed instructions are the system part; the user part holds the
+//!    context text (`--tiebreak-context`) in a delimited data section, with
+//!    every word that was ever disputed a numbered gap, every ASCII digit
+//!    masked as `#`, and `<`, `>`, `[` and `]` escaped, then for each dispute
+//!    its number, its picture and its lettered candidates. Disputes with a
+//!    digit are asked apart, with no context text at all. A request over the
+//!    text limit falls back from `document` to `paragraph` to `none`, for that
+//!    request only. Pictures are cut for one batch of requests at a time
+//!    (a page is decoded once per batch that holds its disputes) and dropped
+//!    when the batch's request returns.
 //! 4. **Answers** ([`answer`]): one strict JSON object, dispute number to
 //!    candidate letter or `"?"`.
 //! 5. **Application**: a dispute resolved to another candidate changes the
@@ -30,9 +43,19 @@
 //!
 //! # Privacy
 //!
-//! A request holds document text (at the `document` and `paragraph` levels)
-//! and pictures of lines of the page, and goes to whatever model the tier
-//! names. Nothing here prints document text: [`TierStats`] and
+//! At every context level a request holds the candidate readings and a
+//! picture of each disputed word's line (which shows the line's neighbouring
+//! words); `--tiebreak-context none` omits only the surrounding text. At the
+//! `document` and `paragraph` levels it also holds text of the page, with the
+//! disputed words as gaps and every digit masked. It goes to whatever model the
+//! tier names: only a local tier, or no tier, keeps everything on the machine.
+//!
+//! Page text is untrusted. It is kept out of the system part, delimited, and
+//! escaped so that it can neither close its section nor forge a gap, and an
+//! answer may only pick a dispute's own candidate. That reduces the risk that
+//! a page steers the model; it does not remove it.
+//!
+//! Nothing here prints document text: [`TierStats`] and
 //! [`RequestReport`] are counts, indices, sizes, timings and error kinds; the
 //! words, candidates and answers are in [`Record`], which the summary prints
 //! only with `--show-text`.
@@ -55,9 +78,9 @@ pub const MAX_DISPUTES_PER_REQUEST: usize = 40;
 /// 32 MiB, and pictures are sent as base64).
 pub const MAX_IMAGE_BYTES_PER_REQUEST: usize = 16 * 1024 * 1024;
 
-/// The longest document text, in characters, that one request holds; a longer
-/// document is asked with paragraphs instead.
-pub const MAX_DOCUMENT_CHARS: usize = 200_000;
+/// The most bytes of text (instructions and data together) that one request
+/// holds; a longer one falls back from `document` to `paragraph` to `none`.
+pub const MAX_TEXT_BYTES: usize = 256 * 1024;
 
 /// How much text a tiebreak request holds (`--tiebreak-context`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

@@ -19,8 +19,11 @@
 //! not JSON, and messages of other types, are ignored.
 //!
 //! [`Reader::ask`] (the dispute tiebreaker) goes through the same process
-//! handling with its own system prompt and one stdin line that holds several
-//! `image` blocks, in order, and then one `text` block.
+//! handling and one stdin line that holds several `image` blocks, in order,
+//! and then one `text` block. The caller's fixed instructions
+//! ([`MultiRequest::system`](super::MultiRequest::system)) are the
+//! `--system-prompt`, so page text, which is in the user message only, is
+//! never in the system role; with none given, a default is used.
 //!
 //! # Process group and deadline
 //!
@@ -32,7 +35,10 @@
 //! `unsafe`) and the direct child is reaped. A guard (the private `Group`)
 //! does this when dropped, so no early return can skip it.
 //!
-//! One deadline, [`ClaudeReader::with_timeout`], covers everything: the stdin
+//! One deadline, [`ClaudeReader::with_timeout`], covers everything: it starts
+//! before the request line (the base64 of the images) is built, a call whose
+//! deadline has passed by the time the build is done spawns nothing, and the
+//! process gets only the time that is left. It covers the stdin
 //! write, the stdout read, the stderr drain and the wait for exit. The stdin
 //! writer, the stdout reader and the stderr drain each run on their own
 //! thread and report over a channel; the calling thread only waits on that
@@ -61,7 +67,7 @@ use base64::engine::general_purpose::STANDARD;
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::{Value, json};
 
-use super::{DEFAULT_TIMEOUT, INSTRUCTION, MultiRequest, ReadError, Reader, Scope};
+use super::{DEFAULT_TIMEOUT, Deadline, INSTRUCTION, MultiRequest, ReadError, Reader, Scope};
 
 /// The system prompt of every call.
 const SYSTEM_PROMPT: &str = "You transcribe scanned text exactly.";
@@ -426,11 +432,21 @@ impl Reader for ClaudeReader {
     }
 
     fn read(&self, image: &[u8], media_type: &str) -> Result<String, ReadError> {
-        self.exchange(SYSTEM_PROMPT, request_line(image, media_type))
+        // The deadline starts before the request is built.
+        let deadline = Deadline::start(self.timeout);
+        let request = request_line(image, media_type);
+        self.exchange(SYSTEM_PROMPT, request, deadline)
     }
 
     fn ask(&self, request: &MultiRequest<'_>) -> Result<String, ReadError> {
-        self.exchange(ASK_SYSTEM_PROMPT, multi_request_line(request))
+        let deadline = Deadline::start(self.timeout);
+        let line = multi_request_line(request);
+        let system = if request.system.is_empty() {
+            ASK_SYSTEM_PROMPT
+        } else {
+            request.system
+        };
+        self.exchange(system, line, deadline)
     }
 }
 
@@ -438,9 +454,17 @@ impl ClaudeReader {
     /// One CLI process: send `request` (one stream-json line, without its
     /// newline) and return the result text. Both [`Reader::read`] and
     /// [`Reader::ask`] go through here, so the deadline, the size caps and the
-    /// process-group cleanup are the same for both.
-    fn exchange(&self, system_prompt: &str, mut request: String) -> Result<String, ReadError> {
-        let deadline = Instant::now() + self.timeout;
+    /// process-group cleanup are the same for both. `deadline` was started
+    /// before `request` was built; with no time left the program is not
+    /// started.
+    fn exchange(
+        &self,
+        system_prompt: &str,
+        mut request: String,
+        deadline: Deadline,
+    ) -> Result<String, ReadError> {
+        deadline.remaining()?;
+        let deadline = deadline.at();
         let mut child = Command::new(&self.program)
             .args(self.arguments(system_prompt))
             .process_group(0)

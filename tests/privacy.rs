@@ -255,6 +255,33 @@ fn a05_tiebreak_output_holds_no_document_text_unless_asked() {
     }
 }
 
+/// The README with every run of white space as one space.
+fn readme() -> String {
+    let text = std::fs::read_to_string(format!("{}/README.md", env!("CARGO_MANIFEST_DIR")))
+        .expect("README.md");
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn the_readme_says_exactly_what_each_tiebreak_context_level_sends() {
+    let readme = readme();
+    // The overstatement: `none` does not keep the text on the Mac, because
+    // the pictures of the disputed lines and the candidate readings still go.
+    assert!(
+        !readme.contains("or a local tier to keep the text on this machine"),
+        "the README still promises that `none` keeps text on this machine"
+    );
+    for needed in [
+        "At every context level the tiebreaker receives the candidate readings and an image of each disputed word's line",
+        "`none` omits only the surrounding text",
+        "To keep everything on this Mac use a local tier or no `--tiebreak`",
+        "every ASCII digit in the context text is replaced by `#`",
+        "a word that was ever disputed is a gap in the text of every tier",
+    ] {
+        assert!(readme.contains(needed), "the README lacks: {needed}");
+    }
+}
+
 #[test]
 fn a05_read_errors_name_their_kind_and_never_their_payload() {
     let payload = format!("{SECRET} payload");

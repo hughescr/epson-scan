@@ -70,6 +70,20 @@ fn anything_else_around_the_object_makes_the_whole_reply_invalid() {
 }
 
 #[test]
+fn a_closing_fence_must_be_alone_on_the_last_line() {
+    for bad in [
+        format!("```json\n{GOOD}```"),
+        format!("```\n{GOOD}```"),
+        format!("```json\n{GOOD} ```"),
+        format!("```json\n{GOOD}\r\n``` x"),
+        format!("```json\n{GOOD}\n```json"),
+        format!("```json\n{GOOD}\n x```"),
+    ] {
+        assert_eq!(parse(&bad, &asked()), all_invalid(), "{bad:?}");
+    }
+}
+
+#[test]
 fn prose_and_a_truncated_object_are_invalid() {
     for bad in [
         "I think the first one is B and the second is unclear.",

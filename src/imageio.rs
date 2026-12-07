@@ -10,6 +10,13 @@
 //! of JPEG coding. One decode serves every crop of the page, so a caller that
 //! needs many crops decodes once and loops.
 //!
+//! [`DecodedImage::crop_png_marked`] is the same cut with one more thing: a
+//! [`Mark`], the columns of the word in question, becomes a solid black bar in
+//! a white band that is *added* under the crop ([`MARK_BAND`] rows: [`MARK_GAP`]
+//! white, [`MARK_BAR`] black, the rest white). The canvas grows; no scanned
+//! pixel is drawn over, so the part above the band is the plain crop exactly.
+//! It is drawn in the same call that cuts, so a page is still decoded once.
+//!
 //! A [`DecodedImage`] holds `CoreGraphics` objects and stays on the thread
 //! that made it (it is not `Send`). The calls create autoreleased Objective-C
 //! objects; the caller wraps a batch in an `autoreleasepool`, as
@@ -56,6 +63,8 @@ pub enum ImageError {
     BadRect(PixelRect),
     /// `CoreGraphics` could not cut or encode the crop.
     Encode,
+    /// The mark has no width or is not inside the crop's columns.
+    BadMark(Mark),
     /// The enlargement factor is 0, above [`MAX_SCALE`], or would make the
     /// image larger than [`MAX_SCALED_SIDE`] pixels on a side.
     BadScale(u32),
@@ -63,6 +72,27 @@ pub enum ImageError {
 
 /// The largest enlargement factor [`DecodedImage::crop_png_scaled`] takes.
 pub const MAX_SCALE: u32 = 8;
+
+/// The height, in output pixels, of the white band that
+/// [`DecodedImage::crop_png_marked`] adds under a crop that carries a [`Mark`].
+pub const MARK_BAND: u32 = 24;
+
+/// White rows between the crop and the black bar, in output pixels.
+pub const MARK_GAP: u32 = 6;
+
+/// The height of the black bar, in output pixels.
+pub const MARK_BAR: u32 = 8;
+
+/// A horizontal extent of the page, in whole page pixels, that
+/// [`DecodedImage::crop_png_marked`] marks with a black bar under the crop:
+/// the target word of a dispute.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mark {
+    /// Left edge, in page pixels (the same coordinates as the [`PixelRect`]).
+    pub x: u32,
+    /// Width, at least 1.
+    pub width: u32,
+}
 
 /// The longest side, in pixels, of an enlarged crop.
 pub const MAX_SCALED_SIDE: u32 = 16_384;
@@ -78,6 +108,11 @@ impl fmt::Display for ImageError {
                 r.width, r.height, r.x, r.y
             ),
             Self::Encode => f.write_str("the crop could not be cut and encoded"),
+            Self::BadMark(m) => write!(
+                f,
+                "the mark of {} columns at {} is empty or not inside the crop",
+                m.width, m.x
+            ),
             Self::BadScale(factor) => write!(
                 f,
                 "enlargement by {factor} is not allowed (1 to {MAX_SCALE}, at most {MAX_SCALED_SIDE} pixels a side)"
@@ -204,12 +239,49 @@ impl DecodedImage {
     /// [`MAX_SCALE`], or makes a side longer than [`MAX_SCALED_SIDE`],
     /// [`ImageError::Encode`] if `CoreGraphics` fails.
     pub fn crop_png_scaled(&self, rect: PixelRect, factor: u32) -> Result<Vec<u8>, ImageError> {
-        let side = |len: u32| {
+        self.crop_png_marked(rect, factor, None)
+    }
+
+    /// [`crop_png_scaled`](Self::crop_png_scaled) with a marked word: given a
+    /// [`Mark`], the picture gets a white band of [`MARK_BAND`] rows added
+    /// *under* it, with a solid black bar [`MARK_BAR`] rows high, [`MARK_GAP`]
+    /// rows below the crop and as wide as the mark (its columns times
+    /// `factor`). The canvas is extended; nothing is drawn over a scanned
+    /// pixel, so the part above the band is exactly the unmarked picture.
+    /// Without a mark this is `crop_png_scaled`.
+    ///
+    /// # Errors
+    /// As [`crop_png_scaled`](Self::crop_png_scaled), where the band counts
+    /// towards [`MAX_SCALED_SIDE`]; [`ImageError::BadMark`] if the mark has no
+    /// width or reaches outside the columns of `rect`.
+    pub fn crop_png_marked(
+        &self,
+        rect: PixelRect,
+        factor: u32,
+        mark: Option<Mark>,
+    ) -> Result<Vec<u8>, ImageError> {
+        let band = if mark.is_some() { MARK_BAND } else { 0 };
+        let side = |len: u32, extra: u32| {
             len.checked_mul(factor)
+                .and_then(|s| s.checked_add(extra))
                 .filter(|&s| (1..=MAX_SCALE).contains(&factor) && s <= MAX_SCALED_SIDE)
         };
         let source = self.crop(rect)?;
-        let (Some(width), Some(height)) = (side(rect.width), side(rect.height)) else {
+        if let Some(m) = mark {
+            let inside = m.width > 0
+                && m.x >= rect.x
+                && m.x
+                    .checked_add(m.width)
+                    .is_some_and(|r| r <= rect.x + rect.width);
+            if !inside {
+                return Err(ImageError::BadMark(m));
+            }
+        }
+        let (Some(width), Some(picture), Some(height)) = (
+            side(rect.width, 0),
+            side(rect.height, 0),
+            side(rect.height, band),
+        ) else {
             return Err(ImageError::BadScale(factor));
         };
         let space = CGColorSpace::new_device_gray().ok_or(ImageError::Encode)?;
@@ -231,10 +303,38 @@ impl DecodedImage {
         }
         .ok_or(ImageError::Encode)?;
         CGContext::set_interpolation_quality(Some(&context), CGInterpolationQuality::High);
+        // CoreGraphics counts rows from the bottom: the band is the lowest
+        // `band` rows and the picture sits on top of it.
         let target = CGRect::new(
-            CGPoint::new(0.0, 0.0),
-            CGSize::new(f64::from(width), f64::from(height)),
+            CGPoint::new(0.0, f64::from(band)),
+            CGSize::new(f64::from(width), f64::from(picture)),
         );
+        if let Some(m) = mark {
+            // A new bitmap is black: make the band white, then the bar black,
+            // before the picture is drawn above both. Both are whole-pixel
+            // rectangles, so they are crisp without anti-aliasing.
+            CGContext::set_should_antialias(Some(&context), false);
+            CGContext::set_gray_fill_color(Some(&context), 1.0, 1.0);
+            CGContext::fill_rect(
+                Some(&context),
+                CGRect::new(
+                    CGPoint::new(0.0, 0.0),
+                    CGSize::new(f64::from(width), f64::from(band)),
+                ),
+            );
+            CGContext::set_gray_fill_color(Some(&context), 0.0, 1.0);
+            CGContext::fill_rect(
+                Some(&context),
+                CGRect::new(
+                    CGPoint::new(
+                        f64::from((m.x - rect.x) * factor),
+                        f64::from(band - MARK_GAP - MARK_BAR),
+                    ),
+                    CGSize::new(f64::from(m.width * factor), f64::from(MARK_BAR)),
+                ),
+            );
+            CGContext::set_should_antialias(Some(&context), true);
+        }
         CGContext::draw_image(Some(&context), target, Some(&source));
         let scaled = CGBitmapContextCreateImage(Some(&context)).ok_or(ImageError::Encode)?;
         encode_png(&scaled)

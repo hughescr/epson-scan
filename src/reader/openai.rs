@@ -9,7 +9,10 @@
 //!
 //! [`Reader::ask`] (the dispute tiebreaker) is the same request with one
 //! `image_url` part per image, in order, and then the caller's text part; the
-//! reply is checked in the same way.
+//! reply is checked in the same way. The caller's fixed instructions
+//! ([`MultiRequest::system`](super::MultiRequest::system)) are a `system`
+//! message before the user message (none, if empty), so page text, which is in
+//! the user message only, is never in the system role.
 //!
 //! The base URL is an already-parsed [`Endpoint`], never a string handed to
 //! the HTTP client, and the endpoint is built by appending path segments (see
@@ -32,7 +35,9 @@
 //! ignores proxy environment variables so that a request to a local server
 //! cannot be sent through some other host, and it follows no redirects (a 3xx
 //! is reported as an HTTP error, so the image is never re-posted elsewhere).
-//! The whole call, connect to last byte, has one deadline.
+//! The whole call has one deadline: it starts before the request body (the
+//! base64 of the images) is built, a call whose deadline has passed by the end
+//! of the build sends nothing, and the HTTP client gets only the time left.
 
 use std::io::{ErrorKind, Read};
 use std::time::Duration;
@@ -42,7 +47,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 
 use super::endpoint::Endpoint;
-use super::{DEFAULT_TIMEOUT, MultiRequest, ReadError, Reader, Scope, prompt_for};
+use super::{DEFAULT_TIMEOUT, Deadline, MultiRequest, ReadError, Reader, Scope, prompt_for};
 
 /// How much of an error response's body is kept in [`ReadError::Http`].
 const BODY_EXCERPT: usize = 500;
@@ -130,7 +135,8 @@ impl OpenAiReader {
         .to_string()
     }
 
-    /// The body of a multi-image question: one user message with one
+    /// The body of a multi-image question: a system message with the fixed
+    /// instructions (if the request has any), then one user message with one
     /// `image_url` part per image, in order, and then the text.
     fn multi_request_body(&self, request: &MultiRequest<'_>) -> String {
         let mut content: Vec<Value> = request
@@ -139,20 +145,28 @@ impl OpenAiReader {
             .map(|image| image_part(image.bytes, image.media_type))
             .collect();
         content.push(json!({"type": "text", "text": request.text}));
+        let mut messages = Vec::new();
+        if !request.system.is_empty() {
+            messages.push(json!({"role": "system", "content": request.system}));
+        }
+        messages.push(json!({"role": "user", "content": content}));
         json!({
             "model": self.model,
             "temperature": 0,
-            "messages": [{"role": "user", "content": content}],
+            "messages": messages,
         })
         .to_string()
     }
 
     /// POST `body` and return the message text of the reply, under the one
     /// deadline, the status check, the size cap and the finish-reason check
-    /// that apply to every call.
-    fn exchange(&self, body: String) -> Result<String, ReadError> {
+    /// that apply to every call. `deadline` was started before `body` was
+    /// built: with no time left nothing is sent, and the client is given only
+    /// what is left.
+    fn exchange(&self, body: String, deadline: Deadline) -> Result<String, ReadError> {
+        let remaining = deadline.remaining()?;
         let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(self.timeout))
+            .timeout_global(Some(remaining))
             .http_status_as_error(false)
             .max_redirects(0)
             .proxy(None)
@@ -259,11 +273,13 @@ impl Reader for OpenAiReader {
     }
 
     fn read(&self, image: &[u8], media_type: &str) -> Result<String, ReadError> {
-        self.exchange(self.request_body(image, media_type))
+        let deadline = Deadline::start(self.timeout);
+        self.exchange(self.request_body(image, media_type), deadline)
     }
 
     fn ask(&self, request: &MultiRequest<'_>) -> Result<String, ReadError> {
-        self.exchange(self.multi_request_body(request))
+        let deadline = Deadline::start(self.timeout);
+        self.exchange(self.multi_request_body(request), deadline)
     }
 }
 

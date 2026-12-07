@@ -1,9 +1,37 @@
 use std::ffi::OsString;
+use std::time::Duration;
 
 use super::{
-    Backend, OVISOCR2_PROMPT, Scope, SpecError, SpecOptions, distinct, from_spec, from_spec_with,
-    media_type, parse_spec, program_from_env, prompt_for,
+    Backend, Deadline, OVISOCR2_PROMPT, ReadError, Scope, SpecError, SpecOptions, distinct,
+    from_spec, from_spec_with, media_type, parse_spec, program_from_env, prompt_for,
 };
+
+#[test]
+fn a_deadline_counts_the_time_since_it_started_and_then_refuses() {
+    let deadline = Deadline::start(Duration::from_secs(30));
+    let left = deadline.remaining().expect("time left at once");
+    assert!(left <= Duration::from_secs(30) && left > Duration::from_secs(25));
+
+    let short = Deadline::start(Duration::from_millis(40));
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(
+        short.remaining(),
+        Err(ReadError::Timeout(Duration::from_millis(40)))
+    );
+    assert_eq!(
+        Deadline::start(Duration::ZERO).remaining(),
+        Err(ReadError::Timeout(Duration::ZERO))
+    );
+}
+
+#[test]
+fn the_time_passed_on_is_only_what_the_body_building_left() {
+    let deadline = Deadline::start(Duration::from_millis(400));
+    std::thread::sleep(Duration::from_millis(150));
+    let left = deadline.remaining().expect("time left");
+    assert!(left < Duration::from_millis(300), "{left:?}");
+    assert!(left > Duration::ZERO);
+}
 
 /// The `OvisOCR2` prompt as documented, copied independently of the constant
 /// so that an accidental edit of the constant fails a test. Source: the

@@ -277,10 +277,12 @@ fn the_default_scaled_cut_delegates_unscaled_jobs_to_cut() {
         ScaledRect {
             rect: px(0, 0, 7, 3),
             scale: 1,
+            mark: None,
         },
         ScaledRect {
             rect: px(1, 1, 9, 3),
             scale: 1,
+            mark: None,
         },
     ];
     let cuts = PlainCutter { short: false }.cut_scaled(b"x", &jobs);
@@ -293,10 +295,12 @@ fn the_default_scaled_cut_refuses_an_enlargement_per_job_only() {
         ScaledRect {
             rect: px(0, 0, 7, 3),
             scale: 1,
+            mark: None,
         },
         ScaledRect {
             rect: px(0, 0, 8, 3),
             scale: 3,
+            mark: None,
         },
     ];
     let cuts = PlainCutter { short: false }.cut_scaled(b"x", &jobs);
@@ -308,15 +312,39 @@ fn the_default_scaled_cut_refuses_an_enlargement_per_job_only() {
 }
 
 #[test]
+fn the_default_scaled_cut_refuses_a_marked_job_per_job_only() {
+    let jobs = [
+        ScaledRect {
+            rect: px(0, 0, 7, 3),
+            scale: 1,
+            mark: None,
+        },
+        ScaledRect {
+            rect: px(0, 0, 8, 3),
+            scale: 1,
+            mark: Some(Mark { x: 2, width: 3 }),
+        },
+    ];
+    let cuts = PlainCutter { short: false }.cut_scaled(b"x", &jobs);
+    assert_eq!(cuts[0], Ok(vec![7]));
+    assert!(
+        cuts[1].as_ref().is_err_and(|e| e.contains("mark")),
+        "{cuts:?}"
+    );
+}
+
+#[test]
 fn the_default_scaled_cut_always_returns_one_result_per_job() {
     let jobs = [
         ScaledRect {
             rect: px(0, 0, 7, 3),
             scale: 1,
+            mark: None,
         },
         ScaledRect {
             rect: px(0, 0, 8, 3),
             scale: 1,
+            mark: None,
         },
     ];
     let cuts = PlainCutter { short: true }.cut_scaled(b"x", &jobs);

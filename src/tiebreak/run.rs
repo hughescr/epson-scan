@@ -1,7 +1,16 @@
 //! Running the tiers over a document's prepared pages (see the
 //! [module docs](super)).
+//!
+//! The work of one tier is cut into batches ([`plan`]): runs of at most 40
+//! disputes (digit disputes apart), bounded by an estimate of their pictures'
+//! pixels. A worker takes a batch, cuts its pictures (one cutter call, so one
+//! page decode, per page of the batch), splits them into requests that hold at
+//! most `image_budget` bytes, writes and sends each request, and drops the
+//! request's pictures when the call returns. At most `workers` batches are in
+//! flight, so the pictures held at once are bounded by the batch size, not by
+//! the document.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,27 +21,36 @@ use std::time::{Duration, Instant};
 use super::Context;
 use super::answer::{Asked, Verdict, parse};
 use super::candidates::candidates;
-use super::geometry::{LineCrop, line_crop};
+use super::geometry::{LineCrop, PageGeometry, Refusal};
 use super::request::{Gapped, Item, plan, render};
-use crate::imageio::PixelRect;
+use crate::imageio::MARK_BAND;
 use crate::pipeline::crop::{Cutter, ScaledRect};
 use crate::pipeline::{Alternative, PreparedPage, WordEdit};
 use crate::reader::{ImagePart, MultiRequest, ReadError, Reader, media_type};
+
+/// The most pixels, as estimated from the crops, that one batch of pictures
+/// holds before it is cut: the memory bound of a batch (a picture is at most
+/// 4000 x 4000 pixels, so this is four of the largest).
+const MAX_BATCH_PIXELS: usize = 64 * 1024 * 1024;
 
 /// Settings for [`run`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     /// How much text a request holds. Default [`Context::Document`].
     pub context: Context,
-    /// The most disputes in one request. Default
-    /// [`MAX_DISPUTES_PER_REQUEST`](super::MAX_DISPUTES_PER_REQUEST).
+    /// The most disputes (and pictures) in one request. Default and ceiling
+    /// [`MAX_DISPUTES_PER_REQUEST`](super::MAX_DISPUTES_PER_REQUEST), 40.
     pub chunk: usize,
-    /// The most picture bytes in one request. Default
-    /// [`MAX_IMAGE_BYTES_PER_REQUEST`](super::MAX_IMAGE_BYTES_PER_REQUEST).
+    /// The most encoded picture bytes in one request. Default
+    /// [`MAX_IMAGE_BYTES_PER_REQUEST`](super::MAX_IMAGE_BYTES_PER_REQUEST),
+    /// 16 MiB. A batch whose pictures come to more is split into several
+    /// requests; one picture that alone comes to more is not sent.
     pub image_budget: usize,
-    /// The longest document text, in characters, one request holds. Default
-    /// [`MAX_DOCUMENT_CHARS`](super::MAX_DOCUMENT_CHARS).
-    pub max_document_chars: usize,
+    /// The most bytes of text (instructions and data) in one request. Default
+    /// [`MAX_TEXT_BYTES`](super::MAX_TEXT_BYTES), 256 KiB. A request over it
+    /// falls back from `document` to `paragraph` to `none`, for that request
+    /// only.
+    pub max_text_bytes: usize,
     /// Requests of one tier in flight at once (at least 1). Default 4.
     pub workers: usize,
 }
@@ -43,19 +61,56 @@ impl Default for Options {
             context: Context::Document,
             chunk: super::MAX_DISPUTES_PER_REQUEST,
             image_budget: super::MAX_IMAGE_BYTES_PER_REQUEST,
-            max_document_chars: super::MAX_DOCUMENT_CHARS,
+            max_text_bytes: super::MAX_TEXT_BYTES,
             workers: 4,
         }
     }
 }
 
 /// Why a dispute was not asked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum NotSent {
     /// No candidate besides Vision's: there is nothing to choose.
     NoAlternative,
-    /// The word's picture could not be made.
+    /// The word's picture could not be made: no usable box, or the cut failed.
     NoCrop,
+    /// The word's box is degenerate or lies mostly outside its line or the
+    /// page, so the bar could not mark it.
+    BadTarget,
+    /// A box of another line reaches into the picture by more than a sliver,
+    /// so the picture would show words of another line.
+    Crowded,
+    /// The picture passes 4000 pixels on a side even at 1x, or its encoded
+    /// size alone is over the request's byte budget.
+    PictureTooLarge,
+    /// The request's text is over the byte limit even with no context.
+    TextTooLarge,
+}
+
+impl NotSent {
+    /// A short name for summaries; no document text.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NoAlternative => "no alternative",
+            Self::NoCrop => "no picture",
+            Self::BadTarget => "unusable word box",
+            Self::Crowded => "crowded by another line",
+            Self::PictureTooLarge => "picture too large",
+            Self::TextTooLarge => "text too large",
+        }
+    }
+}
+
+impl From<Refusal> for NotSent {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::NoBox => Self::NoCrop,
+            Refusal::BadTarget => Self::BadTarget,
+            Refusal::Crowded => Self::Crowded,
+            Refusal::TooLarge => Self::PictureTooLarge,
+        }
+    }
 }
 
 /// What one tier did to one dispute.
@@ -96,10 +151,15 @@ pub struct TierStats {
     pub invalid: usize,
     /// In a request that failed.
     pub failed: usize,
-    /// Disputes that were not asked at all (first tier only).
+    /// Disputes that were not asked at all.
     pub not_sent: usize,
+    /// The same, by reason.
+    pub not_sent_why: BTreeMap<NotSent, usize>,
     /// Requests that held at least one of the page's disputes.
     pub requests: usize,
+    /// Of those, requests that had to fall back to less context than was
+    /// asked for because their text was over the byte limit.
+    pub context_fallbacks: usize,
     /// The wall time of those requests, each in full.
     pub wall: Duration,
 }
@@ -127,7 +187,7 @@ pub struct RequestReport {
     pub disputes: usize,
     /// Pictures in the request (one per dispute).
     pub images: usize,
-    /// The size of the request's text, in bytes.
+    /// The size of the request's text (instructions and data), in bytes.
     pub text_bytes: usize,
     /// The size of its pictures, in bytes.
     pub image_bytes: usize,
@@ -135,6 +195,9 @@ pub struct RequestReport {
     pub digit: bool,
     /// The context level its text holds.
     pub context: Context,
+    /// The context level that was asked for; `context` is lower when the text
+    /// was over the byte limit.
+    pub requested: Context,
     /// How long the call took.
     pub wall: Duration,
     /// The failure, as its safe-to-print kind, or `None` if the tiebreaker
@@ -148,13 +211,15 @@ impl fmt::Display for RequestReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{}: {} disputes, {} images ({} bytes), {} bytes of text, context {}{}, {:.2}s",
-            self.tier,
-            self.disputes,
-            self.images,
-            self.image_bytes,
-            self.text_bytes,
-            self.context,
+            "{}: {} disputes, {} images ({} bytes), {} bytes of text, context {}",
+            self.tier, self.disputes, self.images, self.image_bytes, self.text_bytes, self.context,
+        )?;
+        if self.context != self.requested {
+            write!(f, " (asked for {}, too long)", self.requested)?;
+        }
+        write!(
+            f,
+            "{}, {:.2}s",
             if self.digit { " (digit rule)" } else { "" },
             self.wall.as_secs_f64()
         )?;
@@ -181,14 +246,27 @@ impl TierStats {
             self.failed
         )?;
         if self.not_sent > 0 {
-            write!(f, ", {} not asked", self.not_sent)?;
+            let why: Vec<String> = self
+                .not_sent_why
+                .iter()
+                .map(|(why, n)| format!("{n} {}", why.label()))
+                .collect();
+            write!(f, ", {} not asked ({})", self.not_sent, why.join(", "))?;
         }
         write!(
             f,
             "; {} requests, {:.2}s",
             self.requests,
             self.wall.as_secs_f64()
-        )
+        )?;
+        if self.context_fallbacks > 0 {
+            write!(
+                f,
+                ", {} with less context than asked (text over the limit)",
+                self.context_fallbacks
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -227,8 +305,7 @@ impl Record {
                 Fate::CannotTell => write!(f, "cannot tell")?,
                 Fate::Invalid => write!(f, "invalid answer")?,
                 Fate::Failed => write!(f, "request failed")?,
-                Fate::NotSent(NotSent::NoAlternative) => write!(f, "not asked (no alternative)")?,
-                Fate::NotSent(NotSent::NoCrop) => write!(f, "not asked (no picture)")?,
+                Fate::NotSent(why) => write!(f, "not asked ({})", why.label())?,
             }
         }
         Ok(())
@@ -264,11 +341,10 @@ pub fn run<B: AsRef<[u8]> + Sync>(
     if tiers.is_empty() {
         return report;
     }
-    let mut entries = collect(pages);
+    let (mut entries, gaps) = collect(pages);
     if entries.is_empty() {
         return report;
     }
-    cut_pictures(&mut entries, pages, images, cutter);
     let mut stats: Vec<Vec<TierStats>> = vec![Vec::new(); pages.len()];
     for (t, tier) in tiers.iter().enumerate() {
         let label = tier_label(tier.as_ref(), t);
@@ -278,9 +354,14 @@ pub fn run<B: AsRef<[u8]> + Sync>(
                 label: &label,
                 first: t == 0,
             },
-            pages,
-            &mut entries,
-            &mut stats,
+            &mut Ground {
+                pages,
+                images,
+                cutter,
+                entries: &mut entries,
+                gaps: &gaps,
+                stats: &mut stats,
+            },
             options,
             &mut report,
         );
@@ -311,10 +392,10 @@ struct Entry {
     candidates: Vec<Option<String>>,
     /// The layout block of the word.
     block: usize,
-    /// Where and how to cut the picture, if the word has a usable box.
+    /// Where and how to cut the picture, if the word may have one.
     crop: Option<LineCrop>,
-    /// The picture, once cut.
-    picture: Option<Vec<u8>>,
+    /// Why the dispute can not (any longer) be asked, if it can not.
+    refused: Option<NotSent>,
     /// What each tier did, until one resolved the dispute.
     fates: Vec<(String, Fate)>,
     /// A tier chose a candidate (possibly Vision's).
@@ -322,14 +403,8 @@ struct Entry {
 }
 
 impl Entry {
-    /// Whether the dispute can be asked: there is something to choose and a
-    /// picture to choose by.
-    fn sendable(&self) -> bool {
-        self.candidates.len() >= 2 && self.picture.is_some()
-    }
-
     fn open(&self) -> bool {
-        self.sendable() && !self.resolved
+        self.refused.is_none() && !self.resolved
     }
 }
 
@@ -341,6 +416,17 @@ struct Tier<'a> {
     first: bool,
 }
 
+/// What a tier works on and changes.
+struct Ground<'a, B> {
+    pages: &'a mut [PreparedPage],
+    images: &'a [B],
+    cutter: &'a dyn Cutter,
+    entries: &'a mut [Entry],
+    /// Per page, every word that was ever disputed, with its number.
+    gaps: &'a [HashMap<usize, usize>],
+    stats: &'a mut [Vec<TierStats>],
+}
+
 /// The reader's label, with a panic in `name()` taken as a placeholder.
 fn tier_label(reader: &dyn Reader, index: usize) -> String {
     catch_unwind(AssertUnwindSafe(|| reader.name().to_owned()))
@@ -349,9 +435,14 @@ fn tier_label(reader: &dyn Reader, index: usize) -> String {
 
 /// Every dispute of every page, numbered across the document in reading
 /// order: the disputed words (which include the replacements held as
-/// dissimilar) and the replacements held back by the digit rule.
-fn collect(pages: &[PreparedPage]) -> Vec<Entry> {
+/// dissimilar) and the replacements held back by the digit rule. The second
+/// value is, per page, the gap map: every word that is a dispute, whatever
+/// happens to it later, with its number. It is made here once and never
+/// shrinks, so a word that was ever disputed is a gap in the text of every
+/// tier.
+fn collect(pages: &[PreparedPage]) -> (Vec<Entry>, Vec<HashMap<usize, usize>>) {
     let mut entries = Vec::new();
+    let mut gaps: Vec<HashMap<usize, usize>> = vec![HashMap::new(); pages.len()];
     for (p, page) in pages.iter().enumerate() {
         let Some(layer) = &page.text else { continue };
         let mut found: Vec<(usize, &str, Vec<Alternative>)> = page
@@ -370,69 +461,42 @@ fn collect(pages: &[PreparedPage]) -> Vec<Entry> {
                 }],
             )
         }));
+        if found.is_empty() {
+            continue;
+        }
         found.sort_by_key(|(word, _, _)| *word);
+        // The page's median line height is worked out here, once.
+        let geometry = PageGeometry::new(layer.vision());
         for (word, vision, alternatives) in found {
             let position = layer.locate(word);
+            let candidates = candidates(vision, &alternatives);
+            let (crop, refused) = if candidates.len() < 2 {
+                (None, Some(NotSent::NoAlternative))
+            } else {
+                match position.map_or(Err(Refusal::NoBox), |pos| {
+                    geometry.crop(pos.line, pos.index)
+                }) {
+                    Ok(crop) => (Some(crop), None),
+                    Err(refusal) => (None, Some(NotSent::from(refusal))),
+                }
+            };
+            let number = entries.len() + 1;
+            gaps[p].insert(word, number);
             entries.push(Entry {
                 page: p,
                 word,
-                number: entries.len() + 1,
+                number,
                 vision: vision.to_owned(),
-                candidates: candidates(vision, &alternatives),
+                candidates,
                 block: position.map_or(0, |pos| pos.block),
-                crop: position.and_then(|pos| line_crop(layer.vision(), pos.line, pos.index)),
-                picture: None,
+                crop,
+                refused,
                 fates: Vec::new(),
                 resolved: false,
             });
         }
     }
-    entries
-}
-
-/// Cut the pictures of every dispute that can be asked: one cutter call per
-/// page, so that the page is decoded once.
-fn cut_pictures<B: AsRef<[u8]>>(
-    entries: &mut [Entry],
-    pages: &[PreparedPage],
-    images: &[B],
-    cutter: &dyn Cutter,
-) {
-    for p in 0..pages.len() {
-        let wanted: Vec<usize> = (0..entries.len())
-            .filter(|&i| entries[i].page == p && entries[i].candidates.len() >= 2)
-            .filter(|&i| entries[i].crop.is_some())
-            .collect();
-        let Some(image) = images.get(p) else { continue };
-        if wanted.is_empty() {
-            continue;
-        }
-        let jobs: Vec<ScaledRect> = wanted
-            .iter()
-            .filter_map(|&i| entries[i].crop)
-            .map(|c| ScaledRect {
-                rect: c.rect,
-                scale: c.scale,
-            })
-            .collect();
-        let mut cuts = catch_unwind(AssertUnwindSafe(|| {
-            cutter.cut_scaled(image.as_ref(), &jobs)
-        }))
-        .unwrap_or_default();
-        cuts.resize_with(jobs.len(), || Err("no picture".to_owned()));
-        for (&i, cut) in wanted.iter().zip(cuts) {
-            entries[i].picture = cut.ok().filter(|bytes| !bytes.is_empty());
-        }
-    }
-}
-
-/// One request to make.
-struct Prepared {
-    /// Positions in the tier's open disputes.
-    members: Vec<usize>,
-    text: String,
-    context: Context,
-    digit: bool,
+    (entries, gaps)
 }
 
 /// What came back from one request.
@@ -441,85 +505,208 @@ struct Reply {
     wall: Duration,
 }
 
+/// One request that was made.
+struct Sent {
+    /// Indices into the entries.
+    members: Vec<usize>,
+    text_bytes: usize,
+    image_bytes: usize,
+    context: Context,
+    requested: Context,
+    digit: bool,
+    reply: Reply,
+}
+
+/// What one batch did: the disputes it found it could not send, and the
+/// requests it made.
+#[derive(Default)]
+struct BatchOutcome {
+    refused: Vec<(usize, NotSent)>,
+    sent: Vec<Sent>,
+}
+
+/// What a worker needs to process a batch.
+struct Shared<'a, B> {
+    reader: &'a dyn Reader,
+    cutter: &'a dyn Cutter,
+    images: &'a [B],
+    entries: &'a [Entry],
+    gapped: &'a Gapped,
+    options: &'a Options,
+}
+
 /// One tier over every dispute that is still open.
-fn run_tier(
+fn run_tier<B: AsRef<[u8]> + Sync>(
     tier: &Tier<'_>,
-    pages: &mut [PreparedPage],
-    entries: &mut [Entry],
-    stats: &mut [Vec<TierStats>],
+    ground: &mut Ground<'_, B>,
     options: &Options,
     report: &mut Report,
 ) {
     // Disputes that can never be asked leave the pipeline at the first tier.
     if tier.first {
-        for e in entries.iter_mut().filter(|e| !e.sendable()) {
-            let why = if e.candidates.len() < 2 {
-                NotSent::NoAlternative
-            } else {
-                NotSent::NoCrop
-            };
-            e.fates.push((tier.label.to_owned(), Fate::NotSent(why)));
-            tier_stats(stats, e.page, tier.label).not_sent += 1;
+        for e in ground.entries.iter_mut().filter(|e| e.refused.is_some()) {
+            if let Some(why) = e.refused {
+                note_refusal(e, why, tier.label, ground.stats);
+            }
         }
     }
 
-    let open: Vec<usize> = (0..entries.len()).filter(|&i| entries[i].open()).collect();
+    let open: Vec<usize> = (0..ground.entries.len())
+        .filter(|&i| ground.entries[i].open())
+        .collect();
     if open.is_empty() {
         return;
     }
-    let prepared = build_requests(pages, entries, &open, options);
-    let replies = send_all(tier.reader, &prepared, &open, entries, options.workers);
+    // Every dispute of the document is a gap, asked or not, settled or not;
+    // other words show their current text.
+    let gapped = Gapped {
+        pages: ground
+            .pages
+            .iter()
+            .zip(ground.gaps)
+            .map(|(page, gaps)| {
+                page.text
+                    .as_ref()
+                    .map_or_else(Vec::new, |layer| layer.context_texts(gaps))
+            })
+            .collect(),
+    };
+    let items: Vec<Item> = open
+        .iter()
+        .map(|&i| {
+            let e = &ground.entries[i];
+            Item {
+                number: e.number,
+                page: e.page,
+                block: e.block,
+                candidates: e.candidates.clone(),
+                image_bytes: e.crop.as_ref().map_or(0, picture_pixels),
+            }
+        })
+        .collect();
+    let batches: Vec<Vec<usize>> = plan(&items, options.chunk, MAX_BATCH_PIXELS)
+        .into_iter()
+        .map(|batch| batch.into_iter().map(|k| open[k]).collect())
+        .collect();
 
-    let mut edits: Vec<Vec<WordEdit>> = vec![Vec::new(); pages.len()];
-    for (request, reply) in prepared.iter().zip(replies) {
-        let members: Vec<usize> = request.members.iter().map(|&m| open[m]).collect();
-        let verdicts = match &reply.result {
-            Ok(text) => {
-                let asked: Vec<Asked> = members
-                    .iter()
-                    .map(|&i| Asked {
-                        number: entries[i].number,
-                        candidates: entries[i].candidates.len(),
-                    })
-                    .collect();
-                parse(text, &asked).into_iter().map(Some).collect()
-            }
-            Err(_) => vec![None; members.len()],
+    let outcomes = {
+        let shared = Shared {
+            reader: tier.reader,
+            cutter: ground.cutter,
+            images: ground.images,
+            entries: ground.entries,
+            gapped: &gapped,
+            options,
         };
-        let mut touched: Vec<usize> = Vec::new();
-        for (&i, verdict) in members.iter().zip(verdicts) {
-            let e = &mut entries[i];
-            let s = tier_stats(stats, e.page, tier.label);
-            s.sent += 1;
-            let fate = settle(e, verdict, s, &mut edits[e.page]);
-            e.fates.push((tier.label.to_owned(), fate));
-            if !touched.contains(&e.page) {
-                touched.push(e.page);
-            }
+        parallel(batches.len(), options.workers, |at| {
+            process_batch(&shared, &batches[at])
+        })
+    };
+
+    let mut edits: Vec<Vec<WordEdit>> = vec![Vec::new(); ground.pages.len()];
+    for (batch, outcome) in batches.iter().zip(outcomes) {
+        let outcome = outcome.unwrap_or_else(|| never_made(batch));
+        for (i, why) in outcome.refused {
+            let e = &mut ground.entries[i];
+            e.refused = Some(why);
+            note_refusal(e, why, tier.label, ground.stats);
         }
-        for page in touched {
-            let s = tier_stats(stats, page, tier.label);
-            s.requests += 1;
-            s.wall += reply.wall;
+        for request in outcome.sent {
+            settle_request(tier, ground, &request, &mut edits, report);
         }
-        report.requests.push(RequestReport {
-            tier: tier.label.to_owned(),
-            disputes: members.len(),
-            images: members.len(),
-            text_bytes: request.text.len(),
-            image_bytes: members
-                .iter()
-                .map(|&i| entries[i].picture.as_ref().map_or(0, Vec::len))
-                .sum(),
-            digit: request.digit,
-            context: request.context,
-            wall: reply.wall,
-            error: reply.result.as_ref().err().map(ToString::to_string),
-        });
     }
-    for (page, edits) in pages.iter_mut().zip(&edits) {
+    for (page, edits) in ground.pages.iter_mut().zip(&edits) {
         page.retext(edits);
     }
+}
+
+/// The outcome for a batch that no worker took: its disputes' request failed.
+fn never_made(batch: &[usize]) -> BatchOutcome {
+    BatchOutcome {
+        refused: Vec::new(),
+        sent: vec![Sent {
+            members: batch.to_vec(),
+            text_bytes: 0,
+            image_bytes: 0,
+            context: Context::None,
+            requested: Context::None,
+            digit: false,
+            reply: Reply {
+                result: Err(ReadError::Spawn("the request was never made".to_owned())),
+                wall: Duration::ZERO,
+            },
+        }],
+    }
+}
+
+/// An estimate of the pixels of a dispute's picture, band included.
+fn picture_pixels(crop: &LineCrop) -> usize {
+    let width = u64::from(crop.rect.width) * u64::from(crop.scale);
+    let height = u64::from(crop.rect.height) * u64::from(crop.scale) + u64::from(MARK_BAND);
+    usize::try_from(width.saturating_mul(height)).unwrap_or(usize::MAX)
+}
+
+/// Record that `e` is not asked, and why.
+fn note_refusal(e: &mut Entry, why: NotSent, tier: &str, stats: &mut [Vec<TierStats>]) {
+    e.fates.push((tier.to_owned(), Fate::NotSent(why)));
+    let s = tier_stats(stats, e.page, tier);
+    s.not_sent += 1;
+    *s.not_sent_why.entry(why).or_default() += 1;
+}
+
+/// Apply one request's reply to its disputes.
+fn settle_request<B>(
+    tier: &Tier<'_>,
+    ground: &mut Ground<'_, B>,
+    request: &Sent,
+    edits: &mut [Vec<WordEdit>],
+    report: &mut Report,
+) {
+    let verdicts = match &request.reply.result {
+        Ok(text) => {
+            let asked: Vec<Asked> = request
+                .members
+                .iter()
+                .map(|&i| Asked {
+                    number: ground.entries[i].number,
+                    candidates: ground.entries[i].candidates.len(),
+                })
+                .collect();
+            parse(text, &asked).into_iter().map(Some).collect()
+        }
+        Err(_) => vec![None; request.members.len()],
+    };
+    let mut touched: Vec<usize> = Vec::new();
+    for (&i, verdict) in request.members.iter().zip(verdicts) {
+        let e = &mut ground.entries[i];
+        let s = tier_stats(ground.stats, e.page, tier.label);
+        s.sent += 1;
+        let fate = settle(e, verdict, s, &mut edits[e.page]);
+        e.fates.push((tier.label.to_owned(), fate));
+        if !touched.contains(&e.page) {
+            touched.push(e.page);
+        }
+    }
+    for page in touched {
+        let s = tier_stats(ground.stats, page, tier.label);
+        s.requests += 1;
+        s.wall += request.reply.wall;
+        if request.context != request.requested {
+            s.context_fallbacks += 1;
+        }
+    }
+    report.requests.push(RequestReport {
+        tier: tier.label.to_owned(),
+        disputes: request.members.len(),
+        images: request.members.len(),
+        text_bytes: request.text_bytes,
+        image_bytes: request.image_bytes,
+        digit: request.digit,
+        context: request.context,
+        requested: request.requested,
+        wall: request.reply.wall,
+        error: request.reply.result.as_ref().err().map(ToString::to_string),
+    });
 }
 
 /// The statistics of `tier` on `page`, started if this is the tier's first.
@@ -578,140 +765,189 @@ fn settle(
     }
 }
 
-/// The requests of one tier: the open disputes planned into groups (digit
-/// disputes apart) and each group's text written.
-fn build_requests(
-    pages: &[PreparedPage],
-    entries: &[Entry],
-    open: &[usize],
-    options: &Options,
-) -> Vec<Prepared> {
-    // Every dispute that is not settled is a gap in the context text, asked
-    // or not; settled words show their text.
-    let gapped = Gapped {
-        pages: pages
-            .iter()
-            .enumerate()
-            .map(|(p, page)| {
-                let gaps: HashMap<usize, usize> = entries
-                    .iter()
-                    .filter(|e| e.page == p && !e.resolved)
-                    .map(|e| (e.word, e.number))
-                    .collect();
-                page.text
-                    .as_ref()
-                    .map_or_else(Vec::new, |layer| layer.block_texts(&gaps))
-            })
-            .collect(),
-    };
-    let items: Vec<Item> = open
-        .iter()
-        .map(|&i| {
-            let e = &entries[i];
-            let crop = e.crop.unwrap_or(LineCrop {
-                rect: PixelRect {
-                    x: 0,
-                    y: 0,
-                    width: 1,
-                    height: 1,
-                },
-                scale: 1,
-                position: 1,
-                count: 1,
-            });
-            Item {
-                number: e.number,
-                page: e.page,
-                block: e.block,
-                candidates: e.candidates.clone(),
-                position: crop.position,
-                count: crop.count,
-                image_bytes: e.picture.as_ref().map_or(0, Vec::len),
-            }
-        })
-        .collect();
-    plan(&items, options.chunk, options.image_budget)
-        .into_iter()
-        .map(|members| {
-            let refs: Vec<&Item> = members.iter().map(|&m| &items[m]).collect();
-            let digit = refs.first().is_some_and(|i| i.digit());
-            let level = if digit {
-                Context::None
-            } else {
-                options.context
-            };
-            let rendered = render(&refs, &gapped, level, options.max_document_chars);
-            Prepared {
-                members,
-                text: rendered.text,
-                context: rendered.context,
-                digit,
-            }
-        })
-        .collect()
-}
-
-/// Make every request of a tier, at most `workers` at a time. The replies are
-/// in the order of `requests`. A request that cannot be started at all is a
-/// failed one.
-fn send_all(
-    reader: &dyn Reader,
-    requests: &[Prepared],
-    open: &[usize],
-    entries: &[Entry],
+/// `count` jobs, at most `workers` at a time; `result[i]` is job `i`'s result
+/// (`None` if no thread ever ran it).
+fn parallel<T: Send>(
+    count: usize,
     workers: usize,
-) -> Vec<Reply> {
-    let slots: Mutex<Vec<Option<Reply>>> = Mutex::new((0..requests.len()).map(|_| None).collect());
+    job: impl Fn(usize) -> T + Sync,
+) -> Vec<Option<T>> {
+    let slots: Mutex<Vec<Option<T>>> = Mutex::new((0..count).map(|_| None).collect());
     let next = AtomicUsize::new(0);
     let work = || {
         loop {
             let at = next.fetch_add(1, Ordering::SeqCst);
-            let Some(request) = requests.get(at) else {
+            if at >= count {
                 break;
-            };
-            let reply = send(reader, request, open, entries);
-            slots.lock().unwrap_or_else(PoisonError::into_inner)[at] = Some(reply);
+            }
+            let result = job(at);
+            slots.lock().unwrap_or_else(PoisonError::into_inner)[at] = Some(result);
         }
     };
     thread::scope(|scope| {
-        for _ in 1..workers.max(1).min(requests.len()) {
+        for _ in 1..workers.max(1).min(count) {
             // A thread that cannot start leaves its share to the others.
             let _ = thread::Builder::new().spawn_scoped(scope, work);
         }
         work();
     });
-    slots
-        .into_inner()
-        .unwrap_or_else(PoisonError::into_inner)
-        .into_iter()
-        .map(|slot| {
-            slot.unwrap_or(Reply {
-                result: Err(ReadError::Spawn("the request was never made".to_owned())),
-                wall: Duration::ZERO,
+    slots.into_inner().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One batch: cut its pictures, split them into requests within the byte
+/// budget, and make each request, dropping its pictures when it returns.
+fn process_batch<B: AsRef<[u8]>>(shared: &Shared<'_, B>, members: &[usize]) -> BatchOutcome {
+    let entries = shared.entries;
+    let mut outcome = BatchOutcome::default();
+    let (mut pictures, refused) = cut_batch(shared, members);
+    outcome.refused = refused;
+
+    // Requests of at most `image_budget` encoded bytes; a picture over the
+    // budget by itself is not sent.
+    let budget = shared.options.image_budget;
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let (mut current, mut bytes) = (Vec::new(), 0_usize);
+    for (k, picture) in pictures.iter().enumerate() {
+        let Some(picture) = picture else { continue };
+        if picture.len() > budget {
+            outcome.refused.push((members[k], NotSent::PictureTooLarge));
+            continue;
+        }
+        if !current.is_empty() && bytes.saturating_add(picture.len()) > budget {
+            groups.push(std::mem::take(&mut current));
+            bytes = 0;
+        }
+        current.push(k);
+        bytes += picture.len();
+    }
+    if !current.is_empty() {
+        groups.push(current);
+    }
+
+    let digit = members
+        .first()
+        .is_some_and(|&i| super::candidates::is_digit_dispute(&entries[i].candidates));
+    let requested = if digit {
+        Context::None
+    } else {
+        shared.options.context
+    };
+    for group in groups {
+        let ids: Vec<usize> = group.iter().map(|&k| members[k]).collect();
+        let items: Vec<Item> = group
+            .iter()
+            .map(|&k| {
+                let e = &entries[members[k]];
+                Item {
+                    number: e.number,
+                    page: e.page,
+                    block: e.block,
+                    candidates: e.candidates.clone(),
+                    image_bytes: pictures[k].as_ref().map_or(0, Vec::len),
+                }
             })
-        })
-        .collect()
+            .collect();
+        let refs: Vec<&Item> = items.iter().collect();
+        let Some(rendered) = render(
+            &refs,
+            shared.gapped,
+            requested,
+            shared.options.max_text_bytes,
+        ) else {
+            outcome
+                .refused
+                .extend(ids.iter().map(|&i| (i, NotSent::TextTooLarge)));
+            for &k in &group {
+                pictures[k] = None;
+            }
+            continue;
+        };
+        let taken: Vec<Vec<u8>> = group.iter().filter_map(|&k| pictures[k].take()).collect();
+        let image_bytes = taken.iter().map(Vec::len).sum();
+        let parts: Vec<ImagePart<'_>> = taken
+            .iter()
+            .map(|bytes| ImagePart {
+                bytes,
+                media_type: media_type(bytes),
+            })
+            .collect();
+        let reply = send(shared.reader, &rendered.system, &parts, &rendered.text);
+        outcome.sent.push(Sent {
+            members: ids,
+            text_bytes: rendered.bytes(),
+            image_bytes,
+            context: rendered.context,
+            requested: rendered.requested,
+            digit,
+            reply,
+        });
+        // `taken` and `parts` go out of scope here: the request's pictures
+        // are dropped as soon as its call has returned.
+    }
+    outcome
+}
+
+/// The pictures of a batch's disputes, one cutter call per page. `result.0[k]`
+/// is member `k`'s picture, `None` if it could not be cut; the second value
+/// lists those members with the reason.
+#[allow(clippy::type_complexity)]
+fn cut_batch<B: AsRef<[u8]>>(
+    shared: &Shared<'_, B>,
+    members: &[usize],
+) -> (Vec<Option<Vec<u8>>>, Vec<(usize, NotSent)>) {
+    let entries = shared.entries;
+    let mut pictures: Vec<Option<Vec<u8>>> = vec![None; members.len()];
+    let mut pages: Vec<usize> = Vec::new();
+    for &i in members {
+        if !pages.contains(&entries[i].page) {
+            pages.push(entries[i].page);
+        }
+    }
+    for page in pages {
+        let wanted: Vec<usize> = (0..members.len())
+            .filter(|&k| entries[members[k]].page == page)
+            .collect();
+        let jobs: Vec<ScaledRect> = wanted
+            .iter()
+            .filter_map(|&k| entries[members[k]].crop)
+            .map(|c| ScaledRect {
+                rect: c.rect,
+                scale: c.scale,
+                mark: Some(c.mark),
+            })
+            .collect();
+        let Some(image) = shared.images.get(page) else {
+            continue;
+        };
+        if jobs.len() != wanted.len() {
+            continue;
+        }
+        let mut cuts = catch_unwind(AssertUnwindSafe(|| {
+            shared.cutter.cut_scaled(image.as_ref(), &jobs)
+        }))
+        .unwrap_or_default();
+        cuts.resize_with(jobs.len(), || Err("no picture".to_owned()));
+        for (&k, cut) in wanted.iter().zip(cuts) {
+            pictures[k] = cut.ok().filter(|bytes| !bytes.is_empty());
+        }
+    }
+    let refused = pictures
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.is_none())
+        .map(|(k, _)| (members[k], NotSent::NoCrop))
+        .collect();
+    (pictures, refused)
 }
 
 /// One timed request; a panic in the reader is a failed call.
-fn send(reader: &dyn Reader, request: &Prepared, open: &[usize], entries: &[Entry]) -> Reply {
-    let pictures: Vec<&[u8]> = request
-        .members
-        .iter()
-        .map(|&m| entries[open[m]].picture.as_deref().unwrap_or_default())
-        .collect();
-    let parts: Vec<ImagePart<'_>> = pictures
-        .iter()
-        .map(|bytes| ImagePart {
-            bytes,
-            media_type: media_type(bytes),
-        })
-        .collect();
+fn send(reader: &dyn Reader, system: &str, images: &[ImagePart<'_>], text: &str) -> Reply {
     let started = Instant::now();
     let result = catch_unwind(AssertUnwindSafe(|| {
         reader.ask(&MultiRequest {
-            images: &parts,
-            text: &request.text,
+            system,
+            images,
+            text,
         })
     }))
     .unwrap_or(Err(ReadError::Panicked));

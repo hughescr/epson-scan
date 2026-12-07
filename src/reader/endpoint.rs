@@ -29,7 +29,7 @@
 //! `--allow-remote-readers` opt-in because the page image leaves the Mac.
 
 use std::fmt;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
 /// Why a base URL was refused. The text never echoes the URL, which may hold
@@ -69,6 +69,17 @@ pub struct Endpoint {
 /// The port of `http` when a URL names none.
 const DEFAULT_PORT: u16 = 80;
 
+/// The address a host is, if it is an IP literal: an IPv4 address, or an IPv6
+/// one in brackets. An IPv4-mapped IPv6 address is returned as the IPv4
+/// address it maps, so that it compares and classifies as that host.
+fn ip_literal(host: &str) -> Option<IpAddr> {
+    let ip = match host.strip_prefix('[') {
+        Some(inner) => IpAddr::V6(inner.strip_suffix(']')?.parse::<Ipv6Addr>().ok()?),
+        None => IpAddr::V4(host.parse::<Ipv4Addr>().ok()?),
+    };
+    Some(ip.to_canonical())
+}
+
 fn host_ok(host: &str) -> Result<(), EndpointError> {
     if host.is_empty() {
         return Err(EndpointError::Bad("the host is empty"));
@@ -77,12 +88,8 @@ fn host_ok(host: &str) -> Result<(), EndpointError> {
         let inner = inner
             .strip_suffix(']')
             .ok_or(EndpointError::Bad("an unclosed [ in the host"))?;
-        let valid = !inner.is_empty()
-            && inner.contains(':')
-            && inner
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.');
-        return if valid {
+        // A bracketed host must be an IPv6 address, not just look like one.
+        return if inner.parse::<Ipv6Addr>().is_ok() {
             Ok(())
         } else {
             Err(EndpointError::Bad("the IPv6 host is not an address"))
@@ -159,6 +166,12 @@ impl Endpoint {
             }
         };
         host_ok(host)?;
+        let host = host.to_ascii_lowercase();
+        // An IP literal is kept as the address it is, in one spelling.
+        let host = match ip_literal(&host) {
+            Some(IpAddr::V6(v6)) => format!("[{v6}]"),
+            _ => host,
+        };
         let mut segments = Vec::new();
         for segment in path.split('/').filter(|s| !s.is_empty()) {
             if segment == "." || segment == ".." {
@@ -167,7 +180,7 @@ impl Endpoint {
             segments.push(segment.to_owned());
         }
         Ok(Self {
-            host: host.to_ascii_lowercase(),
+            host,
             port,
             segments,
         })
@@ -196,22 +209,30 @@ impl Endpoint {
     }
 
     /// Whether the host is this machine: `localhost`, an address in
-    /// `127.0.0.0/8`, or `[::1]`.
+    /// `127.0.0.0/8`, `::1` (however it is written), or an IPv4-mapped
+    /// address of `127.0.0.0/8` (`::ffff:127.0.0.1`). The host is judged as
+    /// the address it parses to, never as text.
     #[must_use]
     pub fn is_loopback(&self) -> bool {
-        self.host == "localhost"
-            || self.host == "[::1]"
-            || self.host.parse::<Ipv4Addr>().is_ok_and(|a| a.is_loopback())
+        self.host == "localhost" || ip_literal(&self.host).is_some_and(|ip| ip.is_loopback())
     }
 
     /// A string that is equal for two endpoints that reach the same server:
-    /// `localhost` and `127.0.0.1` are one host, a missing port is port 80.
+    /// `localhost` and `127.0.0.1` are one host, a missing port is port 80,
+    /// and an IP literal is compared as the address it is (`::1`,
+    /// `0:0:0:0:0:0:0:1` and `[::1]` are one host; `::ffff:127.0.0.1` is
+    /// `127.0.0.1`).
     #[must_use]
     pub fn identity(&self) -> String {
         let host = if self.host == "localhost" {
-            "127.0.0.1"
+            "127.0.0.1".to_owned()
+        } else if let Some(ip) = ip_literal(&self.host) {
+            match ip {
+                IpAddr::V4(v4) => v4.to_string(),
+                IpAddr::V6(v6) => format!("[{v6}]"),
+            }
         } else {
-            &self.host
+            self.host.clone()
         };
         format!(
             "{host}:{}/{}",

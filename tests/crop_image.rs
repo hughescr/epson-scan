@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use flate2::read::ZlibDecoder;
-use scand::imageio::{DecodedImage, ImageError, PixelRect};
+use scand::imageio::{DecodedImage, ImageError, MARK_BAND, MARK_BAR, MARK_GAP, Mark, PixelRect};
 use scand::pipeline::crop::{Cutter, ImageIoCutter, ScaledRect};
 
 fn fixture(name: &str) -> Vec<u8> {
@@ -442,14 +442,17 @@ fn the_cutter_enlarges_each_rectangle_by_its_own_factor_from_one_decode() {
         ScaledRect {
             rect: rect(0, 0, 100, 50),
             scale: 2,
+            mark: None,
         },
         ScaledRect {
             rect: rect(5000, 5000, 10, 10),
             scale: 2,
+            mark: None,
         },
         ScaledRect {
             rect: rect(100, 100, 30, 20),
             scale: 1,
+            mark: None,
         },
     ];
     let cuts = ImageIoCutter.cut_scaled(&fixture("upright.jpg"), &jobs);
@@ -462,4 +465,222 @@ fn the_cutter_enlarges_each_rectangle_by_its_own_factor_from_one_decode() {
     let junk = ImageIoCutter.cut_scaled(b"junk", &jobs);
     assert_eq!(junk.len(), 3);
     assert!(junk.iter().all(Result::is_err));
+}
+
+// ---- the marked crop (the tiebreaker's target word) -------------------------------
+
+#[test]
+fn a_marked_crop_adds_a_white_band_with_one_black_bar_and_leaves_the_pixels_above_alone() {
+    if !decoder_available() {
+        return;
+    }
+    let image = DecodedImage::decode(&fixture("upright.jpg")).unwrap();
+    let area = rect(30, 40, 200, 100);
+    for factor in [1_u32, 3] {
+        let f = factor as usize;
+        let plain = read_png(&image.crop_png_scaled(area, factor).unwrap());
+        // The word spans page columns 70..120.
+        let mark = Mark { x: 70, width: 50 };
+        let marked = read_png(&image.crop_png_marked(area, factor, Some(mark)).unwrap());
+        let band = MARK_BAND as usize;
+        assert_eq!(marked.channels, 1, "grayscale at {factor}x");
+        assert_eq!(marked.width, plain.width, "{factor}x");
+        assert_eq!(
+            marked.height,
+            plain.height + band,
+            "the canvas grows by the band at {factor}x"
+        );
+        // Nothing drawn over scanned pixels: the part above the band is the
+        // unmarked crop, pixel for pixel.
+        for y in 0..plain.height {
+            for x in 0..plain.width {
+                assert_eq!(
+                    marked.level(x, y),
+                    plain.level(x, y),
+                    "{factor}x ({x}, {y})"
+                );
+            }
+        }
+        // The band: white, except one black bar under the word's columns.
+        let (left, right) = ((70 - 30) * f, (70 + 50 - 30) * f);
+        let (bar_top, bar_bottom) = (
+            plain.height + MARK_GAP as usize,
+            plain.height + (MARK_GAP + MARK_BAR) as usize,
+        );
+        for y in plain.height..marked.height {
+            for x in 0..marked.width {
+                let expected = if (bar_top..bar_bottom).contains(&y) && (left..right).contains(&x) {
+                    0
+                } else {
+                    255
+                };
+                assert_eq!(
+                    marked.level(x, y),
+                    expected,
+                    "{factor}x band pixel ({x}, {y})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_mark_outside_the_crop_is_an_error_and_no_mark_means_no_band() {
+    if !decoder_available() {
+        return;
+    }
+    let image = DecodedImage::decode(&fixture("upright.jpg")).unwrap();
+    let area = rect(30, 40, 200, 100);
+    for mark in [
+        Mark { x: 10, width: 50 },
+        Mark { x: 200, width: 50 },
+        Mark { x: 100, width: 0 },
+    ] {
+        assert_eq!(
+            image.crop_png_marked(area, 2, Some(mark)),
+            Err(ImageError::BadMark(mark)),
+            "{mark:?}"
+        );
+    }
+    let none = read_png(&image.crop_png_marked(area, 2, None).unwrap());
+    assert_eq!((none.width, none.height), (400, 200));
+}
+
+#[test]
+fn the_cutter_marks_a_job_in_the_same_call_that_cuts_it() {
+    if !decoder_available() {
+        return;
+    }
+    let jobs = [
+        ScaledRect {
+            rect: rect(0, 0, 100, 50),
+            scale: 2,
+            mark: Some(Mark { x: 10, width: 30 }),
+        },
+        ScaledRect {
+            rect: rect(100, 100, 30, 20),
+            scale: 1,
+            mark: None,
+        },
+    ];
+    let cuts = ImageIoCutter.cut_scaled(&fixture("upright.jpg"), &jobs);
+    let first = read_png(cuts[0].as_ref().unwrap());
+    assert_eq!((first.width, first.height), (200, 100 + MARK_BAND as usize));
+    // Bar columns 20..80 of the 2x picture, at the bar's rows.
+    let row = 100 + MARK_GAP as usize;
+    assert!((0..200).all(|x| (first.level(x, row) == 0) == (20..80).contains(&x)));
+    let second = read_png(cuts[1].as_ref().unwrap());
+    assert_eq!((second.width, second.height), (30, 20));
+}
+
+/// A white 8-bit grayscale PNG of `width` x `height` pixels, made here so that
+/// the test does not depend on a large fixture file.
+fn white_png(width: u32, height: u32) -> Vec<u8> {
+    use std::io::Write;
+
+    fn chunk(out: &mut Vec<u8>, kind: [u8; 4], body: &[u8]) {
+        out.extend_from_slice(&u32::try_from(body.len()).unwrap().to_be_bytes());
+        out.extend_from_slice(&kind);
+        out.extend_from_slice(body);
+        let mut crc = flate2::Crc::new();
+        crc.update(&kind);
+        crc.update(body);
+        out.extend_from_slice(&crc.sum().to_be_bytes());
+    }
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut header = Vec::new();
+    header.extend_from_slice(&width.to_be_bytes());
+    header.extend_from_slice(&height.to_be_bytes());
+    header.extend_from_slice(&[8, 0, 0, 0, 0]);
+    chunk(&mut out, *b"IHDR", &header);
+    let row = vec![255_u8; width as usize];
+    let mut raw = Vec::new();
+    for _ in 0..height {
+        raw.push(0);
+        raw.extend_from_slice(&row);
+    }
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    z.write_all(&raw).unwrap();
+    chunk(&mut out, *b"IDAT", &z.finish().unwrap());
+    chunk(&mut out, *b"IEND", &[]);
+    out
+}
+
+#[test]
+fn a_wide_line_is_cut_no_wider_than_4000_px_whatever_enlargement_its_text_wants() {
+    use scand::tiebreak::geometry::{MAX_SIDE, line_crop};
+    use scand::vision::{Line, Page, Point, Rect, Word};
+
+    if !decoder_available() {
+        return;
+    }
+    let corners = |r: Rect| {
+        [
+            Point { x: r.x, y: r.y },
+            Point {
+                x: r.x + r.width,
+                y: r.y,
+            },
+            Point {
+                x: r.x + r.width,
+                y: r.y + r.height,
+            },
+            Point {
+                x: r.x,
+                y: r.y + r.height,
+            },
+        ]
+    };
+    // 12 px text across 1280 px wants 4x, which would be 5120 px wide.
+    let word = |text: &str, x: f64, width: f64| {
+        let bounds = Rect {
+            x,
+            y: 24.0,
+            width,
+            height: 12.0,
+        };
+        Word {
+            text: text.to_owned(),
+            bounds,
+            corners: corners(bounds),
+        }
+    };
+    let bounds = Rect {
+        x: 10.0,
+        y: 24.0,
+        width: 1280.0,
+        height: 12.0,
+    };
+    let page = Page {
+        width: 1300,
+        height: 60,
+        lines: vec![Line {
+            text: "wide words".to_owned(),
+            candidates: vec!["wide words".to_owned()],
+            bounds,
+            corners: corners(bounds),
+            words: vec![word("wide", 10.0, 600.0), word("words", 700.0, 590.0)],
+        }],
+    };
+    let crop = line_crop(&page, 0, 1).expect("a crop");
+    let jobs = [ScaledRect {
+        rect: crop.rect,
+        scale: crop.scale,
+        mark: Some(crop.mark),
+    }];
+    let cuts = ImageIoCutter.cut_scaled(&white_png(1300, 60), &jobs);
+    let png = read_png(cuts[0].as_ref().expect("cut"));
+    // What the model gets, measured on the PNG itself.
+    assert!(png.width <= MAX_SIDE as usize, "{} px wide", png.width);
+    assert!(png.height <= MAX_SIDE as usize, "{} px high", png.height);
+    assert_eq!(png.width, (crop.rect.width * crop.scale) as usize);
+    assert_eq!(
+        png.width,
+        3 * crop.rect.width as usize,
+        "4x is too wide, so 3x"
+    );
+    assert_eq!(
+        png.height,
+        (crop.rect.height * crop.scale + MARK_BAND) as usize
+    );
 }

@@ -73,7 +73,7 @@ pub mod sanitise;
 use std::error::Error;
 use std::ffi::OsString;
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use endpoint::{Endpoint, EndpointError};
 
@@ -176,13 +176,19 @@ pub struct ImagePart<'a> {
 
 /// One request that holds several images and one text, for a model that is
 /// asked a question about them (the dispute tiebreaker; see
-/// [`tiebreak`](crate::tiebreak)). The images come first, in order, then the
-/// text, in one user message.
+/// [`tiebreak`](crate::tiebreak)). The fixed instructions go in the system
+/// role; the images come first, in order, then the text, in one user message.
+/// Text copied from a document therefore never shares a role with the
+/// instructions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MultiRequest<'a> {
+    /// The fixed instructions, sent as the system prompt (the Claude CLI's
+    /// `--system-prompt`, an `OpenAI` `system` message). Empty: the reader's
+    /// own default, and for an `OpenAI` reader no system message.
+    pub system: &'a str,
     /// The images, in the order the text refers to them.
     pub images: &'a [ImagePart<'a>],
-    /// The instruction and question.
+    /// The question, with the data it is about (the user message's text).
     pub text: &'a str,
 }
 
@@ -611,6 +617,42 @@ pub fn prompt_for(model: &str) -> &'static str {
         OVISOCR2_PROMPT
     } else {
         INSTRUCTION
+    }
+}
+
+/// The one deadline of a call, started before the request body is built so
+/// that serialising a large request (base64 of many images) counts against
+/// the call's time like everything else.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Deadline {
+    started: Instant,
+    timeout: Duration,
+}
+
+impl Deadline {
+    /// A deadline `timeout` from now.
+    pub(crate) fn start(timeout: Duration) -> Self {
+        Self {
+            started: Instant::now(),
+            timeout,
+        }
+    }
+
+    /// The time left.
+    ///
+    /// # Errors
+    /// [`ReadError::Timeout`] if none is left: the caller neither spawns nor
+    /// sends.
+    pub(crate) fn remaining(&self) -> Result<Duration, ReadError> {
+        self.timeout
+            .checked_sub(self.started.elapsed())
+            .filter(|left| !left.is_zero())
+            .ok_or(ReadError::Timeout(self.timeout))
+    }
+
+    /// The moment the deadline falls.
+    pub(crate) fn at(&self) -> Instant {
+        self.started + self.timeout
     }
 }
 

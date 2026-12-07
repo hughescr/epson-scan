@@ -151,3 +151,54 @@ fn identity_treats_localhost_and_the_default_port_as_the_same_server() {
     assert_ne!(id("http://h/v1"), id("http://h/v2"));
     assert_ne!(id("http://a/v1"), id("http://b/v1"));
 }
+
+#[test]
+fn an_ipv6_literal_is_one_host_however_it_is_written() {
+    let id = |base| parse(base).identity();
+    let one = id("http://[::1]:1234/v1");
+    for spelling in [
+        "http://[0:0:0:0:0:0:0:1]:1234/v1",
+        "http://[0000:0000:0000:0000:0000:0000:0000:0001]:1234/v1",
+        "http://[0::1]:1234/v1",
+    ] {
+        assert_eq!(id(spelling), one, "{spelling}");
+    }
+    assert_eq!(
+        id("http://[FE80:0:0:0:0:0:0:ABCD]/v1"),
+        id("http://[fe80::abcd]/v1")
+    );
+    // An IPv4-mapped address is that IPv4 host.
+    assert_eq!(
+        id("http://[::ffff:127.0.0.1]:1234/v1"),
+        id("http://127.0.0.1:1234/v1")
+    );
+    assert_eq!(
+        id("http://[::ffff:7f00:1]:1234/v1"),
+        id("http://localhost:1234/v1")
+    );
+    assert_ne!(id("http://[::1]:1234/v1"), id("http://[::2]:1234/v1"));
+    assert_ne!(id("http://[::1]:1234/v1"), id("http://127.0.0.1:1234/v1"));
+}
+
+#[test]
+fn every_spelling_of_the_ipv6_loopback_and_ipv4_mapped_loopback_is_loopback() {
+    for base in [
+        "http://[::1]/v1",
+        "http://[0:0:0:0:0:0:0:1]/v1",
+        "http://[0000:0000:0000:0000:0000:0000:0000:0001]/v1",
+        "http://[::ffff:127.0.0.1]/v1",
+        "http://[::FFFF:7f00:1]/v1",
+        "http://[::ffff:127.9.9.9]/v1",
+    ] {
+        assert!(parse(base).is_loopback(), "{base}");
+    }
+    for base in [
+        "http://[::]/v1",
+        "http://[::2]/v1",
+        "http://[::ffff:10.0.0.1]/v1",
+        "http://[::ffff:128.0.0.1]/v1",
+        "http://[2001:db8::1]/v1",
+    ] {
+        assert!(!parse(base).is_loopback(), "{base}");
+    }
+}

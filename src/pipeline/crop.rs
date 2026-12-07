@@ -16,7 +16,7 @@
 //! A cutter that is asked for a page's rectangles in one call cannot decode the
 //! page per block. Tests pass a fake cutter.
 
-use crate::imageio::{DecodedImage, PixelRect};
+use crate::imageio::{DecodedImage, Mark, PixelRect};
 use crate::layout::{self, Layout};
 use crate::vision;
 
@@ -128,6 +128,9 @@ pub struct ScaledRect {
     pub rect: PixelRect,
     /// The enlargement factor, at least 1.
     pub scale: u32,
+    /// A horizontal extent (page pixels) to mark with a black bar in a white
+    /// band added under the crop, or `None` for a plain crop.
+    pub mark: Option<Mark>,
 }
 
 /// Cuts a page image into block crops.
@@ -151,6 +154,8 @@ pub trait Cutter: Sync {
         for (cut, job) in cuts.iter_mut().zip(jobs) {
             if job.scale != 1 {
                 *cut = Err("this cutter cannot enlarge".to_owned());
+            } else if job.mark.is_some() {
+                *cut = Err("this cutter cannot mark".to_owned());
             }
         }
         cuts
@@ -178,7 +183,7 @@ impl Cutter for ImageIoCutter {
                 .iter()
                 .map(|j| {
                     decoded
-                        .crop_png_scaled(j.rect, j.scale)
+                        .crop_png_marked(j.rect, j.scale, j.mark)
                         .map_err(|e| e.to_string())
                 })
                 .collect(),
