@@ -32,8 +32,10 @@
 //! The child therefore runs in its own process group
 //! ([`CommandExt::process_group`], safe std API), and whenever the call ends, by answer, error or deadline,
 //! the whole group gets SIGKILL (`rustix::process::kill_process_group`, no
-//! `unsafe`) and the direct child is reaped. A guard (the private `Group`)
-//! does this when dropped, so no early return can skip it.
+//! `unsafe`) and the direct child is reaped. A guard (the crate's `Group`,
+//! in `reader/group.rs`) does this when dropped, so no early return can skip
+//! it; it signals the group only while the child is not yet reaped, and its
+//! cleanup is idempotent.
 //!
 //! One deadline, [`ClaudeReader::with_timeout`], covers everything: it starts
 //! before the request line (the base64 of the images) is built, a call whose
@@ -57,16 +59,16 @@
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::{Value, json};
 
+use super::group::Group;
 use super::{DEFAULT_TIMEOUT, Deadline, INSTRUCTION, MultiRequest, ReadError, Reader, Scope};
 
 /// The system prompt of every call.
@@ -251,63 +253,6 @@ fn interpret(line: &str) -> Line {
             "the result message has no result text".to_owned(),
         )),
     })
-}
-
-/// The child process and its group, killed and reaped when dropped.
-///
-/// The group is signalled before the child is reaped wherever the code can
-/// choose, so that its id cannot have been reused; after a `try_wait` that
-/// reaped the child the signal is sent at once (a group that is empty by then
-/// just answers "no such process").
-struct Group {
-    child: Child,
-    reaped: bool,
-}
-
-impl Group {
-    fn new(child: Child) -> Self {
-        Self {
-            child,
-            reaped: false,
-        }
-    }
-
-    /// SIGKILL to every process in the child's group. Errors (the group is
-    /// already gone) are not interesting.
-    fn kill_group(&self) {
-        let pid = i32::try_from(self.child.id()).ok().and_then(Pid::from_raw);
-        if let Some(pid) = pid {
-            let _ = kill_process_group(pid, Signal::KILL);
-        }
-    }
-
-    /// Whether the child has exited (reaping it if so).
-    fn exited(&mut self) -> Option<ExitStatus> {
-        if self.reaped {
-            return None;
-        }
-        let status = self.child.try_wait().ok().flatten();
-        if status.is_some() {
-            self.reaped = true;
-        }
-        status
-    }
-
-    /// Kill the whole group and reap the child. After SIGKILL the wait is
-    /// short; it is not under a deadline of its own.
-    fn kill_and_reap(&mut self) {
-        self.kill_group();
-        if !self.reaped {
-            let _ = self.child.wait();
-            self.reaped = true;
-        }
-    }
-}
-
-impl Drop for Group {
-    fn drop(&mut self) {
-        self.kill_and_reap();
-    }
 }
 
 /// What the stdout reader found.
@@ -538,9 +483,9 @@ fn wait_for(group: &mut Group, events: &Receiver<Event>, deadline: Instant) -> W
             Err(RecvTimeoutError::Timeout) => {}
         }
         if let Some(status) = group.exited() {
-            // The child is gone but a descendant may hold the pipes: end
-            // them, then take whatever the reader still has.
-            group.kill_group();
+            // The child is gone but a descendant may hold the pipes: its
+            // group was killed before the child was reaped (`exited` does
+            // both); now take whatever the reader still has.
             let grace = GRACE.min(deadline.saturating_duration_since(Instant::now()));
             return match events.recv_timeout(grace) {
                 Ok(Event::Done(result)) => Waited::Answer(result),

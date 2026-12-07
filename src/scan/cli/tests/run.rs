@@ -227,7 +227,8 @@ fn a_two_sheet_job_drops_the_blank_backs_and_publishes_one_pdf() {
         Document::Published {
             path: path.clone(),
             pages: 2,
-            incomplete: false
+            incomplete: false,
+            model_named: false,
         }
     );
     assert_eq!(result.scan, ScanEnd::Complete);
@@ -698,7 +699,8 @@ fn a_jam_mid_job_publishes_an_incomplete_pdf_of_the_sides_so_far() {
         Document::Published {
             path: env.out.join(&name),
             pages: 1,
-            incomplete: true
+            incomplete: true,
+            model_named: false,
         }
     );
     assert!(matches!(result.scan, ScanEnd::Failed(Failure::Device(_))));

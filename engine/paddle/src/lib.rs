@@ -10,6 +10,7 @@ pub mod config;
 pub mod num;
 pub mod preprocess;
 pub mod reference;
+pub mod serve;
 pub mod sys;
 pub mod text;
 pub mod tokenizer;

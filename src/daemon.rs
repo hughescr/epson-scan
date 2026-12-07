@@ -645,6 +645,7 @@ impl<'a> Daemon<'a> {
             path,
             pages,
             incomplete,
+            model_named,
         } = &result.document
         {
             self.parts.notifier.notify(&Notice::Published {
@@ -653,6 +654,7 @@ impl<'a> Daemon<'a> {
                     .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
                 pages: *pages,
                 incomplete: *incomplete,
+                model_named: *model_named,
             });
         }
     }
@@ -752,9 +754,10 @@ impl<'a> Daemon<'a> {
     }
 }
 
-/// One log line for a finished job: counts, kinds and paths, never text.
+/// One log line for a finished job: counts, kinds and paths, never text. A
+/// file name a model wrote is shown as [`log_path`] shows it.
 pub(crate) fn summarise(result: &JobResult) -> String {
-    use crate::scan::outcome::{NoDocument, ScanEnd};
+    use crate::scan::outcome::{NoDocument, ScanEnd, log_path};
     let scan = match &result.scan {
         ScanEnd::Complete => "complete".to_owned(),
         ScanEnd::EmptyFeeder => "the feeder was empty".to_owned(),
@@ -765,9 +768,10 @@ pub(crate) fn summarise(result: &JobResult) -> String {
             path,
             pages,
             incomplete,
+            model_named,
         } => format!(
             "published {} ({pages} pages{})",
-            path.display(),
+            log_path(path, *model_named),
             if *incomplete { ", incomplete" } else { "" }
         ),
         Document::NotPublished(NoDocument::NothingScanned) => "nothing to publish".to_owned(),

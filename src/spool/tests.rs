@@ -490,12 +490,58 @@ fn the_manifest_holds_no_page_content_only_counts_and_kinds() {
                 "failure",
                 "state",
                 "attempts",
+                "base_name",
+                "name_source",
                 "intent",
                 "published",
                 "sides"
             ]
             .contains(&key.as_str()),
             "unexpected key {key}"
+        );
+    }
+}
+
+#[test]
+fn the_recorded_name_round_trips_and_an_older_manifest_without_it_still_reads() {
+    use crate::spool::{NameSource, RecordedName};
+    let scratch = Scratch::new("spool-name");
+    let mut spool = new_spool(&scratch);
+    write_side(&mut spool, Side::A, &jpeg(5), 100);
+    assert_eq!(read_manifest(&scratch).name, None);
+    for source in [NameSource::Explicit, NameSource::Model, NameSource::Default] {
+        let name = RecordedName {
+            base: "2026-12-06 Minutes (2)".to_owned(),
+            source,
+        };
+        spool.set_name(name.clone()).unwrap();
+        assert_eq!(read_manifest(&scratch).name, Some(name));
+    }
+    // A version 2 manifest from before the fields existed: no keys at all.
+    let text = fs::read_to_string(job_dir(&scratch).join(MANIFEST_NAME)).unwrap();
+    let mut doc: Value = serde_json::from_str(&text).unwrap();
+    let object = doc.as_object_mut().unwrap();
+    object.remove("base_name");
+    object.remove("name_source");
+    assert_eq!(Manifest::from_json(&doc.to_string()).unwrap().name, None);
+    // One without the other, an unknown source, or a name that is not a
+    // valid document name is not a manifest.
+    for (base, source) in [
+        (Value::from("Title"), Value::Null),
+        (Value::Null, Value::from("model")),
+        (Value::from("Title"), Value::from("guess")),
+        (Value::from("a/b"), Value::from("model")),
+        (Value::from(".hidden"), Value::from("model")),
+    ] {
+        let mut bad = doc.clone();
+        bad["base_name"] = base;
+        bad["name_source"] = source;
+        assert!(
+            matches!(
+                Manifest::from_json(&bad.to_string()),
+                Err(SpoolError::Manifest(_))
+            ),
+            "{bad}"
         );
     }
 }

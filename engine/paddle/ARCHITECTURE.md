@@ -26,6 +26,13 @@ parity target is mlx-vlm's greedy output.
    libjpeg-turbo: on the two JPEG fixtures 0.23% and 0.18% of RGB samples
    differ, by 1 at most, and 0.23% / 0.18% of the bf16 model inputs differ;
    greedy tokens are identical on both. Binary PPM is accepted for tests.
+   Before any pixel buffer is allocated, the size the header declares (PNG
+   IHDR, JPEG SOF, PPM header; the width and height of an RGB8 crop) must
+   pass `check_source_dims`: no zero side, no side above 40,000 px, at most
+   250,000,000 pixels, all products checked. Otherwise the crop fails alone
+   as `ReadError::Image` (`image is WxH px: a side above 40000 px` /
+   `... more than 250000000 pixels`). zune-jpeg's own 16,384 px side limit
+   is lifted to the format's 65,535 so that this check alone decides.
 2. `smart_resize(h, w)` with factor 28 (patch 14 x merge 2):
    `h' = round(h/28)*28`, `w'` likewise (Python round, half to even); if
    `h'*w' > max_pixels = 1003520` (= 1280*28*28) scale down by
@@ -38,10 +45,20 @@ parity target is mlx-vlm's greedy output.
    `min_pixels` wins. Without overrides the results are unchanged for every
    input that gave a size with no zero side (a unit test sweeps sizes up to
    40000 against the previous rule). `target_size` (used by
-   planning and `preprocess`) rejects with an error, never a panic, an
-   empty image, a target side above 65536 or area above 2^26 pixels, and a
-   pixel buffer whose length is not `3*w*h`; the crop then fails alone as
-   `ReadError::Image`.
+   planning and `preprocess`) rejects with an error, never a panic, a source
+   outside the limits of step 1, an aspect ratio the processor rejects, a
+   target side above 65536 or area above 2^26 pixels, and a pixel buffer
+   whose length is not `3*w*h`; the crop then fails alone as
+   `ReadError::Image`. Aspect rule, as the processor has it
+   (`smart_resize` in the model's `image_processing_paddleocr_vl.py`; mlx-vlm
+   0.8.3 `models/paddleocr_vl/processing_paddleocr_vl.py` is the same): after
+   a side under 28 px is stretched to 28, `max(h, w) / min(h, w) > 200` is
+   refused (`aspect ratio above 200:1`). Within 200:1 and with
+   `max_pixels >= 200*28^2 = 156800` the cap never needs the one-cell floor,
+   so the target never exceeds `max_pixels`; a `pixel_scale` cap may be
+   raised back towards `min_pixels` but never above the model's 1003520.
+   Unit tests sweep sizes around 200:1 against a port of the processor and
+   check every accepted target against `max_pixels`.
 3. Resize with Pillow 13 BICUBIC on 8-bit RGB (`Image.resize`, reducing_gap
    none): separable passes with fixed-point coefficients (PRECISION_BITS 22,
    support 2 x scale), u8 clamp after each pass. Pass order follows Pillow 13:
@@ -263,6 +280,11 @@ Layout:
 - `src/tokenizer.rs`: decode-only (byte fallback, special tokens skipped).
 - `src/bin/paddle-read.rs`: command-line front end of `read_crops` (text and
   per-phase timings; `--truth` scores against `.txt` ground truth).
+- `src/serve.rs`: the server protocol (frames, limits, request validation,
+  reply builders, model hash, GPU-free request loop); `src/bin/paddle-serve.rs`:
+  the long-lived server binary that wires the loop to a loaded `Engine`
+  (section "Server protocol" below). Tests: `tests/serve_protocol.rs`
+  (GPU-free), `tests/serve_gpu.rs` (spawns the binary).
 - `src/bin/bench.rs`: per-phase timings against reference dumps, GEMM and
   GEMV micro-benchmarks; `tests/parity.rs`: parity and API tests.
 
@@ -445,6 +467,117 @@ not faster: 2.08-2.19 s against mlx-vlm 1.96 s and LM Studio 2.17 s,
 because its vision attention is 10% slower on one 4960-patch crop and its
 single-row decode step costs the same as MLX's.
 
+### Server protocol (`src/serve.rs`, `src/bin/paddle-serve.rs`)
+
+`paddle-serve [--model-dir DIR]` (default `default_model_dir()`) loads the
+engine once and then answers batch requests from its parent on stdin/stdout
+until stdin closes. Anything else on the command line prints the usage to
+stderr and exits 2. The parent never links the engine (licence boundary):
+this protocol is the whole contract. Version 1.
+
+- **Frame.** 4 bytes unsigned big-endian `length`, then a UTF-8 JSON object
+  of `length` bytes. A request frame is followed by a payload: the item
+  images back to back in item order, each exactly its item's `len` bytes.
+  Replies have no payload. Every frame written is flushed.
+- **Limits** (constants in `serve`): header 1 MiB (length 0 or above is a
+  framing error), 256 items per request, 64 MiB per item, 1 GiB payload per
+  request. An item buffer is allocated only after its length passed the limits.
+- **Hello** (first frame, once, after the model loaded):
+  `{"type":"hello","protocol":1,"engine":"paddle","model":{"dir":"<canonical dir>","hash":"fnv1a64:<16 hex>"},"limits":{"max_items":256,"max_item_bytes":67108864,"max_request_bytes":1073741824}}`.
+  If the model cannot be loaded the server writes
+  `{"type":"error","id":null,"kind":"load","message":"..."}` instead and exits 1.
+- **Model hash.** FNV-1a 64 (basis `0xcbf29ce484222325`, prime
+  `0x100000001b3`) over every byte of `<dir>/config.json`, then the first
+  `8 + N` bytes of `<dir>/model.safetensors` (N: the little-endian u64 in its
+  first 8 bytes; N > 100 MiB is an error), written `fnv1a64:` + 16 lowercase
+  hex digits. Computed from the files, not the loaded structures, so the
+  parent can compute the same value without loading the model.
+- **Request.** `{"type":"read","id":17,"items":[{"id":0,"len":12345},{"id":1,"len":999}],"options":{"pixel_scale":0.6667}}`.
+  `id`: u64 chosen by the parent. `items`: 1..=256 entries, each `id` a u64
+  unique within the request and each `len` a u64 in 1..=64 MiB. `options` is
+  optional (`null` is not accepted); the only key is `pixel_scale`, a number
+  with 0 < x <= 1, which becomes `ReadOptions::pixel_scale = Some(x)` (absent:
+  `None`); an unknown key is a bad request. Items are PNG or JPEG bytes
+  (`CropImage::Encoded`, `max_tokens: None`).
+- **Per-item image limits.** Checked from each item's header before its
+  pixels are decoded or any buffer is sized from it (section 1.1): no side
+  above 40,000 px, at most 250,000,000 pixels, aspect ratio at most 200:1
+  (after a side under 28 px is stretched to 28, as the PaddleOCR-VL
+  processor does). An item outside them, or one that does not decode, gets
+  an `image` error with the reason in `detail`; the other items of the
+  request are read as usual.
+- **One library call per request.** The handler owns the request: the item
+  bytes move into `CropImage::Encoded` without a copy. The server calls
+  `Engine::read_crops` once with all the items of the request and
+  `ReadOptions { pixel_scale, ..ReadOptions::default() }`, never per item, so
+  the engine batches the whole request.
+- **Engine panic.** `serve::serve` catches a panic of the handler call. It
+  still writes that request's reply, with every item
+  `{"id":..,"error":"engine","detail":"engine panicked"}` and the top-level
+  field `"exiting": true`, reads nothing more and exits with status 3: a
+  panicked engine is not trusted with another request. Replies without a
+  panic carry no `exiting` field.
+- **Reply.** `{"type":"result","id":17,"seconds":1.234,"items":[...]}`: one
+  entry per request item, in request order, each with the request's item `id`
+  and exactly one of `"text"` or `"error"` with `"detail"`: `image` (the
+  decoder's message or the limit refused), `truncated`
+  (`ReadError::Truncated`: no detail, and the partial text is not sent),
+  `engine` (the engine's message, or `engine panicked`). `seconds` is the
+  wall time of the library call. `"exiting": true` only after a panic.
+- **Error reply.** `{"type":"error","id":17,"kind":"...","message":"..."}`,
+  `id` null when unknown. `framing` (length 0 or above the limit; header not
+  UTF-8, not JSON or not an object; `items` missing or not a list of
+  `{id,len}` with u64 values; end of input inside a frame) and `too-large`
+  (more than 256 items, an item above 64 MiB, payload above 1 GiB; the
+  payload is not read) mean the stream is out of step: the server replies and
+  exits 2. `bad-request` (well framed; the payload is read and discarded;
+  `type` not `"read"`, `id` missing or not a u64, no items, duplicate item
+  ids, an item `len` of 0, bad or unknown `options`) is answered and the
+  server continues with the next frame.
+- **Exit status.** 0: end of input exactly at a frame boundary. 1: model load
+  failed (or stdout can no longer be written, the parent being gone). 2:
+  command line, `framing` or `too-large`. 3: the engine panicked (after the
+  `exiting` reply). Malformed input never panics.
+- **stderr.** `paddle-serve: model loaded in 0.12 s`, one line per request
+  (`paddle-serve: request 17: 48 items, 47 ok, 1 failed, 9.81 s`, with
+  `, engine panicked, exiting` appended after a panic) and one per error
+  (`paddle-serve: error framing`). A panic hook prints only
+  `paddle-serve: internal error at FILE:LINE`, never the payload.
+- **Privacy.** No files are created; images exist only in memory, in the
+  frames and the engine. Neither recognised text nor image bytes ever reach
+  stderr or the logs.
+- **What the parent holds the server to** (`scand`'s `src/reader/engine.rs`).
+  It starts the canonical path of the program (a regular executable owned by
+  the user or root, not writable by group or others, in a directory with the
+  same properties) in a new process group with only `HOME`, `TMPDIR` and
+  `USER` in its environment. A frame that repeats a key in one JSON object is
+  a protocol failure. The hello must carry all three `limits` as positive
+  integers and `max_items` at least the reader's batch size; the parent then
+  never sends more items, bigger items or bigger requests than the smaller of
+  the server's limits and its own (an item over the item limit fails alone,
+  as an image error). A reply item must have exactly one of `text` and
+  `error` as a string (`detail` a string if present, `exiting` a boolean if
+  present). The parent holds at most one frame from the server that it has
+  not asked for: a frame that arrives before the request is completely
+  written, or a frame no request asked for, is a protocol failure. One
+  deadline covers both writing the request (non-blocking) and reading the
+  reply; on any failure the parent kills the process group and reaps the
+  leader (never signalling the group after the leader is reaped), and a
+  reply with `"exiting": true` makes it discard the server, as after a
+  crash. All servers are killed and reaped when `scand` ends.
+
+Tests: `tests/serve_protocol.rs` runs the loop with an in-memory reader and
+writer and a fake handler (framing, limits, bad requests followed by a valid
+one, id mapping, one handler call per request with the item bytes moved in,
+a panicking handler: reply with `exiting`, nothing more read, status 3,
+model hash); `tests/serve_gpu.rs` spawns the binary with only `HOME`,
+`TMPDIR` and `USER` in its environment (`env_clear`; Metal needs nothing
+more), sends two batches, the first with an item declaring 50000 x 50000
+and a 214:1 strip that must fail alone as `image` errors, and checks each
+text against the in-process library call for the same crops and options.
+It fails without the model unless `ENGINE_SKIP_GPU_TESTS=1`, which prints
+`SKIPPED:` and passes; `tests/parity.rs` does the same for missing dumps.
+
 ## 7. Generic features dropped
 
 Dropped because the use is fixed (one prompt, greedy, crops in a batch):
@@ -472,7 +605,8 @@ Dropped because the use is fixed (one prompt, greedy, crops in a batch):
 - Shared-prefix KV reuse: not implemented, because only the 5 tokens before
   the image are shared (the instruction `OCR:` follows the image). It would
   save 5 of about 300 prompt tokens per crop.
-- A server, HTTP API, model download, and model-format conversion.
+- HTTP API, model download, and model-format conversion. (A minimal
+  stdin/stdout server exists, `paddle-serve`: see "Server protocol".)
 
 Kept from the generic design: the real `smart_resize` with `min_pixels` and
 `max_pixels`, Pillow-exact resampling, and mlx-vlm's exact rounding points,
@@ -672,7 +806,8 @@ sh $E/ref/render_letter.sh $E/target/release/bench tests/fixtures/layout/letter.
 $S/venv/bin/python $E/ref/dump_reference.py --out $S/letterdump $S/letter/block*.png
 sh $E/ref/render_accuracy.sh $S/acc
 
-# Build, lint, test (tests print SKIP without dumps or model)
+# Build, lint, test (GPU tests fail without dumps or model;
+# ENGINE_SKIP_GPU_TESTS=1 makes them print SKIPPED and pass instead)
 cd $E
 cargo clippy --release --all-targets        # clippy::all = deny in Cargo.toml
 cargo fmt --check

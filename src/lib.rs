@@ -13,7 +13,8 @@
 //! searchable PDF, and the `scand process` command, are in [`pipeline`]. How
 //! output files are staged and published without replacing anything is in
 //! [`publish`]. The step that asks a larger hosted model to settle the words
-//! the readers disputed is in [`tiebreak`]. The one-shot `scand scan` command
+//! the readers disputed is in [`tiebreak`]. The optional model-written document title
+//! (`--name-model`) is in [`namegen`]. The one-shot `scand scan` command
 //! (scan the feeder, spool the sides, drop blank ones, process and publish one
 //! PDF) is in [`scan`]; its job spool is in [`spool`] and its blank-side rule
 //! in [`blank`]. The background service that ties these together, `scand
@@ -37,6 +38,7 @@ pub mod esci2;
 pub mod escl;
 pub mod imageio;
 pub mod layout;
+pub mod namegen;
 pub mod notify;
 pub mod pdf;
 pub mod pipeline;

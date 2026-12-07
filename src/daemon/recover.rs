@@ -29,10 +29,15 @@
 //! * a consistent job with no completed side and no side file at all:
 //!   nothing to lose, the directory is removed;
 //! * otherwise the sides are processed and published exactly like a job's,
-//!   to the job's own recorded output directory and name and under its own
-//!   failure and keep-spool policies; the document is marked incomplete
-//!   when the scan phase did not complete (`scanning`: the program died
-//!   during it; `failed`).
+//!   to the job's own recorded output directory and under its own failure
+//!   and keep-spool policies; the document is marked incomplete when the
+//!   scan phase did not complete (`scanning`: the program died during it;
+//!   `failed`). Its name is the base name the job recorded before staging,
+//!   used exactly; a job that recorded none gets the default
+//!   `Scan YYYY-MM-DD HH.MM.SS` name. Recovery never asks a name model.
+//!
+//! Log lines show a file name that a model wrote (or one whose source the
+//! manifest does not record) as its folder and `<named by model>`.
 
 use std::fs;
 use std::io;
@@ -48,9 +53,9 @@ use crate::scan::acquire::Acquired;
 use crate::scan::job::{Settings, finish};
 use crate::scan::name::NoSuggestion;
 use crate::scan::outcome::{
-    Document, Failure, JobResult, Link, NoDocument, ScanEnd, ScannerStatus,
+    Document, Failure, JobResult, Link, NoDocument, ScanEnd, ScannerStatus, log_path,
 };
-use crate::spool::{Cleanup, JobState, MAX_ATTEMPTS, Origin, Phase, Spool, SpoolError};
+use crate::spool::{Cleanup, JobState, MAX_ATTEMPTS, NameSource, Origin, Phase, Spool, SpoolError};
 
 /// One job that was finished.
 #[derive(Debug)]
@@ -270,6 +275,15 @@ fn check_intent(mut spool: Spool, dir: &Path, log: &dyn Log, report: &mut Report
     let Some(intent) = &manifest.intent else {
         return Some(spool);
     };
+    // The intent's file name may hold a model's title: unless the manifest
+    // says the name was explicit or the default, the log shows the folder
+    // and `<named by model>` (an older manifest without a recorded source
+    // is treated as model-named).
+    let model_named = manifest
+        .name
+        .as_ref()
+        .is_none_or(|name| name.source == NameSource::Model);
+    let shown = log_path(&intent.path, model_named);
     match file_matches(&intent.path, &intent.sha256, intent.bytes) {
         Ok(true) => {
             // Published before the program stopped: record it, make the
@@ -281,19 +295,19 @@ fn check_intent(mut spool: Spool, dir: &Path, log: &dyn Log, report: &mut Report
             {
                 Ok(()) if manifest.info.keep_spool => {
                     log.line(&format!(
-                        "recovery: job {} was already published as {}; its spool is kept",
+                        "recovery: job {} was already published as {shown}; its spool is kept",
                         manifest.job_id,
-                        intent.path.display()
                     ));
                     report.already_published += 1;
                 }
                 Ok(()) => clean_up(spool, dir, log, report),
                 Err(e) => {
+                    // The error may name the intent's path too.
+                    let why = e.replace(&intent.path.display().to_string(), &shown);
                     log.line(&format!(
-                        "recovery: job {} was already published as {}, but cannot be \
-                         recorded ({e}); its spool is kept",
+                        "recovery: job {} was already published as {shown}, but cannot be \
+                         recorded ({why}); its spool is kept",
                         manifest.job_id,
-                        intent.path.display()
                     ));
                     report.already_published += 1;
                 }
@@ -434,12 +448,14 @@ fn recover_one(
             path,
             pages,
             incomplete,
+            model_named,
         } => notifier.notify(&Notice::Recovered {
             name: path
                 .file_name()
                 .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
             pages: *pages,
             incomplete: *incomplete,
+            model_named: *model_named,
         }),
         Document::NotPublished(NoDocument::Failed(_)) => notifier.notify(&Notice::RecoveryFailed),
         Document::NotPublished(_) => {}

@@ -53,6 +53,7 @@ fn published(incomplete: bool) -> Document {
         path: PathBuf::from("/out/x.pdf"),
         pages: 2,
         incomplete,
+        model_named: false,
     }
 }
 

@@ -25,7 +25,27 @@
 //!   in what [`JobResult`] reports about the scanner.
 //! * "**Reader or hosted-model failure.** A failed reader call costs only
 //!   that reading ... A failed filename call falls back to the default name."
-//!   That is the pipeline's and [`choose_name`]'s behaviour, unchanged.
+//!   That is the pipeline's behaviour, and for the filename the rule of
+//!   "Names" below.
+//!
+//! # Names
+//!
+//! The base name is chosen after OCR and correction and recorded in the
+//! manifest with its source (`explicit`, `model`, `default`;
+//! [`Spool::set_name`]) before anything is staged, so before the publish
+//! intent is recorded. In order: the base name the job already recorded (used
+//! exactly; no model is called again, so recovery of a job whose name was
+//! chosen keeps it); `--name` (no model is called); with `--name-model`,
+//! `YYYY-MM-DD <Title>` from the model ([`crate::namegen`]); else the
+//! default `Scan YYYY-MM-DD HH.MM.SS`. The log says `name: model`,
+//! `name: recorded` or `name: default (<category>)`, and nothing else about
+//! it. A title is document text: it is in the file name (and so in the
+//! opt-in notification), in the manifest (base name and publish intent), and
+//! nowhere else. The staging file in the output folder is named after the
+//! job id, not the document. Every message of this job that would show the
+//! title (a path in a progress line, a warning or an error) shows the
+//! directory and `<named by model>` in its place, and the result says
+//! `model_named` so the daemon's log lines do the same.
 //!
 //! # Blank sides
 //!
@@ -62,7 +82,9 @@
 //! # Stopping
 //!
 //! With [`Settings::stop`] set, the flag is checked at each phase boundary
-//! (before the blank check, before the pipeline, before publishing). A stop
+//! (before the blank check, before the pipeline, after the pipeline, and
+//! after naming, before anything is staged), and the pipeline's batch lane
+//! starts no new engine batch once it is set. A stop
 //! there ends processing cleanly: nothing is published, the spool is kept
 //! and the job stays open for the next start ([`NoDocument::Deferred`]).
 
@@ -74,15 +96,20 @@ use std::time::Instant;
 use chrono::{DateTime, FixedOffset};
 
 use super::acquire::Acquired;
-use super::name::{NameSuggester, choose_name, pdf_file_name};
-use super::outcome::{Document, Failure, JobResult, NoDocument, ScanEnd, SpoolFate};
+use super::name::{NameSuggester, choose_name, default_name, pdf_file_name};
+use super::outcome::{
+    Document, Failure, HIDDEN_NAME, JobResult, NoDocument, ScanEnd, SpoolFate, log_path,
+};
 use crate::blank::{self, THUMB_SIDE};
 use crate::imageio::DecodedImage;
+use crate::namegen::NameModel;
 use crate::pipeline::PreparedPage;
 use crate::pipeline::cli::{PageSettings, Recognize, prepare_pages, write_document};
 use crate::publish::{PublishError, Staging};
 use crate::reader::Reader;
-use crate::spool::{Cleanup, JobState, PublishIntent, SideRecord, Spool, check_side_file};
+use crate::spool::{
+    Cleanup, JobState, NameSource, PublishIntent, RecordedName, SideRecord, Spool, check_side_file,
+};
 use crate::tiebreak::Context;
 
 /// How many blank candidates are confirmed in one call to Vision: bounds the
@@ -127,6 +154,9 @@ pub struct Settings<'a> {
     pub tiebreak_context: Context,
     pub strict: bool,
     pub show_text: bool,
+    /// The model that writes the document's title (`--name-model`), if any.
+    /// Never asked when `name` is set or the job already recorded a name.
+    pub name_model: Option<&'a NameModel>,
     /// The daemon's stop flag, checked at phase boundaries.
     pub stop: Option<&'a AtomicBool>,
 }
@@ -156,6 +186,7 @@ pub fn finish(
         warnings: Vec::new(),
         attempt_open: false,
         cleanup_ok: false,
+        hidden: None,
     };
     for warning in warnings {
         job.warn(warning);
@@ -220,9 +251,38 @@ struct Job<'a, 'e> {
     attempt_open: bool,
     /// The publication is durable and recorded: the spool may go.
     cleanup_ok: bool,
+    /// The base name of a document named by the model (document text): kept
+    /// out of everything this job prints or returns as a message. See
+    /// [`Job::scrub`].
+    hidden: Option<String>,
 }
 
 impl Job<'_, '_> {
+    /// `text` with a model-written document name replaced by
+    /// [`HIDDEN_NAME`]: the title is document text, and a path in a log line,
+    /// a warning or an error would carry it.
+    fn scrub(&self, text: &str) -> String {
+        match &self.hidden {
+            Some(name) => text.replace(name.as_str(), HIDDEN_NAME),
+            None => text.to_owned(),
+        }
+    }
+
+    /// The path as a message may show it: a path whose file name holds a
+    /// model-written name is its directory and [`HIDDEN_NAME`]
+    /// ([`log_path`]).
+    fn shown(&self, path: &Path) -> String {
+        let named = self.hidden.as_deref().is_some_and(|name| {
+            path.file_name()
+                .is_some_and(|file| file.to_string_lossy().contains(name))
+        });
+        if named {
+            log_path(path, true)
+        } else {
+            self.scrub(&path.display().to_string())
+        }
+    }
+
     /// Whether a stop was asked for (checked at phase boundaries).
     fn stopping(&self) -> bool {
         self.settings.stop.is_some_and(|s| s.load(Ordering::SeqCst))
@@ -396,7 +456,7 @@ impl Job<'_, '_> {
         let (sha256, bytes) = staged.digest().map_err(|e| {
             format!(
                 "{}: cannot read the staged document back: {e}",
-                dest.display()
+                self.shown(dest)
             )
         })?;
         let spool = &mut self.spool;
@@ -415,11 +475,74 @@ impl Job<'_, '_> {
                 self.warn(format!(
                     "{}: its folder could not be flushed to disk ({source}); the spool is kept \
                      and the next start finishes it without publishing again",
-                    path.display()
+                    self.shown(&path)
                 ));
                 Ok((path, false))
             }
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(self.scrub(&e.to_string())),
+        }
+    }
+
+    /// The document's base name (no extension, no incomplete suffix) and
+    /// where it came from. In order:
+    ///
+    /// 1. the base name the job recorded in its manifest
+    ///    ([`Spool::set_name`], written before anything was staged), used
+    ///    exactly: no model is called again;
+    /// 2. `--name`, if given: no model is called;
+    /// 3. with a name model, `YYYY-MM-DD <Title>`; the log line says only
+    ///    `name: model`, or `name: default (<category>)` when the model gave
+    ///    nothing usable (the category never holds text);
+    /// 4. the suggester, if it has one, else the default name.
+    ///
+    /// A name a model wrote (now or in the run that recorded it) is kept out
+    /// of every message this job prints (see [`Job::scrub`]).
+    fn document_name(
+        &mut self,
+        pages: &[PreparedPage],
+        suggester: &dyn NameSuggester,
+        started: DateTime<FixedOffset>,
+    ) -> RecordedName {
+        let settings = self.settings;
+        if let Some(recorded) = self.spool.manifest().name.clone() {
+            self.say("name: recorded");
+            if recorded.source == NameSource::Model {
+                self.hidden = Some(recorded.base.clone());
+            }
+            return recorded;
+        }
+        if let Some(explicit) = settings.name {
+            return RecordedName {
+                base: explicit.to_owned(),
+                source: NameSource::Explicit,
+            };
+        }
+        if let Some(model) = settings.name_model {
+            match model.suggest(&first_page_text(pages), started) {
+                Ok(name) => {
+                    self.say("name: model");
+                    self.hidden = Some(name.clone());
+                    return RecordedName {
+                        base: name,
+                        source: NameSource::Model,
+                    };
+                }
+                Err(why) => self.say(&format!("name: default ({why})")),
+            }
+        }
+        let base = choose_name(None, suggester, &|| first_page_text(pages), started);
+        if base == default_name(started) {
+            return RecordedName {
+                base,
+                source: NameSource::Default,
+            };
+        }
+        // A suggester names from the page's text: document text, like a
+        // model's title.
+        self.hidden = Some(base.clone());
+        RecordedName {
+            base,
+            source: NameSource::Model,
         }
     }
 
@@ -453,6 +576,7 @@ impl Job<'_, '_> {
                 dpi: settings.dpi,
                 keep_readings: false,
                 show_text: settings.show_text,
+                stop: settings.stop,
             },
             self.err,
         )?;
@@ -469,28 +593,46 @@ impl Job<'_, '_> {
             return Ok(NoDocument::Deferred.into());
         }
 
-        let name = choose_name(
-            settings.name,
-            suggester,
-            &|| first_page_text(&pages),
-            started,
-        );
+        // The name is chosen after OCR and correction, and recorded in the
+        // manifest before anything is staged or the publish intent is
+        // recorded: a recovered job publishes under exactly this name.
+        let recorded = self.document_name(&pages, suggester, started);
+        let name = recorded.base.clone();
+        if self.spool.manifest().name.as_ref() != Some(&recorded) {
+            self.spool
+                .set_name(recorded)
+                .map_err(|e| format!("the manifest cannot record the name: {e}"))?;
+        }
+        // Naming can take a while (a model call): a stop that arrived during
+        // it is honoured before anything is staged.
+        if self.stopping() {
+            self.say("stopping: processing is left for the next start");
+            return Ok(NoDocument::Deferred.into());
+        }
         let dest = settings.out_dir.join(pdf_file_name(&name, incomplete));
-        let mut staged = Staging::create_beside(&dest)
-            .map_err(|e| format!("{}: cannot write there: {e}", dest.display()))?;
+        // The staging file is named after the job, never after the document:
+        // a title must not reach the output folder before it is published.
+        let neutral = settings.out_dir.join(pdf_file_name(&self.job_id(), false));
+        let mut staged = Staging::create_beside(&neutral)
+            .map_err(|e| format!("{}: cannot write there: {e}", self.shown(&dest)))?;
+        // A message about the document names it by the label, not the path.
+        let label = settings
+            .out_dir
+            .join(pdf_file_name(&self.scrub(&name), incomplete));
         write_document(
             &mut staged,
             &images,
             &pages,
             settings.dpi,
             settings.strict,
-            &dest,
+            &label,
             self.err,
-        )?;
+        )
+        .map_err(|why| self.scrub(&why))?;
         let (path, durable) = self.make_visible(staged, &dest)?;
         self.say(&format!(
             "published {}: {} {}{} in {:.1} s",
-            path.display(),
+            self.shown(&path),
             pages.len(),
             plural(pages.len(), "page", "pages"),
             if incomplete {
@@ -515,6 +657,7 @@ impl Job<'_, '_> {
             path,
             pages: pages.len(),
             incomplete,
+            model_named: self.hidden.is_some(),
         })
     }
 

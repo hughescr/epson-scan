@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use super::{Args, DEFAULT_DPI, DEFAULT_PORT, parse_args};
+use crate::namegen::{NameContext, NameModel};
 use crate::pipeline::DEFAULT_WORKERS;
 use crate::scan::job::{BlankCheck, OnFailure};
 use crate::tiebreak::Context;
@@ -139,14 +140,43 @@ fn the_dpi_is_one_the_feeder_lists() {
             ok.parse::<u32>().unwrap()
         );
     }
-    for bad in [
-        "0", "50", "150", "301", "1200", "-300", "300.5", "x", "", "1e2",
-    ] {
+    for bad in ["0", "50", "150", "301", "1200", "-300", "300.5", "x", "1e2"] {
         let message = error(&["h", "--dpi", bad]);
         assert!(message.contains("--dpi"), "{bad}: {message}");
         assert!(message.contains("200, 300, 600"), "{bad}: {message}");
     }
     assert!(error(&["h", "--dpi"]).contains("--dpi"));
+    // An empty value is refused before it is parsed.
+    let empty = error(&["h", "--dpi", ""]);
+    assert!(
+        empty.contains("--dpi") && empty.contains("empty"),
+        "{empty}"
+    );
+}
+
+#[test]
+fn a_value_option_refuses_an_empty_value_or_the_next_option() {
+    for option in [
+        "--port",
+        "--dpi",
+        "--out-dir",
+        "--spool-dir",
+        "--name",
+        "--record",
+        "--on-failure",
+        "--blank-threshold",
+        "--engine-dir",
+        "--name-model",
+        "--reader",
+    ] {
+        let empty = error(&["h", option, ""]);
+        assert!(empty.contains(option), "{option}: {empty}");
+        assert!(empty.contains("empty"), "{option}: {empty}");
+        // The value was left out, so the next option would be taken as it.
+        let swallowed = error(&["h", option, "--keep-spool"]);
+        assert!(swallowed.contains(option), "{option}: {swallowed}");
+        assert!(swallowed.contains("--keep-spool"), "{option}: {swallowed}");
+    }
 }
 
 #[test]
@@ -244,4 +274,100 @@ fn unknown_options_and_missing_values_are_refused() {
 fn a_repeated_single_value_option_is_refused() {
     assert!(error(&["h", "--record", "a", "--record", "b"]).contains("--record"));
     assert!(error(&["h", "--out-dir", "a", "--out-dir", "b"]).contains("--out-dir"));
+    assert!(
+        error(&[
+            "h",
+            "--name-model",
+            "claude:haiku",
+            "--name-model",
+            "claude:haiku"
+        ])
+        .contains("--name-model")
+    );
+    assert!(
+        error(&["h", "--name-context", "none", "--name-context", "none"])
+            .contains("--name-context")
+    );
+    assert!(error(&["h", "--name-timeout", "9", "--name-timeout", "9"]).contains("--name-timeout"));
+}
+
+#[test]
+fn the_name_model_is_off_by_default() {
+    let a = parse(&["h"]).unwrap();
+    assert!(a.name_model.is_none());
+    assert_eq!(a.name_context, NameContext::FirstPage);
+    assert_eq!(a.name_timeout, Duration::from_secs(30));
+}
+
+#[test]
+fn the_name_options_parse() {
+    let a = parse(&[
+        "h",
+        "--name-model",
+        "claude:haiku",
+        "--name-timeout",
+        "60",
+        "--name",
+        "Mine",
+    ])
+    .unwrap();
+    assert_eq!(
+        a.name_model.as_ref().map(NameModel::label),
+        Some("claude:haiku")
+    );
+    assert_eq!(a.name_context, NameContext::FirstPage);
+    assert_eq!(a.name_timeout, Duration::from_secs(60));
+    // An explicit name wins at run time; both may be given.
+    assert_eq!(a.name.as_deref(), Some("Mine"));
+    let a = parse(&["h", "--name-model", "lmstudio:some-model"]).unwrap();
+    assert_eq!(
+        a.name_model.as_ref().map(NameModel::label),
+        Some("lmstudio:some-model")
+    );
+}
+
+#[test]
+fn name_context_none_turns_the_model_off() {
+    let a = parse(&[
+        "h",
+        "--name-model",
+        "claude:haiku",
+        "--name-context",
+        "none",
+    ])
+    .unwrap();
+    assert!(a.name_model.is_none());
+    assert_eq!(a.name_context, NameContext::None);
+    // The spec is still checked.
+    assert!(
+        error(&["h", "--name-model", "bogus:x", "--name-context", "none"]).contains("--name-model")
+    );
+}
+
+#[test]
+fn the_name_options_are_checked() {
+    assert!(error(&["h", "--name-context", "all"]).contains("--name-context"));
+    for bad in ["4", "301", "x", "-3"] {
+        assert!(
+            error(&["h", "--name-timeout", bad]).contains("--name-timeout"),
+            "{bad}"
+        );
+    }
+    assert!(error(&["h", "--name-model", "bogus:x"]).contains("--name-model"));
+    assert!(error(&["h", "--name-model", "claude:"]).contains("--name-model"));
+    assert!(error(&["h", "--name-model"]).contains("--name-model"));
+}
+
+#[test]
+fn the_name_model_obeys_the_remote_reader_rule() {
+    let remote = "openai:http://example.com:1234/v1#some-model";
+    assert!(error(&["h", "--name-model", remote]).contains("--allow-remote-readers"));
+    let a = parse(&["h", "--name-model", remote, "--allow-remote-readers"]).unwrap();
+    assert!(a.name_model.is_some());
+    assert!(
+        parse(&["h", "--name-model", "openai:http://127.0.0.1:8080/v1#m"])
+            .unwrap()
+            .name_model
+            .is_some()
+    );
 }

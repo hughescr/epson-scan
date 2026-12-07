@@ -8,7 +8,7 @@
 
 use std::fmt;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::esci2::session::SessionError;
 use crate::esci2::token::DeviceError;
@@ -231,8 +231,29 @@ pub enum Document {
         pages: usize,
         /// Built from the sides scanned before the scan failed.
         incomplete: bool,
+        /// The file name holds a title a model wrote (document text): every
+        /// log line shows [`log_path`] instead of the path.
+        model_named: bool,
     },
     NotPublished(NoDocument),
+}
+
+/// What a log line shows in place of a model-written file name.
+pub const HIDDEN_NAME: &str = "<named by model>";
+
+/// `path` as a log line may show it: as it is, or, when its file name was
+/// written by a model (`model_named`), its directory and [`HIDDEN_NAME`].
+#[must_use]
+pub fn log_path(path: &Path, model_named: bool) -> String {
+    if !model_named {
+        return path.display().to_string();
+    }
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => {
+            format!("{}/{HIDDEN_NAME}", dir.display())
+        }
+        _ => HIDDEN_NAME.to_owned(),
+    }
 }
 
 /// What became of the spool.

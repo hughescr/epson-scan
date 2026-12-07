@@ -190,6 +190,7 @@ fn settings(out: &Path, spool: &Path) -> JobSettings {
         readers: vec![Box::new(Fake("fake-a")), Box::new(Fake("fake-b"))],
         tiebreaks: Vec::new(),
         tiebreak_context: Context::Document,
+        name_model: None,
         limits: roomy(),
     }
 }
@@ -247,7 +248,8 @@ fn recovery_publishes_a_scanned_job_with_real_vision_and_removes_its_spool() {
         Document::Published {
             path: expected.clone(),
             pages: 1,
-            incomplete: false
+            incomplete: false,
+            model_named: false,
         },
         "the blank back is dropped: {log:?}"
     );
@@ -260,7 +262,8 @@ fn recovery_publishes_a_scanned_job_with_real_vision_and_removes_its_spool() {
         [Notice::Recovered {
             name: "Scan 2026-12-06 14.30.12.pdf".to_owned(),
             pages: 1,
-            incomplete: false
+            incomplete: false,
+            model_named: false,
         }]
     );
     // Counts and paths only: no line carries page text.
@@ -289,7 +292,8 @@ fn recovery_marks_a_job_cut_off_in_its_scan_as_incomplete() {
         Document::Published {
             path: expected.clone(),
             pages: 1,
-            incomplete: true
+            incomplete: true,
+            model_named: false,
         },
         "{log:?}"
     );

@@ -24,7 +24,7 @@
 //! so a crop's tokens do not depend on which batch it lands in.
 
 use crate::Engine;
-use crate::preprocess::{Patches, Rgb, decode_image, image_dims, preprocess, target_size};
+use crate::preprocess::{Patches, Rgb, check_source_dims, decode_image, image_dims, preprocess, target_size};
 use crate::sys::Queue;
 use crate::text::{DecodeOpts, MAX_NEW, SeqSpec};
 use crate::vision::{EngineError, Vision};
@@ -157,7 +157,8 @@ fn crop_rgb(c: &Crop) -> Result<Rgb, ReadError> {
     match &c.image {
         CropImage::Encoded(b) => decode_image(b).map_err(ReadError::Image),
         CropImage::Rgb8 { width, height, data } => {
-            if *width == 0 || *height == 0 || data.len() != width * height * 3 {
+            check_source_dims(*width, *height).map_err(ReadError::Image)?;
+            if width.checked_mul(*height).and_then(|n| n.checked_mul(3)) != Some(data.len()) {
                 return Err(ReadError::Image(format!("RGB8 buffer of {} bytes for {width}x{height}", data.len())));
             }
             Ok(Rgb { width: *width, height: *height, data: data.clone() })
@@ -165,14 +166,14 @@ fn crop_rgb(c: &Crop) -> Result<Rgb, ReadError> {
     }
 }
 
+/// The crop's size, from the header for encoded bytes; an error for a size
+/// outside `check_source_dims` (nothing is decoded or allocated for it).
 fn crop_dims(c: &Crop) -> Result<(usize, usize), ReadError> {
     let (w, h) = match &c.image {
         CropImage::Encoded(b) => image_dims(b).map_err(ReadError::Image)?,
         CropImage::Rgb8 { width, height, .. } => (*width, *height),
     };
-    if w == 0 || h == 0 {
-        return Err(ReadError::Image("empty image".into()));
-    }
+    check_source_dims(w, h).map_err(ReadError::Image)?;
     Ok((w, h))
 }
 

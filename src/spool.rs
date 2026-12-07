@@ -22,12 +22,16 @@
 //!   or `manual`), where its document goes and under which name, its failure
 //!   policy and keep-spool flag, the job's phase and failure kind, its state
 //!   (`open`, or the terminal `held`, `all-blank`, `published`), how many
-//!   processing attempts have not ended, the publish intent (the name about
-//!   to be taken and the PDF's SHA-256 and length), the published path, and
-//!   per side its index, sheet, face (`front` or `back`), byte length,
-//!   `complete` and `blank`. It holds counts and kinds only, never text from
-//!   a page. A side's file name is never stored: it is derived from its
-//!   index.
+//!   processing attempts have not ended, the chosen base name and its source
+//!   (`base_name`, `name_source`: `explicit`, `model` or `default`; recorded
+//!   before anything is staged, optional so that a version 2 manifest written
+//!   before these fields existed still reads), the publish intent (the name
+//!   about to be taken and the PDF's SHA-256 and length), the published path,
+//!   and per side its index, sheet, face (`front` or `back`), byte length,
+//!   `complete` and `blank`. Apart from a base name and paths that a model
+//!   wrote from the first page (`name_source` `model`), it holds counts and
+//!   kinds only, never text from a page. A side's file name is never stored:
+//!   it is derived from its index.
 //!
 //! All files are created exclusively with mode 0600, and every rename or
 //! create that matters is followed by an `fsync` of the directory, in commit
@@ -187,6 +191,47 @@ pub struct PublishIntent {
     pub path: PathBuf,
     pub sha256: Sha256,
     pub bytes: u64,
+}
+
+/// Where a document's base name came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameSource {
+    /// `--name` (or the job's recorded `name`).
+    Explicit,
+    /// A model's title (`--name-model`): document text, never logged.
+    Model,
+    /// `Scan YYYY-MM-DD HH.MM.SS`.
+    Default,
+}
+
+impl NameSource {
+    /// The manifest's word for it.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Explicit => "explicit",
+            Self::Model => "model",
+            Self::Default => "default",
+        }
+    }
+
+    fn from_name(name: &str) -> Result<Self, SpoolError> {
+        match name {
+            "explicit" => Ok(Self::Explicit),
+            "model" => Ok(Self::Model),
+            "default" => Ok(Self::Default),
+            _ => Err(bad("name_source")),
+        }
+    }
+}
+
+/// The document's base name (no extension, no incomplete suffix, no
+/// number), recorded before anything is staged so that a recovered job
+/// publishes under exactly this name and never asks a model again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedName {
+    pub base: String,
+    pub source: NameSource,
 }
 
 /// Bounds on one job. See the module documentation.
@@ -386,6 +431,10 @@ pub struct Manifest {
     pub state: JobState,
     /// Processing attempts begun and not (yet) ended.
     pub attempts: u32,
+    /// The chosen base name and where it came from, once it is chosen
+    /// (`base_name` and `name_source`; optional, so a version 2 manifest
+    /// written before they existed still reads, as `None`).
+    pub name: Option<RecordedName>,
     pub intent: Option<PublishIntent>,
     /// The published document's path, once there is one.
     pub published: Option<String>,
@@ -461,6 +510,8 @@ impl Manifest {
             "failure": self.failure,
             "state": self.state.name(),
             "attempts": self.attempts,
+            "base_name": self.name.as_ref().map(|n| n.base.as_str()),
+            "name_source": self.name.as_ref().map(|n| n.source.name()),
             "intent": self.intent.as_ref().map(|i| json!({
                 "path": i.path.to_string_lossy(),
                 "sha256": hex(&i.sha256),
@@ -517,6 +568,7 @@ impl Manifest {
         {
             return Err(bad("name is not a valid document name"));
         }
+        let recorded = recorded_name_from_json(&doc)?;
         let intent = match doc.get("intent") {
             None | Some(Value::Null) => None,
             Some(i) => {
@@ -576,10 +628,32 @@ impl Manifest {
             failure: optional_string(&doc, "failure")?,
             state: JobState::from_name(&string(&doc, "state")?)?,
             attempts: number(&doc, "attempts")?,
+            name: recorded,
             intent,
             published: optional_string(&doc, "published")?,
             sides,
         })
+    }
+}
+
+/// The manifest's `base_name` and `name_source`: both or neither, the name a
+/// valid document name.
+fn recorded_name_from_json(doc: &Value) -> Result<Option<RecordedName>, SpoolError> {
+    match (
+        optional_string(doc, "base_name")?,
+        optional_string(doc, "name_source")?,
+    ) {
+        (None, None) => Ok(None),
+        (Some(base), Some(source)) => {
+            if crate::scan::name::validate_name(&base).as_deref() != Ok(base.as_str()) {
+                return Err(bad("base_name is not a valid document name"));
+            }
+            Ok(Some(RecordedName {
+                base,
+                source: NameSource::from_name(&source)?,
+            }))
+        }
+        _ => Err(bad("base_name and name_source come together")),
     }
 }
 
@@ -977,6 +1051,7 @@ impl Spool {
                 failure: None,
                 state: JobState::Open,
                 attempts: 0,
+                name: None,
                 intent: None,
                 published: None,
                 sides: Vec::new(),
@@ -1229,6 +1304,20 @@ impl Spool {
     pub fn set_state(&mut self, state: JobState) -> Result<(), SpoolError> {
         self.manifest.state = state;
         self.write_manifest()
+    }
+
+    /// Record the document's chosen base name and its source and write the
+    /// manifest (before anything is staged).
+    ///
+    /// # Errors
+    /// The manifest write's error (then nothing must be staged).
+    pub fn set_name(&mut self, name: RecordedName) -> Result<(), SpoolError> {
+        let before = self.manifest.name.replace(name);
+        if let Err(e) = self.write_manifest() {
+            self.manifest.name = before;
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Record the publish intent and write the manifest.

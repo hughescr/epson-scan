@@ -12,6 +12,13 @@ path = "src/lib.rs"
 name = "scand"
 path = "src/main.rs"
 
+# The engine reader tests run this binary as a fake engine server too (when
+# it is started as `paddle-serve` or `ovis-serve`), so it has its own `main`
+# and prints nothing of a test harness on a server's stdout.
+[[test]]
+name = "engine_reader"
+harness = false
+
 [dependencies]
 pdf-writer = "0.15"
 # Apple Vision text recognition (src/vision.rs) and the block crops of the
@@ -37,10 +44,16 @@ base64 = "0.23"
 ureq = { version = "3", default-features = false }
 # Safe bindings to two POSIX calls that std lacks, so the crate stays free of
 # `unsafe`: signalling a whole process group (the Claude reader kills the CLI
-# and every descendant on a deadline) and a rename that refuses to replace an
+# and every descendant on a deadline, the engine readers their servers) and a
+# rename that refuses to replace an
 # existing file (`renameat_with` with `NOREPLACE`, macOS `RENAME_EXCL`; the
-# publish step never overwrites). Only the `fs` and `process` modules.
-rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process"] }
+# publish step never overwrites), the engine servers' process groups
+# (`waitid` with `WNOWAIT`, so a group is never signalled after its leader
+# is reaped), and `poll` on an engine server's stdin, which is written
+# without blocking so that a batch's one deadline also covers the write.
+# Only the `fs`, `process` and `event` modules (feature flags of the same
+# crate; no further dependency).
+rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process", "event"] }
 # Local wall-clock time for the default document name and the job id
 # (`scand scan`): the system's time zone, which rustix and std cannot give
 # without `unsafe`. Only the clock and formatting; no serde, no wasm shims.

@@ -19,6 +19,9 @@
 //! | `settle_seconds` | wait after paper is seen, before scanning | 5 |
 //! | `notify` | macOS notifications | false |
 //! | `workers`, `reader_timeout_seconds`, `allow_remote_readers` | as the flags | 8, 120, false |
+//! | `name_model` | `--name-model`: a reader spec for the model that writes document titles (see [`crate::namegen`]) | none (off) |
+//! | `name_context` | `first-page` or `none` (`none` turns it off) | `first-page` |
+//! | `name_timeout_seconds` | the deadline of the one title request, 5 to 300 | 30 |
 //! | `blank_check`, `blank_threshold`, `on_failure`, `keep_spool`, `strict` | as the flags | `ocr`, 0.0001, `publish-partial`, false, false |
 //! | `scanner_address` | bypass Bonjour: the scanner's numeric IP address | none |
 //! | `escl_port` | the eSCL status port with `scanner_address` | 443 |
@@ -32,6 +35,9 @@
 //! | `max_sides` | the most sides in one job (at most 9999) | 400 |
 //! | `scan_deadline_seconds` | the longest one acquisition may take | 1800 |
 //! | `min_free_mib` | the least free space on the spool's disk, checked before and during a scan | 1024 |
+//! | `engine_dir` | `--engine-dir`: the directory of `paddle-serve` and `ovis-serve` for `engine:` readers (absolute) | beside `scand` |
+//! | `paddle_max_dpi` | `--paddle-max-dpi`: `engine:paddle` reads crops scaled down to at most this resolution, 50 to 2400 | 200 |
+//! | `ovis_max_pixels` | `--ovis-max-pixels`: `engine:ovis` reads pages scaled down to at most this many pixels, 200704 to 16777216 | 4194304 |
 //!
 //! # Trust
 //!
@@ -54,12 +60,17 @@ use crate::daemon::Timing;
 use crate::daemon::jobs::JobSettings;
 use crate::discover::{DEFAULT_ESCI2_PORT, DEFAULT_ESCL_PORT};
 use crate::escl::pin::{Fingerprint, parse_fingerprint, to_hex};
+use crate::namegen::{self, NameContext, NameModel};
 use crate::pipeline::DEFAULT_WORKERS;
 use crate::pipeline::cli::{MAX_WORKERS, parse_tiebreaks};
 use crate::publish::{check_private_dir, current_uid, read_regular_nofollow};
+use crate::reader::engine::{
+    DEFAULT_OVIS_MAX_PIXELS, DEFAULT_PADDLE_MAX_DPI, EngineOptions, MAX_OVIS_MAX_PIXELS,
+    MAX_PADDLE_MAX_DPI, MIN_OVIS_MAX_PIXELS, MIN_PADDLE_MAX_DPI,
+};
 use crate::reader::{
     DEFAULT_TIMEOUT, MAX_TIMEOUT_SECS, MIN_TIMEOUT_SECS, Reader, ReaderSpec, SpecOptions, distinct,
-    parse_spec,
+    parse_spec_with_engines,
 };
 use crate::scan::acquire::ADF_DPIS;
 use crate::scan::cli::DEFAULT_DPI;
@@ -151,6 +162,9 @@ pub struct Raw {
     pub workers: Option<usize>,
     pub reader_timeout_seconds: Option<u64>,
     pub allow_remote_readers: Option<bool>,
+    pub name_model: Option<String>,
+    pub name_context: Option<String>,
+    pub name_timeout_seconds: Option<u64>,
     pub blank_check: Option<String>,
     pub blank_threshold: Option<f64>,
     pub on_failure: Option<String>,
@@ -168,10 +182,13 @@ pub struct Raw {
     pub max_sides: Option<u64>,
     pub scan_deadline_seconds: Option<u64>,
     pub min_free_mib: Option<u64>,
+    pub engine_dir: Option<PathBuf>,
+    pub paddle_max_dpi: Option<u64>,
+    pub ovis_max_pixels: Option<u64>,
 }
 
 /// Every key the file knows, in the order the printed form lists them.
-const KNOWN_KEYS: [&str; 28] = [
+const KNOWN_KEYS: [&str; 34] = [
     "readers",
     "tiebreaks",
     "tiebreak_context",
@@ -183,6 +200,9 @@ const KNOWN_KEYS: [&str; 28] = [
     "workers",
     "reader_timeout_seconds",
     "allow_remote_readers",
+    "name_model",
+    "name_context",
+    "name_timeout_seconds",
     "blank_check",
     "blank_threshold",
     "on_failure",
@@ -200,6 +220,9 @@ const KNOWN_KEYS: [&str; 28] = [
     "max_sides",
     "scan_deadline_seconds",
     "min_free_mib",
+    "engine_dir",
+    "paddle_max_dpi",
+    "ovis_max_pixels",
 ];
 
 fn bad(key: &str, why: impl Into<String>) -> ConfigError {
@@ -284,13 +307,17 @@ impl Raw {
                 }
                 "reader_timeout_seconds" => raw.reader_timeout_seconds = Some(as_uint(key, v)?),
                 "allow_remote_readers" => raw.allow_remote_readers = Some(as_bool(key, v)?),
+                "name_context" => raw.name_context = Some(as_string(key, v)?),
+                "name_timeout_seconds" => raw.name_timeout_seconds = Some(as_uint(key, v)?),
                 "blank_check" => raw.blank_check = Some(as_string(key, v)?),
                 "blank_threshold" => raw.blank_threshold = Some(as_number(key, v)?),
                 "on_failure" => raw.on_failure = Some(as_string(key, v)?),
                 "keep_spool" => raw.keep_spool = Some(as_bool(key, v)?),
                 "strict" => raw.strict = Some(as_bool(key, v)?),
                 // The printed form writes "not set" as null.
-                "scanner_address" | "scanner_fingerprint" if v.is_null() => {}
+                "scanner_address" | "scanner_fingerprint" | "name_model" | "engine_dir"
+                    if v.is_null() => {}
+                "name_model" => raw.name_model = Some(as_string(key, v)?),
                 "scanner_address" => raw.scanner_address = Some(as_string(key, v)?),
                 "scanner_fingerprint" => raw.scanner_fingerprint = Some(as_string(key, v)?),
                 "escl_port" => raw.escl_port = Some(as_port(key, v)?),
@@ -303,6 +330,9 @@ impl Raw {
                 "max_sides" => raw.max_sides = Some(as_uint(key, v)?),
                 "scan_deadline_seconds" => raw.scan_deadline_seconds = Some(as_uint(key, v)?),
                 "min_free_mib" => raw.min_free_mib = Some(as_uint(key, v)?),
+                "engine_dir" => raw.engine_dir = Some(PathBuf::from(as_string(key, v)?)),
+                "paddle_max_dpi" => raw.paddle_max_dpi = Some(as_uint(key, v)?),
+                "ovis_max_pixels" => raw.ovis_max_pixels = Some(as_uint(key, v)?),
                 _ => return Err(ConfigError::UnknownKey(key.to_owned())),
             }
         }
@@ -324,6 +354,9 @@ impl Raw {
             workers: over.workers.or(self.workers),
             reader_timeout_seconds: over.reader_timeout_seconds.or(self.reader_timeout_seconds),
             allow_remote_readers: over.allow_remote_readers.or(self.allow_remote_readers),
+            name_model: over.name_model.or(self.name_model),
+            name_context: over.name_context.or(self.name_context),
+            name_timeout_seconds: over.name_timeout_seconds.or(self.name_timeout_seconds),
             blank_check: over.blank_check.or(self.blank_check),
             blank_threshold: over.blank_threshold.or(self.blank_threshold),
             on_failure: over.on_failure.or(self.on_failure),
@@ -341,6 +374,9 @@ impl Raw {
             max_sides: over.max_sides.or(self.max_sides),
             scan_deadline_seconds: over.scan_deadline_seconds.or(self.scan_deadline_seconds),
             min_free_mib: over.min_free_mib.or(self.min_free_mib),
+            engine_dir: over.engine_dir.or(self.engine_dir),
+            paddle_max_dpi: over.paddle_max_dpi.or(self.paddle_max_dpi),
+            ovis_max_pixels: over.ovis_max_pixels.or(self.ovis_max_pixels),
         }
     }
 }
@@ -385,8 +421,11 @@ pub fn parse_flags(args: &[OsString]) -> Result<DaemonArgs, ConfigError> {
         }
         // The text after an option.
         let mut value = || -> Result<String, ConfigError> {
-            rest.next()
-                .ok_or_else(|| flag(format!("{option} needs a value")))?
+            let value = rest
+                .next()
+                .ok_or_else(|| flag(format!("{option} needs a value")))?;
+            crate::pipeline::cli::check_value(option, value).map_err(flag)?;
+            value
                 .to_str()
                 .map(str::to_owned)
                 .ok_or_else(|| flag(format!("{option}: the value is not valid UTF-8")))
@@ -451,11 +490,17 @@ pub fn parse_flags(args: &[OsString]) -> Result<DaemonArgs, ConfigError> {
             }
             "--reader-timeout" => once(&mut f.reader_timeout_seconds, option, whole(&value()?)?)?,
             "--allow-remote-readers" => f.allow_remote_readers = Some(true),
+            "--name-model" => once(&mut f.name_model, option, value()?)?,
+            "--name-context" => once(&mut f.name_context, option, value()?)?,
+            "--name-timeout" => once(&mut f.name_timeout_seconds, option, whole(&value()?)?)?,
             "--keep-spool" => f.keep_spool = Some(true),
             "--on-failure" => once(&mut f.on_failure, option, value()?)?,
             "--blank-check" => once(&mut f.blank_check, option, value()?)?,
             "--blank-threshold" => once(&mut f.blank_threshold, option, number(&value()?)?)?,
             "--strict" => f.strict = Some(true),
+            "--engine-dir" => once(&mut f.engine_dir, option, PathBuf::from(value()?))?,
+            "--paddle-max-dpi" => once(&mut f.paddle_max_dpi, option, whole(&value()?)?)?,
+            "--ovis-max-pixels" => once(&mut f.ovis_max_pixels, option, whole(&value()?)?)?,
             other => return Err(flag(format!("unknown option {other}"))),
         }
     }
@@ -505,6 +550,10 @@ pub struct Config {
     pub workers: usize,
     pub reader_timeout: Duration,
     pub allow_remote_readers: bool,
+    /// The reader spec of the model that writes titles; `None`: off.
+    pub name_model: Option<String>,
+    pub name_context: NameContext,
+    pub name_timeout: Duration,
     pub blank_check: BlankCheck,
     pub blank_threshold: f64,
     pub on_failure: OnFailure,
@@ -523,6 +572,12 @@ pub struct Config {
     pub pin_file: PathBuf,
     pub shutdown_wait: Duration,
     pub limits: SpoolLimits,
+    /// The directory of the engine server programs; `None`: beside `scand`.
+    pub engine_dir: Option<PathBuf>,
+    /// The resolution cap of `engine:paddle`, in dots per inch.
+    pub paddle_max_dpi: u32,
+    /// The pixel budget of one `engine:ovis` page.
+    pub ovis_max_pixels: u64,
 }
 
 /// Whether `ip` may be configured as the scanner's address: a unicast
@@ -588,6 +643,24 @@ impl Config {
                 format!("must be from {MIN_TIMEOUT_SECS} to {MAX_TIMEOUT_SECS}"),
             ));
         }
+        let name_timeout_seconds = raw
+            .name_timeout_seconds
+            .unwrap_or(namegen::DEFAULT_TIMEOUT.as_secs());
+        if !(namegen::MIN_TIMEOUT_SECS..=namegen::MAX_TIMEOUT_SECS).contains(&name_timeout_seconds)
+        {
+            return Err(bad(
+                "name_timeout_seconds",
+                format!(
+                    "must be from {} to {}",
+                    namegen::MIN_TIMEOUT_SECS,
+                    namegen::MAX_TIMEOUT_SECS
+                ),
+            ));
+        }
+        let name_context = match raw.name_context.as_deref() {
+            None => NameContext::default(),
+            Some(text) => text.parse().map_err(|e: String| bad("name_context", e))?,
+        };
         let blank_check = match raw.blank_check.as_deref() {
             None | Some("ocr") => BlankCheck::Ocr,
             Some("pixels") => BlankCheck::Pixels,
@@ -694,6 +767,29 @@ impl Config {
                 format!("must be from 1 to {MAX_SHUTDOWN_SECONDS}"),
             ));
         }
+        let engine_dir = match raw.engine_dir {
+            Some(path) if !path.is_absolute() => {
+                return Err(bad("engine_dir", "must be an absolute path"));
+            }
+            given => given,
+        };
+        let paddle_max_dpi = raw
+            .paddle_max_dpi
+            .map_or(Some(DEFAULT_PADDLE_MAX_DPI), |d| u32::try_from(d).ok())
+            .filter(|d| (MIN_PADDLE_MAX_DPI..=MAX_PADDLE_MAX_DPI).contains(d))
+            .ok_or_else(|| {
+                bad(
+                    "paddle_max_dpi",
+                    format!("must be from {MIN_PADDLE_MAX_DPI} to {MAX_PADDLE_MAX_DPI}"),
+                )
+            })?;
+        let ovis_max_pixels = raw.ovis_max_pixels.unwrap_or(DEFAULT_OVIS_MAX_PIXELS);
+        if !(MIN_OVIS_MAX_PIXELS..=MAX_OVIS_MAX_PIXELS).contains(&ovis_max_pixels) {
+            return Err(bad(
+                "ovis_max_pixels",
+                format!("must be from {MIN_OVIS_MAX_PIXELS} to {MAX_OVIS_MAX_PIXELS}"),
+            ));
+        }
 
         let config = Self {
             readers: raw.readers.unwrap_or_default(),
@@ -707,6 +803,9 @@ impl Config {
             workers,
             reader_timeout: Duration::from_secs(timeout_seconds),
             allow_remote_readers: raw.allow_remote_readers.unwrap_or(false),
+            name_model: raw.name_model,
+            name_context,
+            name_timeout: Duration::from_secs(name_timeout_seconds),
             blank_check,
             blank_threshold,
             on_failure,
@@ -720,11 +819,28 @@ impl Config {
             pin_file,
             shutdown_wait: Duration::from_secs(shutdown_seconds),
             limits,
+            engine_dir,
+            paddle_max_dpi,
+            ovis_max_pixels,
         };
         // The reader specs are checked now, so a bad one is found at start-up
         // and not at the first scan.
         config.reader_lists()?;
+        config.build_name_model()?;
         Ok(config)
+    }
+
+    /// The model that writes titles, built from its spec: `None` when
+    /// `name_model` is not set or `name_context` is `none`. The spec has the
+    /// readers' grammar and remote-host rule.
+    fn build_name_model(&self) -> Result<Option<NameModel>, ConfigError> {
+        namegen::build(
+            self.name_model.as_deref(),
+            self.name_context,
+            self.name_timeout,
+            self.allow_remote_readers,
+        )
+        .map_err(|e| bad("name_model", e.to_string()))
     }
 
     fn spec_options(&self) -> SpecOptions {
@@ -734,13 +850,22 @@ impl Config {
         }
     }
 
+    fn engine_options(&self) -> EngineOptions {
+        EngineOptions {
+            dir: self.engine_dir.clone(),
+            paddle_max_dpi: self.paddle_max_dpi,
+            ovis_max_pixels: self.ovis_max_pixels,
+        }
+    }
+
     /// The readers and tiebreak tiers, built from their specs.
     fn reader_lists(&self) -> Result<ReaderLists, ConfigError> {
         let options = self.spec_options();
+        let engines = self.engine_options();
         let specs = self
             .readers
             .iter()
-            .map(|spec| parse_spec(spec, &options))
+            .map(|spec| parse_spec_with_engines(spec, &options, &engines))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| bad("readers", e.to_string()))?;
         distinct(&specs).map_err(|e| bad("readers", e.to_string()))?;
@@ -765,6 +890,9 @@ impl Config {
             "workers": self.workers,
             "reader_timeout_seconds": self.reader_timeout.as_secs(),
             "allow_remote_readers": self.allow_remote_readers,
+            "name_model": self.name_model,
+            "name_context": self.name_context.to_string(),
+            "name_timeout_seconds": self.name_timeout.as_secs(),
             "blank_check": match self.blank_check {
                 BlankCheck::Ocr => "ocr",
                 BlankCheck::Pixels => "pixels",
@@ -788,6 +916,9 @@ impl Config {
             "max_sides": self.limits.sides,
             "scan_deadline_seconds": self.limits.deadline.as_secs(),
             "min_free_mib": self.limits.min_free_bytes >> 20,
+            "engine_dir": self.engine_dir.as_deref().map(path),
+            "paddle_max_dpi": self.paddle_max_dpi,
+            "ovis_max_pixels": self.ovis_max_pixels,
         });
         let mut text = serde_json::to_string_pretty(&object).unwrap_or_default();
         text.push('\n');
@@ -810,6 +941,7 @@ impl Config {
     /// [`ConfigError::Value`] for a reader spec that does not parse.
     pub fn job_settings(&self) -> Result<JobSettings, ConfigError> {
         let (readers, tiebreaks) = self.reader_lists()?;
+        let name_model = self.build_name_model()?;
         Ok(JobSettings {
             out_dir: self.out_dir.clone(),
             spool_dir: self.spool_dir.clone(),
@@ -823,6 +955,7 @@ impl Config {
             readers,
             tiebreaks,
             tiebreak_context: self.tiebreak_context,
+            name_model,
             limits: self.limits,
         })
     }

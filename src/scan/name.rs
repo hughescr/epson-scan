@@ -1,6 +1,10 @@
 //! The published document's name.
 //!
-//! * `--name NAME` if given (validated, see [`validate_name`]);
+//! * for a job that already recorded its base name in the manifest
+//!   ([`crate::spool::Spool::set_name`]), exactly that name;
+//! * otherwise `--name NAME` if given (validated, see [`validate_name`]);
+//! * otherwise, with `--name-model`, `YYYY-MM-DD <Title>` from the model (see
+//!   [`crate::namegen`]; the job asks it, not this module);
 //! * otherwise whatever the [`NameSuggester`] extension point returns for the
 //!   first page's text (today [`NoSuggestion`], which returns nothing);
 //! * otherwise `Scan YYYY-MM-DD HH.MM.SS`, the job's start in local time. (The

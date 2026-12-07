@@ -153,6 +153,34 @@ fn bad_flags_are_usage_errors_with_the_usage_text() {
     }
 }
 
+#[test]
+fn a_value_option_refuses_an_empty_value_or_the_next_option() {
+    let home = Home::new("empty-values");
+    for (args, usage) in [
+        (&["daemon", "--engine-dir", ""][..], "usage: scand daemon"),
+        (
+            &["daemon", "--engine-dir", "--notify"],
+            "usage: scand daemon",
+        ),
+        (&["daemon", "--reader", "--notify"], "usage: scand daemon"),
+        (&["daemon", "--out-dir", ""], "usage: scand daemon"),
+        (
+            &["install-agent", "--config", "--dry-run"],
+            "usage: scand install-agent",
+        ),
+        (
+            &["install-agent", "--config", ""],
+            "usage: scand install-agent",
+        ),
+    ] {
+        let o = run(&home, args);
+        assert_eq!(o.status.code(), Some(2), "{args:?}: {}", err(&o));
+        let text = err(&o);
+        assert!(text.contains(usage), "{args:?}: {text}");
+        assert!(text.contains("needs a value"), "{args:?}: {text}");
+    }
+}
+
 // ---- the agent ----------------------------------------------------------------------------------------------
 
 #[test]

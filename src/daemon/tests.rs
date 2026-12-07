@@ -30,6 +30,64 @@ fn no_job_started(run: &Run) {
     );
 }
 
+// ---- model-written names --------------------------------------------------------------------------
+
+#[test]
+fn a_model_written_name_reaches_no_daemon_log_line() {
+    use std::sync::Arc;
+
+    use super::Log;
+    use super::cli::WriterLog;
+    use crate::notify::{HIDDEN_NAME, LogNotifier, Notifier};
+    use crate::scan::outcome::Document;
+
+    let mut result = scanned_ok();
+    result.document = Document::Published {
+        path: PathBuf::from("/Users/Shared/Desktop/2026-12-06 ZEBRAFISHTITLE Bill.pdf"),
+        pages: 3,
+        incomplete: false,
+        model_named: true,
+    };
+    let run = Scenario::until(40)
+        .discover(0, appeared())
+        .status(0, LOADED)
+        .status(12, EMPTY)
+        .job(10, result)
+        .run();
+    assert_eq!(
+        run.lines_with("published /Users/Shared/Desktop/<named by model>"),
+        1
+    );
+    // Every line of the loop and every notice, through the daemon's real log
+    // writer and its log notifier.
+    let log = Arc::new(WriterLog::new(Vec::<u8>::new()));
+    let dyn_log: Arc<dyn Log> = log.clone();
+    let mut notifier = LogNotifier::new(Arc::clone(&dyn_log));
+    for line in &run.lines {
+        dyn_log.line(line);
+    }
+    for notice in &run.notices {
+        notifier.notify(notice);
+    }
+    drop(notifier);
+    drop(dyn_log);
+    let text = String::from_utf8(Arc::try_unwrap(log).ok().unwrap().into_inner()).unwrap();
+    assert!(!text.contains("ZEBRAFISH"), "{text}");
+    assert!(
+        text.contains(&format!("notice: Scan saved: {HIDDEN_NAME} saved")),
+        "{text}"
+    );
+    // The notice itself carries the name, for the opt-in notification.
+    assert!(
+        matches!(
+            &run.notices[..],
+            [Notice::Published { name, model_named: true, .. }] if name.contains("ZEBRAFISH")
+        ),
+        "{:?}",
+        run.notices
+    );
+}
+
 // ---- the scenarios of the design ----------------------------------------------------------------------
 
 #[test]
@@ -65,7 +123,8 @@ fn power_on_with_paper_waits_the_settle_delay_then_runs_one_job() {
         [Notice::Published {
             name: "Scan 2026-12-06 14.30.12.pdf".to_owned(),
             pages: 3,
-            incomplete: false
+            incomplete: false,
+            model_named: false,
         }]
     );
 }
@@ -322,7 +381,8 @@ fn an_incomplete_document_from_a_failed_job_is_announced_as_such() {
             Notice::Published {
                 name: "Scan 2026-12-06 14.30.12 (incomplete).pdf".to_owned(),
                 pages: 1,
-                incomplete: true
+                incomplete: true,
+                model_named: false,
             },
             Notice::Trigger(NotifyReason::JobFailedPaperRemains),
         ]

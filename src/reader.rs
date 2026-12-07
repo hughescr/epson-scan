@@ -28,13 +28,14 @@
 //!
 //! # Implementations
 //!
-//! Two implementations, chosen by a spec string ([`from_spec`]):
+//! Three implementations, chosen by a spec string ([`from_spec`]):
 //!
 //! | Spec | Reader |
 //! |---|---|
 //! | `claude:<model>` | [`claude::ClaudeReader`]: one Claude Code CLI process per call. The program is `claude`, or `$SCAND_CLAUDE_BIN` |
 //! | `openai:<base-url>#<model>` | [`openai::OpenAiReader`]: `POST <base-url>/chat/completions`, plain HTTP only |
 //! | `lmstudio:<model>` | the same, at `http://127.0.0.1:1234/v1` |
+//! | `engine:paddle[#<dir>]`, `engine:ovis[#<dir>]` | [`engine::EngineReader`]: a local model engine in a child process that loads the model once and reads whole batches ([`Reader::read_batch`]) |
 //!
 //! The spec is parsed ([`parse_spec`]) into a [`ReaderSpec`] before anything
 //! connects: for `openai:` the text is split at the **first** `#` (the model
@@ -67,12 +68,15 @@
 
 pub mod claude;
 pub mod endpoint;
+pub mod engine;
+pub(crate) mod group;
 pub mod openai;
 pub mod sanitise;
 
 use std::error::Error;
 use std::ffi::OsString;
 use std::fmt;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use endpoint::{Endpoint, EndpointError};
@@ -192,6 +196,19 @@ pub struct MultiRequest<'a> {
     pub text: &'a str,
 }
 
+/// One image of a [`Reader::read_batch`] call.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BatchItem<'a> {
+    /// The encoded image: a page or a block crop.
+    pub image: &'a [u8],
+    /// Its MIME type, such as `image/jpeg`.
+    pub media_type: &'a str,
+    /// The resolution of the scan it comes from, in dots per inch (a crop
+    /// keeps the page's resolution). An engine reader caps its resolution
+    /// with it; other readers ignore it.
+    pub dpi: f64,
+}
+
 /// A model that transcribes one page image.
 pub trait Reader: Send + Sync {
     /// The spec-like label used in reports, such as `claude:haiku`.
@@ -217,6 +234,33 @@ pub trait Reader: Send + Sync {
     /// See [`ReadError`]. An error is final for this call; the caller does not
     /// retry.
     fn read(&self, image: &[u8], media_type: &str) -> Result<String, ReadError>;
+
+    /// The most items this reader wants in one [`read_batch`](Self::read_batch)
+    /// call, if it wants batches at all. `None` (the default): the pipeline
+    /// calls [`read`](Self::read) once per item from its pool of workers.
+    /// `Some(n)`: the pipeline hands it all of a document's items, `n` at a
+    /// time, one batch at a time, off the pool (the local model engines).
+    fn batch_limit(&self) -> Option<usize> {
+        None
+    }
+
+    /// A new document starts: the pipeline calls this once per document,
+    /// before the first item. The default does nothing; an engine reader
+    /// resets its restart budget here.
+    fn begin_document(&self) {}
+
+    /// Transcribe several images, one result per item, in item order. The
+    /// default calls [`read`](Self::read) for each item in turn, so a reader
+    /// without batches behaves exactly as with single calls.
+    ///
+    /// A result list of the wrong length is a bug in the reader; the pipeline
+    /// fails the items that have no result.
+    fn read_batch(&self, items: &[BatchItem<'_>]) -> Vec<Result<String, ReadError>> {
+        items
+            .iter()
+            .map(|item| self.read(item.image, item.media_type))
+            .collect()
+    }
 
     /// Answer one question about several images: one user message with the
     /// images, then the text. The same timeout, size caps, truncation checks
@@ -265,6 +309,12 @@ pub enum ReadError {
     Truncated(String),
     /// The reply is larger than the reader accepts, in bytes.
     TooLarge(u64),
+    /// A local model engine could not read this item (an image it could not
+    /// decode, a failure on the GPU); the other items of its batch are not
+    /// affected. Holds the engine's message.
+    Engine(String),
+    /// The run was stopping, so the call was not made.
+    Stopped,
 }
 
 /// Safe to print anywhere: the kind of failure and facts that are not
@@ -284,6 +334,8 @@ impl fmt::Display for ReadError {
             Self::Panicked => f.write_str("the reader panicked"),
             Self::Truncated(_) => f.write_str("the reply was cut off before the model finished"),
             Self::TooLarge(limit) => write!(f, "the reply is larger than {limit} bytes"),
+            Self::Engine(_) => f.write_str("the engine could not read this item"),
+            Self::Stopped => f.write_str("not read: the run was stopping"),
         }
     }
 }
@@ -303,7 +355,11 @@ impl fmt::Display for Revealed<'_> {
             ReadError::Transport(m) => write!(f, "connection failed: {m}"),
             ReadError::Malformed(m) => write!(f, "malformed reply: {m}"),
             ReadError::Truncated(reason) => write!(f, "the reply was cut off ({reason})"),
-            ReadError::Timeout(_) | ReadError::Panicked | ReadError::TooLarge(_) => {
+            ReadError::Engine(m) => write!(f, "the engine could not read this item: {m}"),
+            ReadError::Timeout(_)
+            | ReadError::Panicked
+            | ReadError::TooLarge(_)
+            | ReadError::Stopped => {
                 write!(f, "{}", self.0)
             }
         }
@@ -338,6 +394,31 @@ pub enum SpecError {
     /// Two readers are the same reader ([`ReaderSpec::identity`]); holds the
     /// two labels.
     Duplicate(String, String),
+    /// `engine:<name>` with a name that is not `paddle` or `ovis`.
+    UnknownEngine(String),
+    /// The server program of an `engine:` reader is not where it was looked
+    /// for; holds that path.
+    EngineProgram(PathBuf),
+    /// The server program of an `engine:` reader (or its directory) is there
+    /// but may not be run: a relative or empty engine directory, not a
+    /// regular executable file, owned by another user, or writable by group
+    /// or others.
+    EngineServer {
+        /// The program or directory, as resolved so far.
+        path: PathBuf,
+        /// What is wrong with it.
+        why: String,
+    },
+    /// An `engine:` spec where a model must write text (the name model): the
+    /// engines only transcribe images. Holds the spec.
+    EngineNamer(String),
+    /// The model directory of an `engine:` reader cannot be used.
+    EngineModel {
+        /// The directory, as written or as defaulted.
+        path: PathBuf,
+        /// What is wrong with it (a missing or unreadable file).
+        why: String,
+    },
 }
 
 impl fmt::Display for SpecError {
@@ -345,7 +426,34 @@ impl fmt::Display for SpecError {
         match self {
             Self::Unknown(spec) => write!(
                 f,
-                "unknown reader {spec:?} (use claude:<model>, openai:<base-url>#<model> or lmstudio:<model>)"
+                "unknown reader {spec:?} (use claude:<model>, openai:<base-url>#<model>, \
+                 lmstudio:<model>, engine:paddle or engine:ovis)"
+            ),
+            Self::UnknownEngine(name) => write!(
+                f,
+                "unknown engine {name:?} (use engine:paddle or engine:ovis, \
+                 optionally followed by #<model-dir>)"
+            ),
+            Self::EngineProgram(path) => write!(
+                f,
+                "the engine server {} does not exist: build it (see README.md) and put it \
+                 beside scand, or name its directory with --engine-dir or engine_dir",
+                path.display()
+            ),
+            Self::EngineNamer(spec) => write!(
+                f,
+                "{spec} cannot write document names: the local engines only transcribe \
+                 images (use claude:<model>, lmstudio:<model> or openai:<base-url>#<model>)"
+            ),
+            Self::EngineServer { path, why } => write!(
+                f,
+                "the engine server {} may not be run: {why}",
+                path.display()
+            ),
+            Self::EngineModel { path, why } => write!(
+                f,
+                "the model directory {} cannot be used: {why}",
+                path.display()
             ),
             Self::MissingModel(_) => write!(f, "the reader names no model"),
             Self::NotHttp(_) => write!(
@@ -404,6 +512,8 @@ pub enum Backend {
         /// `openai` otherwise. The report label follows it.
         written_as: Written,
     },
+    /// A local model engine, run as a child process (`engine:<name>`).
+    Engine(engine::EngineSpec),
 }
 
 /// How an OpenAI-compatible spec was written.
@@ -441,13 +551,16 @@ impl ReaderSpec {
             Backend::OpenAi {
                 endpoint, model, ..
             } => format!("openai:{endpoint}#{model}"),
+            Backend::Engine(engine) => engine.label(),
         }
     }
 
     /// What makes two specs the same reader: the backend, the server (host,
     /// port and path, with `localhost` equal to `127.0.0.1` and no port equal
     /// to port 80) and the model. `lmstudio:X` equals
-    /// `openai:http://127.0.0.1:1234/v1#X`. Scope and timeout do not count.
+    /// `openai:http://127.0.0.1:1234/v1#X`. An engine reader is its engine and
+    /// the hash of its model files ([`engine::model_hash`]), so two spellings
+    /// of one model directory are one reader. Scope and timeout do not count.
     #[must_use]
     pub fn identity(&self) -> String {
         match &self.backend {
@@ -455,6 +568,19 @@ impl ReaderSpec {
             Backend::OpenAi {
                 endpoint, model, ..
             } => format!("openai:{}#{model}", endpoint.identity()),
+            Backend::Engine(engine) => engine.identity(),
+        }
+    }
+
+    /// The OCR model family of the spec's model, if it is one that a local
+    /// engine runs: `paddleocr` or `ovisocr` (from an OpenAI-compatible model
+    /// id, compared without regard to case, as [`prompt_for`] does).
+    #[must_use]
+    pub fn family(&self) -> Option<&'static str> {
+        match &self.backend {
+            Backend::Claude { .. } => None,
+            Backend::OpenAi { model, .. } => engine::model_family(model),
+            Backend::Engine(engine) => Some(engine.kind.family()),
         }
     }
 
@@ -475,6 +601,13 @@ impl ReaderSpec {
                 endpoint, model, ..
             } => Box::new(
                 openai::OpenAiReader::new(endpoint.clone(), model.clone())
+                    .with_name(self.label())
+                    .with_scope(self.scope)
+                    .with_timeout(self.timeout),
+            ),
+            Backend::Engine(engine) => Box::new(
+                engine
+                    .reader()
                     .with_name(self.label())
                     .with_scope(self.scope)
                     .with_timeout(self.timeout),
@@ -523,7 +656,36 @@ pub fn from_spec_with(spec: &str, options: &SpecOptions) -> Result<Box<dyn Reade
 /// [`SpecError::Remote`] for a host other than this machine unless
 /// [`SpecOptions::allow_remote`].
 pub fn parse_spec(spec: &str, options: &SpecOptions) -> Result<ReaderSpec, SpecError> {
+    parse_spec_with_engines(spec, options, &engine::EngineOptions::default())
+}
+
+/// [`parse_spec`] with the settings of the `engine:` readers: where their
+/// server programs are and how far their input is scaled down.
+///
+/// `engine:<name>[#<model-dir>]` names a local model engine (`paddle` or
+/// `ovis`) and the directory of its model (default:
+/// [`engine::EngineKind::default_model_dir`]). Both the server program and
+/// the model are checked here, so a missing one is a start-up error that
+/// names its path.
+///
+/// # Errors
+/// As [`parse_spec`], and [`SpecError::UnknownEngine`],
+/// [`SpecError::EngineProgram`] and [`SpecError::EngineModel`] for an
+/// `engine:` spec.
+pub fn parse_spec_with_engines(
+    spec: &str,
+    options: &SpecOptions,
+    engines: &engine::EngineOptions,
+) -> Result<ReaderSpec, SpecError> {
     let (explicit, plain) = Scope::split_prefix(spec);
+    if let Some(rest) = plain.strip_prefix("engine:") {
+        let engine = engine::parse(rest, spec, engines)?;
+        return Ok(ReaderSpec {
+            scope: explicit.unwrap_or_else(|| engine.kind.scope()),
+            backend: Backend::Engine(engine),
+            timeout: options.timeout,
+        });
+    }
     let model_of = |rest: &str| {
         if rest.is_empty() {
             Err(SpecError::MissingModel(spec.to_owned()))
@@ -583,12 +745,25 @@ pub fn parse_spec(spec: &str, options: &SpecOptions) -> Result<ReaderSpec, SpecE
 
 /// Check that no two specs are the same reader ([`ReaderSpec::identity`]).
 ///
+/// An engine reader is also the same reader as any other reader of its model
+/// family ([`ReaderSpec::family`]), such as `engine:ovis` and
+/// `lmstudio:ovisocr2-mlx`: an LM Studio model id is a name that LM Studio
+/// chose and cannot be traced to a model directory, so whether the two are
+/// the same weights is not knowable, and the family decides. Two
+/// OpenAI-compatible readers of one family are still allowed, as before.
+///
 /// # Errors
 /// [`SpecError::Duplicate`] naming the first repeated pair.
 pub fn distinct(specs: &[ReaderSpec]) -> Result<(), SpecError> {
+    let is_engine = |s: &ReaderSpec| matches!(s.backend, Backend::Engine(_));
     for (i, later) in specs.iter().enumerate() {
         let identity = later.identity();
-        if let Some(first) = specs[..i].iter().find(|s| s.identity() == identity) {
+        let family = later.family();
+        let same = |s: &&ReaderSpec| {
+            s.identity() == identity
+                || ((is_engine(s) || is_engine(later)) && family.is_some() && s.family() == family)
+        };
+        if let Some(first) = specs[..i].iter().find(same) {
             return Err(SpecError::Duplicate(first.label(), later.label()));
         }
     }

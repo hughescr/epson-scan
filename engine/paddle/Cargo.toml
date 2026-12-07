@@ -26,6 +26,10 @@ name = "paddle-read"
 path = "src/bin/paddle-read.rs"
 
 [[bin]]
+name = "paddle-serve"
+path = "src/bin/paddle-serve.rs"
+
+[[bin]]
 name = "bench"
 path = "src/bin/bench.rs"
 

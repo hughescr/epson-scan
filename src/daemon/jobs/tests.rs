@@ -166,6 +166,7 @@ impl Env {
             readers: Vec::new(),
             tiebreaks: Vec::new(),
             tiebreak_context: Context::Document,
+            name_model: None,
             limits: SpoolLimits {
                 min_free_bytes: 0,
                 ..SpoolLimits::default()
@@ -271,7 +272,8 @@ fn a_job_scans_the_feeder_and_publishes_one_pdf() {
         Document::Published {
             path: env.settings.out_dir.join(name),
             pages: 1,
-            incomplete: false
+            incomplete: false,
+            model_named: false,
         }
     );
     assert_eq!(env.out_names(), [name]);

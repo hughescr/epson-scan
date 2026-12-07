@@ -2,7 +2,8 @@
 //!
 //! Needs the model (LM Studio store, or PADDLE_MODEL_DIR), the dumps
 //! (PADDLE_REF_DIR, default the scratch path below) and a Metal GPU. When the
-//! dumps or model are missing the tests print SKIP and pass.
+//! dumps or model are missing the tests fail, unless ENGINE_SKIP_GPU_TESTS=1:
+//! then they print SKIPPED and pass.
 
 use paddle_engine::num::{compare, rel_rms_cos};
 use paddle_engine::preprocess::{Rgb, decode_image, preprocess};
@@ -20,12 +21,26 @@ fn ref_dir() -> PathBuf {
     std::env::var_os("PADDLE_REF_DIR").map(PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("engine-paddle/refdump"))
 }
 
+/// The reference dumps and the model, or a failure saying which is missing.
+/// With `ENGINE_SKIP_GPU_TESTS=1` a missing input prints `SKIPPED:` and the
+/// test returns instead.
 fn setup() -> Option<(RefSet, PathBuf)> {
     let rd = ref_dir();
     let md = default_model_dir();
-    if !rd.join("index.json").exists() || !md.join("model.safetensors").exists() {
-        eprintln!("SKIP: reference dumps ({}) or model ({}) missing", rd.display(), md.display());
-        return None;
+    let mut missing = Vec::new();
+    if !rd.join("index.json").exists() {
+        missing.push(format!("reference dumps at {} (set PADDLE_REF_DIR; ARCHITECTURE.md section 10)", rd.display()));
+    }
+    if !md.join("model.safetensors").exists() {
+        missing.push(format!("model at {} (set PADDLE_MODEL_DIR)", md.display()));
+    }
+    if !missing.is_empty() {
+        let what = missing.join(" and ");
+        if std::env::var_os("ENGINE_SKIP_GPU_TESTS").is_some_and(|v| v == "1") {
+            eprintln!("SKIPPED: {what} missing (ENGINE_SKIP_GPU_TESTS=1)");
+            return None;
+        }
+        panic!("{what} missing; set ENGINE_SKIP_GPU_TESTS=1 to skip the GPU tests");
     }
     Some((RefSet::load(&rd).expect("load refs"), md))
 }
@@ -219,7 +234,7 @@ fn api_read_crops() {
 }
 
 /// `--scale` on small crops (145x49 and 435x53 used to panic with `capacity
-/// overflow`) reads like the unscaled crop; a crop with no usable target size
+/// overflow`) reads like the unscaled crop; a crop outside the source limits
 /// and absurd bounds fail alone, as image errors.
 #[test]
 fn api_small_crops_and_unusable_sizes() {
@@ -246,10 +261,8 @@ fn api_small_crops_and_unusable_sizes() {
         } else {
             assert!(out[2].is_ok(), "{scale:?}: good crop: {:?}", out[2]);
         }
-        // Unscaled, this strip's target is over 260,000 px tall; a scale cap can shrink it into range.
-        if scale.is_none() {
-            assert!(matches!(out[3], Err(ReadError::Image(_))), "1x70000 crop: {:?}", out[3]);
-        }
+        // A 1 x 70,000 strip is over the 40,000 px side limit (and 200:1) at any scale.
+        assert!(matches!(out[3], Err(ReadError::Image(_))), "1x70000 crop: {:?}", out[3]);
         // Small crops are planned at their unscaled sizes: 14x42 and 10x70 patch grids.
         assert!(st.patches >= 14 * 42 + 10 * 70, "{scale:?}: {} patches", st.patches);
     }

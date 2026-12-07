@@ -14,6 +14,7 @@ pub mod preprocess;
 pub mod prompt;
 pub mod refdump;
 pub mod score;
+pub mod serve;
 pub mod sys;
 pub mod text;
 pub mod tokenizer;

@@ -8,10 +8,14 @@
 //!            [--reader SPEC]... [--workers N] [--reader-timeout SECS]
 //!            [--allow-remote-readers] [--show-text] [--strict]
 //!            [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]
+//!            [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]
+//!            [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS]
 //! ```
 //!
-//! The reader, tiebreak and privacy options are those of `scand process`
-//! (see [`crate::pipeline::cli`]). The order of events, and why:
+//! The reader, engine, tiebreak and privacy options are those of `scand process`
+//! (see [`crate::pipeline::cli`]). `--name-model` (off by default) asks a
+//! model for the document's title; see [`crate::namegen`] for what it sends.
+//! The order of events, and why:
 //!
 //! 1. Parse the command line (a usage error exits 2 before anything else).
 //! 2. **Checks that touch no scanner**: `--out-dir` is a directory this
@@ -51,12 +55,17 @@ use super::outcome::{
 use crate::blank::{MAX_DARK_FRACTION, MAX_THRESHOLD};
 use crate::esci2::session::{ScanLimits, sleep_idle};
 use crate::esci2::transcript::Recording;
+use crate::namegen::{self, NameContext, NameModel};
 use crate::pipeline::DEFAULT_WORKERS;
 use crate::pipeline::cli::{
-    Recognize, next_value, parse_tiebreaks, parse_timeout, parse_workers, vision_recognize,
+    Recognize, next_value, parse_ovis_max_pixels, parse_paddle_max_dpi, parse_tiebreaks,
+    parse_timeout, parse_workers, vision_recognize,
 };
 use crate::publish::{Staging, create_private_file};
-use crate::reader::{DEFAULT_TIMEOUT, Reader, ReaderSpec, SpecOptions, distinct, parse_spec};
+use crate::reader::engine::{DEFAULT_OVIS_MAX_PIXELS, DEFAULT_PADDLE_MAX_DPI, EngineOptions};
+use crate::reader::{
+    DEFAULT_TIMEOUT, Reader, ReaderSpec, SpecOptions, distinct, parse_spec_with_engines,
+};
 use crate::spool::{JobInfo, JobParams, Origin, Phase, Spool, SpoolError, SpoolLimits};
 use crate::tiebreak::Context;
 
@@ -88,7 +97,9 @@ const USAGE: &str = "usage: scand scan <host> [--port 1865] [--dpi 300] [--out-d
 [--name NAME] [--record FILE] [--keep-spool] [--on-failure publish-partial|keep-spool]\n  \
 [--blank-threshold X] [--blank-check ocr|pixels]\n  \
 [--reader SPEC]... [--workers N] [--reader-timeout SECS] [--allow-remote-readers]\n  \
-[--show-text] [--strict] [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]";
+[--show-text] [--strict] [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]\n  \
+[--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]\n  \
+[--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS]";
 
 /// A parsed command line. One field per option, so the flags are separate
 /// booleans (as in `scand process`).
@@ -116,6 +127,11 @@ pub struct Args {
     pub strict: bool,
     pub tiebreaks: Vec<Box<dyn Reader>>,
     pub tiebreak_context: Context,
+    /// The model that writes the title: `--name-model`, unless
+    /// `--name-context none`.
+    pub name_model: Option<NameModel>,
+    pub name_context: NameContext,
+    pub name_timeout: Duration,
 }
 
 /// Parse the arguments after `scan`.
@@ -138,8 +154,14 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
     let mut specs: Vec<String> = Vec::new();
     let mut tiebreak_specs: Vec<String> = Vec::new();
     let mut tiebreak_context = None;
+    let mut name_spec: Option<String> = None;
+    let mut name_context = None;
+    let mut name_timeout = None;
     let mut reader_timeout = None;
     let mut workers = None;
+    let mut engine_dir = None;
+    let mut paddle_max_dpi = None;
+    let mut ovis_max_pixels = None;
     let mut allow_remote_readers = false;
     let mut show_text = false;
     let mut strict = false;
@@ -186,10 +208,37 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
                     .map_err(|e| format!("--tiebreak-context: {e}"))?;
                 once(&mut tiebreak_context, text, context)?;
             }
+            "--name-model" => once(&mut name_spec, text, value(text)?)?,
+            "--name-context" => {
+                let context = value(text)?
+                    .parse::<NameContext>()
+                    .map_err(|e| format!("--name-context: {e}"))?;
+                once(&mut name_context, text, context)?;
+            }
+            "--name-timeout" => {
+                let timeout = namegen::parse_timeout(&value(text)?)
+                    .map_err(|e| format!("--name-timeout: {e}"))?;
+                once(&mut name_timeout, text, timeout)?;
+            }
             "--reader-timeout" => {
                 once(&mut reader_timeout, text, parse_timeout(&value(text)?)?)?;
             }
             "--workers" => once(&mut workers, text, parse_workers(&value(text)?)?)?,
+            "--engine-dir" => once(&mut engine_dir, text, PathBuf::from(value(text)?))?,
+            "--paddle-max-dpi" => {
+                once(
+                    &mut paddle_max_dpi,
+                    text,
+                    parse_paddle_max_dpi(&value(text)?)?,
+                )?;
+            }
+            "--ovis-max-pixels" => {
+                once(
+                    &mut ovis_max_pixels,
+                    text,
+                    parse_ovis_max_pixels(&value(text)?)?,
+                )?;
+            }
             "--allow-remote-readers" => allow_remote_readers = true,
             "--show-text" => show_text = true,
             "--strict" => strict = true,
@@ -205,11 +254,27 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
         timeout: reader_timeout,
         allow_remote: allow_remote_readers,
     };
+    let engines = EngineOptions {
+        dir: engine_dir,
+        paddle_max_dpi: paddle_max_dpi.unwrap_or(DEFAULT_PADDLE_MAX_DPI),
+        ovis_max_pixels: ovis_max_pixels.unwrap_or(DEFAULT_OVIS_MAX_PIXELS),
+    };
     let reader_specs = specs
         .iter()
-        .map(|spec| parse_spec(spec, &options).map_err(|e| format!("--reader: {e}")))
+        .map(|spec| {
+            parse_spec_with_engines(spec, &options, &engines).map_err(|e| format!("--reader: {e}"))
+        })
         .collect::<Result<Vec<_>, _>>()?;
     distinct(&reader_specs).map_err(|e| format!("--reader: {e}"))?;
+    let name_context = name_context.unwrap_or_default();
+    let name_timeout = name_timeout.unwrap_or(namegen::DEFAULT_TIMEOUT);
+    let name_model = namegen::build(
+        name_spec.as_deref(),
+        name_context,
+        name_timeout,
+        allow_remote_readers,
+    )
+    .map_err(|e| format!("--name-model: {e}"))?;
     Ok(Args {
         host,
         port: port.unwrap_or(DEFAULT_PORT),
@@ -230,6 +295,9 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
         strict,
         tiebreaks: parse_tiebreaks(&tiebreak_specs, &options)?,
         tiebreak_context: tiebreak_context.unwrap_or_default(),
+        name_model,
+        name_context,
+        name_timeout,
     })
 }
 
@@ -367,6 +435,7 @@ fn job_settings<'a>(parsed: &'a Args, out_dir: &'a Path) -> Settings<'a> {
         tiebreak_context: parsed.tiebreak_context,
         strict: parsed.strict,
         show_text: parsed.show_text,
+        name_model: parsed.name_model.as_ref(),
         stop: None,
     }
 }

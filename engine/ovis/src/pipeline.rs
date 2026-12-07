@@ -146,13 +146,6 @@ fn prepare(images: &[&[u8]], idx: &[usize], grid: Grid, limits: (usize, usize)) 
     Prepared { pages, pixels, failed, secs: t.elapsed().as_secs_f64() }
 }
 
-/// Image dimensions from the header only, (height, width).
-fn dims(bytes: &[u8]) -> Result<(usize, usize), String> {
-    let r = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|e| format!("{e}"))?;
-    let (w, h) = r.into_dimensions().map_err(|e| format!("{e}"))?;
-    Ok((h as usize, w as usize))
-}
-
 impl Engine {
     pub fn load(dir: &std::path::Path) -> Result<Engine, Error> {
         let model = Model::load(dir).map_err(Error::Engine)?;
@@ -169,17 +162,18 @@ impl Engine {
         let t0 = Instant::now();
         let mut tm = Timings { pages: images.len(), ..Timings::default() };
         let mut out: Vec<Option<Result<PageText, Error>>> = vec![None; images.len()];
-        // Group by grid, keeping input order within a group.
+        // Group by grid, keeping input order within a group. The grid sizes
+        // the prompt and the GPU buffers, so it comes from checked header
+        // dimensions: a page over the size or aspect limits fails alone here,
+        // before anything is decoded or allocated for it.
         let mut groups: Vec<(Grid, Vec<usize>)> = Vec::new();
         for (i, b) in images.iter().enumerate() {
-            match dims(b) {
-                Ok((h, w)) => {
-                    let g = Grid::for_image(h, w, opts.min_pixels, opts.max_pixels);
-                    match groups.iter_mut().find(|(gg, _)| *gg == g) {
-                        Some((_, v)) => v.push(i),
-                        None => groups.push((g, vec![i])),
-                    }
-                }
+            let grid = preprocess::header_dims(b).and_then(|(h, w)| Grid::checked(h, w, opts.min_pixels, opts.max_pixels));
+            match grid {
+                Ok(g) => match groups.iter_mut().find(|(gg, _)| *gg == g) {
+                    Some((_, v)) => v.push(i),
+                    None => groups.push((g, vec![i])),
+                },
                 Err(e) => out[i] = Some(Err(Error::Image(e))),
             }
         }

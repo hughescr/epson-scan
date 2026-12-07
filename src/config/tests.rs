@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::{Config, ConfigError, DaemonArgs, Raw, load, parse_flags};
+use crate::namegen::NameContext;
 use crate::scan::job::{BlankCheck, OnFailure};
 use crate::testdir::Scratch;
 use crate::tiebreak::Context;
@@ -126,6 +127,10 @@ fn with_no_file_and_no_flags_the_defaults_are_the_scan_defaults_below_home() {
     assert_eq!(c.workers, 8);
     assert_eq!(c.reader_timeout, Duration::from_secs(120));
     assert!(!c.allow_remote_readers && !c.keep_spool && !c.strict);
+    // Model-written names are off.
+    assert_eq!(c.name_model, None);
+    assert_eq!(c.name_context, NameContext::FirstPage);
+    assert_eq!(c.name_timeout, Duration::from_secs(30));
     assert_eq!(c.blank_check, BlankCheck::Ocr);
     assert!((c.blank_threshold - 0.0001).abs() < f64::EPSILON);
     assert_eq!(c.on_failure, OnFailure::PublishPartial);
@@ -186,6 +191,9 @@ fn the_file_sets_every_documented_option() {
             "workers": 4,
             "reader_timeout_seconds": 60,
             "allow_remote_readers": false,
+            "name_model": "claude:haiku",
+            "name_context": "first-page",
+            "name_timeout_seconds": 45,
             "blank_check": "pixels",
             "blank_threshold": 0.001,
             "on_failure": "keep-spool",
@@ -219,6 +227,9 @@ fn the_file_sets_every_documented_option() {
     assert!(c.notify);
     assert_eq!(c.workers, 4);
     assert_eq!(c.reader_timeout, Duration::from_secs(60));
+    assert_eq!(c.name_model.as_deref(), Some("claude:haiku"));
+    assert_eq!(c.name_context, NameContext::FirstPage);
+    assert_eq!(c.name_timeout, Duration::from_secs(45));
     assert_eq!(c.blank_check, BlankCheck::Pixels);
     assert!((c.blank_threshold - 0.001).abs() < f64::EPSILON);
     assert_eq!(c.on_failure, OnFailure::KeepSpool);
@@ -304,6 +315,27 @@ fn values_of_the_wrong_type_or_range_name_their_key() {
         (r#"{"tiebreaks": ["page=lmstudio:x"]}"#, "tiebreaks"),
         (r#"{"tiebreak_context": "everything"}"#, "tiebreak_context"),
         (r#"{"workers": 0}"#, "workers"),
+        (r#"{"name_model": 5}"#, "name_model"),
+        (r#"{"name_model": "nonsense"}"#, "name_model"),
+        (r#"{"name_model": "claude:"}"#, "name_model"),
+        (r#"{"name_model": "engine:paddle"}"#, "name_model"),
+        (
+            r#"{"name_model": "engine:ovis#/nonexistent"}"#,
+            "name_model",
+        ),
+        (
+            r#"{"name_model": "openai:http://example.com/v1#m"}"#,
+            "name_model",
+        ),
+        (
+            r#"{"name_model": "openai:http://example.com/v1#m", "name_context": "none"}"#,
+            "name_model",
+        ),
+        (r#"{"name_context": "both"}"#, "name_context"),
+        (r#"{"name_context": 1}"#, "name_context"),
+        (r#"{"name_timeout_seconds": 4}"#, "name_timeout_seconds"),
+        (r#"{"name_timeout_seconds": 301}"#, "name_timeout_seconds"),
+        (r#"{"name_timeout_seconds": "30"}"#, "name_timeout_seconds"),
         (r#"{"reader_timeout_seconds": 1}"#, "reader_timeout_seconds"),
         (r#"{"blank_check": "eyes"}"#, "blank_check"),
         (r#"{"blank_threshold": 0.9}"#, "blank_threshold"),
@@ -445,6 +477,12 @@ fn every_daemon_flag_parses() {
         "--reader-timeout",
         "30",
         "--allow-remote-readers",
+        "--name-model",
+        "claude:haiku",
+        "--name-context",
+        "none",
+        "--name-timeout",
+        "40",
         "--keep-spool",
         "--on-failure",
         "keep-spool",
@@ -474,6 +512,9 @@ fn every_daemon_flag_parses() {
     );
     assert_eq!(f.tiebreak_context.as_deref(), Some("none"));
     assert_eq!(f.allow_remote_readers, Some(true));
+    assert_eq!(f.name_model.as_deref(), Some("claude:haiku"));
+    assert_eq!(f.name_context.as_deref(), Some("none"));
+    assert_eq!(f.name_timeout_seconds, Some(40));
     assert_eq!(f.keep_spool, Some(true));
     assert_eq!(f.strict, Some(true));
     assert_eq!(f.shutdown_wait_seconds, Some(20));
@@ -503,6 +544,13 @@ fn bad_flags_are_errors_that_name_the_flag() {
     assert!(flag_error(&["--settle", "nan"]).contains("--settle"));
     assert!(flag_error(&["--notify", "--no-notify"]).contains("--notify"));
     assert!(flag_error(&["--workers", "x"]).contains("--workers"));
+    assert!(flag_error(&["--name-model"]).contains("--name-model"));
+    assert!(flag_error(&["--name-timeout", "x"]).contains("--name-timeout"));
+    assert!(flag_error(&["--name-timeout", "-5"]).contains("--name-timeout"));
+    assert!(
+        flag_error(&["--name-model", "claude:a", "--name-model", "claude:b"])
+            .contains("--name-model")
+    );
 }
 
 #[test]
@@ -516,6 +564,15 @@ fn flag_values_are_checked_like_file_values_when_resolved() {
         (&["--blank-threshold", "7"], "blank_threshold"),
         (&["--dpi", "250"], "dpi"),
         (&["--tiebreak-context", "x"], "tiebreak_context"),
+        (&["--name-model", "nonsense"], "name_model"),
+        (&["--name-model", "engine:ovis"], "name_model"),
+        (&["--name-context", "x"], "name_context"),
+        (&["--name-timeout", "4"], "name_timeout_seconds"),
+        (&["--name-timeout", "301"], "name_timeout_seconds"),
+        (
+            &["--name-model", "openai:http://example.com/v1#m"],
+            "name_model",
+        ),
         (&["--on-failure", "x"], "on_failure"),
         (&["--settle", "0"], "settle_seconds"),
     ] {
@@ -555,6 +612,9 @@ fn the_printed_configuration_is_json_in_the_files_own_format_and_loads_back_the_
         "workers",
         "reader_timeout_seconds",
         "allow_remote_readers",
+        "name_model",
+        "name_context",
+        "name_timeout_seconds",
         "blank_check",
         "blank_threshold",
         "on_failure",
@@ -572,10 +632,16 @@ fn the_printed_configuration_is_json_in_the_files_own_format_and_loads_back_the_
         "max_sides",
         "scan_deadline_seconds",
         "min_free_mib",
+        "engine_dir",
+        "paddle_max_dpi",
+        "ovis_max_pixels",
     ] {
         assert!(object.contains_key(key), "{key} missing from {text}");
     }
-    assert_eq!(object.len(), 28, "{text}");
+    assert_eq!(object.len(), 34, "{text}");
+    assert_eq!(object["name_model"], serde_json::Value::Null);
+    assert_eq!(object["name_context"], serde_json::json!("first-page"));
+    assert_eq!(object["name_timeout_seconds"], serde_json::json!(30));
     assert_eq!(object["settle_seconds"], serde_json::json!(3.5));
     assert_eq!(
         object["out_dir"],
@@ -634,4 +700,72 @@ fn job_settings_build_the_readers_from_their_specs() {
     assert_eq!(s.out_dir, home.join("Desktop"));
     assert_eq!(s.on_failure, OnFailure::PublishPartial);
     assert_eq!(s.tiebreak_context, Context::Document);
+    assert!(s.name_model.is_none(), "titles are off unless asked for");
+}
+
+#[test]
+fn job_settings_build_the_name_model_unless_the_context_is_none() {
+    let dir = Scratch::new("cfg-namejobs");
+    let home = home(&dir);
+    let c = load(&flags(&["--name-model", "claude:haiku"]), Some(&home)).unwrap();
+    let s = c.job_settings().unwrap();
+    assert_eq!(
+        s.name_model.as_ref().map(crate::namegen::NameModel::label),
+        Some("claude:haiku")
+    );
+    // The recovery of a job never asks a model: it uses the recorded name,
+    // else the default.
+    let info = crate::spool::test_info(&home);
+    assert!(s.recovery_settings(&info, 300.0).name_model.is_none());
+
+    let c = load(
+        &flags(&["--name-model", "claude:haiku", "--name-context", "none"]),
+        Some(&home),
+    )
+    .unwrap();
+    assert!(c.job_settings().unwrap().name_model.is_none());
+    // The printed form keeps both, and loads back the same.
+    let again = Config::resolve(Raw::from_json(&c.to_json()).unwrap(), Some(&home)).unwrap();
+    assert_eq!(again, c);
+    assert_eq!(again.name_model.as_deref(), Some("claude:haiku"));
+}
+
+#[test]
+fn the_name_model_obeys_the_remote_endpoint_rule() {
+    let dir = Scratch::new("cfg-nameremote");
+    let home = home(&dir);
+    let remote = "openai:http://example.com:1234/v1#some-model";
+    match load(&flags(&["--name-model", remote]), Some(&home)) {
+        Err(ConfigError::Value { key, why }) => {
+            assert_eq!(key, "name_model");
+            assert!(why.contains("--allow-remote-readers"), "{why}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let c = load(
+        &flags(&["--name-model", remote, "--allow-remote-readers"]),
+        Some(&home),
+    )
+    .unwrap();
+    assert!(c.job_settings().unwrap().name_model.is_some());
+    // A local server needs nothing.
+    assert!(
+        load(
+            &flags(&["--name-model", "lmstudio:some-model"]),
+            Some(&home)
+        )
+        .is_ok()
+    );
+    // The file's own `allow_remote_readers` counts the same.
+    write_config(
+        &home,
+        &format!(r#"{{"name_model": "{remote}", "allow_remote_readers": true}}"#),
+    );
+    assert!(load(&flags(&[]), Some(&home)).is_ok());
+}
+
+#[test]
+fn a_printed_null_name_model_reads_back_as_not_set() {
+    let raw = Raw::from_json(r#"{"name_model": null}"#).unwrap();
+    assert_eq!(raw.name_model, None);
 }

@@ -5,7 +5,10 @@
 //! notification through `osascript`, opt-in with `--notify`). The text of a
 //! notice is fixed and chosen from what happened ([`Notice::text`]); the only
 //! variable part is the published document's file name. Never document
-//! text: a notification is shown on the lock screen.
+//! text, with one exception: a file name a model wrote from the document
+//! (`--name-model`) is shown in the opt-in macOS notification, and the log
+//! line shows [`HIDDEN_NAME`] in its place ([`Notice::log_text`]).
+//! A notification is shown on the lock screen.
 //!
 //! `DESIGN.md` notes that real notifications may need an app bundle; this is
 //! the `osascript` stand-in until then, and nothing here builds a bundle.
@@ -16,6 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::daemon::Log;
+pub use crate::scan::outcome::HIDDEN_NAME;
 use crate::trigger::NotifyReason;
 
 /// Something worth telling the owner.
@@ -29,12 +33,16 @@ pub enum Notice {
         name: String,
         pages: usize,
         incomplete: bool,
+        /// The file name holds a title a model wrote: the log shows
+        /// [`HIDDEN_NAME`] in its place ([`Notice::log_text`]).
+        model_named: bool,
     },
     /// An interrupted job from an earlier run was finished at start-up.
     Recovered {
         name: String,
         pages: usize,
         incomplete: bool,
+        model_named: bool,
     },
     /// An interrupted job from an earlier run could not be finished at
     /// start-up; its pages stay in the spool.
@@ -78,9 +86,29 @@ impl Notice {
     }
 
     /// The notification body. Fixed wording; only a document's file name is
-    /// ever inserted, after control characters are removed.
+    /// ever inserted, after control characters are removed. A model-written
+    /// name is shown as it is: the notification is opt-in and is where the
+    /// owner learns the name.
     #[must_use]
     pub fn text(&self) -> String {
+        self.body(false)
+    }
+
+    /// The body as a log line shows it: like [`Notice::text`], but a
+    /// model-written file name (document text) is [`HIDDEN_NAME`].
+    #[must_use]
+    pub fn log_text(&self) -> String {
+        self.body(true)
+    }
+
+    fn body(&self, for_log: bool) -> String {
+        let name_of = |name: &str, model_named: bool| {
+            if for_log && model_named {
+                HIDDEN_NAME.to_owned()
+            } else {
+                shown(name)
+            }
+        };
         match self {
             Self::Trigger(NotifyReason::JobFailedPaperRemains) => {
                 "The scan failed and paper is still in the feeder. \
@@ -101,8 +129,13 @@ impl Notice {
                 name,
                 pages,
                 incomplete,
+                model_named,
             } => {
-                let mut text = format!("{} saved, {}.", shown(name), pages_text(*pages));
+                let mut text = format!(
+                    "{} saved, {}.",
+                    name_of(name, *model_named),
+                    pages_text(*pages)
+                );
                 if *incomplete {
                     text.push_str(" The scan is incomplete.");
                 }
@@ -112,10 +145,11 @@ impl Notice {
                 name,
                 pages,
                 incomplete,
+                model_named,
             } => {
                 let mut text = format!(
                     "{} was recovered after a restart, {}.",
-                    shown(name),
+                    name_of(name, *model_named),
                     pages_text(*pages)
                 );
                 if *incomplete {
@@ -149,8 +183,11 @@ impl LogNotifier {
 
 impl Notifier for LogNotifier {
     fn notify(&mut self, notice: &Notice) {
-        self.log
-            .line(&format!("notice: {}: {}", notice.title(), notice.text()));
+        self.log.line(&format!(
+            "notice: {}: {}",
+            notice.title(),
+            notice.log_text()
+        ));
     }
 }
 

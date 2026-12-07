@@ -80,7 +80,22 @@ fn agent_command(args: &[OsString]) -> Option<u8> {
     Some(run(&args[1..], &env, &mut io::stdout(), &mut io::stderr()))
 }
 
+/// The program's shutdown of the engine servers: when `main` ends, however
+/// it ends (a return, or a panic that unwinds through it), every engine
+/// server this process started is killed and reaped, and none starts after
+/// it. This covers the daemon whose wait for a running scan ran out: the
+/// job thread may still be in a batch, and its server must not outlive the
+/// daemon.
+struct StopEngineServers;
+
+impl Drop for StopEngineServers {
+    fn drop(&mut self) {
+        let _ = scand::reader::engine::stop_servers();
+    }
+}
+
 fn main() -> ExitCode {
+    let _servers = StopEngineServers;
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     install_panic_hook(
         args.iter()

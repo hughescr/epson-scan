@@ -213,6 +213,8 @@ Readers (`SPEC`):
   reaped, so no grandchild survives. Its output is capped at 32 MiB a line and
   64 MiB a call, and its stderr is drained to the end, keeping the last 4 KiB.
 - `lmstudio:<model>`: an OpenAI-compatible server at `http://127.0.0.1:1234/v1`.
+- `engine:paddle[#<model-dir>]`, `engine:ovis[#<model-dir>]`: a local OCR
+  engine in a child process (see **Local engine readers** below).
 - `openai:<base-url>#<model>`: the same at another plain-HTTP base URL. The
   spec is split at the first `#`, so a model id may hold more of them. The URL
   must be `http://HOST[:PORT][/PATH]` with a host name, IPv4 or bracketed IPv6
@@ -265,6 +267,95 @@ goes to each configured reader, and the tiebreak request (above: candidates,
 pictures of the disputed lines and, by level, masked text) to each
 `--tiebreak` tier, and nowhere else.
 
+### Local engine readers (`engine:paddle`, `engine:ovis`)
+
+The two OCR models can run in this repository's own engines instead of LM
+Studio: `engine:paddle` (PaddleOCR-VL 1.8, block scope, prompt `OCR:`) and
+`engine:ovis` (OvisOCR2, page scope, its documented prompt). With them LM
+Studio does not need to be installed or running; `lmstudio:` readers still work
+as before, and both kinds can be mixed.
+
+Build the two server programs (each engine is a separate crate under
+`engine/`, GPL-licensed and never linked into `scand`):
+
+    (cd engine/paddle && cargo build --release --bin paddle-serve)
+    (cd engine/ovis && cargo build --release --bin ovis-serve)
+
+Put `paddle-serve` and `ovis-serve` in the directory that holds `scand`, or
+name their directory with `--engine-dir DIR` (config key `engine_dir`, an
+absolute path; an empty or relative one is refused). A missing program or
+model is an error at start-up that names the path it looked for. The program
+may be a symbolic link; it is resolved, and the resolved file must be a
+regular executable file owned by you or by root and not writable by its group
+or by others, in a directory with the same ownership and permissions.
+`scand` starts exactly that resolved file, with an environment of only
+`HOME`, `TMPDIR` and `USER` (macOS adds its own `__CF_USER_TEXT_ENCODING`).
+
+    scand process --out out.pdf --engine-dir ~/bin/scand-engines \
+        --reader engine:paddle --reader engine:ovis page1.jpg page2.jpg
+
+The model directory is the engine's default, where LM Studio downloads it
+(`~/.lmstudio/models/mlx-community/PaddleOCR-VL-1.8-8bit`,
+`~/.lmstudio/models/sahilchachra/ovisocr2-int8-mlx`), or another one after a
+`#`: `engine:ovis#/opt/models/ovisocr2-int8-mlx`. The directory needs
+`config.json`, `model.safetensors` and `tokenizer.json` (and, for PaddleOCR-VL,
+`preprocessor_config.json`); each must be a regular file (a symbolic link to
+one is followed; a FIFO or a device is refused), and is checked at start-up.
+
+`scand` identifies the model by a fingerprint of its `config.json` and of the
+header of its `model.safetensors` (not the weights). The fingerprint is
+advisory: it is used only to tell whether two readers name one model and
+whether a server loaded the model it was given. It is not a cryptographic
+check and does not protect against a model directory that was changed on
+purpose.
+
+Resolution (provisional defaults; flags on `process`, `scan` and `daemon`,
+config keys for the daemon):
+
+- `--paddle-max-dpi N` (`paddle_max_dpi`, default 200, 50 to 2400): crops of a
+  scan above this resolution are scaled down by the engine to it; at or below
+  it they are read as they are.
+- `--ovis-max-pixels N` (`ovis_max_pixels`, default 4194304 = 2048 x 2048,
+  200704 to 16777216): a page with more pixels is scaled down by the engine to
+  about this many.
+
+How they run: each engine is one child process per reader, started with the
+first batch of a run (or of the daemon's first document) and kept until
+`scand` ends, so the model is loaded once. It gets a document's items in
+batches (48 crops or 8 pages a request, fewer if the server's own limits are
+lower), on one extra thread, one batch at a time, while the other readers keep
+the `--workers` pool. A batch of block crops is sent as soon as it is full,
+while later pages are still being cut; the crops cut and not yet read are held
+to 256 MiB in all, and cutting waits for room. The two engines never run a
+batch at the same time: they share the GPU. Images travel only through the
+child's stdin; no file is written.
+
+When a batch fails: a batch has one deadline, the reader timeout plus 5 s a
+crop (PaddleOCR-VL) or 60 s a page (OvisOCR2), which covers both writing the
+request and getting the reply. A batch past it, a server that crashes, a
+server that answers before it has read the whole request or sends a reply no
+request asked for, a reply that breaks the protocol, and a server whose
+engine panicked (it says so in its reply and exits) fail that batch's items
+only: the server's whole process group is killed, the next batch starts a new
+one, at most once per document, and the document is still published with
+Vision's text where no reader voted. The engine's stderr (timings and counts)
+is not shown.
+
+When `scand` ends, by any path (the daemon's stop, an expired shutdown wait,
+an error, the end of `process` or `scan`), every engine server it started is
+killed and reaped first. Once the daemon is stopping, no new batch starts and
+the items still queued fail instead of being read.
+
+An engine reader counts as the same reader as any other reader of its model
+family (`engine:paddle` and `lmstudio:paddleocr-vl-1.8`, `engine:ovis` and
+`lmstudio:ovisocr2-mlx`), so such a list is refused rather than counting one
+model's answer twice. The family is a heuristic on the model id's name
+(`paddleocr` or `ovisocr` in it, in any case), because an LM Studio model id
+cannot be traced to a model directory: a renamed copy of the model is not
+caught, and an unrelated model whose id contains one of those words is
+refused. An engine cannot be a `--tiebreak` tier or the `--name-model`: the
+models only transcribe.
+
 ## Scan one job from the feeder
 
 ```sh
@@ -272,7 +363,8 @@ scand scan HOST [--port 1865] [--dpi 300] [--out-dir DIR] [--spool-dir DIR] \
     [--name NAME] [--record FILE] [--keep-spool] [--on-failure publish-partial|keep-spool] \
     [--blank-check ocr|pixels] [--blank-threshold X] \
     [--reader SPEC]... [--workers N] [--reader-timeout SECS] [--allow-remote-readers] \
-    [--show-text] [--strict] [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]
+    [--show-text] [--strict] [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none] \
+    [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS]
 ```
 
 Opens one ESC/I-2 session (the scanner's network scan protocol) with the
@@ -291,9 +383,11 @@ per complete side (written as `side-NNNN.jpg.part`, checked to be a whole JPEG,
 `manual`, the output folder and name, the `--on-failure` policy and
 `--keep-spool`; the phase `scanning`, `scanned` or `failed`, the failure kind
 if any; the job's state `open`, `held`, `all-blank` or `published`; the
-number of processing attempts; the publish intent and the published path; and
-per side its number, sheet, face, size, `complete` and `blank`; counts and
-kinds only, never page text). Side file names are never read from the
+number of processing attempts; the chosen file name and where it came from;
+the publish intent and the published path; and per side its number, sheet,
+face, size, `complete` and `blank`; counts and kinds only, never page text,
+except that with `--name-model` the chosen name, the publish intent and the
+published path hold the model-written file name). Side file names are never read from the
 manifest: they are derived from each side's number. The spool root and every
 job directory must be owned by you and not writable by group or others, and
 manifests and sides are opened without following symbolic links; anything
@@ -326,8 +420,8 @@ count and numbers of dropped sides go to stderr.
 published with `Staging::publish_numbered`, so a name that exists becomes
 `NAME (2).pdf`, never a replacement. The name is `--name`, or
 `Scan YYYY-MM-DD HH.MM.SS` in local time; a partial document gets
-` (incomplete)` added. (`src/scan/name.rs` has a marked place for a
-model-suggested name; none is built.) The path of the published PDF is the
+` (incomplete)` added; with `--name-model`, a model-written name (see
+**Document names from a model** below). The path of the published PDF is the
 only line on stdout. Before the PDF becomes visible, the name it will take
 and the SHA-256 and length of the staged file are recorded in the manifest
 (the publish intent), so a restart can tell whether that name holds this
@@ -355,7 +449,89 @@ the job finished or failed, whether the scanner is still reachable, and the
 feeder state if known.
 
 **Privacy.** Stderr holds counts, side numbers, timings and paths only; page
-text appears only with `--show-text`.
+text appears only with `--show-text`. With `--name-model` a model-written title
+is part of a path, and a path that holds one is printed as `<named by model>`
+instead (see below).
+
+### Document names from a model (`--name-model`)
+
+Off by default. Without it a document is named `Scan YYYY-MM-DD HH.MM.SS` (or
+by `--name`). With `--name-model SPEC` (config key `name_model`, on `scand scan`
+and `scand daemon`) the job asks a language model for a short title after OCR and
+correction and before it records the name it is about to publish, and
+publishes `YYYY-MM-DD Title.pdf`, the date being the day of the scan in local
+time. `SPEC` has the grammar of `--reader`: `claude:<model>` (the Claude Code
+CLI), `openai:<url>#<model>` or `lmstudio:<model>` (a server on this Mac).
+The name is chosen in this order. A name the job already recorded in its
+manifest is used exactly; this matters only when a job is recovered after a
+restart, and no model is called again. Otherwise a `--name` given explicitly
+wins, and then no model is called. Otherwise, with `--name-model`, the model's
+title is used. Otherwise the default name. The ` (incomplete)` suffix and the
+numbering of a name that is taken (` (2)`, ` (3)`) work as before.
+
+What it sends. The corrected text of the first page only (the first page kept
+after blank sides are dropped), in reading order, and nothing else: no image and
+no later page. Before it is sent, zero-width and text-direction characters are
+removed and every run of 5 or more digits is masked (each digit becomes `#`).
+A digit is a digit of any script. The digits of a run may be joined by spaces
+of any kind (including the no-break, narrow no-break and thin spaces),
+hyphens and dashes of any kind, and dots, so `1234 5678 9012`, `1234-5678`,
+`12 345` and a date written `2026-12-06` are masked too; a slash, a line break
+or any other character ends a run, so a date such as `12/31/2025`, a year, a
+small amount and a form number are shorter runs and are kept. Then `<` and `>`
+are written as `&lt;` and `&gt;`, and the text is cut to 2,000 characters at a
+word boundary. A first page with fewer than 5 words
+sends nothing and gets the default name.
+
+To whom. To the model named by `--name-model` and nowhere else. With
+`claude:<model>` this text leaves the Mac, through your Claude subscription.
+With `lmstudio:<model>` or an `openai:` URL on this machine it stays on this
+Mac; a host that is not this machine is refused unless `--allow-remote-readers`
+is given, as for readers. `--name-context none` (config key `name_context`;
+`first-page` is the default) turns the feature off, the same as no
+`--name-model`, so that one setting keeps everything on this Mac.
+`--name-timeout SECS` (config `name_timeout_seconds`, 5 to 300, default 30) is
+the deadline of the one request, which is made once and not retried.
+
+The request. The fixed instructions are the system part (a title of at most 8
+words that names the sender or organisation and the kind of document, in the
+document's language, with no personal identifiers such as account or identity
+numbers and no date). The page text is the user part, a delimited data
+section that it cannot close, and the instructions say it is data and not to be
+followed. The answer must be one JSON object `{"title":"..."}`; a code fence
+around it is tolerated, prose or another key is not. The title is untrusted
+and is cleaned: control characters, zero-width characters and every
+text-direction control (including the Arabic letter mark) are removed, `/`
+and `:` and the characters that look like them (fullwidth, small and other
+look-alike slashes and colons) become `-`, white space is collapsed, leading
+dots and trailing dots and spaces are stripped, and a title that is empty,
+over 80 characters, holds a run of 5 or more digits (by the same rule as the
+masking above, so `Account 1234-5678` is refused), or is not a valid `--name`
+is refused. This reduces the risk that
+a page steers the model; it does not remove it: a page could still make the
+title odd or wrong, but not a path, a hidden file or a long name.
+
+When it fails. On any failure (the model cannot be reached or fails, the
+deadline passes, the answer is not valid, the title is refused) the document
+gets the default name, and the log says `name: default (` and one of `too
+little text`, `timeout`, `model error`, `invalid answer`, `empty title` or
+`rejected title` `)`. A success is `name: model`. The title is text from your
+document: it is in the file name (and so in a notification, which shows the
+file name) and in the job's spool manifest (the chosen name and the publish
+intent), which is deleted with the spool after publishing, and never in a log
+line: a path with the title in it is printed as the folder followed by
+`<named by model>`. The macOS notification shows the real name, and
+`scand scan` prints the published path on stdout as before. The temporary file
+that is staged before publishing has a name made from the job's id, never the
+title.
+
+The name is recorded in the manifest, with where it came from (`explicit` for
+`--name`, `model`, or `default`), as soon as it is chosen and before
+anything is staged. A job that is recovered after a restart is published
+under exactly the recorded name and never asks the model again; a job that
+had not recorded a name yet gets the default name, also without the model.
+Once the daemon is stopping, a job that has just been named stops before
+staging and is recovered at the next start.
 
 ### First hardware test
 
@@ -391,8 +567,8 @@ scand daemon [--config FILE] [--print-config] [--observe-only] [--duration SECS]
     [--notify | --no-notify] [--pin-file FILE] \
     [--shutdown-wait SECS] [the settings of scand scan: --dpi, --out-dir, --spool-dir,
     --reader, --tiebreak, --tiebreak-context, --workers, --reader-timeout,
-    --allow-remote-readers, --keep-spool, --on-failure, --blank-check,
-    --blank-threshold, --strict]
+    --allow-remote-readers, --name-model, --name-context, --name-timeout,
+    --keep-spool, --on-failure, --blank-check, --blank-threshold, --strict]
 ```
 
 The daemon is the whole job of "put paper in the scanner and turn it on". It
@@ -529,11 +705,12 @@ specs name models, never keys).
 
 The keys are `readers`, `tiebreaks`, `tiebreak_context`, `out_dir`,
 `spool_dir`, `dpi`, `settle_seconds`, `notify`, `workers`,
-`reader_timeout_seconds`, `allow_remote_readers`, `blank_check`,
-`blank_threshold`, `on_failure`, `keep_spool`, `strict`, `scanner_address`,
+`reader_timeout_seconds`, `allow_remote_readers`, `name_model`, `name_context`,
+`name_timeout_seconds`, `blank_check`, `blank_threshold`, `on_failure`, `keep_spool`, `strict`, `scanner_address`,
 `escl_port`, `esci2_port`, `scanner_fingerprint`, `scanner_name`, `pin_file`,
 `shutdown_wait_seconds`, `max_side_mib`, `max_job_mib`, `max_sides`,
-`scan_deadline_seconds` and `min_free_mib`. Each key is the flag of the same
+`scan_deadline_seconds`, `min_free_mib`, `engine_dir`, `paddle_max_dpi` and
+`ovis_max_pixels` (see **Local engine readers**). Each key is the flag of the same
 name where there is one (`settle_seconds` is `--settle`,
 `reader_timeout_seconds` is `--reader-timeout`, and so on), and the scan
 settings mean what they mean for `scand scan`. `scanner_address` is a numeric
@@ -541,7 +718,10 @@ IP address (`null`, the default, for discovery);
 `scanner_fingerprint` is the certificate's SHA-256 in hex (`null` for trust on
 first use); `escl_port` and `esci2_port` default to 443 and 1865;
 `scanner_name` (default `ES-C320W`) is the Bonjour name to look for;
-`workers` is 1 to 64; `shutdown_wait_seconds` is at most 600. The limit keys
+`workers` is 1 to 64; `shutdown_wait_seconds` is at most 600; `name_model`
+(`null`, the default, is off) is a reader spec and, like the readers, may name
+a remote host only with `allow_remote_readers` (see **Document names from a
+model**). The limit keys
 and their defaults are under **Limits** above (`max_side_mib` 64,
 `max_job_mib` 4096, `max_sides` 400, `scan_deadline_seconds` 1800,
 `min_free_mib` 1024).

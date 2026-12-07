@@ -52,6 +52,7 @@ fn a_published_notice_names_the_file_and_says_when_it_is_incomplete() {
         name: "Scan 2026-12-06 14.30.12.pdf".to_owned(),
         pages: 3,
         incomplete: false,
+        model_named: false,
     };
     assert!(
         whole.text().contains("Scan 2026-12-06 14.30.12.pdf"),
@@ -63,6 +64,7 @@ fn a_published_notice_names_the_file_and_says_when_it_is_incomplete() {
         name: "Scan x (incomplete).pdf".to_owned(),
         pages: 1,
         incomplete: true,
+        model_named: false,
     };
     assert!(
         part.text().to_lowercase().contains("incomplete"),
@@ -80,6 +82,7 @@ fn a_published_notice_names_the_file_and_says_when_it_is_incomplete() {
         name: "r.pdf".to_owned(),
         pages: 2,
         incomplete: false,
+        model_named: false,
     };
     assert!(recovered.text().contains("r.pdf"), "{}", recovered.text());
     assert!(
@@ -105,6 +108,7 @@ fn control_characters_in_a_file_name_never_reach_the_text() {
         name: "a\nb\u{1b}[31mc\0d.pdf".to_owned(),
         pages: 1,
         incomplete: false,
+        model_named: false,
     };
     let text = notice.text();
     assert!(text.chars().all(|c| !c.is_control()), "{text:?}");
@@ -150,6 +154,7 @@ fn the_log_notifier_writes_one_line_per_notice() {
         name: "x.pdf".to_owned(),
         pages: 2,
         incomplete: false,
+        model_named: false,
     });
     let lines = log.all();
     assert_eq!(lines.len(), 2);
@@ -159,6 +164,37 @@ fn the_log_notifier_writes_one_line_per_notice() {
         "{lines:?}"
     );
     assert!(lines[1].contains("x.pdf"), "{lines:?}");
+}
+
+#[test]
+fn a_model_written_name_is_hidden_in_the_log_and_shown_in_the_notification() {
+    const TITLE: &str = "2026-12-06 ZEBRAFISHTITLE Statement.pdf";
+    let log = Arc::new(Lines::default());
+    let mut n = LogNotifier::new(log.clone());
+    let published = Notice::Published {
+        name: TITLE.to_owned(),
+        pages: 2,
+        incomplete: false,
+        model_named: true,
+    };
+    let recovered = Notice::Recovered {
+        name: TITLE.to_owned(),
+        pages: 2,
+        incomplete: true,
+        model_named: true,
+    };
+    n.notify(&published);
+    n.notify(&recovered);
+    let lines = log.all();
+    assert_eq!(lines.len(), 2);
+    for line in &lines {
+        assert!(!line.contains("ZEBRAFISH"), "{lines:?}");
+        assert!(line.contains(super::HIDDEN_NAME), "{lines:?}");
+    }
+    // The opt-in notification shows the name: that is where the owner
+    // learns it.
+    assert!(published.text().contains("ZEBRAFISHTITLE"));
+    assert!(recovered.text().contains("ZEBRAFISHTITLE"));
 }
 
 #[test]

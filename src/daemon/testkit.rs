@@ -87,6 +87,7 @@ pub(crate) fn scanned_ok() -> JobResult {
             path: PathBuf::from("/Users/Shared/Desktop/Scan 2026-12-06 14.30.12.pdf"),
             pages: 3,
             incomplete: false,
+            model_named: false,
         },
         6,
     )
@@ -116,6 +117,7 @@ pub(crate) fn jammed_after_two_sides() -> JobResult {
         path: PathBuf::from("/Users/Shared/Desktop/Scan 2026-12-06 14.30.12 (incomplete).pdf"),
         pages: 1,
         incomplete: true,
+        model_named: false,
     };
     r
 }

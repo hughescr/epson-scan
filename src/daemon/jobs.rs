@@ -39,6 +39,7 @@ use chrono::{DateTime, FixedOffset};
 
 use super::{JobEnd, JobRunner, JobTarget, Log, StartError};
 use crate::esci2::session::{ScanLimits, sleep_idle};
+use crate::namegen::NameModel;
 use crate::pipeline::cli::{Recognize, vision_recognize};
 use crate::reader::Reader;
 use crate::scan::acquire::{Acquired, acquire, scan_params};
@@ -66,6 +67,8 @@ pub struct JobSettings {
     pub readers: Vec<Box<dyn Reader>>,
     pub tiebreaks: Vec<Box<dyn Reader>>,
     pub tiebreak_context: Context,
+    /// The model that writes document titles (`name_model`), if any.
+    pub name_model: Option<NameModel>,
     /// The acquisition budgets (bytes, sides, deadline, free space).
     pub limits: SpoolLimits,
 }
@@ -89,13 +92,16 @@ impl JobSettings {
             tiebreak_context: self.tiebreak_context,
             strict: self.strict,
             show_text: false,
+            name_model: self.name_model.as_ref(),
             stop: None,
         }
     }
 
     /// The settings for a job recovered from the spool: its own recorded
     /// destination, name and policies, and this program's processing
-    /// settings.
+    /// settings, without the name model. A recovered job publishes under the
+    /// base name it recorded (used exactly), or, if it recorded none, the
+    /// default name; it never asks a model.
     #[must_use]
     pub fn recovery_settings<'a>(&'a self, info: &'a JobInfo, dpi: f64) -> Settings<'a> {
         Settings {
@@ -103,6 +109,7 @@ impl JobSettings {
             name: info.name.as_deref(),
             keep_spool: info.keep_spool,
             on_failure: info.on_failure,
+            name_model: None,
             ..self.scan_settings(dpi)
         }
     }

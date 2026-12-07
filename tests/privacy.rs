@@ -283,6 +283,27 @@ fn the_readme_says_exactly_what_each_tiebreak_context_level_sends() {
 }
 
 #[test]
+fn the_readme_says_exactly_what_name_model_sends_and_to_whom() {
+    let readme = readme();
+    for needed in [
+        "Off by default.",
+        "The corrected text of the first page only",
+        "no image and no later page",
+        "every run of 5 or more digits is masked",
+        "`12/31/2025`, a year, a small amount and a form number are shorter runs and are kept",
+        "the text is cut to 2,000 characters at a word boundary",
+        "A first page with fewer than 5 words sends nothing",
+        "To the model named by `--name-model` and nowhere else",
+        "With `claude:<model>` this text leaves the Mac",
+        "a host that is not this machine is refused unless `--allow-remote-readers` is given",
+        "`--name-context none` (config key `name_context`; `first-page` is the default) turns the feature off",
+        "and never in a log line",
+    ] {
+        assert!(readme.contains(needed), "the README lacks: {needed}");
+    }
+}
+
+#[test]
 fn a05_read_errors_name_their_kind_and_never_their_payload() {
     let payload = format!("{SECRET} payload");
     let errors = [
@@ -414,6 +435,7 @@ fn a05_scan_job_output_holds_no_document_text() {
         tiebreak_context: tiebreak::Context::default(),
         strict: false,
         show_text: false,
+        name_model: None,
         stop: None,
     };
     let text_page = vision::Page {

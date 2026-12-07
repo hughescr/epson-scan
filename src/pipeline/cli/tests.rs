@@ -34,6 +34,33 @@ fn error(list: &[&str]) -> String {
 }
 
 #[test]
+fn a_value_option_refuses_an_empty_value_or_the_next_option() {
+    for option in [
+        "--out",
+        "--reader",
+        "--tiebreak",
+        "--tiebreak-context",
+        "--reader-timeout",
+        "--workers",
+        "--dpi",
+        "--expected",
+        "--dump-readings",
+        "--engine-dir",
+    ] {
+        let mut list = vec!["--out", "o.pdf"];
+        if option == "--out" {
+            list.clear();
+        }
+        let empty = error(&[&list[..], &[option, "", "a.jpg"]].concat());
+        assert!(empty.contains(option), "{option}: {empty}");
+        assert!(empty.contains("empty"), "{option}: {empty}");
+        let swallowed = error(&[&list[..], &[option, "--strict", "a.jpg"]].concat());
+        assert!(swallowed.contains(option), "{option}: {swallowed}");
+        assert!(swallowed.contains("--strict"), "{option}: {swallowed}");
+    }
+}
+
+#[test]
 fn a_full_command_line_parses() {
     let parsed = parse_args(&args(&[
         "--out",

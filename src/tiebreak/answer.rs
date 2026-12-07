@@ -85,7 +85,7 @@ fn letter(value: &str, candidates: usize) -> Verdict {
 
 /// The reply without one surrounding code fence, or `None` for a fence that
 /// is not closed or not on its own lines.
-fn unfence(reply: &str) -> Option<&str> {
+pub(crate) fn unfence(reply: &str) -> Option<&str> {
     let text = reply.trim();
     let Some(rest) = text.strip_prefix("```") else {
         return Some(text);

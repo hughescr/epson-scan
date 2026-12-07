@@ -6,8 +6,15 @@
 //!               [--reader-timeout SECS] [--allow-remote-readers]
 //!               [--show-text] [--strict]
 //!               [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]
+//!               [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]
 //!               PAGE.jpg...
 //! ```
+//!
+//! `--engine-dir` names the directory of the local engines' server programs
+//! (`paddle-serve`, `ovis-serve`) for `engine:` readers; without it they are
+//! looked for beside the running `scand`. `--paddle-max-dpi` (default 200)
+//! and `--ovis-max-pixels` (default 4194304, 2048 x 2048) cap the resolution
+//! the two engines read at (see [`crate::reader::engine`]).
 //!
 //! After every page is prepared and before the PDF is written, each
 //! `--tiebreak` tier settles the disputes the readers left (see
@@ -70,22 +77,30 @@ use std::time::{Duration, Instant};
 use super::crop::ImageIoCutter;
 use super::{
     DEFAULT_DPI, DEFAULT_WORKERS, MAX_DPI, MIN_DPI, Options, PreparedPage, expected_json,
-    jpeg_is_complete, omissions, prepare, write_pdf,
+    jpeg_is_complete, omissions, prepare_stoppable, write_pdf,
 };
 use crate::publish::{self, Staging};
+use crate::reader::engine::{
+    EngineOptions, MAX_OVIS_MAX_PIXELS, MAX_PADDLE_MAX_DPI, MIN_OVIS_MAX_PIXELS, MIN_PADDLE_MAX_DPI,
+};
 use crate::reader::{
     DEFAULT_TIMEOUT, MAX_TIMEOUT_SECS, MIN_TIMEOUT_SECS, Reader, ReaderSpec, SpecOptions, distinct,
-    parse_spec,
+    parse_spec, parse_spec_with_engines,
 };
 use crate::tiebreak::{self, Context};
 use crate::vision;
 
 const USAGE: &str = "usage: scand process --out FILE.pdf [--reader SPEC]... [--workers N] [--dpi N] [--expected FILE.json] [--dump-readings DIR]\n  \
 [--reader-timeout SECS] [--allow-remote-readers] [--show-text] [--strict]\n  \
-[--tiebreak SPEC]... [--tiebreak-context document|paragraph|none] PAGE.jpg...\n  \
-SPEC is claude:<model>, openai:<base-url>#<model> or lmstudio:<model>,\n  \
-optionally prefixed page= (one call per page image) or block= (one call per\n  \
-layout block crop); a model with paddleocr in its id reads blocks, any other pages.\n  \
+[--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]\n  \
+[--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N] PAGE.jpg...\n  \
+SPEC is claude:<model>, openai:<base-url>#<model>, lmstudio:<model>, or a local\n  \
+engine engine:paddle[#<model-dir>] or engine:ovis[#<model-dir>] (its server program\n  \
+is beside scand or in --engine-dir), optionally prefixed page= (one call per page\n  \
+image) or block= (one call per layout block crop); a model with paddleocr in its id\n  \
+reads blocks, any other pages.\n  \
+--paddle-max-dpi caps engine:paddle's input resolution (default 200);\n  \
+--ovis-max-pixels caps engine:ovis's pixels per page (default 4194304).\n  \
 --tiebreak SPEC (no scope prefix) settles the words the readers disputed, in order\n  \
 of tier; its requests hold pictures of lines of the page and, by default, the\n  \
 document's text";
@@ -129,7 +144,24 @@ pub(crate) fn next_value<'a>(
     rest: &mut std::slice::Iter<'a, OsString>,
     name: &str,
 ) -> Result<&'a OsString, String> {
-    rest.next().ok_or_else(|| format!("{name} needs a value"))
+    let value = rest.next().ok_or_else(|| format!("{name} needs a value"))?;
+    check_value(name, value)?;
+    Ok(value)
+}
+
+/// A value-taking option's value must be there: not empty, and not the next
+/// option (a token that starts with `--`, as when the value was left out).
+pub(crate) fn check_value(name: &str, value: &OsString) -> Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("{name} needs a value, got an empty one"));
+    }
+    if value.as_encoded_bytes().starts_with(b"--") {
+        return Err(format!(
+            "{name} needs a value, got the option {:?} (a value cannot start with --)",
+            value.to_string_lossy()
+        ));
+    }
+    Ok(())
 }
 
 /// The value of `--reader-timeout`: whole seconds, from
@@ -167,6 +199,57 @@ fn parse_dpi(text: &str) -> Result<f64, String> {
         .ok_or_else(|| format!("--dpi needs a number from {MIN_DPI} to {MAX_DPI}, got {text:?}"))
 }
 
+/// The value of `--paddle-max-dpi`: a whole number from
+/// [`MIN_PADDLE_MAX_DPI`] to [`MAX_PADDLE_MAX_DPI`].
+pub(crate) fn parse_paddle_max_dpi(text: &str) -> Result<u32, String> {
+    text.parse::<u32>()
+        .ok()
+        .filter(|d| (MIN_PADDLE_MAX_DPI..=MAX_PADDLE_MAX_DPI).contains(d))
+        .ok_or_else(|| {
+            format!(
+                "--paddle-max-dpi needs a whole number from {MIN_PADDLE_MAX_DPI} to {MAX_PADDLE_MAX_DPI}, got {text:?}"
+            )
+        })
+}
+
+/// The value of `--ovis-max-pixels`: a whole number from
+/// [`MIN_OVIS_MAX_PIXELS`] to [`MAX_OVIS_MAX_PIXELS`].
+pub(crate) fn parse_ovis_max_pixels(text: &str) -> Result<u64, String> {
+    text.parse::<u64>()
+        .ok()
+        .filter(|p| (MIN_OVIS_MAX_PIXELS..=MAX_OVIS_MAX_PIXELS).contains(p))
+        .ok_or_else(|| {
+            format!(
+                "--ovis-max-pixels needs a whole number from {MIN_OVIS_MAX_PIXELS} to {MAX_OVIS_MAX_PIXELS}, got {text:?}"
+            )
+        })
+}
+
+/// The engine options of a command line: `--engine-dir`,
+/// `--paddle-max-dpi`, `--ovis-max-pixels`. `Ok(true)` if `option` was one of
+/// them (its value taken from `rest`).
+pub(crate) fn engine_option(
+    option: &str,
+    rest: &mut std::slice::Iter<'_, OsString>,
+    engines: &mut EngineOptions,
+) -> Result<bool, String> {
+    match option {
+        "--engine-dir" => {
+            engines.dir = Some(PathBuf::from(next_value(rest, option)?));
+        }
+        "--paddle-max-dpi" => {
+            engines.paddle_max_dpi =
+                parse_paddle_max_dpi(&next_value(rest, option)?.to_string_lossy())?;
+        }
+        "--ovis-max-pixels" => {
+            engines.ovis_max_pixels =
+                parse_ovis_max_pixels(&next_value(rest, option)?.to_string_lossy())?;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
 /// Parse the arguments after `process`.
 ///
 /// # Errors
@@ -187,10 +270,14 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
     let mut dump_readings = None;
     let mut tiebreak_specs: Vec<String> = Vec::new();
     let mut tiebreak_context = Context::default();
+    let mut engines = EngineOptions::default();
 
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         let text = arg.to_string_lossy();
+        if engine_option(&text, &mut rest, &mut engines)? {
+            continue;
+        }
         match &*text {
             "--out" => out = Some(PathBuf::from(next_value(&mut rest, "--out")?)),
             "--reader" => {
@@ -247,7 +334,9 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
     };
     let specs = specs
         .iter()
-        .map(|spec| parse_spec(spec, &options).map_err(|e| format!("--reader: {e}")))
+        .map(|spec| {
+            parse_spec_with_engines(spec, &options, &engines).map_err(|e| format!("--reader: {e}"))
+        })
         .collect::<Result<Vec<_>, _>>()?;
     distinct(&specs).map_err(|e| format!("--reader: {e}"))?;
     let readers = specs.iter().map(ReaderSpec::build).collect();
@@ -272,7 +361,8 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
 /// The tiebreaker tiers of `--tiebreak` specs. They follow the reader grammar
 /// without a scope prefix (a tier gets all of a request's pictures in one
 /// call, whatever the model), the same loopback rule and the same duplicate
-/// check.
+/// check. A local engine (`engine:`) is refused: its models only transcribe
+/// and cannot answer a tiebreak question.
 pub(crate) fn parse_tiebreaks(
     specs: &[String],
     options: &SpecOptions,
@@ -283,6 +373,12 @@ pub(crate) fn parse_tiebreaks(
             if spec.starts_with("page=") || spec.starts_with("block=") {
                 return Err(format!(
                     "--tiebreak: {spec:?} has a scope prefix; a scope is only for --reader"
+                ));
+            }
+            if spec.starts_with("engine:") {
+                return Err(format!(
+                    "--tiebreak: {spec:?} is a local OCR engine; it reads text only and cannot \
+                     answer a tiebreak question (use it as a --reader)"
                 ));
             }
             parse_spec(spec, options).map_err(|e| format!("--tiebreak: {e}"))
@@ -498,6 +594,7 @@ fn run_checked(
         // Raw readings are held only to be written out.
         keep_readings: args.dump_readings.is_some(),
         show_text: args.show_text,
+        stop: None,
     };
     let pages = prepare_pages(images, recognize, &settings, err)?;
 
@@ -634,6 +731,9 @@ pub(crate) struct PageSettings<'a> {
     /// Hold the readers' raw text (only to write it out).
     pub keep_readings: bool,
     pub show_text: bool,
+    /// The daemon's stop flag: once set, no new engine batch starts
+    /// ([`prepare_stoppable`]).
+    pub stop: Option<&'a std::sync::atomic::AtomicBool>,
 }
 
 /// Recognise and correct every page, then settle the readers' disputes with
@@ -655,14 +755,21 @@ pub(crate) fn prepare_pages(
         keep_readings: settings.keep_readings,
         ..Options::default()
     };
-    let mut pages =
-        prepare(images, || recognize(images), settings.readers, &options).map_err(|e| {
-            if settings.show_text {
-                e.reveal().to_string()
-            } else {
-                e.to_string()
-            }
-        })?;
+    let mut pages = prepare_stoppable(
+        images,
+        || recognize(images),
+        settings.readers,
+        &options,
+        &ImageIoCutter,
+        settings.stop,
+    )
+    .map_err(|e| {
+        if settings.show_text {
+            e.reveal().to_string()
+        } else {
+            e.to_string()
+        }
+    })?;
 
     // The disputes of the whole document go to the tiebreaker tiers, if any
     // were asked for. With none, nothing is sent anywhere.

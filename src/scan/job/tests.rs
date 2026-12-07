@@ -12,6 +12,8 @@ use chrono::{DateTime, FixedOffset, TimeZone};
 use super::{BlankCheck, OnFailure, Settings, finish};
 use crate::esci2::session::ScanSink;
 use crate::esci2::token::{DeviceError, ImageFormat, PageEnd, PageStart, ParaParams, Side};
+use crate::namegen::NameModel;
+use crate::namegen::testkit::Scripted;
 use crate::scan::acquire::Acquired;
 use crate::scan::name::{NameSuggester, NoSuggestion};
 use crate::scan::outcome::{
@@ -21,7 +23,7 @@ use crate::scan::testkit::{
     BLANK, BLANK_GREY, FakeReader, FakeVision, PENCIL, Sees, TEXT_A, TEXT_B, pdf_page_count,
     pdf_page_text,
 };
-use crate::spool::{JobParams, MANIFEST_NAME, Manifest, Phase, Spool};
+use crate::spool::{JobParams, MANIFEST_NAME, Manifest, NameSource, Phase, RecordedName, Spool};
 use crate::testdir::Scratch;
 use crate::trigger::Feeder;
 
@@ -139,6 +141,7 @@ fn settings(out_dir: &Path) -> Settings<'_> {
         tiebreak_context: crate::tiebreak::Context::default(),
         strict: false,
         show_text: false,
+        name_model: None,
         stop: None,
     }
 }
@@ -276,7 +279,8 @@ fn kept_sides_become_a_pdf_in_scan_order_and_the_spool_goes() {
         Document::Published {
             path: path.clone(),
             pages: 2,
-            incomplete: false
+            incomplete: false,
+            model_named: false,
         }
     );
     assert_eq!(ran.result.scan, ScanEnd::Complete);
@@ -541,7 +545,8 @@ fn a_failed_scan_publishes_the_completed_sides_as_incomplete_and_leaves_the_torn
         Document::Published {
             path: path.clone(),
             pages: 2,
-            incomplete: true
+            incomplete: true,
+            model_named: false,
         }
     );
     assert_eq!(ran.result.sides_scanned, 2);
@@ -909,4 +914,410 @@ fn show_text_is_what_turns_page_text_on_in_the_summaries() {
         "{}",
         ran.stderr
     );
+}
+
+// ---- model-written names (--name-model) ------------------------------------------------------------------------
+
+/// Run a job whose first page is [`TEXT_A`] with `namer` as the title model.
+fn run_titled(d: &Dirs, namer: &NameModel, sides: &[&[u8]], acquired: Acquired) -> Ran {
+    let vision = FakeVision::standard();
+    let spool = spool_with(&d.scratch, sides, false);
+    let mut s = settings(&d.out);
+    s.name_model = Some(namer);
+    run(spool, acquired, &s, &vision)
+}
+
+#[test]
+fn a_model_title_names_the_file_with_the_scan_date() {
+    let d = dirs();
+    let model = Scripted::titling("Acme Electric Bill");
+    let namer = model.namer();
+    let ran = run_titled(&d, &namer, &[TEXT_A], complete());
+    // The scan date is 2026-12-06 14:30 local, whatever the UTC date.
+    assert_eq!(d.out_names(), ["2026-12-06 Acme Electric Bill.pdf"]);
+    assert!(matches!(
+        ran.result.document,
+        Document::Published {
+            incomplete: false,
+            ..
+        }
+    ));
+    assert_eq!(model.calls(), 1);
+    assert!(ran.stderr.contains("name: model"), "{}", ran.stderr);
+}
+
+#[test]
+fn the_model_gets_the_first_kept_pages_text_only() {
+    const SECOND: &str = "SENTINELTWO appears only on the second page";
+    let d = dirs();
+    let vision = FakeVision::new();
+    vision.sees(
+        TEXT_A,
+        900,
+        360,
+        Sees::Lines(vec![
+            "SENTINELONE Bank statement for your savings account".to_owned(),
+            "Account 1234 5678 9012 closes on 12/31/2026".to_owned(),
+        ]),
+    );
+    vision.sees(TEXT_B, 1275, 2100, Sees::Lines(vec![SECOND.to_owned()]));
+    let model = Scripted::titling("Bank Statement");
+    let namer = model.namer();
+    // A blank side first: the first kept page is TEXT_A.
+    let spool = spool_with(&d.scratch, &[BLANK, TEXT_A, TEXT_B], false);
+    let mut s = settings(&d.out);
+    s.name_model = Some(&namer);
+    let _ = run(spool, complete(), &s, &vision);
+    let seen = model.seen();
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].text.contains("SENTINELONE"), "{}", seen[0].text);
+    assert!(!seen[0].text.contains("SENTINELTWO"), "{}", seen[0].text);
+    assert!(!seen[0].system.contains("SENTINEL"));
+    assert_eq!(seen[0].images, 0, "no image is sent");
+    // The account number is masked, the date and the word kept.
+    assert!(seen[0].text.contains("#### #### ####"), "{}", seen[0].text);
+    assert!(seen[0].text.contains("12/31/2026"), "{}", seen[0].text);
+    assert_eq!(d.out_names(), ["2026-12-06 Bank Statement.pdf"]);
+}
+
+#[test]
+fn every_failure_falls_back_to_the_default_name_and_logs_only_its_category() {
+    use crate::reader::ReadError;
+    let cases: Vec<(Result<String, ReadError>, &str)> = vec![
+        (
+            Err(ReadError::Timeout(std::time::Duration::from_secs(30))),
+            "timeout",
+        ),
+        (
+            Err(ReadError::Transport("ZEBRAFISHERR refused".to_owned())),
+            "model error",
+        ),
+        (Ok("ZEBRAFISHANSWER not json".to_owned()), "invalid answer"),
+        (Ok("{\"title\":\"  \"}".to_owned()), "empty title"),
+        (
+            Ok("{\"title\":\"ZEBRAFISHTITLE 123456\"}".to_owned()),
+            "rejected title",
+        ),
+    ];
+    for (reply, category) in cases {
+        let d = dirs();
+        let model = Scripted::new(vec![reply]);
+        let namer = model.namer();
+        let ran = run_titled(&d, &namer, &[TEXT_A], complete());
+        assert_eq!(d.out_names(), [format!("{STEM}.pdf")], "{category}");
+        assert!(
+            ran.stderr.contains(&format!("name: default ({category})")),
+            "{category}: {}",
+            ran.stderr
+        );
+        assert!(!ran.stderr.contains("ZEBRAFISH"), "{}", ran.stderr);
+        assert_eq!(model.calls(), 1, "one attempt, no retry");
+    }
+}
+
+#[test]
+fn an_explicit_name_wins_and_no_model_is_called() {
+    let d = dirs();
+    let vision = FakeVision::standard();
+    let model = Scripted::titling("Ignored");
+    let namer = model.namer();
+    let spool = spool_with(&d.scratch, &[TEXT_A], false);
+    let mut s = settings(&d.out);
+    s.name = Some("Mine");
+    s.name_model = Some(&namer);
+    let ran = run(spool, complete(), &s, &vision);
+    assert_eq!(d.out_names(), ["Mine.pdf"]);
+    assert_eq!(model.calls(), 0);
+    assert!(!ran.stderr.contains("name:"), "{}", ran.stderr);
+}
+
+#[test]
+fn a_first_page_of_fewer_than_five_words_makes_no_call() {
+    let d = dirs();
+    let vision = FakeVision::new();
+    vision.sees(
+        TEXT_A,
+        900,
+        360,
+        Sees::Lines(vec!["Two words".to_owned(), "and two".to_owned()]),
+    );
+    let model = Scripted::titling("Never Used");
+    let namer = model.namer();
+    let spool = spool_with(&d.scratch, &[TEXT_A], false);
+    let mut s = settings(&d.out);
+    s.name_model = Some(&namer);
+    let ran = run(spool, complete(), &s, &vision);
+    assert_eq!(model.calls(), 0);
+    assert_eq!(d.out_names(), [format!("{STEM}.pdf")]);
+    assert!(
+        ran.stderr.contains("name: default (too little text)"),
+        "{}",
+        ran.stderr
+    );
+}
+
+#[test]
+fn no_model_configured_changes_nothing() {
+    let d = dirs();
+    let vision = FakeVision::standard();
+    let spool = spool_with(&d.scratch, &[TEXT_A], false);
+    let ran = run(spool, complete(), &settings(&d.out), &vision);
+    assert_eq!(d.out_names(), [format!("{STEM}.pdf")]);
+    assert!(!ran.stderr.contains("name:"), "{}", ran.stderr);
+}
+
+#[test]
+fn the_incomplete_suffix_follows_a_model_title() {
+    let d = dirs();
+    let model = Scripted::titling("Acme Electric Bill");
+    let namer = model.namer();
+    let vision = FakeVision::standard();
+    let spool = spool_with(&d.scratch, &[TEXT_A], true);
+    let mut s = settings(&d.out);
+    s.name_model = Some(&namer);
+    let ran = run(spool, failed(Failure::Stalled), &s, &vision);
+    assert_eq!(
+        d.out_names(),
+        ["2026-12-06 Acme Electric Bill (incomplete).pdf"]
+    );
+    assert!(matches!(
+        ran.result.document,
+        Document::Published {
+            incomplete: true,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn a_taken_model_name_is_numbered_and_the_other_file_is_untouched() {
+    let d = dirs();
+    let taken = d.out.join("2026-12-06 Acme Electric Bill.pdf");
+    fs::write(&taken, b"mine").unwrap();
+    let model = Scripted::titling("Acme Electric Bill");
+    let namer = model.namer();
+    let ran = run_titled(&d, &namer, &[TEXT_A], complete());
+    assert_eq!(fs::read(&taken).unwrap(), b"mine");
+    let Document::Published { path, .. } = ran.result.document else {
+        panic!()
+    };
+    assert_eq!(path, d.out.join("2026-12-06 Acme Electric Bill (2).pdf"));
+}
+
+#[test]
+fn a_job_with_a_recorded_name_publishes_under_exactly_that_name_and_never_asks_the_model() {
+    // Titles that end the way a numbered or incomplete file name does are
+    // kept whole: the recorded base name is used exactly, not re-derived
+    // from a path.
+    for base in [
+        "2026-12-06 Recorded Title",
+        "2026-12-06 Minutes (2)",
+        "2026-12-06 Draft (incomplete)",
+    ] {
+        let d = dirs();
+        let vision = FakeVision::standard();
+        let model = Scripted::titling("A Different Title");
+        let namer = model.namer();
+        let mut spool = spool_with(&d.scratch, &[TEXT_A], false);
+        spool
+            .set_name(RecordedName {
+                base: base.to_owned(),
+                source: NameSource::Model,
+            })
+            .unwrap();
+        let mut s = settings(&d.out);
+        s.name_model = Some(&namer);
+        let ran = run(spool, complete(), &s, &vision);
+        assert_eq!(model.calls(), 0, "{base}");
+        assert_eq!(d.out_names(), [format!("{base}.pdf")], "{base}");
+        assert!(ran.stderr.contains("name: recorded"), "{}", ran.stderr);
+        assert!(!ran.stderr.contains(base), "{base}: {}", ran.stderr);
+        assert!(matches!(
+            ran.result.document,
+            Document::Published {
+                model_named: true,
+                ..
+            }
+        ));
+    }
+}
+
+#[test]
+fn a_recorded_name_of_an_incomplete_job_gets_one_suffix() {
+    let d = dirs();
+    let vision = FakeVision::standard();
+    let model = Scripted::titling("Not Used");
+    let namer = model.namer();
+    let mut spool = spool_with(&d.scratch, &[TEXT_A], true);
+    spool
+        .set_name(RecordedName {
+            base: "2026-12-06 Recorded Title".to_owned(),
+            source: NameSource::Model,
+        })
+        .unwrap();
+    let mut s = settings(&d.out);
+    s.name_model = Some(&namer);
+    let _ = run(spool, failed(Failure::Stalled), &s, &vision);
+    assert_eq!(model.calls(), 0);
+    assert_eq!(
+        d.out_names(),
+        ["2026-12-06 Recorded Title (incomplete).pdf"]
+    );
+}
+
+#[test]
+fn the_chosen_name_and_its_source_are_recorded_before_anything_is_staged() {
+    // A crash right after the intent is recorded: the staging file is left
+    // in the output folder (as a real crash would leave it) and the
+    // manifest holds the name and its source.
+    use crate::publish::fault::{self, Point};
+    const TITLE: &str = "ZEBRAFISHTITLE Statement";
+    let d = dirs();
+    let model = Scripted::titling(TITLE);
+    let namer = model.namer();
+    let vision = FakeVision::standard();
+    let spool = spool_with(&d.scratch, &[TEXT_A], false);
+    let dir = spool.dir().to_path_buf();
+    let mut s = settings(&d.out);
+    s.name_model = Some(&namer);
+    fault::reset();
+    fault::crash_at(Point::IntentRecorded, 0);
+    let crashed = fault::crashes(|| {
+        let _ = run(spool, complete(), &s, &vision);
+    });
+    fault::reset();
+    assert!(crashed);
+    let recorded = manifest_in(&dir).name.expect("the name is recorded");
+    assert_eq!(recorded.base, format!("2026-12-06 {TITLE}"));
+    assert_eq!(recorded.source, NameSource::Model);
+    // The staging file is there, named after the job, never the title.
+    let staged = d.out_names();
+    assert_eq!(staged.len(), 1, "{staged:?}");
+    assert!(staged[0].starts_with(".job-1"), "{staged:?}");
+    assert!(!staged[0].contains("ZEBRAFISH"), "{staged:?}");
+}
+
+#[test]
+fn a_stop_that_arrives_during_naming_stages_nothing() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    let d = dirs();
+    let model = Scripted::titling("Acme Electric Bill");
+    let stop = Arc::new(AtomicBool::new(false));
+    model.raising(Arc::clone(&stop));
+    let namer = model.namer();
+    let vision = FakeVision::standard();
+    let spool = spool_with(&d.scratch, &[TEXT_A], false);
+    let dir = spool.dir().to_path_buf();
+    let mut s = settings(&d.out);
+    s.name_model = Some(&namer);
+    s.stop = Some(&stop);
+    let ran = run(spool, complete(), &s, &vision);
+    assert_eq!(model.calls(), 1);
+    assert_eq!(
+        ran.result.document,
+        Document::NotPublished(NoDocument::Deferred)
+    );
+    assert!(d.out_names().is_empty(), "{:?}", d.out_names());
+    // The name is kept for the next start, which does not ask again.
+    let m = manifest_in(&dir);
+    assert_eq!(
+        m.name.map(|n| n.base),
+        Some("2026-12-06 Acme Electric Bill".to_owned())
+    );
+    assert!(m.intent.is_none());
+}
+
+#[test]
+fn the_title_is_in_the_file_name_but_in_no_log_line() {
+    const TITLE: &str = "ZEBRAFISHTITLE Statement";
+    // Published, published under a number, and failing to publish.
+    for scenario in ["plain", "taken", "unwritable"] {
+        let d = dirs();
+        let model = Scripted::titling(TITLE);
+        let namer = model.namer();
+        let vision = FakeVision::standard();
+        let spool = spool_with(&d.scratch, &[TEXT_A], false);
+        match scenario {
+            "taken" => {
+                fs::write(d.out.join(format!("2026-12-06 {TITLE}.pdf")), b"mine").unwrap();
+            }
+            "unwritable" => {
+                fs::set_permissions(&d.out, fs::Permissions::from_mode(0o500)).unwrap();
+            }
+            _ => {}
+        }
+        let mut s = settings(&d.out);
+        s.name_model = Some(&namer);
+        let ran = run(spool, complete(), &s, &vision);
+        fs::set_permissions(&d.out, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(model.calls(), 1, "{scenario}");
+        if scenario == "unwritable" {
+            assert!(
+                matches!(
+                    ran.result.document,
+                    Document::NotPublished(NoDocument::Failed(_))
+                ),
+                "{:?}",
+                ran.result.document
+            );
+        } else {
+            let Document::Published { path, .. } = &ran.result.document else {
+                panic!("{scenario}: {:?}", ran.result.document)
+            };
+            // It is the file's name, and the notification shows the file name.
+            assert!(
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .contains("ZEBRAFISHTITLE"),
+                "{path:?}"
+            );
+        }
+        // Every line the job logged, and the failure it carries.
+        let mut everything = ran.stderr.clone();
+        if let Document::NotPublished(NoDocument::Failed(why)) = &ran.result.document {
+            everything.push_str(why);
+        }
+        everything.push_str(&ran.result.warnings.join("\n"));
+        assert!(
+            !everything.contains("ZEBRAFISH"),
+            "{scenario}: {everything}"
+        );
+        assert!(
+            everything.contains("name: model"),
+            "{scenario}: {everything}"
+        );
+    }
+}
+
+#[test]
+fn a_job_that_did_not_publish_keeps_its_model_name_for_the_next_start() {
+    // A failed publish keeps the spool; its manifest records the chosen base
+    // name and its source, so the next start publishes under the same name
+    // without asking the model again. The manifest is the job's private
+    // record (mode 0600 in a 0700 folder), not a log.
+    let d = dirs();
+    let model = Scripted::titling("ZEBRAFISHTITLE Statement");
+    let namer = model.namer();
+    let vision = FakeVision::standard();
+    let spool = spool_with(&d.scratch, &[TEXT_A], false);
+    fs::set_permissions(&d.out, fs::Permissions::from_mode(0o500)).unwrap();
+    let mut s = settings(&d.out);
+    s.name_model = Some(&namer);
+    let ran = run(spool, complete(), &s, &vision);
+    fs::set_permissions(&d.out, fs::Permissions::from_mode(0o700)).unwrap();
+    let SpoolFate::Kept(dir) = &ran.result.spool else {
+        panic!("{:?}", ran.result.spool)
+    };
+    let m = manifest_in(dir);
+    assert_eq!(
+        m.name,
+        Some(RecordedName {
+            base: "2026-12-06 ZEBRAFISHTITLE Statement".to_owned(),
+            source: NameSource::Model,
+        })
+    );
+    assert!(m.intent.is_none());
+    assert!(!ran.stderr.contains("ZEBRAFISH"), "{}", ran.stderr);
 }

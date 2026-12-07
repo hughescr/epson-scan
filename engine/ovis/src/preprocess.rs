@@ -17,6 +17,48 @@ pub const PATCH_DIM: usize = 3 * PATCH * PATCH;
 pub const MIN_PIXELS: usize = 448 * 448;
 pub const MAX_PIXELS: usize = 2880 * 2880;
 
+/// Longest source side accepted, checked from the image header before decoding.
+pub const MAX_SOURCE_SIDE: usize = 40_000;
+/// Most source pixels accepted, checked from the image header before decoding.
+pub const MAX_SOURCE_PIXELS: usize = 250_000_000;
+/// Largest long-to-short side ratio the model's image processor accepts.
+pub const MAX_ASPECT_RATIO: f64 = 200.0;
+
+/// Source size limits, checked from the header before any pixel buffer is
+/// allocated: no zero side, no side above `MAX_SOURCE_SIDE`, at most
+/// `MAX_SOURCE_PIXELS` pixels.
+pub fn check_source_dims(width: usize, height: usize) -> Result<(), String> {
+    if width == 0 || height == 0 {
+        return Err(format!("empty image ({width}x{height})"));
+    }
+    if width > MAX_SOURCE_SIDE || height > MAX_SOURCE_SIDE {
+        return Err(format!("image is {width}x{height} px: a side above {MAX_SOURCE_SIDE} px"));
+    }
+    if width.checked_mul(height).is_none_or(|n| n > MAX_SOURCE_PIXELS) {
+        return Err(format!("image is {width}x{height} px: more than {MAX_SOURCE_PIXELS} pixels"));
+    }
+    Ok(())
+}
+
+/// A reader for `bytes` with the format guessed from its content and
+/// `image`'s default limits: no side limit (`check_source_dims` decides),
+/// and its 512 MiB `max_alloc`, which caps the decoders' internal buffers
+/// (PNG ancillary chunks such as a compressed ICC profile). The output
+/// buffer, sized by `DynamicImage::from_decoder` after `check_source_dims`
+/// passed, is not subject to it.
+fn reader(bytes: &[u8]) -> Result<image::ImageReader<std::io::Cursor<&[u8]>>, String> {
+    image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|e| format!("{e}"))
+}
+
+/// Image dimensions from the header only, (height, width); an error for a
+/// size outside `check_source_dims`.
+pub fn header_dims(bytes: &[u8]) -> Result<(usize, usize), String> {
+    let (w, h) = reader(bytes)?.into_dimensions().map_err(|e| format!("{e}"))?;
+    let (w, h) = (w as usize, h as usize);
+    check_source_dims(w, h)?;
+    Ok((h, w))
+}
+
 /// An RGB image, 8 bits per channel, row-major HWC.
 #[derive(Clone)]
 pub struct Rgb8 {
@@ -26,8 +68,15 @@ pub struct Rgb8 {
 }
 
 impl Rgb8 {
+    /// Decode JPEG or PNG bytes to RGB8. The size is checked from the header
+    /// (`check_source_dims`) before the pixel buffer is allocated; the pixels
+    /// are what `image::load_from_memory` gives.
     pub fn decode(bytes: &[u8]) -> Result<Rgb8, String> {
-        let img = image::load_from_memory(bytes).map_err(|e| format!("decode: {e}"))?;
+        use image::ImageDecoder;
+        let decoder = reader(bytes)?.into_decoder().map_err(|e| format!("decode: {e}"))?;
+        let (w, h) = decoder.dimensions();
+        check_source_dims(w as usize, h as usize)?;
+        let img = image::DynamicImage::from_decoder(decoder).map_err(|e| format!("decode: {e}"))?;
         let rgb = img.to_rgb8();
         Ok(Rgb8 { width: rgb.width() as usize, height: rgb.height() as usize, data: rgb.into_raw() })
     }
@@ -44,6 +93,34 @@ impl Grid {
     pub fn for_image(h: usize, w: usize, min_pixels: usize, max_pixels: usize) -> Grid {
         let (rh, rw) = smart_resize(h, w, PATCH * MERGE, min_pixels, max_pixels);
         Grid { height: rh / PATCH, width: rw / PATCH }
+    }
+    /// `for_image` for header dimensions that size prompts and GPU buffers:
+    /// an error, before anything is allocated, for a source outside
+    /// `check_source_dims`, an aspect ratio the model's processor rejects, or
+    /// a grid above `max_pixels`.
+    ///
+    /// Aspect rule: OvisOCR2's processor (`Qwen2VLImageProcessorFast`, run in
+    /// the reference as mlx-vlm 0.8.3
+    /// `models/qwen3_vl/processing_qwen3_vl.py::_smart_resize_image`, a port of
+    /// transformers `qwen2_vl/image_processing_qwen2_vl.py::smart_resize`)
+    /// raises `ValueError` when `max(h, w) / min(h, w) > 200`. Within that
+    /// ratio its `max_pixels` branch needs no one-cell floor once
+    /// `max_pixels >= 200 * 32^2 = 204,800` (the card's 2880^2 included), so
+    /// the result stays within `max_pixels`. Below that, and where the
+    /// `min_pixels` branch rounds a strip up past a `max_pixels` close to
+    /// `min_pixels` (169 x 1 at 448^2 gives 5824 x 64), the processor would
+    /// overshoot; the engine rejects those instead, so a grid never exceeds
+    /// `max_pixels`.
+    pub fn checked(h: usize, w: usize, min_pixels: usize, max_pixels: usize) -> Result<Grid, String> {
+        check_source_dims(w, h)?;
+        if h.max(w) as f64 / h.min(w) as f64 > MAX_ASPECT_RATIO {
+            return Err(format!("image is {w}x{h} px: aspect ratio above {MAX_ASPECT_RATIO}:1"));
+        }
+        let (rh, rw) = smart_resize(h, w, PATCH * MERGE, min_pixels, max_pixels);
+        if rh == 0 || rw == 0 || rh.checked_mul(rw).is_none_or(|a| a > max_pixels) {
+            return Err(format!("image is {w}x{h} px: resize target {rw}x{rh} is outside max_pixels {max_pixels}"));
+        }
+        Ok(Grid { height: rh / PATCH, width: rw / PATCH })
     }
     pub fn pixels_h(&self) -> usize {
         self.height * PATCH
@@ -324,6 +401,176 @@ mod tests {
     fn grid_tokens() {
         let g = Grid::for_image(3328, 2545, MIN_PIXELS, MAX_PIXELS);
         assert_eq!((g.height, g.width, g.patches(), g.tokens()), (204, 156, 31824, 7956));
+    }
+
+    // ------------------------------------------------ header limits and aspect
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut c = !0u32;
+        for &b in bytes {
+            c ^= u32::from(b);
+            for _ in 0..8 {
+                c = if c & 1 != 0 { (c >> 1) ^ 0xedb8_8320 } else { c >> 1 };
+            }
+        }
+        !c
+    }
+
+    /// A PNG whose IHDR declares `w` x `h` 8-bit RGBA but whose IDAT holds a
+    /// few bytes only: what a hostile item looks like.
+    fn png_header_only(w: u32, h: u32) -> Vec<u8> {
+        let mut v = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = w.to_be_bytes().to_vec();
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        for (kind, data) in [(b"IHDR", ihdr), (b"IDAT", vec![0x78, 0x9c, 0x63, 0, 0, 0, 1, 0, 1]), (b"IEND", Vec::new())] {
+            v.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            let start = v.len();
+            v.extend_from_slice(kind);
+            v.extend_from_slice(&data);
+            let crc = crc32(&v[start..]);
+            v.extend_from_slice(&crc.to_be_bytes());
+        }
+        v
+    }
+
+    /// A real, fully decodable white grey PNG of `w` x `h`.
+    fn png_grey(w: u32, h: u32) -> Vec<u8> {
+        let img = image::GrayImage::from_pixel(w, h, image::Luma([255]));
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        out.into_inner()
+    }
+
+    /// A baseline greyscale JPEG declaring `w` x `h` (every block "DC 0, EOB").
+    fn jpeg_grey(w: u16, h: u16) -> Vec<u8> {
+        let mut v = vec![0xff, 0xd8, 0xff, 0xdb, 0, 67, 0];
+        v.extend_from_slice(&[1u8; 64]);
+        v.extend_from_slice(&[0xff, 0xc0, 0, 11, 8]);
+        v.extend_from_slice(&h.to_be_bytes());
+        v.extend_from_slice(&w.to_be_bytes());
+        v.extend_from_slice(&[1, 1, 0x11, 0]);
+        for class in [0x00u8, 0x10] {
+            v.extend_from_slice(&[0xff, 0xc4, 0, 20, class, 1]);
+            v.extend_from_slice(&[0u8; 15]);
+            v.push(0);
+        }
+        v.extend_from_slice(&[0xff, 0xda, 0, 8, 1, 1, 0x00, 0, 63, 0]);
+        let blocks = usize::from(w).div_ceil(8) * usize::from(h).div_ceil(8);
+        v.extend(std::iter::repeat_n(0u8, (blocks * 2).div_ceil(8)));
+        v.extend_from_slice(&[0xff, 0xd9]);
+        v
+    }
+
+    fn rejects<T>(r: Result<T, String>, want: &str, what: &str) {
+        match r {
+            Ok(_) => panic!("{what}: accepted, want an error containing {want:?}"),
+            Err(e) => assert!(e.contains(want), "{what}: error {e:?} does not contain {want:?}"),
+        }
+    }
+
+    #[test]
+    fn source_limits_are_checked_from_the_header() {
+        let side = "a side above 40000 px";
+        let pixels = "more than 250000000 pixels";
+        for (bytes, want, what) in [
+            (png_header_only(50_000, 50_000), side, "png 50000x50000"),
+            (png_header_only(16_000, 16_000), pixels, "png 16000x16000"),
+            (png_grey(40_001, 1), side, "png 40001x1"),
+            (jpeg_grey(40_001, 8), side, "jpeg 40001x8"),
+            (jpeg_grey(16_000, 16_000), pixels, "jpeg 16000x16000"),
+        ] {
+            rejects(header_dims(&bytes), want, &format!("{what} dims"));
+            rejects(Rgb8::decode(&bytes).map(|_| ()), want, &format!("{what} decode"));
+        }
+        // At the limit: a 40000 px side decodes.
+        let ok = Rgb8::decode(&png_grey(40_000, 1)).unwrap();
+        assert_eq!((ok.width, ok.height, ok.data.len()), (40_000, 1, 120_000));
+        assert_eq!(header_dims(&jpeg_grey(40_000, 8)), Ok((8, 40_000)));
+        // Grid sizing from header dimensions applies the same limits.
+        rejects(Grid::checked(1, 40_001, MIN_PIXELS, MAX_PIXELS), side, "grid 40001 wide");
+        rejects(Grid::checked(16_000, 16_000, MIN_PIXELS, MAX_PIXELS), pixels, "grid 16000 square");
+        rejects(Grid::checked(0, 100, MIN_PIXELS, MAX_PIXELS), "empty", "grid zero side");
+    }
+
+    /// `smart_resize` as OvisOCR2's processor runs it: mlx-vlm 0.8.3
+    /// `models/qwen3_vl/processing_qwen3_vl.py::_smart_resize_image`, a port
+    /// of transformers' `qwen2_vl/image_processing_qwen2_vl.py::smart_resize`.
+    /// Its `ValueError` (aspect ratio over 200) is `None`.
+    fn processor_smart_resize(h: usize, w: usize, min_pixels: usize, max_pixels: usize) -> Option<(usize, usize)> {
+        let (hf, wf, f) = (h as f64, w as f64, 32.0);
+        if hf.max(wf) / hf.min(wf) > 200.0 {
+            return None;
+        }
+        let (mut hb, mut wb) = (round_half_even(hf / f) * f, round_half_even(wf / f) * f);
+        if hb * wb > max_pixels as f64 {
+            let beta = (hf * wf / max_pixels as f64).sqrt();
+            hb = f.max((hf / beta / f).floor() * f);
+            wb = f.max((wf / beta / f).floor() * f);
+        } else if hb * wb < min_pixels as f64 {
+            let beta = (min_pixels as f64 / (hf * wf)).sqrt();
+            hb = (hf * beta / f).ceil() * f;
+            wb = (wf * beta / f).ceil() * f;
+        }
+        Some((hb as usize, wb as usize))
+    }
+
+    /// (short, long) sizes around the 200:1 limit, up to the 40000 px side limit.
+    fn extreme_sizes() -> Vec<(usize, usize)> {
+        let mut v = Vec::new();
+        for short in (1usize..=64).chain((65..=200).step_by(9)) {
+            let edge = short * 200;
+            for long in [edge.saturating_sub(31), edge - 1, edge, edge + 1, edge + 17, edge * 3 / 2, short * 150, short * 199] {
+                if long >= short && long <= MAX_SOURCE_SIDE {
+                    v.push((short, long));
+                }
+            }
+        }
+        v
+    }
+
+    /// The `max_pixels` values the server accepts at the edges of its range,
+    /// the model card's and the bundled default.
+    const CAPS: [usize; 8] = [200_704, 204_799, 204_800, 250_000, 1_048_576, 4_194_304, MAX_PIXELS, 16_777_216];
+
+    #[test]
+    fn aspect_rule_follows_the_processor() {
+        let (mut accepted, mut rejected) = (0, 0);
+        for (short, long) in extreme_sizes() {
+            for (h, w) in [(short, long), (long, short)] {
+                let ours = Grid::checked(h, w, MIN_PIXELS, MAX_PIXELS);
+                match processor_smart_resize(h, w, MIN_PIXELS, MAX_PIXELS) {
+                    Some((rh, rw)) => {
+                        assert_eq!(ours, Ok(Grid { height: rh / PATCH, width: rw / PATCH }), "{w}x{h}: the processor accepts");
+                        accepted += 1;
+                    }
+                    None => {
+                        rejects(ours, "aspect ratio above 200:1", &format!("{w}x{h}"));
+                        rejected += 1;
+                    }
+                }
+            }
+        }
+        assert!(accepted > 500 && rejected > 300, "{accepted} accepted, {rejected} rejected");
+    }
+
+    #[test]
+    fn accepted_grids_never_exceed_max_pixels() {
+        let far = [(1, 40_000), (4, 40_000), (32, 40_000), (20, 39_000), (100, 20_000), (200, 40_000), (6250, 40_000), (15811, 15811)];
+        let mut checked = 0;
+        for (short, long) in extreme_sizes().into_iter().chain(far) {
+            for (h, w) in [(short, long), (long, short)] {
+                for max_pixels in CAPS {
+                    if let Ok(g) = Grid::checked(h, w, MIN_PIXELS, max_pixels) {
+                        let (rh, rw) = (g.pixels_h(), g.pixels_w());
+                        assert!(g.height % MERGE == 0 && g.width % MERGE == 0 && g.height > 0 && g.width > 0, "{w}x{h}: {g:?}");
+                        assert!(rh * rw <= max_pixels, "{w}x{h} at max_pixels {max_pixels}: grid {rw}x{rh} = {} px", rh * rw);
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 4000, "{checked} accepted grids checked");
     }
 
     #[test]

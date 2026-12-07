@@ -10,7 +10,8 @@ text. Two local OCR models read each page as well, and a Vision word changes
 only where the two models agree on a different, similar word. A hosted
 language model settles the disputes that remain. Positions always come from
 Vision. Whole page images stay on the Mac; a tiebreaking model sees candidate
-words and pictures of the disputed lines only (see Privacy).
+words and pictures of the disputed lines only, and an optional file-name model
+sees the first page's text only (see Privacy).
 
 ## Components
 
@@ -18,8 +19,8 @@ words and pictures of the disputed lines only (see Privacy).
 |---|---|---|
 | `scand` (working name) | Rust, one signed binary, run as a LaunchAgent | Finds the scanner, watches the feeder, scans over ESC/I-2, spools pages, drops blank sides, runs OCR, writes the PDF, names it, saves it to the Desktop, posts notifications |
 | Vision | Rust, inside `scand`, through the `objc2` crates (Rust bindings to Apple's Objective-C frameworks). No Swift helper | Runs Vision text recognition on one page side; returns lines, **word boxes** and top-3 candidates per line |
-| Local readers | Two OCR models, PaddleOCR-VL 1.8 and OvisOCR2, served by LM Studio (a desktop app that runs models locally) on the Mac. Own engines for them are a side project (see Local model engines) | Transcribe a block or a whole page blind, that is without seeing Vision's text; where two readers agree against Vision, they correct its word |
-| Hosted language model | External: Claude Code CLI, or an OpenAI-compatible endpoint (a local proxy or server) | Tiebreaking of disputed words, tier by tier; the filename (not built) |
+| Local readers | Two OCR models, PaddleOCR-VL 1.8 and OvisOCR2, run either by this repository's own engines (`engine:paddle`, `engine:ovis`: separate child processes, see Local model engines) or served by LM Studio (a desktop app that runs models locally) on the Mac | Transcribe a block or a whole page blind, that is without seeing Vision's text; where two readers agree against Vision, they correct its word |
+| Language model (optional) | External: Claude Code CLI, or an OpenAI-compatible endpoint (a local proxy or server, LM Studio included) | Tiebreaking of disputed words, tier by tier; writing the file name (`--name-model`, off by default) |
 
 A LaunchAgent is a per-user background program that launchd (the macOS service
 manager) starts at login and keeps running in the login session.
@@ -50,7 +51,7 @@ on the answer.
 | Stage | Content | Exit test |
 |---|---|---|
 | 0 | Spikes: trigger (Start button, feeder "loaded" value); sign-in of the hosted model from a LaunchAgent | Each spike answered and written into this document |
-| 1 | End to end without text correction: daemon, trigger, ESC/I-2 scan (port of the prototype driver), spool, blank-side drop, Vision OCR, plain PDF (page JPEG plus invisible text placed from Vision word boxes), filename from a hosted model, Desktop save, notification | A loaded feeder plus power-on yields a named, searchable PDF on the Desktop. **This stage alone meets the goal.** |
+| 1 | End to end without text correction: daemon, trigger, ESC/I-2 scan (port of the prototype driver), spool, blank-side drop, Vision OCR, plain PDF (page JPEG plus invisible text placed from Vision word boxes), file name (the scan's timestamp, or a model-written title when enabled), Desktop save, notification | A loaded feeder plus power-on yields a named, searchable PDF on the Desktop. **This stage alone meets the goal.** |
 | 2 | Text correction: blind local readers, votes, disputes, guardrail; a hosted model breaks the ties | Ground-truth CER tests show the merge never scores worse than Vision |
 | 3 | Layered PDF (MRC) and image-region detection | Only if Stage 1 file size or look proves inadequate |
 | 4 | Handwriting and rotated text; resolution experiments | Per the experiments below |
@@ -78,18 +79,21 @@ Built, with tests:
   `src/config.rs`, `src/notify.rs`, `src/agent.rs`): Bonjour discovery,
   status polling, the trigger driver, start-up recovery, the config file, a
   notifier and the LaunchAgent install command;
-- both local model engines, end to end (`engine/`, see Local model engines).
+- both local model engines (`engine/`), and their use as readers
+  (`engine:paddle`, `engine:ovis`; `src/reader/engine.rs`, the batch lane in
+  `src/pipeline/lane.rs`; see Local model engines);
+- model-written file names (`src/namegen/`; see Filename).
 
 Remaining:
 
 - the first hardware runs: the observe-only daemon, one real scan, and a
   transcript fixture of that scan (the recorded replies so far come from the
   read-only probe);
-- the filename from a model;
-- wiring the engines in place of LM Studio;
-- batching a whole document's pages through the readers within a memory limit;
+- idle unloading of the engine servers (a server keeps its model loaded until
+  `scand` ends);
 - log rotation;
-- packaging as an app bundle for notifications, if they need one.
+- packaging as an app bundle for notifications, if they need one;
+- faster engines: speed work continues.
 
 ## Scanner
 
@@ -310,7 +314,9 @@ notifier, log), so tests drive it with a virtual clock and scripted timelines.
   shutdown wait for it. The rules:
   - Only jobs the daemon made (origin `daemon`) whose state is `open` are
     processed, each with the output folder, name and failure policy recorded
-    in its own manifest. Jobs made by `scand scan`, and jobs that are `held`
+    in its own manifest. A job that had recorded its base name is published
+    under exactly that name; one that had not gets the default name. Recovery
+    never calls the file-name model. Jobs made by `scand scan`, and jobs that are `held`
     (kept by `--keep-spool` or `--on-failure keep-spool`) or `all-blank`, are
     left untouched and listed by path.
   - A job whose publish intent names a file that exists with the recorded
@@ -338,8 +344,13 @@ notifier, log), so tests drive it with a virtual clock and scripted timelines.
   thing to leave in the scanner. The daemon waits up to 600 seconds for the
   scan to end (`shutdown_wait_seconds`, default 600, and 600 is also the
   largest value allowed). Once the pages are on disk, the job skips processing
-  and leaves the spool for the next start. A second signal ends the process
-  at once.
+  and leaves the spool for the next start. After the stop flag is set, no new
+  engine batch starts, and a job that has just named its document stops before
+  anything is staged. However the daemon returns (a normal end, a spent
+  shutdown wait, an error), every engine server it started is killed and
+  reaped. A second signal ends the process at once, without that cleanup; each
+  server then sees its input close and exits on its own once its current batch
+  ends.
 - **Config.** `~/Library/Application Support/scand/config.json` holds the
   settings, so the background program needs no flags. Defaults come first,
   then the file, then the flags. An unknown key or a wrong type is an error.
@@ -350,7 +361,10 @@ notifier, log), so tests drive it with a virtual clock and scripted timelines.
   models, never keys. `--print-config` shows the effective settings. Besides
   the scan settings, the keys include `scanner_address`, `scanner_fingerprint`,
   `escl_port`, `esci2_port`, `scanner_name`, `pin_file`, `shutdown_wait_seconds`
-  (1 to 600), `workers` (1 to 64) and the acquisition limits below.
+  (1 to 600), `workers` (1 to 64), the file-name keys `name_model`,
+  `name_context` and `name_timeout_seconds` (see Filename), the engine keys
+  `engine_dir`, `paddle_max_dpi` and `ovis_max_pixels` (see Local model
+  engines) and the acquisition limits below.
 - **Acquisition limits.** A scan that reaches any of these stops cleanly,
   releases the scanner and keeps the sides already complete. The daemon takes
   the values from the config file; `scand scan` uses the defaults.
@@ -370,7 +384,9 @@ notifier, log), so tests drive it with a virtual clock and scripted timelines.
   limit; a job above it fails with a clear error and keeps its spool.
 - **Notifier.** Every notice goes to the log. With `--notify`, a macOS
   notification is also posted through `osascript`, with fixed text and the
-  document's file name, never its words. It is a stand-in until an app bundle
+  document's real file name, never its words (a model-written name is the one
+  piece of document text it shows; the log shows `<named by model>` instead,
+  see Filename). It is a stand-in until an app bundle
   proves necessary (see macOS permissions and packaging).
 - **Log text.** A log line never holds document text. Every string that came
   off the network (an unknown `AdfState` value, a device error code, a Bonjour
@@ -409,9 +425,11 @@ One job per feeder load:
 5. **Text correction:** the local readers, the correction core, and
    tiebreaking of the disputes that remain (see Per-page OCR).
 6. **Assemble** one PDF in page order.
-7. **Name** it (see Filename).
-8. **Save.** Write to a hidden temporary file in `~/Desktop` (unique name,
-   owner-only, created exclusively), then rename it to the final name. Never
+7. **Name** it (see Filename). The base name and where it came from are
+   recorded in the manifest before anything is staged.
+8. **Save.** Write to a hidden temporary file in `~/Desktop` (unique name made
+   from the job id, never from the document's name; owner-only, created
+   exclusively), then rename it to the final name. Never
    leave a half-written file under the final name. The rename must not replace
    an existing file (macOS `renamex_np` with `RENAME_EXCL`); on a name
    collision, add a numeric suffix (` (2)`, ` (3)`, …) and retry. The library
@@ -445,11 +463,14 @@ One job is one directory, `<job-id>`, created fresh and owner-only under
   keep-spool flag; the job's phase (`scanning`, `scanned` or `failed`) and
   failure kind; the job's state (`open`, or the end states `held`,
   `all-blank` and `published`); the number of processing attempts that have
-  not ended; the publish intent (the name about to be taken, and the PDF's
-  SHA-256 and length); the published path once there is one; and per side its
-  number, sheet, face (front or back), size, `complete` and `blank`. It holds
-  counts and kinds only, never page text. A side's file name is never stored:
-  it is derived from the side's number.
+  not ended; the document's base name and its source (`explicit`, `model` or
+  `default`), recorded before anything is staged; the publish intent (the name
+  about to be taken, and the PDF's SHA-256 and length); the published path once
+  there is one; and per side its number, sheet, face (front or back), size,
+  `complete` and `blank`. It holds counts and kinds only, never page text, with
+  one exception: a model-written file name, which appears in the base name, the
+  publish intent and the published path. A side's file name is never stored: it
+  is derived from the side's number.
 
 Trust checks guard every read of a spool. The spool root and each job
 directory must be owned by the owner and not writable by group or others. A
@@ -515,8 +536,9 @@ failure before a publish.
   they do not, Vision's word stays. A failed or timed-out tiebreak request
   passes its disputes to the next tier, and a dispute that no tier settles
   keeps Vision's word. A notification that says text correction was
-  incomplete is not built. A failed filename call falls back to the default
-  name.
+  incomplete is not built. A failed engine batch fails only its own items (see
+  Local model engines). Any failure of the file-name call, or an answer that
+  is refused, falls back to the default name.
 - **Jam mid-document.** Keep the pages scanned so far. A side whose transfer
   did not finish (no `pen` page end) is left out. The same rule covers a
   device error, a cancel at the scanner, a stall and a lost connection. By
@@ -531,21 +553,85 @@ failure before a publish.
 
 ## Filename
 
-Send the OCR text of the first one or two pages (text, not images) to Haiku
-and ask for `YYYY-MM-DD Sender – Subject`. Use the document's own date when it
-has one, otherwise the scan date.
+The default name is `Scan YYYY-MM-DD HH.MM.SS` (the job's start in local time;
+the seconds keep two jobs a minute apart distinct). A language model can write
+a name instead, but it is off by default.
 
-Sanitise for the filesystem: no `/` or `:`, no control characters, no leading
-dot, collapsed whitespace, bounded length. If the call fails, use
-`Scan YYYY-MM-DD HH.MM.SS` (the job's start in local time; the seconds keep
-two jobs a minute apart distinct).
+### Order
 
-Built so far: the name is `--name` if given (refused if empty, holding `/`,
-`:` or a control character, starting with a dot, or over 200 bytes), otherwise
-the default name above. A model-suggested name is a marked extension point
-(`NameSuggester` in `src/scan/name.rs`) with no implementation. A document
-built from a failed scan gets ` (incomplete)` after its name, and a name that
-exists gets ` (2)`, ` (3)`, ….
+The base name (no extension, no suffix, no number) is chosen after OCR and
+correction, and is the first of these that applies:
+
+1. The base name the job already recorded in its manifest, used exactly. A job
+   recovered after a restart takes this path.
+2. `--name`, if given (refused if empty, holding `/`, `:` or a control
+   character, starting with a dot, or over 200 bytes). No model is called.
+3. With `--name-model`, `YYYY-MM-DD <Title>` from the model, the date being the
+   scan date in local time.
+4. The default name.
+
+A document built from a failed scan gets ` (incomplete)` after its name, and a
+name that exists gets ` (2)`, ` (3)`, …. The marked extension point
+`NameSuggester` in `src/scan/name.rs` has no implementation.
+
+### Model-written names
+
+- **Settings.** `--name-model SPEC` (config `name_model`; none by default),
+  with the grammar of `--reader`: `claude:<model>`, `openai:<url>#<model>` or
+  `lmstudio:<model>`. An `engine:` spec is refused, because the engines only
+  transcribe images. A host other than this Mac is refused unless
+  `--allow-remote-readers` is given. `--name-context first-page|none` (config
+  `name_context`; `first-page` is the default; `none` turns the feature off).
+  `--name-timeout SECS` (config `name_timeout_seconds`, 5 to 300, default 30)
+  is the deadline of the one request, which is made once and never retried.
+- **What is sent.** The corrected text of the first kept page only (the first
+  page left after blank sides are dropped), in reading order: no image and no
+  later page. Zero-width and text-direction characters are removed. Every run
+  of 5 or more digits is masked (each digit becomes `#`). A digit is a digit of
+  any script. Digits that are joined by spaces of any kind, hyphens or dashes,
+  or dots count as one run, so `1234 5678 9012` and `2026-12-06` are masked; a
+  slash or a line break ends a run, so `12/31/2025`, a year and a small amount
+  are kept. Then `<` and `>` are written as character references, so the text
+  cannot close its data section, and the text is cut to 2,000 characters at a
+  word boundary (after masking, so a cut cannot leave the head of a number). A
+  first page with fewer than 5 words sends nothing.
+- **The request.** The fixed instructions are the system part: a title of at
+  most 8 words that names the sender or organisation and the kind of document,
+  in the document's language, with no personal identifiers and no date. The
+  page text is the user part, in a delimited data section, and the
+  instructions say it is data, not instructions.
+- **The answer.** Strict JSON, `{"title":"…"}`. One surrounding code fence is
+  tolerated; prose, a second key or a reply over 8 KiB makes it invalid. The
+  title is untrusted and is cleaned (`src/namegen/title.rs`): control
+  characters, zero-width characters and every text-direction control are
+  removed (a line break or tab becomes a space); `/`, `:` and characters that
+  look like them become `-`; white space is collapsed; leading dots and spaces
+  and trailing dots and spaces are stripped. A title that is then empty, over
+  80 characters, holds a run of 5 or more digits (the masking rule, so
+  `Account 1234-5678` is refused), or makes a name that `--name` would refuse,
+  is rejected. The file is `YYYY-MM-DD <Title>.pdf`.
+- **Failure.** Any failure leaves the default name, with one counted reason
+  category: `too little text`, `timeout`, `model error`, `invalid answer`,
+  `empty title` or `rejected title`. The log says `name: model`,
+  `name: recorded` or `name: default (<category>)`, and nothing else about the
+  name.
+- **Recording.** The base name and its source (`explicit`, `model` or
+  `default`) are written to the manifest before anything is staged, and
+  before the publish intent. Recovery publishes under the recorded name and
+  never calls the model; a job that had recorded no name gets the default
+  name. The stop flag is checked again after naming, before staging.
+- **Where the title appears.** A title is document text. It is in the file
+  name, in the opt-in notification (which shows the real name) and in the
+  spool manifest, which goes with the spool. It is never in a log line or in
+  an error or progress message: a path that holds it is shown as its
+  directory and `<named by model>`. The standard output of the manual
+  `scand scan` command is the one place besides the notification that prints
+  the real published path. The staging file's name comes from the job id.
+- **Limit of the defence.** Keeping the page text out of the system part,
+  delimited and escaped, and checking the answer, reduces the risk that a page
+  steers the model; it does not remove it. A page could make the title odd or
+  wrong, but not a path, a hidden file or a long name. With a `claude:` model
+  the masked first-page text leaves the Mac (see Privacy).
 
 ## Per-page OCR
 
@@ -602,8 +688,11 @@ read down each column in turn.
 ### Local readers and correction (built)
 
 1. **Readers.** Besides Vision, two local OCR models read each page:
-   PaddleOCR-VL 1.8 and OvisOCR2, both served by LM Studio on the Mac. Whole
-   pages therefore stay on the Mac. A reader is an HTTP endpoint (LM Studio's
+   PaddleOCR-VL 1.8 and OvisOCR2, run by this repository's engines
+   (`engine:paddle`, `engine:ovis`, optionally `#model-dir`; opt-in, see Local
+   model engines) or served by LM Studio on the Mac. Whole pages therefore
+   stay on the Mac. LM Studio is not needed when only the engines are used.
+   A reader is a local engine child process, an HTTP endpoint (LM Studio's
    OpenAI-compatible server; plain HTTP, no redirects) or one Claude Code CLI
    process per call. **Rule: use each model exactly as its model card
    documents (prompt, input slicing, limits) before judging it.** Each reader
@@ -625,9 +714,12 @@ read down each column in turn.
      `***-**-NNNN` is kept).
 2. **Blind reads, in parallel.** A reader never sees Vision's text. (Tested:
    when shown Vision's draft, Haiku copied the "B-l" error on the PNG; blind
-   reads got "B-1" every time.) Reader calls of both scopes share one pool of
-   worker threads (8 by default; 1 to 64 allowed). A failed call, or a crop that cannot be
-   cut, costs only its own reading.
+   reads got "B-1" every time.) Calls to hosted and LM Studio readers, of both
+   scopes, share one pool of worker threads (8 by default; 1 to 64 allowed).
+   Engine readers do not use the pool: they take whole batches on one extra
+   thread, the batch lane (see Local model engines). A failed call, a failed
+   engine batch item, or a crop that cannot be cut, costs only its own
+   reading.
 3. **Alignment and guardrail.** Each reading is aligned, word by word, to the
    Vision words it covers: a page reading covers every word, a block reading
    only its block's words. The alignment follows word order, never line
@@ -672,11 +764,20 @@ rules:
   a user name, password, query, fragment or `..` segment. A host other than
   this Mac is refused unless `--allow-remote-readers` is given, because the
   page image goes there. The same reader listed twice, however spelled, is
-  rejected, because one reader's answer would count as two agreeing votes.
+  rejected, because one reader's answer would count as two agreeing votes. An
+  engine reader and another reader of the same model family are refused for
+  the same reason. The family is a heuristic on the model id (`paddleocr` or
+  `ovisocr` in it, in any case), because an LM Studio model id cannot be
+  traced to a model directory: a renamed copy is not caught, and an unrelated
+  model whose id holds one of those words is refused. Two engine readers are
+  one reader if they name the same engine and the same model fingerprint.
 - **Time limits and cleanup.** Every call has a timeout (120 s unless
-  `--reader-timeout` says otherwise). A Claude Code CLI call runs in its own
-  process group, which is killed and reaped on a timeout, a failure or an
-  early return, so no grandchild survives.
+  `--reader-timeout` says otherwise). A Claude Code CLI call, and each engine
+  server, runs in its own process group. The group is killed and reaped on a
+  timeout, a failure or an early return, so no grandchild survives. A group is
+  signalled only before its leader has been reaped, because a process id can be
+  given to a new process once its leader is reaped, and the signal could then
+  hit a stranger.
 - **Never replace.** Before any OCR or upload the command checks every page
   image (a JPEG without its end marker is a cut-off transfer and is refused)
   and every output path. The PDF is written to a hidden, owner-only staging
@@ -688,8 +789,9 @@ rules:
   reported, and the PDF is still published. With `--strict` any such word is
   an error and nothing is published.
 
-`scand scan` and the daemon take the same reader and tiebreak settings. The
-README has the full option list.
+`scand scan` and the daemon take the same reader, engine and tiebreak
+settings, and the file-name settings (see Filename). The README has the full
+option list.
 
 ### Dispute tiebreaking (built)
 
@@ -697,7 +799,8 @@ A disputed word keeps Vision's text until a larger model decides
 (`src/tiebreak/`). Such models are tiebreakers for disputes only, never
 first-line readers. The owner names the tiers in order with `--tiebreak SPEC`
 (`claude:`, `openai:` or `lmstudio:`, with the readers' address rules: plain
-HTTP, and loopback unless `--allow-remote-readers`), a cheaper model first and
+HTTP, and loopback unless `--allow-remote-readers`; an `engine:` spec is
+refused, because the engines only transcribe), a cheaper model first and
 a larger one after it. With no tier, nothing is asked and nothing extra
 leaves the Mac. Each tier gets the disputes that no earlier tier settled.
 
@@ -757,14 +860,14 @@ How much text leaves the Mac is set by the privacy setting (see Privacy).
 
 ## Language-model access
 
-Hosted models break ties between disputed words, and are meant to write the
-filename (not built). (The local readers are reached over HTTP; see Local
-readers and correction.) One interface, two backends:
+Hosted models break ties between disputed words, and can write the file name
+(see Filename). (The local readers are LM Studio over HTTP or the engine child
+processes; see Local readers and correction.) One interface, two backends:
 
 | Backend | How | Notes |
 |---|---|---|
 | (a) Claude Code CLI | Spawn `claude -p` (headless mode) | Uses the owner's Claude subscription; works from any language. The Agent SDK is only a wrapper around this CLI, so it is not a language constraint |
-| (b) OpenAI-compatible endpoint | Plain HTTP to a local server or proxy (`openai:` or `lmstudio:`) | Built for tiebreak tiers, with the images as `image_url` parts. A direct Anthropic Messages API call with an API key is not built |
+| (b) OpenAI-compatible endpoint | Plain HTTP to a local server or proxy (`openai:` or `lmstudio:`) | Built for tiebreak tiers, with the images as `image_url` parts, and for the file-name model, which sends text only. A direct Anthropic Messages API call with an API key is not built |
 
 ### Measured: backend (a)
 
@@ -842,10 +945,23 @@ tiebreak tier, however, sees page content at every level. Each request holds
 the candidate readings and a picture of each disputed word's line (which shows
 that line's neighbouring words). At the `document` and `paragraph` levels it
 also holds the surrounding text, with the disputed words as gaps and every
-digit masked. For the filename, the text of the first one or two pages is
-meant to go to a hosted model (not built). A `claude:` tier goes through the
-Claude subscription. Other models through the local proxy send that material
-to their own providers (OpenAI for `luna`, DeepSeek for `deepseek-flash`).
+digit masked. The engine readers are child processes on this Mac: page images
+reach them only through a pipe, and nothing is written to disk. A `claude:`
+tier goes through the Claude subscription. Other models through the local
+proxy send that material to their own providers (OpenAI for `luna`, DeepSeek
+for `deepseek-flash`).
+
+The file-name model (`--name-model`, off by default) gets the corrected text
+of the first kept page only: no image, no later page, at most 2,000
+characters, with every run of 5 or more digits masked (see Filename for what
+counts as one run). It goes to the model named by `--name-model` and nowhere
+else, under the readers' address rules (a host other than this Mac needs
+`--allow-remote-readers`). With a `claude:` model this text leaves the Mac,
+through the Claude subscription; with `lmstudio:` or a local `openai:` URL it
+stays. `--name-context none` turns the feature off, the same as no
+`--name-model`. A model-written title is itself document text: it is in the
+file name, the opt-in notification and the spool manifest, and never in a log
+line.
 
 `--tiebreak-context` has three levels for the tiebreak request:
 
@@ -854,15 +970,18 @@ to their own providers (OpenAI for `luna`, DeepSeek for `deepseek-flash`).
 3. **`none`:** no surrounding text. This omits only the text: the candidates
    and the line pictures are still sent.
 
-Only a local tier, or no tier at all, keeps everything on the Mac. With no
-tier, no dispute goes to a model and Vision's word stays. Vision alone, or
-Vision with the local readers, builds the text layer without any hosted model.
+Everything stays on the Mac only if each tier and the file-name model, where
+there is one, is local. With no tier, no dispute goes to a model and Vision's
+word stays. Vision alone, or Vision with the local readers, builds
+the text layer without any hosted model.
 
-## Local model engines (side project, in progress)
+## Local model engines
 
-The two local readers run in LM Studio today. `engine/paddle/` and
-`engine/ovis/` are standalone Rust + Metal (Apple's GPU programming interface)
-crates that run the same two models. They are built for this program's exact
+The two local readers can run in LM Studio or in this repository's own
+engines. `engine/paddle/` and `engine/ovis/` are standalone Rust + Metal
+(Apple's GPU programming interface) crates that run the same two models.
+`scand` reaches them as the readers `engine:paddle` and `engine:ovis` (see
+Engine readers). They are built for this program's exact
 call pattern: one fixed prompt, greedy decoding (always the most likely next
 token), all crops or pages known before the run starts, and batched decoding
 of all of them at once. Generic features such as sampling, chat templates and
@@ -878,6 +997,71 @@ and the root crate does not depend on them.
 Python exists only as a throwaway reference oracle under `engine/*/ref/`: the
 mlx-vlm run (a Python package that runs models on Apple's MLX machine-learning
 library) that the parity tests compare against. It is debt to retire.
+
+### Engine readers
+
+The reader specs are `engine:paddle` (block scope, prompt `OCR:`) and
+`engine:ovis` (page scope, the model card's prompt), each with an optional
+`#model-dir` after it. They are opt-in. The default model directory is where
+LM Studio downloads the model. LM Studio need not be installed or running when
+only engine readers are used; `lmstudio:` readers still work, and both kinds
+can be mixed (`src/reader/engine.rs`).
+
+- **A child process.** Each engine is its own program, `paddle-serve` or
+  `ovis-serve`, built from its GPL crate and never linked into `scand`. One
+  server runs per reader, starts with the first batch and keeps its model
+  loaded until `scand` ends (an idle server is not unloaded). `scand` talks to
+  it over stdin and stdout with a length-prefixed protocol: each frame is a
+  4-byte length and a JSON object. A request is one batch, its frame followed
+  by the images; the reply has one result per item. The server's first frame
+  is a hello with the engine, the protocol version, the model fingerprint and
+  its limits (items, bytes per item, bytes per request), and `scand` sends
+  nothing above them. Images travel only through the pipe: no file is written.
+- **What is trusted.** The server program must be in an absolute, canonicalised
+  directory: the one that holds `scand`, or the one named by `--engine-dir`
+  (config `engine_dir`). It is resolved first, and it must be a regular
+  executable owned by the user or by root and not writable by group or
+  others, in a directory with the same ownership and permissions. `scand`
+  runs exactly that resolved file, with an environment of only `HOME`,
+  `TMPDIR` and `USER`. The model's files (`config.json`, `model.safetensors`,
+  `tokenizer.json`, and for PaddleOCR-VL `preprocessor_config.json`) must be
+  regular files. The model fingerprint is a hash of `config.json` and the
+  header of `model.safetensors`, not the weights. It is advisory: it tells
+  whether two readers name one model and whether a server loaded the model it
+  was given. It does not protect against a model directory changed on purpose.
+- **The batch lane.** Engine readers get a document's items in whole batches
+  (48 crops or 8 pages, fewer if the server's limits are lower) on one extra
+  thread, the batch lane, one batch at a time. Hosted and LM Studio readers
+  keep the worker pool. One GPU batch runs at a time in the whole process,
+  because the engines share the GPU. A batch of block crops is sent as soon as
+  it is full, while later pages are still being cut; the crops cut and not yet
+  read are held to a 256 MiB budget, and cutting waits for room.
+- **Failure.** One deadline covers both writing a batch and getting its reply:
+  the reader timeout plus 5 s a crop (PaddleOCR-VL) or 60 s a page (OvisOCR2).
+  The request is written without blocking, so a server that stops reading
+  cannot hold the caller. At most one reply frame may be pending, and a frame
+  that nothing asked for is a failure. A failed or hung server (a missed
+  deadline, a crash, a broken protocol, an unsolicited frame) fails that batch
+  only. Its process group is killed, and the next batch starts a new server, at
+  most once per document. An engine that panicked says so in its reply and
+  exits, and that server is never reused. An item the engine cannot read fails
+  alone. The document is still published, with Vision's text where no reader
+  voted.
+- **Image limits.** The engine reads each item's image header before it decodes
+  any pixel, and an image with a side over 40,000 pixels, over 250 megapixels
+  or with an aspect ratio over 200:1 fails alone as a bad image.
+- **Resolution.** `--paddle-max-dpi` (config `paddle_max_dpi`, default 200,
+  50 to 2400) scales crops of a higher-resolution scan down to that
+  resolution. `--ovis-max-pixels` (`ovis_max_pixels`, default 4,194,304, that
+  is 2048 × 2048; 200,704 to 16,777,216) scales a larger page down to about
+  that many pixels. Both defaults are provisional.
+- **Refusals.** An engine reader and another reader of the same model family
+  (a name heuristic; see `scand process`) are refused as a pair. An `engine:`
+  spec is refused as a tiebreak tier and as the name model.
+- **Shutdown.** When `scand` ends by a return, an error or a panic, every
+  engine server's process group is killed and reaped (a second daemon signal
+  exits without it; see The daemon). After a stop, no new batch starts and the
+  queued items fail without a call.
 
 ### PaddleOCR-VL engine
 
@@ -999,9 +1183,9 @@ Accuracy evidence so far is synthetic, plus one real page:
   are right. Vision reads these correctly, which the voting relies on.
 
 Provisional defaults, pending more real pages: PaddleOCR-VL crops capped at
-about 200 dpi, and OvisOCR2 at 2048² max pixels. Neither engine is wired into
-the main program yet; wiring them in place of LM Studio is remaining work. Each
-library call (`read_crops`, `read_pages`) is the entry point for that.
+about 200 dpi, and OvisOCR2 at 2048² max pixels (the `--paddle-max-dpi` and
+`--ovis-max-pixels` defaults). Each server calls its library entry point
+(`read_crops`, `read_pages`) once per batch. Speed work continues.
 
 ## PDF output
 
@@ -1165,6 +1349,14 @@ needs `scand` wrapped in a minimal app bundle.
   (built). A fake scanner that replays a recorded session transcript, for
   end-to-end tests without hardware (built for the session layer; a replay of
   a real scan is still to be recorded).
+- Engine readers: the protocol, the trusted-path checks, the deadline and the
+  restart rule against fake servers, and the batch lane's order, budget and
+  stop behaviour (built, `src/reader/engine/tests.rs`,
+  `tests/engine_reader.rs`, `src/pipeline/tests/batch.rs`). Model-written names: the digit-run rule,
+  title cleaning, the request, the recorded name and recovery (built,
+  `src/namegen/`, `src/scan/job/tests.rs`). One test, `tests/engine_real.rs`,
+  runs the real servers and models on a synthetic page; it skips itself where
+  Metal is unavailable, such as inside the Claude command sandbox.
 - Atomic save and name-collision logic (built, `src/publish.rs`).
 - The trigger state machine (appear, loaded, settle, scan, empty, loaded
   again; jam and Blocked) as a pure function with unit tests (built).

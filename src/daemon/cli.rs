@@ -9,6 +9,8 @@
 //!              [--shutdown-wait SECS] [--dpi N] [--out-dir DIR] [--spool-dir DIR]
 //!              [--reader SPEC]... [--tiebreak SPEC]... [--tiebreak-context LEVEL]
 //!              [--workers N] [--reader-timeout SECS] [--allow-remote-readers]
+//!              [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]
+//!              [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS]
 //!              [--keep-spool] [--on-failure publish-partial|keep-spool]
 //!              [--blank-check ocr|pixels] [--blank-threshold X] [--strict]
 //! scand install-agent [--dry-run] [--config FILE]
@@ -74,7 +76,9 @@ const DAEMON_USAGE: &str = "usage: scand daemon [--config FILE] [--print-config]
 [--settle SECS] [--notify | --no-notify]\n  \
 [--scanner-name TEXT] [--pin-file FILE] [--shutdown-wait SECS] [--dpi N] [--out-dir DIR]\n  \
 [--spool-dir DIR] [--reader SPEC]... [--tiebreak SPEC]... [--tiebreak-context LEVEL]\n  \
-[--workers N] [--reader-timeout SECS] [--allow-remote-readers] [--keep-spool]\n  \
+[--workers N] [--reader-timeout SECS] [--allow-remote-readers]\n  \
+[--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]\n  \
+[--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS] [--keep-spool]\n  \
 [--on-failure publish-partial|keep-spool] [--blank-check ocr|pixels] [--blank-threshold X] [--strict]";
 
 const INSTALL_USAGE: &str = "usage: scand install-agent [--dry-run] [--config FILE]";
@@ -87,14 +91,37 @@ pub struct Env {
     pub uid: u32,
 }
 
-/// The log: one line per message on standard error, with a local time stamp
-/// (launchd points standard error at the log file).
-struct StderrLog;
+/// The log: one line per message, with a local time stamp, on a writer. The
+/// daemon's is standard error (launchd points standard error at the log
+/// file); tests give it a buffer.
+pub(crate) struct WriterLog<W> {
+    out: std::sync::Mutex<W>,
+}
 
-impl Log for StderrLog {
+impl<W: Write + Send> WriterLog<W> {
+    pub(crate) fn new(out: W) -> Self {
+        Self {
+            out: std::sync::Mutex::new(out),
+        }
+    }
+
+    /// The writer back (tests read what was logged).
+    #[cfg(test)]
+    pub(crate) fn into_inner(self) -> W {
+        self.out
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl<W: Write + Send> Log for WriterLog<W> {
     fn line(&self, text: &str) {
         let stamp = local_now().to_rfc3339_opts(SecondsFormat::Secs, false);
-        let _ = writeln!(io::stderr().lock(), "{stamp} {}", log_safe(text));
+        let mut out = self
+            .out
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = writeln!(out, "{stamp} {}", log_safe(text));
     }
 }
 
@@ -209,7 +236,7 @@ fn serve(args: &DaemonArgs, config: &Config, err: &mut dyn Write) -> u8 {
         let _ = writeln!(err, "scand daemon: cannot install the signal handlers: {e}");
         return EXIT_FAILED;
     }
-    let log = Arc::new(StderrLog);
+    let log = Arc::new(WriterLog::new(io::stderr()));
     let dyn_log: Arc<dyn Log> = log.clone();
     log.line(&format!(
         "scand {} daemon starting (process {})",
@@ -378,6 +405,11 @@ pub fn run_install(args: &[OsString], env: &Env, out: &mut dyn Write, err: &mut 
         match arg.to_str() {
             Some("--dry-run") => dry_run = true,
             Some("--config") => match rest.next() {
+                Some(path)
+                    if let Err(why) = crate::pipeline::cli::check_value("--config", path) =>
+                {
+                    return usage_error(err, "install-agent", &why, INSTALL_USAGE);
+                }
                 Some(path) if config.is_none() => match absolute(Path::new(path)) {
                     Ok(path) => config = Some(path),
                     Err(e) => {

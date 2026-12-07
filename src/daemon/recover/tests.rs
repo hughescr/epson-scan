@@ -18,6 +18,7 @@ use crate::daemon::Log;
 use crate::daemon::jobs::JobSettings;
 use crate::esci2::session::ScanSink;
 use crate::esci2::token::{ImageFormat, PageEnd, PageStart, ParaParams, Side};
+use crate::namegen::testkit::Scripted;
 use crate::notify::{Notice, Notifier};
 use crate::publish::fault::{self, Point};
 use crate::scan::job::{BlankCheck, OnFailure};
@@ -26,8 +27,8 @@ use crate::scan::testkit::{
     BLANK, FakeVision, Sees, TEXT_A, TEXT_B, pdf_page_count, pdf_page_text,
 };
 use crate::spool::{
-    JobInfo, JobParams, JobState, MANIFEST_NAME, Manifest, Origin, Phase, PublishIntent, Spool,
-    SpoolLimits,
+    JobInfo, JobParams, JobState, MANIFEST_NAME, Manifest, NameSource, Origin, Phase,
+    PublishIntent, RecordedName, Spool, SpoolLimits,
 };
 use crate::testdir::Scratch;
 use crate::tiebreak::Context;
@@ -78,6 +79,7 @@ impl Env {
             readers: Vec::new(),
             tiebreaks: Vec::new(),
             tiebreak_context: Context::Document,
+            name_model: None,
             limits: roomy(),
         };
         Self {
@@ -244,7 +246,8 @@ fn a_job_scanned_but_never_published_is_finished_and_its_spool_removed() {
         Document::Published {
             path: env.settings.out_dir.join(pdf_of(12)),
             pages: 1,
-            incomplete: false
+            incomplete: false,
+            model_named: false,
         },
         "{log:?}"
     );
@@ -260,7 +263,8 @@ fn a_job_scanned_but_never_published_is_finished_and_its_spool_removed() {
         [Notice::Recovered {
             name: pdf_of(12),
             pages: 1,
-            incomplete: false
+            incomplete: false,
+            model_named: false,
         }]
     );
     assert!(log.iter().any(|l| l.contains("job-a")), "{log:?}");
@@ -291,7 +295,8 @@ fn a_job_the_program_died_in_the_middle_of_becomes_an_incomplete_document() {
         Document::Published {
             path: env.settings.out_dir.join(&name),
             pages: 2,
-            incomplete: true
+            incomplete: true,
+            model_named: false,
         }
     );
     assert!(matches!(
@@ -306,7 +311,8 @@ fn a_job_the_program_died_in_the_middle_of_becomes_an_incomplete_document() {
         [Notice::Recovered {
             name,
             pages: 2,
-            incomplete: true
+            incomplete: true,
+            model_named: false,
         }]
     );
 }
@@ -361,7 +367,8 @@ fn a_job_is_published_to_its_recorded_folder_under_its_recorded_name() {
         Document::Published {
             path: elsewhere.join("Library letter.pdf"),
             pages: 1,
-            incomplete: false
+            incomplete: false,
+            model_named: false,
         }
     );
     assert!(env.out_names().is_empty());
@@ -890,4 +897,134 @@ fn a_stop_at_a_phase_boundary_leaves_the_job_for_the_next_start() {
         report.recovered[0].result.document,
         Document::Published { .. }
     ));
+}
+
+// ---- recorded names and model-written titles ---------------------------------------------------------------
+
+fn model_name(base: &str) -> RecordedName {
+    RecordedName {
+        base: base.to_owned(),
+        source: NameSource::Model,
+    }
+}
+
+#[test]
+fn a_job_with_no_recorded_name_is_recovered_under_the_default_name_without_asking_a_model() {
+    let mut env = Env::new();
+    let model = Scripted::titling("Never Asked");
+    env.settings.name_model = Some(model.namer());
+    let dir = build(&env, "job-n", 12, &[TEXT_A], Phase::Scanned);
+    // A manifest written before base names were recorded: an intent whose
+    // file is not there, and no name.
+    let old = env.settings.out_dir.join("2026-12-06 Old Title (2).pdf");
+    rewrite(&dir, |m| {
+        m.name = None;
+        m.intent = Some(PublishIntent {
+            path: old,
+            sha256: [0; 32],
+            bytes: 1,
+        });
+    });
+    let (report, ..) = env.run();
+    assert_eq!(model.calls(), 0);
+    assert_eq!(env.out_names(), [pdf_of(12)]);
+    assert!(matches!(
+        report.recovered[0].result.document,
+        Document::Published {
+            model_named: false,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn a_recovered_job_publishes_under_its_recorded_name_exactly() {
+    let mut env = Env::new();
+    let model = Scripted::titling("Never Asked");
+    env.settings.name_model = Some(model.namer());
+    let dir = build(&env, "job-r", 12, &[TEXT_A], Phase::Scanned);
+    rewrite(&dir, |m| {
+        m.name = Some(model_name("2026-12-06 Minutes (2)"));
+    });
+    let (report, notices, _) = env.run();
+    assert_eq!(model.calls(), 0);
+    assert_eq!(env.out_names(), ["2026-12-06 Minutes (2).pdf"]);
+    assert!(matches!(
+        report.recovered[0].result.document,
+        Document::Published {
+            model_named: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        notices[..],
+        [Notice::Recovered {
+            model_named: true,
+            ..
+        }]
+    ));
+}
+
+/// Every log line recovery writes through the daemon's real log writer and
+/// log notifier, for a job published by recovery and one already published
+/// whose record cannot be written (an error path): the model's title is in
+/// none of them.
+#[test]
+fn a_model_written_name_reaches_no_recovery_log_line() {
+    use std::sync::Arc;
+
+    use crate::daemon::cli::WriterLog;
+    use crate::notify::{Fanout, HIDDEN_NAME, LogNotifier};
+
+    const SENTINEL: &str = "ZEBRAFISHTITLE";
+    let env = Env::new();
+    // A job whose PDF became visible before a crash, then one that was never
+    // published.
+    let dir = build(&env, "job-1", 11, &[TEXT_A], Phase::Scanned);
+    rewrite(&dir, |m| {
+        m.name = Some(model_name(&format!("2026-12-06 {SENTINEL} Letter")));
+    });
+    assert!(env.run_crashing_at(Point::PdfPublished, 0));
+    let dir = build(&env, "job-3", 13, &[TEXT_A], Phase::Scanned);
+    rewrite(&dir, |m| {
+        m.name = Some(model_name(&format!("2026-12-06 {SENTINEL} Statement")));
+    });
+
+    let log = Arc::new(WriterLog::new(Vec::<u8>::new()));
+    let dyn_log: Arc<dyn Log> = log.clone();
+    let mut notifier = Fanout(vec![Box::new(LogNotifier::new(Arc::clone(&dyn_log)))]);
+    let recognize = |images: &[Vec<u8>]| env.vision.recognize(images);
+    // The first already-published job cannot record its publication.
+    fault::reset();
+    fault::fail_at(Point::MarkingPublished, 0);
+    let report = recover(
+        env.root(),
+        &env.settings,
+        &recognize,
+        &AtomicBool::new(false),
+        &mut notifier,
+        dyn_log.as_ref(),
+    );
+    fault::reset();
+    drop(notifier);
+    drop(dyn_log);
+    let written = Arc::try_unwrap(log).ok().unwrap().into_inner();
+    let text = String::from_utf8(written).unwrap();
+    assert_eq!(report.already_published, 1, "{text}");
+    assert_eq!(report.recovered.len(), 1, "{text}");
+    assert!(text.contains("cannot be recorded"), "{text}");
+    assert!(text.contains("notice: Scan recovered"), "{text}");
+    assert!(!text.contains(SENTINEL), "{text}");
+    assert!(
+        text.matches(HIDDEN_NAME).count() >= 4,
+        "the paths are shown as their folder and the marker: {text}"
+    );
+    // The files themselves carry the titles.
+    assert_eq!(
+        env.out_names()
+            .iter()
+            .filter(|n| n.contains(SENTINEL))
+            .count(),
+        2
+    );
 }

@@ -21,6 +21,10 @@ name = "ovis-read"
 path = "src/bin/ovis-read.rs"
 
 [[bin]]
+name = "ovis-serve"
+path = "src/bin/ovis-serve.rs"
+
+[[bin]]
 name = "ovis-wer"
 path = "src/bin/ovis-wer.rs"
 

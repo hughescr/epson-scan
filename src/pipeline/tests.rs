@@ -13,6 +13,7 @@ use crate::imageio::PixelRect;
 use crate::pdf;
 use crate::vision::{self, Point, Rect};
 
+mod batch;
 mod blocks;
 mod textlayer;
 

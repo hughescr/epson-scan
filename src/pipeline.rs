@@ -14,7 +14,11 @@
 //!    bounds plus a margin of half the page's median line height, cut from the
 //!    original JPEG at full resolution, all of a page's crops from one decode.
 //!    Every call of both kinds goes through one pool of [`Options::workers`]
-//!    threads (see [`prepare`]). Each reading is cleaned by [`sanitise`] and
+//!    threads (see [`prepare`]), except the calls of a reader that takes
+//!    whole-document batches ([`Reader::batch_limit`], the local model
+//!    engines): it gets all of the document's items of its scope in batches,
+//!    on one extra thread that runs one batch at a time. Each reading is
+//!    cleaned by [`sanitise`] and
 //!    becomes a [`correct::Reading`]: a page reading spans every word, a block
 //!    reading only its block's words. A call that fails (or a crop that cannot
 //!    be cut) costs its own reading only.
@@ -64,6 +68,7 @@
 
 pub mod cli;
 pub mod crop;
+mod lane;
 mod pool;
 pub mod rows;
 pub mod textlayer;
@@ -73,6 +78,8 @@ use std::io::Write;
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -88,7 +95,7 @@ use crate::reader::{PADDLEOCR_MAX_PIXELS, ReadError, Reader, Scope};
 use crate::tiebreak::{self, TierStats};
 use crate::vision::{self, Point, VisionError};
 use crop::{Cutter, ImageIoCutter};
-use pool::{CloseOnDrop, Done, Job, Payload, Queue};
+use pool::{CloseOnDrop, Crop, CropBudget, Done, Job, Payload, Queue};
 pub use textlayer::{TextLayer, WordEdit};
 
 /// Default number of reader calls in flight at once.
@@ -132,7 +139,14 @@ pub struct Options {
     /// and a run that does not write them out has no reason to hold them
     /// after the page is corrected.
     pub keep_readings: bool,
+    /// The most bytes of block crops that are cut but not yet read, across
+    /// the worker pool and the batch lane (at least one crop is always let
+    /// through). Default [`DEFAULT_CROP_BUDGET`].
+    pub crop_budget: usize,
 }
+
+/// The default [`Options::crop_budget`]: 256 MiB.
+pub const DEFAULT_CROP_BUDGET: usize = 256 << 20;
 
 impl Default for Options {
     fn default() -> Self {
@@ -143,6 +157,7 @@ impl Default for Options {
             layout: layout::Options::default(),
             crop_margin: crop::DEFAULT_MARGIN_FACTOR,
             keep_readings: false,
+            crop_budget: DEFAULT_CROP_BUDGET,
         }
     }
 }
@@ -1054,6 +1069,17 @@ pub fn prepare_page(
 ///    costs the readers' calls on that block only: each gets a failed outcome
 ///    ([`ReadError::Image`]) and nothing is sent.
 ///
+/// A reader whose [`Reader::batch_limit`] is `Some(n)` (a local model
+/// engine) is not served by the pool. Every reader first hears
+/// [`Reader::begin_document`]. Then a batch reader of `page` scope gets all
+/// pages, `n` at a time, queued before `recognize` is called; one of `block`
+/// scope gets all crops of all pages, `n` at a time, queued once every page
+/// is cut. One extra thread, the batch lane, runs those
+/// [`Reader::read_batch`] calls one at a time in that order, while the pool
+/// serves the other readers. Each item becomes one outcome, timed as its
+/// batch; a batch that panics fails all of its items, and a result list of
+/// the wrong length fails the items without a result.
+///
 /// A reader that panics gives [`ReadError::Panicked`] for that call.
 ///
 /// # Errors
@@ -1076,17 +1102,20 @@ where
 }
 
 /// The block calls of one page: cut the page's crops in one call and queue
-/// one job per block and block reader. Returns what the cutting cost, and
-/// the outcomes of the calls that could not be made because a crop could not
-/// be cut.
+/// one job per block and block reader of the pool; the crops for the batch
+/// readers go to `feed`, which sends a batch as soon as it is full. Each
+/// crop is taken from the run's [`CropBudget`] before it is queued (waiting
+/// for room if need be). Returns what the cutting cost, and the outcomes of
+/// the calls that could not be made because a crop could not be cut.
 fn queue_blocks<'a, B: AsRef<[u8]>>(
     page: usize,
     image: &'a B,
     vision: &vision::Page,
-    block_readers: &[usize],
     readers: &[Box<dyn Reader>],
     run: &Run<'_, 'a>,
+    feed: &mut LaneFeed<'a, '_>,
 ) -> (CropStats, Vec<Done>) {
+    let block_readers = run.block_readers;
     let layout = layout::group_page(vision, &run.options.layout);
     let wanted: Vec<(usize, PixelRect)> =
         crop::block_rects(vision, &layout, run.options.crop_margin)
@@ -1119,7 +1148,8 @@ fn queue_blocks<'a, B: AsRef<[u8]>>(
                 if u64::from(rect.width) * u64::from(rect.height) > PADDLEOCR_MAX_PIXELS {
                     stats.oversize += 1;
                 }
-                let shared = Arc::new(bytes);
+                run.budget.take(bytes.len(), || feed.flush());
+                let shared = Arc::new(Crop::new(bytes, run.budget));
                 for &reader in block_readers {
                     run.queue.push(Job {
                         page,
@@ -1128,10 +1158,20 @@ fn queue_blocks<'a, B: AsRef<[u8]>>(
                         image: Payload::Crop(Arc::clone(&shared)),
                     });
                 }
+                for &reader in run.block_batchers {
+                    feed.push(
+                        reader,
+                        lane::Item {
+                            page,
+                            block: Some(block),
+                            image: Payload::Crop(Arc::clone(&shared)),
+                        },
+                    );
+                }
             }
             Err(message) => {
                 stats.failed += 1;
-                for &reader in block_readers {
+                for &reader in block_readers.iter().chain(run.block_batchers) {
                     failed_calls.push(Done {
                         page,
                         reader,
@@ -1157,6 +1197,149 @@ struct Run<'q, 'a> {
     options: &'q Options,
     /// The start of the run, for the calls' start offsets.
     t0: Instant,
+    /// The `block` readers served by the pool.
+    block_readers: &'q [usize],
+    /// The `block` readers that take batches.
+    block_batchers: &'q [usize],
+    /// The bytes of crops cut and not yet read.
+    budget: &'q Arc<CropBudget>,
+}
+
+/// The producer's side of the batch lane: the items of each batch reader
+/// that do not yet fill a batch, and every item handed to the lane (so that
+/// a lane that could not start or that panicked can fail them).
+struct LaneFeed<'a, 's> {
+    lane: &'s Sender<lane::Batch<'a>>,
+    /// The batch size of each reader (`None` for one the pool serves).
+    limits: &'s [Option<usize>],
+    /// Per reader position, the items waiting for a full batch.
+    pending: Vec<Vec<lane::Item<'a>>>,
+    /// `(page, reader, block)` of every item sent.
+    given: Vec<(usize, usize, Option<usize>)>,
+}
+
+impl<'a, 's> LaneFeed<'a, 's> {
+    fn new(lane: &'s Sender<lane::Batch<'a>>, limits: &'s [Option<usize>]) -> Self {
+        Self {
+            lane,
+            limits,
+            pending: limits.iter().map(|_| Vec::new()).collect(),
+            given: Vec::new(),
+        }
+    }
+
+    /// Add an item for `reader`; a full batch is sent at once.
+    fn push(&mut self, reader: usize, item: lane::Item<'a>) {
+        let limit = self.limits[reader].unwrap_or(1);
+        self.pending[reader].push(item);
+        if self.pending[reader].len() >= limit {
+            self.send(reader);
+        }
+    }
+
+    /// Send every reader's waiting items, full batch or not.
+    fn flush(&mut self) {
+        for reader in 0..self.pending.len() {
+            if !self.pending[reader].is_empty() {
+                self.send(reader);
+            }
+        }
+    }
+
+    fn send(&mut self, reader: usize) {
+        let items = std::mem::take(&mut self.pending[reader]);
+        self.given
+            .extend(items.iter().map(|item| (item.page, reader, item.block)));
+        // A lane that did not start or that panicked has dropped its end:
+        // the items come back here and are dropped (freeing their crops);
+        // they fail when the lane is joined.
+        let _ = self.lane.send(lane::Batch { reader, items });
+    }
+}
+
+/// Which readers take batches, and how many items each: `None` for a reader
+/// served by the pool. A panic in `batch_limit` counts as `None`; a limit of
+/// 0 as 1.
+fn batch_limits(readers: &[Box<dyn Reader>]) -> Vec<Option<usize>> {
+    readers
+        .iter()
+        .map(|r| {
+            catch_unwind(AssertUnwindSafe(|| r.batch_limit()))
+                .ok()
+                .flatten()
+                .map(|n| n.max(1))
+        })
+        .collect()
+}
+
+/// The block step of a run: if any reader has `block` scope and Vision gave
+/// one result per page, cut every page Vision read ([`queue_blocks`]); the
+/// batch readers' crops go to `feed` as they are cut, and what is left over
+/// is sent at the end. Returns each page's cutting statistics and the
+/// outcomes of the calls that could not be made.
+fn cut_blocks<'a, B: AsRef<[u8]>>(
+    images: &'a [B],
+    recognized: &[Result<vision::Page, VisionError>],
+    readers: &[Box<dyn Reader>],
+    run: &Run<'_, 'a>,
+    feed: &mut LaneFeed<'a, '_>,
+) -> (Vec<CropStats>, Vec<Done>) {
+    let mut crops = vec![CropStats::default(); images.len()];
+    let mut done = Vec::new();
+    let cutting = !(run.block_readers.is_empty() && run.block_batchers.is_empty());
+    if !cutting || recognized.len() != images.len() {
+        return (crops, done);
+    }
+    for (page, (image, result)) in images.iter().zip(recognized).enumerate() {
+        if let Ok(vision) = result {
+            let (stats, failed_calls) = queue_blocks(page, image, vision, readers, run, feed);
+            crops[page] = stats;
+            done.extend(failed_calls);
+        }
+    }
+    feed.flush();
+    (crops, done)
+}
+
+/// The positions of the readers of each kind: the `page` and `block` readers
+/// of the pool, then the `page` and `block` readers that take batches.
+fn reader_kinds(infos: &[ReaderInfo], limits: &[Option<usize>]) -> [Vec<usize>; 4] {
+    [
+        (Scope::Page, false),
+        (Scope::Block, false),
+        (Scope::Page, true),
+        (Scope::Block, true),
+    ]
+    .map(|(scope, batched)| {
+        (0..infos.len())
+            .filter(|&r| infos[r].scope == scope && limits[r].is_some() == batched)
+            .collect()
+    })
+}
+
+/// The failed outcomes of every item handed to a batch lane that could not
+/// start or that panicked: each fails with `error`, so the page keeps
+/// Vision's text and the summary counts the failed calls.
+fn lane_failed(
+    given: &[(usize, usize, Option<usize>)],
+    readers: &[Box<dyn Reader>],
+    t0: Instant,
+    error: &ReadError,
+) -> Vec<Done> {
+    given
+        .iter()
+        .map(|&(page, reader, block)| Done {
+            page,
+            reader,
+            outcome: ReadOutcome {
+                reader: pool::safe_name(readers[reader].as_ref(), reader),
+                block,
+                started: t0.elapsed(),
+                elapsed: Duration::ZERO,
+                result: Err(error.clone()),
+            },
+        })
+        .collect()
 }
 
 /// [`prepare`] with another [`Cutter`] (tests pass a fake one).
@@ -1177,71 +1360,114 @@ where
     B: AsRef<[u8]> + Sync,
     F: FnOnce() -> Vec<Result<vision::Page, VisionError>>,
 {
+    prepare_stoppable(images, recognize, readers, options, cutter, None)
+}
+
+/// [`prepare_with`] under a stop flag: once `stop` is set, the batch lane
+/// starts no new engine batch, and every batch item not yet read fails with
+/// [`ReadError::Stopped`] (the caller, which set the flag, does not publish
+/// the result).
+///
+/// # Errors
+/// As [`prepare`].
+///
+/// # Panics
+/// Only if a worker thread of the pool panics, which is a bug. A panic of
+/// the batch lane, or a lane that cannot start, fails the lane's items
+/// instead.
+pub fn prepare_stoppable<B, F>(
+    images: &[B],
+    recognize: F,
+    readers: &[Box<dyn Reader>],
+    options: &Options,
+    cutter: &dyn Cutter,
+    stop: Option<&AtomicBool>,
+) -> Result<Vec<PreparedPage>, PipelineError>
+where
+    B: AsRef<[u8]> + Sync,
+    F: FnOnce() -> Vec<Result<vision::Page, VisionError>>,
+{
     let infos = ReaderInfo::of(readers);
-    let page_readers: Vec<usize> = (0..readers.len())
-        .filter(|&r| infos[r].scope == Scope::Page)
-        .collect();
-    let block_readers: Vec<usize> = (0..readers.len())
-        .filter(|&r| infos[r].scope == Scope::Block)
-        .collect();
+    let limits = batch_limits(readers);
+    let [page_readers, block_readers, page_batchers, block_batchers] =
+        reader_kinds(&infos, &limits);
+    for reader in readers {
+        // A reader that panics here fails in its calls, not in the run.
+        let _ = catch_unwind(AssertUnwindSafe(|| reader.begin_document()));
+    }
     let t0 = Instant::now();
     let queue = Queue::new();
-    let workers = if readers.is_empty() {
+    let budget = Arc::new(CropBudget::new(options.crop_budget));
+    let pooled = page_readers.len() + block_readers.len();
+    let workers = if pooled == 0 {
         0
     } else {
         options.workers.clamp(1, cli::MAX_WORKERS)
     };
+    let batching = !(page_batchers.is_empty() && block_batchers.is_empty());
 
     let scoped = thread::scope(|scope| {
         // However the producer ends (a worker that cannot start included),
         // the workers are told to finish: the guard exists before the first
-        // worker does.
+        // worker does. The lane ends when `to_lane` is dropped, which an
+        // unwinding producer does too.
         let closer = CloseOnDrop(&queue);
+        let (to_lane, lane_input) = std::sync::mpsc::channel::<lane::Batch<'_>>();
         let mut handles = Vec::with_capacity(workers);
+        let mut failed = None;
         for n in 0..workers {
             match pool::spawn_worker(scope, n, || queue.work(readers, t0)) {
                 Ok(handle) => handles.push(handle),
                 Err(e) => {
-                    drop(closer);
-                    for handle in handles {
-                        let _ = handle.join();
-                    }
-                    return Err(PipelineError::Spawn(e.kind()));
+                    failed = Some(e);
+                    break;
                 }
             }
         }
-
-        for (page, image) in images.iter().enumerate() {
-            for &reader in &page_readers {
-                queue.push(Job {
-                    page,
-                    reader,
-                    block: None,
-                    image: Payload::Page(image.as_ref()),
-                });
+        if let Some(e) = failed {
+            drop(closer);
+            for handle in handles {
+                let _ = handle.join();
             }
+            return Err(PipelineError::Spawn(e.kind()));
         }
+        // A lane that cannot start is not the end of the run: its items
+        // fail (below), and the pages keep Vision's text and the pool's
+        // readings.
+        let mut lane_start_error = None;
+        let lane_handle = if batching {
+            match pool::spawn_worker(scope, workers, move || {
+                lane::run(&lane_input, readers, options.dpi, t0, stop)
+            }) {
+                Ok(handle) => Some(handle),
+                Err(e) => {
+                    lane_start_error = Some(e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut feed = LaneFeed::new(&to_lane, &limits);
+        queue_pages(images, &queue, &page_readers, &page_batchers, &mut feed);
         let recognized = recognize();
+        // The pages' calls do not wait for Vision; the blocks' calls do.
 
-        let mut done: Vec<Done> = Vec::new();
-        let mut crops = vec![CropStats::default(); images.len()];
-        if !block_readers.is_empty() && recognized.len() == images.len() {
-            let run = Run {
-                queue: &queue,
-                cutter,
-                options,
-                t0,
-            };
-            for (page, (image, result)) in images.iter().zip(&recognized).enumerate() {
-                if let Ok(vision) = result {
-                    let (stats, failed_calls) =
-                        queue_blocks(page, image, vision, &block_readers, readers, &run);
-                    crops[page] = stats;
-                    done.extend(failed_calls);
-                }
-            }
-        }
+        let run = Run {
+            queue: &queue,
+            cutter,
+            options,
+            t0,
+            block_readers: &block_readers,
+            block_batchers: &block_batchers,
+            budget: &budget,
+        };
+        let (crops, mut done) = cut_blocks(images, &recognized, readers, &run, &mut feed);
+        let given = std::mem::take(&mut feed.given);
+        drop(feed);
         drop(closer);
+        drop(to_lane);
 
         for handle in handles {
             match handle.join() {
@@ -1249,19 +1475,75 @@ where
                 Err(panic) => std::panic::resume_unwind(panic),
             }
         }
+        let lane_result = match (lane_handle, lane_start_error) {
+            (Some(handle), _) => handle.join().map_err(|_| ReadError::Panicked),
+            (None, Some(e)) => Err(ReadError::Spawn(format!(
+                "the batch lane could not start: {e}"
+            ))),
+            (None, None) => Ok(Vec::new()),
+        };
+        match lane_result {
+            Ok(finished) => done.extend(finished),
+            Err(error) => done.extend(lane_failed(&given, readers, t0, &error)),
+        }
         Ok((recognized, done, crops))
     });
-    let (recognized, mut done, crops) = scoped?;
-    if recognized.len() != images.len() {
+    let (recognized, done, crops) = scoped?;
+    assemble(images.len(), recognized, done, crops, &infos, options)
+}
+
+/// Queue every page item: the pool's page readers' calls, and the batching
+/// page readers' items through `feed` (sent at once, full batch or not).
+fn queue_pages<'a, B: AsRef<[u8]>>(
+    images: &'a [B],
+    queue: &Queue<'a>,
+    page_readers: &[usize],
+    page_batchers: &[usize],
+    feed: &mut LaneFeed<'a, '_>,
+) {
+    for (page, image) in images.iter().enumerate() {
+        for &reader in page_readers {
+            queue.push(Job {
+                page,
+                reader,
+                block: None,
+                image: Payload::Page(image.as_ref()),
+            });
+        }
+    }
+    for &reader in page_batchers {
+        for (page, image) in images.iter().enumerate() {
+            feed.push(
+                reader,
+                lane::Item {
+                    page,
+                    block: None,
+                    image: Payload::Page(image.as_ref()),
+                },
+            );
+        }
+    }
+    feed.flush();
+}
+
+/// The prepared pages of a run: each page's outcomes in reader order, then
+/// block order, through [`prepare_page`].
+fn assemble(
+    pages: usize,
+    recognized: Vec<Result<vision::Page, VisionError>>,
+    done: Vec<Done>,
+    crops: Vec<CropStats>,
+    infos: &[ReaderInfo],
+    options: &Options,
+) -> Result<Vec<PreparedPage>, PipelineError> {
+    if recognized.len() != pages {
         return Err(PipelineError::PageCount {
-            expected: images.len(),
+            expected: pages,
             got: recognized.len(),
         });
     }
-
-    // Each page's calls in reader order, then block order.
-    let mut per_page: Vec<Vec<(usize, ReadOutcome)>> = vec![Vec::new(); images.len()];
-    for d in done.drain(..) {
+    let mut per_page: Vec<Vec<(usize, ReadOutcome)>> = vec![Vec::new(); pages];
+    for d in done {
         per_page[d.page].push((d.reader, d.outcome));
     }
     recognized
@@ -1274,7 +1556,7 @@ where
             let outcomes: Vec<ReadOutcome> = calls.into_iter().map(|(_, o)| o).collect();
             match vision {
                 Ok(vision) => {
-                    let mut prepared = prepare_page(&vision, &infos, &outcomes, options);
+                    let mut prepared = prepare_page(&vision, infos, &outcomes, options);
                     prepared.summary.crops = crops;
                     Ok(prepared)
                 }

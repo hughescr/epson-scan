@@ -1,0 +1,1440 @@
+//! The local engine readers (`engine:paddle`, `engine:ovis`) against a fake
+//! engine server, with no GPU and no model.
+//!
+//! The fake server is this test binary itself: started through a symlink
+//! named `paddle-serve` or `ovis-serve` (as `scand` starts the real ones), it
+//! speaks the engine protocol on stdin and stdout instead of running tests.
+//! What it does is set by a `fake-mode` file in the model directory it is
+//! given, and it appends what happened (`start`, `request`) to a `fake-log`
+//! file there, so the tests can count processes and requests. The binary has
+//! its own `main` (`harness = false` in `Cargo.toml`) so that a server run
+//! never prints a test harness banner on its stdout.
+
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use scand::imageio::PixelRect;
+use scand::pipeline::cli::{parse_args, run_with};
+use scand::pipeline::crop::Cutter;
+use scand::pipeline::{Options, PreparedPage, prepare_with};
+use scand::reader::engine::{EngineKind, EngineOptions, EngineReader, model_hash};
+use scand::reader::{
+    BatchItem, ReadError, Reader, ReaderSpec, Scope, SpecError, SpecOptions, distinct,
+    parse_spec_with_engines,
+};
+use scand::vision::{self, Point, Rect};
+use serde_json::{Value, json};
+
+/// A spec parsed with these engine settings and the default others.
+fn parse_spec(spec: &str, engines: &EngineOptions) -> Result<ReaderSpec, SpecError> {
+    parse_spec_with_engines(spec, &SpecOptions::default(), engines)
+}
+
+// ---- the fake server ---------------------------------------------------------
+
+/// Run as the fake server if this process was started as one.
+fn fake_dispatch(args: &[OsString]) -> Option<ExitCode> {
+    let program = Path::new(args.first()?);
+    let name = program.file_name()?.to_str()?;
+    if args.get(1).is_some_and(|a| a == "--fake-sleeper") {
+        std::thread::sleep(Duration::from_secs(600));
+        return Some(ExitCode::SUCCESS);
+    }
+    let engine = match name {
+        "paddle-serve" => "paddle",
+        "ovis-serve" => "ovis",
+        _ => return None,
+    };
+    let model = match (args.get(1).and_then(|a| a.to_str()), args.get(2)) {
+        (Some("--model-dir"), Some(dir)) => PathBuf::from(dir),
+        _ => return Some(ExitCode::from(2)),
+    };
+    // How it was started: argv[0], the executable, and the names of its
+    // environment variables (never their values).
+    let mut env: Vec<String> = std::env::vars_os()
+        .map(|(name, _)| name.to_string_lossy().into_owned())
+        .collect();
+    env.sort();
+    log(&model, &format!("{engine} argv0 {}", program.display()));
+    log(
+        &model,
+        &format!(
+            "{engine} exe {}",
+            std::env::current_exe().unwrap().display()
+        ),
+    );
+    log(&model, &format!("{engine} env {}", env.join(" ")));
+    Some(fake_server(engine, &model))
+}
+
+/// Read one frame's header (the JSON) and nothing after it.
+fn read_header(input: &mut impl Read) -> Option<Value> {
+    let mut length = [0u8; 4];
+    input.read_exact(&mut length).ok()?;
+    let mut header = vec![0u8; u32::from_be_bytes(length) as usize];
+    input.read_exact(&mut header).ok()?;
+    serde_json::from_slice(&header).ok()
+}
+
+/// The ids of a request header's items.
+fn ids_of(header: &Value) -> Vec<Value> {
+    header["items"]
+        .as_array()
+        .map(|items| items.iter().map(|i| i["id"].clone()).collect())
+        .unwrap_or_default()
+}
+
+fn log(model: &Path, line: &str) {
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(model.join("fake-log"))
+        .unwrap();
+    writeln!(file, "{line}").unwrap();
+}
+
+fn write_frame(out: &mut impl Write, value: &Value) {
+    let bytes = value.to_string().into_bytes();
+    out.write_all(&u32::try_from(bytes.len()).unwrap().to_be_bytes())
+        .unwrap();
+    out.write_all(&bytes).unwrap();
+    out.flush().unwrap();
+}
+
+/// One request: its header and the item images.
+fn read_request(input: &mut impl Read) -> Option<(Value, Vec<Vec<u8>>)> {
+    let mut length = [0u8; 4];
+    input.read_exact(&mut length).ok()?;
+    let mut header = vec![0u8; u32::from_be_bytes(length) as usize];
+    input.read_exact(&mut header).ok()?;
+    let header: Value = serde_json::from_slice(&header).ok()?;
+    let mut images = Vec::new();
+    for item in header["items"].as_array()? {
+        let mut image = vec![0u8; usize::try_from(item["len"].as_u64()?).ok()?];
+        input.read_exact(&mut image).ok()?;
+        images.push(image);
+    }
+    Some((header, images))
+}
+
+/// The answer of the `echo` mode to one image: its bytes as text, or the
+/// error its first bytes ask for.
+fn echo_item(id: &Value, image: &[u8]) -> Value {
+    let text = String::from_utf8_lossy(image);
+    if let Some(detail) = text.strip_prefix("ERR:") {
+        json!({"id": id, "error": "image", "detail": detail})
+    } else if text == "TRUNC" {
+        json!({"id": id, "error": "truncated"})
+    } else if text == "ENGINE" {
+        json!({"id": id, "error": "engine", "detail": "out of memory"})
+    } else {
+        json!({"id": id, "text": text})
+    }
+}
+
+/// A result frame with `items`.
+fn result(out: &mut impl Write, id: &Value, items: &[Value]) {
+    write_frame(out, &json!({"type": "result", "id": id, "items": items}));
+}
+
+#[allow(clippy::too_many_lines)] // one flat table of modes
+fn fake_server(engine: &str, model: &Path) -> ExitCode {
+    let mode = fs::read_to_string(model.join("fake-mode")).unwrap_or_else(|_| "echo".to_owned());
+    let mode = mode.trim();
+    let starts = fs::read_to_string(model.join("fake-log"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.starts_with(&format!("{engine} start")))
+        .count();
+    log(model, &format!("{engine} start {}", std::process::id()));
+    let mut out = io::stdout().lock();
+    let mut input = io::stdin().lock();
+    if mode == "silent-exit" {
+        return ExitCode::from(1);
+    }
+    let hash = match mode {
+        "wrong-hash" => "fnv1a64:ffffffffffffffff".to_owned(),
+        _ => model_hash(model).unwrap(),
+    };
+    let protocol = if mode == "bad-hello" { 99 } else { 1 };
+    let limits = if mode == "small-limits" {
+        json!({"max_items": 256, "max_item_bytes": 4, "max_request_bytes": 8})
+    } else {
+        json!({"max_items": 256, "max_item_bytes": 67_108_864_u64,
+               "max_request_bytes": 1_073_741_824_u64})
+    };
+    write_frame(
+        &mut out,
+        &json!({
+            "type": "hello", "protocol": protocol, "engine": engine,
+            "model": {"dir": model.to_string_lossy(), "hash": hash},
+            "limits": limits,
+        }),
+    );
+    match mode {
+        // Answers as soon as it has the header, and never reads the images.
+        "early-reply" => {
+            if let Some(header) = read_header(&mut input) {
+                log(model, &format!("{engine} early"));
+                let items: Vec<Value> = ids_of(&header)
+                    .iter()
+                    .map(|i| json!({"id": i, "text": "early"}))
+                    .collect();
+                result(&mut out, &header["id"], &items);
+            }
+            std::thread::sleep(Duration::from_secs(600));
+            return ExitCode::SUCCESS;
+        }
+        // Reads the header and a little of the images, then stops reading.
+        "stall-mid-payload" => {
+            if read_header(&mut input).is_some() {
+                let mut some = [0u8; 1000];
+                let _ = input.read_exact(&mut some);
+                log(model, &format!("{engine} stalled"));
+            }
+            std::thread::sleep(Duration::from_secs(600));
+            return ExitCode::SUCCESS;
+        }
+        _ => {}
+    }
+    while let Some((header, images)) = read_request(&mut input) {
+        log(
+            model,
+            &format!(
+                "{engine} request {} {}",
+                images.len(),
+                header.get("options").cloned().unwrap_or(json!({}))
+            ),
+        );
+        let id = header["id"].clone();
+        let ids: Vec<Value> = header["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["id"].clone())
+            .collect();
+        match mode {
+            "crash" => return ExitCode::from(3),
+            "crash-once" if starts == 0 => return ExitCode::from(3),
+            "hang" => {
+                // A grandchild in the server's process group, which the
+                // client's kill must reach too.
+                let mut sleeper = std::process::Command::new(std::env::current_exe().unwrap())
+                    .arg("--fake-sleeper")
+                    .spawn()
+                    .unwrap();
+                log(
+                    model,
+                    &format!("{engine} pids {} {}", std::process::id(), sleeper.id()),
+                );
+                let _ = sleeper.wait();
+            }
+            "truncated-frame" => {
+                out.write_all(&100u32.to_be_bytes()).unwrap();
+                out.write_all(b"{\"type\":\"r").unwrap();
+                out.flush().unwrap();
+                return ExitCode::SUCCESS;
+            }
+            "oversize" => {
+                out.write_all(&(200u32 << 20).to_be_bytes()).unwrap();
+                out.flush().unwrap();
+                std::thread::sleep(Duration::from_secs(600));
+            }
+            "not-json" => {
+                out.write_all(&5u32.to_be_bytes()).unwrap();
+                out.write_all(b"hello").unwrap();
+                out.flush().unwrap();
+            }
+            "error-reply" => write_frame(
+                &mut out,
+                &json!({"type": "error", "id": id, "kind": "bad-request", "message": "no"}),
+            ),
+            "wrong-ids" => {
+                let items: Vec<Value> = ids
+                    .iter()
+                    .zip(&images)
+                    .map(|(i, image)| echo_item(&json!(i.as_u64().unwrap() + 1000), image))
+                    .collect();
+                result(&mut out, &id, &items);
+            }
+            "short" => {
+                let items: Vec<Value> = ids
+                    .iter()
+                    .zip(&images)
+                    .skip(1)
+                    .map(|(i, image)| echo_item(i, image))
+                    .collect();
+                result(&mut out, &id, &items);
+            }
+            "huge-text" => {
+                let items: Vec<Value> = ids
+                    .iter()
+                    .map(|i| json!({"id": i, "text": "x".repeat((1 << 20) + 1)}))
+                    .collect();
+                result(&mut out, &id, &items);
+            }
+            // Every reply twice: the second is a frame no request asked for.
+            "double-reply" => {
+                let items: Vec<Value> = ids
+                    .iter()
+                    .zip(&images)
+                    .map(|(i, image)| echo_item(i, image))
+                    .collect();
+                result(&mut out, &id, &items);
+                result(&mut out, &id, &items);
+            }
+            // Says its engine panicked, and then goes on serving as if
+            // nothing happened (the client must not let it).
+            "panic-linger" => {
+                let items: Vec<Value> = ids
+                    .iter()
+                    .map(|i| json!({"id": i, "error": "engine", "detail": "engine panicked"}))
+                    .collect();
+                write_frame(
+                    &mut out,
+                    &json!({"type": "result", "id": id, "items": items, "exiting": true}),
+                );
+            }
+            // Marks the GPU busy while it "reads": a second server that
+            // finds the mark says so in the log.
+            "gpu-probe" => {
+                let mark = model.join("gpu-busy");
+                if fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&mark)
+                    .is_err()
+                {
+                    log(model, &format!("{engine} overlap"));
+                }
+                std::thread::sleep(Duration::from_millis(300));
+                let _ = fs::remove_file(&mark);
+                let items: Vec<Value> = ids
+                    .iter()
+                    .zip(&images)
+                    .map(|(i, image)| echo_item(i, image))
+                    .collect();
+                result(&mut out, &id, &items);
+            }
+            _ => {
+                let items: Vec<Value> = ids
+                    .iter()
+                    .zip(&images)
+                    .map(|(i, image)| echo_item(i, image))
+                    .collect();
+                result(&mut out, &id, &items);
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+// ---- fixtures --------------------------------------------------------------
+
+static SERIAL: AtomicUsize = AtomicUsize::new(0);
+
+/// A private directory with an engine directory (`paddle-serve` and
+/// `ovis-serve`, symlinks to this binary) and a fake model directory (a
+/// `config.json` and a `model.safetensors` header).
+struct Fixture {
+    root: PathBuf,
+    engines: PathBuf,
+    model: PathBuf,
+}
+
+impl Fixture {
+    fn new(mode: &str) -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "scand-engine-test-{}-{}",
+            std::process::id(),
+            SERIAL.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let engines = root.join("engines");
+        let model = root.join("model");
+        fs::create_dir_all(&engines).unwrap();
+        fs::create_dir_all(&model).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        for name in ["paddle-serve", "ovis-serve"] {
+            std::os::unix::fs::symlink(&exe, engines.join(name)).unwrap();
+        }
+        fs::write(model.join("config.json"), b"{\"fake\": true}").unwrap();
+        fs::write(model.join("preprocessor_config.json"), b"{}").unwrap();
+        fs::write(model.join("tokenizer.json"), b"{}").unwrap();
+        let mut weights = 2u64.to_le_bytes().to_vec();
+        weights.extend_from_slice(b"{}weights");
+        fs::write(model.join("model.safetensors"), weights).unwrap();
+        fs::write(model.join("fake-mode"), mode).unwrap();
+        Self {
+            root,
+            engines,
+            model: model.canonicalize().unwrap(),
+        }
+    }
+
+    fn set_mode(&self, mode: &str) {
+        fs::write(self.model.join("fake-mode"), mode).unwrap();
+    }
+
+    fn reader(&self, kind: EngineKind) -> EngineReader {
+        EngineReader::new(
+            kind,
+            self.engines.join(kind.program()),
+            vec![OsString::from("--model-dir"), self.model.clone().into()],
+        )
+        .with_expected_hash(model_hash(&self.model).unwrap())
+        .with_timeout(Duration::from_secs(10))
+        .with_startup_timeout(Duration::from_secs(10))
+    }
+
+    fn log(&self) -> Vec<String> {
+        fs::read_to_string(self.model.join("fake-log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn count(&self, prefix: &str) -> usize {
+        self.log().iter().filter(|l| l.starts_with(prefix)).count()
+    }
+
+    fn options(&self) -> EngineOptions {
+        EngineOptions {
+            dir: Some(self.engines.clone()),
+            ..EngineOptions::default()
+        }
+    }
+
+    fn spec(&self, kind: &str) -> String {
+        format!("engine:{kind}#{}", self.model.display())
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn items<'a>(images: &'a [&'a [u8]]) -> Vec<BatchItem<'a>> {
+    images
+        .iter()
+        .map(|image| BatchItem {
+            image,
+            media_type: "image/png",
+            dpi: 300.0,
+        })
+        .collect()
+}
+
+fn ok(texts: &[&str]) -> Vec<Result<String, ReadError>> {
+    texts.iter().map(|t| Ok((*t).to_owned())).collect()
+}
+
+fn alive(pid: u32) -> bool {
+    let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+    rustix::process::test_kill_process(pid).is_ok()
+}
+
+/// Wait up to three seconds for `pid` to be gone.
+fn gone(pid: u32) -> bool {
+    let until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < until {
+        if !alive(pid) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+fn pids(fixture: &Fixture, what: &str) -> Vec<u32> {
+    fixture
+        .log()
+        .iter()
+        .filter_map(|l| l.strip_prefix(what))
+        .flat_map(|rest| {
+            rest.split_whitespace()
+                .map(|p| p.parse::<u32>().unwrap())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+// ---- the server's life -----------------------------------------------------
+
+fn happy_path_one_process_many_batches() {
+    let f = Fixture::new("echo");
+    let reader = f.reader(EngineKind::Paddle);
+    assert_eq!(reader.name(), "engine:paddle");
+    assert_eq!(reader.scope(), Scope::Block);
+    assert_eq!(reader.batch_limit(), Some(48));
+    let first = reader.read_batch(&items(&[b"alpha", b"beta", b"gamma"]));
+    assert_eq!(first, ok(&["alpha", "beta", "gamma"]));
+    let second = reader.read_batch(&items(&[b"delta"]));
+    assert_eq!(second, ok(&["delta"]));
+    // One server process, two requests: the model is loaded once.
+    assert_eq!(f.count("paddle start"), 1);
+    let requests: Vec<String> = f
+        .log()
+        .into_iter()
+        .filter(|l| l.starts_with("paddle request"))
+        .collect();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].starts_with("paddle request 3 "), "{requests:?}");
+    // 300 dpi capped at 200 dpi.
+    let scaled = requests[0].contains("\"pixel_scale\":0.666");
+    assert!(scaled, "{requests:?}");
+    // Per-item reads go through the same server as a batch of one.
+    assert_eq!(reader.read(b"one", "image/png"), Ok("one".to_owned()));
+    assert_eq!(f.count("paddle start"), 1);
+}
+
+fn options_follow_the_resolution_settings() {
+    let f = Fixture::new("echo");
+    let paddle = f.reader(EngineKind::Paddle).with_paddle_max_dpi(300);
+    let at = |dpi: f64| BatchItem {
+        image: b"x",
+        media_type: "image/png",
+        dpi,
+    };
+    // At or under the cap: no scale. Over it: the cap's share, never above 1.
+    assert_eq!(paddle.read_batch(&[at(300.0)]).len(), 1);
+    assert_eq!(paddle.read_batch(&[at(600.0)]).len(), 1);
+    assert_eq!(paddle.read_batch(&[at(200.0)]).len(), 1);
+    let ovis = f.reader(EngineKind::Ovis).with_ovis_max_pixels(2_359_296);
+    assert_eq!(ovis.read_batch(&[at(300.0)]).len(), 1);
+    let log = f.log();
+    let options: Vec<&str> = log
+        .iter()
+        .filter(|l| l.contains(" request "))
+        .map(|l| l.splitn(4, ' ').nth(3).unwrap())
+        .collect();
+    let expected = [
+        "{}",
+        "{\"pixel_scale\":0.5}",
+        "{}",
+        "{\"max_pixels\":2359296}",
+    ];
+    assert_eq!(options, expected);
+}
+
+fn per_item_errors_cost_only_their_items() {
+    let f = Fixture::new("echo");
+    let reader = f.reader(EngineKind::Paddle);
+    let results = reader.read_batch(&items(&[b"ERR:not a PNG", b"TRUNC", b"ENGINE", b"fine"]));
+    let kinds: Vec<&str> = results
+        .iter()
+        .map(|r| match r {
+            Ok(_) => "text",
+            Err(ReadError::Engine(_)) => "engine",
+            Err(ReadError::Truncated(_)) => "truncated",
+            Err(_) => "other",
+        })
+        .collect();
+    let expected = ["engine", "truncated", "engine", "text"];
+    assert_eq!(kinds, expected, "{results:?}");
+    assert_eq!(results[3], Ok("fine".to_owned()));
+    // The detail is only in the revealed form.
+    let Err(error) = &results[0] else {
+        unreachable!()
+    };
+    assert!(!error.to_string().contains("not a PNG"), "{error}");
+    assert!(error.reveal().to_string().contains("not a PNG"));
+    // The server lives on.
+    assert_eq!(reader.read_batch(&items(&[b"again"])), ok(&["again"]));
+    assert_eq!(f.count("paddle start"), 1);
+}
+
+/// A reply that breaks the protocol fails every item of its batch, and the
+/// server is replaced for the next batch.
+fn broken_reply(mode: &str, check: fn(&ReadError) -> bool) {
+    let f = Fixture::new(mode);
+    let reader = f.reader(EngineKind::Ovis);
+    let started = Instant::now();
+    let results = reader.read_batch(&items(&[b"a", b"b"]));
+    assert!(started.elapsed() < Duration::from_secs(5), "{mode}: slow");
+    assert_eq!(results.len(), 2);
+    for r in &results {
+        assert!(r.as_ref().is_err_and(check), "{mode}: {r:?}");
+    }
+    let first = pids(&f, "ovis start ");
+    assert_eq!(first.len(), 1);
+    assert!(gone(first[0]), "{mode}: the broken server still runs");
+    f.set_mode("echo");
+    assert_eq!(reader.read_batch(&items(&[b"c"])), ok(&["c"]));
+    assert_eq!(f.count("ovis start"), 2, "{mode}");
+}
+
+fn wrong_ids() {
+    broken_reply("wrong-ids", |e| matches!(e, ReadError::Malformed(_)));
+}
+
+fn too_few_items() {
+    broken_reply("short", |e| matches!(e, ReadError::Malformed(_)));
+}
+
+fn truncated_frame() {
+    broken_reply("truncated-frame", |e| matches!(e, ReadError::Malformed(_)));
+}
+
+fn not_json() {
+    broken_reply("not-json", |e| matches!(e, ReadError::Malformed(_)));
+}
+
+fn oversize_reply() {
+    broken_reply("oversize", |e| matches!(e, ReadError::TooLarge(_)));
+}
+
+fn error_reply() {
+    broken_reply("error-reply", |e| matches!(e, ReadError::Protocol(_)));
+}
+
+fn a_reading_over_a_mebibyte_is_a_failed_item() {
+    let f = Fixture::new("huge-text");
+    let reader = f.reader(EngineKind::Ovis);
+    let results = reader.read_batch(&items(&[b"a"]));
+    let too_large = matches!(results[0], Err(ReadError::TooLarge(_)));
+    assert!(too_large, "{results:?}");
+}
+
+fn a_hung_server_is_killed_with_its_group_at_the_deadline() {
+    let f = Fixture::new("hang");
+    let reader = f
+        .reader(EngineKind::Paddle)
+        .with_timeout(Duration::from_millis(400))
+        .with_per_item(Duration::ZERO);
+    let started = Instant::now();
+    let results = reader.read_batch(&items(&[b"a"]));
+    let took = started.elapsed();
+    let timed_out = matches!(results[0], Err(ReadError::Timeout(_)));
+    assert!(timed_out, "{results:?}");
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    let both = pids(&f, "paddle pids ");
+    assert_eq!(both.len(), 2, "{:?}", f.log());
+    for pid in both {
+        assert!(gone(pid), "process {pid} survived the deadline");
+    }
+}
+
+fn the_deadline_grows_with_the_batch() {
+    let reader = EngineReader::new(EngineKind::Paddle, "/nonexistent", Vec::new())
+        .with_timeout(Duration::from_secs(10))
+        .with_per_item(Duration::from_secs(2));
+    assert_eq!(reader.batch_deadline(1), Duration::from_secs(12));
+    assert_eq!(reader.batch_deadline(48), Duration::from_secs(106));
+}
+
+fn a_crashing_server_is_restarted_at_most_once_per_document() {
+    let f = Fixture::new("crash");
+    let reader = f.reader(EngineKind::Paddle);
+    reader.begin_document();
+    for _ in 0..3 {
+        let results = reader.read_batch(&items(&[b"a"]));
+        assert!(results[0].is_err(), "{results:?}");
+    }
+    // The first start, one restart, and then no more for this document.
+    assert_eq!(f.count("paddle start"), 2, "{:?}", f.log());
+    assert_eq!(f.count("paddle request"), 2);
+    // A new document may start it again.
+    f.set_mode("echo");
+    reader.begin_document();
+    assert_eq!(reader.read_batch(&items(&[b"b"])), ok(&["b"]));
+    assert_eq!(f.count("paddle start"), 3);
+}
+
+fn a_server_that_crashes_once_serves_the_rest_of_the_document() {
+    let f = Fixture::new("crash-once");
+    let reader = f.reader(EngineKind::Ovis);
+    reader.begin_document();
+    let first = reader.read_batch(&items(&[b"a", b"b"]));
+    let stopped = |r: &Result<String, ReadError>| matches!(r, Err(ReadError::Protocol(_)));
+    assert!(first.iter().all(stopped), "{first:?}");
+    assert_eq!(reader.read_batch(&items(&[b"c"])), ok(&["c"]));
+    assert_eq!(reader.read_batch(&items(&[b"d"])), ok(&["d"]));
+    assert_eq!(f.count("ovis start"), 2);
+}
+
+fn a_server_that_cannot_start_fails_the_batch_with_a_start_error() {
+    for (mode, word) in [
+        ("silent-exit", "hello"),
+        ("bad-hello", "protocol"),
+        ("wrong-hash", "model"),
+    ] {
+        let f = Fixture::new(mode);
+        let reader = f.reader(EngineKind::Paddle);
+        let results = reader.read_batch(&items(&[b"a"]));
+        let Err(error) = &results[0] else {
+            panic!("{mode}: {results:?}")
+        };
+        assert!(matches!(error, ReadError::Spawn(_)), "{mode}: {error:?}");
+        let revealed = error.reveal().to_string();
+        assert!(revealed.contains(word), "{mode}: {revealed}");
+    }
+}
+
+fn dropping_the_reader_ends_its_server() {
+    let f = Fixture::new("echo");
+    let reader = f.reader(EngineKind::Paddle);
+    assert_eq!(reader.read_batch(&items(&[b"a"])), ok(&["a"]));
+    let pid = pids(&f, "paddle start ")[0];
+    assert!(alive(pid));
+    drop(reader);
+    assert!(gone(pid), "the server outlived its reader");
+}
+
+/// An image larger than any pipe buffer, so that writing it blocks until the
+/// server reads.
+fn big_image() -> Vec<u8> {
+    vec![b'x'; 4 << 20]
+}
+
+fn a_server_that_answers_before_it_has_the_request_fails_the_batch_at_once() {
+    let f = Fixture::new("early-reply");
+    let reader = f
+        .reader(EngineKind::Paddle)
+        .with_timeout(Duration::from_secs(30));
+    let big = big_image();
+    let started = Instant::now();
+    let results = reader.read_batch(&items(&[&big, b"b"]));
+    let took = started.elapsed();
+    // Well before the 30 s deadline: the early frame fails the batch.
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    for r in &results {
+        assert!(matches!(r, Err(ReadError::Malformed(_))), "{r:?}");
+    }
+    assert_eq!(f.count("paddle early"), 1, "{:?}", f.log());
+    let first = pids(&f, "paddle start ");
+    assert!(gone(first[0]), "the server still runs");
+}
+
+fn a_server_that_stops_reading_mid_request_is_killed_at_the_deadline() {
+    let f = Fixture::new("stall-mid-payload");
+    let reader = f
+        .reader(EngineKind::Paddle)
+        .with_timeout(Duration::from_millis(500))
+        .with_per_item(Duration::ZERO);
+    let big = big_image();
+    let started = Instant::now();
+    let results = reader.read_batch(&items(&[&big]));
+    let took = started.elapsed();
+    assert!(
+        matches!(results[0], Err(ReadError::Timeout(_))),
+        "{results:?}"
+    );
+    // The deadline covers the write: it is not waited out twice, and the
+    // kill does not wait for a writer that is stuck.
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    assert_eq!(f.count("paddle stalled"), 1, "{:?}", f.log());
+    let first = pids(&f, "paddle start ");
+    assert!(gone(first[0]), "the server still runs");
+}
+
+fn a_frame_no_request_asked_for_breaks_the_protocol() {
+    let f = Fixture::new("double-reply");
+    let reader = f.reader(EngineKind::Ovis);
+    reader.begin_document();
+    assert_eq!(reader.read_batch(&items(&[b"a"])), ok(&["a"]));
+    // Make sure the second frame has arrived before the next batch.
+    std::thread::sleep(Duration::from_millis(200));
+    let results = reader.read_batch(&items(&[b"b"]));
+    let unasked = matches!(&results[0], Err(e @ ReadError::Malformed(_)) if e.reveal().to_string().contains("no request asked for"));
+    assert!(unasked, "{results:?}");
+    let first = pids(&f, "ovis start ");
+    assert!(gone(first[0]), "the server still runs");
+    f.set_mode("echo");
+    assert_eq!(reader.read_batch(&items(&[b"c"])), ok(&["c"]));
+    assert_eq!(f.count("ovis start"), 2);
+}
+
+fn a_server_whose_engine_panicked_is_never_used_again() {
+    let f = Fixture::new("panic-linger");
+    let reader = f.reader(EngineKind::Paddle);
+    reader.begin_document();
+    let results = reader.read_batch(&items(&[b"a", b"b"]));
+    for r in &results {
+        assert!(
+            matches!(r, Err(ReadError::Engine(m)) if m.contains("panicked")),
+            "{r:?}"
+        );
+    }
+    // The server said it is exiting; even though it did not, it is killed,
+    // and the next batch starts a new one (the document's one restart).
+    let first = pids(&f, "paddle start ");
+    assert!(gone(first[0]), "the server still runs");
+    let again = reader.read_batch(&items(&[b"c"]));
+    assert!(matches!(again[0], Err(ReadError::Engine(_))), "{again:?}");
+    assert_eq!(f.count("paddle start"), 2);
+    // Each counted as a failed server: no third start in this document.
+    let refused = reader.read_batch(&items(&[b"d"]));
+    assert!(
+        matches!(refused[0], Err(ReadError::Spawn(_))),
+        "{refused:?}"
+    );
+    assert_eq!(f.count("paddle start"), 2);
+    assert_eq!(f.count("paddle request"), 2);
+    // The next document starts afresh.
+    f.set_mode("echo");
+    reader.begin_document();
+    assert_eq!(reader.read_batch(&items(&[b"e"])), ok(&["e"]));
+}
+
+fn the_servers_limits_are_kept() {
+    let f = Fixture::new("small-limits");
+    let reader = f.reader(EngineKind::Paddle);
+    let results = reader.read_batch(&items(&[b"aaaaa", b"bbb", b"ccc", b"ddd"]));
+    // Over the 4-byte item limit: fails alone, never sent.
+    assert!(
+        matches!(results[0], Err(ReadError::Image(_))),
+        "{results:?}"
+    );
+    assert_eq!(&results[1..], ok(&["bbb", "ccc", "ddd"]));
+    // At most 8 bytes per request: 3 + 3, then 3.
+    let sizes: Vec<String> = f
+        .log()
+        .iter()
+        .filter_map(|l| l.strip_prefix("paddle request "))
+        .map(|rest| rest.split(' ').next().unwrap().to_owned())
+        .collect();
+    assert_eq!(sizes, ["2", "1"]);
+    assert_eq!(f.count("paddle start"), 1);
+}
+
+fn two_documents_at_once_never_share_the_gpu() {
+    let f = Fixture::new("gpu-probe");
+    let a = f.reader(EngineKind::Paddle);
+    let b = f.reader(EngineKind::Ovis);
+    // Start both servers first, so that the two batches meet at the lock.
+    assert_eq!(a.read_batch(&items(&[b"warm"])), ok(&["warm"]));
+    assert_eq!(b.read_batch(&items(&[b"warm"])), ok(&["warm"]));
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for reader in [&a, &b] {
+            let barrier = &barrier;
+            scope.spawn(move || {
+                barrier.wait();
+                assert_eq!(reader.read_batch(&items(&[b"x"])), ok(&["x"]));
+            });
+        }
+    });
+    assert_eq!(f.count("paddle request"), 2);
+    assert_eq!(f.count("ovis request"), 2);
+    let overlaps = f.count("paddle overlap") + f.count("ovis overlap");
+    assert_eq!(overlaps, 0, "two servers read at once: {:?}", f.log());
+}
+
+fn a_server_starts_from_its_resolved_path_with_a_minimal_environment() {
+    let f = Fixture::new("echo");
+    let spec = parse_spec(&f.spec("paddle"), &f.options()).unwrap();
+    let reader = spec.build();
+    assert_eq!(reader.read_batch(&items(&[b"a"])), ok(&["a"]));
+    let log = f.log();
+    let line = |what: &str| {
+        log.iter()
+            .find_map(|l| l.strip_prefix(&format!("paddle {what} ")))
+            .unwrap()
+            .to_owned()
+    };
+    // The exact resolved program (the symlink's target), named as the
+    // engine in argv[0].
+    let resolved = f.engines.join("paddle-serve").canonicalize().unwrap();
+    assert_eq!(Path::new(&line("exe")), resolved);
+    assert_eq!(line("argv0"), "paddle-serve");
+    // Only the kept variables, though this process has many more. (macOS
+    // adds `__CF_USER_TEXT_ENCODING` in every new process itself.)
+    let kept = ["HOME", "TMPDIR", "USER"];
+    let names = line("env");
+    for name in names.split_whitespace() {
+        let ok = kept.contains(&name) || name == "__CF_USER_TEXT_ENCODING";
+        assert!(ok, "{name} reached the server: {names}");
+    }
+    assert!(names.contains("HOME"), "{names}");
+    assert!(std::env::var_os("PATH").is_some());
+}
+
+fn an_empty_batch_starts_nothing() {
+    let f = Fixture::new("echo");
+    let reader = f.reader(EngineKind::Paddle);
+    assert_eq!(reader.read_batch(&[]).len(), 0);
+    assert_eq!(f.count("paddle start"), 0);
+}
+
+// ---- specs -----------------------------------------------------------------
+
+fn engine_specs_parse_and_check_their_files() {
+    let f = Fixture::new("echo");
+    let options = f.options();
+    let paddle = parse_spec(&f.spec("paddle"), &options).unwrap();
+    assert_eq!(paddle.scope, Scope::Block);
+    assert_eq!(paddle.label(), f.spec("paddle"));
+    let ovis = parse_spec(&f.spec("ovis"), &options).unwrap();
+    assert_eq!(ovis.scope, Scope::Page);
+    let built = ovis.build();
+    assert_eq!(built.batch_limit(), Some(8));
+    assert_eq!(built.name(), f.spec("ovis"));
+    // A scope prefix still works.
+    let prefixed = parse_spec(&format!("page={}", f.spec("paddle")), &options).unwrap();
+    assert_eq!(prefixed.scope, Scope::Page);
+
+    // A missing server program names the path it looked for.
+    let empty = f.root.join("nothing-here");
+    fs::create_dir_all(&empty).unwrap();
+    let mut missing = f.options();
+    missing.dir = Some(empty.clone());
+    let error = parse_spec(&f.spec("paddle"), &missing)
+        .unwrap_err()
+        .to_string();
+    let program = empty.join("paddle-serve").display().to_string();
+    assert!(error.contains(&program), "{error}");
+    // So does a missing model.
+    let error = parse_spec(&format!("engine:ovis#{}", empty.display()), &options)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(&empty.display().to_string()), "{error}");
+    // Without --engine-dir the program is looked for beside this executable.
+    let error = parse_spec(&f.spec("paddle"), &EngineOptions::default())
+        .unwrap_err()
+        .to_string();
+    let beside = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("paddle-serve");
+    assert!(error.contains(&beside.display().to_string()), "{error}");
+    // An unknown engine.
+    assert!(parse_spec("engine:tesseract", &options).is_err());
+    assert!(parse_spec("engine:", &options).is_err());
+    // The program is the resolved path of the symlink.
+    let resolved = f.engines.join("paddle-serve").canonicalize().unwrap();
+    let scand::reader::Backend::Engine(engine) = &paddle.backend else {
+        panic!("not an engine spec")
+    };
+    assert_eq!(engine.program, resolved);
+}
+
+fn an_engine_directory_must_be_absolute_and_the_server_safe_to_run() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new("echo");
+    let refused = |dir: PathBuf| {
+        let options = EngineOptions {
+            dir: Some(dir),
+            ..EngineOptions::default()
+        };
+        parse_spec(&f.spec("paddle"), &options)
+            .err()
+            .map(|e| e.to_string())
+    };
+    let empty = refused(PathBuf::new()).expect("an empty directory");
+    assert!(empty.contains("empty"), "{empty}");
+    let relative = refused(PathBuf::from("engines")).expect("a relative directory");
+    assert!(relative.contains("absolute"), "{relative}");
+    // A server program that is a plain file: checked, never run.
+    let make = |name: &str, file_mode: u32, dir_mode: u32| -> PathBuf {
+        let dir = f.root.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("paddle-serve");
+        fs::write(&program, b"#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(file_mode)).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(dir_mode)).unwrap();
+        dir
+    };
+    assert_eq!(refused(make("fine", 0o755, 0o755)), None);
+    for (name, file_mode, dir_mode, word) in [
+        ("not-executable", 0o644, 0o755, "executable"),
+        ("group-writable", 0o775, 0o755, "writable"),
+        ("other-writable", 0o757, 0o755, "writable"),
+        ("shared-dir", 0o755, 0o777, "directory is writable"),
+        ("group-dir", 0o755, 0o775, "directory is writable"),
+    ] {
+        let error = refused(make(name, file_mode, dir_mode)).expect(name);
+        assert!(error.contains(word), "{name}: {error}");
+        assert!(error.contains("may not be run"), "{name}: {error}");
+    }
+    // A directory in the program's place.
+    let dir = f.root.join("dir-program");
+    fs::create_dir_all(dir.join("paddle-serve")).unwrap();
+    let error = refused(dir).expect("a directory as the program");
+    assert!(error.contains("regular file"), "{error}");
+    // Put the modes back so the fixture can be removed.
+    for name in ["shared-dir", "group-dir"] {
+        let _ = fs::set_permissions(f.root.join(name), fs::Permissions::from_mode(0o755));
+    }
+}
+
+fn every_model_file_must_be_a_regular_file() {
+    let f = Fixture::new("echo");
+    let options = f.options();
+    // Each file the engine loads is required.
+    for (engine, file) in [
+        ("paddle", "preprocessor_config.json"),
+        ("paddle", "tokenizer.json"),
+        ("ovis", "tokenizer.json"),
+        ("ovis", "config.json"),
+    ] {
+        let path = f.model.join(file);
+        let saved = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let error = parse_spec(&f.spec(engine), &options)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(error.contains(file), "{engine} without {file}: {error}");
+        fs::write(&path, saved).unwrap();
+    }
+    // Ovis does not load the preprocessor file.
+    fs::remove_file(f.model.join("preprocessor_config.json")).unwrap();
+    parse_spec(&f.spec("ovis"), &options).unwrap();
+    fs::write(f.model.join("preprocessor_config.json"), b"{}").unwrap();
+    // A FIFO in a file's place is refused at once, not read (a read would
+    // wait for a writer forever).
+    for file in ["tokenizer.json", "config.json", "model.safetensors"] {
+        let path = f.model.join(file);
+        let saved = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let made = std::process::Command::new("/usr/bin/mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let started = Instant::now();
+        let error = parse_spec(&f.spec("paddle"), &options)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(error.contains(file), "{file}: {error}");
+        assert!(error.contains("regular file"), "{file}: {error}");
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, saved).unwrap();
+    }
+    // A symlink to a regular file is followed.
+    let real = f.root.join("tokenizer-real.json");
+    fs::rename(f.model.join("tokenizer.json"), &real).unwrap();
+    std::os::unix::fs::symlink(&real, f.model.join("tokenizer.json")).unwrap();
+    parse_spec(&f.spec("paddle"), &options).unwrap();
+}
+
+/// The program's shutdown, while a job thread is still in a batch (as when
+/// the daemon's wait for a running scan runs out): every server is killed
+/// and reaped, the batch fails at once, and no server starts after it.
+/// It closes this process's registry, so it runs last.
+fn stopping_the_servers_kills_every_one_and_starts_no_more() {
+    let idle = Fixture::new("echo");
+    let idle_reader = idle.reader(EngineKind::Ovis);
+    assert_eq!(idle_reader.read_batch(&items(&[b"a"])), ok(&["a"]));
+    let idle_pid = pids(&idle, "ovis start ")[0];
+    let busy = Fixture::new("hang");
+    let busy_reader = busy
+        .reader(EngineKind::Paddle)
+        .with_timeout(Duration::from_secs(60));
+    std::thread::scope(|scope| {
+        let job = scope.spawn(|| {
+            let started = Instant::now();
+            let results = busy_reader.read_batch(&items(&[b"a"]));
+            (results, started.elapsed())
+        });
+        // Wait until the busy server is in its batch.
+        let until = Instant::now() + Duration::from_secs(10);
+        while pids(&busy, "paddle pids ").len() < 2 {
+            assert!(Instant::now() < until, "the batch never started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let stopped = scand::reader::engine::stop_servers();
+        assert_eq!(stopped, 2);
+        for pid in pids(&busy, "paddle pids ").into_iter().chain([idle_pid]) {
+            assert!(gone(pid), "process {pid} outlived the shutdown");
+        }
+        let (results, took) = job.join().unwrap();
+        assert!(results[0].is_err(), "{results:?}");
+        assert!(took < Duration::from_secs(10), "{took:?}");
+    });
+    // No server starts after the shutdown.
+    busy.set_mode("echo");
+    let results = busy_reader.read_batch(&items(&[b"b"]));
+    let Err(error) = &results[0] else {
+        panic!("{results:?}")
+    };
+    assert!(matches!(error, ReadError::Spawn(_)), "{error:?}");
+    assert!(
+        error.reveal().to_string().contains("shutting down"),
+        "{error:?}"
+    );
+    assert_eq!(busy.count("paddle start"), 1);
+}
+
+fn the_same_engine_or_model_twice_is_one_voice() {
+    let f = Fixture::new("echo");
+    let options = f.options();
+    let spec = |s: &str| parse_spec(s, &options).unwrap();
+    let duplicate = |a: &str, b: &str| distinct(&[spec(a), spec(b)]).is_err();
+    let (paddle, ovis) = (f.spec("paddle"), f.spec("ovis"));
+    assert!(duplicate(&paddle, &paddle));
+    assert!(duplicate(&paddle, &format!("page={paddle}")));
+    // The same model through LM Studio: LM Studio's model id is an alias
+    // that cannot be traced to a directory, so the model family decides.
+    assert!(duplicate(&paddle, "lmstudio:paddleocr-vl-1.8"));
+    assert!(duplicate("lmstudio:PaddleOCR-VL-1.8", &paddle));
+    assert!(duplicate(&ovis, "lmstudio:ovisocr2-mlx"));
+    let hosted_ovis = "openai:http://127.0.0.1:9/v1#org/OvisOCR2";
+    assert!(duplicate(&ovis, hosted_ovis));
+    // Different models are different voices.
+    assert!(!duplicate(&paddle, &ovis));
+    assert!(!duplicate(&paddle, "lmstudio:ovisocr2-mlx"));
+    assert!(!duplicate(&ovis, "claude:haiku"));
+    // Two LM Studio readers of one family stay as they were.
+    let (a, b) = ("lmstudio:paddleocr-vl-1.8", "lmstudio:paddleocr-vl-1.5");
+    assert!(!duplicate(a, b));
+}
+
+fn an_engine_cannot_be_a_tiebreak_tier() {
+    let f = Fixture::new("echo");
+    let engines = f.engines.display().to_string();
+    let spec = f.spec("ovis");
+    let args = |option: &str| -> Vec<OsString> {
+        let list = [
+            "--out",
+            "o.pdf",
+            "--engine-dir",
+            &engines,
+            option,
+            &spec,
+            "a.jpg",
+        ];
+        list.iter().map(OsString::from).collect()
+    };
+    let error = parse_args(&args("--tiebreak"))
+        .err()
+        .expect("an engine tier must be refused");
+    assert!(error.contains("--tiebreak"), "{error}");
+    assert!(error.contains("engine"), "{error}");
+    // As a reader it is fine.
+    parse_args(&args("--reader")).unwrap();
+}
+
+// ---- the pipeline with engine readers ----------------------------------------
+
+/// Cuts every block as the bytes `crop:<n>` where `n` counts crops, or, with
+/// `text`, as that text.
+struct TextCutter {
+    text: Option<String>,
+    n: AtomicUsize,
+}
+
+impl Cutter for TextCutter {
+    fn cut(&self, _image: &[u8], rects: &[PixelRect]) -> Vec<Result<Vec<u8>, String>> {
+        rects
+            .iter()
+            .map(|_| {
+                let n = self.n.fetch_add(1, Ordering::SeqCst);
+                Ok(self
+                    .text
+                    .clone()
+                    .unwrap_or_else(|| format!("crop:{n}"))
+                    .into_bytes())
+            })
+            .collect()
+    }
+}
+
+fn corners(r: Rect) -> [Point; 4] {
+    let (right, bottom) = (r.x + r.width, r.y + r.height);
+    [
+        Point { x: r.x, y: r.y },
+        Point { x: right, y: r.y },
+        Point {
+            x: right,
+            y: bottom,
+        },
+        Point { x: r.x, y: bottom },
+    ]
+}
+
+/// A line of words 20 px per character, 40 px high, at `(x, y)`.
+fn line(text: &str, x: f64, y: f64) -> vision::Line {
+    let rect = |x: f64, width: f64| Rect {
+        x,
+        y,
+        width,
+        height: 40.0,
+    };
+    let mut at = x;
+    let mut words = Vec::new();
+    for w in text.split_whitespace() {
+        let width = 20.0 * f64::from(u32::try_from(w.chars().count()).unwrap());
+        let bounds = rect(at, width);
+        words.push(vision::Word {
+            text: w.to_owned(),
+            bounds,
+            corners: corners(bounds),
+        });
+        at += width + 20.0;
+    }
+    let bounds = rect(x, at - 20.0 - x);
+    vision::Line {
+        text: text.to_owned(),
+        candidates: vec![text.to_owned()],
+        bounds,
+        corners: corners(bounds),
+        words,
+    }
+}
+
+const VISION: [&str; 3] = [
+    "Complete Template B-l to",
+    "support the changes",
+    "you made today",
+];
+
+fn paragraph(far: bool) -> vision::Page {
+    let mut lines: Vec<vision::Line> = VISION
+        .iter()
+        .zip([100.0, 150.0, 200.0])
+        .map(|(t, y)| line(t, 100.0, y))
+        .collect();
+    if far {
+        // A second block far below, so a page has two crops.
+        lines.push(line("Page two of the letter", 100.0, 1500.0));
+    }
+    vision::Page {
+        width: 3000,
+        height: 3000,
+        lines,
+    }
+}
+
+fn run(
+    images: &[Vec<u8>],
+    pages: &dyn Fn() -> Vec<vision::Page>,
+    readers: &[Box<dyn Reader>],
+    cutter: &TextCutter,
+) -> Vec<PreparedPage> {
+    prepare_with(
+        images,
+        || pages().into_iter().map(Ok).collect(),
+        readers,
+        &Options {
+            keep_readings: true,
+            ..Options::default()
+        },
+        cutter,
+    )
+    .unwrap()
+}
+
+/// Counts its per-item calls.
+struct Hosted(AtomicUsize);
+
+impl Reader for Hosted {
+    fn name(&self) -> &'static str {
+        "claude:fake"
+    }
+    fn read(&self, _image: &[u8], _media_type: &str) -> Result<String, ReadError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok("Complete Template B-l to support the changes you made today".to_owned())
+    }
+}
+
+/// Shares a reader with the test.
+struct Shared(Arc<Hosted>);
+
+impl Reader for Shared {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+    fn read(&self, image: &[u8], media_type: &str) -> Result<String, ReadError> {
+        self.0.read(image, media_type)
+    }
+}
+
+fn one_request_per_engine_per_document_chunk() {
+    let f = Fixture::new("echo");
+    let hosted = Arc::new(Hosted(AtomicUsize::new(0)));
+    let readers: Vec<Box<dyn Reader>> = vec![
+        Box::new(f.reader(EngineKind::Paddle)),
+        Box::new(f.reader(EngineKind::Ovis).with_batch_limit(2)),
+        Box::new(Shared(Arc::clone(&hosted))),
+    ];
+    let images: Vec<Vec<u8>> = (0..5).map(|p| format!("page {p}").into_bytes()).collect();
+    let cutter = TextCutter {
+        text: None,
+        n: AtomicUsize::new(0),
+    };
+    let pages = || (0..5).map(|_| paragraph(true)).collect();
+    let pages = run(&images, &pages, &readers, &cutter);
+    assert_eq!(pages.len(), 5);
+    // 10 crops in one request of at most 48; 5 pages in requests of 2, 2, 1.
+    let log = f.log();
+    let requests = |engine: &str| -> Vec<usize> {
+        log.iter()
+            .filter_map(|l| l.strip_prefix(&format!("{engine} request ")))
+            .map(|rest| rest.split(' ').next().unwrap().parse().unwrap())
+            .collect()
+    };
+    assert_eq!(requests("paddle"), [10]);
+    assert_eq!(requests("ovis"), [2, 2, 1]);
+    assert_eq!(f.count("paddle start"), 1);
+    assert_eq!(f.count("ovis start"), 1);
+    // The hosted reader still made one call per page.
+    assert_eq!(hosted.0.load(Ordering::SeqCst), 5);
+    for (p, page) in pages.iter().enumerate() {
+        let of = |name: &'static str| page.readings.iter().filter(move |o| o.reader == name);
+        let ovis = of("engine:ovis").next().unwrap();
+        assert_eq!(ovis.result.as_deref(), Ok(format!("page {p}").as_str()));
+        let crops = of("engine:paddle").filter(|o| o.result.is_ok()).count();
+        assert_eq!(crops, 2);
+    }
+}
+
+fn engine_readings_are_sanitised_and_vote() {
+    let f = Fixture::new("echo");
+    let marked = "<table><tr><td>Complete Template B-1 to</td></tr>\n\
+        <tr><td>support the **changes**</td></tr></table>\nyou\u{a0}made <br> today";
+    let readers: Vec<Box<dyn Reader>> = vec![
+        Box::new(f.reader(EngineKind::Paddle)),
+        Box::new(f.reader(EngineKind::Ovis)),
+    ];
+    let cutter = TextCutter {
+        text: Some(marked.to_owned()),
+        n: AtomicUsize::new(0),
+    };
+    let images = [marked.as_bytes().to_vec()];
+    let pages = run(&images, &|| vec![paragraph(false)], &readers, &cutter);
+    let summary = &pages[0].summary;
+    assert_eq!(summary.discarded, Vec::new(), "{summary}");
+    assert_eq!(summary.replaced.len(), 1, "{summary}");
+    assert_eq!(summary.replaced[0].text, "B-1");
+    assert_eq!(summary.disputed.len(), 0, "{summary}");
+}
+
+fn a_failing_engine_still_publishes_the_document() {
+    let f = Fixture::new("crash");
+    let out = f.root.join("out.pdf");
+    let manifest = env!("CARGO_MANIFEST_DIR");
+    let page = format!("{manifest}/tests/fixtures/vision/upright.jpg");
+    let args: Vec<OsString> = [
+        "--out",
+        &out.display().to_string(),
+        "--engine-dir",
+        &f.engines.display().to_string(),
+        "--reader",
+        &f.spec("paddle"),
+        "--reader",
+        &f.spec("ovis"),
+        &page,
+    ]
+    .iter()
+    .map(OsString::from)
+    .collect();
+    let mut err = Vec::new();
+    let status = run_with(&args, &mut err, &|images| {
+        images
+            .iter()
+            .map(|_| {
+                Ok(vision::Page {
+                    width: 900,
+                    height: 360,
+                    lines: vec![line("Complete Template", 20.0, 20.0)],
+                })
+            })
+            .collect()
+    });
+    let err = String::from_utf8_lossy(&err);
+    assert_eq!(status, 0, "{err}");
+    assert!(out.exists(), "{err}");
+    assert!(err.contains("discarded engine:ovis"), "{err}");
+    assert!(err.contains("discarded engine:paddle"), "{err}");
+    let private = err.contains("Complete");
+    assert!(!private, "document text in the summary: {err}");
+}
+
+// ---- the runner --------------------------------------------------------------
+
+/// The tests, by name.
+macro_rules! tests {
+    ($($test:ident),* $(,)?) => {
+        &[$((stringify!($test), $test as fn())),*]
+    };
+}
+
+const TESTS: &[(&str, fn())] = tests![
+    happy_path_one_process_many_batches,
+    options_follow_the_resolution_settings,
+    per_item_errors_cost_only_their_items,
+    wrong_ids,
+    too_few_items,
+    truncated_frame,
+    not_json,
+    oversize_reply,
+    error_reply,
+    a_reading_over_a_mebibyte_is_a_failed_item,
+    a_hung_server_is_killed_with_its_group_at_the_deadline,
+    the_deadline_grows_with_the_batch,
+    a_crashing_server_is_restarted_at_most_once_per_document,
+    a_server_that_crashes_once_serves_the_rest_of_the_document,
+    a_server_that_cannot_start_fails_the_batch_with_a_start_error,
+    dropping_the_reader_ends_its_server,
+    a_server_that_answers_before_it_has_the_request_fails_the_batch_at_once,
+    a_server_that_stops_reading_mid_request_is_killed_at_the_deadline,
+    a_frame_no_request_asked_for_breaks_the_protocol,
+    a_server_whose_engine_panicked_is_never_used_again,
+    the_servers_limits_are_kept,
+    two_documents_at_once_never_share_the_gpu,
+    a_server_starts_from_its_resolved_path_with_a_minimal_environment,
+    an_empty_batch_starts_nothing,
+    engine_specs_parse_and_check_their_files,
+    an_engine_directory_must_be_absolute_and_the_server_safe_to_run,
+    every_model_file_must_be_a_regular_file,
+    the_same_engine_or_model_twice_is_one_voice,
+    an_engine_cannot_be_a_tiebreak_tier,
+    one_request_per_engine_per_document_chunk,
+    engine_readings_are_sanitised_and_vote,
+    a_failing_engine_still_publishes_the_document,
+    // Last: it closes the process's registry of servers.
+    stopping_the_servers_kills_every_one_and_starts_no_more,
+];
+
+fn main() -> ExitCode {
+    let args: Vec<OsString> = std::env::args_os().collect();
+    if let Some(code) = fake_dispatch(&args) {
+        return code;
+    }
+    // A filter, as `cargo test NAME` passes it; flags and their numbers are
+    // ignored.
+    let filter = args
+        .iter()
+        .skip(1)
+        .filter_map(|a| a.to_str())
+        .find(|a| !a.starts_with('-') && a.parse::<u64>().is_err());
+    let mut failed = Vec::new();
+    let mut ran = 0;
+    for (name, test) in TESTS {
+        if filter.is_some_and(|f| !name.contains(f)) {
+            continue;
+        }
+        ran += 1;
+        let passed = catch_unwind(AssertUnwindSafe(test)).is_ok();
+        println!("test {name} ... {}", if passed { "ok" } else { "FAILED" });
+        if !passed {
+            failed.push(*name);
+        }
+    }
+    let verdict = if failed.is_empty() { "ok" } else { "FAILED" };
+    println!(
+        "\ntest result: {verdict}. {} passed; {} failed",
+        ran - failed.len(),
+        failed.len()
+    );
+    if failed.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}

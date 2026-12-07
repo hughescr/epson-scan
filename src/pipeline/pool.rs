@@ -4,7 +4,9 @@
 //! reader call of a run, whatever its scope: the page calls are queued before
 //! Vision has answered, and the block calls are queued page by page as their
 //! crops are cut. The number of calls in flight at once therefore never
-//! exceeds the worker count, for page and block calls together.
+//! exceeds the worker count, for page and block calls together. Readers that
+//! take whole-document batches (the local engines) are not served here but
+//! by the batch lane ([`super::lane`]).
 //!
 //! The queue is closed when the producer has queued everything (or panics);
 //! workers finish what is queued and exit.
@@ -57,15 +59,91 @@ pub(super) enum Payload<'a> {
     /// A page image as received from the scanner.
     Page(&'a [u8]),
     /// A block crop, shared by every reader that reads that block.
-    Crop(Arc<Vec<u8>>),
+    Crop(Arc<Crop>),
 }
 
 impl Payload<'_> {
-    fn bytes(&self) -> &[u8] {
+    pub(super) fn bytes(&self) -> &[u8] {
         match self {
             Self::Page(bytes) => bytes,
-            Self::Crop(bytes) => bytes,
+            Self::Crop(crop) => &crop.bytes,
         }
+    }
+}
+
+/// The bytes of the block crops that are cut and not yet read, across the
+/// pool's queue and the batch lane: the producer waits for room before it
+/// queues another crop, so a long document never holds all its crops at
+/// once. A crop counts from when it is queued until its last reader is done
+/// with it (the [`Crop`] is dropped).
+pub(super) struct CropBudget {
+    limit: usize,
+    used: Mutex<usize>,
+    freed: Condvar,
+}
+
+impl CropBudget {
+    pub(super) fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            used: Mutex::new(0),
+            freed: Condvar::new(),
+        }
+    }
+
+    /// Take `n` bytes, waiting until they fit (a crop larger than the whole
+    /// budget is let through when nothing else is held). Before each wait,
+    /// `flush` is called once, so that crops held back for a batch go to
+    /// their reader and can be freed.
+    pub(super) fn take(&self, n: usize, mut flush: impl FnMut()) {
+        let mut flushed = false;
+        let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if *used == 0 || used.saturating_add(n) <= self.limit {
+                *used = used.saturating_add(n);
+                return;
+            }
+            if flushed {
+                used = self
+                    .freed
+                    .wait(used)
+                    .unwrap_or_else(PoisonError::into_inner);
+            } else {
+                drop(used);
+                flush();
+                flushed = true;
+                used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+    }
+
+    /// Give `n` bytes back.
+    fn give(&self, n: usize) {
+        let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
+        *used = used.saturating_sub(n);
+        self.freed.notify_all();
+    }
+}
+
+/// One block crop, counted in its [`CropBudget`] until it is dropped.
+pub(super) struct Crop {
+    bytes: Vec<u8>,
+    budget: Arc<CropBudget>,
+}
+
+impl Crop {
+    /// A crop whose bytes were already taken from `budget`.
+    pub(super) fn new(bytes: Vec<u8>, budget: &Arc<CropBudget>) -> Self {
+        Self {
+            bytes,
+            budget: Arc::clone(budget),
+        }
+    }
+}
+
+impl Drop for Crop {
+    fn drop(&mut self) {
+        self.budget.give(self.bytes.len());
     }
 }
 
