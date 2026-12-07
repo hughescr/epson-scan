@@ -6,7 +6,9 @@ looked at the structure of every PDF it could reach under your home folder. It
 never stored any text from a document: the files here hold paths, sizes, dates,
 numbers, class names, and the Creator and Producer strings from each PDF's
 information dictionary. Nothing was copied, moved or changed. Cloud files that
-were not downloaded were not opened.
+were not downloaded were not opened, unless the run used --materialize: that
+reads each such file once so the system's own cloud client downloads it, and
+then classifies it like any other. Downloaded files are left downloaded.
 
 HOW TO PRUNE
 ------------
@@ -20,6 +22,13 @@ Exact duplicates share a `dup_group` label (d0001, d0002, ...) and a `dup_rank`.
 Rank 1 is the first path in sort order. Mark only one copy of each group.
 duplicates.tsv lists every copy of every group together.
 
+To keep or drop whole folders, mark rows of scan_folders.tsv instead: one row
+per folder group (see folder_group below). A `keep` mark on a scan_folders.tsv
+row applies to every file of that folder in scans.tsv unless the file's own row
+says otherwise: `y` on a scans.tsv row keeps that file even when its folder is
+not marked, and `n` on a scans.tsv row drops it even when its folder is marked.
+An empty `keep` on a file row follows its folder.
+
 FILES
 -----
 scans.tsv         Every PDF with at least one scanned page, so a long document
@@ -30,14 +39,24 @@ scans.tsv         Every PDF with at least one scanned page, so a long document
                   another class: scan_pages says how many of the checked pages
                   are scans, and the scan columns describe those pages only.
                   Sorted by folder, then name.
+scan_folders.tsv  One row per folder_group of scans.tsv, to keep or drop a whole
+                  folder with one mark: files and pages (all pages of those
+                  files), scan_pages (scan pages checked), size_bytes, and the
+                  mix of dpi_bands, colour, producer_families, producer_os,
+                  phone_like and text_layer among its files, each as
+                  value=count pairs separated by `;`, most common first.
+                  Sorted by folder_group.
 born_digital.tsv  PDFs made by software (text drawn with fonts), and mixed PDFs
                   with some such pages. A file with scan pages and text pages
                   can be in both lists. Sorted by likely_paperwork, highest
                   first.
 images.tsv        Standalone image files (TIFF/JPEG/PNG/HEIC) whose metadata names
                   a scanner. Metadata only; the images were not opened.
-not_downloaded.tsv  Cloud placeholders (the file is not on this Mac). They were
-                  never opened and are not in skipped.tsv. Only the size, date
+not_downloaded.tsv  Cloud placeholders (the file is not on this Mac) that were
+                  not opened, or, after a --materialize run, that could not be
+                  downloaded (those also have a download_failed or
+                  download_timeout row in skipped.tsv; the plain not-downloaded
+                  ones are not in skipped.tsv). Only the size, date
                   and name hints are known, so scan_hint is a guess: scan and
                   fax names +40 each, signed and receipt names +30 each, other
                   paperwork names (invoice, statement, tax, bill, letter,
@@ -48,13 +67,24 @@ not_downloaded.tsv  Cloud placeholders (the file is not on this Mac). They were
                   first. Put `y` in keep for the ones worth downloading.
 skipped.tsv       Files that could not be classified, with the reason:
                   encrypted, unreadable, no_pages, not_a_pdf, too_large (hashed,
-                  not analysed), timeout, io_error, or class_empty /
-                  class_unknown / class_mixed (read fine, no scan page and no
-                  usable text page).
+                  not analysed), timeout, io_error, download_failed or
+                  download_timeout (--materialize could not fetch the file; the
+                  detail column says why), or class_empty / class_unknown /
+                  class_mixed (read fine, no scan page and no usable text
+                  page).
 duplicates.tsv    Groups of byte-identical files.
-pages.jsonl       One line per analysed PDF with per-page detail (class, page
-                  size, image pixels and dpi, colour, compression, whether an
-                  OCR layer exists). No text.
+pages.jsonl       One JSON line per analysed PDF: path, folder_group, class,
+                  listed_scan (true when the file is in scans.tsv), pages,
+                  pages_checked, truncated, and `detail`, one object per checked
+                  page: n (page number in the PDF, from 1), class, scan (true
+                  for a scan page), w and h (points), images (count), text_layer
+                  (an OCR layer exists), and `image` for the picture covering
+                  most of the page: px [width, height] in pixels, dpi [x, y],
+                  colour (bilevel, gray, colour, palette, unknown), codec (DCT,
+                  CCITT, JBIG2, JPX, Flate, LZW, RunLength, raw) and cover (share
+                  of the page). Every scan page of every file in scans.tsv is
+                  there, except pages past the 200th checked page of a long
+                  file, which are sampled. No text.
 summary.txt       Counts for the whole survey.
 
 COLUMNS (scans.tsv and born_digital.tsv)
@@ -80,6 +110,13 @@ in_git_repo           yes when a folder above the file holds a .git folder: a
                       development checkout, where PDFs are usually test fixtures,
                       generated output or downloaded references rather than your
                       own paperwork. Sort on it to set those aside.
+folder_group          The folder holding the file, for keeping or dropping whole
+                      folders: a root followed by at most three folder levels
+                      below it. The root is the cloud account folder under
+                      Library/CloudStorage, or Desktop, Documents or Downloads,
+                      or Home for anywhere else under your home folder. Deeper
+                      folders belong to their level-three ancestor. A file
+                      directly in a root has the root as its group.
 name_scan name_signed name_receipt name_fax name_invoice name_statement name_tax
 name_bill name_letter name_contract
                       In every list. 1 when the file name or the name of a folder

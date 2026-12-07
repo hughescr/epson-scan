@@ -7,6 +7,7 @@
 
 pub mod analyze;
 pub mod discover;
+pub mod fetch;
 pub mod images;
 pub mod interp;
 pub mod matrix;

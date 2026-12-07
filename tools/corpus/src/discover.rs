@@ -23,6 +23,13 @@ pub struct FileStat {
     pub ino: u64,
 }
 
+/// Folder levels kept below the root of a `folder_group`.
+pub const GROUP_LEVELS: usize = 3;
+
+fn lossy(c: std::path::Component<'_>) -> String {
+    c.as_os_str().to_string_lossy().into_owned()
+}
+
 pub struct Roots {
     pub home: PathBuf,
     /// Extra folders to leave out (this repository).
@@ -47,6 +54,28 @@ impl Roots {
             let n = c.as_os_str().as_bytes();
             n == b"target" || n == b"node_modules" || n.ends_with(b".app")
         })
+    }
+
+    /// The folder holding `path`, for grouping files that are kept or dropped together: a root
+    /// name followed by at most [`GROUP_LEVELS`] folder levels below it. The root is the cloud
+    /// account folder under `Library/CloudStorage`, `Desktop`, `Documents` or `Downloads`, or
+    /// `Home` for any other place under the home folder.
+    pub fn folder_group(&self, path: &Path) -> String {
+        let Ok(rel) = path.strip_prefix(&self.home) else { return "Elsewhere".into() };
+        let mut parts: Vec<String> = rel.parent().into_iter().flat_map(Path::components).map(lossy).collect();
+        let root = match parts.first().map(String::as_str) {
+            Some("Library") if parts.get(1).map(String::as_str) == Some("CloudStorage") && parts.len() > 2 => {
+                parts.drain(..3).next_back()
+            }
+            Some("Desktop" | "Documents" | "Downloads") => Some(parts.remove(0)),
+            _ => None,
+        };
+        let mut label = root.unwrap_or_else(|| "Home".into());
+        for level in parts.iter().take(GROUP_LEVELS) {
+            label.push('/');
+            label.push_str(level);
+        }
+        label
     }
 
     /// `Desktop`, `Documents`, `Downloads`, `CloudStorage` or `OtherHome`.
@@ -181,6 +210,22 @@ mod tests {
         assert_eq!(r.location_kind(Path::new("/Users/Shared/Desktop/a/b.pdf")), "Desktop");
         assert_eq!(r.location_kind(Path::new("/Users/Shared/Library/CloudStorage/Box/b.pdf")), "CloudStorage");
         assert_eq!(r.location_kind(Path::new("/Users/Shared/code/b.pdf")), "OtherHome");
+    }
+
+    #[test]
+    fn folder_groups_keep_three_levels_below_the_root() {
+        let r = roots();
+        let g = |p: &str| r.folder_group(Path::new(p));
+        assert_eq!(g("/Users/Shared/Library/CloudStorage/Box-Box/a/b/c/d/e/f.pdf"), "Box-Box/a/b/c");
+        assert_eq!(g("/Users/Shared/Library/CloudStorage/Box-Box/a/f.pdf"), "Box-Box/a");
+        assert_eq!(g("/Users/Shared/Library/CloudStorage/Box-Box/f.pdf"), "Box-Box");
+        assert_eq!(g("/Users/Shared/Library/CloudStorage/f.pdf"), "Home/Library/CloudStorage");
+        assert_eq!(g("/Users/Shared/Documents/f.pdf"), "Documents");
+        assert_eq!(g("/Users/Shared/Documents/a/b/c/d/f.pdf"), "Documents/a/b/c");
+        assert_eq!(g("/Users/Shared/Desktop/s/f.pdf"), "Desktop/s");
+        assert_eq!(g("/Users/Shared/code/p/q/r/s/f.pdf"), "Home/code/p/q");
+        assert_eq!(g("/Users/Shared/f.pdf"), "Home");
+        assert_eq!(g("/elsewhere/f.pdf"), "Elsewhere");
     }
 
     #[test]

@@ -1,9 +1,12 @@
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::analyze::{AnalyzeError, DocReport, analyze};
 use crate::discover::{Roots, stat_file, walk_pdfs};
+use crate::fetch::{FetchConfig, Provider, apply_failures, materialize};
 use crate::model::PageClass;
 use crate::report::write_all;
 use crate::run::{Limits, Outcome, run_all};
@@ -209,7 +212,7 @@ fn survey(tag: &str, files: &[(&str, Vec<u8>)]) -> (PathBuf, String) {
     paths.sort();
     let found: Vec<_> = paths.iter().filter_map(|p| stat_file(p, false)).collect();
     let results = run_all(found, Limits { threads: 2, ..Limits::default() }, &|_, _| {});
-    let summary = write_all(&results, &roots, &[], &out).unwrap();
+    let summary = write_all(&results, &roots, &[], None, &out).unwrap();
     let _ = std::fs::remove_dir_all(&home);
     (out, summary)
 }
@@ -314,7 +317,7 @@ fn end_to_end_lists_contain_no_document_text() {
         f.not_downloaded = f.path.to_string_lossy().contains("(cloud)");
     }
     let results = run_all(files, Limits { threads: 2, ..Limits::default() }, &|_, _| {});
-    let summary = write_all(&results, &roots, &[], &out).unwrap();
+    let summary = write_all(&results, &roots, &[], None, &out).unwrap();
 
     let read = |n: &str| std::fs::read_to_string(out.join(n)).unwrap();
     let scans = read("scans.tsv");
@@ -342,7 +345,21 @@ fn end_to_end_lists_contain_no_document_text() {
     assert_eq!(column(&nd, "scan_hint"), ["70"], "fax 40 + receipt 30 + size term 0 for a tiny file");
     assert_eq!(dups.lines().count(), 3, "header and both copies");
     assert!(summary.contains("DUPLICATES: 1 groups, 1 extra files"));
-    assert!(summary.contains("NOT DOWNLOADED (not_downloaded.tsv, not in skipped.tsv): 1 files"));
+    assert!(
+        summary.contains("NOT DOWNLOADED (not_downloaded.tsv; skipped.tsv also lists those that failed to download): 1 files")
+    );
+    assert!(!summary.contains("MATERIALIZE"), "no --materialize, no download section");
+    let folders = read("scan_folders.tsv");
+    assert!(folders.lines().next().unwrap().starts_with("keep\tfolder_group\t"));
+    assert_eq!(column(&scans, "folder_group"), ["Documents", "Documents/sub"]);
+    assert_eq!(column(&folders, "folder_group"), ["Documents", "Documents/sub"]);
+    assert_eq!(column(&folders, "keep"), ["", ""]);
+    assert_eq!(column(&folders, "dpi_bands"), ["300=1", "300=1"]);
+    assert_eq!(column(&folders, "colour"), ["bilevel=1", "bilevel=1"]);
+    assert_eq!(column(&folders, "producer_families"), ["Epson=1", "Epson=1"]);
+    assert_eq!(column(&folders, "files"), ["1", "1"]);
+    assert_eq!(column(&folders, "scan_pages"), ["1", "1"]);
+    assert!(summary.contains("SCAN FOLDER GROUPS (scan_folders.tsv): 2 groups; scan files per group: 1=2;"));
     // nothing from inside the documents is stored
     for n in ["scans.tsv", "born_digital.tsv", "pages.jsonl", "summary.txt"] {
         let t = read(n);
@@ -350,6 +367,99 @@ fn end_to_end_lists_contain_no_document_text() {
             assert!(!t.contains(needle), "{n} leaked document text");
         }
     }
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn pages_jsonl_describes_every_scan_page_of_a_listed_scan_file() {
+    let ocr = format!("{DRAW_FULL_PAGE}{OCR_TEXT}");
+    let pdf = build(
+        &[
+            Spec::new(DRAW_FULL_PAGE).with_image(Img::letter_300_bilevel()),
+            Spec::new(&ocr).with_image(Img { w: 1700, h: 2200, bpc: 8, cs: "DeviceRGB", filter: "DCTDecode" }),
+            Spec::new(VECTOR_TEXT),
+        ],
+        None,
+        None,
+    );
+    let (out, _) = survey("pagesjson", &[("archive/2020/mail/a.pdf", pdf)]);
+    let text = std::fs::read_to_string(out.join("pages.jsonl")).unwrap();
+    assert_eq!(text.lines().count(), 1);
+    let line: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    assert_eq!(line["listed_scan"], true);
+    assert_eq!(line["folder_group"], "Documents/archive/2020/mail");
+    assert_eq!((line["pages"].as_u64(), line["pages_checked"].as_u64()), (Some(3), Some(3)));
+    let d = line["detail"].as_array().unwrap();
+    let scan_pages: Vec<&serde_json::Value> = d.iter().filter(|p| p["scan"] == true).collect();
+    assert_eq!(scan_pages.len(), 2);
+    let (a, b) = (scan_pages[0], scan_pages[1]);
+    assert_eq!((a["n"].as_u64(), b["n"].as_u64()), (Some(1), Some(2)));
+    assert_eq!(a["image"]["px"], serde_json::json!([2550, 3300]));
+    assert_eq!(a["image"]["dpi"], serde_json::json!([300.0, 300.0]));
+    assert_eq!((a["image"]["colour"].as_str(), a["image"]["codec"].as_str()), (Some("bilevel"), Some("CCITT")));
+    assert_eq!(a["text_layer"], false);
+    assert_eq!(b["image"]["px"], serde_json::json!([1700, 2200]));
+    assert_eq!((b["image"]["colour"].as_str(), b["image"]["codec"].as_str()), (Some("colour"), Some("DCT")));
+    assert_eq!(b["text_layer"], true);
+    assert_eq!(d[2]["scan"], false);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+/// Fails for names with `(bad)`; otherwise the file is already readable, so the read "works".
+struct Flaky;
+
+impl Provider for Flaky {
+    fn fetch(&self, path: &Path) -> io::Result<u64> {
+        if path.to_string_lossy().contains("(bad)") {
+            return Err(io::Error::from_raw_os_error(5));
+        }
+        Ok(std::fs::metadata(path)?.len())
+    }
+}
+
+#[test]
+fn materialized_files_are_classified_and_failures_are_listed() {
+    let home = scratch("fetch-home");
+    let out = scratch("fetch-out");
+    let docs = home.join("Documents");
+    std::fs::create_dir_all(&docs).unwrap();
+    let scan = build(&[Spec::new(DRAW_FULL_PAGE).with_image(Img::letter_300_bilevel())], None, None);
+    let born = build(&[Spec::new(VECTOR_TEXT)], None, None);
+    for (name, bytes) in [("cloud scan.pdf", &scan), ("cloud born.pdf", &born), ("cloud (bad).pdf", &scan), ("local.pdf", &scan)]
+    {
+        std::fs::write(docs.join(name), bytes).unwrap();
+    }
+    let roots = Roots { home: home.clone(), exclude: vec![] };
+    let mut paths = Vec::new();
+    walk_pdfs(&docs, &roots, &mut paths);
+    paths.sort();
+    let mut files: Vec<_> = paths.iter().filter_map(|p| stat_file(p, false)).collect();
+    for f in &mut files {
+        f.not_downloaded = f.path.to_string_lossy().contains("cloud");
+    }
+    let cfg = FetchConfig { pause: Duration::from_millis(10), ..FetchConfig::default() };
+    let provider: Arc<dyn Provider> = Arc::new(Flaky);
+    let sum = materialize(&mut files, None, &provider, &cfg, &|_| {});
+    assert_eq!((sum.placeholders, sum.downloaded_files, sum.retried, sum.recovered), (3, 2, 1, 0));
+    assert_eq!(sum.downloaded_bytes, (scan.len() + born.len()) as u64);
+
+    let mut results = run_all(files, Limits { threads: 2, ..Limits::default() }, &|_, _| {});
+    apply_failures(&mut results, &sum.failures);
+    let summary = write_all(&results, &roots, &[], Some(&sum), &out).unwrap();
+    let read = |n: &str| std::fs::read_to_string(out.join(n)).unwrap();
+    assert_eq!(column(&read("scans.tsv"), "size_bytes").len(), 2, "the downloaded scan and the local one");
+    let skipped = read("skipped.tsv");
+    assert_eq!(column(&skipped, "reason"), ["download_failed"]);
+    assert_eq!(column(&skipped, "detail").len(), 1);
+    let nd = read("not_downloaded.tsv");
+    assert_eq!(nd.lines().count(), 2, "only what could not be fetched");
+    assert!(summary.contains("MATERIALIZE"));
+    assert!(summary.contains("downloaded: 2 files"));
+    assert!(summary.contains("failed after the retry: 1 files"));
+    assert!(summary.contains("(files): born_digital=1, scan_image_only=1"));
+    assert!(summary.contains("newly downloaded files listed in scans.tsv: 1 files, 1 scan pages checked"));
+    assert!(summary.contains("download_failed=1"));
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&out);
 }

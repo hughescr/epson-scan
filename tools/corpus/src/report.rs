@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use crate::analyze::DocReport;
 use crate::discover::{Roots, iso_date};
+use crate::fetch::FetchSummary;
 use crate::images::ImageRow;
 use crate::model::{PageClass, likely_paperwork};
 use crate::names::{self, NameHints};
@@ -50,7 +51,7 @@ fn parent_and_name(r: &FileResult) -> (String, String) {
     )
 }
 
-const COMMON: [&str; 25] = [
+const COMMON: [&str; 26] = [
     "keep",
     "path",
     "location",
@@ -76,6 +77,7 @@ const COMMON: [&str; 25] = [
     "dup_group",
     "dup_rank",
     "in_git_repo",
+    "folder_group",
 ];
 
 /// Follows `COMMON` and the `name_*` columns.
@@ -182,9 +184,62 @@ fn common_cells(
         gl,
         gr,
         yn(in_repo),
+        roots.folder_group(&r.stat.path),
     ];
     cells.extend(hints.cells());
     cells
+}
+
+/// Scan files of one `folder_group`, for `scan_folders.tsv`.
+#[derive(Default)]
+struct GroupAcc {
+    location: &'static str,
+    files: u64,
+    pages: u64,
+    scan_pages: u64,
+    bytes: u64,
+    dpi: Counts,
+    colour: Counts,
+    family: Counts,
+    os: Counts,
+    phone: Counts,
+    text: Counts,
+}
+
+const GROUP_HEAD: [&str; 13] = [
+    "keep",
+    "folder_group",
+    "location",
+    "files",
+    "pages",
+    "scan_pages",
+    "size_bytes",
+    "dpi_bands",
+    "colour",
+    "producer_families",
+    "producer_os",
+    "phone_like",
+    "text_layer",
+];
+
+impl GroupAcc {
+    fn row(&self, group: &str) -> Vec<String> {
+        vec![
+            String::new(),
+            group.into(),
+            self.location.into(),
+            self.files.to_string(),
+            self.pages.to_string(),
+            self.scan_pages.to_string(),
+            self.bytes.to_string(),
+            self.dpi.mix(),
+            self.colour.mix(),
+            self.family.mix(),
+            self.os.mix(),
+            self.phone.mix(),
+            self.text.mix(),
+        ]
+    }
 }
 
 /// A header made of `base` followed by the `name_*` columns.
@@ -206,6 +261,13 @@ impl Counts {
         *self.0.entry(k.into()).or_default() += n;
     }
 
+    /// `300=12;200=3`: most common first, for a spreadsheet cell.
+    fn mix(&self) -> String {
+        let mut v: Vec<(&String, &u64)> = self.0.iter().collect();
+        v.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        v.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(";")
+    }
+
     fn line(&self) -> String {
         if self.0.is_empty() {
             return "(none)".into();
@@ -214,11 +276,18 @@ impl Counts {
     }
 }
 
-/// Write every list and return the summary text.
-pub fn write_all(results: &[FileResult], roots: &Roots, images: &[ImageRow], out: &Path) -> io::Result<String> {
+/// Write every list and return the summary text. `fetch` is the outcome of a `--materialize` run.
+pub fn write_all(
+    results: &[FileResult],
+    roots: &Roots,
+    images: &[ImageRow],
+    fetch: Option<&FetchSummary>,
+    out: &Path,
+) -> io::Result<String> {
     fs::create_dir_all(out)?;
     let dups = find_dups(results);
 
+    let mut groups: BTreeMap<String, GroupAcc> = BTreeMap::new();
     let mut scan_rows: Vec<(String, String, Vec<String>)> = Vec::new();
     let mut born_rows: Vec<(u32, String, Vec<String>)> = Vec::new();
     let mut skip_rows: Vec<(String, String, Vec<String>)> = Vec::new();
@@ -237,7 +306,8 @@ pub fn write_all(results: &[FileResult], roots: &Roots, images: &[ImageRow], out
                 s.skipped.bump(*reason);
                 s.skipped_bytes.add(*reason, r.stat.size);
                 s.skipped_by_loc.bump(format!("{reason}/{loc}"));
-                if *reason == "not_downloaded" {
+                // A placeholder stays in not_downloaded.tsv; one that failed to download also goes to skipped.tsv.
+                if matches!(*reason, "not_downloaded" | "download_failed" | "download_timeout") {
                     let score = hints.scan_hint(r.stat.size);
                     s.add_not_downloaded(score, r.stat.size, &hints);
                     let mut row = vec![
@@ -250,7 +320,9 @@ pub fn write_all(results: &[FileResult], roots: &Roots, images: &[ImageRow], out
                     ];
                     row.extend(hints.cells());
                     nd_rows.push((score, r.stat.size, r.stat.path.to_string_lossy().into_owned(), row));
-                    continue;
+                    if *reason == "not_downloaded" {
+                        continue;
+                    }
                 }
                 let (parent, name) = parent_and_name(r);
                 let mut row = vec![
@@ -299,7 +371,14 @@ pub fn write_all(results: &[FileResult], roots: &Roots, images: &[ImageRow], out
                 let scan_pages = report.count(PageClass::ScanImageOnly) + report.count(PageClass::ScanWithTextLayer);
                 let born_pages = report.count(PageClass::BornDigital);
 
-                // per-page detail
+                // Any file with a scan page is in scans.tsv, whatever its file class, so a long document
+                // with a scanned body is not lost; a file with scan and born-digital pages is also in
+                // born_digital.tsv.
+                let listed_scan = scan_pages > 0;
+                let listed_born = born_pages > 0 && matches!(class, PageClass::BornDigital | PageClass::Mixed);
+
+                // per-page detail: for a scan page, the page number and image pixel size, dpi, colour mode,
+                // codec and whether a text layer exists
                 let pages: Vec<serde_json::Value> = report
                     .pages
                     .iter()
@@ -307,27 +386,33 @@ pub fn write_all(results: &[FileResult], roots: &Roots, images: &[ImageRow], out
                         let img = p.main_image.as_ref().map(|im| {
                             serde_json::json!({
                                 "px": [im.px_w, im.px_h], "dpi": [im.dpi_x().round(), im.dpi_y().round()],
-                                "colour": im.colour, "filter": im.filter, "cover": (im.cover * 100.0).round() / 100.0,
+                                "colour": im.colour, "codec": im.filter, "cover": (im.cover * 100.0).round() / 100.0,
                             })
                         });
                         serde_json::json!({
-                            "n": p.number, "class": p.class.name(), "w": p.w_pt.round(), "h": p.h_pt.round(),
+                            "n": p.number, "class": p.class.name(), "scan": p.class.is_scan(),
+                            "w": p.w_pt.round(), "h": p.h_pt.round(),
                             "images": p.n_images, "image": img, "text_layer": p.has_text_layer(),
                             "chars": p.visible_chars, "type3": p.type3, "damaged": p.damaged,
                         })
                     })
                     .collect();
                 let line = serde_json::json!({
-                    "path": r.stat.path.to_string_lossy(), "class": class.name(), "pages": report.pages_total, "detail": pages,
+                    "path": r.stat.path.to_string_lossy(), "folder_group": roots.folder_group(&r.stat.path),
+                    "class": class.name(), "listed_scan": listed_scan,
+                    "pages": report.pages_total, "pages_checked": report.analysed(), "truncated": report.truncated,
+                    "detail": pages,
                 });
                 pages_jsonl.push_str(&line.to_string());
                 pages_jsonl.push('\n');
-
-                // Any file with a scan page is in scans.tsv, whatever its file class, so a long document
-                // with a scanned body is not lost; a file with scan and born-digital pages is also in
-                // born_digital.tsv.
-                let listed_scan = scan_pages > 0;
-                let listed_born = born_pages > 0 && matches!(class, PageClass::BornDigital | PageClass::Mixed);
+                if fetch.is_some_and(|f| f.fetched.contains(&r.stat.path)) {
+                    s.fetched_class.bump(class.name());
+                    s.fetched_class_pages.add(class.name(), u64::from(report.pages_total));
+                    if listed_scan {
+                        s.fetched_scan_files += 1;
+                        s.fetched_scan_pages += u64::from(scan_pages);
+                    }
+                }
                 if listed_scan {
                     let ss = report.scan_summary().expect("scan pages exist");
                     let mut row = cells.clone();
@@ -348,6 +433,18 @@ pub fn write_all(results: &[FileResult], roots: &Roots, images: &[ImageRow], out
                         yn(report.truncated),
                     ]);
                     s.add_listed_scan(class, report, &ss, &hints);
+                    let g = groups.entry(roots.folder_group(&r.stat.path)).or_default();
+                    g.location = loc;
+                    g.files += 1;
+                    g.pages += u64::from(report.pages_total);
+                    g.scan_pages += u64::from(scan_pages);
+                    g.bytes += r.stat.size;
+                    g.dpi.bump(ss.dpi_band.clone());
+                    g.colour.bump(ss.colour);
+                    g.family.bump(report.family);
+                    g.os.bump(if report.producer_os.is_empty() { "none" } else { report.producer_os });
+                    g.phone.bump(ss.phone_like);
+                    g.text.bump(ss.text_layer);
                     if class.is_scan() {
                         s.add_scan(report, &ss, loc, &dups, i);
                         if in_repo {
@@ -414,6 +511,9 @@ pub fn write_all(results: &[FileResult], roots: &Roots, images: &[ImageRow], out
     born_head.extend(BORN_EXTRA_TAIL);
 
     write_tsv(&out.join("scans.tsv"), &scan_head, &scan_rows.into_iter().map(|r| r.2).collect::<Vec<_>>())?;
+    write_tsv(&out.join("scan_folders.tsv"), &GROUP_HEAD, &groups.iter().map(|(name, acc)| acc.row(name)).collect::<Vec<_>>())?;
+    s.set_groups(&groups);
+    s.fetch = fetch.map(FetchSummary::render);
     write_tsv(&out.join("born_digital.tsv"), &born_head, &born_rows.into_iter().map(|r| r.2).collect::<Vec<_>>())?;
     write_tsv(
         &out.join("skipped.tsv"),
@@ -561,6 +661,15 @@ struct Summary {
     listed_scan_os: Counts,
     listed_scan_os_phone: Counts,
     listed_scan_dpi_unreliable: u64,
+    // folder groups of scans.tsv: files per group, and the largest group
+    group_sizes: Vec<u64>,
+    largest_group: (u64, u64),
+    // a --materialize run: its rendered summary, and what the files it made local turned out to be
+    fetch: Option<String>,
+    fetched_class: Counts,
+    fetched_class_pages: Counts,
+    fetched_scan_files: u64,
+    fetched_scan_pages: u64,
     // cloud placeholders
     nd_files: u64,
     nd_bytes: u64,
@@ -604,6 +713,11 @@ fn bump_names(c: &mut Counts, h: &NameHints) {
 }
 
 impl Summary {
+    fn set_groups(&mut self, groups: &BTreeMap<String, GroupAcc>) {
+        self.group_sizes = groups.values().map(|g| g.files).collect();
+        self.largest_group = groups.values().map(|g| (g.files, g.scan_pages)).max().unwrap_or_default();
+    }
+
     fn add_not_downloaded(&mut self, score: u32, size: u64, h: &NameHints) {
         self.nd_files += 1;
         self.nd_bytes += size;
@@ -676,6 +790,20 @@ impl Summary {
         let _ = writeln!(w, "files analysed, by location: {}", self.analysed.line());
         let total_found: u64 = self.found.0.values().sum();
         let _ = writeln!(w, "files found total: {total_found}");
+        if let Some(f) = &self.fetch {
+            let _ = writeln!(w, "\n{f}");
+            let _ = writeln!(w, "  newly downloaded and analysed, by file class (files): {}", self.fetched_class.line());
+            let _ = writeln!(
+                w,
+                "  newly downloaded and analysed, by file class (document pages): {}",
+                self.fetched_class_pages.line()
+            );
+            let _ = writeln!(
+                w,
+                "  newly downloaded files listed in scans.tsv: {} files, {} scan pages checked",
+                self.fetched_scan_files, self.fetched_scan_pages
+            );
+        }
         let _ = writeln!(w, "\nSKIPPED / UNLISTED BY REASON (files): {}", self.skipped.line());
         let _ = writeln!(w, "skipped bytes by reason: {}", self.skipped_bytes.line());
         let _ = writeln!(w, "skipped by reason/location: {}", self.skipped_by_loc.line());
@@ -720,10 +848,29 @@ impl Summary {
         let _ = writeln!(w, "  producer OS / phone-capture guess: {}", self.listed_scan_os_phone.line());
         let _ = writeln!(w, "  dpi unreliable (one pixel per point): {}", self.listed_scan_dpi_unreliable);
         let _ = writeln!(w, "  name hints: {}", self.listed_scan_names.line());
+        let mut by_size = Counts::default();
+        for n in &self.group_sizes {
+            let band = match n {
+                1 => "1",
+                2..=5 => "2-5",
+                6..=20 => "6-20",
+                21..=50 => "21-50",
+                _ => "over 50",
+            };
+            by_size.bump(band);
+        }
+        let _ = writeln!(
+            w,
+            "SCAN FOLDER GROUPS (scan_folders.tsv): {} groups; scan files per group: {}; largest group: {} files, {} scan pages",
+            self.group_sizes.len(),
+            by_size.line(),
+            self.largest_group.0,
+            self.largest_group.1
+        );
 
         let _ = writeln!(
             w,
-            "\nNOT DOWNLOADED (not_downloaded.tsv, not in skipped.tsv): {} files, {} bytes",
+            "\nNOT DOWNLOADED (not_downloaded.tsv; skipped.tsv also lists those that failed to download): {} files, {} bytes",
             self.nd_files, self.nd_bytes
         );
         let _ = writeln!(w, "  name hints: {}", self.nd_names.line());

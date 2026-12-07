@@ -936,6 +936,7 @@ cd tools/synth
 cargo build --release
 ./target/release/synth pages       # clean pages -> out/clean (needs zsh and ImageMagick `magick`)
 ./target/release/synth generate    # variants -> out/ (stress: 2242, about 1.2 GB, about 30 s on 6 cores)
+./target/release/synth generate --set everyday   # the 300-image everyday subset -> out-everyday/ (see below)
 ./target/release/synth stages      # every stage with its parameter range per severity
 ./target/release/synth docs        # the realistic documents, their pages and trap twins
 ```
@@ -954,7 +955,7 @@ The realistic family is 47 clean pages (36 base pages plus 11 trap pages) and
 only uses pages of the same family, so adding the realistic pages to a clean
 directory leaves every stress variant byte-identical.
 
-`out/` and `out-realistic/` are git-ignored; nothing they contain is committed.
+`out/`, `out-realistic/` and `out-everyday/` are git-ignored; nothing they contain is committed.
 `synth generate` takes `--pages`, `--stages`, `--severities mild,typical,harsh`,
 `--families clean,single,mix`, `--seed` and `--jobs`.
 
@@ -1043,6 +1044,65 @@ encoding) whatever order a recipe lists them in. Run `cargo test`,
 `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` inside
 `tools/synth` to check the crate.
 
+### Everyday subset
+
+The full set is 66 pages x 118 variants, about 7,800 images: hours of OCR. For
+routine accuracy checks use the **everyday subset**, 300 of those images, and
+keep the full set as the infrequent checkpoint. It is a selection, not a new
+generation: an everyday variant has the same id, seed and pixels as the same
+variant in the full set (a test compares the files byte for byte).
+
+```sh
+./target/release/synth pages --family realistic --clean out-everyday/clean   # clean pages for the subset:
+./target/release/synth pages --family stress    --clean out-everyday/clean   # all 66 in one directory
+./target/release/synth generate --set everyday     # -> out-everyday/ (300 images, 167 MB, about 13 s on 6 cores)
+./target/release/synth plan --set everyday         # page, variant id, type, family and why each is there
+./target/release/synth score --set out-everyday --readings DIR
+./target/release/synth score --set out --readings DIR --subset everyday   # the same, from a full set directory
+./target/release/synth everyday                    # size, per-page counts, family split; checks the table
+```
+
+`score --subset everyday` keeps the per-variant rows, the per-stage and
+severity totals and the trap section, restricted to the everyday variants.
+
+Shape: every page appears clean once; each of the 117 non-clean variant types
+(36 stages x 3 severities, 9 mixes) appears exactly twice, on two pages of
+different documents, so the size is the 66 pages plus 234 entries. Every page
+carries 3 or 4 degraded variants (30 pages 3, 36 pages 4). The 19 stress pages
+carry 64 entries, each on a different type, so 64 types pair a stress page with
+a realistic one; the 11 trap-twin pages carry 40 (their even share is 38.5),
+and a base page and its twin never carry the same type.
+
+Which page carries which type is stored in `tools/synth/everyday/table.tsv`,
+the source of truth; the files beside it are the data the rules read:
+
+- `pages.tsv`: every page, its document and suitability tags: `small_print`
+  (small type or dense digits), `listing` (statement, ledger or table layout),
+  `receipt` (thermal receipt). A new page needs a row.
+- `stages.tsv`: per stage (all three severities) or `mix:<recipe>`, the tags it
+  `needs` (every copy: `thermal_fade` and the `thermal_receipt` mix need
+  `receipt`, `dot_matrix` and the `dot_matrix_listing` mix need `listing`),
+  `wants` (at least one copy: `resample_dpi`, `jpeg_quality`, `defocus`,
+  `broken_strokes`, `colour_mode`, `ink_bleed`, `motion_blur`, `salt_pepper`
+  want `small_print`) or `avoids` (`punch_holes`, `staples` and the
+  `stapled_bundle` and `annotated` mixes avoid `receipt`).
+- `emphasis.txt`: stages to run harsh-only. For a stage listed there the mild
+  and typical variants leave the subset and the harsh variant goes on six pages
+  of six different documents instead of two; the size does not change. None are
+  listed. Fill it from measurement results, then run `synth everyday --update`.
+
+`synth everyday --update` rewrites the table from the current data. Entries
+that are still valid are kept; only what is missing is filled (least-loaded
+suitable pages first, most constrained types first, ties by a seeded hash) and
+only what the per-page balance needs is moved, along the shortest chain of valid
+moves. It is a pure function of the data, the previous table and the seed in
+the table header, so the same inputs always give the same table. Stability:
+adding one page moves 3 existing entries (the new page's even share, 234 / 67),
+removing one moves none or one entry besides the removed page's own; the tests
+check both. `generate`, `plan` and `score --subset` refuse a table that does not
+fit the current pages and rules and say to run `--update`. `--everyday DIR`
+points all of these at another data directory.
+
 ## Private OCR corpus survey: `tools/corpus`
 
 `tools/corpus` is a separate, macOS-only Rust crate (own `Cargo.toml` and
@@ -1067,17 +1127,36 @@ excluded folders, `target/`, `node_modules/`, `.app` bundles, `~/Library` apart
 from `CloudStorage`, and the Trash), skips cloud placeholders without opening
 them (`SF_DATALESS`, so nothing is downloaded), and analyses up to 6 files at
 once, at most 200 pages per file, with a per-file time limit. It writes
-`scans.tsv` (every file with at least one scan page, with its scan page count),
-`born_digital.tsv`, `images.tsv` (Spotlight metadata only), `not_downloaded.tsv`
-(the cloud placeholders, ranked by a weak `scan_hint` from their names and
-size), `skipped.tsv`, `duplicates.tsv`, `pages.jsonl`, `summary.txt` and a
-`README.txt` that explains every column and how to mark rows to keep. Every
+`scans.tsv` (every file with at least one scan page, with its scan page count
+and a `folder_group`), `scan_folders.tsv` (one row per folder group, to keep or
+drop a whole folder with one mark), `born_digital.tsv`, `images.tsv`
+(Spotlight metadata only), `not_downloaded.tsv` (the cloud placeholders, ranked
+by a weak `scan_hint` from their names and size), `skipped.tsv`,
+`duplicates.tsv`, `pages.jsonl` (per page of every analysed file: pixel size,
+dpi, colour mode, codec and text-layer flag of the page image), `summary.txt`
+and a `README.txt` that explains every column and how to mark rows to keep. Every
 list carries ten `name_*` yes/no columns from whole words in the file and
 folder names (scan, signed, receipt, fax, invoice, statement, tax, bill,
 letter, contract); they feed `likely_paperwork` and `scan_hint` but never change
 a structural class. Scan rows also carry `producer_os` (`ios` or `macos`, from
 the producer string; `ios` makes a scan a likely phone capture), `pixels_w`,
-`pixels_h` and `dpi_unreliable` (images placed at one pixel per point). Run `cargo test`,
+`pixels_h` and `dpi_unreliable` (images placed at one pixel per point).
+
+`--materialize` is opt-in and downloads the cloud placeholders by reading each
+one, which makes the system's own File Provider client fetch it; the file is
+then classified like any other and left downloaded (nothing is evicted).
+`--fetch-concurrency N` (default 4, at most 16) bounds the downloads, apart
+from the analysis threads; a download is abandoned after `--fetch-timeout`
+seconds (default 60) plus `--fetch-timeout-per-mib` seconds per MiB (default 2),
+and recorded in `skipped.tsv` as `download_timeout`, or `download_failed` for
+a read error. A burst of errors (5 among the last 10 results) halves the
+concurrency and pauses the pass for 30 s, doubling per burst in a row up to
+5 min; 5 bursts in a row stop the pass. Files that failed are tried once more,
+alone, at the end; those that still fail stay in `not_downloaded.tsv` as well.
+Progress goes to stderr as counts and bytes. A second run only fetches what is
+still a placeholder. `--max-downloads N` fetches only the N smallest
+placeholders, and `--materialize-only` downloads and exits without analysing or
+writing lists, to try the download on a few files first. Run `cargo test`,
 `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` inside
 `tools/corpus` to check the crate.
 
