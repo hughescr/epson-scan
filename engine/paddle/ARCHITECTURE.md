@@ -29,8 +29,19 @@ parity target is mlx-vlm's greedy output.
 2. `smart_resize(h, w)` with factor 28 (patch 14 x merge 2):
    `h' = round(h/28)*28`, `w'` likewise (Python round, half to even); if
    `h'*w' > max_pixels = 1003520` (= 1280*28*28) scale down by
-   `beta = sqrt(h*w/max_pixels)` with floor; if `< min_pixels = 112896`
-   (= 144*28*28, from `preprocessor_config.json`) scale up with ceil.
+   `beta = sqrt(h*w/max_pixels)` with floor, at least one 28 px cell per
+   side (the Python original gives 0 for an extreme aspect ratio); then, in
+   a separate step, if `< min_pixels = 112896` (= 144*28*28, from
+   `preprocessor_config.json`) scale up with ceil. The second step also
+   runs after the cap, so a lowered `max_pixels` (`--scale`, `--max-pixels`)
+   never takes a crop below `min_pixels`; if `min_pixels > max_pixels`,
+   `min_pixels` wins. Without overrides the results are unchanged for every
+   input that gave a size with no zero side (a unit test sweeps sizes up to
+   40000 against the previous rule). `target_size` (used by
+   planning and `preprocess`) rejects with an error, never a panic, an
+   empty image, a target side above 65536 or area above 2^26 pixels, and a
+   pixel buffer whose length is not `3*w*h`; the crop then fails alone as
+   `ReadError::Image`.
 3. Resize with Pillow 13 BICUBIC on 8-bit RGB (`Image.resize`, reducing_gap
    none): separable passes with fixed-point coefficients (PRECISION_BITS 22,
    support 2 x scale), u8 clamp after each pass. Pass order follows Pillow 13:
@@ -550,55 +561,67 @@ Tried and rejected (measured, tokens identical in each case):
    987 words and 6147 characters of ground truth. Errors are word and
    character edit distances after whitespace normalisation, summed over
    crops. All crops in one call (`paddle-read --truth --reps 3`, minimum of
-   3). Times are on a loaded GPU (another engine benchmarking); patch counts
-   do not depend on load. The first row on a quiet GPU took vision 5.97 s,
-   wall 8.08 s.
+   3), on a quiet GPU; patch counts do not depend on load.
 
    | option | crops | patches | word errors | char errors | vision GPU s | wall s |
    |---|---|---|---|---|---|---|
-   | (a) current rules | 34 | 50540 | 10 | 20 | 7.62 | 10.6 |
-   | (b) cap at 200 dpi equivalent (`--scale 0.6667`) | 34 | 19600 | 9 | 22 | 2.57 | 4.7 |
-   | (b) cap at 150 dpi equivalent (`--scale 0.5`) | 34 | 10284 | 13 | 29 | 1.32 | 3.3 |
-   | (c) `min_pixels` / 2 | 34 | 47844 | 11 | 33 | 7.55 | 10.6 |
-   | (c) `min_pixels` / 4 | 34 | 47720 | 11 | 33 | 7.75 | 10.8 |
-   | (c) `min_pixels` / 15 | 34 | 47720 | 11 | 33 | 8.18 | 18.0 (load burst) |
-   | (d) tall blocks cut into pieces of at most 4 lines | 52 | 53872 | 10 | 20 | 7.06 | 10.8 |
-   | (d) pieces of at most 8 lines | 39 | 51728 | 10 | 20 | 7.54 | 9.9 |
-   | (b) 200 dpi + (c) `min_pixels` / 4 | 34 | 19600 | 9 | 22 | 2.66 | 6.0 |
+   | (a) current rules | 34 | 50540 | 10 | 20 | 5.96 | 8.07 |
+   | (b) cap at 200 dpi equivalent (`--scale 0.6667`) | 34 | 28964 | 10 | 20 | 3.12 | 4.80 |
+   | (b) cap at 150 dpi equivalent (`--scale 0.5`) | 34 | 23360 | 10 | 20 | 2.44 | 3.94 |
+   | (c) `min_pixels` / 2 | 34 | 47844 | 11 | 33 | 6.20 | 8.31 |
+   | (c) `min_pixels` / 4 | 34 | 47720 | 11 | 33 | 5.95 | 8.05 |
+   | (c) `min_pixels` / 15 | 34 | 47720 | 11 | 33 | 7.05 | 9.45 |
+   | (d) tall blocks cut into pieces of at most 4 lines | 52 | 53872 | 10 | 20 | 6.68 | 8.70 |
+   | (d) pieces of at most 8 lines | 39 | 51728 | 10 | 20 | 6.92 | 9.24 |
+   | (b) 200 dpi + (c) `min_pixels` / 4 | 34 | 19936 | 9 | 22 | 2.36 | 3.97 |
 
    `--scale X` caps each crop at X^2 of its own pixel count before
-   `smart_resize`; `min_pixels` still applies, so one-line crops are scaled
-   back up to it. (d) pieces are cut between lines by the renderer and their
-   texts joined with a newline before scoring.
+   `smart_resize`; `min_pixels` still applies after the cap, so a crop whose
+   capped size would fall below it (single words, short lines) keeps the
+   size it gets with no `--scale`; only crops that stay above `min_pixels`
+   after the cap shrink. (d) pieces are cut between lines by the renderer
+   and their texts joined with a newline before scoring.
 
    `***-**-5336` in three crops (Courier New alone; Times New Roman in a
    sentence; Arial in a sentence, rotated 1.5 degrees, JPEG q50): the serif
    and the rotated sans crops read exactly under every option. The Courier
-   crop reads `***–**–5336` with U+2013 en dashes under every option except
-   150 dpi, which reads it exactly.
+   crop reads `***–**–5336` with U+2013 en dashes under (a) and both (b)
+   caps.
 
    What the errors are: under (a) all 10 word errors are on look-alikes
    (5 in the two look-alike crops, where Arial's l and I are the same glyph;
-   3 Courier O read as 0; the en dashes; `***-***-0072` read with four stars).
-   200 dpi fixes the four stars and reads three more O as 0 in the Arial
-   look-alike crop. 150 dpi adds real errors: `**** **** **** 4821` becomes
-   `***** ***** 4821` (a group lost from a masked card number) and `OI0` in a
-   Courier reference becomes `010`. (The four-star case is a Georgia crop
-   saved as JPEG q50.) Lower `min_pixels` changes few patches
-   (block crops at 300 dpi are already above it) and makes the model write
-   `***4821` as LaTeX (`\(*^{***}\)4821`). Cutting tall blocks changes no
-   output on this set and adds patches (each piece is rounded up to whole
-   28-pixel cells); it cuts decode steps (239 to 138 at 4 lines) because the
-   longest output gets shorter.
+   3 Courier O read as 0; the en dashes; `***-***-0072` read with four stars,
+   a Georgia crop saved as JPEG q50). Both (b) caps make exactly the same
+   errors in the same 7 crops, with the same per-crop counts. Lower
+   `min_pixels` changes few patches (block crops at 300 dpi are already above
+   it) and makes the model write `***4821` as LaTeX (`\(*^{***}\)4821`).
+   Cutting tall blocks changes no output on this set and adds patches (each
+   piece is rounded up to whole 28-pixel cells); it cuts decode steps (239 to
+   138 at 4 lines) because the longest output gets shorter.
 
-   Reading: (b) at 200 dpi is the only option with a large gain: 61% fewer
-   patches and about 2.3 times less wall time, with errors equal within the
-   noise of 34 crops (one error is 0.1%). 150 dpi loses information on
-   masked numbers. (c) saves about 5% and changes output format. (d) is
+   Reading: (b) is the only option with a large gain. At 200 dpi it has 43%
+   fewer patches and 1.7 times less wall time (vision GPU 1.9 times less)
+   with errors equal to (a); at 150 dpi 54% fewer patches and 2.0 times less
+   wall time, also equal to (a) on this set. (b) with (c) `min_pixels` / 4
+   has 61% fewer patches and 2.0 times less wall time, at 9 word and 22 char
+   errors. (c) alone saves about 5% and changes output format. (d) is
    neutral; keep it as a way to bound attention memory on very tall blocks.
-   This set is clean synthetic text; real scans (blur, noise, faint print)
-   may need the resolution more, so the 200 dpi cap needs a check on real
-   pages before it becomes a default.
+   This set is clean synthetic text; real scans (blur, noise, faint print) may need the resolution
+   more, so a cap needs a check on real pages before it becomes a default,
+   and 150 dpi has had less testing than 200 dpi.
+
+   The 12 letter blocks (`$S/letter/block*.png`, 300 dpi) are large enough
+   that `min_pixels` never applies. `paddle-read --quiet --reps 3`, minimum
+   of 3, quiet GPU:
+
+   | `--scale` | patches | new tokens | vision GPU s | wall s |
+   |---|---|---|---|---|
+   | none | 14528 | 553 | 1.89 | 3.02 |
+   | 0.6667 | 9160 | 544 | 0.96 | 1.94 |
+   | 0.5 | 8188 | 544 | 0.82 | 1.76 |
+
+   (`--scale 1.0` caps at each block's own pixel count and rounds down to
+   whole cells: 13920 patches.)
 2. **Vision GEMM tuning (expected 10-20% of vision, so 6-12% of a job).**
    Not attempted. 10 TFLOP/s now, MLX parity. Larger tiles (64 x 128),
    double-buffered threadgroup loads, and fusing LayerNorm into the

@@ -37,7 +37,7 @@ fn preprocess_bit_exact() {
     let cfg = paddle_engine::config::Config::load(&md).unwrap();
     for r in &refs.inputs {
         let img = load_png(&r.image).unwrap();
-        let p = preprocess(&img, &cfg.pre);
+        let p = preprocess(&img, &cfg.pre).unwrap();
         assert_eq!((p.grid.gh, p.grid.gw), r.grid, "{}: grid", r.name);
         let (want, shape) = r.tensor("pixel_values").unwrap();
         assert_eq!(shape, vec![p.grid.patches(), 3, 14, 14]);
@@ -94,7 +94,7 @@ fn vision_batch_parity() {
     let Some((refs, md)) = setup() else { return };
     assert!(refs.torch_interp, "dumps must use --torch-interp (engine implements PyTorch interpolation)");
     let eng = Engine::load(&md).unwrap();
-    let crops: Vec<_> = refs.inputs.iter().map(|r| preprocess(&load_png(&r.image).unwrap(), &eng.cfg.pre)).collect();
+    let crops: Vec<_> = refs.inputs.iter().map(|r| preprocess(&load_png(&r.image).unwrap(), &eng.cfg.pre).unwrap()).collect();
     let mut taps = Taps::default();
     let out = eng.encode_images(&crops, Some(&mut taps)).unwrap();
     let mut row = 0usize;
@@ -142,7 +142,7 @@ fn ocr_variants_and_batches_identical() {
     use paddle_engine::text::DecodeOpts;
     let Some((refs, md)) = setup() else { return };
     let eng = Engine::load(&md).unwrap();
-    let crops: Vec<_> = refs.inputs.iter().map(|r| preprocess(&load_png(&r.image).unwrap(), &eng.cfg.pre)).collect();
+    let crops: Vec<_> = refs.inputs.iter().map(|r| preprocess(&load_png(&r.image).unwrap(), &eng.cfg.pre).unwrap()).collect();
     let want: Vec<&Vec<u32>> = refs.inputs.iter().map(|r| &r.tokens).collect();
     let def = DecodeOpts::default();
     for (label, reserve, opts) in [
@@ -218,6 +218,47 @@ fn api_read_crops() {
     }
 }
 
+/// `--scale` on small crops (145x49 and 435x53 used to panic with `capacity
+/// overflow`) reads like the unscaled crop; a crop with no usable target size
+/// and absurd bounds fail alone, as image errors.
+#[test]
+fn api_small_crops_and_unusable_sizes() {
+    use paddle_engine::api::{Crop, CropImage, ReadError, ReadOptions};
+    let Some((refs, md)) = setup() else { return };
+    let eng = Engine::load(&md).unwrap();
+    let rgb = |width: usize, height: usize| Crop {
+        image: CropImage::Rgb8 { width, height, data: vec![200; width * height * 3] },
+        max_tokens: Some(8),
+    };
+    let good = Crop {
+        image: CropImage::Encoded(std::fs::read(&refs.inputs[0].image).unwrap()),
+        max_tokens: Some(refs.inputs[0].tokens.len()),
+    };
+    let crops = [rgb(145, 49), rgb(435, 53), good, rgb(1, 70_000)];
+    for scale in [None, Some(0.5), Some(0.25)] {
+        let opts = ReadOptions { pixel_scale: scale, ..Default::default() };
+        let (out, st) = eng.read_crops_with_stats(&crops, &opts);
+        for (i, r) in out[..2].iter().enumerate() {
+            assert!(matches!(r, Ok(_) | Err(ReadError::Truncated { .. })), "{scale:?}: small crop {i}: {r:?}");
+        }
+        if scale.is_none() {
+            assert_eq!(out[2].as_ref().ok(), Some(&refs.inputs[0].text));
+        } else {
+            assert!(out[2].is_ok(), "{scale:?}: good crop: {:?}", out[2]);
+        }
+        // Unscaled, this strip's target is over 260,000 px tall; a scale cap can shrink it into range.
+        if scale.is_none() {
+            assert!(matches!(out[3], Err(ReadError::Image(_))), "1x70000 crop: {:?}", out[3]);
+        }
+        // Small crops are planned at their unscaled sizes: 14x42 and 10x70 patch grids.
+        assert!(st.patches >= 14 * 42 + 10 * 70, "{scale:?}: {} patches", st.patches);
+    }
+    let absurd = ReadOptions { min_pixels: Some(usize::MAX), ..Default::default() };
+    for r in eng.read_crops(&crops, &absurd) {
+        assert!(matches!(r, Err(ReadError::Image(_))), "absurd min_pixels: {r:?}");
+    }
+}
+
 /// Full pipeline, all reference crops in ONE batch (packed prefill, batched
 /// decode with per-row early stop). Gate: greedy tokens identical to mlx-vlm
 /// for every crop. First-step logits are reported (bf16; not gated: the
@@ -227,7 +268,7 @@ fn ocr_batch_tokens_exact() {
     let Some((refs, md)) = setup() else { return };
     let eng = Engine::load(&md).unwrap();
     let tok = paddle_engine::tokenizer::Tokenizer::load(&md).unwrap();
-    let crops: Vec<_> = refs.inputs.iter().map(|r| preprocess(&load_png(&r.image).unwrap(), &eng.cfg.pre)).collect();
+    let crops: Vec<_> = refs.inputs.iter().map(|r| preprocess(&load_png(&r.image).unwrap(), &eng.cfg.pre).unwrap()).collect();
     let (_, g) = eng.ocr(&crops, 512, &paddle_engine::text::DecodeOpts::default(), true).unwrap();
     let logits = g.first_logits.as_ref().unwrap();
     let v = eng.cfg.text.vocab;

@@ -24,7 +24,7 @@
 //! so a crop's tokens do not depend on which batch it lands in.
 
 use crate::Engine;
-use crate::preprocess::{Patches, Rgb, decode_image, image_dims, preprocess, smart_resize};
+use crate::preprocess::{Patches, Rgb, decode_image, image_dims, preprocess, target_size};
 use crate::sys::Queue;
 use crate::text::{DecodeOpts, MAX_NEW, SeqSpec};
 use crate::vision::{EngineError, Vision};
@@ -64,7 +64,8 @@ pub struct ReadOptions {
     pub max_pixels: Option<usize>,
     /// Experiments only: cap each crop at `scale^2` of its own pixel count
     /// (e.g. 2/3 renders 300 dpi text as if scanned at 200 dpi). `min_pixels`
-    /// still applies, so small crops are scaled back up to it.
+    /// still applies after the cap, so small crops keep the size they get
+    /// with no scale (at least `min_pixels`, whole 28 px cells).
     pub pixel_scale: Option<f64>,
     /// CPU threads for decode + preprocessing (0: all cores).
     pub threads: usize,
@@ -191,7 +192,7 @@ impl Engine {
     fn crop_pre(pre: &crate::config::Preprocess, opts: &ReadOptions, w: usize, h: usize) -> crate::config::Preprocess {
         let mut p = pre.clone();
         if let Some(s) = opts.pixel_scale {
-            p.max_pixels = p.max_pixels.min(((w * h) as f64 * s * s).round() as usize).max(1);
+            p.max_pixels = p.max_pixels.min((w as f64 * h as f64 * s * s).round() as usize).max(1);
         }
         p
     }
@@ -213,8 +214,12 @@ impl Engine {
             match crop_dims(c) {
                 Ok((w, h)) => {
                     let p = Self::crop_pre(&pre, opts, w, h);
-                    let (rh, rw) = smart_resize(h, w, p.min_pixels, p.max_pixels);
-                    planned.push(Planned { idx, patches: (rh / 14) * (rw / 14), reserve: reserve_for(c.max_tokens) });
+                    match target_size(h, w, p.min_pixels, p.max_pixels) {
+                        Ok((rh, rw)) => {
+                            planned.push(Planned { idx, patches: (rh / 14) * (rw / 14), reserve: reserve_for(c.max_tokens) });
+                        }
+                        Err(e) => results[idx] = Some(Err(ReadError::Image(e))),
+                    }
                 }
                 Err(e) => results[idx] = Some(Err(e)),
             }
@@ -227,7 +232,9 @@ impl Engine {
         let prep = |batch: &[Planned]| -> (Vec<Prepped>, f64) {
             let t = Instant::now();
             let out = parallel_map(batch, threads, |p| {
-                crop_rgb(&crops[p.idx]).map(|img| preprocess(&img, &Self::crop_pre(&pre, opts, img.width, img.height)))
+                crop_rgb(&crops[p.idx]).and_then(|img| {
+                    preprocess(&img, &Self::crop_pre(&pre, opts, img.width, img.height)).map_err(ReadError::Image)
+                })
             });
             (out, t.elapsed().as_secs_f64())
         };
@@ -405,6 +412,25 @@ mod tests {
         assert!(matches!(crop_rgb(&short), Err(ReadError::Image(_))));
         let empty = Crop { image: CropImage::Rgb8 { width: 0, height: 4, data: vec![] }, max_tokens: None };
         assert!(matches!(crop_dims(&empty), Err(ReadError::Image(_))));
+    }
+
+    #[test]
+    fn scaled_small_crops_plan_like_unscaled_ones() {
+        let base = crate::config::Preprocess { min_pixels: 112896, max_pixels: 1003520, mean: [0.5; 3], std: [0.5; 3] };
+        for (w, h, want) in [(145, 49, (196, 588)), (435, 53, (140, 980))] {
+            for s in [0.5, 0.25] {
+                let opts = ReadOptions { pixel_scale: Some(s), ..ReadOptions::default() };
+                let p = Engine::crop_pre(&base, &opts, w, h);
+                assert_eq!(target_size(h, w, p.min_pixels, p.max_pixels), Ok(want), "{w}x{h} at scale {s}");
+            }
+        }
+    }
+
+    #[test]
+    fn absurd_bounds_give_no_target() {
+        let base = crate::config::Preprocess { min_pixels: usize::MAX, max_pixels: 1003520, mean: [0.5; 3], std: [0.5; 3] };
+        let p = Engine::crop_pre(&base, &ReadOptions::default(), 145, 49);
+        assert!(target_size(49, 145, p.min_pixels, p.max_pixels).is_err());
     }
 
     #[test]

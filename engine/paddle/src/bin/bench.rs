@@ -256,7 +256,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         // The same comparison after the model's resize and bf16 normalisation.
         let pil = Rgb { width: ours.width, height: ours.height, data: theirs };
-        let (a, b) = (preprocess(&ours, &eng.cfg.pre), preprocess(&pil, &eng.cfg.pre));
+        let (a, b) = (preprocess(&ours, &eng.cfg.pre)?, preprocess(&pil, &eng.cfg.pre)?);
         let diff = a.data.iter().zip(&b.data).filter(|(x, y)| x != y).count();
         println!("  model input (bf16 patches): {diff} of {} values differ", a.data.len());
         return Ok(());
@@ -317,7 +317,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for _ in 0..reps + 1 {
         let t0 = Instant::now();
         let t = Instant::now();
-        let crops: Vec<Patches> = images.iter().map(|im| preprocess(im, &eng.cfg.pre)).collect();
+        let crops: Vec<Patches> = images.iter().map(|im| preprocess(im, &eng.cfg.pre)).collect::<Result<_, _>>()?;
         pre_t.push(t.elapsed().as_secs_f64());
         patches_total = crops.iter().map(|c| c.grid.patches()).sum();
         let t = Instant::now();

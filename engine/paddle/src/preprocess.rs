@@ -55,7 +55,24 @@ fn py_round(x: f64) -> f64 {
     if (x - x.trunc()).abs() == 0.5 && r % 2.0 != 0.0 { r - x.signum() } else { r }
 }
 
+/// Longest side `target_size` accepts (the longest ordinary target, a 1-pixel
+/// strip stretched to 28 tall at the default bounds, is about 18,000).
+pub const MAX_SIDE: usize = 1 << 16;
+/// Largest target area in pixels `target_size` accepts (about 64 Mpixel; the
+/// model's own `max_pixels` is 1 Mpixel).
+pub const MAX_TARGET_PIXELS: usize = 1 << 26;
+
 /// `smart_resize` from the model's image processor. Returns (height, width).
+///
+/// Differences from the Python original, which only matter where it fails
+/// (a side below one cell, or a target below `min_pixels`):
+/// - the `max_pixels` cap keeps at least one cell (28 px) per side;
+/// - `min_pixels` is applied after the cap, so a lowered `max_pixels` (e.g.
+///   `--scale`) never takes a crop below the model's minimum pixel count.
+///   If `min_pixels > max_pixels`, `min_pixels` wins.
+///
+/// Not checked: a zero side gives NaN/0 results and absurd bounds give huge
+/// ones. Use `target_size` for validated sizes.
 pub fn smart_resize(height: usize, width: usize, min_pixels: usize, max_pixels: usize) -> (usize, usize) {
     let f = FACTOR as f64;
     let (mut h, mut w) = (height as f64, width as f64);
@@ -71,14 +88,34 @@ pub fn smart_resize(height: usize, width: usize, min_pixels: usize, max_pixels: 
     let mut wb = py_round(w / f) * f;
     if hb * wb > max_pixels as f64 {
         let beta = (h * w / max_pixels as f64).sqrt();
-        hb = (h / beta / f).floor() * f;
-        wb = (w / beta / f).floor() * f;
-    } else if hb * wb < min_pixels as f64 {
+        hb = (h / beta / f).floor().max(1.0) * f;
+        wb = (w / beta / f).floor().max(1.0) * f;
+    }
+    if hb * wb < min_pixels as f64 {
         let beta = (min_pixels as f64 / (h * w)).sqrt();
         hb = (h * beta / f).ceil() * f;
         wb = (w * beta / f).ceil() * f;
     }
     (hb as usize, wb as usize)
+}
+
+/// `smart_resize` for an image of `width` x `height`, or an error when the
+/// image or the bounds give no usable target: a zero side, a side above
+/// `MAX_SIDE`, or an area above `MAX_TARGET_PIXELS`. Returns (height, width).
+pub fn target_size(height: usize, width: usize, min_pixels: usize, max_pixels: usize) -> Result<(usize, usize), String> {
+    if height == 0 || width == 0 {
+        return Err(format!("empty image ({width}x{height})"));
+    }
+    let (h, w) = smart_resize(height, width, min_pixels, max_pixels);
+    let ok =
+        h >= FACTOR && w >= FACTOR && h <= MAX_SIDE && w <= MAX_SIDE && h.checked_mul(w).is_some_and(|a| a <= MAX_TARGET_PIXELS);
+    if ok {
+        Ok((h, w))
+    } else {
+        Err(format!(
+            "resize target {w}x{h} for a {width}x{height} image (min_pixels {min_pixels}, max_pixels {max_pixels}) is out of range"
+        ))
+    }
 }
 
 const PRECISION_BITS: u32 = 32 - 8 - 2;
@@ -229,8 +266,13 @@ pub struct Patches {
     pub data: Vec<u16>,
 }
 
-pub fn preprocess(img: &Rgb, pre: &crate::config::Preprocess) -> Patches {
-    let (h, w) = smart_resize(img.height, img.width, pre.min_pixels, pre.max_pixels);
+/// Resize, normalise and cut `img` into patches. An error (never a panic) for
+/// an empty or malformed image or a target `target_size` rejects.
+pub fn preprocess(img: &Rgb, pre: &crate::config::Preprocess) -> Result<Patches, String> {
+    let (h, w) = target_size(img.height, img.width, pre.min_pixels, pre.max_pixels)?;
+    if img.width.checked_mul(img.height).and_then(|n| n.checked_mul(3)) != Some(img.data.len()) {
+        return Err(format!("RGB8 buffer of {} bytes for {}x{}", img.data.len(), img.width, img.height));
+    }
     let r = if (w, h) == (img.width, img.height) { img.clone() } else { resize_bicubic(img, w, h) };
     let lut = norm_lut(pre.mean, pre.std);
     let grid = Grid { gh: h / PATCH, gw: w / PATCH };
@@ -250,7 +292,7 @@ pub fn preprocess(img: &Rgb, pre: &crate::config::Preprocess) -> Patches {
             }
         }
     }
-    Patches { grid, data }
+    Ok(Patches { grid, data })
 }
 
 /// Decode a PNG file to RGB (see `decode_png`).
@@ -402,5 +444,200 @@ mod tests {
         assert_eq!(smart_resize(64, 124, 112896, 1003520), (252, 476));
         assert_eq!(smart_resize(3328, 2545, 112896, 1003520), (1120, 868));
         assert_eq!(smart_resize(272, 1230, 112896, 1003520), (280, 1232));
+    }
+
+    /// The `max_pixels` that `api.rs` gives a `w` x `h` crop at `--scale` `s`:
+    /// the model's default cap, lowered to `s`^2 of the crop's own pixels.
+    fn scaled_max(h: usize, w: usize, s: f64) -> usize {
+        1003520.min(((w * h) as f64 * s * s).round() as usize).max(1)
+    }
+
+    /// `smart_resize` before the `--scale` fix, for the no-override sweep.
+    fn legacy_smart_resize(height: usize, width: usize, min_pixels: usize, max_pixels: usize) -> (usize, usize) {
+        let f = FACTOR as f64;
+        let (mut h, mut w) = (height as f64, width as f64);
+        if h < f {
+            w = py_round(w * f / h);
+            h = f;
+        }
+        if w < f {
+            h = py_round(h * f / w);
+            w = f;
+        }
+        let mut hb = py_round(h / f) * f;
+        let mut wb = py_round(w / f) * f;
+        if hb * wb > max_pixels as f64 {
+            let beta = (h * w / max_pixels as f64).sqrt();
+            hb = (h / beta / f).floor() * f;
+            wb = (w / beta / f).floor() * f;
+        } else if hb * wb < min_pixels as f64 {
+            let beta = (min_pixels as f64 / (h * w)).sqrt();
+            hb = (h * beta / f).ceil() * f;
+            wb = (w * beta / f).ceil() * f;
+        }
+        (hb as usize, wb as usize)
+    }
+
+    #[test]
+    fn no_override_matches_legacy_wherever_legacy_was_valid() {
+        // Sizes 1..2000 step 7 plus extremes, at the model's bounds: the fix
+        // may only change results that had a zero side.
+        let sizes: Vec<usize> = (1..2000).step_by(7).chain([2545, 3328, 4000, 4096, 10000, 17000, 19000, 40000]).collect();
+        let mut changed = 0;
+        for &h in &sizes {
+            for &w in &sizes {
+                let old = legacy_smart_resize(h, w, 112896, 1003520);
+                let new = smart_resize(h, w, 112896, 1003520);
+                if old.0 == 0 || old.1 == 0 {
+                    changed += 1;
+                } else {
+                    assert_eq!(new, old, "{w}x{h}");
+                }
+            }
+        }
+        // 28 x 40000 and the like were zero-sided before; keep the sweep honest.
+        assert!(changed > 0);
+    }
+
+    #[test]
+    fn zero_sided_legacy_results_get_one_cell() {
+        assert_eq!(legacy_smart_resize(49, 145, 112896, 1776), (0, 56));
+        assert_eq!(smart_resize(28, 40000, 112896, 1003520).0, FACTOR);
+    }
+
+    #[test]
+    fn min_pixels_wins_over_max_pixels() {
+        // max_pixels below min_pixels: the size is the one min_pixels alone gives.
+        for max in [1, 28, 1776, 112895] {
+            assert_eq!(smart_resize(49, 145, 112896, max), (196, 588), "max {max}");
+        }
+        assert_eq!(smart_resize(49, 145, 112896, 0), (196, 588));
+    }
+
+    #[test]
+    fn ordinary_sizes_without_override_are_unchanged() {
+        // Captured from smart_resize before the --scale fix, with the model's bounds.
+        let table = [
+            ((28, 28), (336, 336)),
+            ((30, 30), (336, 336)),
+            ((56, 56), (336, 336)),
+            ((64, 124), (252, 476)),
+            ((100, 100), (336, 336)),
+            ((120, 300), (224, 532)),
+            ((272, 1230), (280, 1232)),
+            ((300, 200), (420, 280)),
+            ((200, 300), (280, 420)),
+            ((500, 700), (504, 700)),
+            ((1000, 1000), (980, 980)),
+            ((1003, 1003), (980, 980)),
+            ((1200, 1200), (980, 980)),
+            ((4000, 4000), (980, 980)),
+            ((2545, 3328), (868, 1120)),
+            ((3328, 2545), (1120, 868)),
+            ((28, 1000), (84, 2016)),
+            ((1, 300), (28, 8400)),
+            ((56, 1000), (84, 1428)),
+            ((60, 300), (168, 756)),
+            ((100, 2000), (112, 1988)),
+            ((1000, 100), (1008, 112)),
+            ((10000, 100), (9996, 84)),
+            ((56, 17000), (56, 16996)),
+            ((56, 19000), (28, 18452)),
+            ((4096, 60), (4088, 56)),
+        ];
+        for ((h, w), want) in table {
+            assert_eq!(smart_resize(h, w, 112896, 1003520), want, "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn scaled_crops_keep_whole_cells() {
+        // The 145x49 and 435x53 crops that panicked under --scale 0.5.
+        for (h, w) in [(49, 145), (53, 435)] {
+            for s in [0.5, 0.25] {
+                let (rh, rw) = smart_resize(h, w, 112896, scaled_max(h, w, s));
+                assert!(rh >= FACTOR && rw >= FACTOR, "{w}x{h} at scale {s}: {rw}x{rh}");
+                assert!(rh % FACTOR == 0 && rw % FACTOR == 0, "{w}x{h} at scale {s}: {rw}x{rh}");
+            }
+        }
+    }
+
+    #[test]
+    fn scaled_small_crops_scale_back_up_to_min_pixels() {
+        // A cap below min_pixels is raised back to the size the crop gets with no override.
+        for (h, w, want) in [(49, 145, (196, 588)), (53, 435, (140, 980)), (60, 300, (168, 756))] {
+            for s in [0.5, 0.25] {
+                assert_eq!(smart_resize(h, w, 112896, scaled_max(h, w, s)), want, "{w}x{h} at scale {s}");
+            }
+        }
+    }
+
+    #[test]
+    fn scaled_large_crops_are_still_capped() {
+        let (h, w) = (2545, 3328);
+        let cap = scaled_max(h, w, 0.25);
+        let (rh, rw) = smart_resize(h, w, 112896, cap);
+        assert!(rh % FACTOR == 0 && rw % FACTOR == 0 && rh * rw <= cap, "{rw}x{rh} for cap {cap}");
+    }
+
+    fn pre(min_pixels: usize, max_pixels: usize) -> crate::config::Preprocess {
+        crate::config::Preprocess { min_pixels, max_pixels, mean: [0.5; 3], std: [0.5; 3] }
+    }
+
+    fn flat(width: usize, height: usize) -> Rgb {
+        Rgb { width, height, data: vec![128; width * height * 3] }
+    }
+
+    #[test]
+    fn scaled_crash_crops_preprocess() {
+        // The crops that panicked with `capacity overflow` at --scale 0.5.
+        let (a, b) = (flat(145, 49), flat(435, 53));
+        for (img, want) in [(&a, Grid { gh: 14, gw: 42 }), (&b, Grid { gh: 10, gw: 70 })] {
+            for s in [0.5, 0.25] {
+                let p = preprocess(img, &pre(112896, scaled_max(img.height, img.width, s))).unwrap();
+                assert_eq!(p.grid, want);
+                assert_eq!(p.data.len(), p.grid.patches() * PATCH * PATCH * 3);
+            }
+        }
+    }
+
+    #[test]
+    fn zero_side_image_is_an_error_not_a_panic() {
+        let p = pre(112896, 1003520);
+        assert!(preprocess(&Rgb { width: 0, height: 49, data: Vec::new() }, &p).is_err());
+        assert!(preprocess(&Rgb { width: 49, height: 0, data: Vec::new() }, &p).is_err());
+    }
+
+    #[test]
+    fn malformed_buffer_is_an_error_not_a_panic() {
+        let img = Rgb { width: 145, height: 49, data: vec![0; 10] };
+        assert!(preprocess(&img, &pre(112896, 1003520)).is_err());
+        let huge = Rgb { width: usize::MAX, height: 2, data: Vec::new() };
+        assert!(preprocess(&huge, &pre(112896, 1003520)).is_err());
+    }
+
+    #[test]
+    fn overflowing_target_is_an_error_not_a_panic() {
+        // min_pixels this large makes the target area overflow usize.
+        let img = flat(145, 49);
+        assert!(preprocess(&img, &pre(usize::MAX, 1003520)).is_err());
+        assert!(preprocess(&img, &pre(1 << 40, 1003520)).is_err());
+        assert!(preprocess(&img, &pre(usize::MAX, usize::MAX)).is_err());
+    }
+
+    #[test]
+    fn target_size_bounds() {
+        assert_eq!(target_size(49, 145, 112896, 1003520), Ok((196, 588)));
+        assert!(target_size(0, 145, 112896, 1003520).is_err());
+        assert!(target_size(49, 0, 112896, 1003520).is_err());
+        // A 1 x 1,000,000 strip and a 56 x 1,000,000 one (capped) are far too wide.
+        assert!(target_size(1, 1_000_000, 112896, 1003520).is_err());
+        assert!(target_size(56, 1_000_000, 112896, 1003520).is_err());
+        // Extreme bounds.
+        assert!(target_size(49, 145, 0, usize::MAX).is_ok());
+        assert!(target_size(100_000, 100_000, 0, usize::MAX).is_err());
+        assert!(target_size(49, 145, usize::MAX, usize::MAX).is_err());
+        // Zero bounds still give one cell, then min_pixels.
+        assert_eq!(target_size(49, 145, 0, 0), Ok((28, 28)));
     }
 }
