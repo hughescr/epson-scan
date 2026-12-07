@@ -1,0 +1,245 @@
+//! `panel pilot|collect|status|report` (see README.md, "Reader panel").
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use panel::collect::{HostedOptions, PngPreparer, run_hosted, watch_codex_quota};
+use panel::hosted::{CliReader, TileReader};
+use panel::local::{LocalOptions, OVIS, PADDLE, VISION, run_local};
+use panel::manifest::{self, Page};
+use panel::report::{self, READERS};
+use panel::store::Store;
+use panel::tiles::Limits;
+
+const USAGE: &str = "usage: panel pilot   [--selected DIR] [--root DIR] [--count N]
+       panel collect [--selected DIR] [--root DIR] [--pages FILE] [--readers LIST] [--retry-failed]
+                     [--workers N] [--attempts N] [--timeout SECS] [--engine-dir DIR] [--quota-stop PCT]
+       panel status  [--selected DIR] [--root DIR] [--pages FILE]
+       panel report  [--selected DIR] [--root DIR] [--pages FILE]
+LIST: comma-separated reader names (vision,paddle,ovis,haiku,sonnet,opus,luna,terra,sol), or local, hosted, all";
+
+/// Hosted readers: name, CLI model alias, goes to OpenAI.
+const HOSTED: [(&str, &str, bool); 6] = [
+    ("haiku", "haiku", false),
+    ("sonnet", "sonnet", false),
+    ("opus", "opus", false),
+    ("luna", "luna", true),
+    ("terra", "terra", true),
+    ("sol", "sol", true),
+];
+
+const PROXY_HEALTH: &str = "http://127.0.0.1:8317/healthz";
+
+struct Args {
+    command: String,
+    selected: PathBuf,
+    root: PathBuf,
+    pages: Option<PathBuf>,
+    readers: Vec<String>,
+    retry_failed: bool,
+    workers: usize,
+    attempts: u32,
+    timeout: Duration,
+    engine_dir: PathBuf,
+    quota_stop: f64,
+    count: usize,
+}
+
+fn parse() -> Result<Args, String> {
+    let mut it = std::env::args().skip(1);
+    let command = it.next().ok_or(USAGE)?;
+    let mut a = Args {
+        command,
+        selected: PathBuf::from("private/corpus/selected"),
+        root: PathBuf::from("private/corpus/panel"),
+        pages: None,
+        readers: READERS.iter().map(|r| (*r).to_owned()).collect(),
+        retry_failed: false,
+        workers: 4,
+        attempts: 2,
+        timeout: Duration::from_secs(300),
+        engine_dir: PathBuf::from("tools/panel/target/engines"),
+        quota_stop: 95.0,
+        count: 12,
+    };
+    while let Some(flag) = it.next() {
+        let mut val = || it.next().ok_or_else(|| format!("{flag} needs a value"));
+        match flag.as_str() {
+            "--selected" => a.selected = PathBuf::from(val()?),
+            "--root" => a.root = PathBuf::from(val()?),
+            "--pages" => a.pages = Some(PathBuf::from(val()?)),
+            "--readers" => {
+                let list = val()?;
+                let mut out = Vec::new();
+                for name in list.split(',').map(str::trim) {
+                    match name {
+                        "all" => out.extend(READERS.iter().map(|r| (*r).to_owned())),
+                        "local" => out.extend([VISION, PADDLE, OVIS].map(str::to_owned)),
+                        "hosted" => out.extend(HOSTED.iter().map(|h| h.0.to_owned())),
+                        n if READERS.contains(&n) => out.push(n.to_owned()),
+                        n => return Err(format!("unknown reader {n:?}")),
+                    }
+                }
+                out.dedup();
+                a.readers = out;
+            }
+            "--retry-failed" => a.retry_failed = true,
+            "--workers" => a.workers = val()?.parse().ok().filter(|n| (1..=16).contains(n)).ok_or("--workers needs 1 to 16")?,
+            "--attempts" => a.attempts = val()?.parse().ok().filter(|n| (1..=5).contains(n)).ok_or("--attempts needs 1 to 5")?,
+            "--timeout" => {
+                a.timeout = Duration::from_secs(
+                    val()?.parse().ok().filter(|n| (5..=1800).contains(n)).ok_or("--timeout needs 5 to 1800")?,
+                );
+            }
+            "--engine-dir" => a.engine_dir = PathBuf::from(val()?),
+            "--quota-stop" => {
+                a.quota_stop =
+                    val()?.parse().ok().filter(|v: &f64| (1.0..=100.0).contains(v)).ok_or("--quota-stop needs 1 to 100")?;
+            }
+            "--count" => a.count = val()?.parse().ok().filter(|n| *n >= 1).ok_or("--count needs a positive number")?,
+            _ => return Err(format!("unknown option {flag}\n{USAGE}")),
+        }
+    }
+    Ok(a)
+}
+
+/// The manifest's pages, or those listed (one id per line) in `--pages`, in
+/// manifest order.
+fn pages(a: &Args) -> Result<Vec<Page>, String> {
+    let all = manifest::load(&a.selected.join("manifest.tsv"))?;
+    let Some(file) = &a.pages else { return Ok(all) };
+    let text = std::fs::read_to_string(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+    let wanted: std::collections::HashSet<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let chosen: Vec<Page> = all.into_iter().filter(|p| wanted.contains(p.id.as_str())).collect();
+    if chosen.len() != wanted.len() {
+        return Err(format!("{} of the {} listed pages are not in the manifest", wanted.len() - chosen.len(), wanted.len()));
+    }
+    Ok(chosen)
+}
+
+fn collect(a: &Args, pages: &[Page], store: &Store) -> Result<(), String> {
+    let started = Instant::now();
+    let local: Vec<&str> = [VISION, PADDLE, OVIS].into_iter().filter(|r| a.readers.iter().any(|x| x == r)).collect();
+    let hosted: Vec<(&str, &str, bool)> = HOSTED.into_iter().filter(|h| a.readers.iter().any(|x| x == h.0)).collect();
+    if !local.is_empty() {
+        // scand takes only an absolute engine folder.
+        let engine_dir = a.engine_dir.canonicalize().map_err(|e| format!("engine folder {}: {e}", a.engine_dir.display()))?;
+        let opts = LocalOptions { retry_failed: a.retry_failed, engine_dir, timeout: a.timeout, chunk: 8 };
+        let tally = run_local(pages, &local, store, &opts)?;
+        eprintln!("panel: local readers done in {:.0} s: {tally:?}", started.elapsed().as_secs_f64());
+    }
+    if !hosted.is_empty() {
+        let base = std::env::var("ANTHROPIC_BASE_URL").unwrap_or_default();
+        if !base.starts_with("http://127.0.0.1:") && !base.starts_with("http://localhost:") {
+            return Err("ANTHROPIC_BASE_URL is not the local proxy: the OpenAI readers are reached through it".into());
+        }
+        let program: OsString = std::env::var_os("PANEL_CLAUDE_BIN").filter(|v| !v.is_empty()).unwrap_or_else(|| "claude".into());
+        let readers: Vec<Arc<dyn TileReader>> = hosted
+            .iter()
+            .map(|&(name, model, openai)| {
+                Arc::new(CliReader::new(name, model, program.clone(), a.timeout, openai)) as Arc<dyn TileReader>
+            })
+            .collect();
+        let opts =
+            HostedOptions { retry_failed: a.retry_failed, workers: a.workers, attempts: a.attempts, ..HostedOptions::default() };
+        let stop = AtomicBool::new(false);
+        let end = AtomicBool::new(false);
+        let watch = hosted.iter().any(|h| h.2);
+        let t0 = Instant::now();
+        let tally = std::thread::scope(|s| {
+            if watch {
+                s.spawn(|| watch_codex_quota(PROXY_HEALTH, a.quota_stop, Duration::from_secs(60), &stop, &end));
+            }
+            let r = run_hosted(pages, &readers, &PngPreparer { limits: Limits::default() }, store, &opts, &stop);
+            end.store(true, Ordering::Relaxed);
+            r
+        })?;
+        eprintln!("panel: hosted readers done in {:.0} s: {tally:?}", t0.elapsed().as_secs_f64());
+        if stop.load(Ordering::Relaxed) {
+            eprintln!("panel: the OpenAI readers stopped at the quota limit; their remaining pages are pending");
+        }
+    }
+    println!("{}", report::status_table(&store.records()?, pages));
+    Ok(())
+}
+
+/// Write `text` to `path`, readable by the owner only.
+fn write_private(path: &std::path::Path, text: &str) -> Result<(), String> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let err = |e: std::io::Error| format!("cannot write {}: {e}", path.display());
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path).map_err(err)?;
+    f.set_permissions(std::fs::Permissions::from_mode(0o600)).map_err(err)?;
+    std::io::Write::write_all(&mut f, text.as_bytes()).map_err(err)
+}
+
+fn run() -> Result<(), String> {
+    let a = parse()?;
+    match a.command.as_str() {
+        "pilot" => {
+            let all = manifest::load(&a.selected.join("manifest.tsv"))?;
+            let chosen = panel::pilot::select(&all, a.count);
+            let store = Store::open(&a.root)?;
+            let path = store.root().join("pilot.txt");
+            let list: String = chosen.iter().flat_map(|p| [p.id.as_str(), "\n"]).collect();
+            write_private(&path, &list)?;
+            println!("{} pilot pages written to {}", chosen.len(), path.display());
+            for p in &chosen {
+                println!(
+                    "  kind {:<22} dpi {:<8} hw {:<16} colour {:<8} capture {:<8} {}x{}",
+                    p.kind,
+                    p.dpi_band(),
+                    p.handwriting,
+                    p.colour,
+                    p.capture,
+                    p.width,
+                    p.height
+                );
+            }
+            Ok(())
+        }
+        "collect" => {
+            let pages = pages(&a)?;
+            let store = Store::open(&a.root)?;
+            collect(&a, &pages, &store)
+        }
+        "status" => {
+            let pages = pages(&a)?;
+            let store = Store::open(&a.root)?;
+            println!("{}", report::status_table(&store.records()?, &pages));
+            Ok(())
+        }
+        "report" => {
+            let pages = pages(&a)?;
+            let store = Store::open(&a.root)?;
+            let t0 = Instant::now();
+            let computed = report::compute(&store, &pages)?;
+            let mut text = report::status_table(&store.records()?, &pages);
+            text.push('\n');
+            text.push_str(&report::agreement_report(&computed));
+            let suffix =
+                a.pages.as_ref().and_then(|p| p.file_stem()).map(|s| format!("-{}", s.to_string_lossy())).unwrap_or_default();
+            let (txt, tsv) =
+                (store.root().join(format!("agreement{suffix}.txt")), store.root().join(format!("agreement-pages{suffix}.tsv")));
+            write_private(&txt, &text)?;
+            write_private(&tsv, &report::pages_tsv(&computed))?;
+            println!("{text}");
+            eprintln!("panel: report written to {} and {} in {:.1} s", txt.display(), tsv.display(), t0.elapsed().as_secs_f64());
+            Ok(())
+        }
+        _ => Err(USAGE.into()),
+    }
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("panel: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

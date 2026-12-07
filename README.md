@@ -1329,6 +1329,109 @@ build synthetic scanned documents (and use `tools/synth/out-realistic/clean`
 when it exists), and the Vision-backed ones print `SKIPPED:` inside the Claude
 command sandbox.
 
+## Reader panel: `tools/panel`
+
+`tools/panel` is a separate, macOS-only Rust crate (own `Cargo.toml` and
+`target/`; it depends on `scand` by path, and `scand` does not depend on it).
+It reads every page of `private/corpus/selected/` with nine independent
+readers and reports how far they agree. There is no ground truth for these
+pages, so agreement is the measure.
+
+```sh
+cd tools/panel && cargo build --release && cd ../..
+mkdir -p tools/panel/target/engines     # links to the two engine servers
+ln -sf "$PWD/engine/paddle/target/release/paddle-serve" tools/panel/target/engines/
+ln -sf "$PWD/engine/ovis/target/release/ovis-serve" tools/panel/target/engines/
+tools/panel/target/release/panel pilot                     # writes private/corpus/panel/pilot.txt
+tools/panel/target/release/panel collect --pages private/corpus/panel/pilot.txt --readers local
+tools/panel/target/release/panel collect --pages private/corpus/panel/pilot.txt --readers hosted
+tools/panel/target/release/panel collect                  # all pages, all nine readers
+tools/panel/target/release/panel report [--pages FILE]
+```
+
+Run it from the repository root (the default folders are relative to it).
+
+The readers:
+
+| name | what | how |
+|---|---|---|
+| `vision` | Apple Vision | `scand::vision` defaults (accurate, `en-US`, language correction); lines put in reading order by scand's layout step, a blank line between blocks |
+| `paddle` | PaddleOCR-VL 1.8 | `engine:paddle` at block scope through `scand::pipeline::prepare`: one crop per Vision layout block, as `scand process` cuts it; block readings joined in block order |
+| `ovis` | OvisOCR2 | `engine:ovis` at page scope through the same pipeline: the whole page as scanned |
+| `haiku`, `sonnet`, `opus` | Claude models | the Claude Code CLI (`claude -p --model <alias>`) |
+| `luna`, `terra`, `sol` | OpenAI models | the same CLI, routed by the local proxy that `ANTHROPIC_BASE_URL` names |
+
+The local engines run one batch at a time, so the two never share the GPU.
+Pages go to them in chunks of up to 8 that share one resolution (scand's
+`--dpi`, from the page's dpi tag, or its long side over 11 inches when the tag
+gives a page longer than 17 inches).
+
+Hosted requests use scand's stripped-down CLI setup (no tools, no MCP, no
+settings files, no slash commands, no session saved, `--effort low`, one
+stream-json message holding the image and the prompt), a fixed short system
+prompt and one transcription prompt for all six models (`src/prompt.rs`): copy
+every character as written, keep line breaks, no corrections, `[?]` for an
+unreadable word, `<hw>`…`</hw>` around handwriting, no commentary. Nothing
+else goes with the image: no file name, page id, kind or user detail. The CLI
+offers no temperature setting, and the proxy drops it for OpenAI models, so
+`--effort low` is the most deterministic setting available. The child process
+gets no nested-session variables and has non-essential traffic, telemetry,
+error reporting and auto-update turned off.
+
+Image preparation for the hosted readers (`src/tiles.rs`). The CLI shrinks an
+image to 2000 px on its long side before sending it (measured), and Claude's
+high-resolution limit is 4784 visual tokens of 28 x 28 px; OpenAI's limit
+(30,000 patches of 32 px) never binds below that. So each image is at most
+2000 px on a side and 4784 patches, at most 300 dpi of the page and at most
+3.5 MiB of PNG. A page that does not fit at full width is cut into horizontal
+bands (as few as fit, at most 16): a cut goes in the middle of a blank gap of
+at least 0.06 inch near the even split when there is one (a clean seam),
+otherwise at the row with least ink, with 0.2 inch of overlap on each side (an
+overlapped seam). The band readings are joined top to bottom; at an overlapped
+seam the last 8 lines so far and the first 8 of the next band are matched in
+order (lines at least 85% alike by character distance), and each repeated
+line is kept once. A US letter page at 300 dpi becomes two bands of about
+235 dpi. The run log records each page's preparation.
+
+Storage, under `private/corpus/panel/` (git-ignored, folders `0700`, files
+`0600`):
+
+- `readings/<reader>/<page_id>.txt`: the reading as the reader returned it
+  (band readings stitched).
+- `runs.jsonl`: one line per attempt: page id, reader, model id as reported,
+  image preparation, request count, duration, output characters and words,
+  status (`ok`, `empty`, `refused`, `failed`, `timeout`), error class and, for
+  hosted readers, input, cache and output tokens. No text.
+- `pilot.txt`, `agreement*.txt`, `agreement-pages*.tsv`: the pilot page list
+  and the reports (counts and rates only).
+
+`collect` is resumable: a page and reader with an `ok`, `empty` or `refused`
+record and its reading file is skipped; `failed` and `timeout` are tried again
+only with `--retry-failed`. Hosted readers run with `--workers` requests at
+once per reader (default 4), `--attempts` tries per image (default 2, 10 s
+apart) and `--timeout` seconds per request (default 300); a timed-out CLI's
+whole process group is killed. The OpenAI readers stop taking pages when the
+proxy reports the Codex weekly quota at `--quota-stop` per cent (default 95);
+their remaining pages stay pending. A refusal is recognised from the API stop
+reason or a short reply that opens with a refusal phrase.
+
+`report` measures every page that has at least two usable readings. Tokens are
+the reading after scand's reading cleaner (`scand::reader::sanitise`, which
+also removes Markdown and HTML table markup), with the `<hw>` markers removed,
+split on whitespace, case kept. It gives pairwise agreement (multiset overlap,
+and words matched by scand's in-order word aligner), the word positions of one
+in-order alignment of all readings (centre-star, around the reading that agrees
+most with the others): the share where at least 7 of 9 and at least 5 of 9
+readers agree, and the count with no majority; each reader's agreement with
+the per-word majority; numeric tokens (digits, no letters) separately; and all
+of it by kind, handwriting grade, dpi band, colour mode and capture source.
+Because the alignment is in order, a reader that orders a page's blocks
+differently also loses majority agreement on that page.
+
+Run `cargo test`, `cargo clippy --all-targets -- -D warnings` and
+`cargo fmt --check` inside `tools/panel` to check the crate. The tests use
+made-up text, fake CLI scripts and fake readers only; no test sends a request.
+
 ## Development gate
 
 All five must pass before a change is done:
