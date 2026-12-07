@@ -298,7 +298,7 @@ loses or garbles. These are synthetic, clean renders; real scans may differ.
 | `src/vision.rs` + `src/kernels/vision.metal` | ViT + merger + token embedding on Metal for a batch of pages sharing one grid. |
 | `src/text.rs` + `src/kernels/text.metal` | Text decoder: batched prefill (int8 GEMM, DeltaNet scan, causal flash attention) writing per-page decode slots (KV cache, DeltaNet and conv state), and the batched greedy decode loop. |
 | `src/tokenizer.rs` | Byte-level BPE detokeniser from `tokenizer.json`, and the model card's post-processing (strip, image-tag filter, truncated-repeat clean-up; ported from the card, Apache-2.0). |
-| `src/pipeline.rs` | `Engine::read_pages`: grouping by grid, waves of decode slots, CPU preprocessing overlapped with GPU work, per-page errors, per-phase timings. |
+| `src/pipeline.rs` | `Engine::read_pages`: pages ordered by grid, waves of decode rows that may span grids (vision and prefill in chunks of one grid, one decode per wave), CPU preprocessing overlapped with GPU work, per-page errors, per-phase timings. |
 | `src/score.rs` | Word errors against ground truth (`ref/fixtures/*.txt`) after removing Markdown/HTML layout. |
 | `src/refdump.rs`, `tests/parity.rs`, `tests/text_parity.rs`, `tests/detok.rs` | Reference-dump reader and the parity tests (vision, text, detokeniser). |
 | `src/bin/ovis-read.rs` | Images to text with per-phase timings (min / median / max over runs), a digest of all output tokens per run, the repeat-page determinism check, optional reference and ground-truth comparison, and the profile report when `OVIS_PROFILE` is set. |
@@ -344,7 +344,23 @@ Text kernels (`text.metal`):
   per-step table, so finished rows drop out (compaction) without moving
   state; buffers are allocated once; the next token never leaves the GPU;
   two command buffers are in flight, so a stop is seen one step late and the
-  extra step is discarded.
+  extra step is discarded. The table also carries each row's own cache
+  length and MRoPE position, so rows of different prompt lengths (pages of
+  different grids) decode in one batch; the slot capacity is only a stride.
+- Job (`Engine::read_pages_timed`, `src/pipeline.rs`): pages are queued
+  grid by grid (grids in order of first appearance, input order within a
+  grid) and taken in waves of at most `decode_rows` pages, which may span
+  grids. A wave is encoded in chunks of at most `batch` consecutive pages of
+  one grid (vision encoder, embedding, prefill into each page's own slot;
+  prefill writes only the chunk's slots), then decoded in one loop. One set
+  of slots and decode buffers serves the whole job, sized for `rows =
+  min(decode_rows, pages)` and a capacity of the longest prompt plus the
+  largest token limit plus one; vision and prefill buffers exist for one
+  grid at a time (made when its first chunk starts, dropped when the next
+  grid starts). A failed GPU step fails the pages of the grids it involved
+  that have no result yet, in its wave and still queued (an encoding step:
+  its grid; a decode: every grid with a row in the wave); other grids carry
+  on. An image that does not decode fails alone.
 
 **Batch invariance.** Every kernel computes a row's values with the same
 operations in the same order whatever the other rows are: matrix-vector
@@ -355,7 +371,11 @@ of batch size; the argmax tie-break is fixed.
 So a page's tokens do not depend on batch size, position in the job, or the
 prefill batch. Tested: identical tokens at decode batch 1, 2, 3 and 8
 (`tests/text_parity.rs`); identical texts for repeats of a page at every
-position of a 7-page job with prefill batch 2 and 4 decode rows (`ovis-read`).
+position of a 7-page job with prefill batch 2 and 4 decode rows (`ovis-read`);
+in a job of crops with four different grids at 1024^2 (plus an item that is
+not an image), each page's tokens equal those it gets read alone, with all
+rows in one decode and with prefill chunks of 2 and 3-row waves that span
+grids (`tests/text_parity.rs`, `mixed_grid_job_matches_pages_read_alone`).
 
 ### 3.2 Parity (against mlx-vlm with all parameters widened to f32)
 
@@ -510,6 +530,22 @@ What this shows:
 - Resolution dominates everything else: card -> 2048^2 cuts the engine's
   8-page job from 6.11 to 2.46 s per page (section 2.4 for accuracy).
 
+**Mixed grids.** The 8-page job with every page cropped to its ink and
+scaled to a 16 px glyph (the same 6 synthetic pages plus letter and dense
+again; 6 distinct grids of 0.41 to 0.82 Mpx, e.g. 992x416, 608x1056;
+3670 tokens), cool
+GPU, 1 warm-up + min of 5 runs, `ovis-read`, seconds per page:
+
+| code | vision | prefill | decode (GPU) | decode steps | total s/page |
+|---|---|---|---|---|---|
+| one decode per grid (7a1bf5f) | 0.060 | 0.094 | 1.817 | 2650 | 1.984 |
+| one decode for the job | 0.060 | 0.094 | 0.690 | 765 | **0.855** |
+
+Same tokens (digest `2588ca8fa280f80c` both). Padding the same pages to a
+common grid gave 1.01 s/page: more vision and prefill for the padding. The
+same-grid 8-page job at 2048^2 is unchanged (2.470 vs 2.474 s/page, decode
+0.719 vs 0.717; digest `d85d5881fa7642b4`).
+
 Decode step before/after for the paired products (`bench --profile-text`,
 interleaved runs, min of 5, GPU s per step at context 8083):
 
@@ -563,8 +599,8 @@ this protocol is the whole contract. Version 1.
   the pages in place from it (no copy). The server calls
   `Engine::read_pages_timed` once with all the pages of the request and
   `ReadOptions { max_pixels, decode_rows: min(16, items), ..ReadOptions::default() }`,
-  never per page, so the engine groups pages by grid and fills its decode
-  slots across the whole request.
+  never per page, so the engine fills its decode slots across the whole
+  request, whatever the pages' grids (section 3.1, "Job").
 - **Engine panic.** `serve::serve` catches a panic of the handler call. It
   still writes that request's reply, with every item
   `{"id":..,"error":"engine","detail":"engine panicked"}` and the top-level
@@ -819,7 +855,7 @@ moved, not yet built.
 
 | # | opportunity | status | gain per page | notes |
 |---|---|---|---|---|
-| 1 | Batched greedy decode (all pages of a job in one decode loop, per-row stop) | **built, measured** | decode per page: 1.74-1.81 s alone -> 0.78 s (card) / 0.72 s (2048^2) in an 8-page job (section 3.4) | GPU s per step at context 8083 (shared GPU, min of runs): 5.2 ms at 1 row, 7.2 ms at 4, 10.5 ms at 8, 16.2 ms at 16, i.e. 1.0 ms per row-token at 16 rows vs 5.2 ms alone. Attention over the KV cache grows with rows and context; the weight reads do not. |
+| 1 | Batched greedy decode (all pages of a job in one decode loop, per-row stop, whatever their grids) | **built, measured** | decode per page: 1.74-1.81 s alone -> 0.78 s (card) / 0.72 s (2048^2) in an 8-page job; 8 pages of 6 different grids: 1.82 -> 0.69 s (section 3.4) | GPU s per step at context 8083 (shared GPU, min of runs): 5.2 ms at 1 row, 7.2 ms at 4, 10.5 ms at 8, 16.2 ms at 16, i.e. 1.0 ms per row-token at 16 rows vs 5.2 ms alone. Attention over the KV cache grows with rows and context; the weight reads do not. |
 | 2 | Input resolution | measured (engine and mlx-vlm) | card -> 2048^2: vision 4.03 -> 1.17 s, prefill 1.16 -> 0.54 s per page | Sections 2.4 and 3.4. Accuracy on the 6 synthetic pages was not worse at lower resolution. Reserved for the orchestrator; needs real scans. |
 | 3 | Prefill with int8 dequantised to f16 in the GEMM tile loader; fragment epilogue; layer 23 for the last row only | **built, measured** | prefill 1.16 s per page vs mlx-vlm 1.38 s at card resolution, 0.54 vs 0.67 s at 2048^2 (cool GPU): 16-19% faster. The GEMM layout change alone: -0.43 s / -0.19 s per page; layer 23 last row: -0.063 / -0.021 s | All prefill GEMMs: 0.73 s for 7.8 TFLOP at 10.6 TFLOP/s; full attention 0.22 s, GDN scan 0.145 s (section 3.6). |
 | 4 | Vision encoder | measured (engine and mlx-vlm, cool GPU) | 4.03 s vs mlx-vlm 3.83 s at card resolution (5% slower), 1.17 vs 1.12 s at 2048^2; the GEMM layout change gave -0.26 / -0.13 s per page | Attention 0.287 s/block vs MLX fused attention 0.268 s (0.23 s, the whole gap); GEMMs at 10.9-11.4 TFLOP/s. LayerNorm and RoPE together are 0.025 s per page, so fusing them into the GEMMs gains under 1%. Section 6, item 4. |
@@ -841,7 +877,7 @@ it with f16 operands and f32 accumulation (parity below).
 **Generic-runtime features this use lets the engine drop.**
 - Sampling, temperature, repetition penalties: greedy argmax only.
 - Tokeniser encode and chat templating: the prompt is fixed ids (`src/prompt.rs`); only a detokeniser is needed.
-- Variable image counts and sizes inside one batch: one page per sequence; pages of one prefill batch share a grid, and a request with mixed page shapes is split into one group per grid (`src/pipeline.rs`, `read_pages_timed`).
+- Variable image counts and sizes inside one sequence: one page per sequence; pages of one vision and prefill batch share a grid, so a request with mixed page shapes is encoded in chunks of one grid each and decoded together (`src/pipeline.rs`, `read_pages_timed`).
 - Video and the temporal axis of the ViT: folded into the patch weights.
 - Paged KV cache, prompt cache, speculative decoding, MTP heads (absent in this file anyway), MoE.
 - Streaming output, stop strings: stop on token ids 248044 and 248046 only.
@@ -895,6 +931,9 @@ done
 # mlx-vlm against the engine on a cool GPU (section 3.4): idle 150 s before each line
 $S/venv/bin/python -I ref/ovis_ref.py bench $F/page_letter.jpg --runs 6 --skip-stock --max-pixels 8294400 --out $S/mlx_cool.json
 OVIS_PROFILE=0 ./target/release/ovis-read --raw --runs 5 --warmup 1 --max-pixels 8294400 $F/page_letter.jpg
+# Mixed grids (section 3.4): $C holds the 8 pages cropped to their ink at a 16 px glyph (PNG)
+OVIS_PROFILE=0 ./target/release/ovis-read --raw --runs 5 --warmup 1 $C/page_letter.png $C/page_dense.png $C/page_codes.png \
+  $C/page_small.png $C/page_table.png $C/page_ids.png $C/page_letter.png $C/page_dense.png
 # Metal System Trace (Instruments) of one page
 xcrun xctrace record --template 'Metal System Trace' --output $S/ovis.trace \
   --launch -- ./target/release/ovis-read --raw $F/page_letter.jpg
@@ -960,10 +999,13 @@ kernel change must keep the batch-invariance rules of section 3.1.
    a chunked GDN scan in place of the sequential one (0.145 s; about 0.1 s
    to gain, estimated). Overlapping independent prefill projections was
    measured at 0.004 s and not kept (section 4, item 10).
-6. **Memory.** KV slots are sized for `max_tokens` (default 16384, the
-   card's): 16 rows x (8083 + 16385) positions x 12 KiB = 4.8 GB. Passing a
-   realistic per-page limit (2048 tokens covers 900 words) cuts this to
-   about 2 GB.
+6. **Memory.** KV slots are sized for the job's longest prompt plus
+   `max_tokens` (default 16384, the card's): 16 rows x (8083 + 16385)
+   positions x 12 KiB = 4.8 GB, plus 20 MB of DeltaNet and conv state per
+   row. A job of mixed grids holds up to `decode_rows` rows at once, as a
+   job of one grid does, so the bound is that of a same-grid job at the
+   largest grid. Passing a realistic per-page limit (2048 tokens covers
+   900 words) cuts this to about 2 GB.
 
 Python (`ref/ovis_ref.py`) is debt: the engine no longer needs it to run.
 It remains only to regenerate the reference dumps and the mlx-vlm baseline;

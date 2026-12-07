@@ -1,7 +1,8 @@
 //! OvisOCR2 inference engine: a single-purpose Rust + Metal implementation of
 //! the Qwen3.5-0.8B vision-language architecture with MLX 8-bit weights,
 //! built for one call pattern (whole-page OCR, one fixed prompt, greedy,
-//! batches of same-sized pages).
+//! batches of pages, encoded in groups of one patch grid and decoded together
+//! whatever their grids).
 //!
 //! `unsafe` is confined to [`sys`] (Metal and mmap).
 //!

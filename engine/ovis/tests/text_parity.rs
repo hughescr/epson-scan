@@ -5,14 +5,20 @@
 //! (DeltaNet), 3 (first attention layer) and 23, and the logits of the last
 //! prompt position. Decode is checked token for token against mlx-vlm's
 //! greedy output for batch sizes 1, 2, 3 and 8 (pages repeated to fill).
+//! End to end, a job of pages with different patch grids, decoded together,
+//! gives each page exactly the tokens it gets when read alone.
 //!
 //! Needs the model in the LM Studio store and the dumps from
-//! `ref/ovis_ref.py dump --f32` (ARCHITECTURE.md, "Reproduce").
+//! `ref/ovis_ref.py dump --f32` (ARCHITECTURE.md, "Reproduce"); the
+//! mixed-grid test needs only the model and `ref/fixtures`.
 
-use ovis_engine::Model;
+use std::path::Path;
+
+use ovis_engine::preprocess::{self, Grid};
 use ovis_engine::refdump::{self, RefCase, diff};
 use ovis_engine::sys;
 use ovis_engine::text::{PrefillCapture, RowInit, Slots};
+use ovis_engine::{Engine, Error, Model, ReadOptions};
 
 const CASES_SMALL: [&str; 2] = ["upright_png", "rotated_png"];
 const CASES_PAGES: [&str; 3] = ["page_letter_jpg", "page_dense_jpg", "page_codes_jpg"];
@@ -121,5 +127,77 @@ fn text_pages_prefill_and_decode_batches() {
         let (out, st) = m.text.decode(&m.gpu, &m.weights, &slots, &db, &runs).unwrap();
         println!("batch {batch}: {st:?}");
         check_tokens(&names, &out, &format!("batch {batch}"));
+    }
+}
+
+/// 1024^2: keeps the pages quick.
+const MIXED_MAX_PIXELS: usize = 1_048_576;
+
+/// PNG bytes of the `w` x `h` region at (`x`, `y`) of the synthetic fixture `file`.
+fn crop_png(file: &str, x: u32, y: u32, w: u32, h: u32) -> Vec<u8> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("ref/fixtures").join(file);
+    let img = image::open(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.crop_imm(x, y, w, h).write_to(&mut out, image::ImageFormat::Png).unwrap();
+    out.into_inner()
+}
+
+/// A job whose pages have four different patch grids (two pages share one,
+/// not next to each other) plus an item that is not an image. Read as one
+/// job, each page's tokens are exactly those it gets read alone, the bad
+/// item fails alone, and with every page in one wave the decode takes as
+/// many steps as the longest page alone (one batched decode, not one per grid).
+/// Read again with prefill chunks of 2 and 3 decode rows, the waves span grids.
+#[test]
+fn mixed_grid_job_matches_pages_read_alone() {
+    let eng = Engine::load(&ovis_engine::default_model_dir()).unwrap();
+    let pages: Vec<Vec<u8>> = vec![
+        crop_png("page_codes.jpg", 250, 480, 2050, 1080),
+        crop_png("page_letter.jpg", 0, 0, 2545, 900),
+        crop_png("page_dense.jpg", 230, 350, 1420, 2350),
+        b"not an image".to_vec(),
+        crop_png("page_table.jpg", 250, 520, 2050, 1080),
+        crop_png("page_letter.jpg", 200, 1150, 2200, 1400),
+    ];
+    let grid = |b: &[u8]| preprocess::header_dims(b).and_then(|(h, w)| Grid::checked(h, w, preprocess::MIN_PIXELS, MIXED_MAX_PIXELS)).ok();
+    let grids: Vec<Option<Grid>> = pages.iter().map(|b| grid(b)).collect();
+    let mut distinct: Vec<Grid> = grids.iter().flatten().copied().collect();
+    distinct.sort_by_key(|g| (g.height, g.width));
+    distinct.dedup();
+    println!("grids {grids:?}");
+    assert_eq!(distinct.len(), 4, "four distinct grids");
+    assert_eq!(grids[0], grids[4], "two pages share a grid");
+    let base = ReadOptions { max_pixels: MIXED_MAX_PIXELS, max_tokens: 1024, ..ReadOptions::default() };
+    let mut alone: Vec<Option<(Vec<i32>, usize)>> = Vec::new();
+    for (i, b) in pages.iter().enumerate() {
+        let (mut r, tm) = eng.read_pages_timed(&[b.as_slice()], &ReadOptions { decode_rows: 1, ..base.clone() });
+        match r.remove(0) {
+            Ok(p) => {
+                println!("page {i} alone: {} tokens, stopped {}, {} decode steps", p.tokens.len(), p.stopped, tm.decode_steps);
+                alone.push(Some((p.tokens, tm.decode_steps)));
+            }
+            Err(e) => {
+                assert!(grids[i].is_none() && matches!(e, Error::Image(_)), "page {i} alone: {e}");
+                alone.push(None);
+            }
+        }
+    }
+    let refs: Vec<&[u8]> = pages.iter().map(Vec::as_slice).collect();
+    let one_wave = ReadOptions { decode_rows: 16, ..base.clone() };
+    let spanning = ReadOptions { batch: 2, decode_rows: 3, ..base.clone() };
+    for (label, opts) in [("one wave", one_wave), ("chunks of 2, 3 rows", spanning)] {
+        let (res, tm) = eng.read_pages_timed(&refs, &opts);
+        println!("{label}: {} decode steps, {} output tokens", tm.decode_steps, tm.out_tokens);
+        for (i, (r, a)) in res.iter().zip(&alone).enumerate() {
+            match (r, a) {
+                (Ok(p), Some((want, _))) => assert_eq!(&p.tokens, want, "{label}: page {i} tokens differ from the page read alone"),
+                (Err(Error::Image(_)), None) => {}
+                (r, _) => panic!("{label}: page {i}: unexpected {:?}", r.as_ref().map(|p| p.tokens.len())),
+            }
+        }
+        if opts.decode_rows >= pages.len() {
+            let longest = alone.iter().flatten().map(|a| a.1).max().unwrap();
+            assert_eq!(tm.decode_steps, longest, "{label}: one decode of all rows");
+        }
     }
 }

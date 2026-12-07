@@ -2,8 +2,9 @@
 //! Pillow's 8-bit bicubic resample, rescale/normalise, 16x16 patches in 2x2
 //! merge-block order) plus the per-grid tables the vision encoder needs.
 //!
-//! All pages in a job share one size, so `Grid`, the interpolated position
-//! embedding and the rotary table are computed once per job.
+//! Pages of one patch grid share `Grid`, the interpolated position embedding
+//! and the rotary table, so these are computed per grid (once for each
+//! vision batch size of that grid in a job), not per page.
 
 /// Patch side in pixels.
 pub const PATCH: usize = 16;
