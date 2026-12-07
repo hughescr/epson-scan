@@ -8,7 +8,9 @@ use std::time::Instant;
 use lopdf::{Document, LoadOptions, Object, ObjectId};
 
 use crate::interp::Interpreter;
-use crate::model::{BornFeatures, PageClass, PageFacts, classify_page, dpi_band, family, page_size_name, phone_like};
+use crate::model::{
+    BornFeatures, PageClass, PageFacts, classify_page, dpi_band, dpi_unreliable, family, page_size_name, phone_like, producer_os,
+};
 use crate::textstats::TextStats;
 
 /// Pages analysed per file; longer documents are sampled evenly (first and last included).
@@ -47,6 +49,8 @@ pub struct DocReport {
     pub creator: String,
     pub producer: String,
     pub family: &'static str,
+    /// `ios`, `macos` or empty: the operating system named in the creator or producer string.
+    pub producer_os: &'static str,
     pub encrypted: bool,
     /// Keyword groups found on page 1 (bit per group of `KEYWORD_GROUPS`).
     pub kw_mask: u16,
@@ -158,6 +162,7 @@ fn analyze_inner(bytes: &[u8], deadline: Instant) -> Result<DocReport, AnalyzeEr
     let doc = load(bytes)?;
     let (creator, producer) = info_strings(&doc);
     let fam = family(&creator, &producer);
+    let os = producer_os(&creator, &producer);
     let page_map: BTreeMap<u32, ObjectId> = doc.get_pages();
     if page_map.is_empty() {
         return Err(AnalyzeError::NoPages);
@@ -186,6 +191,7 @@ fn analyze_inner(bytes: &[u8], deadline: Instant) -> Result<DocReport, AnalyzeEr
         creator,
         producer,
         family: fam,
+        producer_os: os,
         encrypted: doc.was_encrypted() || doc.is_encrypted(),
         kw_mask,
     })
@@ -225,6 +231,12 @@ pub struct ScanSummary {
     /// `yes`, `no` or `partial`, over the scan pages.
     pub text_layer: &'static str,
     pub phone_like: &'static str,
+    /// Pixel size of the main image on the first scan page that has one (0 when none).
+    pub pixels_w: u32,
+    pub pixels_h: u32,
+    /// At least half of the scan pages with an image place it at one pixel per point of the page
+    /// (a 72 dpi reading that says nothing about the capture resolution).
+    pub dpi_unreliable: bool,
 }
 
 fn median(v: &mut [f64]) -> f64 {
@@ -300,16 +312,23 @@ impl DocReport {
             "partial"
         };
         let page_size = page_size_name(first.w_pt, first.h_pt);
+        let with_image: Vec<(&PageRec, &crate::model::ImageFact)> =
+            scan_pages.iter().filter_map(|p| p.main_image.as_ref().map(|i| (*p, i))).collect();
+        let (pixels_w, pixels_h) = with_image.first().map_or((0, 0), |(_, i)| (i.px_w, i.px_h));
+        let one_to_one = with_image.iter().filter(|(p, i)| dpi_unreliable(i.px_w, i.px_h, p.w_pt, p.h_pt)).count();
         Some(ScanSummary {
             page_w_pt: first.w_pt,
             page_h_pt: first.h_pt,
             page_size,
             dpi_median: dpi,
-            phone_like: phone_like(self.family, page_size, &band),
+            phone_like: phone_like(self.family, page_size, &band, self.producer_os),
             dpi_band: band,
             colour,
             compression,
             text_layer,
+            pixels_w,
+            pixels_h,
+            dpi_unreliable: !with_image.is_empty() && one_to_one * 2 >= with_image.len(),
         })
     }
 

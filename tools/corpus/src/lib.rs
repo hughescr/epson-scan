@@ -11,6 +11,7 @@ pub mod images;
 pub mod interp;
 pub mod matrix;
 pub mod model;
+pub mod names;
 pub mod report;
 pub mod run;
 pub mod textstats;

@@ -243,14 +243,41 @@ pub fn family_is_scanner_brand(f: &str) -> bool {
     matches!(f, "Epson" | "ScanSnap" | "RICOH" | "Canon" | "HP" | "Xerox" | "Brother" | "Kodak" | "Konica" | "Sharp")
 }
 
-/// `yes` for a capture app, `likely` when the page is not a standard size and
-/// the resolution is odd, `maybe` for one of those two clues, otherwise `no`.
-pub fn phone_like(family: &str, page_size: &str, dpi_band: &str) -> &'static str {
+/// The operating system named in a producer or creator string such as
+/// `iOS Version 15.0.2 (Build 19A404) Quartz PDFContext`, `Mac OS X 10.8.3 Quartz PDFContext`
+/// or "macOS Version 13.1": `ios` (also iPadOS and "iPhone OS"), `macos`, or empty.
+pub fn producer_os(creator: &str, producer: &str) -> &'static str {
+    let hay = format!("{creator} {producer}").to_lowercase();
+    let w: Vec<&str> = hay.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).collect();
+    if w.iter().any(|t| matches!(*t, "ios" | "ipados")) || w.windows(2).any(|p| p == ["iphone", "os"]) {
+        return "ios";
+    }
+    if w.contains(&"macos") || w.windows(2).any(|p| p == ["mac", "os"] || p == ["os", "x"]) {
+        return "macos";
+    }
+    ""
+}
+
+/// True when the page is about as many points as the image has pixels (within 1%, at least 1 point
+/// on each side): the image is placed at one pixel per point, so the computed dpi (72) says nothing
+/// about the capture resolution.
+pub fn dpi_unreliable(px_w: u32, px_h: u32, w_pt: f64, h_pt: f64) -> bool {
+    let near = |px: u32, pt: f64| pt > 0.0 && (f64::from(px) - pt).abs() <= (0.01 * pt).max(1.0);
+    near(px_w, w_pt) && near(px_h, h_pt)
+}
+
+/// `yes` for a capture app, `no` for a scanner or copier brand, `likely` for a scan made on iOS
+/// (the camera and Files scanners write `iOS Version ... Quartz PDFContext`) or when the page is
+/// not a standard size and the resolution is odd, `maybe` for one of those two clues, otherwise `no`.
+pub fn phone_like(family: &str, page_size: &str, dpi_band: &str, producer_os: &str) -> &'static str {
     if family_is_phone_capture(family) {
         return "yes";
     }
     if family_is_scanner_brand(family) {
         return "no";
+    }
+    if producer_os == "ios" {
+        return "likely";
     }
     let odd_size = !is_standard_page(page_size);
     let odd_dpi = dpi_band == "odd";
@@ -273,6 +300,9 @@ pub struct BornFeatures {
     /// Bit `i` is [`KEYWORD_GROUPS`]`[i]` found on page 1.
     pub kw_mask: u16,
     pub family: &'static str,
+    /// How many paperwork-type hints (receipt, invoice, statement, tax, bill, letter,
+    /// contract) the file or folder names carry; set by the caller, 0 until then.
+    pub name_types: u32,
 }
 
 impl BornFeatures {
@@ -293,6 +323,7 @@ impl BornFeatures {
             tabular_lines: st.tabular_lines,
             kw_mask,
             family,
+            name_types: 0,
         }
     }
 
@@ -343,6 +374,7 @@ pub fn likely_paperwork(b: &BornFeatures) -> u32 {
         c if c > 5500.0 => -10,
         _ => 0,
     };
+    s += (b.name_types as i32 * 8).min(16);
     if family_is_non_paperwork(b.family) {
         s -= 15;
     }
@@ -419,10 +451,38 @@ mod tests {
         assert_eq!(family("", "Typst 0.12"), "Typst");
         assert_eq!(family("", "RICOH MP C3004"), "RICOH");
         assert_eq!(family("", ""), "none");
-        assert_eq!(phone_like("Scannable/Evernote", "Letter", "300"), "yes");
-        assert_eq!(phone_like("Epson", "other", "odd"), "no");
-        assert_eq!(phone_like("none", "other", "odd"), "likely");
-        assert_eq!(phone_like("none", "Letter", "300"), "no");
+        assert_eq!(phone_like("Scannable/Evernote", "Letter", "300", ""), "yes");
+        assert_eq!(phone_like("Epson", "other", "odd", ""), "no");
+        assert_eq!(phone_like("none", "other", "odd", ""), "likely");
+        assert_eq!(phone_like("none", "Letter", "300", ""), "no");
+        assert_eq!(phone_like("Quartz PDFContext", "Letter", "300", "macos"), "no");
+        assert_eq!(phone_like("Quartz PDFContext", "Letter", "300", "ios"), "likely");
+        assert_eq!(phone_like("Quartz PDFContext", "Letter", "72", "ios"), "likely");
+        assert_eq!(phone_like("Epson", "Letter", "300", "ios"), "no");
+        assert_eq!(phone_like("Scannable/Evernote", "Letter", "300", "ios"), "yes");
+    }
+
+    #[test]
+    fn producer_os_parsing() {
+        assert_eq!(producer_os("", "iOS Version 15.0.2 (Build 19A404) Quartz PDFContext"), "ios");
+        assert_eq!(producer_os("", "iPadOS Version 16.1 (Build 20B82) Quartz PDFContext"), "ios");
+        assert_eq!(producer_os("", "iPhone OS 4.3.5 Quartz PDFContext"), "ios");
+        assert_eq!(producer_os("", "Mac OS X 10.8.3 Quartz PDFContext"), "macos");
+        assert_eq!(producer_os("", "macOS Version 13.1 (Build 22C65) Quartz PDFContext"), "macos");
+        assert_eq!(producer_os("Pages", "Version 13.1 (Build 22C65) macOS"), "macos");
+        assert_eq!(producer_os("", "Quartz PDFContext"), "");
+        assert_eq!(producer_os("Microsoft Word", "Adobe PDF Library 15.0 radios"), "");
+        assert_eq!(producer_os("", ""), "");
+    }
+
+    #[test]
+    fn dpi_is_unreliable_at_one_pixel_per_point() {
+        assert!(dpi_unreliable(612, 792, 612.0, 792.0));
+        assert!(dpi_unreliable(614, 790, 612.0, 792.0));
+        assert!(dpi_unreliable(3024, 4032, 3024.0, 4032.0));
+        assert!(!dpi_unreliable(2550, 3300, 612.0, 792.0));
+        assert!(!dpi_unreliable(612, 3300, 612.0, 792.0));
+        assert!(!dpi_unreliable(612, 792, 0.0, 0.0));
     }
 
     #[test]
@@ -436,6 +496,7 @@ mod tests {
             tabular_lines: 20,
             kw_mask: 0b0001_0011,
             family: "Quartz PDFContext",
+            name_types: 0,
         };
         let book = BornFeatures {
             pages: 300,
@@ -446,8 +507,18 @@ mod tests {
             tabular_lines: 0,
             kw_mask: 0,
             family: "LaTeX",
+            name_types: 0,
         };
         assert!(likely_paperwork(&statement) >= 80);
         assert!(likely_paperwork(&book) <= 10);
+    }
+
+    #[test]
+    fn paperwork_name_hints_add_8_each_up_to_16() {
+        let base = BornFeatures { pages: 20, page_size: "other", chars_per_page: 3000.0, ..BornFeatures::default() };
+        let score = |n: u32| likely_paperwork(&BornFeatures { name_types: n, ..base.clone() });
+        assert_eq!(score(1), score(0) + 8);
+        assert_eq!(score(2), score(0) + 16);
+        assert_eq!(score(5), score(2));
     }
 }

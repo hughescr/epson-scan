@@ -187,6 +187,99 @@ fn a_cloud_placeholder_is_never_opened() {
     assert!(matches!(out, Outcome::Skipped { reason: "not_downloaded", .. }));
 }
 
+/// The values of one named column of a tab-separated list, one per row.
+fn column(tsv: &str, name: &str) -> Vec<String> {
+    let mut lines = tsv.lines();
+    let at = lines.next().unwrap().split('\t').position(|h| h == name).unwrap_or_else(|| panic!("no column {name}"));
+    lines.map(|l| l.split('\t').nth(at).unwrap_or_default().to_string()).collect()
+}
+
+/// Survey a home folder holding `Documents/<name>` for each given file; returns the output folder.
+fn survey(tag: &str, files: &[(&str, Vec<u8>)]) -> (PathBuf, String) {
+    let home = scratch(&format!("{tag}-home"));
+    let out = scratch(&format!("{tag}-out"));
+    for (name, bytes) in files {
+        let p = home.join("Documents").join(name);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, bytes).unwrap();
+    }
+    let roots = Roots { home: home.clone(), exclude: vec![] };
+    let mut paths = Vec::new();
+    walk_pdfs(&home.join("Documents"), &roots, &mut paths);
+    paths.sort();
+    let found: Vec<_> = paths.iter().filter_map(|p| stat_file(p, false)).collect();
+    let results = run_all(found, Limits { threads: 2, ..Limits::default() }, &|_, _| {});
+    let summary = write_all(&results, &roots, &[], &out).unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+    (out, summary)
+}
+
+#[test]
+fn files_with_any_scan_page_are_in_scans_tsv_with_their_scan_page_count() {
+    let scan = || Spec::new(DRAW_FULL_PAGE).with_image(Img::letter_300_bilevel());
+    let text = || Spec::new(VECTOR_TEXT);
+    // 1 scan page of 10: file class born_digital; 2 of 3: mixed; 9 of 10: a scan with one text page
+    let mostly_text = build(&[scan(), text(), text(), text(), text(), text(), text(), text(), text(), text()], None, None);
+    let half = build(&[scan(), scan(), text()], None, None);
+    let mostly_scan = build(&[scan(), scan(), scan(), scan(), scan(), scan(), scan(), scan(), scan(), text()], None, None);
+    let all_text = build(&[text()], None, None);
+    let (out, summary) =
+        survey("mixedscan", &[("a.pdf", mostly_text), ("b.pdf", half), ("c.pdf", mostly_scan), ("d.pdf", all_text.clone())]);
+    let read = |n: &str| std::fs::read_to_string(out.join(n)).unwrap();
+    let scans = read("scans.tsv");
+    assert_eq!(column(&scans, "class"), ["born_digital", "mixed", "scan_image_only"]);
+    assert_eq!(column(&scans, "scan_pages"), ["1", "2", "9"]);
+    assert_eq!(column(&scans, "pages"), ["10", "3", "10"]);
+    assert_eq!(column(&scans, "name_hint_count"), ["0", "0", "0"]);
+    let born = read("born_digital.tsv");
+    assert_eq!(column(&born, "class").len(), 3, "the three files with text pages, not the scan-class one");
+    assert!(!column(&read("skipped.tsv"), "reason").iter().any(|r| r == "class_mixed"));
+    assert!(summary.contains("with a non-scan file class: born_digital=1, mixed=1"));
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn dpi_is_flagged_unreliable_for_images_placed_at_one_pixel_per_point() {
+    let one_to_one = Img { w: 612, h: 792, bpc: 8, cs: "DeviceRGB", filter: "DCTDecode" };
+    let rep = run(&build(&[Spec::new(DRAW_FULL_PAGE).with_image(one_to_one)], None, None)).unwrap();
+    let ss = rep.scan_summary().unwrap();
+    assert!(ss.dpi_unreliable);
+    assert_eq!((ss.pixels_w, ss.pixels_h), (612, 792));
+    assert_eq!((ss.dpi_median.round() as u32, ss.dpi_band.as_str()), (72, "72"), "the computed dpi is kept");
+    let real = run(&build(&[Spec::new(DRAW_FULL_PAGE).with_image(Img::letter_300_bilevel())], None, None)).unwrap();
+    let ss = real.scan_summary().unwrap();
+    assert!(!ss.dpi_unreliable);
+    assert_eq!((ss.pixels_w, ss.pixels_h), (2550, 3300));
+}
+
+#[test]
+fn ios_producer_makes_a_scan_likely_phone_capture() {
+    let page = || Spec::new(DRAW_FULL_PAGE).with_image(Img { w: 2550, h: 3300, bpc: 8, cs: "DeviceRGB", filter: "DCTDecode" });
+    let ios = run(&build(&[page()], None, Some("iOS Version 15.0.2 (Build 19A404) Quartz PDFContext"))).unwrap();
+    assert_eq!(ios.producer_os, "ios");
+    assert_eq!(ios.family, "Quartz PDFContext");
+    // a standard page size at 300 dpi would otherwise be "no"
+    assert_eq!(ios.scan_summary().unwrap().phone_like, "likely");
+    let mac = run(&build(&[page()], None, Some("Mac OS X 10.8.3 Quartz PDFContext"))).unwrap();
+    assert_eq!(mac.producer_os, "macos");
+    assert_eq!(mac.scan_summary().unwrap().phone_like, "no");
+    let plain = run(&build(&[page()], None, Some("Quartz PDFContext"))).unwrap();
+    assert_eq!(plain.producer_os, "");
+}
+
+#[test]
+fn paperwork_names_raise_the_born_digital_score_but_not_the_class() {
+    let plain = build(&[Spec::new(VECTOR_TEXT)], None, None);
+    let (out, _) = survey("namescore", &[("notes.pdf", plain.clone()), ("tax/Electric bill invoice.pdf", plain)]);
+    let born = std::fs::read_to_string(out.join("born_digital.tsv")).unwrap();
+    // sorted by score, highest first: three hints (tax folder, bill, invoice) add 8 each, capped at 16
+    let scores: Vec<u32> = column(&born, "likely_paperwork").iter().map(|s| s.parse().unwrap()).collect();
+    assert_eq!(scores.len(), 2);
+    assert_eq!(scores[0] - scores[1], 16);
+    assert_eq!(column(&born, "class"), ["born_digital", "born_digital"]);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
 fn scratch(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("corpus-test-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
@@ -208,12 +301,18 @@ fn end_to_end_lists_contain_no_document_text() {
     std::fs::write(docs.join("broken.pdf"), b"%PDF-1.4 junk").unwrap();
     std::fs::write(docs.join("locked.pdf"), encrypted()).unwrap();
 
+    // a placeholder: flagged as not on disk, so it must never be opened
+    std::fs::write(docs.join("fax receipt (cloud).pdf"), &scan).unwrap();
+
     let roots = Roots { home: home.clone(), exclude: vec![] };
     let mut paths = Vec::new();
     walk_pdfs(&docs, &roots, &mut paths);
     paths.sort();
-    let files: Vec<_> = paths.iter().filter_map(|p| stat_file(p, false)).collect();
-    assert_eq!(files.len(), 5);
+    let mut files: Vec<_> = paths.iter().filter_map(|p| stat_file(p, false)).collect();
+    assert_eq!(files.len(), 6);
+    for f in &mut files {
+        f.not_downloaded = f.path.to_string_lossy().contains("(cloud)");
+    }
     let results = run_all(files, Limits { threads: 2, ..Limits::default() }, &|_, _| {});
     let summary = write_all(&results, &roots, &[], &out).unwrap();
 
@@ -222,15 +321,28 @@ fn end_to_end_lists_contain_no_document_text() {
     let born_tsv = read("born_digital.tsv");
     let skipped = read("skipped.tsv");
     let dups = read("duplicates.tsv");
+    let nd = read("not_downloaded.tsv");
     assert_eq!(scans.lines().count(), 3, "header and two scans");
     assert!(scans.lines().next().unwrap().starts_with("keep\tpath\t"));
     assert!(scans.lines().skip(1).all(|l| l.starts_with('\t') && l.contains("scan_image_only") && l.contains("\td0001\t")));
+    assert_eq!(column(&scans, "name_scan"), ["1", "1"], "both scan files have scan in the name");
+    assert_eq!(column(&scans, "name_hint_count"), ["1", "1"]);
+    assert_eq!(column(&scans, "producer_os"), ["", ""]);
+    assert_eq!(column(&scans, "pixels_w"), ["2550", "2550"]);
+    assert_eq!(column(&scans, "dpi_unreliable"), ["no", "no"]);
     assert_eq!(born_tsv.lines().count(), 2);
     assert!(born_tsv.contains("born_digital"));
-    assert_eq!(skipped.lines().count(), 3, "header, broken, locked");
-    assert!(skipped.contains("encrypted"));
+    assert_eq!(column(&born_tsv, "name_scan"), ["0"]);
+    assert_eq!(skipped.lines().count(), 3, "header, broken, locked; the placeholder is in not_downloaded.tsv only");
+    assert!(skipped.contains("encrypted") && !skipped.contains("not_downloaded"));
+    assert_eq!(column(&skipped, "name_scan"), ["0", "0"]);
+    assert_eq!(nd.lines().count(), 2, "header and the placeholder");
+    assert_eq!(column(&nd, "name_fax"), ["1"]);
+    assert_eq!(column(&nd, "name_receipt"), ["1"]);
+    assert_eq!(column(&nd, "scan_hint"), ["70"], "fax 40 + receipt 30 + size term 0 for a tiny file");
     assert_eq!(dups.lines().count(), 3, "header and both copies");
     assert!(summary.contains("DUPLICATES: 1 groups, 1 extra files"));
+    assert!(summary.contains("NOT DOWNLOADED (not_downloaded.tsv, not in skipped.tsv): 1 files"));
     // nothing from inside the documents is stored
     for n in ["scans.tsv", "born_digital.tsv", "pages.jsonl", "summary.txt"] {
         let t = read(n);

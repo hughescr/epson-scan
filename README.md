@@ -1067,9 +1067,17 @@ excluded folders, `target/`, `node_modules/`, `.app` bundles, `~/Library` apart
 from `CloudStorage`, and the Trash), skips cloud placeholders without opening
 them (`SF_DATALESS`, so nothing is downloaded), and analyses up to 6 files at
 once, at most 200 pages per file, with a per-file time limit. It writes
-`scans.tsv`, `born_digital.tsv`, `images.tsv` (Spotlight metadata only),
-`skipped.tsv`, `duplicates.tsv`, `pages.jsonl`, `summary.txt` and a `README.txt`
-that explains every column and how to mark rows to keep. Run `cargo test`,
+`scans.tsv` (every file with at least one scan page, with its scan page count),
+`born_digital.tsv`, `images.tsv` (Spotlight metadata only), `not_downloaded.tsv`
+(the cloud placeholders, ranked by a weak `scan_hint` from their names and
+size), `skipped.tsv`, `duplicates.tsv`, `pages.jsonl`, `summary.txt` and a
+`README.txt` that explains every column and how to mark rows to keep. Every
+list carries ten `name_*` yes/no columns from whole words in the file and
+folder names (scan, signed, receipt, fax, invoice, statement, tax, bill,
+letter, contract); they feed `likely_paperwork` and `scan_hint` but never change
+a structural class. Scan rows also carry `producer_os` (`ios` or `macos`, from
+the producer string; `ios` makes a scan a likely phone capture), `pixels_w`,
+`pixels_h` and `dpi_unreliable` (images placed at one pixel per point). Run `cargo test`,
 `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` inside
 `tools/corpus` to check the crate.
 

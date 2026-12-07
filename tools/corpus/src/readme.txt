@@ -22,20 +22,35 @@ duplicates.tsv lists every copy of every group together.
 
 FILES
 -----
-scans.tsv         PDFs whose pages are essentially scanned images. Class is
-                  scan_image_only (no text at all), scan_with_text_layer (an
-                  earlier OCR layer exists; it was not read) or mixed (some scan
-                  pages, some other). Sorted by folder, then name.
-born_digital.tsv  PDFs made by software (text drawn with fonts). Sorted by
-                  likely_paperwork, highest first.
+scans.tsv         Every PDF with at least one scanned page, so a long document
+                  with a scanned body is not lost. Class is scan_image_only (no
+                  text at all), scan_with_text_layer (an earlier OCR layer
+                  exists; it was not read), mixed (some scan pages, some other)
+                  or, for a file with only a few scan pages, born_digital or
+                  another class: scan_pages says how many of the checked pages
+                  are scans, and the scan columns describe those pages only.
+                  Sorted by folder, then name.
+born_digital.tsv  PDFs made by software (text drawn with fonts), and mixed PDFs
+                  with some such pages. A file with scan pages and text pages
+                  can be in both lists. Sorted by likely_paperwork, highest
+                  first.
 images.tsv        Standalone image files (TIFF/JPEG/PNG/HEIC) whose metadata names
                   a scanner. Metadata only; the images were not opened.
+not_downloaded.tsv  Cloud placeholders (the file is not on this Mac). They were
+                  never opened and are not in skipped.tsv. Only the size, date
+                  and name hints are known, so scan_hint is a guess: scan and
+                  fax names +40 each, signed and receipt names +30 each, other
+                  paperwork names (invoice, statement, tax, bill, letter,
+                  contract) +15 each up to +30, and a size term of 0 to 10
+                  (under 100 KiB 0, under 1 MiB 4, under 5 MiB 7, else 10). The
+                  size term is weak: the page count is unknown and a book or a
+                  slide deck is as large as a scan. Sorted by scan_hint, highest
+                  first. Put `y` in keep for the ones worth downloading.
 skipped.tsv       Files that could not be classified, with the reason:
-                  not_downloaded (cloud placeholder, never opened; size is from
-                  the file system), encrypted, unreadable, no_pages, not_a_pdf,
-                  too_large (hashed, not analysed), timeout, io_error, or
-                  class_empty / class_unknown / class_mixed (read fine but
-                  nothing usable for either list).
+                  encrypted, unreadable, no_pages, not_a_pdf, too_large (hashed,
+                  not analysed), timeout, io_error, or class_empty /
+                  class_unknown / class_mixed (read fine, no scan page and no
+                  usable text page).
 duplicates.tsv    Groups of byte-identical files.
 pages.jsonl       One line per analysed PDF with per-page detail (class, page
                   size, image pixels and dpi, colour, compression, whether an
@@ -65,21 +80,58 @@ in_git_repo           yes when a folder above the file holds a .git folder: a
                       development checkout, where PDFs are usually test fixtures,
                       generated output or downloaded references rather than your
                       own paperwork. Sort on it to set those aside.
+name_scan name_signed name_receipt name_fax name_invoice name_statement name_tax
+name_bill name_letter name_contract
+                      In every list. 1 when the file name or the name of a folder
+                      above it (below your home folder) holds a word of that group,
+                      else 0. Whole
+                      words only: words split at anything that is not a letter or
+                      digit, at a lower-case to capital step (ScanSnap is scan +
+                      snap), and between letters and digits (W2_2019 is w + 2 +
+                      2019), so "scan" does not match Scandinavia or rescan.
+                        scan: scan, scans, scanned, scanner(s)
+                        signed: signed, executed, countersigned, notarized, notarised
+                        receipt: receipt(s), rcpt(s)
+                        fax: fax, faxes, faxed
+                        invoice: invoice(s), inv (INV-1234)
+                        statement: statement(s), stmt(s)
+                        tax: tax, taxes, noa, 1099, 1040, 1098, w2 or w-2, k1 or k-1,
+                             t4, t5 (a bare number right after img, dsc, image, pic,
+                             photo, page or no does not count)
+                        bill: bill(s)
+                        letter: letter(s), notice(s)
+                        contract: contract(s), agreement(s), lease(s)
+                      The hints are a sorting aid; a name never changes the class.
+                      A person called Bill or Noa, or a folder called Scans, will
+                      trigger them.
 
 Scan columns:
 dpi_median            Median over scan pages of image pixels per inch of the page
                       (pixels divided by the size the image is drawn at).
 dpi_band              Nearest of 72, 96, 100, 150, 200, 240, 300, 400, 600, 1200
                       within 6%, otherwise odd. Phone captures are usually odd.
+dpi_unreliable        yes when at least half of the scan pages place their image
+                      at one pixel per point of the page (pixel size equals page
+                      size in points, within 1%). The computed dpi is then 72
+                      whatever the capture resolution was, so dpi_band says
+                      nothing; look at pixels_w and pixels_h instead.
+pixels_w, pixels_h    Pixel size of the main image on the first scan page that has
+                      one.
 colour                bilevel (1-bit), gray, colour, palette, unknown or mixed.
 compression           Image codec: DCT (JPEG), CCITT, JBIG2, JPX, Flate, LZW,
                       RunLength, raw.
 text_layer            yes, no or partial: whether scan pages carry invisible text
                       (render mode 3) or text hidden under the image.
+producer_os           ios or macos when the Creator or Producer names the system
+                      (iOS Version ... Quartz PDFContext, Mac OS X ... Quartz
+                      PDFContext, macOS Version ...), otherwise empty. iPadOS and
+                      "iPhone OS" count as ios.
 phone_like            yes (a capture app such as Scannable, Box Capture,
-                      Adobe Scan), likely (non-standard page size and odd dpi),
-                      maybe (one of the two), no (standard size and dpi, or a
-                      scanner or copier brand in the producer).
+                      Adobe Scan), likely (producer_os ios, or non-standard page
+                      size and odd dpi), maybe (one of the size and dpi clues),
+                      no (standard size and dpi, or a scanner or copier brand in
+                      the producer). A scanner or copier brand beats ios.
+name_hint_count       How many of the ten name_* columns are 1.
 type3_pages           Pages using Type 3 fonts, which some "OCR to editable"
                       products emit; those can be scans in disguise.
 truncated             yes if analysis stopped on a time limit.
@@ -96,6 +148,9 @@ likely_paperwork      0 to 100 guess that it is paperwork (statement, bill,
                         currency symbols: 1-2 +5, 3 or more +10
                         table-like lines: 1-2 +5, 3 or more +10
                         characters per page: 100-4500 +5, under 100 -10, over 5500 -10
+                        paperwork-type name hints (name_receipt, name_invoice,
+                               name_statement, name_tax, name_bill, name_letter,
+                               name_contract): +8 each, at most +16
                         producer LaTeX, Typst, PowerPoint or InDesign: -15
                       then clamp to 0-100. It is a sorting aid, not a verdict.
 chars_per_page        Average non-space characters per text page.
