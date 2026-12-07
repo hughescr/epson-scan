@@ -1,5 +1,5 @@
 //! What triage keeps of one page: Vision's lines with their word boxes, and a few measurements of
-//! the rendered pixels (dark share, a coarse ink grid, horizontal rules). Page features
+//! the rendered pixels (dark share, a coarse ink grid, horizontal rules, handwriting evidence). Page features
 //! ([`crate::features`]) are computed from this record, so they can be tuned without reading the
 //! page again. The records live only in the private triage cache.
 
@@ -72,6 +72,10 @@ pub struct PageScan {
     pub grid: InkGrid,
     /// Horizontal rules: row, first and last column, in pixels.
     pub rules: Vec<[u16; 3]>,
+    /// Handwriting evidence from the page's pixels ([`crate::handwriting`]); added to a cache by a
+    /// pass that does not run Vision again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hw: Option<crate::handwriting::HwEvidence>,
 }
 
 impl PageScan {
@@ -92,25 +96,31 @@ impl PageScan {
 /// Cells per page width of the ink grid.
 pub const GRID_COLS: u32 = 40;
 
-/// The dark threshold: well under the paper's own brightness, so a gray phone capture or a tinted
-/// statement is not all ink.
-fn dark_threshold(luma: &[u8]) -> u8 {
+/// The paper's brightness: the 80th percentile of the luminance.
+pub fn paper_level(luma: &[u8]) -> u8 {
     let mut hist = [0u64; 256];
     for &v in luma {
         hist[v as usize] += 1;
     }
-    // 80th percentile brightness: the paper.
     let target = luma.len() as u64 * 8 / 10;
     let mut acc = 0;
-    let mut paper = 255u32;
     for (i, &c) in hist.iter().enumerate() {
         acc += c;
         if acc >= target {
-            paper = i as u32;
-            break;
+            return i as u8;
         }
     }
-    ((paper * 55 / 100).clamp(40, 140)) as u8
+    255
+}
+
+/// The dark threshold for a given paper brightness: well under it, so a gray phone capture or a
+/// tinted statement is not all ink.
+pub fn dark_from_paper(paper: u8) -> u8 {
+    ((u32::from(paper) * 55 / 100).clamp(40, 140)) as u8
+}
+
+fn dark_threshold(luma: &[u8]) -> u8 {
+    dark_from_paper(paper_level(luma))
 }
 
 /// Dark share, ink grid and horizontal rules of a rendered page.

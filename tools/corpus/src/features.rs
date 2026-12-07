@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::handwriting::{HwScore, ScoreCtx, is_label, score};
 use crate::ocr::PageScan;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -52,6 +53,12 @@ pub struct PageFeat {
     /// Table-of-contents lines (dot leaders ending in a page number).
     pub toc_lines: u32,
     pub contents_heading: bool,
+    /// Lines that name a field (end with a colon or hold a run of underscores).
+    pub labels: u32,
+    /// Share of the page area in photo or dense graphic blocks (0 without handwriting evidence).
+    pub graphic_share: f64,
+    /// Handwriting scores and grade ([`crate::handwriting`]).
+    pub hw: HwScore,
 }
 
 /// Strong signature phrases: anywhere on the page.
@@ -244,6 +251,9 @@ pub fn page(p: &PageScan) -> PageFeat {
         if l.t.contains("___") {
             f.underscore_lines += 1;
         }
+        if is_label(&l.t) {
+            f.labels += 1;
+        }
         let dots = l.t.contains("....") || l.t.contains("…") || l.t.contains(". . . .");
         if dots && toks.last().is_some_and(|t| t.chars().all(|c| c.is_ascii_digit() || c.is_ascii_alphabetic()) && t.len() <= 4) {
             f.toc_lines += 1;
@@ -321,6 +331,16 @@ pub fn page(p: &PageScan) -> PageFeat {
     if f.sig_strong == 0 && f.sig_weak == 0 {
         f.sig_score = f.sig_score.min(SIG_THRESHOLD - 1.0);
     }
+
+    f.graphic_share = p.hw.as_ref().map_or(0.0, |e| f64::from(e.graphic_share));
+    let ctx = ScoreCtx {
+        w: p.w,
+        h: p.h,
+        rules: f.rules,
+        labels: f.labels,
+        sig_cue: f.sig_strong > 0 || f.sig_weak > 0 || f.sig_rules > 0,
+    };
+    f.hw = score(p.hw.as_ref(), &ctx);
     f
 }
 

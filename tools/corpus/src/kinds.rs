@@ -52,6 +52,8 @@ pub struct Rules {
     pub cap: usize,
     pub min_score: f64,
     pub low_margin: f64,
+    /// Named thresholds (`param NAME VALUE`), usable as `$NAME` in conditions.
+    pub params: BTreeMap<String, f64>,
 }
 
 /// A document's kind and how sure the rules are.
@@ -66,12 +68,21 @@ pub struct KindScore {
     pub low_confidence: bool,
 }
 
-fn parse_op(s: &str) -> Option<(String, Op, f64)> {
+/// A condition's number: a literal, or `$name` of a `param` line above.
+fn parse_value(v: &str, params: &BTreeMap<String, f64>) -> Option<f64> {
+    let v = v.trim();
+    match v.strip_prefix('$') {
+        Some(name) => params.get(name).copied(),
+        None => v.parse().ok(),
+    }
+}
+
+fn parse_op(s: &str, params: &BTreeMap<String, f64>) -> Option<(String, Op, f64)> {
     for (tok, op) in [(">=", Op::Ge), ("<=", Op::Le), (">", Op::Gt), ("<", Op::Lt), ("=", Op::Eq)] {
         if let Some((name, value)) = s.split_once(tok) {
             let name = name.trim();
             DocStats::NAMES.contains(&name).then_some(())?;
-            return Some((name.to_string(), op, value.trim().parse().ok()?));
+            return Some((name.to_string(), op, parse_value(value, params)?));
         }
     }
     None
@@ -79,7 +90,8 @@ fn parse_op(s: &str) -> Option<(String, Op, f64)> {
 
 impl Rules {
     pub fn parse(text: &str) -> Result<Rules, String> {
-        let mut r = Rules { kinds: Vec::new(), list: Vec::new(), cap: 3, min_score: 6.0, low_margin: 4.0 };
+        let mut r =
+            Rules { kinds: Vec::new(), list: Vec::new(), cap: 3, min_score: 6.0, low_margin: 4.0, params: BTreeMap::new() };
         for (no, raw) in text.lines().enumerate() {
             let line = raw.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
@@ -89,6 +101,15 @@ impl Rules {
             // KIND WEIGHT SCOPE TERMS, separated by runs of spaces; or a setting.
             let mut parts = line.split_whitespace();
             let head = line.split_whitespace().next().unwrap_or("");
+            if head == "param" {
+                let name = parts.nth(1).ok_or_else(|| bad("param needs a name"))?;
+                let v: f64 = parts.next().and_then(|v| v.parse().ok()).ok_or_else(|| bad("param needs a number"))?;
+                if name.starts_with('$') || name.is_empty() {
+                    return Err(bad("write a param name without $"));
+                }
+                r.params.insert(name.to_string(), v);
+                continue;
+            }
             if matches!(head, "cap" | "min_score" | "low_margin") {
                 let v: f64 = parts.nth(1).and_then(|v| v.parse().ok()).ok_or_else(|| bad("needs a number"))?;
                 match head {
@@ -108,7 +129,7 @@ impl Rules {
             let test = match scope {
                 "stat" => Test::Stat(
                     rest.split('&')
-                        .map(|c| parse_op(c).ok_or_else(|| bad(&format!("bad condition {:?}", c.trim()))))
+                        .map(|c| parse_op(c, &r.params).ok_or_else(|| bad(&format!("bad condition {:?}", c.trim()))))
                         .collect::<Result<_, _>>()?,
                 ),
                 "title" | "first" | "all" => {
@@ -262,10 +283,36 @@ mod tests {
             "letter_correspondence",
             "mail_envelope_or_flyer",
             "handwritten_note",
+            "photo_or_graphic",
             "form_other",
         ] {
             assert!(r.kinds.iter().any(|x| x == k), "{k}");
         }
+    }
+
+    #[test]
+    fn params_name_thresholds_for_stat_conditions() {
+        let r = Rules::parse("param cut 0.4\na 5 stat hw_share >= $cut").unwrap();
+        let hi = DocStats { hw_share: 0.5, ..DocStats::default() };
+        let lo = DocStats { hw_share: 0.3, ..DocStats::default() };
+        assert_eq!(r.scores(&text("", ""), &hi), vec![5.0]);
+        assert_eq!(r.scores(&text("", ""), &lo), vec![0.0]);
+        assert!(Rules::parse("a 5 stat hw_share >= $missing").unwrap_err().contains("missing"));
+    }
+
+    #[test]
+    fn handwriting_and_pictures_decide_the_note_and_graphic_kinds() {
+        let r = Rules::builtin();
+        let words = |w: f64| DocStats { pages: 2.0, words_per_page: w, ..DocStats::default() };
+        let written = DocStats { hw_share: 0.8, hw_any_share: 0.9, ..words(30.0) };
+        assert_eq!(r.classify(&text("", ""), &written).kind, "handwritten_note");
+        // Few words and no stroke evidence is not a handwritten note.
+        assert_ne!(r.classify(&text("", ""), &words(30.0)).kind, "handwritten_note");
+        let picture = DocStats { graphic_share: 0.4, ..words(10.0) };
+        assert_eq!(r.classify(&text("", ""), &picture).kind, "photo_or_graphic");
+        // A picture page that carries handwriting is the note.
+        let both = DocStats { graphic_share: 0.4, hw_share: 0.8, ..words(10.0) };
+        assert_eq!(r.classify(&text("", ""), &both).kind, "handwritten_note");
     }
 
     #[test]

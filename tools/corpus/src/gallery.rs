@@ -14,7 +14,7 @@ use std::thread;
 use serde::Serialize;
 
 use crate::cg::Pdf;
-use crate::sample::{DocInfo, SampleFile};
+use crate::sample::{DocInfo, PageHw, SampleFile};
 
 const APP_JS: &str = include_str!("gallery/app.js");
 const STYLE_CSS: &str = include_str!("gallery/style.css");
@@ -25,6 +25,12 @@ pub const THUMB_W: u32 = 500;
 pub const SMALL_W: u32 = 220;
 /// Click-to-zoom width.
 pub const ZOOM_W: u32 = 1400;
+/// JPEG quality of a zoom image of a gray or bilevel scan (rendered in gray) and of a colour scan.
+pub const ZOOM_QUALITY_GRAY: f64 = 0.6;
+pub const ZOOM_QUALITY_COLOUR: f64 = 0.62;
+/// Names how zoom images are made. When the `.zoom-rev` file in `img/` differs, the zoom images are
+/// made again (the names stay, so a review keeps its pictures).
+pub const ZOOM_REV: &str = "2: gray for gray and bilevel scans; jpeg 0.6 gray, 0.62 colour; 1400 px";
 
 /// The images one page needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,12 +57,18 @@ impl Size {
         }
     }
 
-    fn quality(self) -> f64 {
+    fn quality(self, gray: bool) -> f64 {
         match self {
-            Size::Zoom => 0.72,
+            Size::Zoom if gray => ZOOM_QUALITY_GRAY,
+            Size::Zoom => ZOOM_QUALITY_COLOUR,
             _ => 0.8,
         }
     }
+}
+
+/// Whether a document's pictures are made in gray: its scans are gray or bilevel.
+pub fn gray_doc(d: &DocInfo) -> bool {
+    matches!(d.colour.as_str(), "bilevel" | "gray")
 }
 
 pub fn image_name(id: &str, n: u32, size: Size) -> String {
@@ -90,6 +102,22 @@ struct GDoc<'a> {
     picks: &'a [crate::sample::Pick],
     /// Other triaged pages: number and roles.
     strip: Vec<(u32, Vec<String>)>,
+    /// Pages with a handwriting grade or a grade score of 0.3 or more.
+    hw: Vec<GHw>,
+}
+
+/// One page's handwriting grade as the page's script sees it.
+#[derive(Serialize)]
+struct GHw {
+    n: u32,
+    /// The grade, or `none`.
+    g: String,
+    /// The score of that grade (the best score for `none`).
+    s: f64,
+    /// Scores per grade.
+    sc: [f64; 3],
+    /// A short account of the evidence.
+    e: String,
 }
 
 #[derive(Serialize)]
@@ -97,8 +125,29 @@ struct GData<'a> {
     key: String,
     seed: u64,
     kinds: &'a [String],
+    grades: [&'static str; 3],
     docs: Vec<GDoc<'a>>,
     candidates: &'a std::collections::BTreeMap<String, Vec<String>>,
+}
+
+fn ghw(h: &PageHw) -> GHw {
+    let best = h.s.iter().copied().fold(0.0, f64::max);
+    GHw {
+        n: h.n,
+        g: h.grade.clone(),
+        s: if h.grade == crate::handwriting::NONE { best } else { h.score() },
+        sc: h.s,
+        e: format!(
+            "{} handwriting clusters ({} near a field, {} in blue pen), {} lines off their baseline, handwriting ink {:.2}% of the page, {:.0}% of ink{}",
+            h.clusters,
+            h.field,
+            h.pen,
+            h.hw_lines,
+            h.mass * 100.0,
+            h.ratio * 100.0,
+            if h.sig_only { "; a bare signature" } else { "" }
+        ),
+    }
 }
 
 fn gdoc(d: &DocInfo) -> GDoc<'_> {
@@ -127,15 +176,20 @@ fn gdoc(d: &DocInfo) -> GDoc<'_> {
         proposed: d.proposed,
         picks: &d.picks,
         strip: d.page_roles.iter().filter(|p| !picked.contains(&p.n)).map(|p| (p.n, p.roles.clone())).collect(),
+        hw: d.hw.iter().filter(|h| h.grade != crate::handwriting::NONE || h.s.iter().any(|&x| x >= 0.3)).map(ghw).collect(),
     }
 }
 
-/// The documents the gallery shows: proposed ones, then the listed candidates.
+/// The documents the gallery shows: proposed ones, then the listed candidates (those of the kinds
+/// short of documents, then those of the handwriting grades).
 pub fn shown(s: &SampleFile) -> Vec<&DocInfo> {
     let mut v: Vec<&DocInfo> = s.docs.iter().filter(|d| d.proposed).collect();
-    for ids in s.candidates.values() {
+    let mut seen: std::collections::HashSet<&str> = v.iter().map(|d| d.id.as_str()).collect();
+    for ids in s.candidates.values().chain(s.hw_candidates.values()) {
         for id in ids {
-            if let Some(d) = s.docs.iter().find(|d| &d.id == id && !d.proposed) {
+            if let Some(d) = s.docs.iter().find(|d| &d.id == id && !d.proposed)
+                && seen.insert(d.id.as_str())
+            {
                 v.push(d);
             }
         }
@@ -169,17 +223,20 @@ fn script_json(v: &impl Serialize) -> String {
 /// The page itself.
 pub fn html(s: &SampleFile) -> String {
     let docs: Vec<GDoc> = shown(s).into_iter().map(gdoc).collect();
-    let key = {
-        let ids: String = docs.iter().map(|d| d.id).collect();
-        crate::run::sha256_hex(format!("{}:{ids}", s.seed).as_bytes()).get(..12).unwrap_or("").to_string()
+    let data = GData {
+        key: crate::sample::storage_key(s),
+        seed: s.seed,
+        kinds: &s.kinds,
+        grades: crate::handwriting::GRADES,
+        docs,
+        candidates: &s.candidates,
     };
-    let data = GData { key, seed: s.seed, kinds: &s.kinds, docs, candidates: &s.candidates };
     let mut h = String::new();
     let _ = write!(
         h,
         "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
          <title>OCR corpus sample review</title>\n<style>\n{STYLE_CSS}\n</style></head>\n<body>\n\
-         <header id=\"bar\"></header>\n<main id=\"main\"></main>\n<section id=\"short\"></section>\n\
+         <header id=\"bar\"></header>\n<section id=\"hw\"></section>\n<main id=\"main\"></main>\n<section id=\"short\"></section>\n\
          <div id=\"zoom\" hidden><img alt=\"\"><p></p></div>\n\
          <script type=\"application/json\" id=\"data\">{}</script>\n<script>\n{APP_JS}\n</script>\n</body></html>\n",
         script_json(&data)
@@ -189,7 +246,7 @@ pub fn html(s: &SampleFile) -> String {
 
 /// Render the images a set of documents needs into `img_dir`, skipping those already there.
 /// Returns (written, failed) counts.
-pub fn render_images(docs: &[&DocInfo], img_dir: &Path, threads: usize) -> (usize, usize) {
+pub fn render_images(docs: &[&DocInfo], img_dir: &Path, threads: usize, rezoom: bool) -> (usize, usize) {
     let _ = fs::create_dir_all(img_dir);
     let queue: Mutex<VecDeque<&DocInfo>> = Mutex::new(docs.iter().copied().collect());
     let written = AtomicUsize::new(0);
@@ -203,7 +260,7 @@ pub fn render_images(docs: &[&DocInfo], img_dir: &Path, threads: usize) -> (usiz
                     let todo: Vec<(u32, Size, PathBuf)> = wanted(d)
                         .into_iter()
                         .map(|(n, s)| (n, s, img_dir.join(image_name(&d.id, n, s))))
-                        .filter(|(_, _, p)| !p.exists())
+                        .filter(|(_, s, p)| (rezoom && *s == Size::Zoom) || !p.exists())
                         .collect();
                     if todo.is_empty() {
                         continue;
@@ -212,12 +269,15 @@ pub fn render_images(docs: &[&DocInfo], img_dir: &Path, threads: usize) -> (usiz
                         failed.fetch_add(todo.len(), Ordering::Relaxed);
                         continue;
                     };
+                    // Zoom images of gray and bilevel scans are made in gray (a third of the data).
+                    let gray = gray_doc(d);
                     for (n, size, path) in todo {
+                        let as_gray = gray && size == Size::Zoom;
                         let ok = pdf
                             .geom(n as usize)
-                            .and_then(|g| pdf.render(n as usize, f64::from(size.width()) / g.w_pt, false))
-                            .and_then(|mut r| r.jpeg(size.quality()))
-                            .is_some_and(|bytes| fs::write(&path, bytes).is_ok());
+                            .and_then(|g| pdf.render(n as usize, f64::from(size.width()) / g.w_pt, as_gray))
+                            .and_then(|mut r| r.jpeg(size.quality(as_gray)))
+                            .is_some_and(|bytes| write_replacing(&path, &bytes));
                         if ok {
                             written.fetch_add(1, Ordering::Relaxed);
                         } else {
@@ -231,17 +291,37 @@ pub fn render_images(docs: &[&DocInfo], img_dir: &Path, threads: usize) -> (usiz
     (written.into_inner(), failed.into_inner())
 }
 
-/// Write the gallery for `s` into `out` (`index.html` and `img/`). Returns a summary line.
+/// Write a file by way of a temporary name, so a page showing the old picture never meets a half
+/// written one.
+fn write_replacing(path: &Path, bytes: &[u8]) -> bool {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, bytes).is_ok() && fs::rename(&tmp, path).is_ok()
+}
+
+/// Write the gallery for `s` into `out` (`index.html` and `img/`). Returns a summary line. A gallery
+/// already there is first copied to `index.prev.html`, unless that copy exists. Zoom images are made
+/// again when `img/.zoom-rev` is not [`ZOOM_REV`].
 pub fn write_gallery(s: &SampleFile, out: &Path, threads: usize) -> Result<String, String> {
     fs::create_dir_all(out.join("img")).map_err(|e| format!("creating the gallery folder: {e}"))?;
+    let index = out.join("index.html");
+    let prev = out.join("index.prev.html");
+    if index.is_file() && !prev.exists() {
+        fs::copy(&index, &prev).map_err(|e| format!("copying index.html to index.prev.html: {e}"))?;
+    }
     let docs = shown(s);
-    let (written, failed) = render_images(&docs, &out.join("img"), threads);
-    fs::write(out.join("index.html"), html(s)).map_err(|e| format!("writing the gallery: {e}"))?;
+    let rev_path = out.join("img").join(".zoom-rev");
+    let rezoom = fs::read_to_string(&rev_path).map_or(true, |r| r != ZOOM_REV);
+    let (written, failed) = render_images(&docs, &out.join("img"), threads, rezoom);
+    if rezoom && failed == 0 {
+        fs::write(&rev_path, ZOOM_REV).map_err(|e| format!("writing .zoom-rev: {e}"))?;
+    }
+    fs::write(&index, html(s)).map_err(|e| format!("writing the gallery: {e}"))?;
     let proposed = docs.iter().filter(|d| d.proposed).count();
     Ok(format!(
-        "gallery: {} documents ({proposed} proposed, {} candidates), {written} images written, {failed} failed",
+        "gallery: {} documents ({proposed} proposed, {} candidates), {written} images written{}, {failed} failed",
         docs.len(),
-        docs.len() - proposed
+        docs.len() - proposed,
+        if rezoom { " (zoom images made again)" } else { "" }
     ))
 }
 

@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::features::{PageFeat, normalise, page};
+use crate::handwriting::{GRADES, HwEvidence, NONE};
 use crate::kinds::{DocText, KindScore, Rules, UNKNOWN};
 use crate::lists::{ListFilter, ListedDoc, read_docs};
 use crate::roles::{DocStats, assign};
@@ -31,6 +32,12 @@ pub const MAX_UNKNOWN: usize = 6;
 pub const WHOLE_DOC: usize = 6;
 /// Un-proposed candidates listed per kind for the gallery.
 pub const CANDIDATES: usize = 10;
+/// Documents with a page of each handwriting grade the proposal holds at least, where available.
+pub const HW_PER_GRADE: usize = 6;
+/// Un-proposed documents listed per handwriting grade for the gallery's handwriting group.
+pub const HW_CANDIDATES: usize = 12;
+/// Pages of one grade proposed from one document at most.
+pub const HW_PAGES_PER_DOC: usize = 2;
 
 /// Kinds whose numbers pages get a larger cap.
 const NUMBER_HEAVY: [&str; 3] = ["corporate_deal", "brokerage_statement", "tax_form"];
@@ -40,11 +47,82 @@ pub struct SampleConfig {
     pub target_pages: usize,
     pub per_stratum: usize,
     pub seed: u64,
+    /// Documents with a page of each handwriting grade the proposal gets at least.
+    pub hw_per_grade: usize,
+    /// Un-proposed documents per grade listed in the gallery's handwriting group.
+    pub hw_candidates: usize,
 }
 
 impl Default for SampleConfig {
     fn default() -> Self {
-        SampleConfig { target_pages: 400, per_stratum: 3, seed: 1 }
+        SampleConfig { target_pages: 400, per_stratum: 3, seed: 1, hw_per_grade: HW_PER_GRADE, hw_candidates: HW_CANDIDATES }
+    }
+}
+
+/// A page's handwriting grade, scores and the evidence counts behind them.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PageHw {
+    pub n: u32,
+    /// A [`GRADES`] name or `none`.
+    pub grade: String,
+    /// Scores in the order of [`GRADES`].
+    pub s: [f64; 3],
+    pub mass: f64,
+    pub ratio: f64,
+    /// A bare signature (graded none).
+    pub sig_only: bool,
+    /// Handwriting clusters, those near a field, those in blue pen; lines read by Vision that are
+    /// off their baseline.
+    pub clusters: u32,
+    pub field: u32,
+    pub pen: u32,
+    pub hw_lines: u32,
+    /// Handwriting ink and print ink, pixels.
+    pub hw_px: u32,
+    pub print_px: u32,
+    /// Share of the page in photo or dense graphic blocks.
+    pub graphic: f64,
+    /// The page had pixel evidence to grade.
+    pub graded: bool,
+}
+
+impl PageHw {
+    pub fn of(f: &PageFeat, ev: Option<&HwEvidence>) -> PageHw {
+        let (clusters, field, pen, hw_lines, hw_px, print_px) = ev.map_or((0, 0, 0, 0, 0, 0), |e| {
+            (
+                u32::from(e.cluster_n),
+                u32::from(e.field_n),
+                u32::from(e.pen_n),
+                u32::from(e.hw_lines),
+                e.cluster_px + if e.lines_count() { e.hw_line_px } else { 0 },
+                e.text_px.saturating_sub(if e.lines_count() { e.hw_line_px } else { 0 }),
+            )
+        });
+        PageHw {
+            n: f.n,
+            grade: if f.hw.grade.is_empty() { NONE.into() } else { f.hw.grade.clone() },
+            s: f.hw.scores,
+            mass: f.hw.mass,
+            ratio: f.hw.ratio,
+            sig_only: f.hw.signature_only,
+            clusters,
+            field,
+            pen,
+            hw_lines,
+            hw_px,
+            print_px,
+            graphic: f.graphic_share,
+            graded: f.hw.graded,
+        }
+    }
+
+    /// The score of the page's own grade; 0 for none.
+    pub fn score(&self) -> f64 {
+        GRADES.iter().position(|g| *g == self.grade).map_or(0.0, |i| self.s[i])
+    }
+
+    pub fn has(&self, grade: &str) -> bool {
+        self.grade == grade
     }
 }
 
@@ -63,7 +141,7 @@ pub struct PageRoles {
 }
 
 /// A triaged document with everything the sample and the gallery need.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DocInfo {
     /// First 16 hex digits of the SHA-256.
     pub id: String,
@@ -85,9 +163,19 @@ pub struct DocInfo {
     pub page_roles: Vec<PageRoles>,
     pub picks: Vec<Pick>,
     pub proposed: bool,
+    /// Handwriting grade and evidence of each triaged page.
+    #[serde(default)]
+    pub hw: Vec<PageHw>,
 }
 
 impl DocInfo {
+    /// Triaged pages graded `grade`, best score first.
+    pub fn hw_pages(&self, grade: &str) -> Vec<&PageHw> {
+        let mut v: Vec<&PageHw> = self.hw.iter().filter(|h| h.has(grade)).collect();
+        v.sort_by(|a, b| b.score().total_cmp(&a.score()).then(a.n.cmp(&b.n)));
+        v
+    }
+
     pub fn page_count(&self) -> usize {
         self.picks.len()
     }
@@ -106,6 +194,23 @@ pub struct SampleFile {
     pub docs: Vec<DocInfo>,
     /// Per kind, the ids of up to [`CANDIDATES`] documents not proposed.
     pub candidates: BTreeMap<String, Vec<String>>,
+    /// The gallery's storage key. Set when the gallery is first written and then kept, so a review in
+    /// progress survives regenerating the gallery; empty in a file that predates it.
+    #[serde(default)]
+    pub key: String,
+    /// Documents with a page of each handwriting grade the proposal was asked to hold at least.
+    #[serde(default)]
+    pub hw_per_grade: usize,
+    /// Per grade, the ids of up to [`HW_CANDIDATES`] documents not proposed whose pages have it.
+    #[serde(default)]
+    pub hw_candidates: BTreeMap<String, Vec<String>>,
+    /// What the handwriting stratum added to the proposal, per grade.
+    #[serde(default)]
+    pub hw_added: BTreeMap<String, HwGradeAdded>,
+    /// Documents an earlier sample proposed that are no longer in the lists (their files changed or
+    /// went away); they cannot be kept.
+    #[serde(default)]
+    pub lost_previous: usize,
 }
 
 fn seeded(seed: u64, key: &str) -> u64 {
@@ -254,8 +359,19 @@ pub fn doc_info(d: &ListedDoc, cache: &DocCache, rules: &Rules, seed: u64) -> (D
             .collect(),
         picks,
         proposed: false,
+        hw: feats.iter().zip(&cache.pages).map(|(f, p)| PageHw::of(f, p.hw.as_ref())).collect(),
     };
     (info, feats)
+}
+
+/// The key the gallery stores a review under: the one the file holds, or for a file that predates
+/// it the key the gallery of that file always used (a digest of the seed and the shown documents).
+pub fn storage_key(s: &SampleFile) -> String {
+    if !s.key.is_empty() {
+        return s.key.clone();
+    }
+    let ids: String = crate::gallery::shown(s).iter().map(|d| d.id.as_str()).collect();
+    crate::run::sha256_hex(format!("{}:{ids}", s.seed).as_bytes()).get(..12).unwrap_or("").to_string()
 }
 
 /// Cluster near-duplicates within each kind by the first non-blank page's shingles. Sets
@@ -287,6 +403,11 @@ pub fn allocate(docs: &mut [DocInfo], kinds: &[String], cfg: &SampleConfig) {
         all_kinds.push(UNKNOWN.into());
     }
     let mut t = Tally::default();
+    // Documents already proposed (kept from an earlier sample) count first.
+    let kept: Vec<usize> = (0..docs.len()).filter(|&i| docs[i].proposed).collect();
+    for i in kept {
+        t.take(&mut docs[i]);
+    }
     // Phase 1: the per-kind minimum, one document per kind per round.
     for _ in 0..MIN_PER_KIND {
         for k in &all_kinds {
@@ -381,25 +502,170 @@ impl Tally {
     }
 }
 
-/// Run roles, kinds, clustering and allocation over every triaged document.
-pub fn build(dir: &Path, rules: &Rules, rules_name: &str, filter: ListFilter, cfg: &SampleConfig) -> Result<SampleFile, String> {
+/// What the handwriting stratum did for one grade.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct HwGradeAdded {
+    /// Proposed documents that already had a picked page of the grade.
+    pub had: usize,
+    /// Documents newly proposed for it.
+    pub added_docs: usize,
+    /// Already proposed documents that got a page of the grade picked.
+    pub extended_docs: usize,
+    /// Pages added to the proposal.
+    pub pages: usize,
+    /// Documents still missing to reach the target (not enough pages of the grade).
+    pub short: usize,
+}
+
+/// Keep what an earlier sample proposed: the same documents with the same pages. Returns how many of
+/// its proposed documents are no longer in the lists.
+pub fn keep_previous(docs: &mut [DocInfo], prev: &SampleFile) -> usize {
+    let by_id: HashMap<String, usize> = docs.iter().enumerate().map(|(i, d)| (d.id.clone(), i)).collect();
+    let mut gone = 0;
+    for p in prev.docs.iter().filter(|d| d.proposed) {
+        match by_id.get(&p.id) {
+            Some(&i) => {
+                docs[i].proposed = true;
+                docs[i].picks.clone_from(&p.picks);
+            }
+            None => gone += 1,
+        }
+    }
+    gone
+}
+
+/// Pick the best pages of `grade` in document `d` (at most [`HW_PAGES_PER_DOC`]) and add those not
+/// picked yet. Returns how many were added.
+fn pick_hw_pages(d: &mut DocInfo, grade: &str) -> usize {
+    let best: Vec<(u32, f64)> = d.hw_pages(grade).iter().take(HW_PAGES_PER_DOC).map(|h| (h.n, h.score())).collect();
+    let mut added = 0;
+    for (n, score) in best {
+        if !d.picks.iter().any(|p| p.n == n) {
+            d.picks.push(Pick { n, role: "handwriting".into(), why: format!("handwriting {grade}: score {score:.2}") });
+            added += 1;
+        }
+    }
+    d.picks.sort_by_key(|p| p.n);
+    added
+}
+
+/// The handwriting stratum: every grade gets at least `cfg.hw_per_grade` proposed documents with a
+/// picked page of it, where the triaged pages have that many. Nothing is removed from the proposal;
+/// a proposed document just gets its best pages of the grade picked as well, and documents are added
+/// otherwise, preferring kinds the grade has not reached yet, then the highest score.
+pub fn add_handwriting(docs: &mut [DocInfo], cfg: &SampleConfig) -> BTreeMap<String, HwGradeAdded> {
+    let mut out = BTreeMap::new();
+    for g in GRADES {
+        let picked = |d: &DocInfo| d.proposed && d.picks.iter().any(|p| d.hw.iter().any(|h| h.n == p.n && h.has(g)));
+        let mut have: BTreeSet<usize> = (0..docs.len()).filter(|&i| picked(&docs[i])).collect();
+        let mut res = HwGradeAdded { had: have.len(), ..HwGradeAdded::default() };
+        let mut kinds: BTreeSet<String> = have.iter().map(|&i| docs[i].kind.kind.clone()).collect();
+        let mut clusters: HashMap<usize, usize> = HashMap::new();
+        for d in docs.iter().filter(|d| d.proposed) {
+            *clusters.entry(d.cluster).or_default() += 1;
+        }
+        while have.len() < cfg.hw_per_grade {
+            // (a kind the grade has not reached, best score, seeded tie-break, index)
+            let mut best: Option<(bool, f64, u64, usize)> = None;
+            for (i, d) in docs.iter().enumerate() {
+                if have.contains(&i) {
+                    continue;
+                }
+                let Some(top) = d.hw_pages(g).first().map(|h| h.score()) else { continue };
+                if !d.proposed && clusters.get(&d.cluster).copied().unwrap_or(0) >= PER_CLUSTER {
+                    continue;
+                }
+                let key = (!kinds.contains(&d.kind.kind), top, seeded(cfg.seed, &format!("hw:{g}:{}", d.sha256)));
+                let better = best.is_none_or(|b| {
+                    key.0.cmp(&b.0).then(key.1.total_cmp(&b.1)).then(b.2.cmp(&key.2)) == std::cmp::Ordering::Greater
+                });
+                if better {
+                    best = Some((key.0, key.1, key.2, i));
+                }
+            }
+            let Some((_, _, _, i)) = best else { break };
+            let d = &mut docs[i];
+            res.pages += pick_hw_pages(d, g);
+            if d.proposed {
+                res.extended_docs += 1;
+            } else {
+                d.proposed = true;
+                res.added_docs += 1;
+                *clusters.entry(d.cluster).or_default() += 1;
+            }
+            kinds.insert(d.kind.kind.clone());
+            have.insert(i);
+        }
+        res.short = cfg.hw_per_grade.saturating_sub(have.len());
+        out.insert(g.to_string(), res);
+    }
+    out
+}
+
+/// Per grade, up to `cfg.hw_candidates` documents not proposed whose pages have the grade (one per
+/// near-duplicate cluster, best score first); their best pages of the grade are picked so the
+/// gallery can show them.
+pub fn hw_candidate_lists(docs: &mut [DocInfo], cfg: &SampleConfig) -> BTreeMap<String, Vec<String>> {
+    let mut out = BTreeMap::new();
+    for g in GRADES {
+        let mut c: Vec<usize> = (0..docs.len()).filter(|&i| !docs[i].proposed && !docs[i].hw_pages(g).is_empty()).collect();
+        c.sort_by(|&a, &b| {
+            let (sa, sb) = (docs[a].hw_pages(g)[0].score(), docs[b].hw_pages(g)[0].score());
+            sb.total_cmp(&sa).then(seeded(cfg.seed, &docs[a].sha256).cmp(&seeded(cfg.seed, &docs[b].sha256)))
+        });
+        let mut seen = BTreeSet::new();
+        let chosen: Vec<usize> = c.into_iter().filter(|&i| seen.insert(docs[i].cluster)).take(cfg.hw_candidates).collect();
+        let mut ids = Vec::new();
+        for i in chosen {
+            pick_hw_pages(&mut docs[i], g);
+            ids.push(docs[i].id.clone());
+        }
+        out.insert(g.to_string(), ids);
+    }
+    out
+}
+
+/// Run roles, kinds, clustering and allocation over every triaged document. `prev` is an earlier
+/// sample: what it proposed stays proposed with the same pages, the candidates it listed stay listed,
+/// and the gallery keeps its storage key, so a review in progress is not lost.
+pub fn build(
+    dir: &Path,
+    rules: &Rules,
+    rules_name: &str,
+    filter: ListFilter,
+    cfg: &SampleConfig,
+    prev: Option<&SampleFile>,
+) -> Result<SampleFile, String> {
     let (mut docs, first_text) = load_docs(dir, rules, filter, cfg.seed)?;
     cluster(&mut docs, &first_text);
+    let lost_previous = prev.map_or(0, |p| keep_previous(&mut docs, p));
     allocate(&mut docs, &rules.kinds, cfg);
+    let hw_added = add_handwriting(&mut docs, cfg);
     let mut kinds = rules.kinds.clone();
     kinds.push(UNKNOWN.into());
+    let carried: BTreeSet<&str> = prev.map(|p| p.candidates.values().flatten().map(String::as_str).collect()).unwrap_or_default();
     let mut candidates: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for k in &kinds {
         let mut c: Vec<&DocInfo> = docs.iter().filter(|d| !d.proposed && d.kind.kind == *k).collect();
         c.sort_by(|a, b| {
-            b.kind.score.total_cmp(&a.kind.score).then(seeded(cfg.seed, &a.sha256).cmp(&seeded(cfg.seed, &b.sha256)))
+            carried
+                .contains(b.id.as_str())
+                .cmp(&carried.contains(a.id.as_str()))
+                .then(b.kind.score.total_cmp(&a.kind.score))
+                .then(seeded(cfg.seed, &a.sha256).cmp(&seeded(cfg.seed, &b.sha256)))
         });
         let mut seen_clusters = BTreeSet::new();
-        let ids: Vec<String> =
-            c.iter().filter(|d| seen_clusters.insert(d.cluster)).take(CANDIDATES).map(|d| d.id.clone()).collect();
+        let kept = c.iter().filter(|d| carried.contains(d.id.as_str())).count();
+        let ids: Vec<String> = c
+            .iter()
+            .filter(|d| carried.contains(d.id.as_str()) || seen_clusters.insert(d.cluster))
+            .take(CANDIDATES.max(kept))
+            .map(|d| d.id.clone())
+            .collect();
         candidates.insert(k.clone(), ids);
     }
-    Ok(SampleFile {
+    let hw_candidates = hw_candidate_lists(&mut docs, cfg);
+    let mut s = SampleFile {
         version: 1,
         seed: cfg.seed,
         target_pages: cfg.target_pages,
@@ -408,7 +674,14 @@ pub fn build(dir: &Path, rules: &Rules, rules_name: &str, filter: ListFilter, cf
         kinds,
         docs,
         candidates,
-    })
+        key: String::new(),
+        hw_per_grade: cfg.hw_per_grade,
+        hw_candidates,
+        hw_added,
+        lost_previous,
+    };
+    s.key = prev.map_or_else(|| storage_key(&s), storage_key);
+    Ok(s)
 }
 
 fn tsv_cell(s: &str) -> String {
@@ -466,6 +739,37 @@ pub fn write(dir: &Path, s: &SampleFile) -> Result<String, String> {
             );
         }
     }
+    let mut hw_tsv = String::from(
+        "path\tsha256\tpage\tgrade\ts_handwritten_page\ts_filled_form\ts_annotated\tmass\tratio\tsignature_only\tclusters\tfield_clusters\tpen_clusters\toff_baseline_lines\thw_px\tprint_px\tgraphic_share\tgraded\tproposed_page\n",
+    );
+    for d in &s.docs {
+        for h in &d.hw {
+            let _ = writeln!(
+                hw_tsv,
+                "{}\t{}\t{}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.5}\t{:.3}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}",
+                tsv_cell(&d.path.to_string_lossy()),
+                d.sha256,
+                h.n,
+                h.grade,
+                h.s[0],
+                h.s[1],
+                h.s[2],
+                h.mass,
+                h.ratio,
+                if h.sig_only { "yes" } else { "no" },
+                h.clusters,
+                h.field,
+                h.pen,
+                h.hw_lines,
+                h.hw_px,
+                h.print_px,
+                h.graphic,
+                if h.graded { "yes" } else { "no" },
+                if d.proposed && d.picks.iter().any(|p| p.n == h.n) { "yes" } else { "no" }
+            );
+        }
+    }
+    fs::write(dir.join("handwriting.tsv"), hw_tsv).map_err(io)?;
     let summary = summary(s);
     fs::write(dir.join("documents.tsv"), docs_tsv).map_err(io)?;
     fs::write(dir.join("sample.tsv"), sample_tsv).map_err(io)?;
@@ -546,6 +850,90 @@ pub fn summary(s: &SampleFile) -> String {
     for (k, n) in &hist {
         let _ = writeln!(out, "  {k:<14} {n:>4}");
     }
+    out.push_str(&hw_summary(s));
+    out
+}
+
+/// Counts of pages and documents per handwriting grade, the score distribution, and what the
+/// handwriting stratum added to the proposal. No names.
+pub fn hw_summary(s: &SampleFile) -> String {
+    let mut out = String::new();
+    let pages: Vec<(&DocInfo, &PageHw)> = s.docs.iter().flat_map(|d| d.hw.iter().map(move |h| (d, h))).collect();
+    let graded = pages.iter().filter(|(_, h)| h.graded).count();
+    let _ = writeln!(out, "\nhandwriting grades over {} triaged pages ({} with pixel evidence)", pages.len(), graded);
+    let sig = pages.iter().filter(|(_, h)| h.sig_only).count();
+    let none = pages.iter().filter(|(_, h)| h.graded && h.grade == NONE).count();
+    let _ = writeln!(out, "  {NONE:<18} pages {none:>5}  (of which bare signatures {sig})");
+    for g in GRADES {
+        let of: Vec<&(&DocInfo, &PageHw)> = pages.iter().filter(|(_, h)| h.has(g)).collect();
+        let docs: BTreeSet<&str> = of.iter().map(|(d, _)| d.id.as_str()).collect();
+        let mut bins = [0usize; 5];
+        for (_, h) in &of {
+            bins[((h.score() - 0.5) / 0.1).clamp(0.0, 4.0) as usize] += 1;
+        }
+        let _ = writeln!(
+            out,
+            "  {g:<18} pages {:>5}  documents {:>4}  score 0.5-0.6 {} / 0.6-0.7 {} / 0.7-0.8 {} / 0.8-0.9 {} / 0.9-1.0 {}",
+            of.len(),
+            docs.len(),
+            bins[0],
+            bins[1],
+            bins[2],
+            bins[3],
+            bins[4]
+        );
+    }
+    let near: usize =
+        pages.iter().filter(|(_, h)| h.graded && h.grade == NONE && h.s.iter().copied().fold(0.0, f64::max) >= 0.3).count();
+    let _ = writeln!(out, "  pages graded none with a grade score of 0.3 or more: {near}");
+    let big = pages.iter().filter(|(_, h)| h.graphic >= 0.12).count();
+    let _ = writeln!(out, "  pages with 12% or more of their area photo or graphic: {big}");
+    let _ = writeln!(out, "\nhandwriting in the proposal (target {} documents per grade)", s.hw_per_grade);
+    for g in GRADES {
+        let picked: Vec<(&DocInfo, &Pick)> = s
+            .docs
+            .iter()
+            .filter(|d| d.proposed)
+            .flat_map(|d| d.picks.iter().filter(|p| d.hw.iter().any(|h| h.n == p.n && h.has(g))).map(move |p| (d, p)))
+            .collect();
+        let docs: BTreeSet<&str> = picked.iter().map(|(d, _)| d.id.as_str()).collect();
+        let kinds: BTreeSet<&str> = picked.iter().map(|(d, _)| d.kind.kind.as_str()).collect();
+        let added = s.hw_added.get(g).cloned().unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "  {g:<18} proposed documents {:>3} / pages {:>3}, over {} kinds; added now: {} documents, {} extended, {} pages; short {}",
+            docs.len(),
+            picked.len(),
+            kinds.len(),
+            added.added_docs,
+            added.extended_docs,
+            added.pages,
+            added.short
+        );
+    }
+    if s.lost_previous > 0 {
+        let _ = writeln!(out, "\npreviously proposed documents no longer in the lists: {}", s.lost_previous);
+    }
+    out
+}
+
+/// Documents per kind in an earlier sample and in this one, for the report of what a rule change did.
+pub fn kind_changes(before: &SampleFile, after: &SampleFile) -> String {
+    let count = |s: &SampleFile, k: &str| s.docs.iter().filter(|d| d.kind.kind == k).count();
+    let moved = |k: &str| {
+        let prev: BTreeSet<&str> = before.docs.iter().filter(|d| d.kind.kind == k).map(|d| d.id.as_str()).collect();
+        after.docs.iter().filter(|d| d.kind.kind != k && prev.contains(d.id.as_str())).count()
+    };
+    let mut out = String::from("\ndocuments per kind: before -> after (left the kind)\n");
+    let mut kinds: Vec<&String> = before.kinds.iter().collect();
+    for k in &after.kinds {
+        if !kinds.contains(&k) {
+            kinds.push(k);
+        }
+    }
+    for k in kinds {
+        let _ = writeln!(out, "  {k:<30} {:>4} -> {:>4}  ({} left)", count(before, k), count(after, k), moved(k));
+    }
     out
 }
 
@@ -556,6 +944,7 @@ pub fn run_cli(
     per: Option<usize>,
     seed: Option<u64>,
     include_repos: bool,
+    hw: (Option<usize>, Option<usize>),
 ) -> Result<(), String> {
     let (rules, name) = match rules_path {
         Some(p) => {
@@ -574,8 +963,28 @@ pub fn run_cli(
     if let Some(s) = seed {
         cfg.seed = s;
     }
-    let s = build(dir, &rules, &name, ListFilter { include_repos }, &cfg)?;
-    let summary = write(dir, &s)?;
+    if let Some(n) = hw.0 {
+        cfg.hw_per_grade = n;
+    }
+    if let Some(n) = hw.1 {
+        cfg.hw_candidates = n;
+    }
+    // An earlier sample.json: what it proposed stays proposed, and its gallery key is kept. One that
+    // predates the key is copied to sample.prev.json first, once.
+    let path = dir.join("sample.json");
+    let prev: Option<SampleFile> = fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    if let Some(p) = &prev
+        && p.key.is_empty()
+        && !dir.join("sample.prev.json").exists()
+    {
+        fs::copy(&path, dir.join("sample.prev.json")).map_err(|e| format!("copying sample.json to sample.prev.json: {e}"))?;
+    }
+    let s = build(dir, &rules, &name, ListFilter { include_repos }, &cfg, prev.as_ref())?;
+    let mut summary = write(dir, &s)?;
+    if let Some(p) = &prev {
+        summary.push_str(&kind_changes(p, &s));
+        fs::write(dir.join("sample_summary.txt"), &summary).map_err(|e| format!("writing the summary: {e}"))?;
+    }
     print!("{summary}");
     Ok(())
 }

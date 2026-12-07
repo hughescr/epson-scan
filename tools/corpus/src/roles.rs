@@ -79,6 +79,12 @@ pub struct DocStats {
     pub cover: f64,
     /// 1 for a phone capture.
     pub phone: f64,
+    /// Mean share of the page in photo or dense graphic blocks.
+    pub graphic_share: f64,
+    /// Share of pages graded `handwritten_page`.
+    pub hw_share: f64,
+    /// Share of pages graded with any handwriting.
+    pub hw_any_share: f64,
 }
 
 impl DocStats {
@@ -99,11 +105,14 @@ impl DocStats {
             "blank_share" => self.blank_share,
             "cover" => self.cover,
             "phone" => self.phone,
+            "graphic_share" => self.graphic_share,
+            "hw_share" => self.hw_share,
+            "hw_any_share" => self.hw_any_share,
             _ => return None,
         })
     }
 
-    pub const NAMES: [&'static str; 15] = [
+    pub const NAMES: [&'static str; 18] = [
         "pages",
         "scan_pages",
         "triaged",
@@ -119,6 +128,9 @@ impl DocStats {
         "blank_share",
         "cover",
         "phone",
+        "graphic_share",
+        "hw_share",
+        "hw_any_share",
     ];
 
     /// Statistics over the non-blank triaged pages.
@@ -142,6 +154,9 @@ impl DocStats {
             blank_share: if feats.is_empty() { 0.0 } else { (feats.len() - live.len()) as f64 / feats.len() as f64 },
             cover: f64::from(u8::from(roles.first().is_some_and(|r| r.contains(&"cover")))),
             phone: f64::from(u8::from(phone)),
+            graphic_share: mean(&|f| f.graphic_share),
+            hw_share: mean(&|f| f64::from(u8::from(f.hw.grade == crate::handwriting::GRADES[0]))),
+            hw_any_share: mean(&|f| f64::from(u8::from(f.hw.grade != crate::handwriting::NONE && !f.hw.grade.is_empty()))),
         }
     }
 }

@@ -13,6 +13,7 @@ pub mod discover;
 pub mod features;
 pub mod fetch;
 pub mod gallery;
+pub mod handwriting;
 pub mod images;
 pub mod interp;
 pub mod kinds;
@@ -32,6 +33,12 @@ pub mod triage;
 mod curate_tests;
 #[cfg(test)]
 mod fixtures;
+#[cfg(test)]
+mod hw_tests;
+#[cfg(test)]
+mod hwfix;
+#[cfg(test)]
+mod sample_tests;
 #[cfg(test)]
 mod testpdf;
 #[cfg(test)]

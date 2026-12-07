@@ -1192,7 +1192,7 @@ Vision on this Mac, and write everything under that (git-ignored) folder:
 
 ```sh
 ./target/release/corpus triage --dir ../../private/corpus      # Vision; needs read access to $HOME
-./target/release/corpus sample --dir ../../private/corpus [--rules kinds.rules] [--target-pages 400] [--seed 1]
+./target/release/corpus sample --dir ../../private/corpus [--rules kinds.rules] [--target-pages 400] [--seed 1] [--hw-per-grade 6]
 ./target/release/corpus gallery --dir ../../private/corpus     # open private/corpus/gallery/index.html
 ./target/release/corpus apply-selection --dir ../../private/corpus ../../private/corpus/selection.json
 ```
@@ -1214,9 +1214,11 @@ near it, text angle), gives pages the roles `cover`, `first_text`, `signature`,
 will or estate, contract, corporate deal, deed, court paper, tax form, tax
 notice, bank, brokerage or card statement, bill, insurance, medical, receipt,
 invoice, payroll, ID or certificate, letter, mail or flyer, handwritten note,
-other form, or `unknown`) from the weighted keyword groups and statistics
-conditions in `tools/corpus/kinds.rules`, a data file built into the program
-that `--rules` replaces. It then proposes documents stratified by kind and
+photo or graphic, other form, or `unknown`) from the weighted keyword groups
+and statistics conditions in `tools/corpus/kinds.rules`, a data file built into
+the program that `--rules` replaces. A `param NAME N` line there names a
+threshold that a `stat` condition uses as `$NAME`. It then proposes documents
+stratified by kind and
 capture source (phone, scanner, Mac or other; dpi group; colour mode): every
 kind first gets 3 documents where it has them, then kinds take turns adding
 one from a source they have fewer than `--per-stratum` (default 3) of, each
@@ -1227,20 +1229,95 @@ account) give at most 2 documents. A document with at most 6 scan pages is
 proposed whole; a longer one by its cover, first body page, up to 3 signature
 pages, its top numbers pages (3, or 6 for corporate deals, brokerage
 statements and tax forms) and one ordinary page. The choice is deterministic
-for a `--seed`. It writes `documents.tsv`, `sample.tsv`, `sample_summary.txt`
-(counts only) and `sample.json`. `gallery` writes `gallery/index.html` with
-JPEG thumbnails in `gallery/img/`: documents grouped by kind with their
-proposed pages pre-ticked, the other pages read in a collapsed strip, a
-per-document kind correction, drop and note, a per-kind "need more of these",
-filters by kind, source and role, running counts per kind, a list of
-candidates for kinds with fewer than 3 documents selected, keys `j`/`k`
-(document), `h`/`l` (page), `x` (toggle page) and `d` (drop), and an "Export
-selection" button that downloads `selection.json`. The review state is kept in
-the browser's local storage; the page loads nothing from the network.
+for a `--seed`. A handwriting stratum (below) is added on top of that. It
+writes `documents.tsv`, `sample.tsv`, `handwriting.tsv` (one row per triaged
+page with its grade, scores and evidence counts), `sample_summary.txt` (counts
+only) and `sample.json`. When a `sample.json` from an earlier run exists, what
+it proposed stays proposed with the same pages, the candidates it listed stay
+listed, and its gallery storage key is kept; one without a stored key is first
+copied once to `sample.prev.json`.
+
+Handwriting. `triage` also measures every page for handwriting from the
+re-rendered pixels and Vision's cached lines (Vision is not run again; a cache
+written earlier is completed by a pass that renders the pages only). `sample`
+turns that evidence into one score per grade for each page: `handwritten_page`
+(most of the ink is handwriting), `filled_form` (handwriting on the field
+rules, in the drawn boxes and beside the labels of a printed form) and
+`annotated` (a little handwriting on an otherwise printed page); a page has the
+grade whose score is 0.5 or more, in that order, else `none`. A bare signature
+keeps the `signature` role and grades `none`. The evidence is ink that is not
+print and not a picture: long runs of ink (rules, box edges, bar-code bars)
+are removed so a stroke over a form line stands alone; photo and dense graphic
+blocks are masked; what is left is split into pieces, and a piece counts when
+it is long, thin, curved and winding (a pen's path). Pieces are grouped into
+clusters, a cluster counts as handwriting when it has such a piece, when its
+marks sit off a common baseline, or when it is blue pen on a colour scan, and
+lines that Vision did read count when their marks sit off a baseline in at
+least 3 lines and half of the page's lines (print shows an oddity on 5 to 30
+per cent of its lines). A page that is largely picture has its scores cut. The
+thresholds are named constants in `src/handwriting.rs`. They were tuned on
+drawn synthetic strokes only (smooth scribbles and cursive-like curves, in
+black and blue, in margins, over field lines and filling a page), checked
+against printed pages, photo-like texture, a logo, a bar code, table rules, a
+stamp and a signature, none of which grade as handwriting. No real handwriting
+was seen while building it, so the grades are candidates for review, not
+labels: expect misses for neat print-like handwriting on a regular baseline,
+and false hits for diagrams, circular stamps and large logo swooshes. The
+`handwritten_note` kind now needs stroke evidence on the pages (`hw_share`),
+not just few recognised words, and `photo_or_graphic` takes documents whose
+pages are mostly picture (`graphic_share`).
+
+The handwriting stratum adds to the proposal, never removes: for each grade it
+makes sure at least `--hw-per-grade` documents (default 6) have a proposed
+page of that grade where the triaged pages have that many, by picking the best
+scoring pages (up to 2) of documents already proposed first, then adding
+documents, preferring kinds the grade has not reached, then the highest score.
+`--hw-candidates` (default 12) sets how many more documents per grade are
+listed for the gallery. `sample_summary.txt` counts pages and documents per
+grade and score band and what the stratum added.
+
+`gallery` writes `gallery/index.html` with
+JPEG thumbnails in `gallery/img/`: a "Handwriting candidates" group at the top
+with the pages graded as handwriting, best score first (confirm a page, change
+its grade or mark it not handwriting with the control under it; "add document"
+for a document not yet proposed), then documents grouped by kind with their
+proposed pages pre-ticked, a grade badge and grade control on every page tile,
+the other pages read in a collapsed strip, a per-document kind correction, drop
+and note, a per-kind "need more of these", filters by kind, source, role and
+handwriting grade, running counts per kind and per grade, a list of candidates
+for kinds with fewer than 3 documents selected, keys `j`/`k` (document), `h`/`l`
+(page), `x` (toggle page), `d` (drop) and `1`/`2`/`3`/`0` (grade of the page:
+handwritten, form, annotated, none; `=` confirms the proposed grade, `u` clears
+the correction), an "Export selection" button that downloads `selection.json`
+and an "Import selection" button that loads one back. The review state is kept
+in the browser's local storage under a key stored in `sample.json`, so
+regenerating the gallery keeps a review in progress: document ids (the first 16
+hex digits of the file's SHA-256), page numbers and the key stay valid, every
+page proposed before stays proposed, and pages the stratum newly proposes are
+ticked. Before it writes, `gallery` copies an existing `index.html` once to
+`index.prev.html`. Zoom pictures of gray and bilevel scans are rendered in
+gray; a `gallery/img/.zoom-rev` marker makes a change of that recipe render
+the zoom pictures again under the same names. The page loads nothing from the
+network.
 `apply-selection` writes `selected_pages.tsv` and one PNG per selected page in
-`selected/`, with `selected/manifest.tsv` (hash, page, pixel size, dpi, colour,
-codec, kind, role, and whether the pixels are the embedded image or a
-rendering). A page that is one page-sized JPEG, JPEG 2000, CCITT G4 or raw
+`selected/`, with `selected/manifest.tsv` and `handwriting_review.tsv` (every
+grade the reviewer set or confirmed, selected page or not). The manifest has one
+row per page: `page_id` (`<doc_id>-p<page>`, the PNG's name without `.png`),
+`doc_id` (first 16 hex digits of the file's SHA-256), `png`, `sha256`, `page`
+(the PDF page number), pixel size (`px_w`, `px_h`), `dpi_x`, `dpi_y`, `colour`,
+`codec`, `method` and `detail` (the pixels are the embedded image, or a
+rendering and why), `kind`, `role` (what the page was picked for), `roles` (all
+its roles, joined by `+`), `handwriting` (grade), `hw_score` (the grade's score)
+and `capture` (the document's capture source). `hw_score` and `capture` are
+empty for a gallery `selection.json`, which does not carry them.
+`corpus apply-selection --dir DIR --approve-proposal SAMPLE.json` takes the
+proposal in a sample file (`sample.json`, or an earlier copy such as
+`sample.prev.json`) as the selection instead: every proposed page of every
+proposed document is approved as proposed, its roles and kind come from the
+sample file, and its handwriting grade and score from the triage cache as it is
+now (the sample file's own grade for a page the cache holds no current evidence
+for; the count is printed). A page that is one page-sized JPEG,
+JPEG 2000, CCITT G4 or raw
 image is written at that image's own pixels, turned losslessly to upright when
 the page shows it turned; any other page is rendered at its image's dpi (300
 when it has none).

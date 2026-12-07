@@ -139,8 +139,8 @@ fn build_fixture() -> Fixture {
 }
 
 fn sample_of(f: &Fixture, seed: u64, target: usize) -> SampleFile {
-    let cfg = SampleConfig { target_pages: target, per_stratum: 3, seed };
-    build(&f.dir, &Rules::builtin(), "built-in", ListFilter::default(), &cfg).unwrap()
+    let cfg = SampleConfig { target_pages: target, per_stratum: 3, seed, ..SampleConfig::default() };
+    build(&f.dir, &Rules::builtin(), "built-in", ListFilter::default(), &cfg, None).unwrap()
 }
 
 fn doc<'a>(s: &'a SampleFile, f: &Fixture, stem: &str) -> Option<&'a DocInfo> {
@@ -313,6 +313,48 @@ fn the_gallery_is_self_contained_and_its_selection_round_trips() {
     let manifest = fs::read_to_string(f.dir.join("selected").join("manifest.tsv")).unwrap();
     assert_eq!(manifest.lines().count(), 1 + picks);
     assert!(manifest.lines().skip(1).all(|l| l.split('\t').nth(9) == Some("embedded")), "{manifest}");
+}
+
+/// Words Vision reads from a page of a PDF rendered at the gallery's zoom width, in gray or colour,
+/// at the given JPEG quality.
+fn zoom_words(pdf: &Path, gray: bool, quality: f64) -> BTreeSet<String> {
+    let pdf = crate::cg::Pdf::open(pdf).unwrap();
+    let g = pdf.geom(1).unwrap();
+    let mut r = pdf.render(1, f64::from(crate::gallery::ZOOM_W) / g.w_pt, gray).unwrap();
+    let bytes = r.jpeg(quality).unwrap();
+    VisionReader::new()
+        .read(&bytes)
+        .unwrap()
+        .iter()
+        .flat_map(|l| l.t.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>())
+        .collect()
+}
+
+#[test]
+fn zoom_images_keep_small_print_legible_at_the_gallery_quality() {
+    use crate::gallery::{ZOOM_QUALITY_COLOUR, ZOOM_QUALITY_GRAY};
+    let Some(_) = fixture("zoom_images_keep_small_print_legible_at_the_gallery_quality") else { return };
+    let tmp = std::env::temp_dir().join(format!("corpus-zoom-{}", std::process::id()));
+    fs::create_dir_all(&tmp).unwrap();
+    // A dense synthetic statement page at 150 dpi and a text page at 300 dpi.
+    let mut pages: Vec<(&str, Raster)> = Vec::new();
+    if let Some(p) = synth_page("rd_bank_p1") {
+        pages.push(("dense statement", p));
+    }
+    pages.push(("contract text", render_all(&vector_pdf(&docs::contract()[1..2]), &tmp.join("v.pdf"), 300.0).remove(0)));
+    for (name, raster) in pages {
+        let path = tmp.join("page.pdf");
+        fs::write(&path, scan_pdf(&[raster], Codec::Flate, None)).unwrap();
+        let reference = zoom_words(&path, false, 0.92);
+        assert!(reference.len() > 20, "{name}: the reference reads {} words", reference.len());
+        for (gray, q) in [(true, ZOOM_QUALITY_GRAY), (false, ZOOM_QUALITY_COLOUR)] {
+            let got = zoom_words(&path, gray, q);
+            let kept = reference.intersection(&got).count() as f64 / reference.len() as f64;
+            eprintln!("zoom legibility: {name}, gray={gray}, quality {q}: {:.1}% of the reference words kept", kept * 100.0);
+            assert!(kept >= 0.97, "{name}, gray={gray}, quality {q}: only {:.1}% of the words kept", kept * 100.0);
+        }
+    }
+    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]

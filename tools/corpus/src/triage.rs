@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::cg::Pdf;
+use crate::handwriting::{EVIDENCE_VERSION, analyse};
 use crate::lists::{ListedDoc, triage_pages};
 use crate::ocr::{PageScan, lines_from_vision, measure};
 use crate::run::hex;
@@ -47,12 +48,27 @@ pub struct DocCache {
     pub failed: Vec<PageFail>,
     /// Set when the file could not be opened at all.
     pub open_failed: Option<String>,
+    /// Pages whose handwriting evidence could not be computed (the page would not render the same).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hw_failed: Vec<u32>,
 }
 
 impl DocCache {
     pub fn complete(&self) -> bool {
         self.open_failed.is_some()
             || self.planned.iter().all(|n| self.pages.iter().any(|p| p.n == *n) || self.failed.iter().any(|f| f.n == *n))
+    }
+
+    /// Pages read that still lack current handwriting evidence.
+    pub fn hw_todo(&self) -> Vec<u32> {
+        if self.open_failed.is_some() {
+            return Vec::new();
+        }
+        self.pages
+            .iter()
+            .filter(|p| p.hw.as_ref().is_none_or(|e| e.v != EVIDENCE_VERSION) && !self.hw_failed.contains(&p.n))
+            .map(|p| p.n)
+            .collect()
     }
 }
 
@@ -156,6 +172,10 @@ pub struct TriageStats {
     pub docs_from_cache: usize,
     pub pages_read_now: usize,
     pub pages_cached: usize,
+    /// Pages that got handwriting evidence this run (Vision not involved).
+    pub hw_now: usize,
+    /// Pages read whose handwriting evidence is missing at the end.
+    pub hw_missing: usize,
     pub failures: BTreeMap<String, usize>,
     pub sampled_docs: usize,
     pub hash_changed: usize,
@@ -205,25 +225,50 @@ pub fn read_page(pdf: &Pdf, n: u32, dpi: f64, reader: &mut dyn Reader) -> Result
     let (ink, grid, rules) = measure(&raster);
     let jpeg = raster.jpeg(0.85).ok_or("encode")?;
     let lines = reader.read(&jpeg)?;
-    Ok(PageScan { n, w: raster.width, h: raster.height, lines, ink, grid, rules })
+    Ok(PageScan { n, w: raster.width, h: raster.height, lines, ink, grid, rules, hw: None })
 }
 
-/// Triage one document, reusing and extending its cache. Returns the cache and how many pages were
-/// read now.
-pub fn triage_doc(cfg: &TriageConfig, doc: &ListedDoc, sha: &str, reader: &mut dyn Reader) -> (DocCache, usize) {
+/// Add handwriting evidence to the pages of `c` that lack it: render each again (in colour for a
+/// colour scan) at the cache's dpi and measure it against the lines Vision already found. Vision is
+/// not run. Returns how many pages got evidence.
+pub fn add_handwriting(pdf: &Pdf, doc: &ListedDoc, c: &mut DocCache) -> usize {
+    let mut added = 0;
+    for n in c.hw_todo() {
+        let gray = doc.scan_page(n).map_or(doc.colour.as_str(), |p| p.colour.as_str());
+        let gray = matches!(gray, "bilevel" | "gray");
+        let ev = pdf.render(n as usize, c.dpi / 72.0, gray).and_then(|r| {
+            let p = c.pages.iter().find(|p| p.n == n)?;
+            (r.width == p.w && r.height == p.h).then(|| analyse(&r, &p.lines, &p.rules))
+        });
+        match ev {
+            Some(e) => {
+                if let Some(p) = c.pages.iter_mut().find(|p| p.n == n) {
+                    p.hw = Some(e);
+                    added += 1;
+                }
+            }
+            None => c.hw_failed.push(n),
+        }
+    }
+    added
+}
+
+/// Triage one document, reusing and extending its cache. Returns the cache, how many pages Vision
+/// read now and how many pages got handwriting evidence now.
+pub fn triage_doc(cfg: &TriageConfig, doc: &ListedDoc, sha: &str, reader: &mut dyn Reader) -> (DocCache, usize, usize) {
     let scan: Vec<u32> = doc.scan_pages.iter().map(|p| p.n).collect();
     let (planned, sampling) = triage_pages(&scan, cfg.cap);
     let mut c = match read_cache(&cfg.dir, sha) {
         Some(c) if c.planned == planned && (c.dpi - cfg.dpi).abs() < 1e-9 => c,
         _ => DocCache { version: CACHE_VERSION, sha256: sha.into(), sampling, planned, dpi: cfg.dpi, ..DocCache::default() },
     };
-    if c.complete() {
-        return (c, 0);
+    if c.complete() && c.hw_todo().is_empty() {
+        return (c, 0, 0);
     }
     let Some(pdf) = Pdf::open(&doc.path) else {
         c.open_failed = Some("open".into());
         let _ = write_cache(&cfg.dir, &c);
-        return (c, 0);
+        return (c, 0, 0);
     };
     c.pdf_pages = pdf.page_count() as u32;
     let mut done_now = 0;
@@ -246,8 +291,9 @@ pub fn triage_doc(cfg: &TriageConfig, doc: &ListedDoc, sha: &str, reader: &mut d
     }
     c.pages.sort_by_key(|p| p.n);
     c.failed.sort_by_key(|f| f.n);
+    let hw_now = add_handwriting(&pdf, doc, &mut c);
     let _ = write_cache(&cfg.dir, &c);
-    (c, done_now)
+    (c, done_now, hw_now)
 }
 
 /// Triage every document on `cfg.threads` threads (at most 6), longest first. `make_reader` builds
@@ -307,8 +353,16 @@ pub fn triage_all(
     write_atomic(&cfg.dir.join("triage").join("index.tsv"), tsv.as_bytes())?;
     let st = stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     let mut sum = format!(
-        "documents: {}\nfrom cache only: {}\npages read this run: {}\npages from cache: {}\ndocuments sampled (more than {} scan pages): {}\nfile hash differs from the survey: {}\nfailures:\n",
-        st.docs, st.docs_from_cache, st.pages_read_now, st.pages_cached, cfg.cap, st.sampled_docs, st.hash_changed
+        "documents: {}\nfrom cache only: {}\npages read this run: {}\npages from cache: {}\npages given handwriting evidence this run: {}\npages without handwriting evidence: {}\ndocuments sampled (more than {} scan pages): {}\nfile hash differs from the survey: {}\nfailures:\n",
+        st.docs,
+        st.docs_from_cache,
+        st.pages_read_now,
+        st.pages_cached,
+        st.hw_now,
+        st.hw_missing,
+        cfg.cap,
+        st.sampled_docs,
+        st.hash_changed
     );
     for (k, v) in &st.failures {
         let _ = writeln!(sum, "  {k}: {v}");
@@ -318,19 +372,21 @@ pub fn triage_all(
 }
 
 /// Count one document's outcome (`None` when its triage panicked) and make its index row.
-fn record(st: &mut TriageStats, doc: &ListedDoc, sha: String, out: Option<(DocCache, usize)>) -> IndexRow {
+fn record(st: &mut TriageStats, doc: &ListedDoc, sha: String, out: Option<(DocCache, usize, usize)>) -> IndexRow {
     st.docs += 1;
     if sha != doc.sha256 {
         st.hash_changed += 1;
     }
-    let Some((c, now)) = out else {
+    let Some((c, now, hw_now)) = out else {
         *st.failures.entry("doc_panic".into()).or_default() += 1;
         return IndexRow { path: doc.path.clone(), sha256: sha, status: "panic".into(), ..IndexRow::default() };
     };
-    if now == 0 {
+    if now == 0 && hw_now == 0 {
         st.docs_from_cache += 1;
     }
     st.pages_read_now += now;
+    st.hw_now += hw_now;
+    st.hw_missing += c.hw_todo().len() + c.hw_failed.len();
     st.pages_cached += c.pages.len() - now;
     if c.sampling != "all" {
         st.sampled_docs += 1;

@@ -17,16 +17,30 @@
 #           For `stat`, conditions joined by `&`: NAME OP NUMBER with OP one of >= <= > < =.
 #           NAME: pages scan_pages triaged words_per_page digit_share currency_per_page
 #           percents_per_page dates_per_page rules_per_page table_pages sig_pages stray_ink
-#           blank_share cover phone
+#           blank_share cover phone graphic_share hw_share hw_any_share
+#           A condition's number may be `$NAME` of a `param` line above it.
+#           graphic_share is the mean share of a page in photo or dense graphic blocks; hw_share
+#           and hw_any_share are the share of pages graded handwritten_page and the share graded
+#           with any handwriting (both come from the stroke evidence, not from how much of a page
+#           has no recognised text).
 #
 # Settings:
 #   cap N         phrases counted per rule (default 3)
 #   min_score N   a best score under N makes the document `unknown`
 #   low_margin N  a lead over the second kind of less than N marks the kind low-confidence
+#   param NAME N  a named threshold for conditions
 
 cap 3
 min_score 6
 low_margin 4
+
+# Handwritten notes and photos or graphics (the thresholds are guesses from synthetic pages).
+param hw_page_share 0.5     # a document is a handwritten note when this share of its pages is mostly handwriting
+param hw_some_share 0.25    # ... or weakly when this share is
+param note_words 200        # and Vision read fewer words a page than this
+param graphic_min 0.12      # a photo or graphic when this share of a page is picture on average
+param graphic_some 0.05     # ... or weakly at this share
+param graphic_words 80      # and Vision read fewer words a page than this
 
 trust                  8  title  revocable trust | living trust | family trust | irrevocable trust | trust agreement | declaration of trust | trust instrument | restatement of trust | amendment to trust | trust amendment | restated trust | certification of trust | certificate of trust | survivor's trust | bypass trust | qualified personal residence trust
 trust                  4  first  trustee | trustees | settlor | settlors | trustor | trustors | successor trustee | trust estate | trust property | the trust | co-trustee
@@ -113,9 +127,12 @@ letter_correspondence -2  stat   table_pages >= 1
 mail_envelope_or_flyer 6  first  presorted | first-class mail | first class mail | u.s. postage | us postage | postage paid | permit no | return service requested | change service requested | address service requested | current resident | or current resident | prsrt std | ecrwss | limited time | call now | act now | special offer | % off | free estimate | grand opening
 mail_envelope_or_flyer 2  stat   pages <= 2 & words_per_page < 150
 
-handwritten_note       8  stat   stray_ink >= 0.08 & words_per_page < 80
-handwritten_note       4  stat   stray_ink >= 0.04 & words_per_page < 150
+handwritten_note      10  stat   hw_share >= $hw_page_share & words_per_page < $note_words
+handwritten_note       4  stat   hw_share >= $hw_some_share & words_per_page < $note_words
 handwritten_note       2  first  to do | notes | memo | reminder | shopping list
+
+photo_or_graphic       8  stat   graphic_share >= $graphic_min & words_per_page < $graphic_words & hw_share < $hw_some_share
+photo_or_graphic       3  stat   graphic_share >= $graphic_some & words_per_page < $graphic_words & hw_share < $hw_some_share
 
 form_other             4  first  please print | please complete | please type or print | check one | check all that apply | applicant | signature of applicant | for office use only | office use only | application | if yes | if no | yes no | mm/dd/yyyy | print name | date signed
 form_other             2  stat   rules_per_page >= 12
