@@ -20,6 +20,13 @@
 //! does too (a doubled letter is a run of two). `100`/`101`, `10`/`01`,
 //! `abc`/`abd` and two equal texts do not.
 //!
+//! The relation knows nothing of fill runs. A reading's word that [differs
+//! from Vision's only in fill](super::fill::differ_only_in_fill)
+//! (`Total.....100` against `Total...100`) votes `Same` (module docs of
+//! [`correct`](super), "Comparison rules"), so its leader's length never
+//! makes a count dispute; two readings' texts that differ from Vision's in
+//! more than fill are compared as here, a leader's length included.
+//!
 //! Only runs of one character count. A repeated group of several characters
 //! is not a run: `*-*-*` and `*-*-*-*` do not differ in count (no character
 //! repeats next to itself), and are compared as any two texts are. A run that

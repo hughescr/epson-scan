@@ -68,7 +68,20 @@ once every run of one character is collapsed to one) is never replaced, however
 many readers agree: readers miscount such runs, and two can agree on the same
 wrong count. It is a *count dispute*, keeps Vision's word, and is labelled
 `(count)` in the summary. A repeated group (`*-*-*`) is not a run, and a run
-spread over several words (`. . .`) is aligned word by word as any text is.
+spread over several words (`. . .`, `* * *`) is aligned word by word as any
+text is. A reader's word that differs from Vision's word only in a *fill run*
+(three or more dots, leaders, underscores, dashes or rules, `=` or `~`, of one
+family on both sides) counts as the same word: `Total.....100` against
+`Total...100`, `wait...` against `wait…`, `Name:____` against
+`Name:__________`. Vision's text is kept, the reader confirms it, and nobody
+is asked to count dots. The text around the runs must be byte-identical, so
+`wait...` against `wait`, `end.____` against `end____`, dots against
+underscores, `A---B` against `A----B` (dashes between letters or digits are a
+separator) and bullets (`••••1234`, a mask, never fill) are decided as before.
+Nothing is rewritten or deleted because of fill. A reader that cuts a leader
+into a word of its own (`Title` `.....` `12` against Vision's `Title.....12`)
+or leaves it out is aligned as any reading is, which can leave a dispute
+(DESIGN.md, "Fill-equal is `Same`").
 Texts are compared trimmed, case-sensitive and by exact Unicode character,
 with no normalization, so a count slip together with any other difference (a
 different dash, `***–**–4821` against `***-***-4821`, a case, punctuation or
@@ -1851,8 +1864,14 @@ the text. The method is in the module docs of `src/consensus.rs` and
 - Tokens: as in `report`, except that `<hw>` and `</hw>` become a handwriting
   mark on the tokens between them and a token holding `[?]` votes
   "unreadable"; tokens are compared in Unicode NFC; case, punctuation and
-  digits are exact. A reading with no token (`<hw></hw>` alone, say) is not a
-  voter.
+  digits are exact; and fill runs (scand's fill characters,
+  `scand::correct::fill`: three or more dots, leaders, underscores, dashes,
+  `=`, `~` or box-drawing characters, single spaces allowed between them;
+  never bullets `•` `●` `∙`, which mask digits) are
+  split out of the words within a line, so `Contents.........1` is the tokens
+  `Contents`, `.........` and `1`, and `. . . .` is one token. Apple Vision's
+  words are split the same way, each token keeping its word's box. A reading
+  with no token (`<hw></hw>` alone, say) is not a voter.
 - Backbone and passes: per page, the usable hosted reading with the highest
   mean pairwise agreement with the others. Every reading is placed on it; a
   second pass places every reading, the backbone's included, on the pass-one
@@ -1948,12 +1967,12 @@ the text. The method is in the module docs of `src/consensus.rs` and
   two families); `boundary` (see Joins); `disputed` (every other text or
   `[?]` winner, and "nothing" winning against two or more readers' words);
   `single` ("nothing" winning against one reader's word); `filler` (every
-  text read in the column is a fill run: three or more underscores, dashes,
-  dots or leaders, or box-drawing characters, alone or mixed, such as a
-  form's blank `______` or a leader `........`; never a star mask like
-  `***-**-1234` and never digits). Filler stays in the text but is never
-  truth, never a count difference, never reviewed or audited, and `score`
-  ignores it. A column is digits
+  text read in the column is a fill run, alone or split out of a word: a
+  form's blank `______`, a leader `........` or `. . . .`, a rule, an
+  ellipsis; never a star or bullet mask like `***-**-1234` or `••••1234`,
+  `#`, `x`/`X`, digits or letters). Filler stays in the text but is never truth, never a count
+  difference, never reviewed or audited, and `score` ignores it. Two texts
+  that differ only in a fill run's length never differ in count. A column is digits
   when any candidate holds a digit (full-width digits included); each token
   also records the kind of its winner. Settled and probable are the
   reference's truth; count, boundary and disputed go to the user; single ones
@@ -2039,7 +2058,10 @@ repeated text), approximate and unknown.
 `review` writes `review/review.html`, one self-contained, owner-only page,
 and `review/frame.json`. The page holds two kinds of item. *Dispute
 buckets* hold the tokens that need a ruling and single-reader tokens, by the
-kind of the winning text, in this order: count differences; amounts whose
+kind of the winning text, in this order: count differences (only where every
+run the candidates differ in is of digits, letters or mask characters `*`
+`#` `∗` `•` `●`; a count of full stops or hyphens goes to the bucket its kind
+gives a disputed token, and a fill run is never a count); amounts whose
 candidates differ in their digits; other amounts; dates; identifiers (four
 or more digits); other numbers; words; presence (one text against "nothing"
 or `[?]`); word boundaries; punctuation; single reader (shown last). Digits
@@ -2073,7 +2095,8 @@ the page steps down to 125 and then 100 dpi if it would be over 150 MB.
 `review` prints the items by location (and how many precise ones are on a
 repeated text), the resolution used and the page's size. Dispute items also
 show the winner's kind and the column's, whether the line order is
-uncertain, and the candidates with their readers by family.
+uncertain, and the candidates with their readers by family; a count item
+also says in one line what differs, run by run (`2 vs 3 × `*``).
 
 The page loads nothing: its Content-Security-Policy allows only its own
 script and style (by SHA-256), `data:` images, no `<base>` and no form

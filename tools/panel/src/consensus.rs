@@ -162,7 +162,7 @@
 //!   at most one with "nothing"; more than half the capped weight; at most
 //!   one `[?]`; no ambiguous dissent; no carried presence conflict.
 //! - **count**: the winner and another reader's text differ only in how many
-//!   times a character repeats ([`differ_in_count`]), for a digit or
+//!   times a character repeats ([`counts_differ`]), for a digit or
 //!   punctuation token, or for a word when that other text has readers of two
 //!   or more families. Agreement is no evidence about a count.
 //! - **boundary**: what would be `disputed`, where every vote is either a
@@ -173,12 +173,18 @@
 //! - **single**: "nothing" wins against one reader's word (a possible
 //!   hallucination, or the only reader who saw it). Not in the reference text.
 //! - **filler**: every text read in the column is a fill run ([`is_filler`]:
-//!   three or more underscores, dashes, dots or box-drawing characters, the
-//!   same or mixed: form blanks, leader dots, rules) and the winner is a text
-//!   or "nothing". In the text when a text wins; never truth, never reviewed
-//!   (so never a count difference), and left out of the reliability that
-//!   sets the weights. Star masks and anything with a digit or letter are not
-//!   fill runs.
+//!   three or more dots, leaders, underscores, dashes, `=`, `~` or
+//!   box-drawing characters, the same or mixed: form blanks, leader dots,
+//!   rules, an ellipsis) and the winner is a text or "nothing". In the text
+//!   when a text wins; never truth, never reviewed or audited (so never a
+//!   count difference), and left out of the reliability that sets the
+//!   weights. Bullets (`•` `●` `∙`, which mask digits), star masks, `#`,
+//!   `x`/`X` and anything with a digit or letter are not fill runs. A fill
+//!   run glued to a word is a token of its own ([`crate::reading`]), so
+//!   `Contents.........1` is the tokens `Contents`, the filler `.........`
+//!   and `1`, each a column of its own, and no reader's dot count is ever a
+//!   count difference: two texts that differ only in a fill run's length do
+//!   not [count as differing](counts_differ).
 //!
 //! A *presence conflict*: words and "nothing" in one column, with "nothing"
 //! from two or more presence families, or "nothing" winning against two or
@@ -196,7 +202,7 @@ use crate::agree::bag_matched;
 use crate::reading::Reading;
 
 /// The version of the method, part of the reference's generation id.
-pub const ALGO_VERSION: &str = "panel-consensus/5";
+pub const ALGO_VERSION: &str = "panel-consensus/7";
 
 /// The nine readers, in report order (the same as [`crate::report::READERS`]).
 pub const N: usize = 9;
@@ -550,52 +556,85 @@ impl Default for Placing {
 /// The fewest tokens of a line placed by its exact content.
 pub const EXACT_MIN_TOKENS: usize = 3;
 
-/// The shortest fill run that is filler, in fill characters (an ellipsis
-/// counts as its dots).
-pub const FILLER_MIN: usize = 3;
+/// Whether token `t` is a fill run and nothing else (scand's one definition,
+/// [`scand::correct::fill::is_fill`]): three or more dots, leaders,
+/// underscores, dashes, `=`, `~` or box-drawing characters, the same or
+/// mixed, single spaces allowed between them. Star masks (`***-**-1234`),
+/// `#`, `x`/`X` and anything with a digit or letter are not. A fill run
+/// glued to a word is a token of its own ([`crate::reading::split_fill`]).
+pub fn is_filler(t: &str) -> bool {
+    scand::correct::fill::is_fill(t)
+}
 
-/// How many fill characters `c` stands for (0: not a fill character):
-/// underscores, dashes, dots and leaders, box drawing.
-fn fill_width(c: char) -> usize {
-    match c {
-        // Underscores; dashes and minus signs; dots and leaders; box drawing.
-        '_'
-        | '\u{2017}'
-        | '\u{ff3f}'
-        | '\u{fe4d}'
-        | '\u{fe4e}'
-        | '\u{fe4f}'
-        | '-'
-        | '\u{2010}'..='\u{2015}'
-        | '\u{2212}'
-        | '\u{fe58}'
-        | '\u{fe63}'
-        | '\u{ff0d}'
-        | '.'
-        | '\u{00b7}'
-        | '\u{2024}'
-        | '\u{2027}'
-        | '\u{2219}'
-        | '\u{ff0e}'
-        | '\u{2500}'..='\u{257f}' => 1,
-        '\u{2025}' => 2,
-        '\u{2026}' | '\u{22ef}' => 3,
-        _ => 0,
+/// The panel's count relation: `a` and `b` [differ in count](differ_in_count)
+/// and are not [equal modulo fill](equal_modulo_fill), so a fill run's
+/// length is never a count difference.
+pub fn counts_differ(a: &str, b: &str) -> bool {
+    differ_in_count(a, b) && !equal_modulo_fill(a, b)
+}
+
+/// Whether `a` and `b` are equal modulo fill: after trimming, they are the
+/// same characters except where one of them has a fill run
+/// ([`scand::correct::fill::runs`]), which stands for any fill characters
+/// and spaces (none included) at that place in the other: `Contents.....1`
+/// and `Contents..1`, `wait...` and `wait`, `a...b` and `ab`, `Name:______`
+/// and `Name: ___`. Texts with no fill run are equal modulo fill only when
+/// equal. Looser than the correction's rule
+/// ([`scand::correct::fill::differ_only_in_fill`]); the panel uses it only
+/// to keep a fill run's length out of its count class. Allocates only when a
+/// text holds a fill character.
+pub fn equal_modulo_fill(a: &str, b: &str) -> bool {
+    use scand::correct::fill::is_fill_char;
+    let (a, b) = (a.trim(), b.trim());
+    if a == b {
+        return true;
+    }
+    if !a.chars().any(is_fill_char) && !b.chars().any(is_fill_char) {
+        return false;
+    }
+    let (left, right) = (fill_skeleton(a), fill_skeleton(b));
+    if !left.iter().chain(&right).any(Option::is_none) {
+        return false;
+    }
+    // A fill run (`None`) on either side takes every fill character, space
+    // and fill run at that place on both.
+    let absorbs = |item: &Option<char>| item.is_none_or(|c| is_fill_char(c) || c.is_whitespace());
+    let (mut at_left, mut at_right) = (0, 0);
+    loop {
+        if left.get(at_left) == Some(&None) || right.get(at_right) == Some(&None) {
+            while left.get(at_left).is_some_and(absorbs) {
+                at_left += 1;
+            }
+            while right.get(at_right).is_some_and(absorbs) {
+                at_right += 1;
+            }
+            continue;
+        }
+        match (left.get(at_left), right.get(at_right)) {
+            (None, None) => return true,
+            (Some(l), Some(r)) if l == r => {
+                at_left += 1;
+                at_right += 1;
+            }
+            _ => return false,
+        }
     }
 }
 
-/// Whether `t` is a fill run: only underscores, dashes, dots or box drawing,
-/// [`FILLER_MIN`] or more of them, the same or mixed. Star masks
-/// (`***-**-1234`) and anything with a digit or letter are not.
-pub fn is_filler(t: &str) -> bool {
-    let mut n = 0;
-    for c in t.chars() {
-        match fill_width(c) {
-            0 => return false,
-            w => n += w,
+/// `text`'s characters with each fill run as one `None`.
+fn fill_skeleton(text: &str) -> Vec<Option<char>> {
+    let runs = scand::correct::fill::runs(text);
+    let mut out = Vec::with_capacity(text.len());
+    let mut next = runs.iter().peekable();
+    for (at, c) in text.char_indices() {
+        while next.next_if(|r| r.end <= at).is_some() {}
+        match next.peek() {
+            Some(r) if r.start == at => out.push(None),
+            Some(r) if r.start < at => {}
+            _ => out.push(Some(c)),
         }
     }
-    n >= FILLER_MIN
+    out
 }
 
 /// Why a token is not `settled` ([`Token::why`]), one bit each.
@@ -1989,7 +2028,7 @@ fn decide(col: &Col, w: &Weights, rules: &Rules) -> Token {
         }
         Val::Text(win) => {
             let count = tally.iter().any(|t| {
-                t.val.text().is_some_and(|x| differ_in_count(win, x)) && (kind != Kind::Word || family_count(t.families) >= 2)
+                t.val.text().is_some_and(|x| counts_differ(win, x)) && (kind != Kind::Word || family_count(t.families) >= 2)
             });
             if count {
                 reasons |= why::COUNT;

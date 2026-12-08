@@ -1810,8 +1810,8 @@ pub fn build(run_: &Run<'_>) -> Result<String, String> {
         s,
         "Tokens per class. in-text = tokens whose winner is a text or [?] (in the reference text); review tokens whose\n\
          winner is 'nothing' are not in the text and are counted apart; filler = fill runs (form blanks, leader dots,\n\
-         rules: three or more underscores, dashes, dots or box-drawing characters), kept in the text, never truth,\n\
-         never reviewed:"
+         rules: three or more dots, underscores, dashes, =, ~ or box-drawing characters, alone or split out of a\n\
+         word), kept in the text, never truth, never reviewed:"
     );
     let _ = writeln!(
         s,

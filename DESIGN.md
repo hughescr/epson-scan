@@ -1188,6 +1188,55 @@ read down each column in turn.
      get `Missing` votes (ordinary disputes); a reading's extra words are
      insertions, never placed and never candidates. The rule only turns
      replacements into disputes.
+   - **Fill-equal is `Same`** (`scand::correct::fill::differ_only_in_fill`).
+     Nobody can or should count leader dots or the characters of a blank's
+     underline, so a reading's word that the alignment pairs with a Vision
+     word and that differs from it only in a fill run's length or characters
+     votes `Same` (both classes): Vision's text is kept, the reader confirms
+     Vision's word (which stops a replacement by others, as any agreeing
+     reader does), and there is no count dispute and no tiebreak. That is
+     the only thing fill changes: alignment, the guardrail's counts, class A
+     and B, moved texts, votes beside an insertion and the count rule see
+     the words exactly as they are, and nothing is ever rewritten or deleted
+     because of fill. The definition is strict. Fill characters come in
+     families: dots and leaders (`.` `·` `․` `‧` `．`, `‥` as two, `…` `⋯`
+     as three), underscores (`_` `‗` `＿` `﹍` `﹎` `﹏`), dashes and rules
+     (`-` `‐` `‑` `‒` `–` `—` `―` `−` `﹘` `﹣` `－` `‾`, `⸺` as two, `⸻` as
+     three, box drawing U+2500–U+257F), `=` `＝`, and `~` `～`. Bullets (`•`
+     `●` `∙`) mask digits (`••••1234`) and are never fill, nor are stars,
+     `#`, `x`/`X`, digits or letters. Within a word a fill run is a maximal
+     stretch of one family's characters standing for three or more, where a
+     full stop or hyphen belongs to it only if the whole stretch is that one
+     character (`end.` before `_____` keeps its full stop; `-` before `———`
+     is text); a stretch of dashes standing for fewer than five with a
+     letter or digit on both sides (`A---B`, `12----34`) is a separator, not
+     a run. Two words differ only in fill when both have runs, as many, pairwise
+     of one family, with byte-identical text before, between and after them:
+     `Total.....100`/`Total...100`, `wait...`/`wait…`, `........`/`...`,
+     `Name:____`/`Name:__________`. Not: `wait...`/`wait`, `..`/`.....`,
+     `end.____`/`end____`, `Balance...-5`/`Balance...5`, dots against
+     underscores, `A---B`/`A----B`, `••••1234`/`•••1234`: those are decided
+     as before (a count dispute where the rule says so).
+
+     *Known limit, deliberately left:* a reader that tokenises a leader
+     differently from Vision (Vision `Title.....12`, the reader `Title`
+     `.....` `12`, or `Title 12` with the leader left out), a reader whose
+     rule is another family (Vision's `_________` for a receipt's printed
+     `-----` line), and a reader whose many leaders all differ in length
+     (every such word counts as differing toward the guardrail, so the
+     reading can be set aside or kept re-ordered) are aligned and judged as
+     any reading is. That leaves some disputes, `Missing` votes and
+     insertions; it makes no replacement the rule-off code would not. On the
+     synthetic everyday set (362 pages, two engine readers aligned per page
+     against Vision), 52 pages hold a fill run; of the Vision words with a
+     run, the readers matched 1 by the rule alone and none exactly, paired 19
+     with a word of another family or other text, 19 with a word that has no
+     run (a split or omitted leader), and left 13 unpaired, outside readings
+     the guardrail discarded; readers also had 47 fill runs as words of
+     their own that Vision had glued or lacked. On that set fill mostly
+     marks rules and blanks, where the readers' tokens and families differ
+     from Vision's, so the rule's gain there is small; its gain is on
+     leaders and blanks that the readers tokenise as Vision does.
    - **Digit rule:** a word whose Vision text or replacement contains a digit
      is replaced only if at least two readers agree on the replacement. The
      Replace rule already needs two agreeing readings, so today this rule

@@ -8,7 +8,7 @@ fn buckets_put_counts_and_amounts_first() {
     assert_eq!(bucket("disputed", "digits", "12/31/2025", false, false), Some(Bucket::Dates));
     assert_eq!(bucket("disputed", "digits", "4417123", true, false), Some(Bucket::Identifiers));
     assert_eq!(bucket("disputed", "digits", "12", false, false), Some(Bucket::Numbers));
-    assert_eq!(bucket("count", "punct", "....", false, false), Some(Bucket::Counts));
+    assert_eq!(bucket("count", "punct", "***", false, false), Some(Bucket::Counts));
     assert_eq!(bucket("boundary", "word", "cannot", false, false), Some(Bucket::Boundary));
     assert_eq!(bucket("disputed", "word", "fee", true, false), Some(Bucket::Presence));
     assert_eq!(bucket("disputed", "punct", ";", false, false), Some(Bucket::Punctuation));
@@ -409,6 +409,49 @@ fn wrong_place_is_its_own_answer() {
     let toks = load_tokens(&dir, "p").unwrap();
     assert_eq!(toks.iter().filter(|t| t["class"] == "disputed").count(), 2);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_count_item_says_what_differs() {
+    let runs = count_runs(&["***-**-0418", "***-***-0418", "***-**-0418"]);
+    assert_eq!(runs, [('*', vec![2, 3])]);
+    assert_eq!(count_note(&runs), "2 vs 3 × `*`");
+    assert!(is_countable(&runs));
+    let runs = count_runs(&["1000", "10000", "100"]);
+    assert_eq!(count_note(&runs), "3 vs 4 vs 2 × `0`");
+    let runs = count_runs(&["**-*", "*-**"]);
+    assert_eq!(count_note(&runs), "2 vs 1 × `*`; 1 vs 2 × `*`");
+    // Letters count too; a candidate with other characters is left out.
+    let runs = count_runs(&["Hello", "Helo", "Hallo"]);
+    assert_eq!((count_note(&runs).as_str(), is_countable(&runs)), ("2 vs 1 × `l`", true));
+    // Runs of punctuation are not for counting; nor is nothing.
+    assert!(!is_countable(&count_runs(&["end..", "end."])));
+    assert!(!is_countable(&count_runs(&["a--b", "a-b"])));
+    assert!(!is_countable(&count_runs(&["abc", "abd"])));
+}
+
+#[test]
+fn only_counts_of_digits_letters_and_masks_are_count_items() {
+    use crate::consensus::{N, Options, page};
+    use crate::reading::Reading;
+    // The bucket of the middle token of a three-word line, with all readers
+    // reading `most` there and readers 0 and 4 `other`.
+    let middle = |most: &str, other: &str| {
+        let texts: [String; N] = std::array::from_fn(|r| format!("Ref {} ok", if r == 0 || r == 4 { other } else { most }));
+        let readings: [Option<Reading>; N] = std::array::from_fn(|r| Some(Reading::parse(&texts[r]).unwrap()));
+        let refs: [Option<&Reading>; N] = std::array::from_fn(|r| readings[r].as_ref());
+        let p = page(&refs, &Options::default(), &mut scand::correct::Aligner::new());
+        assert_eq!(p.tokens.len(), 3);
+        (p.tokens[1].class, bucket_of(&p.tokens[1]))
+    };
+    assert_eq!(middle("***-**-0418", "***-***-0418"), (Class::Count, Some(Bucket::Counts)));
+    assert_eq!(middle("1000", "10000"), (Class::Count, Some(Bucket::Counts)));
+    // A count of full stops or hyphens goes where its kind puts a disputed
+    // token: nobody is asked to count punctuation.
+    assert_eq!(middle("a--b", "a-b"), (Class::Count, Some(Bucket::Words)));
+    assert_eq!(middle("..", "."), (Class::Count, Some(Bucket::Punctuation)));
+    // A fill run's length is no count at all.
+    assert_eq!(middle("......", "...").0, Class::Filler);
 }
 
 #[test]

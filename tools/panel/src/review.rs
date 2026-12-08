@@ -14,7 +14,10 @@
 //! *Dispute buckets* hold the tokens that need a ruling (count, disputed,
 //! boundary) and single readers' words ([`bucket`]), by the kind of the
 //! token's winner (for a "nothing" winner, of its best text): count
-//! differences; amounts whose candidates differ in their digits; other
+//! differences (only where every run the candidates differ in is of digits,
+//! letters or mask characters, [`is_countable`]; a count of other
+//! characters, full stops or hyphens, goes where its kind puts a disputed
+//! token, and a fill run is never a count at all); amounts whose candidates differ in their digits; other
 //! amounts; dates; identifiers (four or more digits); other numbers; words;
 //! presence (one text against "nothing" or `[?]`, or a presence conflict);
 //! boundary (the readers agree on the characters and differ in token
@@ -94,7 +97,8 @@
 //! every `<`, `>`, `&`, U+2028 and U+2029 escaped, so no page text can end
 //! the data block. Owner-only file in an owner-only folder. Dispute items:
 //! keys 1–9 choose a reading, 0 "none of these" (type the text), x not
-//! there, u unreadable, s skip. Audit items show the reference token with its
+//! there, u unreadable, s skip. A count item states in one line what its
+//! candidates differ in, run by run (`3 vs 4 × `*``, [`count_note`]). Audit items show the reference token with its
 //! line and one line either side: c correct, w wrong (type the right text),
 //! x not there, u unreadable, s skip. On every item, l: wrong place shown.
 //! Arrows or j/k move, n jumps to the next item without a ruling.
@@ -422,12 +426,74 @@ pub fn digits_differ<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
 }
 
 /// The bucket of a consensus token, dispute or audit (stored in its token
-/// line at build time).
+/// line at build time). A count token goes to the count differences only
+/// when every run its candidates differ in is of digits, letters or mask
+/// characters ([`count_runs`], [`is_countable`]); any other (a run of full
+/// stops or hyphens, say) goes to the bucket its kind gives a disputed
+/// token, so nobody is asked to count punctuation.
 pub fn bucket_of(t: &Token) -> Option<Bucket> {
     let text = token_text(t).unwrap_or("");
     let cands = t.candidates();
     let differ = digits_differ(cands.iter().filter_map(|(v, _)| v.text()));
-    bucket(t.class.as_str(), t.win_kind.as_str(), text, is_presence(t), differ).or_else(|| stratum(t))
+    let mut class = t.class.as_str();
+    if t.class == Class::Count {
+        let texts: Vec<&str> = t.winner.text().into_iter().chain(cands.iter().filter_map(|(v, _)| v.text())).collect();
+        if !is_countable(&count_runs(&texts)) {
+            class = "disputed";
+        }
+    }
+    bucket(class, t.win_kind.as_str(), text, is_presence(t), differ).or_else(|| stratum(t))
+}
+
+/// Whether the human can be asked to count character `c`: a digit, a
+/// letter, or a mask character (`*`, `#`, `∗`, `•`, `●`).
+pub fn countable_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '*' | '#' | '\u{2217}' | '\u{2022}' | '\u{25cf}')
+}
+
+/// Whether the runs a count token differs in ([`count_runs`]) are all of
+/// characters a human can be asked to count ([`countable_char`]), and there
+/// is one.
+pub fn is_countable(runs: &[(char, Vec<usize>)]) -> bool {
+    !runs.is_empty() && runs.iter().all(|(c, _)| countable_char(*c))
+}
+
+/// The runs of one character in which `texts` (the winner first, then the
+/// other candidates) differ in count: among the texts with the winner's
+/// characters run for run ([`scand::correct::count::runs`]), each run whose
+/// length differs, with its character and the lengths given, distinct, in
+/// the texts' order. Empty when no text differs from the winner in a count.
+pub fn count_runs(texts: &[&str]) -> Vec<(char, Vec<usize>)> {
+    use scand::correct::count::runs;
+    let Some(first) = texts.first() else { return Vec::new() };
+    let chars = |t: &str| runs(t.trim()).map(|(c, _)| c).collect::<Vec<char>>();
+    let base = chars(first);
+    let group: Vec<Vec<(char, usize)>> = texts.iter().filter(|t| chars(t) == base).map(|t| runs(t.trim()).collect()).collect();
+    let mut out = Vec::new();
+    for (k, &c) in base.iter().enumerate() {
+        let mut lengths: Vec<usize> = Vec::new();
+        for g in &group {
+            if !lengths.contains(&g[k].1) {
+                lengths.push(g[k].1);
+            }
+        }
+        if lengths.len() > 1 {
+            out.push((c, lengths));
+        }
+    }
+    out
+}
+
+/// One line saying what a count item's candidates differ in, run by run:
+/// `3 vs 4 × `*``; several runs joined by `; `.
+pub fn count_note(runs: &[(char, Vec<usize>)]) -> String {
+    runs.iter()
+        .map(|(c, lengths)| {
+            let lengths: Vec<String> = lengths.iter().map(ToString::to_string).collect();
+            format!("{} × `{c}`", lengths.join(" vs "))
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// The key of a token's winner at build time.
@@ -901,6 +967,20 @@ fn items_of(
                         .collect()
                 })
                 .unwrap_or_default();
+            // What a count item's candidates differ in, so nobody hunts for
+            // it: the winner first, then the other candidates.
+            let count_note = (p.bucket == Bucket::Counts).then(|| {
+                let winner = t.get("win_key").and_then(Value::as_str).and_then(|k| k.strip_prefix("t:"));
+                let texts: Vec<&str> = winner
+                    .into_iter()
+                    .chain(t.get("cands").and_then(Value::as_array).into_iter().flatten().filter_map(|c| {
+                        (c.get("val").and_then(Value::as_str) == Some("text"))
+                            .then(|| c.get("text").and_then(Value::as_str))
+                            .flatten()
+                    }))
+                    .collect();
+                count_note(&count_runs(&texts))
+            });
             items.push((
                 i,
                 json!({
@@ -926,6 +1006,7 @@ fn items_of(
                     "context_after": after,
                     "context_next": next,
                     "cands": cands,
+                    "count_note": count_note,
                 }),
             ));
         }

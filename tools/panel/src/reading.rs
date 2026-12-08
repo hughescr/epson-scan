@@ -15,15 +15,36 @@
 //! A reading with no token (nothing, or only markers such as `<hw></hw>`) is
 //! empty: the consensus treats it as no reading, not as a vote that the page
 //! holds nothing.
+//!
+//! Fill runs are split out of the words ([`split_fill`], with scand's one
+//! definition, [`scand::correct::fill`]): within a line, a word that holds a
+//! fill run glued to text becomes its text parts and the run, each a token
+//! (`Contents.........1` is `Contents`, `.........`, `1`), and a run spread
+//! over several words (`. . . .`) is one token. So leader dots, the
+//! underscores of a blank and rules are tokens of their own, whatever they
+//! are glued to, and the words beside them are compared on their own.
 
 use std::ops::Range;
 
+use scand::correct::fill;
 use scand::reader::sanitise::sanitise;
 use unicode_normalization::UnicodeNormalization;
 
 /// `w` in Unicode NFC.
 pub fn nfc(w: &str) -> String {
     w.nfc().collect()
+}
+
+/// The tokens of one line's words `words` with the fill runs split out (see
+/// the module docs): each word's text parts and fill runs, in order, a run
+/// spread over several words one token (its words joined by single spaces);
+/// with each token the range of `words` it comes from. A line with no fill
+/// run is its words, unchanged.
+pub fn split_fill<S: AsRef<str>>(words: &[S]) -> Vec<(String, Range<usize>)> {
+    if !fill::has_fill(words) {
+        return words.iter().enumerate().map(|(i, w)| (w.as_ref().to_owned(), i..i + 1)).collect();
+    }
+    fill::parts(words).iter().map(|p| (p.text(words).into_owned(), p.words.clone())).collect()
 }
 
 use crate::prompt::{HW_CLOSE, HW_OPEN, UNREADABLE};
@@ -66,15 +87,25 @@ impl Reading {
         let clean = sanitise(raw).map_err(|e| e.to_string())?;
         let mut out = Self::default();
         let mut hw = false;
+        let mut words: Vec<String> = Vec::new();
+        let mut marks: Vec<bool> = Vec::new();
         for line in clean.lines() {
             let start = out.toks.len();
             let marked = line.replace(HW_OPEN, OPEN).replace(HW_CLOSE, CLOSE);
+            words.clear();
+            marks.clear();
             for word in marked.split_whitespace() {
                 match word {
                     "\u{1}open\u{1}" => hw = true,
                     "\u{1}close\u{1}" => hw = false,
-                    w => out.toks.push(Tok { hw, ..Tok::plain(w) }),
+                    w => {
+                        words.push(nfc(w));
+                        marks.push(hw);
+                    }
                 }
+            }
+            for (text, from) in split_fill(&words) {
+                out.toks.push(Tok { hw: marks[from.start], ..Tok::plain(&text) });
             }
             if out.toks.len() > start {
                 out.lines.push(start..out.toks.len());
@@ -89,7 +120,8 @@ impl Reading {
         let mut out = Self::default();
         for l in lines {
             let start = out.toks.len();
-            out.toks.extend(l.as_ref().split_whitespace().map(Tok::plain));
+            let words: Vec<String> = l.as_ref().split_whitespace().map(nfc).collect();
+            out.toks.extend(split_fill(&words).iter().map(|(t, _)| Tok::plain(t)));
             if out.toks.len() > start {
                 out.lines.push(start..out.toks.len());
             }
@@ -181,6 +213,29 @@ mod tests {
         assert_eq!(composed.texts(), decomposed.texts());
         // Full-width digits are not folded (NFC is not NFKC).
         assert_eq!(Reading::parse("\u{ff11}").unwrap().texts(), ["\u{ff11}"]);
+    }
+
+    #[test]
+    fn fill_runs_are_split_out_of_their_words() {
+        let r = Reading::parse("Contents.........1\nGlossary . . . . 9\nName:______ <hw>Date:___</hw>\nwait... now").unwrap();
+        assert_eq!(
+            r.texts(),
+            ["Contents", ".........", "1", "Glossary", ". . . .", "9", "Name:", "______", "Date:", "___", "wait", "...", "now"]
+        );
+        assert_eq!(r.lines, [0..3, 3..6, 6..10, 10..13]);
+        // A split token keeps its word's handwriting mark.
+        let hw: Vec<bool> = r.toks.iter().map(|t| t.hw).collect();
+        assert_eq!(hw[6..10], [false, false, true, true]);
+        // Masks, two dots and words with no fill run stay whole.
+        assert_eq!(Reading::parse("***-**-0418 end.. x-y").unwrap().texts(), ["***-**-0418", "end..", "x-y"]);
+        // Bullets mask digits: never split out.
+        assert_eq!(
+            Reading::parse("Card \u{2022}\u{2022}\u{2022}\u{2022}1234").unwrap().texts(),
+            ["Card", "\u{2022}\u{2022}\u{2022}\u{2022}1234"]
+        );
+        // A run never spans lines.
+        assert_eq!(Reading::from_lines(&["a .", ". b"]).texts(), ["a", ".", ".", "b"]);
+        assert_eq!(Reading::from_lines(&["Total-.-.-5"]).texts(), ["Total", "-.-.-", "5"]);
     }
 
     #[test]

@@ -88,12 +88,171 @@ fn count_differences_are_their_own_class() {
 
 #[test]
 fn filler_runs_are_recognised_and_masks_are_not() {
-    for t in ["___", "______", "---", "...", "-_-", "\u{2026}", "\u{2500}\u{2500}\u{2500}", "._.", "\u{2014}\u{2014}\u{2014}"] {
+    for t in [
+        "___",
+        "______",
+        "---",
+        "...",
+        "-_-",
+        "\u{2026}",
+        "\u{2500}\u{2500}\u{2500}",
+        "._.",
+        "\u{2014}\u{2014}\u{2014}",
+        "_ _ _",
+        ". . . .",
+        "===",
+        "~~~",
+    ] {
         assert!(is_filler(t), "{t:?}");
     }
-    for t in ["__", "--", "..", "\u{2026}x", "***-**-1234", "***", "123", "1___", "_ _ _", "", "-1-", "A..."] {
+    for t in ["__", "--", "..", ". .", "\u{2026}x", "***-**-1234", "***", "###", "XXX", "123", "1___", "", "-1-", "A..."] {
         assert!(!is_filler(t), "{t:?}");
     }
+    // Bullets mask digits: never filler.
+    for t in [
+        "\u{2022}\u{2022}\u{2022}",
+        "\u{2219}\u{2219}\u{2219}",
+        "\u{25cf}\u{25cf}\u{25cf}",
+        "\u{2022}\u{2022}\u{2022}\u{2022}1234",
+    ] {
+        assert!(!is_filler(t), "{t:?}");
+    }
+}
+
+#[test]
+fn equal_modulo_fill_ignores_run_lengths_and_fill_beside_a_run() {
+    assert!(equal_modulo_fill("Contents.....1", "Contents..........1"));
+    assert!(equal_modulo_fill("Contents.....1", "Contents_-_-_1"));
+    assert!(equal_modulo_fill("wait...", "wait"));
+    assert!(equal_modulo_fill("wait\u{2026}", "wait..."));
+    assert!(equal_modulo_fill("Contents..", "Contents....."));
+    assert!(equal_modulo_fill("......", "___"));
+    assert!(equal_modulo_fill("Contents..1", "Contents.........1"));
+    assert!(equal_modulo_fill("a...b", "ab"));
+    assert!(equal_modulo_fill("Name:______", "Name: ____"));
+    assert!(!equal_modulo_fill("Contents..1", "Contents.1"));
+    assert!(!equal_modulo_fill("a...b", "a...c"));
+    assert!(!equal_modulo_fill("Contents.....1", "Contents.....7"));
+    assert!(!equal_modulo_fill("Contents.....10", "Contents.....100"));
+    assert!(!equal_modulo_fill("end.", "end"));
+    assert!(!equal_modulo_fill(".", ".."));
+    assert!(!equal_modulo_fill("***-**-0418", "***-***-0418"));
+    // Bullets are no fill: a count.
+    assert!(!equal_modulo_fill("\u{2022}\u{2022}\u{2022}\u{2022}1234", "\u{2022}\u{2022}\u{2022}1234"));
+    assert!(counts_differ("\u{2022}\u{2022}\u{2022}\u{2022}1234", "\u{2022}\u{2022}\u{2022}1234"));
+    assert!(counts_differ("1000", "10000"));
+    assert!(counts_differ("..", "."));
+    assert!(!counts_differ("......", "..."));
+    assert!(!counts_differ("Index.....1", "Index..........1"));
+}
+
+#[test]
+fn bullets_are_a_counted_mask_not_filler() {
+    let mut x = [Some("Card \u{2022}\u{2022}\u{2022}\u{2022}1234"); N];
+    x[4] = Some("Card \u{2022}\u{2022}\u{2022}1234");
+    x[7] = Some("Card \u{2022}\u{2022}\u{2022}1234");
+    let p = run(x);
+    assert_eq!(class_of(&p, "\u{2022}\u{2022}\u{2022}\u{2022}1234"), [Class::Count], "{:?}", classes(&p));
+    assert!(p.tokens.iter().all(|t| t.class != Class::Filler), "{:?}", classes(&p));
+}
+
+/// No token of `p` is a count difference, and the tokens standing for each
+/// of `words` are settled.
+fn words_settled_no_count(p: &PageConsensus, words: &[&str]) {
+    assert!(p.tokens.iter().all(|t| t.class != Class::Count), "{:?}", classes(p));
+    for w in words {
+        assert_eq!(class_of(p, w), [Class::Settled], "{w}: {:?}", classes(p));
+    }
+}
+
+#[test]
+fn glued_leaders_of_different_lengths_are_filler_beside_settled_words() {
+    let mut x = [Some("Preface.........3\nEarly winters.............11"); N];
+    x[0] = Some("Preface..............3\nEarly winters.....11");
+    x[3] = Some("Preface.....3\nEarly winters..........................11");
+    x[6] = Some("Preface\u{2026}\u{2026}3\nEarly winters\u{00b7}\u{00b7}\u{00b7}\u{00b7}11");
+    let p = run(x);
+    words_settled_no_count(&p, &["Preface", "3", "Early", "winters", "11"]);
+    let fillers: Vec<&Token> = p.tokens.iter().filter(|t| t.class == Class::Filler).collect();
+    assert_eq!(fillers.len(), 2, "{:?}", classes(&p));
+    assert!(fillers.iter().all(|t| t.why == 0 && !t.class.needs_ruling() && !t.class.is_truth()));
+    // The text keeps the winning leader in its own place.
+    assert_eq!(p.text(), "Preface ......... 3\nEarly winters ............. 11\n");
+}
+
+#[test]
+fn spaced_leaders_are_one_filler_token() {
+    let mut x = [Some("Glossary . . . . . . 9"); N];
+    x[1] = Some("Glossary..........9");
+    x[4] = Some("Glossary ....... 9");
+    x[7] = Some("Glossary. . . 9");
+    let p = run(x);
+    words_settled_no_count(&p, &["Glossary", "9"]);
+    assert_eq!(p.tokens.iter().filter(|t| t.class == Class::Filler).count(), 1, "{:?}", classes(&p));
+}
+
+#[test]
+fn underscores_glued_to_a_label_and_a_ruled_line_are_filler() {
+    let mut x = [Some("Name:______ Date:________\n----------------\nSigned"); N];
+    x[0] = Some("Name:___________ Date:____\n========\nSigned");
+    x[5] = Some("Name: ____ Date: __________\n\u{2500}\u{2500}\u{2500}\u{2500}\nSigned");
+    x[8] = Some("Name:_-_-_-_ Date:...\n-.-.-.-.\nSigned");
+    let p = run(x);
+    words_settled_no_count(&p, &["Name:", "Date:", "Signed"]);
+    assert_eq!(p.tokens.iter().filter(|t| t.class == Class::Filler).count(), 3, "{:?}", classes(&p));
+}
+
+#[test]
+fn a_fill_run_against_nothing_is_filler_and_never_reviewed() {
+    // Four readers leave the leader out altogether.
+    let mut x = [Some("Notes ........ 12"); N];
+    for r in [0, 2, 4, 7] {
+        x[r] = Some("Notes 12");
+    }
+    let p = run(x);
+    words_settled_no_count(&p, &["Notes", "12"]);
+    let filler: Vec<&Token> = p.tokens.iter().filter(|t| t.best_text().is_some_and(is_filler)).collect();
+    assert_eq!(filler.len(), 1);
+    assert_eq!(filler[0].class, Class::Filler);
+    assert!(crate::review::bucket_of(filler[0]).is_none());
+}
+
+#[test]
+fn an_ellipsis_in_prose_is_filler() {
+    let mut x = [Some("and then... the lights went out"); N];
+    x[2] = Some("and then..... the lights went out");
+    x[3] = Some("and then\u{2026} the lights went out");
+    x[6] = Some("and then the lights went out");
+    let p = run(x);
+    words_settled_no_count(&p, &["and", "then", "the", "lights", "went", "out"]);
+}
+
+#[test]
+fn masks_and_digit_runs_beside_a_leader_stay_count_differences() {
+    let mut x = [Some("Fees.......100\nAccount ***-**-0418"); N];
+    x[4] = Some("Fees..........1000\nAccount ***-***-0418");
+    x[7] = Some("Fees..1000\nAccount ***-***-0418");
+    let p = run(x);
+    assert_eq!(class_of(&p, "100"), [Class::Count]);
+    assert_eq!(class_of(&p, "***-**-0418"), [Class::Count]);
+    assert_eq!(class_of(&p, "Fees"), [Class::Settled]);
+}
+
+#[test]
+fn a_wrong_page_number_after_a_leader_is_disputed_as_a_number() {
+    // Three families read 7, three read 1: the number is disputed on its
+    // own, the leader is filler and the label settled.
+    let mut x = [Some("Appendix.........1"); N];
+    for r in [0, 1, 6, 7, 8] {
+        x[r] = Some("Appendix.....7");
+    }
+    let p = run(x);
+    assert_eq!(class_of(&p, "Appendix"), [Class::Settled]);
+    let number: Vec<&Token> = p.tokens.iter().filter(|t| t.kind == Kind::Digits).collect();
+    assert_eq!(number.len(), 1);
+    assert_eq!(number[0].class, Class::Disputed);
+    assert_eq!(crate::review::bucket_of(number[0]), Some(crate::review::Bucket::Numbers));
+    assert!(p.tokens.iter().all(|t| t.class != Class::Count));
 }
 
 #[test]

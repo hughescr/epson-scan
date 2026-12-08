@@ -28,6 +28,27 @@
 //!   is discarded or kept as class B, with `main`'s counts;
 //! - never more replacements whose text is not the print's than `main`.
 //!
+//! **The fill-equal rule** (module docs of `correct`, "Comparison rules") is
+//! the one permitted divergence, asserted precisely: every case is also run
+//! through the same code with the rule off
+//! ([`correct_without_fill_rule`](crate::correct::correct_without_fill_rule),
+//! the behaviour before the rule), and the two outcomes must be equal
+//! (readings set aside, class-B readings, insertions, regroups, every vote
+//! with its flags, every decision) except that a vote may be `Same` where
+//! the rule-off vote is a different text that [differs from Vision's word
+//! only in fill](crate::correct::fill::differ_only_in_fill) (or, for a
+//! class-B reading, is no vote while the reading has such a word). A word
+//! with such a vote is never replaced, held or held as dissimilar; its
+//! decision is `Keep` or a dispute; and a replacement anywhere is one the
+//! rule-off code makes too. Against `main`, the same reason, checked per
+//! word, is the only one allowed for a class-A `Same` where `main` votes a
+//! different text, for a word `main` disputes that is now kept (a reader
+//! confirms Vision's word), and for a replacement of `main` that is now a
+//! dispute with two unflagged supporters. The tally counts the words the
+//! rule changed (`fill_*`), by their fate with the rule off and on, so the
+//! disputes and count disputes it removed are visible; none of them counts
+//! toward `dispute_to_keep`, which stays asserted 0.
+//!
 //! A tenth of the generated cases are *swap families*: small tables (one to
 //! three rows and columns of similar numbers) that Vision lists by column,
 //! read without slips row by row, in Vision's order with three cells
@@ -46,7 +67,7 @@ use std::ops::Range;
 
 use super::Rng;
 use super::reference as main_ref;
-use crate::correct::{self, Class, Decision, Outcome, Params, Reading, Vote, WordVote};
+use crate::correct::{self, Class, Decision, Outcome, Params, Reading, Vote, WordVote, fill};
 use crate::pipeline::{Applied, decide_word};
 
 // ---- pages ---------------------------------------------------------------------
@@ -167,6 +188,10 @@ pub(super) struct Compared {
     pub(super) reference: Vec<Fate>,
     /// The current code's.
     pub(super) current: Vec<Fate>,
+    /// The current code's with the fill-equal rule off (as before the rule).
+    pub(super) parent: Vec<Fate>,
+    /// Per word: a vote on it is `Same` by the fill-equal rule alone.
+    pub(super) fill_same: Vec<bool>,
     /// The current outcome.
     pub(super) outcome: Outcome,
 }
@@ -219,6 +244,24 @@ pub(super) struct Tally {
     pub(super) marker_only: usize,
     /// Readings with a marker inside a split number.
     pub(super) marker_in_split: usize,
+    /// Cases with a word the fill-equal rule changed, and those words.
+    pub(super) fill_cases: usize,
+    pub(super) fill_words: usize,
+    /// Of those words, by their fate with the rule off and on: count
+    /// disputes now kept or plain disputes, disputes now kept, replacements
+    /// (applied, or held by the digit rule or as dissimilar) now kept or
+    /// disputed, and those whose fate did not change.
+    pub(super) fill_count_to_keep: usize,
+    pub(super) fill_count_to_dispute: usize,
+    pub(super) fill_dispute_to_keep: usize,
+    pub(super) fill_replace_to_keep: usize,
+    pub(super) fill_replace_to_dispute: usize,
+    pub(super) fill_held_to_keep: usize,
+    pub(super) fill_held_to_dispute: usize,
+    pub(super) fill_unchanged: usize,
+    /// Of those words, the ones `main` disputes that are now kept (a reader
+    /// confirms Vision's word), kept apart from `dispute_to_keep`.
+    pub(super) fill_main_dispute_to_keep: usize,
 }
 
 /// Run both on `page` and `readings` and check every property in the module
@@ -236,6 +279,7 @@ pub(super) fn compare(page: &Page, readings: &[Reading], context: &dyn Fn() -> S
     )
     .unwrap_or_else(|e| panic!("current failed: {e:?}\n{}", context()));
     let fail = |what: String| -> ! { panic!("{what}\n{}", context()) };
+    let (fill_same, parent) = only_the_fill_rule(page, readings, &outcome, context);
 
     // Class A is main.
     let mut gone: Vec<(usize, usize, usize)> = outcome
@@ -295,10 +339,23 @@ pub(super) fn compare(page: &Page, readings: &[Reading], context: &dyn Fn() -> S
             .iter()
             .map(|v| (v.reading, v.vote.clone()))
             .collect();
-        if in_order != main_votes {
+        // The one permitted difference: `Same` where `main` votes a text
+        // that differs from Vision's only in fill.
+        let same_by_fill = |(new, old): (&(usize, main_ref::Vote), &(usize, main_ref::Vote))| {
+            new == old
+                || (new.0 == old.0
+                    && new.1 == main_ref::Vote::Same
+                    && matches!(&old.1, main_ref::Vote::Different(t)
+                        if fill::differ_only_in_fill(vision, t)))
+        };
+        if in_order.len() != main_votes.len() || !in_order.iter().zip(&main_votes).all(same_by_fill)
+        {
             fail(format!(
                 "word {w} {vision:?}: class-A votes {in_order:?}, main {main_votes:?}"
             ));
+        }
+        if in_order != main_votes && !fill_same[w] {
+            fail(format!("word {w} {vision:?}: a fill-equal vote not seen"));
         }
         let mut seen: Vec<usize> = votes.iter().map(|v| v.reading).collect();
         let all = seen.len();
@@ -336,6 +393,9 @@ pub(super) fn compare(page: &Page, readings: &[Reading], context: &dyn Fn() -> S
                     old.short()
                 ));
             }
+            // A reader whose word differs from Vision's only in fill
+            // confirms Vision's word: the rule's one permitted change.
+            (Fate::Dispute, Fate::Keep) if fill_same[w] => {}
             // A word `main` disputes is disputed (or held back) here too:
             // a re-ordered reading only adds votes, and an added vote never
             // turns a dispute into agreement.
@@ -354,8 +414,9 @@ pub(super) fn compare(page: &Page, readings: &[Reading], context: &dyn Fn() -> S
         }
         // A replacement applied has two supporters whose votes are neither
         // moved nor beside an insertion; a replacement of `main` that is a
-        // dispute here was stopped by a class-B `Same` vote or by too few
-        // such supporters, and by nothing else.
+        // dispute here was stopped by a class-B `Same` vote, by too few
+        // such supporters, or by a reader whose word differs from Vision's
+        // only in fill, and by nothing else.
         if let Fate::Replace(t) = &new
             && supporters(votes, t, flagged) < 2
         {
@@ -365,6 +426,7 @@ pub(super) fn compare(page: &Page, readings: &[Reading], context: &dyn Fn() -> S
         }
         if let (Fate::Replace(t), Fate::Dispute) = (&old, &new)
             && !reordered_same(votes)
+            && !fill_same[w]
             && supporters(votes, t, flagged) >= 2
         {
             fail(format!(
@@ -392,14 +454,119 @@ pub(super) fn compare(page: &Page, readings: &[Reading], context: &dyn Fn() -> S
                 new.short()
             ));
         }
+        // Replacements are a subset of `main`'s and of the rule-off code's.
+        if let Fate::Replace(t) = &new
+            && (old != new || parent[w] != new)
+        {
+            fail(format!(
+                "word {w} {vision:?}: replaced by {t:?}; main {}, rule off {}",
+                old.short(),
+                parent[w].short()
+            ));
+        }
         ref_fates.push(old);
         new_fates.push(new);
     }
     Compared {
         reference: ref_fates,
         current: new_fates,
+        parent,
+        fill_same,
         outcome,
     }
+}
+
+/// The fill-equal rule is the only difference between `outcome` and the
+/// same code with the rule off (module docs): equal readings set aside,
+/// class-B readings, insertions and regroups; every vote equal, or `Same`
+/// where the rule-off vote is a text that differs from Vision's word only
+/// in fill (for a class-B reading also where it has no vote and the reading
+/// has such a word); a word with no such vote decided alike; a word with one
+/// kept or disputed, never replaced. Returns per word whether it has such a
+/// vote, and every word's fate with the rule off.
+fn only_the_fill_rule(
+    page: &Page,
+    readings: &[Reading],
+    outcome: &Outcome,
+    context: &dyn Fn() -> String,
+) -> (Vec<bool>, Vec<Fate>) {
+    let fail = |what: String| -> ! { panic!("{what}\n{}", context()) };
+    let off = correct::correct_without_fill_rule(
+        &page.words,
+        &page.lines,
+        &page.blocks,
+        readings,
+        &Params::default(),
+    )
+    .unwrap_or_else(|e| fail(format!("rule off failed: {e:?}")));
+    if outcome.discarded != off.discarded
+        || outcome.reordered != off.reordered
+        || outcome.insertions != off.insertions
+        || outcome.regroups != off.regroups
+    {
+        fail("the fill-equal rule changed what is set aside, inserted or regrouped".into());
+    }
+    let mut fill_same = Vec::with_capacity(page.words.len());
+    let mut fates = Vec::with_capacity(page.words.len());
+    for (w, vision) in page.words.iter().enumerate() {
+        let (on, before) = (outcome.votes_for(w), off.votes_for(w));
+        let mut changed = false;
+        let mut matched = 0;
+        for v in on {
+            let old = before.iter().find(|o| o.reading == v.reading);
+            matched += usize::from(old.is_some());
+            if old == Some(v) {
+                continue;
+            }
+            let by_fill = v.vote == Vote::Same
+                && !v.moved
+                && !v.beside_insertion
+                && match old {
+                    Some(o) => {
+                        o.class == v.class
+                            && matches!(&o.vote, Vote::Different(t)
+                                if fill::differ_only_in_fill(vision, t))
+                    }
+                    None => {
+                        v.class == Class::Reordered
+                            && readings[v.reading]
+                                .words()
+                                .iter()
+                                .any(|x| fill::differ_only_in_fill(vision, x))
+                    }
+                };
+            if !by_fill {
+                fail(format!(
+                    "word {w} {vision:?}: vote {v:?}, with the rule off {old:?}"
+                ));
+            }
+            changed = true;
+        }
+        if matched != before.len() {
+            fail(format!(
+                "word {w} {vision:?}: votes {on:?}, with the rule off {before:?}"
+            ));
+        }
+        let (decision, decision_off) = (&outcome.decisions[w], &off.decisions[w]);
+        let fate = Fate::of_new(&decide_word(vision, decision, on));
+        if changed {
+            if matches!(decision, Decision::Replace { .. })
+                || matches!(fate, Fate::Replace(_) | Fate::Held(_) | Fate::Dissimilar(_))
+            {
+                fail(format!(
+                    "word {w} {vision:?}: a fill-equal vote, and {decision:?} ({})",
+                    fate.short()
+                ));
+            }
+        } else if decision != decision_off {
+            fail(format!(
+                "word {w} {vision:?}: decided {decision:?}, with the rule off {decision_off:?}"
+            ));
+        }
+        fill_same.push(changed);
+        fates.push(Fate::of_new(&decide_word(vision, decision_off, before)));
+    }
+    (fill_same, fates)
 }
 
 /// Whether a class-B reading votes `Same`: that stops a replacement before
@@ -472,6 +639,7 @@ impl Tally {
                 }
             }
             if let (Fate::Replace(t), Fate::Dispute) = (&c.reference[w], &c.current[w])
+                && !c.fill_same[w]
                 && stopped_by_moved(c.outcome.votes_for(w), t)
             {
                 if t == truth && vision != truth {
@@ -481,6 +649,7 @@ impl Tally {
                 }
             }
             if let (Fate::Replace(t), Fate::Dispute) = (&c.reference[w], &c.current[w])
+                && !c.fill_same[w]
                 && stopped_beside_insertion(c.outcome.votes_for(w), t)
             {
                 if t == truth && vision != truth {
@@ -495,6 +664,31 @@ impl Tally {
     fn add(&mut self, readings: usize, c: &Compared) {
         self.cases += 1;
         self.readings += readings;
+        let words = c.fill_same.iter().filter(|&&f| f).count();
+        self.fill_cases += usize::from(words > 0);
+        self.fill_words += words;
+        for w in (0..c.current.len()).filter(|&w| c.fill_same[w]) {
+            match (&c.parent[w], &c.current[w]) {
+                (old, new) if old == new => self.fill_unchanged += 1,
+                (Fate::CountDispute, Fate::Keep) => self.fill_count_to_keep += 1,
+                (Fate::CountDispute, Fate::Dispute) => self.fill_count_to_dispute += 1,
+                (Fate::Dispute, Fate::Keep) => self.fill_dispute_to_keep += 1,
+                (Fate::Replace(_), Fate::Keep) => self.fill_replace_to_keep += 1,
+                (Fate::Replace(_), Fate::Dispute) => self.fill_replace_to_dispute += 1,
+                (Fate::Held(_) | Fate::Dissimilar(_), Fate::Keep) => self.fill_held_to_keep += 1,
+                (Fate::Held(_) | Fate::Dissimilar(_), Fate::Dispute) => {
+                    self.fill_held_to_dispute += 1;
+                }
+                (old, new) => panic!(
+                    "the fill-equal rule made {} of {}",
+                    new.short(),
+                    old.short()
+                ),
+            }
+            if (&c.reference[w], &c.current[w]) == (&Fate::Dispute, &Fate::Keep) {
+                self.fill_main_dispute_to_keep += 1;
+            }
+        }
         self.reordered += c.outcome.reordered.len();
         self.discarded += c.outcome.discarded.len();
         for w in 0..c.current.len() {
@@ -509,6 +703,8 @@ impl Tally {
                 (Fate::Replace(_), Fate::Replace(_)) => self.replaced_by_both += 1,
                 (Fate::Replace(_), Fate::Dispute) => self.replace_to_dispute += 1,
                 (Fate::Keep, Fate::Dispute) => self.keep_to_dispute += 1,
+                // Counted apart, in `fill_main_dispute_to_keep`.
+                (Fate::Dispute, Fate::Keep) if c.fill_same[w] => {}
                 (Fate::Dispute, Fate::Keep) => self.dispute_to_keep += 1,
                 (Fate::Dispute, Fate::Replace(_)) => self.dispute_to_replace += 1,
                 (Fate::Held(_) | Fate::Dissimilar(_), Fate::Held(_) | Fate::Dissimilar(_)) => {
@@ -1257,6 +1453,13 @@ fn the_current_code_replaces_a_subset_of_mains_replacements() {
         );
         // Moved texts stopped wrong replacements `main` makes.
         assert!(tally.moved_stopped_wrong > 0, "{tally:?}");
+        // The generator's runs of dots, dashes and underscores reached the
+        // fill-equal rule, and it removed count disputes.
+        assert!(tally.fill_cases > 0 && tally.fill_words > 0, "{tally:?}");
+        assert!(
+            tally.fill_count_to_keep + tally.fill_count_to_dispute > 0,
+            "{tally:?}"
+        );
     }
     // Never more wrong replacements than `main`: they are a subset of its.
     assert!(tally.harmful_now <= tally.harmful_main, "{tally:?}");

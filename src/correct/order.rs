@@ -17,6 +17,7 @@
 use std::cmp::Reverse;
 use std::ops::Range;
 
+use super::fill::differ_only_in_fill;
 use super::{
     Aligner, Class, CorrectError, Op, Params, Reading, Vote, WordVote, difference, within,
 };
@@ -218,8 +219,10 @@ impl Work {
     /// `(Vision word, vote)`. The aligner must still hold that alignment.
     ///
     /// - A pair of equal words, a merge or a split: `Same`.
-    /// - A substitution of reading word `x` for Vision word `v`: a different
-    ///   text, only if `x` is not a bare `#` marker, the two are
+    /// - A substitution of reading word `x` for Vision word `v`: with
+    ///   `fill_same`, `Same` if `x` [differs from `v` only in
+    ///   fill](super::fill::differ_only_in_fill); else a different text,
+    ///   only if `x` is not a bare `#` marker, the two are
     ///   [`is_similar`](super::is_similar), no Vision word of the span has
     ///   `x`'s text, and no reading word has `v`'s text. Else no vote.
     /// - A Vision word with no counterpart: no vote. A reading word with no
@@ -230,6 +233,7 @@ impl Work {
         page: &Page<'_, S>,
         r: &Reading,
         reading: usize,
+        fill_same: bool,
         flat: &mut Vec<(usize, WordVote)>,
     ) {
         let vision = page.vision;
@@ -268,7 +272,13 @@ impl Work {
                 Op::Sub { v, h } => {
                     let (x, ours) = (words[*h].as_str(), text(self.at[*v]));
                     let marker = x.bytes().all(|b| b == b'#');
-                    if !marker && aligner.similar(*v, *h) && !in_vision(x) && !in_reading(ours) {
+                    if fill_same && differ_only_in_fill(ours, x) {
+                        vote(*v, Vote::Same);
+                    } else if !marker
+                        && aligner.similar(*v, *h)
+                        && !in_vision(x)
+                        && !in_reading(ours)
+                    {
                         vote(*v, Vote::Different(x.to_owned()));
                     }
                 }

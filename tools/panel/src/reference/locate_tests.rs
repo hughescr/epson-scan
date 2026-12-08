@@ -68,9 +68,11 @@ fn synth(lines: &[SLine], vis: impl Fn(usize, &str) -> Vis) -> (String, Vec<Rect
             truth.push(b);
             match vis(k, w) {
                 Vis::Keep => words.push(Word { text: (*w).to_owned(), bounds: b, corners }),
-                Vis::Misread => words.push(Word { text: format!("{w}~"), bounds: b, corners }),
+                // `§`, not a fill character: a misread must not join a
+                // neighbouring blank's fill run.
+                Vis::Misread => words.push(Word { text: format!("{w}§"), bounds: b, corners }),
                 Vis::Like(d) => {
-                    let other = k.checked_add_signed(d).and_then(|o| all.get(o)).copied().unwrap_or("~");
+                    let other = k.checked_add_signed(d).and_then(|o| all.get(o)).copied().unwrap_or("§");
                     words.push(Word { text: other.to_owned(), bounds: b, corners });
                 }
                 Vis::Drop => {}
@@ -185,7 +187,8 @@ fn form() -> Vec<SLine> {
         sl(40.0, 160.0, "deposit kept ______ )"),
         sl(40.0, 200.0, "Hirer ______ Date ______"),
         sl(40.0, 240.0, "Witness ______ Date ______"),
-        sl(40.0, 280.0, "Initials ___ ___ ___"),
+        // Blanks a word apart: `___ ___ ___` would be one fill run.
+        sl(40.0, 280.0, "Initials A ___ B ___ C ___"),
         sl(40.0, 320.0, "Office use only ............ ref ______"),
     ]
 }

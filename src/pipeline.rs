@@ -48,6 +48,13 @@
 //!      word, a dispute labelled `(count)` in the summary, which the
 //!      tiebreaker is asked to count. Checked first, by
 //!      [`correct::correct_with_layout`] and again by [`decide_word`].
+//!    - **Fill-equal is `Same`.** A reading's word that differs from Vision's
+//!      only in the length or characters of a fill run (leader dots, the
+//!      underscores of a blank, a rule: [`correct::fill::differ_only_in_fill`],
+//!      `Total.....100` against `Total...100`) votes `Same`: no count
+//!      dispute, no tiebreak, Vision's text kept. Nothing is rewritten or
+//!      deleted because of fill (see [`correct`]'s docs, "Comparison
+//!      rules").
 //!    - `Keep`: Vision's word.
 //!    - `Replace`: the replacement, except under the digit rule and the
 //!      similarity guard below ([`apply_decision`]).

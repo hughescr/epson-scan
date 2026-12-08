@@ -175,6 +175,21 @@ impl Boxed {
     }
 }
 
+/// The smallest box holding `boxes` (one box: itself).
+fn union(boxes: &[Rect]) -> Rect {
+    let mut r = boxes[0];
+    for b in &boxes[1..] {
+        let (x0, y0) = (r.x.min(b.x), r.y.min(b.y));
+        let (x1, y1) = ((r.x + r.width).max(b.x + b.width), (r.y + r.height).max(b.y + b.height));
+        r = Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+    }
+    r
+}
+
+/// Vision's words in its reading order, each with its own box and its
+/// line's box; a word that holds a fill run glued to text is split as a
+/// reading is ([`crate::reading::split_fill`]), every token of it with the
+/// word's box (Vision boxes the whole word).
 pub fn boxed(page: &vision::Page) -> Boxed {
     let lay = layout::group_page(page, &layout::Options::default());
     let mut out = Boxed { page: [f64::from(page.width), f64::from(page.height)], ..Boxed::default() };
@@ -190,14 +205,16 @@ pub fn boxed(page: &vision::Page) -> Boxed {
                 out.src.push(src);
                 out.src_box.push(l.bounds);
             };
-            if l.words.is_empty() {
-                for w in l.text.split_whitespace() {
-                    push(w, l.bounds);
-                }
+            // The line's words with their boxes; the fill runs split out
+            // ([`crate::reading::split_fill`]), each token with the box of
+            // the word it comes from (the union, for a run over words).
+            let (words, boxes): (Vec<String>, Vec<Rect>) = if l.words.is_empty() {
+                l.text.split_whitespace().map(|w| (crate::reading::nfc(w), l.bounds)).unzip()
             } else {
-                for w in &l.words {
-                    push(&w.text, w.bounds);
-                }
+                l.words.iter().map(|w| (crate::reading::nfc(&w.text), w.bounds)).unzip()
+            };
+            for (text, from) in crate::reading::split_fill(&words) {
+                push(&text, union(&boxes[from]));
             }
             if out.reading.toks.len() > start {
                 out.reading.lines.push(start..out.reading.toks.len());
@@ -239,6 +256,20 @@ mod tests {
         assert_eq!(b.reading.texts(), ["Hello", "there", "Total", "5"]);
         assert_eq!(b.word[3].x, 70.0);
         assert_eq!(b.line[3].y, 50.0);
+    }
+
+    #[test]
+    fn a_glued_leader_is_split_and_every_token_keeps_its_word_s_box() {
+        let page = vision::Page { width: 300, height: 400, lines: vec![line("Contents.......3 . . . x", 10.0)] };
+        let b = boxed(&page);
+        assert_eq!(b.reading.texts(), ["Contents", ".......", "3", ". . .", "x"]);
+        let at = |r: &Rect| (r.x.round() as i64, r.width.round() as i64);
+        assert!(b.word[..3].iter().all(|r| at(r) == (10, 50)));
+        // The spaced run is the union of its three words' boxes.
+        assert_eq!(at(&b.word[3]), (70, 170));
+        assert_eq!(at(&b.word[4]), (250, 50));
+        assert_eq!(b.reading.lines.len(), 1);
+        assert_eq!(b.reading.lines[0], 0..5);
     }
 
     #[test]

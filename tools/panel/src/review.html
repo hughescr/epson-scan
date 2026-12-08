@@ -24,6 +24,7 @@
   .crop .mark { position:absolute; border:2px solid var(--mark); border-radius:2px; pointer-events:none; }
   .crop .shade { position:absolute; background:rgba(232,89,12,0.16); border-top:1px dashed var(--mark); border-bottom:1px dashed var(--mark); pointer-events:none; }
   .where { font-size:13px; color:var(--mark); margin:4px 0 8px; }
+  .countnote { font-size:15px; font-weight:600; margin:4px 0 8px; }
   .context { font-family: ui-monospace, Menlo, monospace; background:#fff; border:1px solid var(--line); padding:6px 10px; margin:8px 0; white-space:pre-wrap; }
   .context b { background:#ffe8cc; }
   .context .around { color:var(--muted); }
@@ -143,6 +144,7 @@ function showItem(i) {
     s.append(box);
   }
   if (it.where) s.append(el("div", {class: "where"}, it.where));
+  if (it.count_note) s.append(el("div", {class: "countnote"}, "What differs: " + it.count_note));
   const ctx = el("div", {class: "context"});
   if (it.context_prev) ctx.append(el("span", {class: "around"}, it.context_prev), "\n");
   ctx.append(it.context_before || "", el("b", {}, it.context_token || "⟨here⟩"), it.context_after || "");

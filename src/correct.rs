@@ -152,6 +152,26 @@
 //! word into several, with exactly the same characters, that counts as the
 //! same text for every word involved (and is listed in [`Outcome::regroups`]).
 //!
+//! **Fill-equal is `Same`.** Leader dots, the underscores of a blank and
+//! ruled lines are *fill runs*, and nobody can or should count their
+//! characters. A reading's word that the alignment pairs with a Vision word
+//! as a substitution, and that [differs from it only in
+//! fill](fill::differ_only_in_fill) (`Total.....100` against `Total...100`,
+//! `........` against `...`, `wait...` against `wait…`), votes `Same`, in
+//! both classes. That is the only use of fill: the alignment, the
+//! guardrail's counts, insertions, regroups, moved texts and the count rule
+//! see the words as they are, and Vision's text is kept. The definition is
+//! strict: both words have fill runs (three or more dots, underscores,
+//! dashes or rules, `=`, `~`; never bullets, stars, `#` or `x`), at the same
+//! places among byte-identical other text, of the same family. A run
+//! against none (`wait...` against `wait`), two dots against a run, a full
+//! stop or minus sign beside a run (`end.____` against `end____`), dots
+//! against underscores and dashes between letters or digits (`A---B`) are
+//! differences as any other. A reader that cuts a leader into words of its
+//! own (`Title` `.....` `12` against Vision's `Title.....12`), or leaves it
+//! out, is aligned as any reading is: that can leave a dispute, never a
+//! replacement the rule makes.
+//!
 //! # Guardrail
 //!
 //! The fraction is `(Vision words not matched + reading words not matched) /
@@ -293,6 +313,7 @@ use std::ops::Range;
 
 mod align;
 pub mod count;
+pub mod fill;
 mod order;
 
 pub use align::{Aligner, Op, char_distance, fits, is_similar, line_change_ratio, tokens};
@@ -370,7 +391,9 @@ impl Reading {
 /// What one reading says about one Vision word.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Vote {
-    /// The reading has the same text.
+    /// The reading has the same text, or a text that [differs from it only
+    /// in fill](fill::differ_only_in_fill) (module docs, "Comparison
+    /// rules").
     Same,
     /// The reading has this other text in the word's place.
     Different(String),
@@ -665,6 +688,35 @@ pub fn correct_with_layout<S: AsRef<str>>(
     readings: &[Reading],
     params: &Params,
 ) -> Result<Outcome, CorrectError> {
+    correct_by_rules(vision, lines, blocks, readings, params, true)
+}
+
+/// [`correct_with_layout`] without the fill-equal rule (module docs,
+/// "Comparison rules"): every substitution votes its different text, as
+/// before the rule. For the differential test, which holds the rule to be
+/// the only difference.
+#[cfg(test)]
+pub(crate) fn correct_without_fill_rule<S: AsRef<str>>(
+    vision: &[S],
+    lines: &[Range<usize>],
+    blocks: &[Range<usize>],
+    readings: &[Reading],
+    params: &Params,
+) -> Result<Outcome, CorrectError> {
+    correct_by_rules(vision, lines, blocks, readings, params, false)
+}
+
+/// [`correct_with_layout`]; `fill_same`: a substitution that [differs only
+/// in fill](fill::differ_only_in_fill) votes `Same` (off only in the
+/// differential test).
+fn correct_by_rules<S: AsRef<str>>(
+    vision: &[S],
+    lines: &[Range<usize>],
+    blocks: &[Range<usize>],
+    readings: &[Reading],
+    params: &Params,
+    fill_same: bool,
+) -> Result<Outcome, CorrectError> {
     if !(0.0..=1.0).contains(&params.max_change_fraction) {
         return Err(CorrectError::BadThreshold);
     }
@@ -713,7 +765,7 @@ pub fn correct_with_layout<S: AsRef<str>>(
             // Class B: only for a reading that fails in Vision's order.
             match work.reorder(&mut aligner, &page, r, params)? {
                 Some((differing, total)) => {
-                    work.cast(&mut aligner, &page, r, reading, &mut flat);
+                    work.cast(&mut aligner, &page, r, reading, fill_same, &mut flat);
                     reordered.push(Reordered {
                         in_order,
                         differing,
@@ -726,7 +778,16 @@ pub fn correct_with_layout<S: AsRef<str>>(
             continue;
         }
         let first = flat.len();
-        cast_in_order(ops, r, reading, &mut flat, &mut insertions, &mut regroups);
+        cast_in_order(
+            ops,
+            &vision[r.span.clone()],
+            r,
+            reading,
+            fill_same,
+            &mut flat,
+            &mut insertions,
+            &mut regroups,
+        );
         moved.mark(
             &vision[r.span.clone()],
             r.span.start,
@@ -765,11 +826,16 @@ pub fn correct_with_layout<S: AsRef<str>>(
 }
 
 /// Cast the votes of class-A reading `r` (index `reading`) from its alignment
-/// in Vision's order, and list its insertions and regroups.
-fn cast_in_order(
+/// in Vision's order over the Vision words `span`, and list its insertions
+/// and regroups. With `fill_same`, a substitution that [differs only in
+/// fill](fill::differ_only_in_fill) from its Vision word votes `Same`.
+#[allow(clippy::too_many_arguments)] // the reading, its alignment and the outputs
+fn cast_in_order<S: AsRef<str>>(
     ops: &[Op],
+    span: &[S],
     r: &Reading,
     reading: usize,
+    fill_same: bool,
     flat: &mut Vec<(usize, WordVote)>,
     insertions: &mut Vec<Insertion>,
     regroups: &mut Vec<Regroup>,
@@ -791,7 +857,14 @@ fn cast_in_order(
     for op in ops {
         match op {
             Op::Same { v, .. } => vote(*v, Vote::Same),
-            Op::Sub { v, h } => vote(*v, Vote::Different(r.words[*h].clone())),
+            Op::Sub { v, h } => {
+                let text = &r.words[*h];
+                if fill_same && fill::differ_only_in_fill(span[*v].as_ref(), text) {
+                    vote(*v, Vote::Same);
+                } else {
+                    vote(*v, Vote::Different(text.clone()));
+                }
+            }
             Op::DelV { v } => vote(*v, Vote::Missing),
             Op::InsH { h } => insertions.push(Insertion {
                 reading,
