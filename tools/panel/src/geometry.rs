@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use scand::layout;
 use scand::vision::{self, Line, Point, Rect, Word};
 
-use crate::reading::{Reading, Tok, nfc};
+use crate::reading::{Reading, Tok};
 
 fn rect_json(r: &Rect) -> Value {
     json!([r.x, r.y, r.width, r.height])
@@ -107,9 +107,61 @@ pub struct Boxed {
     pub reading: Reading,
     pub word: Vec<Rect>,
     pub line: Vec<Rect>,
+    /// Per reading line: its layout block (index in scand's layout).
+    pub block: Vec<usize>,
+    /// Per word: its index in Vision's own order ([`boxed`]), its Vision
+    /// line (an index among the lines in that order) and that line's box,
+    /// whatever order of lines the words are in now ([`Boxed::reordered`]).
+    pub orig: Vec<usize>,
+    pub src: Vec<usize>,
+    pub src_box: Vec<Rect>,
+    /// The page's width and height.
+    pub page: [f64; 2],
 }
 
 impl Boxed {
+    /// Each reading line's block and box ([`crate::rows`]).
+    pub fn line_geo(&self) -> Vec<crate::rows::LineGeo> {
+        self.line_boxes().into_iter().zip(&self.block).map(|(b, &block)| crate::rows::LineGeo { block, bbox: Some(b) }).collect()
+    }
+
+    /// The same words in another order of lines (`order`: per new word its
+    /// index here, `lines`: the new lines).
+    #[must_use]
+    pub fn reordered(&self, order: &[usize], lines: &[std::ops::Range<usize>]) -> Self {
+        let line_of = self.reading.line_of();
+        let mut out = Self { page: self.page, ..Self::default() };
+        for &i in order {
+            out.reading.toks.push(self.reading.toks[i].clone());
+            out.word.push(self.word[i]);
+            out.line.push(self.line[i]);
+            out.orig.push(self.orig[i]);
+            out.src.push(self.src[i]);
+            out.src_box.push(self.src_box[i]);
+        }
+        out.reading.lines = lines.to_vec();
+        // A new line's box: the union of its words' line boxes. A line made
+        // of words of two or more of Vision's lines is rebuilt (its
+        // composition came from other readers, see `rows`).
+        for l in lines {
+            let joined = l.clone().any(|i| line_of[order[i]] != line_of[order[l.start]]);
+            for i in l.clone() {
+                out.reading.toks[i].rebuilt = joined;
+            }
+            let mut r = out.line[l.start];
+            for i in l.clone() {
+                let b = out.line[i];
+                let (x0, y0) = (r.x.min(b.x), r.y.min(b.y));
+                let (x1, y1) = ((r.x + r.width).max(b.x + b.width), (r.y + r.height).max(b.y + b.height));
+                r = Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+            }
+            for i in l.clone() {
+                out.line[i] = r;
+            }
+            out.block.push(self.block[line_of[order[l.start]]]);
+        }
+        out
+    }
     /// Each reading line's box (x, y, width, height).
     pub fn line_boxes(&self) -> Vec<crate::consensus::LineBox> {
         self.reading
@@ -125,25 +177,31 @@ impl Boxed {
 
 pub fn boxed(page: &vision::Page) -> Boxed {
     let lay = layout::group_page(page, &layout::Options::default());
-    let mut out = Boxed::default();
-    for b in &lay.blocks {
+    let mut out = Boxed { page: [f64::from(page.width), f64::from(page.height)], ..Boxed::default() };
+    for (k, b) in lay.blocks.iter().enumerate() {
         for l in b.lines.iter().filter_map(|&i| page.lines.get(i)) {
             let start = out.reading.toks.len();
+            let src = out.reading.lines.len();
+            let mut push = |text: &str, word: Rect| {
+                out.reading.toks.push(Tok { unreadable: false, ..Tok::plain(text) });
+                out.word.push(word);
+                out.line.push(l.bounds);
+                out.orig.push(out.orig.len());
+                out.src.push(src);
+                out.src_box.push(l.bounds);
+            };
             if l.words.is_empty() {
                 for w in l.text.split_whitespace() {
-                    out.reading.toks.push(Tok { text: nfc(w), hw: false, unreadable: false });
-                    out.word.push(l.bounds);
-                    out.line.push(l.bounds);
+                    push(w, l.bounds);
                 }
             } else {
                 for w in &l.words {
-                    out.reading.toks.push(Tok { text: nfc(&w.text), hw: false, unreadable: false });
-                    out.word.push(w.bounds);
-                    out.line.push(l.bounds);
+                    push(&w.text, w.bounds);
                 }
             }
             if out.reading.toks.len() > start {
                 out.reading.lines.push(start..out.reading.toks.len());
+                out.block.push(k);
             }
         }
     }

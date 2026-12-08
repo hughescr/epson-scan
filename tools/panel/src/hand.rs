@@ -38,7 +38,7 @@ pub struct PageHw {
     /// Tokens each reader marked in its own reading.
     pub marked: [usize; N],
     /// Class counts of the handwritten tokens ([`Class::ALL`] order).
-    pub classes: [usize; 6],
+    pub classes: [usize; Class::ALL.len()],
 }
 
 pub fn page(pc: &PageConsensus, readings: &[Option<&Reading>; N]) -> PageHw {

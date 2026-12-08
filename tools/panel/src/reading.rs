@@ -36,6 +36,17 @@ pub struct Tok {
     pub hw: bool,
     /// Holds the `[?]` marker.
     pub unreadable: bool,
+    /// On a line that [`crate::rows`] joined from two or more of the
+    /// reader's lines: the line's composition (which words share a row) came
+    /// from other readers' lines, not from this reader.
+    pub rebuilt: bool,
+}
+
+impl Tok {
+    /// A plain token of `text` (NFC), unreadable when it holds `[?]`.
+    pub fn plain(text: &str) -> Self {
+        Self { text: nfc(text), hw: false, unreadable: text.contains(UNREADABLE), rebuilt: false }
+    }
 }
 
 /// A reading's tokens and its lines (ranges of tokens, in order, tiling them;
@@ -62,7 +73,7 @@ impl Reading {
                 match word {
                     "\u{1}open\u{1}" => hw = true,
                     "\u{1}close\u{1}" => hw = false,
-                    w => out.toks.push(Tok { text: nfc(w), hw, unreadable: w.contains(UNREADABLE) }),
+                    w => out.toks.push(Tok { hw, ..Tok::plain(w) }),
                 }
             }
             if out.toks.len() > start {
@@ -78,11 +89,7 @@ impl Reading {
         let mut out = Self::default();
         for l in lines {
             let start = out.toks.len();
-            out.toks.extend(l.as_ref().split_whitespace().map(|w| Tok {
-                text: nfc(w),
-                hw: false,
-                unreadable: w.contains(UNREADABLE),
-            }));
+            out.toks.extend(l.as_ref().split_whitespace().map(Tok::plain));
             if out.toks.len() > start {
                 out.lines.push(start..out.toks.len());
             }
@@ -118,8 +125,9 @@ impl Reading {
         out
     }
 
-    /// The tokens `keep` (indices, increasing) as a reading of their own,
-    /// lines as in this one (a line keeps the tokens of it that are kept).
+    /// The tokens `keep` as a reading of their own, lines as in this one (a
+    /// line keeps the tokens of it that are kept). `keep` is increasing, or a
+    /// re-ordering of whole lines ([`crate::consensus::Placed::order`]).
     #[must_use]
     pub fn subset(&self, keep: &[usize]) -> Self {
         let line = self.line_of();

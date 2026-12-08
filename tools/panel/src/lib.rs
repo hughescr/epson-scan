@@ -14,13 +14,16 @@
 //! - [`upright`], [`geometry`]: the orientation of each page, upright copies
 //!   of turned pages, and Vision's word boxes.
 //! - [`reading`], [`consensus`], [`reference`]: the reference text per page
-//!   with a confidence class per token; [`hand`]: handwriting labels.
+//!   with a confidence class per token; [`rows`]: Vision's and
+//!   PaddleOCR-VL's readings rebuilt into geometric rows; [`hand`]:
+//!   handwriting labels.
 //! - [`review`]: the local review page and the rulings it exports;
 //!   [`score`]: any reading scored against the reference.
 
 pub mod agree;
 pub mod collect;
 pub mod consensus;
+pub mod digits;
 pub mod geometry;
 pub mod hand;
 pub mod hash;
@@ -33,6 +36,7 @@ pub mod reading;
 pub mod reference;
 pub mod report;
 pub mod review;
+pub mod rows;
 pub mod score;
 pub mod store;
 pub mod tiles;

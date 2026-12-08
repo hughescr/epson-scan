@@ -116,7 +116,7 @@ fn build(root: &Path, pages: &[Page], store: &Store) -> review::Built {
     let refdir = root.join("reference");
     let lookup = review::image_lookup(&refdir, root, pages).unwrap();
     let built = review::build(&refdir, &lookup, &ReviewOptions::default()).unwrap();
-    review::write(&root.join("review").join("review.html"), &built.html).unwrap();
+    review::write(&root.join("review").join("review.html"), &built).unwrap();
     built
 }
 
@@ -153,8 +153,19 @@ fn consensus_review_rulings_and_score_round_trip() {
     assert_eq!(data["generation"], generation.as_str());
     let items: Vec<&Value> = data["items"].as_array().unwrap().iter().collect();
     assert!(items.len() >= 4, "items: {}", items.len());
-    // Digits first: an amount, then the other buckets in order.
+    // Dispute buckets first (digits first), then the audit of the truth
+    // tokens, then single readers.
     assert_eq!(items[0]["kind"], "digits");
+    let keys: Vec<&str> = items.iter().map(|i| i["bucket_key"].as_str().unwrap()).collect();
+    assert_eq!(keys[..3], ["counts", "amount_digits", "words"]);
+    assert!(items[3]["audit"] == true && items.last().unwrap()["bucket_key"] == "single", "{keys:?}");
+    assert!(items.iter().any(|i| i["audit"] == true && i["bucket_key"] == "audit_settled_words"));
+    // The frame: every drawn item is on the page, and the frame hashes to
+    // the review id; it is also written next to the page.
+    let frame = built.frame.clone().unwrap();
+    assert_eq!(data["review_id"], frame.review_id().as_str());
+    assert_eq!(frame.buckets.iter().map(|b| b.drawn.len()).sum::<usize>(), items.len());
+    assert_eq!(mode(&root.join("review").join("frame.json")), 0o600);
     assert!(items.iter().any(|i| i["class"] == "count"));
     assert!(items.iter().any(|i| i["class"] == "single"));
     let order: Vec<usize> = items
@@ -183,7 +194,8 @@ fn consensus_review_rulings_and_score_round_trip() {
         }
         r
     };
-    let rulings = json!({"format": review::FORMAT, "generation": generation, "rulings": [
+    let rulings = json!({"format": review::FORMAT, "generation": generation, "review_id": frame.review_id(),
+        "frame": frame.to_json(), "rulings": [
         ruling(items[0], "choose", Some(0), None),
         ruling(items[1], "other", None, Some("Typed")),
         ruling(items[2], "unreadable", None, None),
@@ -191,6 +203,13 @@ fn consensus_review_rulings_and_score_round_trip() {
     ]});
     let file = root.join("review").join("rulings.json");
     std::fs::write(&file, rulings.to_string()).unwrap();
+    // Estimates read the frame back: four drawn items ruled, one skipped.
+    let est = review::estimate(&refdir, &file).unwrap();
+    let answered: usize = est.buckets.values().map(review::BucketEstimate::answered).sum();
+    let skipped: usize = est.buckets.values().map(|b| b.skipped).sum();
+    let untouched: usize = est.buckets.values().map(|b| b.untouched).sum();
+    assert_eq!((answered, skipped, untouched), (3, 1, items.len() - 4));
+    assert!(est.table().contains("wrong truth tokens in the whole reference"));
     let before = reference::load_summary(&refdir).unwrap();
     let applied = review::apply_rulings(&refdir, &file).unwrap();
     assert_eq!((applied.applied, applied.skipped, applied.stale), (3, 1, 0));
@@ -221,7 +240,7 @@ fn consensus_review_rulings_and_score_round_trip() {
     std::fs::write(&file, bad.to_string()).unwrap();
     assert_eq!(review::apply_rulings(&refdir, &file).unwrap().stale, 1);
     // The old format is refused, whole.
-    std::fs::write(&file, json!({"format": "panel-rulings/1", "rulings": []}).to_string()).unwrap();
+    std::fs::write(&file, json!({"format": "panel-rulings/2", "rulings": []}).to_string()).unwrap();
     assert!(review::apply_rulings(&refdir, &file).is_err());
 
     // A rebuild from other readings: a new generation, and the old rulings
@@ -236,7 +255,7 @@ fn consensus_review_rulings_and_score_round_trip() {
     assert_eq!(rebound.rebound, rebound.applied);
 
     // Scoring: a reader's own folder against the reference.
-    let s = panel::score::score_dir(&refdir, &root.join("readings").join("haiku")).unwrap();
+    let s = panel::score::score_dir(&refdir, &root.join("readings").join("haiku"), None).unwrap();
     assert!(s.lines().any(|l| l.starts_with("all ")));
     assert!(!s.contains("Invoice"));
     let _ = std::fs::remove_dir_all(root.parent().unwrap());
@@ -277,7 +296,7 @@ fn review_page_script_in_headless_chrome() {
     let text = body.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&");
     let v: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(v["roundtrip"], true, "{v}");
-    assert_eq!(v["imported"], 4);
+    assert_eq!(v["imported"], 7);
     assert_eq!(v["stale"], 0);
     // Progress was saved, and "clear progress" removed it.
     assert_eq!((&v["saved"], &v["afterClear"]), (&json!(true), &json!(true)), "{v}");
@@ -287,11 +306,24 @@ fn review_page_script_in_headless_chrome() {
     assert!(v["hostile"].as_u64().unwrap() >= 1, "{v}");
     let rulings = &v["export"]["rulings"];
     let actions: Vec<&str> = rulings.as_array().unwrap().iter().map(|r| r["action"].as_str().unwrap()).collect();
-    assert_eq!(actions, ["choose", "unreadable", "other", "skip"]);
+    // Disputes: choose, unreadable, other, skip; the audit: correct (the
+    // winner chosen), then not there; and one item's crop in the wrong
+    // place (the first item left, wherever it is).
+    let rest: Vec<&str> = actions.iter().copied().filter(|a| *a != "wrong_place").collect();
+    assert_eq!(rest, ["choose", "unreadable", "other", "skip", "choose", "absent"]);
+    assert_eq!(actions.iter().filter(|a| **a == "wrong_place").count(), 1);
     assert_eq!(rulings[2]["text"], "Typed text");
+    assert!(v["export"]["frame"].is_object() && v["export"]["review_id"].is_string());
+    assert!(rulings.as_array().unwrap().iter().all(|r| r["bucket"].is_string()));
     let file = root.join("review").join("rulings.json");
     std::fs::write(&file, v["export"].to_string()).unwrap();
-    let applied = review::apply_rulings(&root.join("reference"), &file).unwrap();
-    assert_eq!((applied.applied, applied.skipped, applied.stale), (3, 1, 0));
+    let refdir = root.join("reference");
+    let est = review::estimate(&refdir, &file).unwrap();
+    let audit: Vec<&review::BucketEstimate> = est.buckets.iter().filter(|(b, _)| b.is_audit()).map(|(_, e)| e).collect();
+    assert_eq!(audit.iter().map(|e| (e.right, e.wrong)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1)), (1, 1));
+    let applied = review::apply_rulings(&refdir, &file).unwrap();
+    assert_eq!((applied.applied + applied.unchanged, applied.skipped, applied.stale, applied.wrong_place), (5, 1, 0, 1));
+    let place: usize = est.buckets.values().map(|e| e.wrong_place).sum();
+    assert_eq!(place, 1);
     let _ = std::fs::remove_dir_all(root.parent().unwrap());
 }

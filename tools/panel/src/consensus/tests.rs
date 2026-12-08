@@ -87,6 +87,43 @@ fn count_differences_are_their_own_class() {
 }
 
 #[test]
+fn filler_runs_are_recognised_and_masks_are_not() {
+    for t in ["___", "______", "---", "...", "-_-", "\u{2026}", "\u{2500}\u{2500}\u{2500}", "._.", "\u{2014}\u{2014}\u{2014}"] {
+        assert!(is_filler(t), "{t:?}");
+    }
+    for t in ["__", "--", "..", "\u{2026}x", "***-**-1234", "***", "123", "1___", "_ _ _", "", "-1-", "A..."] {
+        assert!(!is_filler(t), "{t:?}");
+    }
+}
+
+#[test]
+fn filler_lengths_differing_are_filler_not_count() {
+    // Readers disagree on a blank's length: kept in the text, never a
+    // count dispute, never sent for a ruling.
+    let mut x = [Some("Name ______ here"); N];
+    x[0] = Some("Name ____ here");
+    x[3] = Some("Name ________ here");
+    x[5] = Some("Name ........ here");
+    let p = run(x);
+    assert_eq!(p.tokens[1].class, Class::Filler);
+    assert_eq!(p.tokens[1].why, 0);
+    assert!(!p.tokens[1].class.needs_ruling() && !p.tokens[1].class.is_truth());
+    assert!(p.text().starts_with("Name ______ here"));
+    // Unanimous filler is filler too: never truth for scoring.
+    assert_eq!(run([Some("Name ___ here"); N]).tokens[1].class, Class::Filler);
+    // A mask with differing counts stays a count dispute.
+    let mut x = [Some("Ref ***-**-5336 ok"); N];
+    x[4] = Some("Ref ***-***-5336 ok");
+    assert_eq!(run(x).tokens[1].class, Class::Count);
+    // A blank some readers read as a word is not filler.
+    let mut x = [Some("Name ______ here"); N];
+    for r in x.iter_mut().take(4) {
+        *r = Some("Name Smith here");
+    }
+    assert_ne!(run(x).tokens[1].class, Class::Filler);
+}
+
+#[test]
 fn markers_are_annotations_and_unreadable_counts() {
     let mut x = [Some("Signed <hw>Smith</hw> today"); N];
     x[0] = Some("Signed Srnith today");
@@ -212,27 +249,151 @@ fn nothing_winning_against_two_readers_goes_to_review() {
 }
 
 #[test]
-fn swapped_row_values_are_disputed() {
-    // Three local readers and the hosted backbone give the same labels with
-    // the values in the other order.
+fn swapped_identical_rows_are_content_with_their_order_flagged() {
+    // Content truth apart from order truth: three local readers and the
+    // hosted backbone give the same two lines of three tokens in the other
+    // order. Each line equals one backbone line in full, once on each side,
+    // so each is pinned there as content; which comes first is not known,
+    // and is flagged.
     let x = [
-        Some("charge 20\ncharge 10"),
-        Some("charge 20\ncharge 10"),
-        Some("charge 20\ncharge 10"),
-        Some("charge 10\ncharge 20"),
+        Some("charge 20 due\ncharge 10 due"),
+        Some("charge 20 due\ncharge 10 due"),
+        Some("charge 20 due\ncharge 10 due"),
+        Some("charge 10 due\ncharge 20 due"),
         None,
         None,
         None,
         None,
         None,
     ];
-    // "charge" is no anchor (it is on both lines), so no line moves; the
-    // hosted reading's line order is then ambiguous and its values are
-    // dissent, not support.
     let p = run(x);
-    assert!(p.reordered.iter().all(|r| !r));
+    assert!(p.reordered[0] && p.reordered[1] && p.reordered[2]);
+    for t in &p.tokens {
+        assert_eq!(t.class, Class::Settled, "{:?}", classes(&p));
+        assert!(t.order_uncertain && t.exact_support);
+    }
+    assert_eq!(p.text(), "charge 10 due\ncharge 20 due\n");
+}
+
+#[test]
+fn short_swapped_rows_are_not_paired_by_content() {
+    // Regression (review probe "swaps"): lines of two tokens are too short to
+    // be paired by their content; OvisOCR2's swapped values stay in its own
+    // order and settle nothing.
+    let p = run([None, None, Some("charge 20\ncharge 10"), Some("charge 10\ncharge 20"), None, None, None, None, None]);
+    assert!(!p.reordered[2]);
     for t in p.tokens.iter().filter(|t| t.kind == Kind::Digits) {
-        assert_eq!(t.class, Class::Disputed, "{:?}", classes(&p));
+        assert!(!t.class.is_truth() && !t.exact_support, "{:?}", classes(&p));
+    }
+}
+
+#[test]
+fn order_read_in_order_by_two_families_is_not_flagged() {
+    // OvisOCR2 alone gives the rows in the other order; Claude and OpenAI
+    // read them as the backbone does: content and order are both confirmed.
+    let rows = "charge 20 due\ncharge 10 due";
+    let mut x = [Some(rows); N];
+    x[2] = Some("charge 10 due\ncharge 20 due");
+    let p = run(x);
+    assert!(p.reordered[2]);
+    for t in &p.tokens {
+        assert_eq!(t.class, Class::Settled, "{:?}", classes(&p));
+        assert!(!t.order_uncertain);
+    }
+}
+
+#[test]
+fn swapped_rows_that_differ_stay_ambiguous() {
+    // The same labels, values in the other order, and no line equal to a
+    // backbone line: each local line matches either backbone line in part,
+    // so its place is chosen by its values, and its votes support nothing.
+    let x = [
+        Some("charge 20 due\ncharge 10 due"),
+        Some("charge 20 due\ncharge 10 due"),
+        Some("charge 20 due\ncharge 10 due"),
+        Some("charge 10 paid\ncharge 20 paid"),
+        None,
+        None,
+        None,
+        None,
+        None,
+    ];
+    let p = run(x);
+    for t in p.tokens.iter().filter(|t| t.kind == Kind::Digits) {
+        assert!(!t.class.is_truth(), "{:?}", classes(&p));
+    }
+}
+
+#[test]
+fn repeated_lines_are_not_paired_by_content() {
+    // Two Claude readers (the backbone among them) repeat a line; the others
+    // have it once. A repeated line is never paired by its content: the
+    // repeat pairs with nobody else's line, so it is not truth, and the first
+    // copy is.
+    let once = "head line\nfee 5 due\ntail line";
+    let twice = "head line\nfee 5 due\nfee 5 due\ntail line";
+    let mut x = [Some(once); N];
+    x[3] = Some(twice);
+    x[4] = Some(twice);
+    let p = run(x);
+    let fives: Vec<Class> = class_of(&p, "5");
+    assert_eq!(fives.len(), 2, "{:?}", classes(&p));
+    assert_eq!(fives.iter().filter(|c| c.is_truth()).count(), 1, "{:?}", classes(&p));
+    assert!(p.tokens.iter().all(|t| !t.exact_support));
+    assert_eq!(p.text(), "head line\nfee 5 due\ntail line\n");
+}
+
+#[test]
+fn a_value_never_places_its_own_line() {
+    // Claude reads two rows with a repeated label; OvisOCR2 reads them in the
+    // other order with a word more. Nothing but the values could place Ovis's
+    // lines, and values do not place lines: Ovis is read in its own order,
+    // and its values support nothing they did not meet there.
+    let x = [
+        None,
+        None,
+        Some("item 99 hrs 4,321\nitem 77 hrs 1,234"),
+        Some("item 77 1,234\nitem 99 4,321"),
+        Some("item 77 1,234\nitem 99 4,321"),
+        Some("item 77 1,234\nitem 99 4,321"),
+        None,
+        None,
+        None,
+    ];
+    let p = run(x);
+    assert!(!p.reordered[2]);
+    for t in p.tokens.iter().filter(|t| t.kind == Kind::Digits) {
+        assert!(!t.class.is_truth(), "{:?}", classes(&p));
+    }
+}
+
+#[test]
+fn an_ambiguous_vote_carries_no_weight() {
+    // Regression (review probe "self-anchor weight"): a vote placed by its own
+    // content was left out of the families but kept its weight, so a heavy
+    // reader's ambiguous vote could win a column. Ambiguous votes are out of
+    // the tally: the winner comes from the votes that were placed on
+    // evidence.
+    let b = "fee 100 10\nlevy 200 20\nfee 300 30\nlevy 400 40";
+    let c = "levy 400 41\nfee 300 31\nlevy 200 21\nfee 100 10 extra";
+    let mut weights = Weights::default();
+    weights.0[2] = [9.0; 3];
+    let p = run_with([None, None, Some(c), Some(b), None, None, Some(b), None, None], &Options { weights, ..Options::default() });
+    let mut seen = 0;
+    for t in &p.tokens {
+        let Some(v) = t.votes[2].as_ref().filter(|v| v.ambiguous && !v.omitted) else { continue };
+        assert_eq!(t.effective & (1 << 2), 0);
+        assert_eq!(t.support & (1 << 2), 0);
+        let (h, l) = (t.votes[3].as_ref().map(|v| &v.val), t.votes[6].as_ref().map(|v| &v.val));
+        if h.is_some() && h == l && Some(&v.val) != h {
+            assert_eq!(Some(&t.winner), h, "{:?}", classes(&p));
+            seen += 1;
+        }
+    }
+    assert!(seen > 0, "{:?}", classes(&p));
+    // Every winner has the support of a vote placed on evidence.
+    for t in p.tokens.iter().filter(|t| t.class.is_truth()) {
+        assert!(t.support != 0, "{:?}", classes(&p));
     }
 }
 
@@ -518,4 +679,231 @@ fn reliability_counts_unanimous_others_and_gives_log_odds() {
 fn text_of_carries_line_breaks_over_dropped_tokens() {
     let s = text_of([(true, Some("a")), (true, None), (false, Some("b")), (false, Some("c"))].into_iter());
     assert_eq!(s, "a\nb c\n");
+}
+
+/// OvisOCR2 reads `c`, the hosted backbone (haiku) `b`, and luna `third` if
+/// given.
+fn dual(b: &str, c: &str, third: Option<&str>) -> PageConsensus {
+    run([None, None, Some(c), Some(b), None, None, third, None, None])
+}
+
+#[test]
+fn repeated_and_displaced_values_never_make_false_truth() {
+    // Regression (review probes on exact lines and value anchors): OvisOCR2
+    // against the hosted backbone, rows repeated, swapped, misread or
+    // displaced. A truth token is one every voter read alike; a token from
+    // a moved line has its order flagged.
+    let cases: [(&str, &str, &str, Option<&str>); 12] = [
+        ("swaps", "charge 10\ncharge 20", "charge 20\ncharge 10", None),
+        (
+            "extra duplicate",
+            "before now\nTotal\nbridge words\nTotal\nafter now",
+            "before now\nbridge words\nTotal\nafter now",
+            None,
+        ),
+        (
+            "duplicate discrepancy",
+            "before now\nfee 10\nbridge words\nfee 10\nafter now",
+            "before now\nfee 12\nbridge words\nfee 10\nafter now",
+            None,
+        ),
+        (
+            "unique displaced",
+            "north stop\nTotal\nsouth stop\n10.00\nend stop",
+            "north stop\n10.00\nsouth stop\nTotal\nend stop",
+            None,
+        ),
+        ("value displaces wrong label", "fee 100\nfee 200\nfee 300", "fee 201\nfee 301\nfee 100", None),
+        ("value wrong repeated label", "fee 100\nlevy 200\nfee 300\nlevy 400", "levy 201\nfee 301\nlevy 401\nfee 100", None),
+        (
+            "false value contextual rows",
+            "north stop\n20.00\nsouth stop\n30.00\nend stop",
+            "north stop\n30.00\nsouth stop\n20.00\nend stop",
+            None,
+        ),
+        (
+            "duplicate vs reliable context",
+            "one stop\nfee 20\ntwo stop\nfee 20\nlast stop",
+            "one stop\nfee 10\ntwo stop\nfee 20\nlast stop",
+            Some("one stop\nfee 10\ntwo stop\nfee 20\nlast stop"),
+        ),
+        (
+            "B/C extras",
+            "fee 100 10\nlevy 200 10\nfee 300 30\nlevy 400 40",
+            "fee 101 20\nlevy 100 10\nfee 300 31\nlevy 400 41",
+            None,
+        ),
+        (
+            "B/C disjoint",
+            "fee 100 10\nlevy 200 10\nfee 300 30\nlevy 400 40",
+            "levy 400 41\nfee 300 31\nlevy 100 10\nfee 101 20",
+            None,
+        ),
+        (
+            "grant support",
+            "fee 100 10\nlevy 200 20\nfee 300 30\nlevy 400 40",
+            "levy 400 41\nfee 300 31\nlevy 200 21\nfee 100 10 extra",
+            None,
+        ),
+        (
+            "one copy elsewhere",
+            "north stop\nfee 20\nsouth stop\nfee 20\nend stop",
+            "north stop\nfee 10\nsouth stop\nfee 20\nend stop",
+            None,
+        ),
+    ];
+    for (name, b, c, third) in cases {
+        let p = dual(b, c, third);
+        for t in p.tokens.iter().filter(|t| t.class.is_truth()) {
+            assert_eq!(t.candidates().len(), 1, "{name}: {:?}", classes(&p));
+            assert!(!t.exact_support, "{name}");
+            if t.votes.iter().flatten().any(|v| v.moved) {
+                assert!(t.order_uncertain, "{name}: {:?}", classes(&p));
+            }
+        }
+    }
+    // The misread copy of a repeated row is not settled with the other
+    // copy's value.
+    let p = dual(cases[2].1, cases[2].2, None);
+    assert!(p.tokens.iter().filter(|t| t.candidates().iter().any(|(v, _)| v.text() == Some("12"))).all(|t| !t.class.is_truth()));
+    let p = dual(cases[7].1, cases[7].2, cases[7].3);
+    let first = p.tokens.iter().find(|t| t.candidates().len() == 2).unwrap();
+    assert!(!first.class.is_truth() && first.winner.text() != Some("20"), "{:?}", classes(&p));
+}
+
+#[test]
+fn content_pairing_never_settles_a_repeated_value_where_plain_alignment_did_not() {
+    // Regression (review probe "duplicate grid"): the backbone repeats a row
+    // (`early`) on both sides of a line; OvisOCR2 has another row (`good`) in
+    // the first place, and a tail of rows in the other order. Whatever pairs
+    // lines by content must not make the first copy's value truth where the
+    // plain alignment in the reader's own order did not.
+    let (before, middle, end) = ("north stop", "south stop", "end stop");
+    let goods = ["fee 10", "fee $10", "fee 10 plus", "tax 10", "fee 10 2", "no item", "fee", ""];
+    let tails =
+        ["apple item\nbanana item", "apple\nbanana", "apple item\nbanana item\ncarrot item", "apple\nnot fee here\nbanana"];
+    let earlies = ["fee 20", "fee 20 2", "fee 20 due now", "Total", "20.00"];
+    let mut cases = 0;
+    for good in goods {
+        for tail in tails {
+            for early in earlies {
+                let b = rd(&format!("{before}\n{early}\n{middle}\n{early}\n{end}\n{tail}"));
+                let rev = tail.lines().rev().collect::<Vec<_>>().join("\n");
+                let value = early.split_whitespace().nth(1).or_else(|| early.split_whitespace().next());
+                for text in [
+                    format!("{before}\n{good}\n{middle}\n{early}\n{end}\n{rev}"),
+                    format!("{rev}\n{before}\n{good}\n{middle}\n{early}\n{end}"),
+                ] {
+                    let r = rd(&text);
+                    let inp = [None, None, Some(&r), Some(&b), None, None, None, None, None];
+                    let opts = Options::default();
+                    let plain = Options { rules: Rules { exact_lines: false, ..opts.rules }, ..opts };
+                    let has = |pc: &PageConsensus| {
+                        pc.tokens
+                            .iter()
+                            .skip_while(|t| t.winner.text() != Some("north"))
+                            .take_while(|t| t.winner.text() != Some("south"))
+                            .any(|t| t.class.is_truth() && t.winner.text() == value)
+                    };
+                    let with = page(&inp, &opts, &mut Aligner::new());
+                    let without = page(&inp, &plain, &mut Aligner::new());
+                    assert!(!has(&with) || has(&without), "good {good:?} tail {tail:?} early {early:?}: {:?}", classes(&with));
+                    cases += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 320);
+}
+
+#[test]
+fn a_unique_exact_line_is_pinned_and_a_repeated_one_is_not() {
+    // Lines of three values and no word to anchor them, in the other order:
+    // each occurs once on each side, so each is pinned to its backbone line
+    // and settles as content, its order flagged.
+    let b = "10 20 30\nTotal due\n40 50 60";
+    let c = "40 50 60\nTotal due\n10 20 30";
+    let p = dual(b, c, None);
+    assert!(p.reordered[2]);
+    for t in p.tokens.iter().filter(|t| t.kind == Kind::Digits) {
+        assert_eq!(t.class, Class::Settled, "{:?}", classes(&p));
+        assert!(t.exact_support && t.order_uncertain);
+    }
+    // The same line twice in the backbone: not paired by content.
+    let p = dual("10 20 30\nmid line\n10 20 30\nend line", "end line\n10 20 30\nmid line", None);
+    assert!(p.tokens.iter().all(|t| !t.exact_support), "{:?}", classes(&p));
+    // Twice in the reading: neither copy is paired.
+    let p = dual("10 20 30\nmid line\nend line", "end line\n10 20 30\nmid line\n10 20 30", None);
+    assert!(p.tokens.iter().all(|t| !t.exact_support), "{:?}", classes(&p));
+}
+
+#[test]
+fn pinned_lines_bind_the_alignment() {
+    // The pinned line's tokens are paired with its backbone line's, never
+    // with a lookalike next to it.
+    let b = "10 20 30\n10 20 31\nhead word";
+    let r = rd("head word\n10 20 31\n10 20 30");
+    let seq = Seq::of_reading(&rd(b));
+    let p = place(&mut Aligner::new(), &seq, &r, &Placing::default(), None).unwrap();
+    assert!(p.reordered);
+    // Reading line "10 20 30" (words 5..8) on backbone words 0..3.
+    assert_eq!(&p.at[0..3], &[Slot::Tok(5), Slot::Tok(6), Slot::Tok(7)]);
+    assert_eq!(&p.at[3..6], &[Slot::Tok(2), Slot::Tok(3), Slot::Tok(4)]);
+    assert!((2..8).all(|i| p.pinned(i)));
+}
+
+#[test]
+fn a_readers_own_words_never_place_its_lines_in_pass_two() {
+    // Placement provenance: a backbone word made by reader 2 alone is not
+    // reader 2's anchor word nor part of its exact line; made with another
+    // reader's vote, it is.
+    let r = rd("alpha 1 2\nzebra 7 8 9");
+    let mut b = Seq::of_reading(&rd("zebra 7 8 9\nalpha 1 2"));
+    b.support = vec![1 << 2; b.len()];
+    assert_eq!(anchored_lines(&b, &r, Some(2)), [None, None]);
+    assert_eq!(exact_lines(&b, &r, Some(2)), [None, None]);
+    assert_eq!(anchored_lines(&b, &r, Some(3)), [Some(4), Some(0)]);
+    assert_eq!(exact_lines(&b, &r, Some(3)), [Some(4), Some(0)]);
+    b.support = vec![(1 << 2) | (1 << 5); b.len()];
+    assert_eq!(anchored_lines(&b, &r, Some(2)), [Some(4), Some(0)]);
+}
+
+fn rebuilt(text: &str) -> Reading {
+    let mut r = rd(text);
+    for t in &mut r.toks {
+        t.rebuilt = true;
+    }
+    r
+}
+
+#[test]
+fn rebuilt_rows_count_for_content_not_order() {
+    // Vision and PaddleOCR-VL in rows rebuilt from other readers' lines (each
+    // row with a word of its own to place it): their tokens vote for
+    // content; the rows' order is not their evidence.
+    let rows = "regular 10 due\novertime 20 due";
+    let (v, pd) = (rebuilt(rows), rebuilt(rows));
+    let (o, h) = (rd(rows), rd(rows));
+    let refs = [Some(&v), Some(&pd), Some(&o), Some(&h), None, None, None, None, None];
+    let p = page(&refs, &Options::default(), &mut Aligner::new());
+    for t in &p.tokens {
+        assert!(t.rebuilt_support && !t.exact_support);
+        // Two families (OvisOCR2, Claude) read the order themselves.
+        assert!(!t.order_uncertain);
+    }
+    // With only one family reading the order itself, the order is not
+    // confirmed.
+    let refs = [Some(&v), Some(&pd), None, Some(&h), None, None, None, None, None];
+    let p = page(&refs, &Options::default(), &mut Aligner::new());
+    assert!(p.tokens.iter().all(|t| t.order_uncertain), "{:?}", classes(&p));
+    // A rebuilt line is never an exact line, and without an anchor word of its
+    // own it is ambiguous: its votes support nothing.
+    let swapped = rebuilt("charge 20 due\ncharge 10 due");
+    let refs = [Some(&swapped), None, Some(&o), Some(&h), None, None, None, None, None];
+    let p = page(&refs, &Options::default(), &mut Aligner::new());
+    for t in &p.tokens {
+        assert!(!t.exact_support);
+        assert!(t.votes[0].as_ref().is_none_or(|v| v.ambiguous || v.omitted), "{:?}", classes(&p));
+        assert_eq!(t.effective & 1, 0);
+    }
 }

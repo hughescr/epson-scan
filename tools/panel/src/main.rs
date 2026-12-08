@@ -21,10 +21,13 @@ const USAGE: &str = "usage: panel pilot   [--selected DIR] [--root DIR] [--count
        panel status  [--selected DIR] [--root DIR] [--pages FILE] [--upright]
        panel report  [--selected DIR] [--root DIR] [--pages FILE] [--upright]
        panel orient  [--selected DIR] [--root DIR] [--pages FILE]
-       panel consensus [--selected DIR] [--root DIR] [--pages FILE] [--selection FILE]
-       panel review  [--selected DIR] [--root DIR] [--sample N] [--singles N] [--seed N]
+       panel consensus [--selected DIR] [--root DIR] [--pages FILE] [--selection FILE] [--explain]
+       panel review  [--selected DIR] [--root DIR] [--counts N] [--amounts N] [--sample N] [--audit N] [--audit-other N]
+                     [--seed N] [--full]
        panel apply-rulings [--root DIR] [--rulings FILE]
-       panel score   --reading DIR [--root DIR]
+       panel estimate [--root DIR] [--rulings FILE]
+       panel accept  --bucket KEY [--root DIR] [--rulings FILE]
+       panel score   --reading DIR [--geometry] [--selected DIR] [--root DIR]
 LIST: comma-separated reader names (vision,paddle,ovis,haiku,sonnet,opus,luna,terra,sol), or local, hosted, all
 --upright: the upright copies of the pages `orient` found turned, in their own store (ROOT/upright)";
 
@@ -40,6 +43,7 @@ const HOSTED: [(&str, &str, bool); 6] = [
 
 const PROXY_HEALTH: &str = "http://127.0.0.1:8317/healthz";
 
+#[allow(clippy::struct_excessive_bools, reason = "one field per command-line switch")]
 struct Args {
     command: String,
     selected: PathBuf,
@@ -58,6 +62,9 @@ struct Args {
     review: panel::review::ReviewOptions,
     rulings: Option<PathBuf>,
     reading: Option<PathBuf>,
+    explain: bool,
+    bucket: Option<String>,
+    geometry: bool,
 }
 
 fn parse() -> Result<Args, String> {
@@ -81,6 +88,9 @@ fn parse() -> Result<Args, String> {
         review: panel::review::ReviewOptions::default(),
         rulings: None,
         reading: None,
+        explain: false,
+        bucket: None,
+        geometry: false,
     };
     while let Some(flag) = it.next() {
         let mut val = || it.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -120,8 +130,15 @@ fn parse() -> Result<Args, String> {
             "--upright" => a.upright = true,
             "--selection" => a.selection = PathBuf::from(val()?),
             "--sample" => a.review.sample = val()?.parse().ok().ok_or("--sample needs a number")?,
-            "--singles" => a.review.singles = val()?.parse().ok().ok_or("--singles needs a number")?,
+            "--amounts" => a.review.amounts = val()?.parse().ok().ok_or("--amounts needs a number")?,
+            "--counts" => a.review.counts = val()?.parse().ok().ok_or("--counts needs a number")?,
+            "--audit" => a.review.audit = val()?.parse().ok().ok_or("--audit needs a number")?,
+            "--audit-other" => a.review.audit_other = val()?.parse().ok().ok_or("--audit-other needs a number")?,
+            "--bucket" => a.bucket = Some(val()?),
+            "--geometry" => a.geometry = true,
             "--seed" => a.review.seed = val()?.parse().ok().ok_or("--seed needs a number")?,
+            "--full" => a.review.full = true,
+            "--explain" => a.explain = true,
             "--rulings" => a.rulings = Some(PathBuf::from(val()?)),
             "--reading" => a.reading = Some(PathBuf::from(val()?)),
             _ => return Err(format!("unknown option {flag}\n{USAGE}")),
@@ -273,17 +290,18 @@ fn run() -> Result<(), String> {
         }
         "consensus" => {
             let pages = listed_pages(&a)?;
-            let store = Store::open(&a.root)?;
+            // `--explain` writes nothing: the stores are opened for reading.
+            let open = |p: &std::path::Path| if a.explain { Store::open_existing(p) } else { Store::open(p) };
+            let store = open(&a.root)?;
             let up_root = a.root.join("upright");
-            let upright = if up_root.join("runs.jsonl").is_file() { Some(Store::open(&up_root)?) } else { None };
+            let upright = if up_root.join("runs.jsonl").is_file() { Some(open(&up_root)?) } else { None };
             let selection = a.selection.is_file().then_some(a.selection.as_path());
-            let text = panel::reference::build(&panel::reference::Run {
-                root: &a.root,
-                pages: &pages,
-                store: &store,
-                upright: upright.as_ref(),
-                selection,
-            })?;
+            let run = panel::reference::Run { root: &a.root, pages: &pages, store: &store, upright: upright.as_ref(), selection };
+            if a.explain {
+                println!("{}", panel::reference::explain(&run)?);
+                return Ok(());
+            }
+            let text = panel::reference::build(&run)?;
             println!("{text}");
             eprintln!("panel: reference written under {}", a.root.join("reference").display());
             Ok(())
@@ -295,23 +313,52 @@ fn run() -> Result<(), String> {
             let t0 = Instant::now();
             let built = panel::review::build(&refdir, &lookup, &a.review)?;
             let path = a.root.join("review").join("review.html");
-            panel::review::write(&path, &built.html)?;
+            panel::review::write(&path, &built)?;
             println!(
-                "review page: {} items on {} pages (sample seed {}); crops exact {}, from neighbours {}, whole page {}; {:.1} MB, {:.0} s",
+                "review page: {} items on {} pages (sample seed {}, review {}); {:.1} MB, {:.0} s",
                 built.items,
                 built.pages,
                 a.review.seed,
-                built.exact,
-                built.approx,
-                built.whole,
+                built.frame.as_ref().map_or_else(String::new, panel::review::Frame::review_id),
                 built.html.len() as f64 / 1e6,
                 t0.elapsed().as_secs_f64()
             );
-            println!("  {:<30} {:>7} {:>7} {:>6}", "bucket, in review order", "exist", "shown", "pages");
+            println!(
+                "  location: precise {} (outlined; {} on a text repeated on its page), approximate {} (line shaded), \
+                 unknown {} (whole page)",
+                built.exact, built.exact_repeated, built.approx, built.whole
+            );
+            if let Some(s) = built.scaling {
+                println!(
+                    "  crops at {:.0} dpi (whole pages {:.0} dpi, never below {:.0}), JPEG quality {:.2}",
+                    s.crop_dpi,
+                    s.whole_dpi,
+                    panel::review::MIN_DPI,
+                    s.quality
+                );
+            }
+            println!(
+                "  {:<28} {:>7} {:>7} {:>6}  what the sample can tell (one-sided 95 %, finite population)",
+                "bucket, in review order", "exist", "shown", "pages"
+            );
             for (k, exist, shown, p) in &built.buckets {
-                println!("  {:<30} {exist:>7} {shown:>7} {p:>6}", k.label());
+                println!("  {:<28} {exist:>7} {shown:>7} {p:>6}  {}", k.label(), panel::review::sample_power(*shown, *exist));
+            }
+            if built.html.len() > panel::review::PAGE_BUDGET {
+                println!(
+                    "note: the page is larger than {} MB even at the lowest scaling; smaller samples keep it lighter",
+                    panel::review::PAGE_BUDGET / 1_000_000
+                );
             }
             println!("open it with: open {}", path.display());
+            Ok(())
+        }
+        "accept" => {
+            let refdir = a.root.join("reference");
+            let file = a.rulings.clone().unwrap_or_else(|| a.root.join("review").join("rulings.json"));
+            let key = a.bucket.clone().ok_or("accept needs --bucket KEY")?;
+            let r = panel::review::accept(&refdir, &file, &key)?;
+            println!("bucket {key}: {} tokens accepted by sample on {} pages; {} already ruled kept", r.tokens, r.pages, r.ruled);
             Ok(())
         }
         "apply-rulings" => {
@@ -319,14 +366,42 @@ fn run() -> Result<(), String> {
             let file = a.rulings.clone().unwrap_or_else(|| a.root.join("review").join("rulings.json"));
             let r = panel::review::apply_rulings(&refdir, &file)?;
             println!(
-                "rulings applied {} (of them from an earlier reference {}), already applied {}, skipped {}, stale {}, pages changed {}",
-                r.applied, r.rebound, r.unchanged, r.skipped, r.stale, r.pages
+                "rulings applied {} (of them from an earlier reference {}), already applied {}, skipped {}, wrong place shown {}, stale {}, pages changed {}",
+                r.applied, r.rebound, r.unchanged, r.skipped, r.wrong_place, r.stale, r.pages
             );
+            Ok(())
+        }
+        "estimate" => {
+            let refdir = a.root.join("reference");
+            let file = a.rulings.clone().unwrap_or_else(|| a.root.join("review").join("rulings.json"));
+            print!("{}", panel::review::estimate(&refdir, &file)?.table());
             Ok(())
         }
         "score" => {
             let dir = a.reading.clone().ok_or("score needs --reading DIR")?;
-            println!("{}", panel::score::score_dir(&a.root.join("reference"), &dir)?);
+            let evidence = if a.geometry {
+                // The panel's readings, read only: the row evidence per page.
+                let pages = listed_pages(&a)?;
+                let store = Store::open_existing(&a.root)?;
+                let up_root = a.root.join("upright");
+                let upright = if up_root.join("runs.jsonl").is_file() { Some(Store::open_existing(&up_root)?) } else { None };
+                let turns = panel::upright::load(&a.root);
+                let (inputs, _, _) = panel::reference::load_inputs(&store, upright.as_ref(), &pages, &turns, &a.root)?;
+                Some(
+                    inputs
+                        .iter()
+                        .map(|i| {
+                            let ev = panel::rows::Bigrams::of(
+                                i.readings.iter().enumerate().filter_map(|(r, rd)| rd.as_ref().map(|rd| (r, rd))),
+                            );
+                            (i.page.id.clone(), ev)
+                        })
+                        .collect::<std::collections::HashMap<_, _>>(),
+                )
+            } else {
+                None
+            };
+            println!("{}", panel::score::score_dir(&a.root.join("reference"), &dir, evidence.as_ref())?);
             Ok(())
         }
         "report" => {

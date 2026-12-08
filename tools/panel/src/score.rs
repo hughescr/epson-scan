@@ -1,13 +1,31 @@
 //! Scoring any reading against the reference.
 //!
-//! The candidate reading is placed on the reference as a panel reading is
-//! placed on a backbone ([`consensus::place`]: in its own order or with its
-//! lines re-ordered on evidence, whichever matches more; merges, splits and
-//! line-end hyphens are joins), in two steps so that a word cannot be taken
-//! from a truth token by a token next to it that is not truth:
+//! The candidate's order of lines is decided once, on the whole reference
+//! (every token with a text, the reference's lines intact): the candidate is
+//! placed as a panel reading is placed on a backbone ([`consensus::place`]: in
+//! its own order or with its lines re-ordered on evidence, whichever matches
+//! more), and its lines are taken in that order. The words are then placed
+//! in that fixed order (merges, splits and line-end hyphens are joins), in
+//! two steps so that a word cannot be taken from a truth token by a token
+//! next to it that is not truth:
 //!
 //! 1. on the truth tokens only;
 //! 2. the candidate's words left over, on the other tokens with a text.
+//!
+//! Both steps keep the reference's line boundaries (a line that starts with a
+//! review token still ends where it ends).
+//!
+//! Placement tolerates order only as far as the evidence goes. A candidate
+//! that reads a table in column blocks (as Apple Vision's layout does) is
+//! scored by this order-tolerant token placement: a cell whose line cannot
+//! be put in its row is wrong or missed although the candidate read it. The
+//! score counts such tokens apart, per page, as *order-limited*: truth tokens
+//! wrong or missed whose text is among the candidate's words placed nowhere.
+//! With `--geometry` (`<page_id>.json` in Apple Vision's form next to each
+//! reading), the candidate is taken in scand's layout order, rebuilt into
+//! geometric rows where the panel's readers confirm a junction
+//! ([`crate::rows`]), and placed with its line boxes, as the consensus places
+//! Vision.
 //!
 //! A reference token whose text holds several words (a split, or a human
 //! ruling such as `one two`) counts as one token per word. Per reference
@@ -23,7 +41,9 @@
 //!   another reader's candidate, none of them, or is missing;
 //! - **absent** (single, or ruled absent): a candidate word there is counted
 //!   as *on absent*;
-//! - **unreadable** (ruled unreadable): not scored.
+//! - **unreadable** (ruled unreadable): not scored;
+//! - **filler** (a fill run: form blank, leader dots, a rule): placed with
+//!   the review tokens (the candidate's blank there is not extra), not scored.
 //!
 //! Candidate words placed on no token are *extra*.
 
@@ -40,6 +60,9 @@ pub enum Role {
     Review,
     Absent,
     Unreadable,
+    /// A fill run ([`consensus::is_filler`]): it takes the candidate's word
+    /// there (so a blank read is not extra) and is not scored.
+    Filler,
 }
 
 /// One reference token, as scoring sees it.
@@ -81,6 +104,8 @@ pub fn ref_toks(pc: &PageConsensus) -> Vec<RefTok> {
         .flat_map(|t| {
             let role = if t.class.is_truth() {
                 Role::Truth
+            } else if t.class == Class::Filler {
+                Role::Filler
             } else if t.class.needs_ruling() {
                 Role::Review
             } else {
@@ -110,10 +135,11 @@ pub fn ref_tok_of_json(v: &Value) -> Vec<RefTok> {
     let in_text = v.get("in_text").and_then(Value::as_bool).unwrap_or(false);
     let text = v.get("text").and_then(Value::as_str).filter(|_| in_text).map(str::to_owned);
     let role = match class {
-        "ruled" if in_text => Role::Truth,
-        "ruled" => Role::Absent,
+        "ruled" | "accepted_by_sample" if in_text => Role::Truth,
+        "ruled" | "accepted_by_sample" => Role::Absent,
         "ruled_unreadable" => Role::Unreadable,
         c => match Class::parse(c) {
+            Some(Class::Filler) => Role::Filler,
             Some(c) if c.is_truth() => Role::Truth,
             Some(c) if c.needs_ruling() => Role::Review,
             Some(_) => Role::Absent,
@@ -159,6 +185,9 @@ pub struct Score {
     pub extra: u64,
     /// Candidate words in all.
     pub words: u64,
+    /// Truth tokens wrong or missed whose text is among the candidate's
+    /// words placed nowhere (see the module docs).
+    pub order_limited: u64,
     pub pages: u64,
     /// Pages with no candidate reading (their truth tokens count as missed).
     pub no_reading: u64,
@@ -181,6 +210,7 @@ impl Score {
         self.on_absent += o.on_absent;
         self.extra += o.extra;
         self.words += o.words;
+        self.order_limited += o.order_limited;
         self.pages += o.pages;
         self.no_reading += o.no_reading;
     }
@@ -223,12 +253,34 @@ fn said_at<'a>(c: &'a Reading, p: &'a Placed, slot: Slot, map: &[usize]) -> Said
     }
 }
 
-/// Place `words` of `c` (indices, increasing) on the tokens `idx` of `refs`:
-/// per token its slot, the placement, and the words of `c` placed.
+/// Each reference token's line: a new line where a token starts one.
+fn line_ids(refs: &[RefTok]) -> Vec<usize> {
+    let mut k = 0;
+    refs.iter()
+        .enumerate()
+        .map(|(i, t)| {
+            k += usize::from(i > 0 && t.starts_line);
+            k
+        })
+        .collect()
+}
+
+/// The backbone of the tokens `idx` of `refs`, its lines those of the
+/// reference (`line`), whichever tokens are left out.
+fn seq_of(refs: &[RefTok], idx: &[usize], line: &[usize]) -> Seq {
+    Seq::from_words(
+        idx.iter().enumerate().map(|(k, &i)| (refs[i].text.as_deref().unwrap_or(""), k == 0 || line[i] != line[idx[k - 1]])),
+    )
+}
+
+/// Place `words` of `c` (indices, increasing) on the tokens `idx` of `refs`
+/// in the candidate's order: per token its slot, the placement, and the
+/// words of `c` placed.
 fn place_on(
     al: &mut Aligner,
     refs: &[RefTok],
     idx: &[usize],
+    line: &[usize],
     c: &Reading,
     words: &[usize],
 ) -> (Vec<Slot>, Option<Placed>, Vec<usize>) {
@@ -236,9 +288,12 @@ fn place_on(
     if idx.is_empty() || words.is_empty() {
         return (slots, None, Vec::new());
     }
-    let seq = Seq::from_words(idx.iter().map(|&i| (refs[i].text.as_deref().unwrap_or(""), refs[i].starts_line)));
+    let seq = seq_of(refs, idx, line);
     let sub = c.subset(words);
-    let Some(p) = consensus::place(al, &seq, &sub, true, true, None) else { return (slots, None, Vec::new()) };
+    let fixed = consensus::Placing { reorder: false, ..consensus::Placing::default() };
+    let Some(p) = consensus::place(al, &seq, &sub, &fixed, None) else {
+        return (slots, None, Vec::new());
+    };
     slots.clone_from(&p.at);
     let used = p.placed_words().into_iter().map(|i| words[i]).collect();
     (slots, Some(p), used)
@@ -246,8 +301,14 @@ fn place_on(
 
 /// Score one page; `cand` is `None` when there is no candidate reading.
 pub fn page(al: &mut Aligner, refs: &[RefTok], cand: Option<&Reading>) -> Score {
+    page_geo(al, refs, cand, None)
+}
+
+/// [`page`] with the candidate's line boxes (one per line), which place its
+/// lines as Vision's boxes place Vision's.
+pub fn page_geo(al: &mut Aligner, refs: &[RefTok], cand: Option<&Reading>, geo: Option<&[consensus::LineBox]>) -> Score {
     let mut s = Score { pages: 1, ..Score::default() };
-    let Some(c) = cand else {
+    let Some(c0) = cand else {
         s.no_reading = 1;
         for t in refs.iter().filter(|t| t.role == Role::Truth) {
             s.truth[t.kind.index()] += 1;
@@ -258,16 +319,29 @@ pub fn page(al: &mut Aligner, refs: &[RefTok], cand: Option<&Reading>) -> Score 
         s.review_winner = s.review - s.review_missing;
         return s;
     };
-    s.words = c.len() as u64;
+    s.words = c0.len() as u64;
+    let line = line_ids(refs);
+    // The candidate's order of lines, decided on the whole reference.
+    let with_text: Vec<usize> = (0..refs.len()).filter(|&i| refs[i].text.is_some()).collect();
+    let order: Vec<usize> = match consensus::place(al, &seq_of(refs, &with_text, &line), c0, &consensus::Placing::default(), geo)
+    {
+        Some(p) if p.reordered && p.order.len() == c0.len() => p.order,
+        _ => (0..c0.len()).collect(),
+    };
+    let c = &c0.subset(&order);
     let all: Vec<usize> = (0..c.len()).collect();
     // 1. Truth first.
     let truth: Vec<usize> = (0..refs.len()).filter(|&i| refs[i].role == Role::Truth && refs[i].text.is_some()).collect();
-    let (slots1, p1, used1) = place_on(al, refs, &truth, c, &all);
+    let (slots1, p1, used1) = place_on(al, refs, &truth, &line, c, &all);
     // 2. The rest, on the words left over.
     let left: Vec<usize> = all.iter().copied().filter(|i| used1.binary_search(i).is_err()).collect();
     let rest: Vec<usize> = (0..refs.len()).filter(|&i| refs[i].role != Role::Truth && refs[i].text.is_some()).collect();
-    let (slots2, p2, used2) = place_on(al, refs, &rest, c, &left);
+    let (slots2, p2, used2) = place_on(al, refs, &rest, &line, c, &left);
     s.extra = (left.len() - used2.len()) as u64;
+    let mut unplaced: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for &i in left.iter().filter(|i| used2.binary_search(i).is_err()) {
+        *unplaced.entry(c.toks[i].text.as_str()).or_default() += 1;
+    }
     let mut said: Vec<Said<'_>> = vec![Said::None; refs.len()];
     if let Some(p) = &p1 {
         for (k, &i) in truth.iter().enumerate() {
@@ -284,14 +358,28 @@ pub fn page(al: &mut Aligner, refs: &[RefTok], cand: Option<&Reading>) -> Score 
         match t.role {
             Role::Truth => {
                 s.truth[k] += 1;
-                match said {
-                    Said::None => s.missed[k] += 1,
-                    Said::Word { unreadable: false, text } if Some(text) == t.text.as_deref() => s.correct[k] += 1,
+                let right = match said {
+                    Said::None => {
+                        s.missed[k] += 1;
+                        false
+                    }
+                    Said::Word { unreadable: false, text } if Some(text) == t.text.as_deref() => {
+                        s.correct[k] += 1;
+                        true
+                    }
                     Said::Join { unreadable: false } => {
                         s.correct[k] += 1;
                         s.joined += 1;
+                        true
                     }
-                    _ => s.wrong[k] += 1,
+                    _ => {
+                        s.wrong[k] += 1;
+                        false
+                    }
+                };
+                if let Some(n) = t.text.as_deref().and_then(|x| unplaced.get_mut(x)).filter(|n| !right && **n > 0) {
+                    *n -= 1;
+                    s.order_limited += 1;
                 }
             }
             Role::Review => {
@@ -309,16 +397,31 @@ pub fn page(al: &mut Aligner, refs: &[RefTok], cand: Option<&Reading>) -> Score 
                 }
             }
             Role::Absent => s.on_absent += u64::from(said != Said::None),
-            Role::Unreadable => {}
+            Role::Unreadable | Role::Filler => {}
         }
     }
     s
 }
 
+/// A candidate page in Apple Vision's form (`<page_id>.json`), rebuilt into
+/// geometric rows on `evidence`: the reading and its line boxes.
+pub fn geometric_candidate(page: &scand::vision::Page, evidence: &crate::rows::Bigrams) -> (Reading, Vec<consensus::LineBox>) {
+    let boxed = crate::geometry::boxed(page);
+    let lin = crate::rows::linearise(&boxed.reading, &boxed.line_geo(), evidence);
+    (lin.reading, lin.boxes)
+}
+
 /// Score `<page_id>.txt` files in `dir` against the reference under
 /// `refdir`, over the pages of its summary; a table by page class (counts and
-/// rates only).
-pub fn score_dir(refdir: &std::path::Path, dir: &std::path::Path) -> Result<String, String> {
+/// rates only). With `evidence` (per page, the panel readers' line pairs),
+/// the candidates are `<page_id>.json` files in Apple Vision's form, rebuilt
+/// into rows ([`geometric_candidate`]).
+#[allow(clippy::implicit_hasher, reason = "a hasher parameter would leave `None` without a type at every call")]
+pub fn score_dir(
+    refdir: &std::path::Path,
+    dir: &std::path::Path,
+    evidence: Option<&std::collections::HashMap<String, crate::rows::Bigrams>>,
+) -> Result<String, String> {
     use std::collections::BTreeMap;
     use std::fmt::Write as _;
     let summary = crate::reference::load_summary(refdir)?;
@@ -331,8 +434,22 @@ pub fn score_dir(refdir: &std::path::Path, dir: &std::path::Path) -> Result<Stri
         })
         .collect::<Result<_, String>>()?;
     let mut unparsed = 0;
+    let none = crate::rows::Bigrams::default();
     let scores: Vec<(Score, bool)> = crate::reference::par_map(&pages, |(row, refs), al| {
         let id = row.get("page_id").map_or("", String::as_str);
+        if let Some(ev) = evidence {
+            let vpage = std::fs::read_to_string(dir.join(format!("{id}.json")))
+                .ok()
+                .map(|t| serde_json::from_str::<Value>(&t).ok().and_then(|v| crate::geometry::from_json(&v)));
+            return match vpage {
+                Some(Some(p)) => {
+                    let (r, boxes) = geometric_candidate(&p, ev.get(id).unwrap_or(&none));
+                    (page_geo(al, refs, Some(&r), Some(&boxes)), false)
+                }
+                Some(None) => (page(al, refs, None), true),
+                None => (page(al, refs, None), false),
+            };
+        }
         let cand = std::fs::read_to_string(dir.join(format!("{id}.txt"))).ok().map(|t| Reading::parse(&t));
         match cand {
             Some(Ok(r)) => (page(al, refs, Some(&r)), false),
@@ -342,8 +459,10 @@ pub fn score_dir(refdir: &std::path::Path, dir: &std::path::Path) -> Result<Stri
     });
     let mut total = Score::default();
     let mut groups: BTreeMap<(&str, String), Score> = BTreeMap::new();
+    let mut order_pages = 0;
     for ((row, _), (sc, bad)) in pages.iter().zip(&scores) {
         unparsed += usize::from(*bad);
+        order_pages += usize::from(sc.order_limited > 0);
         total.add(sc);
         for dim in ["hw_label", "dpi_band", "orientation", "kind", "hw_grade"] {
             groups.entry((dim, row.get(dim).cloned().unwrap_or_default())).or_default().add(sc);
@@ -351,7 +470,7 @@ pub fn score_dir(refdir: &std::path::Path, dir: &std::path::Path) -> Result<Stri
     }
     let line = |label: &str, t: &Score| {
         format!(
-            "{label:<26} {:>5} {:>5} {:>8} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7}",
+            "{label:<26} {:>5} {:>5} {:>8} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7}",
             t.pages,
             t.no_reading,
             t.truth_all(),
@@ -361,6 +480,7 @@ pub fn score_dir(refdir: &std::path::Path, dir: &std::path::Path) -> Result<Stri
             opt_pct(t.accuracy(Some(Kind::Punct))),
             t.wrong.iter().sum::<u64>(),
             t.missed.iter().sum::<u64>(),
+            t.order_limited,
             t.extra,
             t.on_absent,
             t.review,
@@ -368,7 +488,7 @@ pub fn score_dir(refdir: &std::path::Path, dir: &std::path::Path) -> Result<Stri
         )
     };
     let header = format!(
-        "{:<26} {:>5} {:>5} {:>8} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7}",
+        "{:<26} {:>5} {:>5} {:>8} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7}",
         "",
         "pages",
         "no rd",
@@ -379,17 +499,22 @@ pub fn score_dir(refdir: &std::path::Path, dir: &std::path::Path) -> Result<Stri
         "punct%",
         "wrong",
         "missed",
+        "ord-lim",
         "extra",
         "on-abs",
         "review",
         "rev=win"
     );
     let mut s = format!(
-        "Score of {} against the reference (truth = settled + probable + ruled tokens; review tokens apart)\n\
+        "Score of {} against the reference (truth = settled + probable + ruled + accepted tokens; review tokens apart)\n\
          pages without a reading count every truth token as missed; readings that could not be parsed: {unparsed}\n\
-         correct through a join (merge, split, line-end hyphen): {}\n\n{header}\n{}\n",
+         correct through a join (merge, split, line-end hyphen): {}\n\
+         placement is order-tolerant token placement: ord-lim = truth tokens wrong or missed whose text the candidate\n\
+         has among its words placed nowhere (an order the placement could not follow); pages with such tokens {order_pages}\n\
+         {}\n{header}\n{}\n",
         dir.display(),
         total.joined,
+        if evidence.is_some() { "candidates from Apple Vision's form, rebuilt into geometric rows (--geometry)\n" } else { "" },
         line("all", &total)
     );
     let mut last = "";
@@ -491,6 +616,22 @@ mod tests {
     }
 
     #[test]
+    fn filler_is_never_truth() {
+        let v: Value =
+            serde_json::from_str(r#"{"class":"filler","text":"______","in_text":true,"kind":"punct","cands":[]}"#).unwrap();
+        let refs = ref_tok_of_json(&v);
+        assert!(refs.iter().all(|r| r.role == Role::Filler));
+        let mut all = vec![rt("Name", Role::Truth)];
+        all.extend(refs);
+        all.push(rt("here", Role::Truth));
+        // A reading with another length of blank, or none, loses nothing.
+        for reading in ["Name ___ here", "Name here", "Name ______ here"] {
+            let s = page(&mut Aligner::new(), &all, Some(&Reading::parse(reading).unwrap()));
+            assert_eq!((s.truth_all(), s.correct_all(), s.review), (2, 2, 0), "{reading}");
+        }
+    }
+
+    #[test]
     fn a_nothing_winner_is_scored_as_nothing() {
         // "nothing" won a disputed column: a candidate without a word there
         // agrees with the winner, one with a word agrees with a reader.
@@ -505,6 +646,83 @@ mod tests {
         assert_eq!((silent.review, silent.review_winner, silent.review_missing), (1, 1, 0));
         let spoke = page(&mut Aligner::new(), &refs, Some(&Reading::parse("pay fee now").unwrap()));
         assert_eq!((spoke.review_winner, spoke.review_other), (0, 1));
+    }
+
+    fn lines(text: &str) -> Vec<RefTok> {
+        let mut out = Vec::new();
+        for l in text.lines() {
+            for (k, w) in l.split_whitespace().enumerate() {
+                out.push(RefTok { starts_line: k == 0, ..rt(w, Role::Truth) });
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_tokens_role_does_not_change_how_the_others_score() {
+        // Regression (review probe "partial truth"): the candidate's lines are
+        // matched on the whole reference before the roles split it, so making
+        // one token a review token (the first of a line among them) leaves the
+        // other tokens' scores as they were. (A candidate that lacks a word
+        // is another matter: truth tokens are placed first, so a truth token
+        // may take a word that a review token would otherwise have had.)
+        for truth in ["charge 10\ncharge 20", "charge 10 due\ncharge 20 due"] {
+            let refs = lines(truth);
+            let swapped: String = truth.lines().rev().collect::<Vec<_>>().join("\n");
+            let column = truth.split_whitespace().collect::<Vec<_>>().join("\n");
+            for cand in [truth.to_owned(), swapped, column] {
+                let c = Reading::parse(&cand).unwrap();
+                let all = page(&mut Aligner::new(), &refs, Some(&c));
+                for k in 0..refs.len() {
+                    let mut partial = refs.clone();
+                    partial[k].role = Role::Review;
+                    let s = page(&mut Aligner::new(), &partial, Some(&c));
+                    assert_eq!(
+                        all.correct_all() - s.correct_all(),
+                        s.review_winner,
+                        "{truth:?} {cand:?} review at {k}: {all:?} {s:?}"
+                    );
+                }
+            }
+        }
+        // Lines of three tokens in the other order are matched in full.
+        let refs = lines("charge 10 due\ncharge 20 due");
+        let s = page(&mut Aligner::new(), &refs, Some(&Reading::parse("charge 20 due\ncharge 10 due").unwrap()));
+        assert_eq!((s.correct_all(), s.order_limited), (6, 0));
+    }
+
+    #[test]
+    fn order_limited_counts_truth_whose_word_was_placed_nowhere() {
+        // The candidate has "20" but on a line the placement cannot follow:
+        // the truth token is missed, and its word is in the candidate.
+        let refs = lines("alpha 10\nbeta gamma\ndelta 20");
+        let s = page(&mut Aligner::new(), &refs, Some(&Reading::parse("alpha 10\nbeta gamma 20\ndelta").unwrap()));
+        assert!(s.correct_all() < 6);
+        assert!(s.order_limited <= s.missed.iter().sum::<u64>() + s.wrong.iter().sum::<u64>());
+        let right = page(&mut Aligner::new(), &refs, Some(&Reading::parse("alpha 10\nbeta gamma\ndelta 20").unwrap()));
+        assert_eq!((right.correct_all(), right.order_limited), (6, 0));
+    }
+
+    #[test]
+    fn geometry_lets_a_column_reading_score_as_rows() {
+        // Regression (review probe "geometry-free scoring"): a candidate that
+        // read a table down its columns scores on its words only when its
+        // boxes rebuild the rows; with `--geometry` it does.
+        let refs = lines("regular 10\novertime 20\nholiday 30");
+        let col = Reading::parse("regular\novertime\nholiday\n10\n20\n30").unwrap();
+        let g: Vec<crate::rows::LineGeo> = (0..6)
+            .map(|i| crate::rows::LineGeo {
+                block: i / 3,
+                bbox: Some([10.0 + 65.0 * (i / 3) as f64, 10.0 + 15.0 * (i % 3) as f64, 30.0, 8.0]),
+            })
+            .collect();
+        let rows_of = Reading::parse("regular 10\novertime 20\nholiday 30").unwrap();
+        let ev = crate::rows::Bigrams::of([(2, &rows_of), (3, &rows_of)].into_iter());
+        let free = page(&mut Aligner::new(), &refs, Some(&col));
+        let lin = crate::rows::linearise(&col, &g, &ev);
+        let geo = page_geo(&mut Aligner::new(), &refs, Some(&lin.reading), Some(&lin.boxes));
+        assert_eq!(geo.correct_all(), 6, "{geo:?}");
+        assert!(free.correct_all() <= geo.correct_all());
     }
 
     #[test]

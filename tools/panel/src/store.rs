@@ -245,6 +245,18 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 impl Store {
     /// Open (or make) the store at `root`.
+    /// An existing store, for reading only: nothing is created or changed
+    /// (`append` then fails).
+    pub fn open_existing(root: &Path) -> Result<Self, String> {
+        let path = root.join("runs.jsonl");
+        let log = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .map_err(|e| format!("no panel store at {}: {e}", root.display()))?;
+        Ok(Self { root: root.to_owned(), log: Mutex::new(log) })
+    }
+
     pub fn open(root: &Path) -> Result<Self, String> {
         private_dir(&root.join("readings"))?;
         // A root made earlier by something else is made private too.
@@ -345,6 +357,21 @@ mod tests {
             image_sha256: Some("ab".into()),
             ts: 7,
         }
+    }
+
+    #[test]
+    fn opening_for_reading_creates_nothing() {
+        // Regression (review probe: `consensus --explain` made a store).
+        let root = temp_root("open-existing");
+        assert!(Store::open_existing(&root).is_err());
+        assert!(!root.exists());
+        let s = Store::open(&root).unwrap();
+        s.append(&record("p", Status::Ok)).unwrap();
+        let r = Store::open_existing(&root).unwrap();
+        assert_eq!(r.records().unwrap().len(), 1);
+        assert!(r.append(&record("q", Status::Ok)).is_err());
+        assert_eq!(Store::open_existing(&root).unwrap().records().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

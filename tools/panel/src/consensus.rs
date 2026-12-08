@@ -38,28 +38,62 @@
 //! # Placing a reading (order freedom)
 //!
 //! A reading is aligned to the backbone twice, in its own order and with its
-//! lines re-ordered, and the placement that matches more backbone words
-//! holding a letter wins (a tie keeps its own order; digits and punctuation do
-//! not choose a placement). Re-ordering moves a line only on evidence other
-//! than the tokens it might be voting on:
+//! lines re-ordered. The placement that matches more backbone words holding a
+//! letter wins; with as many, the one that matches more words of any kind (a
+//! tie keeps its own order). Re-ordering moves a line only on evidence:
 //!
+//! - an *exact line*: a reading line of at least [`EXACT_MIN_TOKENS`] tokens
+//!   (no `[?]`, not rebuilt from rows) equal, token for token, to a backbone
+//!   line, where that token sequence occurs exactly once in the reading and
+//!   exactly once in the backbone, goes there. Repeated lines (on either
+//!   side, whatever the counts) are never paired by content. The pairing is
+//!   a hard constraint of the final alignment: the line's tokens are paired
+//!   with that backbone line's, and only the stretches between such lines
+//!   are aligned freely;
 //! - a line holding an *anchor word* (letters, two or more characters, that
 //!   occurs exactly once in the reading and exactly once in the backbone) goes
 //!   where that word is in the backbone;
-//! - with line geometry (Apple Vision's boxes), a line without an anchor word
-//!   goes next to an anchored line of the same row (vertical overlap of at
-//!   least half the smaller height): after its left neighbour, else before its
-//!   right one;
+//! - with line geometry (Apple Vision's boxes), a line without either goes
+//!   next to a keyed line of the same row (vertical overlap of at least half
+//!   the smaller height): after its left neighbour, else before its right
+//!   one;
 //! - any other line stays after the line before it in the reader's order.
+//!
+//! In pass 2 the backbone is the pass-1 consensus, which holds the readers'
+//! own words: a backbone word whose only support was reader R's own vote is
+//! never R's anchor word, nor part of R's exact line (placement provenance).
 //!
 //! A line without such evidence whose words, found in the backbone
 //! ([`Aligner::anchor`]), sit out of the reader's own order relative to its
-//! neighbours is *ambiguous* (repeated labels, repeated values): its votes are
-//! flagged. An ambiguous vote is no support (it is where it is because of its
-//! own value): a column with one is never `settled`, its families and
-//! presence are counted without it, and where it differs from the winner the
-//! column is `disputed` at best. Scoring and crop location place readings the
-//! same way.
+//! neighbours, or (re-ordered) outside the stretch of the backbone between
+//! the keyed line before it and the next keyed line, is *ambiguous* (repeated
+//! labels, repeated values): its votes are flagged. A line rebuilt from
+//! geometric rows ([`crate::rows`]) without an anchor word or geometry key
+//! of its own is ambiguous too: its order and the composition of its row
+//! came from other readers. An ambiguous vote is placed by its own content,
+//! so it is no support: it is left out of the weights, the share, the winner
+//! (unless every vote is ambiguous), the families and presence; a column with
+//! one is never `settled`, and where it differs from the winner the column is
+//! `disputed` at best. Scoring and crop location place readings the same way.
+//!
+//! # What the reference claims: content, and order apart
+//!
+//! A vote from a line placed away from its reader's own order (moved past a
+//! line before it), or from a rebuilt row (its order is other readers'),
+//! supports the *content* (this text is on the page, in this line) and says
+//! nothing about the line's *order*: its column is flagged `order_uncertain`
+//! unless two or more character families read the winner in their own order
+//! of lines, neither moved nor rebuilt. The reference's lines follow the
+//! backbone's order. So a settled token claims its text and its line's words;
+//! with `order_uncertain`, not where its line falls among the others. Two
+//! rows of three or more tokens that readers give in opposite orders are both
+//! settled as content, each flagged; shorter rows, repeated rows and rows
+//! whose words match the backbone's rows only in part are placed by their
+//! values and stay ambiguous.
+//!
+//! Each token records whether its winning support includes a vote from an
+//! exact line (`exact_support`) or from a rebuilt row (`rebuilt_support`):
+//! the review page audits a sample of each.
 //!
 //! # Joins are correspondence, not agreement
 //!
@@ -82,7 +116,15 @@
 //! of that gap: the longest such run in the gap is the gap's own backbone, and
 //! the other readers' runs are aligned to it in order (their leftover words
 //! get columns of their own; a run that cannot be aligned gets columns of its
-//! own, never made-up pairings).
+//! own, never made-up pairings). Extra words inside a backbone line never
+//! start a line of the reference.
+//!
+//! # Rules
+//!
+//! Every rule that keeps a token from settling can be switched off
+//! ([`Rules`]) to measure its effect (`panel consensus --explain`); the
+//! reference is always built with all of them on. Each token not settled
+//! records why ([`why`]).
 //!
 //! # Omissions
 //!
@@ -130,6 +172,13 @@
 //!   column where "nothing" wins against words of two or more readers.
 //! - **single**: "nothing" wins against one reader's word (a possible
 //!   hallucination, or the only reader who saw it). Not in the reference text.
+//! - **filler**: every text read in the column is a fill run ([`is_filler`]:
+//!   three or more underscores, dashes, dots or box-drawing characters, the
+//!   same or mixed: form blanks, leader dots, rules) and the winner is a text
+//!   or "nothing". In the text when a text wins; never truth, never reviewed
+//!   (so never a count difference), and left out of the reliability that
+//!   sets the weights. Star masks and anything with a digit or letter are not
+//!   fill runs.
 //!
 //! A *presence conflict*: words and "nothing" in one column, with "nothing"
 //! from two or more presence families, or "nothing" winning against two or
@@ -147,7 +196,7 @@ use crate::agree::bag_matched;
 use crate::reading::Reading;
 
 /// The version of the method, part of the reference's generation id.
-pub const ALGO_VERSION: &str = "panel-consensus/2";
+pub const ALGO_VERSION: &str = "panel-consensus/5";
 
 /// The nine readers, in report order (the same as [`crate::report::READERS`]).
 pub const N: usize = 9;
@@ -232,7 +281,7 @@ impl Val {
 
 /// One reader's vote at a column.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[expect(clippy::struct_excessive_bools, reason = "four independent facts about one vote, each read on its own")]
+#[expect(clippy::struct_excessive_bools, reason = "independent facts about one vote, each read on its own")]
 pub struct Vote {
     pub val: Val,
     /// The reader marked the word handwritten.
@@ -245,11 +294,18 @@ pub struct Vote {
     /// From a line whose place the re-ordering could not establish from
     /// independent evidence (see the module docs).
     pub ambiguous: bool,
+    /// From a line the re-ordering put in another order, relative to a line
+    /// of other text, than the reader's own (see the module docs).
+    pub moved: bool,
+    /// From a line paired with a backbone line by its exact content.
+    pub exact: bool,
+    /// From a line rebuilt from geometric rows ([`crate::rows`]).
+    pub rebuilt: bool,
 }
 
 impl Vote {
     fn plain(val: Val, hw: bool) -> Self {
-        Self { val, hw, omitted: false, join: false, ambiguous: false }
+        Self { val, hw, omitted: false, join: false, ambiguous: false, moved: false, exact: false, rebuilt: false }
     }
 }
 
@@ -262,10 +318,14 @@ pub enum Class {
     Disputed,
     Boundary,
     Single,
+    /// A fill run (form blank, leader dots, a rule; [`is_filler`]): kept in
+    /// the text when a text wins, never truth, never reviewed.
+    Filler,
 }
 
 impl Class {
-    pub const ALL: [Self; 6] = [Self::Settled, Self::Probable, Self::Count, Self::Disputed, Self::Boundary, Self::Single];
+    pub const ALL: [Self; 7] =
+        [Self::Settled, Self::Probable, Self::Count, Self::Disputed, Self::Boundary, Self::Single, Self::Filler];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -275,6 +335,7 @@ impl Class {
             Self::Disputed => "disputed",
             Self::Boundary => "boundary",
             Self::Single => "single",
+            Self::Filler => "filler",
         }
     }
 
@@ -332,6 +393,112 @@ impl Weights {
 pub const MIN_WEIGHT: f64 = 0.05;
 pub const MAX_WEIGHT: f64 = 6.0;
 
+/// The method's rules that a measurement can switch off one at a time
+/// (`panel consensus --explain`); every one is on in the method. Switched
+/// off, a rule falls back to what the method did before it (or to nothing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(clippy::struct_excessive_bools, reason = "independent switches, each measured on its own")]
+pub struct Rules {
+    /// Votes from ambiguous lines are no support, and a column with one
+    /// cannot settle. Off: they count like any vote.
+    pub ambiguous: bool,
+    /// A family's weight in a column is capped at the others' total.
+    pub family_cap: bool,
+    /// Vision and PaddleOCR-VL are one presence family, and PaddleOCR-VL's
+    /// "nothing" where Vision has nothing is no vote. Off: PaddleOCR-VL's
+    /// "nothing" counts in Vision's family, its words in its own.
+    pub shared_presence: bool,
+    /// An omission is whole corroborated lines ([`OMIT_LINES`],
+    /// [`OMIT_RUN`]). Off: any run of "nothing" that covers a whole line of
+    /// two or more words, or [`OMIT_RUN`] words, is set aside.
+    pub line_omissions: bool,
+    /// A merge, split or line-end hyphen keeps the reader's own text. Off: it
+    /// votes the backbone's words.
+    pub join_text: bool,
+    /// A column is digits when any candidate is. Off: the kind of its most
+    /// common text.
+    pub any_digits: bool,
+    /// "Nothing" winning against two or more readers' words is disputed.
+    /// Off: only when readers of two or more families with at least 0.4 of
+    /// the weight have a word (otherwise not reviewed).
+    pub nothing_review: bool,
+    /// A pass-1 presence conflict stays attached in pass 2.
+    pub carry: bool,
+    /// A reading line of [`EXACT_MIN_TOKENS`] or more tokens equal to a
+    /// backbone line, both unique, is pinned there (content, not order).
+    pub exact_lines: bool,
+    /// Vision's and PaddleOCR-VL's readings are rebuilt into geometric rows
+    /// where other readers confirm a junction ([`crate::rows`]); used by
+    /// [`crate::reference`], not here.
+    pub rows: bool,
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Self {
+            ambiguous: true,
+            family_cap: true,
+            shared_presence: true,
+            line_omissions: true,
+            join_text: true,
+            any_digits: true,
+            nothing_review: true,
+            carry: true,
+            exact_lines: true,
+            rows: true,
+        }
+    }
+}
+
+impl Rules {
+    /// Each rule's key and what it is, in [`Rules::get`] order.
+    pub const NAMES: [(&'static str, &'static str); 10] = [
+        ("a", "ambiguous lines: no support, block settled"),
+        ("b", "family weight cap"),
+        ("c", "Vision + Paddle one presence family"),
+        ("d", "omissions only of whole corroborated lines"),
+        ("e", "joins keep their own text"),
+        ("f", "kind digits if any candidate is"),
+        ("g", "'nothing' against >= 2 readers is reviewed"),
+        ("h", "pass-1 presence conflict carried"),
+        ("x", "unique exact lines (>= 3 tokens) pinned as content"),
+        ("r", "Vision/Paddle geometric rows"),
+    ];
+
+    pub fn get(&self, i: usize) -> bool {
+        match i {
+            0 => self.ambiguous,
+            1 => self.family_cap,
+            2 => self.shared_presence,
+            3 => self.line_omissions,
+            4 => self.join_text,
+            5 => self.any_digits,
+            6 => self.nothing_review,
+            7 => self.carry,
+            8 => self.exact_lines,
+            _ => self.rows,
+        }
+    }
+
+    #[must_use]
+    pub fn with(mut self, i: usize, on: bool) -> Self {
+        let f = match i {
+            0 => &mut self.ambiguous,
+            1 => &mut self.family_cap,
+            2 => &mut self.shared_presence,
+            3 => &mut self.line_omissions,
+            4 => &mut self.join_text,
+            5 => &mut self.any_digits,
+            6 => &mut self.nothing_review,
+            7 => &mut self.carry,
+            8 => &mut self.exact_lines,
+            _ => &mut self.rows,
+        };
+        *f = on;
+        self
+    }
+}
+
 /// How a page is put together.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Options {
@@ -344,12 +511,129 @@ pub struct Options {
     /// 1 or 2 (see the module docs).
     pub passes: usize,
     pub weights: Weights,
+    pub rules: Rules,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { reorder: true, omissions: true, hyphens: true, passes: 2, weights: Weights::default() }
+        Self { reorder: true, omissions: true, hyphens: true, passes: 2, weights: Weights::default(), rules: Rules::default() }
     }
+}
+
+impl Options {
+    /// How readings are placed under these options.
+    pub fn placing(&self) -> Placing {
+        Placing { reorder: self.reorder, hyphens: self.hyphens, exact_lines: self.rules.exact_lines, own: None }
+    }
+}
+
+/// How one reading is placed on a backbone ([`place`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placing {
+    /// Try the reading with its lines re-ordered.
+    pub reorder: bool,
+    /// Treat a word hyphenated at a line end as a join.
+    pub hyphens: bool,
+    /// Exact lines are evidence ([`Rules::exact_lines`]).
+    pub exact_lines: bool,
+    /// The reader placed: a backbone word supported by this reader alone
+    /// ([`Seq::support`]) is not its evidence.
+    pub own: Option<usize>,
+}
+
+impl Default for Placing {
+    fn default() -> Self {
+        Self { reorder: true, hyphens: true, exact_lines: true, own: None }
+    }
+}
+
+/// The fewest tokens of a line placed by its exact content.
+pub const EXACT_MIN_TOKENS: usize = 3;
+
+/// The shortest fill run that is filler, in fill characters (an ellipsis
+/// counts as its dots).
+pub const FILLER_MIN: usize = 3;
+
+/// How many fill characters `c` stands for (0: not a fill character):
+/// underscores, dashes, dots and leaders, box drawing.
+fn fill_width(c: char) -> usize {
+    match c {
+        // Underscores; dashes and minus signs; dots and leaders; box drawing.
+        '_'
+        | '\u{2017}'
+        | '\u{ff3f}'
+        | '\u{fe4d}'
+        | '\u{fe4e}'
+        | '\u{fe4f}'
+        | '-'
+        | '\u{2010}'..='\u{2015}'
+        | '\u{2212}'
+        | '\u{fe58}'
+        | '\u{fe63}'
+        | '\u{ff0d}'
+        | '.'
+        | '\u{00b7}'
+        | '\u{2024}'
+        | '\u{2027}'
+        | '\u{2219}'
+        | '\u{ff0e}'
+        | '\u{2500}'..='\u{257f}' => 1,
+        '\u{2025}' => 2,
+        '\u{2026}' | '\u{22ef}' => 3,
+        _ => 0,
+    }
+}
+
+/// Whether `t` is a fill run: only underscores, dashes, dots or box drawing,
+/// [`FILLER_MIN`] or more of them, the same or mixed. Star masks
+/// (`***-**-1234`) and anything with a digit or letter are not.
+pub fn is_filler(t: &str) -> bool {
+    let mut n = 0;
+    for c in t.chars() {
+        match fill_width(c) {
+            0 => return false,
+            w => n += w,
+        }
+    }
+    n >= FILLER_MIN
+}
+
+/// Why a token is not `settled` ([`Token::why`]), one bit each.
+pub mod why {
+    /// A count-only variant (class `count`).
+    pub const COUNT: u16 = 1;
+    /// Fewer than two character families for the winner.
+    pub const FAMILIES: u16 = 1 << 1;
+    /// A character family against the winner.
+    pub const AGAINST: u16 = 1 << 2;
+    /// Fewer than two presence families with a word.
+    pub const PRESENCE: u16 = 1 << 3;
+    /// A presence family votes "nothing".
+    pub const ABSENT: u16 = 1 << 4;
+    /// The winner's capped share is below [`super::SETTLED_SHARE`].
+    pub const SHARE: u16 = 1 << 5;
+    /// A `[?]` vote.
+    pub const UNREADABLE: u16 = 1 << 6;
+    /// An ambiguous vote.
+    pub const AMBIGUOUS: u16 = 1 << 7;
+    /// A presence conflict carried from pass 1.
+    pub const CARRIED: u16 = 1 << 8;
+    /// "Nothing" or `[?]` won.
+    pub const NOTHING: u16 = 1 << 9;
+
+    /// Every reason with its label, in bit order.
+    pub const ALL: [(u16, &str); 10] = [
+        (COUNT, "count variant"),
+        (FAMILIES, "< 2 char families for"),
+        (AGAINST, "char family against"),
+        (PRESENCE, "< 2 presence families"),
+        (ABSENT, "presence family 'nothing'"),
+        (SHARE, "share < 2/3"),
+        (UNREADABLE, "[?] vote"),
+        (AMBIGUOUS, "ambiguous vote"),
+        (CARRIED, "carried pass-1 conflict"),
+        (NOTHING, "'nothing'/[?] won"),
+    ];
 }
 
 /// A line's box on the page: x, y, width, height (pixels).
@@ -357,6 +641,7 @@ pub type LineBox = [f64; 4];
 
 /// One column of the result.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::struct_excessive_bools, reason = "independent flags of one column, written to the token line one by one")]
 pub struct Token {
     /// Per reader; `None`: no usable (or alignable) reading.
     pub votes: [Option<Vote>; N],
@@ -364,13 +649,32 @@ pub struct Token {
     pub starts_line: bool,
     pub winner: Val,
     pub class: Class,
+    /// The column's kind: digits if any candidate is (it chooses the weights
+    /// and the count rule).
     pub kind: Kind,
+    /// The kind of the winner's text (for a "nothing" or `[?]` winner, of the
+    /// best-supported text): the review buckets go by it.
+    pub win_kind: Kind,
     /// The winner's share of the capped weighted votes.
     pub share: f64,
     /// How many readers (omissions included) share the most common value.
     pub top: usize,
     /// Words against "nothing" (see the module docs).
     pub presence_conflict: bool,
+    /// A voter's line is in another order than the reference's, relative to a
+    /// line of other text: the content is voted on, its order is not known.
+    pub order_uncertain: bool,
+    /// Why the token is not settled ([`why`] bits; 0 for a settled token).
+    pub why: u16,
+    /// Readers whose votes counted (bit per reader): not set aside, not
+    /// PaddleOCR-VL's shadow of Vision's "nothing", not ambiguous.
+    pub effective: u16,
+    /// Of those, the readers that voted the winner.
+    pub support: u16,
+    /// The winner's support includes a vote from an exact line.
+    pub exact_support: bool,
+    /// The winner's support includes a vote from a rebuilt row.
+    pub rebuilt_support: bool,
 }
 
 impl Token {
@@ -591,11 +895,21 @@ pub fn align_ops<A: AsRef<str>, B: AsRef<str>>(al: &mut Aligner, a: &[A], b: &[B
 pub struct Seq {
     pub texts: Vec<String>,
     pub line: Vec<usize>,
+    /// Per word, the readers whose votes made it (bit per reader; pass 2's
+    /// backbone is the pass-1 consensus); empty: one reader's own reading.
+    pub support: Vec<u16>,
 }
 
 impl Seq {
     pub fn of_reading(r: &Reading) -> Self {
-        Self { texts: r.toks.iter().map(|t| t.text.clone()).collect(), line: r.line_of() }
+        Self { texts: r.toks.iter().map(|t| t.text.clone()).collect(), line: r.line_of(), support: Vec::new() }
+    }
+
+    /// Whether the backbone words `range` may place reader `own`'s line:
+    /// each was made by at least one reader other than `own`.
+    fn evidence_for(&self, range: Range<usize>, own: Option<usize>) -> bool {
+        let Some(r) = own.filter(|_| !self.support.is_empty()) else { return true };
+        range.into_iter().all(|v| self.support.get(v).is_some_and(|m| m & !(1_u16 << r) != 0))
     }
 
     /// From words and whether each starts a line.
@@ -663,8 +977,18 @@ pub struct Placed {
     pub reordered: bool,
     /// Backbone words holding a letter that were matched (equal or joined).
     pub matched: usize,
+    /// Backbone words of any kind that were matched (equal or joined).
+    pub matched_all: usize,
     /// Per reading word: in an ambiguous line (empty: none is).
     pub ambiguous: Vec<bool>,
+    /// Per reading word: in a line moved out of the reader's order (empty:
+    /// none is).
+    pub shifted: Vec<bool>,
+    /// Per reading word: in a line pinned to a backbone line by its exact
+    /// content (empty: none is).
+    pub exact: Vec<bool>,
+    /// The reading's words in the order placed (empty: its own order).
+    pub order: Vec<usize>,
 }
 
 impl Placed {
@@ -675,8 +999,22 @@ impl Placed {
             joins: Vec::new(),
             reordered: false,
             matched: 0,
+            matched_all: 0,
             ambiguous: Vec::new(),
+            shifted: Vec::new(),
+            exact: Vec::new(),
+            order: Vec::new(),
         }
+    }
+
+    /// Whether reading word `i` is in a line moved out of the reader's order.
+    pub fn moved(&self, i: usize) -> bool {
+        self.shifted.get(i).copied().unwrap_or(false)
+    }
+
+    /// Whether reading word `i` is in a line pinned by its exact content.
+    pub fn pinned(&self, i: usize) -> bool {
+        self.exact.get(i).copied().unwrap_or(false)
     }
 
     fn join(&mut self, words: Vec<usize>, cols: Range<usize>, text: String) {
@@ -742,6 +1080,7 @@ fn convert(ops: &[Op], b: &Seq, h: &[&str], perm: &[usize], rd: &Reading, hyphen
                     if b.starts_line(first + 1) && hyphen_join(&b.texts[first], &b.texts[first + 1]).is_some_and(|j| j == h[*x]) {
                         p.join(vec![perm[*x]], first..first + 2, h[*x].to_owned());
                         p.matched += usize::from(lettered(&b.texts[first])) + usize::from(lettered(&b.texts[first + 1]));
+                        p.matched_all += 2;
                         next = first + 2;
                         i += 2;
                         continue;
@@ -756,6 +1095,7 @@ fn convert(ops: &[Op], b: &Seq, h: &[&str], perm: &[usize], rd: &Reading, hyphen
                     if c == a + 1 && rd.starts_line(c) && hyphen_join(h[first], h[first + 1]).is_some_and(|j| j == b.texts[*v]) {
                         p.join(vec![a, c], *v..*v + 1, format!("{}{}", h[first], h[first + 1]));
                         p.matched += usize::from(lettered(&b.texts[*v]));
+                        p.matched_all += 1;
                         next = v + 1;
                         i += 2;
                         continue;
@@ -768,6 +1108,7 @@ fn convert(ops: &[Op], b: &Seq, h: &[&str], perm: &[usize], rd: &Reading, hyphen
             Op::Same { v, h: x } => {
                 p.at[*v] = Slot::Tok(perm[*x]);
                 p.matched += usize::from(lettered(&b.texts[*v]));
+                p.matched_all += 1;
                 next = v + 1;
             }
             Op::Sub { v, h: x } => {
@@ -778,11 +1119,13 @@ fn convert(ops: &[Op], b: &Seq, h: &[&str], perm: &[usize], rd: &Reading, hyphen
             Op::InsH { h: x } => p.gaps[next].push(perm[*x]),
             Op::Merge { v, h: x } => {
                 p.matched += v.clone().filter(|&c| lettered(&b.texts[c])).count();
+                p.matched_all += v.len();
                 p.join(vec![perm[*x]], v.clone(), h[*x].to_owned());
                 next = v.end;
             }
             Op::Split { v, h: xs } => {
                 p.matched += usize::from(lettered(&b.texts[*v]));
+                p.matched_all += 1;
                 let text = xs.clone().map(|x| h[x]).collect::<Vec<_>>().join(" ");
                 p.join(xs.clone().map(|x| perm[x]).collect(), *v..*v + 1, text);
                 next = v + 1;
@@ -800,7 +1143,7 @@ fn anchor_word(t: &str) -> bool {
 
 /// Whether two line boxes share a row (vertical overlap of at least half the
 /// smaller height).
-fn same_row(a: &LineBox, b: &LineBox) -> bool {
+pub fn same_row(a: &LineBox, b: &LineBox) -> bool {
     let overlap = (a[1] + a[3]).min(b[1] + b[3]) - a[1].max(b[1]);
     overlap > 0.0 && overlap >= 0.5 * a[3].min(b[3]).max(1.0)
 }
@@ -810,11 +1153,178 @@ struct LineOrder {
     /// The reading's words in the new order.
     perm: Vec<usize>,
     moved: bool,
-    /// Per reading word: in an ambiguous line.
-    ambiguous: Vec<bool>,
+    /// Per reading word: in an ambiguous line, for the placement in the
+    /// reader's own order (letter anchors and geometry are the evidence) and
+    /// for the re-ordered one (exact lines too).
+    ambiguous_own: Vec<bool>,
+    ambiguous_re: Vec<bool>,
+    /// Per reading word: its line is out of the reader's order in `perm`.
+    shifted: Vec<bool>,
+    /// Per reading word: in an exact line.
+    exact: Vec<bool>,
+    /// The exact lines in `perm` order: (backbone start, start in `perm`,
+    /// length); increasing in both.
+    pins: Vec<(usize, usize, usize)>,
 }
 
-fn line_order(al: &mut Aligner, b: &Seq, r: &Reading, geo: Option<&[LineBox]>) -> Option<LineOrder> {
+/// Each backbone line's word range.
+pub fn line_ranges(b: &Seq) -> Vec<Range<usize>> {
+    let mut out: Vec<Range<usize>> = Vec::new();
+    for v in 0..b.len() {
+        if b.starts_line(v) {
+            out.push(v..v + 1);
+        } else if let Some(l) = out.last_mut() {
+            l.end = v + 1;
+        }
+    }
+    out
+}
+
+/// Per reading line, the first backbone word of the backbone line it is
+/// pinned to by its exact content: a line of [`EXACT_MIN_TOKENS`] or more
+/// tokens, no `[?]`, not rebuilt from rows, whose token sequence occurs
+/// exactly once among the reading's lines and exactly once among the
+/// backbone's, and whose backbone words may place this reader
+/// ([`Seq::evidence_for`]).
+fn exact_lines(b: &Seq, r: &Reading, own: Option<usize>) -> Vec<Option<usize>> {
+    let mut in_b: HashMap<Vec<&str>, (usize, usize)> = HashMap::new();
+    for l in line_ranges(b).into_iter().filter(|l| l.len() >= EXACT_MIN_TOKENS) {
+        in_b.entry(b.texts[l.clone()].iter().map(String::as_str).collect()).or_insert((0, l.start)).0 += 1;
+    }
+    let key = |l: &Range<usize>| -> Vec<&str> { r.toks[l.clone()].iter().map(|t| t.text.as_str()).collect() };
+    let mut in_r: HashMap<Vec<&str>, usize> = HashMap::new();
+    for l in r.lines.iter().filter(|l| l.len() >= EXACT_MIN_TOKENS) {
+        *in_r.entry(key(l)).or_default() += 1;
+    }
+    r.lines
+        .iter()
+        .map(|l| {
+            if l.len() < EXACT_MIN_TOKENS || r.toks[l.clone()].iter().any(|t| t.unreadable || t.rebuilt) {
+                return None;
+            }
+            let k = key(l);
+            if in_r.get(&k) != Some(&1) {
+                return None;
+            }
+            let &(n, start) = in_b.get(&k)?;
+            (n == 1 && b.evidence_for(start..start + l.len(), own)).then_some(start)
+        })
+        .collect()
+}
+
+/// Per reading line, where its anchor word puts it: the backbone position of
+/// the line's first word if the anchor (letters, two or more characters,
+/// found exactly once in the reading and once in the backbone, the backbone
+/// word may place this reader) is where it is in the backbone.
+fn anchored_lines(b: &Seq, r: &Reading, own: Option<usize>) -> Vec<Option<usize>> {
+    let mut in_b: HashMap<&str, (usize, usize)> = HashMap::new();
+    for (i, t) in b.texts.iter().enumerate() {
+        in_b.entry(t.as_str()).or_insert((0, i)).0 += 1;
+    }
+    let mut in_r: HashMap<&str, usize> = HashMap::new();
+    for t in &r.toks {
+        *in_r.entry(t.text.as_str()).or_default() += 1;
+    }
+    r.lines
+        .iter()
+        .map(|l| {
+            l.clone().enumerate().find_map(|(k, i)| {
+                let t = r.toks[i].text.as_str();
+                let e = in_b.get(t).filter(|e| e.0 == 1)?;
+                (anchor_word(t) && in_r.get(t) == Some(&1) && b.evidence_for(e.1..e.1 + 1, own)).then(|| e.1.saturating_sub(k))
+            })
+        })
+        .collect()
+}
+
+/// Per reading line: rebuilt from geometric rows ([`crate::rows`]).
+fn rebuilt_lines(r: &Reading) -> Vec<bool> {
+    r.lines.iter().map(|l| r.toks[l.clone()].iter().any(|t| t.rebuilt)).collect()
+}
+
+/// Per reading word: in a rebuilt line without evidence of its own.
+fn unplaced_rebuilt(r: &Reading, evidence: &[bool]) -> Vec<bool> {
+    let rebuilt = rebuilt_lines(r);
+    let mut out = vec![false; r.len()];
+    for (l, range) in r.lines.iter().enumerate() {
+        if rebuilt[l] && !evidence.get(l).copied().unwrap_or(false) {
+            for i in range.clone() {
+                out[i] = true;
+            }
+        }
+    }
+    out
+}
+
+/// Per line of `order` (lines in their new order): whether a line before it
+/// came after it in the reader's order, or one after it came before.
+fn inversions(order: &[usize]) -> Vec<bool> {
+    let n = order.len();
+    let mut out = vec![false; n];
+    let mut max_before: Option<usize> = None;
+    for (p, &o) in order.iter().enumerate() {
+        out[p] |= max_before.is_some_and(|m| m > o);
+        max_before = Some(max_before.map_or(o, |m| m.max(o)));
+    }
+    let mut min_after: Option<usize> = None;
+    for (p, &o) in order.iter().enumerate().rev() {
+        out[p] |= min_after.is_some_and(|m| m < o);
+        min_after = Some(min_after.map_or(o, |m| m.min(o)));
+    }
+    out
+}
+
+/// Lines without a key placed next to a keyed line of the same row (Vision's
+/// boxes): tier 2 after its left neighbour, else tier 0 before its right one.
+/// Returns which lines were placed so.
+fn geo_keys(key: &mut [Option<(usize, u8)>], keyed: &[bool], g: &[LineBox]) -> Vec<bool> {
+    let n = key.len();
+    let mut by_geo = vec![false; n];
+    for l in 0..n {
+        if key[l].is_some() {
+            continue;
+        }
+        let row: Vec<usize> = (0..n).filter(|&m| keyed[m] && same_row(&g[l], &g[m])).collect();
+        let tol = 0.25 * g[l][3];
+        let left = row
+            .iter()
+            .copied()
+            .filter(|&m| g[m][0] + g[m][2] <= g[l][0] + tol)
+            .max_by(|&a, &c| (g[a][0] + g[a][2]).total_cmp(&(g[c][0] + g[c][2])));
+        let right = row.iter().copied().filter(|&m| g[m][0] >= g[l][0]).min_by(|&a, &c| g[a][0].total_cmp(&g[c][0]));
+        if let Some(m) = left {
+            key[l] = key[m].map(|(p, _)| (p, 2));
+        } else if let Some(m) = right {
+            key[l] = key[m].map(|(p, _)| (p, 0));
+        }
+        by_geo[l] = key[l].is_some();
+    }
+    by_geo
+}
+
+/// Per reading word: its line has no evidence and is found out of the
+/// reader's own order relative to its neighbours, or is a rebuilt line
+/// without evidence (see the module docs).
+fn ambiguous_words(r: &Reading, found: &[Option<usize>], evidence: &[bool]) -> Vec<bool> {
+    let seen: Vec<usize> = (0..found.len()).filter(|&l| found[l].is_some()).collect();
+    let mut ambiguous = unplaced_rebuilt(r, evidence);
+    for (k, &l) in seen.iter().enumerate() {
+        if evidence[l] {
+            continue;
+        }
+        let p = found[l].unwrap_or(0);
+        let before = k > 0 && found[seen[k - 1]].is_some_and(|q| q > p);
+        let after = seen.get(k + 1).is_some_and(|&m| found[m].is_some_and(|q| q < p));
+        if before || after {
+            for i in r.lines[l].clone() {
+                ambiguous[i] = true;
+            }
+        }
+    }
+    ambiguous
+}
+
+fn line_order(al: &mut Aligner, b: &Seq, r: &Reading, geo: Option<&[LineBox]>, how: Placing) -> Option<LineOrder> {
     let n = r.lines.len();
     let rt = r.texts();
     if n < 2 || b.is_empty() || chars_of(&rt) * chars_of(&b.texts) > WORK_BUDGET {
@@ -830,49 +1340,21 @@ fn line_order(al: &mut Aligner, b: &Seq, r: &Reading, geo: Option<&[LineBox]>) -
         let spans = al.anchor(&rt, std::slice::from_ref(&r.lines[l]), &b.texts, &mut claimed).ok()?;
         found[l] = spans.first().cloned().flatten().map(|s| s.start);
     }
-    // Anchor words.
-    let mut in_b: HashMap<&str, (usize, usize)> = HashMap::new();
-    for (i, t) in b.texts.iter().enumerate() {
-        in_b.entry(t.as_str()).or_insert((0, i)).0 += 1;
-    }
-    let mut in_r: HashMap<&str, usize> = HashMap::new();
-    for t in &rt {
-        *in_r.entry(t).or_default() += 1;
-    }
-    let anchored: Vec<Option<usize>> = (0..n)
-        .map(|l| {
-            r.lines[l].clone().enumerate().find_map(|(k, i)| {
-                let t = rt[i];
-                let e = in_b.get(t).filter(|e| e.0 == 1)?;
-                (anchor_word(t) && in_r.get(t) == Some(&1)).then(|| e.1.saturating_sub(k))
-            })
-        })
-        .collect();
-    // Keys: (backbone position, tier, own index); tier 0 before an anchored
-    // line of the same position, 1 the anchored line, 2 after it.
-    let mut key: Vec<Option<(usize, u8)>> = anchored.iter().map(|a| a.map(|p| (p, 1))).collect();
-    let mut by_geo = vec![false; n];
-    if let Some(g) = geo.filter(|g| g.len() == n) {
-        for l in 0..n {
-            if key[l].is_some() {
-                continue;
-            }
-            let row: Vec<usize> = (0..n).filter(|&m| anchored[m].is_some() && same_row(&g[l], &g[m])).collect();
-            let tol = 0.25 * g[l][3];
-            let left = row
-                .iter()
-                .copied()
-                .filter(|&m| g[m][0] + g[m][2] <= g[l][0] + tol)
-                .max_by(|&a, &c| (g[a][0] + g[a][2]).total_cmp(&(g[c][0] + g[c][2])));
-            let right = row.iter().copied().filter(|&m| g[m][0] >= g[l][0]).min_by(|&a, &c| g[a][0].total_cmp(&g[c][0]));
-            if let Some(m) = left {
-                key[l] = anchored[m].map(|p| (p, 2));
-            } else if let Some(m) = right {
-                key[l] = anchored[m].map(|p| (p, 0));
-            }
-            by_geo[l] = key[l].is_some();
+    let anchored = anchored_lines(b, r, how.own);
+    let exact = if how.exact_lines { exact_lines(b, r, how.own) } else { vec![None; n] };
+    // Keys: (backbone position, tier, own index); tier 0 before a keyed line
+    // of the same position, 1 the keyed line, 2 after it. In the reader's
+    // own order only letter anchors and geometry count as evidence of place.
+    let mut key_own: Vec<Option<(usize, u8)>> = anchored.iter().map(|a| a.map(|p| (p, 1))).collect();
+    let mut key: Vec<Option<(usize, u8)>> = (0..n).map(|l| exact[l].or(anchored[l]).map(|p| (p, 1))).collect();
+    let (by_geo_own, by_geo) = match geo.filter(|g| g.len() == n) {
+        Some(g) => {
+            let keyed_own: Vec<bool> = key_own.iter().map(Option::is_some).collect();
+            let keyed: Vec<bool> = key.iter().map(Option::is_some).collect();
+            (geo_keys(&mut key_own, &keyed_own, g), geo_keys(&mut key, &keyed, g))
         }
-    }
+        None => (vec![false; n], vec![false; n]),
+    };
     let mut last = 0;
     let keys: Vec<(usize, u8, usize)> = (0..n)
         .map(|l| {
@@ -884,49 +1366,132 @@ fn line_order(al: &mut Aligner, b: &Seq, r: &Reading, geo: Option<&[LineBox]>) -
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by_key(|&l| keys[l]);
     let moved = order.iter().enumerate().any(|(i, &l)| i != l);
-    // Ambiguous: no evidence, and found out of the reader's own order.
-    let seen: Vec<usize> = (0..n).filter(|&l| found[l].is_some()).collect();
-    let mut ambiguous = vec![false; r.len()];
-    for (k, &l) in seen.iter().enumerate() {
-        if anchored[l].is_some() || by_geo[l] {
-            continue;
-        }
-        let p = found[l].unwrap_or(0);
-        let before = k > 0 && found[seen[k - 1]].is_some_and(|q| q > p);
-        let after = seen.get(k + 1).is_some_and(|&m| found[m].is_some_and(|q| q < p));
-        if before || after {
-            for i in r.lines[l].clone() {
-                ambiguous[i] = true;
+    let mut shifted = vec![false; r.len()];
+    for (p, inv) in inversions(&order).into_iter().enumerate() {
+        if inv {
+            for i in r.lines[order[p]].clone() {
+                shifted[i] = true;
             }
         }
     }
-    Some(LineOrder { perm: order.iter().flat_map(|&l| r.lines[l].clone()).collect(), moved, ambiguous })
+    // Ambiguous: no evidence, and found out of the reader's own order.
+    let ev_own: Vec<bool> = (0..n).map(|l| anchored[l].is_some() || by_geo_own[l]).collect();
+    let ev_re: Vec<bool> = (0..n).map(|l| exact[l].is_some() || anchored[l].is_some() || by_geo[l]).collect();
+    let mut ambiguous_re = ambiguous_words(r, &found, &ev_re);
+    // Re-ordered, a line without evidence sits between the keyed line it
+    // follows (position `P`) and the next keyed line (position `Q`); if its
+    // words are found outside that stretch of the backbone, what the aligner
+    // pairs it with there is chosen by its values. (Part of the exact-line
+    // rule: off with it, as the method was before it.)
+    let mut next_key = b.len();
+    for &l in order.iter().rev().filter(|_| how.exact_lines) {
+        if let Some((p, _)) = key[l] {
+            next_key = p;
+        } else if found[l].is_some_and(|f| f < keys[l].0 || f > next_key) {
+            for i in r.lines[l].clone() {
+                ambiguous_re[i] = true;
+            }
+        }
+    }
+    let mut exact_words = vec![false; r.len()];
+    let mut pins = Vec::new();
+    let mut at = 0;
+    for &l in &order {
+        if let Some(p) = exact[l] {
+            pins.push((p, at, r.lines[l].len()));
+            for i in r.lines[l].clone() {
+                exact_words[i] = true;
+            }
+        }
+        at += r.lines[l].len();
+    }
+    Some(LineOrder {
+        perm: order.iter().flat_map(|&l| r.lines[l].clone()).collect(),
+        moved,
+        ambiguous_own: ambiguous_words(r, &found, &ev_own),
+        ambiguous_re,
+        shifted,
+        exact: exact_words,
+        pins,
+    })
+}
+
+/// [`align_ops`] with `pins` (backbone start, reading start, length; a
+/// chain increasing in both) as hard constraints: each pinned stretch is
+/// paired word for word, and only the stretches between pins are aligned.
+/// `None` if a stretch is too large or the pins are not a chain.
+fn align_pinned<A: AsRef<str>, B: AsRef<str>>(
+    al: &mut Aligner,
+    a: &[A],
+    b: &[B],
+    pins: &[(usize, usize, usize)],
+) -> Option<Vec<Op>> {
+    let mut ops = Vec::with_capacity(a.len().max(b.len()));
+    let (mut pa, mut pb) = (0, 0);
+    for &(sa, sb, len) in pins.iter().chain(std::iter::once(&(a.len(), b.len(), 0))) {
+        if sa < pa || sb < pb || sa + len > a.len() || sb + len > b.len() {
+            return None;
+        }
+        if sa == pa {
+            ops.extend((pb..sb).map(|h| Op::InsH { h }));
+        } else if sb == pb {
+            ops.extend((pa..sa).map(|v| Op::DelV { v }));
+        } else {
+            let seg = align_ops(al, &a[pa..sa], &b[pb..sb])?;
+            ops.extend(seg.iter().map(|op| shift(op, pa, pb)));
+        }
+        ops.extend((0..len).map(|k| Op::Same { v: sa + k, h: sb + k }));
+        pa = sa + len;
+        pb = sb + len;
+    }
+    Some(ops)
 }
 
 /// Place reading `r` on backbone `b` (see the module docs); `geo`: the
 /// reading's line boxes, when known. `None` if even the in-order alignment
 /// is too large.
-pub fn place(al: &mut Aligner, b: &Seq, r: &Reading, reorder: bool, hyphens: bool, geo: Option<&[LineBox]>) -> Option<Placed> {
+pub fn place(al: &mut Aligner, b: &Seq, r: &Reading, how: &Placing, geo: Option<&[LineBox]>) -> Option<Placed> {
     let rt = r.texts();
     let ident: Vec<usize> = (0..r.len()).collect();
     let ops = align_ops(al, &b.texts, &rt)?;
-    let mut in_order = convert(&ops, b, &rt, &ident, r, hyphens);
-    if !reorder || r.lines.len() < 2 || b.is_empty() {
+    let mut in_order = convert(&ops, b, &rt, &ident, r, how.hyphens);
+    let lo = if how.reorder && r.lines.len() >= 2 && !b.is_empty() { line_order(al, b, r, geo, *how) } else { None };
+    let Some(lo) = lo else {
+        // No re-ordering looked at: a rebuilt line still needs an anchor word
+        // of its own.
+        let ev: Vec<bool> = anchored_lines(b, r, how.own).iter().map(Option::is_some).collect();
+        let amb = unplaced_rebuilt(r, &ev);
+        if amb.iter().any(|a| *a) {
+            in_order.ambiguous = amb;
+        }
         return Some(in_order);
-    }
-    let Some(lo) = line_order(al, b, r, geo) else { return Some(in_order) };
-    if lo.ambiguous.iter().any(|a| *a) {
-        in_order.ambiguous.clone_from(&lo.ambiguous);
+    };
+    if lo.ambiguous_own.iter().any(|a| *a) {
+        in_order.ambiguous.clone_from(&lo.ambiguous_own);
     }
     if !lo.moved {
         return Some(in_order);
     }
     let pt: Vec<&str> = lo.perm.iter().map(|&i| rt[i]).collect();
-    let Some(ops) = align_ops(al, &b.texts, &pt) else { return Some(in_order) };
-    let mut re = convert(&ops, b, &pt, &lo.perm, r, hyphens);
-    re.ambiguous.clone_from(&in_order.ambiguous);
-    if re.matched > in_order.matched {
+    let ops = if lo.pins.is_empty() { align_ops(al, &b.texts, &pt) } else { align_pinned(al, &b.texts, &pt, &lo.pins) };
+    let Some(ops) = ops else { return Some(in_order) };
+    let mut re = convert(&ops, b, &pt, &lo.perm, r, how.hyphens);
+    // Letters choose; with as many letters matched, the placement matching
+    // more words of any kind (moved only on evidence) does (with exact lines
+    // as evidence; without them, letters alone).
+    let all = |p: &Placed| if how.exact_lines { p.matched_all } else { 0 };
+    if (re.matched, all(&re)) > (in_order.matched, all(&in_order)) {
         re.reordered = true;
+        re.order = lo.perm;
+        if lo.ambiguous_re.iter().any(|a| *a) {
+            re.ambiguous = lo.ambiguous_re;
+        }
+        if lo.shifted.iter().any(|a| *a) {
+            re.shifted = lo.shifted;
+        }
+        if lo.exact.iter().any(|a| *a) {
+            re.exact = lo.exact;
+        }
         Some(re)
     } else {
         Some(in_order)
@@ -953,15 +1518,24 @@ fn val_of(rd: &Reading, i: usize) -> Val {
 }
 
 fn tok_vote(rd: &Reading, p: &Placed, i: usize) -> Vote {
-    Vote { ambiguous: p.amb(i), ..Vote::plain(val_of(rd, i), rd.toks[i].hw) }
+    Vote {
+        ambiguous: p.amb(i),
+        moved: p.moved(i),
+        exact: p.pinned(i),
+        rebuilt: rd.toks[i].rebuilt,
+        ..Vote::plain(val_of(rd, i), rd.toks[i].hw)
+    }
 }
 
-/// A join's vote: its text at the first word, "nothing" at the others.
-fn join_vote(rd: &Reading, p: &Placed, words: &[usize], text: &str, lead: bool) -> Vote {
-    let val = if !lead {
-        Val::Nothing
-    } else if words.iter().any(|&i| rd.toks[i].unreadable) {
+/// A join's vote: its text at the first word, "nothing" at the others; with
+/// `backbone` (the join-text rule off) the backbone's word at every word.
+fn join_vote(rd: &Reading, p: &Placed, words: &[usize], text: &str, lead: bool, backbone: Option<&str>) -> Vote {
+    let val = if words.iter().any(|&i| rd.toks[i].unreadable) && (lead || backbone.is_some()) {
         Val::Unreadable
+    } else if let Some(b) = backbone {
+        Val::Text(b.to_owned())
+    } else if !lead {
+        Val::Nothing
     } else {
         Val::Text(text.to_owned())
     };
@@ -971,6 +1545,9 @@ fn join_vote(rd: &Reading, p: &Placed, words: &[usize], text: &str, lead: bool) 
         omitted: false,
         join: true,
         ambiguous: words.iter().any(|&i| p.amb(i)),
+        moved: words.iter().any(|&i| p.moved(i)),
+        exact: words.iter().any(|&i| p.pinned(i)),
+        rebuilt: words.iter().any(|&i| rd.toks[i].rebuilt),
     }
 }
 
@@ -978,22 +1555,30 @@ fn nothing() -> Vote {
     Vote::plain(Val::Nothing, false)
 }
 
-fn columns(al: &mut Aligner, b: &Seq, readings: &[Option<&Reading>; N], placed: &[Option<Placed>; N]) -> Vec<Col> {
-    let alive = |r: usize| readings[r].is_some() && placed[r].is_some();
-    let empty_votes = || -> [Option<Vote>; N] { std::array::from_fn(|r| alive(r).then(nothing)) };
+fn columns(
+    al: &mut Aligner,
+    b: &Seq,
+    readings: &[Option<&Reading>; N],
+    placed: &[Option<Placed>; N],
+    join_text: bool,
+) -> Vec<Col> {
     let mut cols = Vec::with_capacity(b.len() + 8);
     for g in 0..=b.len() {
-        gap_columns(al, g, readings, placed, &mut cols, &empty_votes);
+        // Words between two backbone lines may start lines; words inside a
+        // backbone line never split it.
+        let boundary = g == b.len() || b.starts_line(g);
+        gap_columns(al, g, readings, placed, &mut cols, join_text, boundary);
         if g == b.len() {
             break;
         }
+        let own = (!join_text).then(|| b.texts[g].as_str());
         let votes: [Option<Vote>; N] = std::array::from_fn(|r| {
             let (Some(rd), Some(p)) = (readings[r], placed[r].as_ref()) else { return None };
             Some(match p.at[g] {
                 Slot::Gap => nothing(),
                 Slot::Tok(i) => tok_vote(rd, p, i),
-                Slot::Join(j) => join_vote(rd, p, &p.joins[j].words, &p.joins[j].text, true),
-                Slot::Cont(j) => join_vote(rd, p, &p.joins[j].words, &p.joins[j].text, false),
+                Slot::Join(j) => join_vote(rd, p, &p.joins[j].words, &p.joins[j].text, true, own),
+                Slot::Cont(j) => join_vote(rd, p, &p.joins[j].words, &p.joins[j].text, false, own),
             })
         });
         cols.push(Col {
@@ -1013,8 +1598,11 @@ fn gap_columns(
     readings: &[Option<&Reading>; N],
     placed: &[Option<Placed>; N],
     cols: &mut Vec<Col>,
-    empty_votes: &dyn Fn() -> [Option<Vote>; N],
+    join_text: bool,
+    boundary: bool,
 ) {
+    let empty_votes =
+        || -> [Option<Vote>; N] { std::array::from_fn(|r| (readings[r].is_some() && placed[r].is_some()).then(nothing)) };
     let seqs: [&[usize]; N] =
         std::array::from_fn(|r| placed[r].as_ref().filter(|_| readings[r].is_some()).map_or(&[][..], |p| &p.gaps[g][..]));
     let Some(gr) = (0..N).filter(|&r| !seqs[r].is_empty()).max_by_key(|&r| (seqs[r].len(), Reverse(r))) else { return };
@@ -1025,7 +1613,7 @@ fn gap_columns(
         votes[gr] = Some(tok_vote(grd, gp, i));
         cols.push(Col {
             votes,
-            starts_line: grd.starts_line(i),
+            starts_line: boundary && grd.starts_line(i),
             bline: None,
             seq_text: Some(grd.toks[i].text.clone()),
             carried: false,
@@ -1048,14 +1636,16 @@ fn gap_columns(
                 Op::Merge { v, h } => {
                     let words = [seqs[r][h]];
                     for k in v.clone() {
-                        cols[base + k].votes[r] = Some(join_vote(rd, p, &words, rtexts[h], k == v.start));
+                        let own = (!join_text).then_some(gtexts[k]);
+                        cols[base + k].votes[r] = Some(join_vote(rd, p, &words, rtexts[h], k == v.start, own));
                     }
                     next = v.end;
                 }
                 Op::Split { v, h } => {
                     let words: Vec<usize> = h.clone().map(|x| seqs[r][x]).collect();
                     let text = h.clone().map(|x| rtexts[x]).collect::<Vec<_>>().join(" ");
-                    cols[base + v].votes[r] = Some(join_vote(rd, p, &words, &text, true));
+                    let own = (!join_text).then_some(gtexts[v]);
+                    cols[base + v].votes[r] = Some(join_vote(rd, p, &words, &text, true, own));
                     next = v + 1;
                 }
                 Op::DelV { v } => next = v + 1,
@@ -1065,7 +1655,13 @@ fn gap_columns(
                     extra.push((
                         next,
                         r,
-                        Col { votes, starts_line: rd.starts_line(seqs[r][h]), bline: None, seq_text: None, carried: false },
+                        Col {
+                            votes,
+                            starts_line: boundary && rd.starts_line(seqs[r][h]),
+                            bline: None,
+                            seq_text: None,
+                            carried: false,
+                        },
                     ));
                 }
             }
@@ -1104,8 +1700,9 @@ fn present_families(c: &Col, r: usize) -> usize {
 }
 
 /// Set aside each reader's evident omissions (see the module docs); returns
-/// the backbone words set aside per reader.
-fn mark_omissions(cols: &mut [Col]) -> [usize; N] {
+/// the backbone words set aside per reader. `whole_lines` off: the earlier
+/// rule ([`Rules::line_omissions`]).
+fn mark_omissions(cols: &mut [Col], whole_lines: bool) -> [usize; N] {
     let mut line_len: Vec<usize> = Vec::new();
     for c in cols.iter() {
         if let Some(l) = c.bline {
@@ -1126,6 +1723,22 @@ fn mark_omissions(cols: &mut [Col]) -> [usize; N] {
             let mut j = i;
             while j < cols.len() && absent(&cols[j], r) {
                 j += 1;
+            }
+            if !whole_lines {
+                // The earlier rule: a run of OMIT_RUN backbone words, or one
+                // covering a whole backbone line of two or more words.
+                let run: Vec<usize> = cols[i..j].iter().filter_map(|c| c.bline).collect();
+                let whole = run.iter().any(|&l| line_len[l] >= 2 && run.iter().filter(|&&x| x == l).count() == line_len[l]);
+                if run.len() >= OMIT_RUN || whole {
+                    for c in &mut cols[i..j] {
+                        if let Some(v) = c.votes[r].as_mut() {
+                            v.omitted = true;
+                        }
+                    }
+                    *total += run.len();
+                }
+                i = j;
+                continue;
             }
             // Whole backbone lines inside the run whose every word other
             // readers of two or more presence families have.
@@ -1188,14 +1801,14 @@ fn column_kind<'a>(texts: impl Iterator<Item = &'a str>) -> Kind {
 /// against)` the families whose plurality is `win(key)`; a tie is no vote.
 fn family_votes<'a, K: PartialEq + Copy>(
     voters: &[(usize, &'a Vote, f64)],
-    family: &[usize; N],
+    family: impl Fn(usize, &Vote) -> usize,
     key: impl Fn(&'a Vote) -> K,
     win: K,
 ) -> (usize, usize) {
     let (mut fam_for, mut fam_against) = (0, 0);
     for f in 0..FAMILIES.len() {
         let mut fv: Vec<(K, f64)> = Vec::new();
-        for &(_, v, w) in voters.iter().filter(|(r, _, _)| family[*r] == f) {
+        for &(_, v, w) in voters.iter().filter(|(r, v, _)| family(*r, v) == f) {
             let k = key(v);
             match fv.iter_mut().find(|(x, _)| *x == k) {
                 Some(e) => e.1 += w,
@@ -1219,7 +1832,7 @@ fn family_votes<'a, K: PartialEq + Copy>(
 }
 
 /// Decide one column (see the module docs).
-fn decide(col: &Col, w: &Weights) -> Token {
+fn decide(col: &Col, w: &Weights, rules: &Rules) -> Token {
     let mut all: Vec<(&Val, usize)> = Vec::new();
     for v in col.votes.iter().flatten() {
         match all.iter_mut().find(|(x, _)| **x == v.val) {
@@ -1234,32 +1847,50 @@ fn decide(col: &Col, w: &Weights) -> Token {
         winner: Val::Nothing,
         class: Class::Single,
         kind: Kind::Word,
+        win_kind: Kind::Word,
         share: 0.0,
         top,
         presence_conflict: false,
+        order_uncertain: false,
+        why: why::NOTHING,
+        effective: 0,
+        support: 0,
+        exact_support: false,
+        rebuilt_support: false,
     };
     let vision_nothing = col.votes[VISION].as_ref().is_some_and(|v| !v.omitted && v.val == Val::Nothing);
     // Voters: omissions aside, and PaddleOCR-VL's "nothing" where Vision has
     // nothing too (it follows from Vision's layout).
     let voters0: Vec<(usize, &Vote)> = (0..N)
         .filter_map(|r| col.votes[r].as_ref().filter(|v| !v.omitted).map(|v| (r, v)))
-        .filter(|(r, v)| !(*r == PADDLE && vision_nothing && v.val == Val::Nothing && !v.join))
+        .filter(|(r, v)| !(rules.shared_presence && *r == PADDLE && vision_nothing && v.val == Val::Nothing && !v.join))
         .collect();
-    let kind = column_kind(voters0.iter().filter_map(|(_, v)| v.val.text()));
+    let kind = if rules.any_digits {
+        column_kind(voters0.iter().filter_map(|(_, v)| v.val.text()))
+    } else {
+        majority_kind(voters0.iter().filter_map(|(_, v)| v.val.text()))
+    };
     token.kind = kind;
     let voters: Vec<(usize, &Vote, f64)> = voters0.iter().map(|&(r, v)| (r, v, w.of(r, kind))).collect();
+    // An ambiguous vote is placed by its own content, not by evidence: it is
+    // no support, so it is left out of the weights, the share and the
+    // families. Only when every vote is ambiguous do they choose the winner
+    // (the column cannot then be better than disputed).
+    let amb = |v: &Vote| rules.ambiguous && v.ambiguous;
+    let firm: Vec<(usize, &Vote, f64)> = voters.iter().copied().filter(|(_, v, _)| !amb(v)).collect();
+    let basis: &[(usize, &Vote, f64)] = if firm.is_empty() { &voters } else { &firm };
     // No family carries the share alone.
     let mut fam_total = [0.0_f64; 5];
-    for &(r, _, wt) in &voters {
+    for &(r, _, wt) in basis {
         fam_total[FAMILY_OF[r]] += wt;
     }
     let sum: f64 = fam_total.iter().sum();
     let scale: [f64; 5] = std::array::from_fn(|f| {
         let others = sum - fam_total[f];
-        if fam_total[f] > others && fam_total[f] > 0.0 { others / fam_total[f] } else { 1.0 }
+        if rules.family_cap && fam_total[f] > others && fam_total[f] > 0.0 { others / fam_total[f] } else { 1.0 }
     });
     let mut tally: Vec<Tally> = Vec::new();
-    for &(r, v, wt) in &voters {
+    for &(r, v, wt) in basis {
         let capped = wt * scale[FAMILY_OF[r]];
         match tally.iter_mut().find(|t| t.val == v.val) {
             Some(t) => {
@@ -1287,32 +1918,82 @@ fn decide(col: &Col, w: &Weights) -> Token {
     };
     token.winner = best.val.clone();
     token.share = if total > 0.0 { best.score / total } else { 0.0 };
-    // An ambiguous vote is placed by its own value, not by evidence: it is no
-    // support, and its column cannot settle.
-    let firm: Vec<(usize, &Vote, f64)> = voters.iter().copied().filter(|(_, v, _)| !v.ambiguous).collect();
-    let any_ambiguous = firm.len() < voters.len();
-    let (fam_for, fam_against) = family_votes(&firm, &FAMILY_OF, |v| &v.val, &best.val);
-    let (pres_for, pres_against) = family_votes(&firm, &PRESENCE_FAMILY_OF, |v| v.val != Val::Nothing, true);
+    token.win_kind = match &best.val {
+        Val::Text(t) => Kind::of(t),
+        _ => token.best_text().map_or(Kind::Word, Kind::of),
+    };
+    let any_ambiguous = voters.iter().any(|(_, v, _)| amb(v));
+    for &(r, v, _) in &firm {
+        token.effective |= 1 << r;
+        if v.val == best.val {
+            token.support |= 1 << r;
+            token.exact_support |= v.exact;
+            token.rebuilt_support |= v.rebuilt;
+        }
+    }
+    let (fam_for, fam_against) = family_votes(&firm, |r, _| FAMILY_OF[r], |v| &v.val, &best.val);
+    // The order is confirmed when two or more character families read the
+    // winner in their own order of lines; otherwise, where a voter's line
+    // was moved or rebuilt from rows (its order is other readers'), the
+    // token's content is voted and its place is not.
+    let own_order = |v: &Vote| !v.moved && !v.rebuilt;
+    let in_order: Vec<(usize, &Vote, f64)> = firm.iter().copied().filter(|(_, v, _)| own_order(v)).collect();
+    let (fam_in_order, _) = family_votes(&in_order, |r, _| FAMILY_OF[r], |v| &v.val, &best.val);
+    token.order_uncertain = voters.iter().any(|(_, v, _)| !own_order(v)) && fam_in_order < 2;
+    let pres_family = |r: usize, v: &Vote| {
+        if rules.shared_presence {
+            PRESENCE_FAMILY_OF[r]
+        } else if r == PADDLE && v.val == Val::Nothing {
+            FAMILY_OF[VISION]
+        } else {
+            FAMILY_OF[r]
+        }
+    };
+    let (pres_for, pres_against) = family_votes(&firm, pres_family, |v| v.val != Val::Nothing, true);
     let unreadable = voters.iter().filter(|(_, v, _)| v.val == Val::Unreadable).count();
     let with_word = voters.iter().filter(|(_, v, _)| v.val != Val::Nothing).count();
     let plain_nothing = voters.iter().any(|(_, v, _)| v.val == Val::Nothing && !v.join);
-    let ambiguous_dissent = voters.iter().any(|(_, v, _)| v.ambiguous && v.val != best.val);
+    let ambiguous_dissent = voters.iter().any(|(_, v, _)| amb(v) && v.val != best.val);
     token.presence_conflict =
         plain_nothing && with_word > 0 && (pres_against >= 2 || (best.val == Val::Nothing && with_word >= 2));
-    let clean = !ambiguous_dissent && !col.carried;
+    let carried = rules.carry && col.carried;
+    let clean = !ambiguous_dissent && !carried;
+    let mut reasons = 0;
+    for (on, bit) in [
+        (fam_for < 2, why::FAMILIES),
+        (fam_against > 0, why::AGAINST),
+        (pres_for < 2, why::PRESENCE),
+        (pres_against > 0, why::ABSENT),
+        (token.share < SETTLED_SHARE, why::SHARE),
+        (unreadable > 0, why::UNREADABLE),
+        (any_ambiguous || ambiguous_dissent, why::AMBIGUOUS),
+        (carried, why::CARRIED),
+    ] {
+        if on {
+            reasons |= bit;
+        }
+    }
     let mut class = match &best.val {
         Val::Nothing => {
-            if with_word <= 1 {
-                Class::Single
-            } else {
-                Class::Disputed
-            }
+            reasons |= why::NOTHING;
+            // The earlier rule: reviewed only when readers of two or more
+            // families with 0.4 of the weight have a word.
+            let word_score: f64 = tally.iter().filter(|t| t.val != Val::Nothing).map(|t| t.score).sum();
+            let word_fams = tally.iter().filter(|t| t.val != Val::Nothing).fold(0_u8, |m, t| m | t.families);
+            let earlier = family_count(word_fams) >= 2 && total > 0.0 && word_score / total >= 0.4;
+            if with_word <= 1 || !(rules.nothing_review || earlier) { Class::Single } else { Class::Disputed }
         }
-        Val::Unreadable => Class::Disputed,
+        Val::Unreadable => {
+            reasons |= why::NOTHING;
+            Class::Disputed
+        }
         Val::Text(win) => {
             let count = tally.iter().any(|t| {
                 t.val.text().is_some_and(|x| differ_in_count(win, x)) && (kind != Kind::Word || family_count(t.families) >= 2)
             });
+            if count {
+                reasons |= why::COUNT;
+            }
             if count {
                 Class::Count
             } else if clean
@@ -1347,8 +2028,29 @@ fn decide(col: &Col, w: &Weights) -> Token {
     {
         class = Class::Boundary;
     }
+    // A fill run is no evidence of anything and its length is arbitrary
+    // (form blanks, leader dots, rules): every text read there a fill run,
+    // and the winner a text or "nothing". Never truth, never reviewed (and so
+    // never a count difference).
+    let mut texts = voters0.iter().filter_map(|(_, v)| v.val.text()).peekable();
+    if best.val != Val::Unreadable && texts.peek().is_some() && texts.all(is_filler) {
+        class = Class::Filler;
+    }
     token.class = class;
+    token.why = if matches!(class, Class::Settled | Class::Filler) { 0 } else { reasons };
     token
+}
+
+/// The kind of the most common text (ties: the first; none: word).
+fn majority_kind<'a>(texts: impl Iterator<Item = &'a str>) -> Kind {
+    let mut seen: Vec<(&str, usize)> = Vec::new();
+    for t in texts {
+        match seen.iter_mut().find(|(x, _)| *x == t) {
+            Some(e) => e.1 += 1,
+            None => seen.push((t, 1)),
+        }
+    }
+    seen.iter().copied().reduce(|a, b| if b.1 > a.1 { b } else { a }).map_or(Kind::Word, |(t, _)| Kind::of(t))
 }
 
 // ---------------------------------------------------------------- a page
@@ -1418,15 +2120,18 @@ pub fn page_geo(
         let mut now: [Option<Placed>; N] = std::array::from_fn(|_| None);
         for r in 0..N {
             let Some(rd) = readings[r] else { continue };
-            now[r] =
-                if pass == 1 && r == bb { Some(identity(rd)) } else { place(al, &seq, rd, opts.reorder, opts.hyphens, geo[r]) };
+            now[r] = if pass == 1 && r == bb {
+                Some(identity(rd))
+            } else {
+                place(al, &seq, rd, &Placing { own: Some(r), ..opts.placing() }, geo[r])
+            };
         }
         if pass > 1 && (0..N).any(|r| placed[r].is_some() && now[r].is_none()) {
             // Pass 2 lost a reader that pass 1 placed: pass 1 stands.
             break;
         }
         placed = now;
-        let mut cols = columns(al, &seq, &readings, &placed);
+        let mut cols = columns(al, &seq, &readings, &placed, opts.rules.join_text);
         let mut k = 0;
         for c in &mut cols {
             if c.bline.is_some() {
@@ -1434,8 +2139,8 @@ pub fn page_geo(
                 k += 1;
             }
         }
-        let omitted = if opts.omissions { mark_omissions(&mut cols) } else { [0; N] };
-        let tokens: Vec<Token> = cols.iter().map(|c| decide(c, &opts.weights)).collect();
+        let omitted = if opts.omissions { mark_omissions(&mut cols, opts.rules.line_omissions) } else { [0; N] };
+        let tokens: Vec<Token> = cols.iter().map(|c| decide(c, &opts.weights, &opts.rules)).collect();
         out.tokens = tokens;
         out.omitted = omitted;
         out.reordered = std::array::from_fn(|r| placed[r].as_ref().is_some_and(|p| p.reordered));
@@ -1453,17 +2158,20 @@ pub fn page_geo(
         let mut pending = false;
         let mut words = Vec::with_capacity(kept.len());
         let mut next_carry = Vec::with_capacity(kept.len());
+        let mut support = Vec::with_capacity(kept.len());
         let mut ki = 0;
         for (i, t) in out.tokens.iter().enumerate() {
             pending |= t.starts_line;
             if ki < kept.len() && kept[ki].0 == i {
                 words.push((winner_text(&t.winner).to_owned(), pending));
                 next_carry.push(t.presence_conflict || cols[i].carried);
+                support.push(t.support);
                 pending = false;
                 ki += 1;
             }
         }
         seq = Seq::from_words(words.into_iter());
+        seq.support = support;
         carry = next_carry;
     }
     let usable_n = out.usable.iter().filter(|u| **u).count();
@@ -1501,7 +2209,8 @@ impl Reliability {
 
     /// Observe a page's tokens.
     pub fn observe(&mut self, tokens: &[Token]) {
-        for t in tokens {
+        // A fill run's length says nothing about a reader.
+        for t in tokens.iter().filter(|t| t.class != Class::Filler) {
             let voters: Vec<(usize, &Val)> =
                 (0..N).filter_map(|r| t.votes[r].as_ref().filter(|v| !v.omitted).map(|v| (r, &v.val))).collect();
             for &(r, mine) in &voters {

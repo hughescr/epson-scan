@@ -14,6 +14,21 @@
 //! is bound to the image ([`geometry::load_bound`]) and its words are exactly
 //! Vision's reading.
 //!
+//! Vision's and PaddleOCR-VL's readings are rebuilt into geometric rows
+//! junction by junction where readers of two families confirm it ([`rows`]);
+//! the evidence is recomputed without the held-out reader in leave-one-out
+//! runs. Vision's boxes then follow its rows. PaddleOCR-VL gets Vision's line
+//! boxes only where its stored reading splits back into Vision's layout
+//! blocks and a line matches one Vision line uniquely
+//! ([`rows::paddle_lines`]); with Vision held out, PaddleOCR-VL is used as
+//! stored (its boxes would come from Vision's text).
+//!
+//! `panel consensus --explain` writes nothing (the stores are opened for
+//! reading only): it prints, per class and kind,
+//! the reasons tokens did not settle ([`consensus::why`]), and each rule's
+//! effect, measured by rerunning the cross-fitted consensus with the rule off
+//! ([`consensus::Rules`]), one at a time and cumulatively.
+//!
 //! # Weights, cross-fitted
 //!
 //! An unweighted run measures each reader's agreement with unanimous others
@@ -29,7 +44,10 @@
 //! cross-fitted weights, weighted run, handwriting label; the reader's reading
 //! is then scored ([`score`]) against that consensus of the other eight. The
 //! report calls this agreement with the consensus of the other eight, not
-//! accuracy.
+//! accuracy. Vision and PaddleOCR-VL are scored twice: their readings as
+//! stored, and as the consensus places them (in rows where rebuilt). The
+//! second is conditional on the other readers' row evidence, and the report
+//! labels it so (`rows*`).
 //!
 //! # Outputs
 //!
@@ -43,10 +61,17 @@
 //! `panel apply-rulings` updates the page files and `summary.tsv` only.
 //!
 //! Each token line carries a *signature*: a hash of the page id, the sorted
-//! candidates, the four reference words before and after it and its box
-//! (`sig` adds its ordinal among the page's tokens with the same hash, `sig_n`
-//! is how many there are). Rulings are bound to signatures, not to column
-//! numbers ([`crate::review`]).
+//! candidates, the four reference words before and after it and its precise
+//! box if it has one (`sig` adds its ordinal among the page's tokens with the
+//! same hash, `sig_n` is how many there are). Rulings are bound to
+//! signatures, not to column numbers ([`crate::review`]).
+//!
+//! Each token line also carries its location on the page ([`locate`]):
+//! `loc` (`precise`, `approx` or `unknown`), `box` (its own word box,
+//! precise only), `region` (its Vision line, or for an approximate token the
+//! region its precise neighbours put it in), `crop` (its row and two text
+//! lines above and below, [`context_crop`]) and `repeated` (its text occurs
+//! more than once on the page).
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
@@ -59,8 +84,8 @@ use serde_json::{Value, json};
 
 use crate::agree;
 use crate::consensus::{
-    self, ALGO_VERSION, Class, FAMILIES, FAMILY_OF, Kind, LineBox, N, Options, PageConsensus, Reliability, Seq, Slot, Token, Val,
-    Weights, winner_text,
+    self, ALGO_VERSION, Class, FAMILIES, FAMILY_OF, Kind, LineBox, N, Options, PageConsensus, Reliability, Rules, Seq, Slot,
+    Token, Val, Weights, winner_text,
 };
 use crate::geometry;
 use crate::hand::{self, PageHw};
@@ -68,6 +93,8 @@ use crate::hash::{Fields, file_sha256};
 use crate::manifest::Page;
 use crate::reading::Reading;
 use crate::report::READERS;
+use crate::review::Bucket;
+use crate::rows;
 use crate::score::{self, Score};
 use crate::store::{Record, Store, private_dir, random_suffix, write_private};
 use crate::upright::{self, PageTurn};
@@ -250,6 +277,13 @@ pub struct PageGeo {
     pub image: &'static str,
     /// The SHA-256 of that image.
     pub image_sha256: Option<String>,
+    /// Per reader (Vision, PaddleOCR-VL): each reading line's layout block
+    /// and box, for the geometric rows ([`rows`]).
+    pub line_geo: [Option<Vec<rows::LineGeo>>; N],
+    /// PaddleOCR-VL's reading split into the page's blocks; and its lines
+    /// with a box.
+    pub paddle_mapped: bool,
+    pub paddle_boxed_lines: usize,
 }
 
 impl PageGeo {
@@ -281,19 +315,36 @@ pub fn page_geometry(inp: &PageInput, root: &Path) -> PageGeo {
         .as_deref()
         .and_then(|s| geometry::load_bound(root, &inp.page.id, image == "upright", &path, s))
         .map(|g| geometry::boxed(&g));
-    // Vision's own reading: of the upright copy or of the page as scanned.
-    let vision_lines = inp.readings[consensus::VISION].as_ref().and_then(|vr| {
+    // The geometry of the image a reader read (Vision's own reading, or
+    // PaddleOCR-VL's crops: of the upright copy or of the page as scanned).
+    let page_of = |up: bool| -> Option<scand::vision::Page> {
+        let p = if up { upright::image_path(root, &inp.page.id) } else { inp.page.png.clone() };
+        let s = if up == (image == "upright") { sha.clone()? } else { file_sha256(&p)? };
+        geometry::load_bound(root, &inp.page.id, up, &p, &s)
+    };
+    let vision_boxed = inp.readings[consensus::VISION].as_ref().and_then(|vr| {
         let up = inp.upright_used[consensus::VISION];
-        let b = if up == (image == "upright") {
-            boxed.clone()?
-        } else {
-            let p = if up { upright::image_path(root, &inp.page.id) } else { inp.page.png.clone() };
-            let s = file_sha256(&p)?;
-            geometry::boxed(&geometry::load_bound(root, &inp.page.id, up, &p, &s)?)
-        };
-        (b.reading.texts() == vr.texts() && b.reading.lines == vr.lines).then(|| b.line_boxes())
+        let b = if up == (image == "upright") { boxed.clone()? } else { geometry::boxed(&page_of(up)?) };
+        (b.reading.texts() == vr.texts() && b.reading.lines == vr.lines).then_some(b)
     });
-    PageGeo { vision_lines, boxed, image, image_sha256: sha }
+    let mut line_geo: [Option<Vec<rows::LineGeo>>; N] = Default::default();
+    line_geo[consensus::VISION] = vision_boxed.as_ref().map(geometry::Boxed::line_geo);
+    let paddle = match (&inp.readings[consensus::PADDLE], &inp.raw[consensus::PADDLE]) {
+        (Some(rd), Some(raw)) => page_of(inp.upright_used[consensus::PADDLE]).and_then(|p| rows::paddle_lines(raw, rd, &p)),
+        _ => None,
+    };
+    let paddle_mapped = paddle.is_some();
+    let paddle_boxed_lines = paddle.as_ref().map_or(0, |g| g.iter().filter(|x| x.bbox.is_some()).count());
+    line_geo[consensus::PADDLE] = paddle;
+    PageGeo {
+        vision_lines: vision_boxed.as_ref().map(geometry::Boxed::line_boxes),
+        boxed,
+        image,
+        image_sha256: sha,
+        line_geo,
+        paddle_mapped,
+        paddle_boxed_lines,
+    }
 }
 
 /// The fold of a page: a hash of its document id (its page id if it has
@@ -326,22 +377,102 @@ fn reliability_of(pc: &PageConsensus) -> Reliability {
 /// The whole cross-fitted procedure on all pages, without reader `without`
 /// if given: the unweighted run's reliability per page, the fold weights and
 /// the weighted results.
-pub fn cross_fitted(
-    inputs: &[PageInput],
-    geo: &[PageGeo],
-    folds: &[usize],
-    without: Option<usize>,
-) -> (Vec<Reliability>, [Weights; FOLDS], Vec<PageConsensus>) {
+pub fn cross_fitted(inputs: &[PageInput], geo: &[PageGeo], folds: &[usize], without: Option<usize>, rules: Rules) -> Fitted {
     let idx: Vec<usize> = (0..inputs.len()).collect();
-    let refs = |i: usize| without.map_or_else(|| inputs[i].refs(), |r| inputs[i].refs_without(r));
-    let plain = par_map(&idx, |&i, al| consensus::page_geo(&refs(i), &geo[i].arg(without), &Options::default(), al));
+    let lin: Vec<Linear> = par_map(&idx, |&i, _| linear_inputs(&inputs[i], &geo[i], without, rules.rows));
+    let plain_opts = Options { rules, ..Options::default() };
+    let plain = par_map(&idx, |&i, al| consensus::page_geo(&lin[i].refs(), &lin[i].geo(), &plain_opts, al));
     let rel_pages: Vec<Reliability> = plain.iter().map(reliability_of).collect();
     let fw = fold_weights(&rel_pages, folds);
     let results = par_map(&idx, |&i, al| {
-        let opts = Options { weights: fw[folds[i]], ..Options::default() };
-        consensus::page_geo(&refs(i), &geo[i].arg(without), &opts, al)
+        let opts = Options { weights: fw[folds[i]], rules, ..Options::default() };
+        consensus::page_geo(&lin[i].refs(), &lin[i].geo(), &opts, al)
     });
-    (rel_pages, fw, results)
+    Fitted { rel_pages, weights: fw, results, linear: lin }
+}
+
+/// What [`cross_fitted`] gives: the unweighted run's reliability per page,
+/// the fold weights, the weighted results and the readings as placed.
+#[derive(Debug, Clone)]
+pub struct Fitted {
+    pub rel_pages: Vec<Reliability>,
+    pub weights: [Weights; FOLDS],
+    pub results: Vec<PageConsensus>,
+    pub linear: Vec<Linear>,
+}
+
+/// A page's readings as the consensus takes them: Vision's and
+/// PaddleOCR-VL's rebuilt into geometric rows where that applies
+/// ([`crate::rows`]), with the line boxes that place them.
+#[derive(Debug, Clone, Default)]
+pub struct Linear {
+    pub readings: [Option<Reading>; N],
+    pub boxes: [Option<Vec<LineBox>>; N],
+    /// Per reader: rebuilt into rows (one band or more).
+    pub rebuilt: [bool; N],
+    /// Vision's rebuilt order: per new word its index in Vision's reading,
+    /// and the new lines.
+    pub vision_order: Option<(Vec<usize>, Vec<std::ops::Range<usize>>)>,
+    pub stats: [rows::Stats; 2],
+}
+
+impl Linear {
+    pub fn refs(&self) -> [Option<&Reading>; N] {
+        std::array::from_fn(|r| self.readings[r].as_ref())
+    }
+
+    pub fn geo(&self) -> [Option<&[LineBox]>; N] {
+        std::array::from_fn(|r| self.boxes[r].as_deref())
+    }
+}
+
+/// The readings of a page without reader `without`, Vision's and
+/// PaddleOCR-VL's in geometric rows when `rows` is on (the evidence for rows
+/// is the other readers' lines, the held-out reader's excluded). PaddleOCR-VL's
+/// line boxes come from matching its lines to Vision's text, so without
+/// Vision it is used as stored.
+pub fn linear_inputs(inp: &PageInput, geo: &PageGeo, without: Option<usize>, rows_on: bool) -> Linear {
+    let mut out = Linear::default();
+    for r in 0..N {
+        if Some(r) != without {
+            out.readings[r].clone_from(&inp.readings[r]);
+        }
+    }
+    if without != Some(consensus::VISION) {
+        out.boxes[consensus::VISION].clone_from(&geo.vision_lines);
+    }
+    if !rows_on {
+        return out;
+    }
+    let evidence = rows::Bigrams::of((0..N).filter_map(|r| out.readings[r].as_ref().map(|rd| (r, rd))));
+    for (k, r) in [consensus::VISION, consensus::PADDLE].into_iter().enumerate() {
+        if r == consensus::PADDLE && without == Some(consensus::VISION) {
+            continue;
+        }
+        let (Some(rd), Some(lines)) = (out.readings[r].as_ref(), geo.line_geo[r].as_ref()) else { continue };
+        let lin = rows::linearise(rd, lines, &evidence);
+        out.stats[k].add(&lin.stats);
+        out.rebuilt[r] = lin.stats.rebuilt > 0;
+        if r == consensus::VISION && out.rebuilt[r] {
+            out.vision_order = Some((lin.order, lin.reading.lines.clone()));
+        }
+        out.boxes[r] = Some(lin.boxes);
+        out.readings[r] = Some(lin.reading);
+    }
+    out
+}
+
+/// Vision's boxed words for locating: in the consensus's rows when Vision's
+/// reading was rebuilt and is of the image the tokens are located on.
+pub fn locating(inp: &PageInput, g: &PageGeo, lin: &Linear, b: &geometry::Boxed) -> geometry::Boxed {
+    match &lin.vision_order {
+        Some((order, lines))
+            if inp.upright_used[consensus::VISION] == (g.image == "upright") && order.len() == b.reading.len() =>
+        {
+            b.reordered(order, lines)
+        }
+        _ => b.clone(),
+    }
 }
 
 /// The text a token is located and scored by.
@@ -353,21 +484,623 @@ pub fn token_text(t: &Token) -> Option<&str> {
     }
 }
 
-/// Each token's word box and line box from Vision's words, placed on the
-/// tokens as a reading is placed on a backbone (re-ordered lines only on
-/// evidence; joins and ambiguous lines locate nothing).
-pub fn locate(al: &mut Aligner, pc: &PageConsensus, boxed: &geometry::Boxed) -> Vec<Option<(Rect, Rect)>> {
-    let mut out = vec![None; pc.tokens.len()];
+/// How a token was located on the page ([`locate`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Precision {
+    /// On its own Vision word, confirmed by its neighbours.
+    Precise,
+    /// In the region its nearest precisely located neighbours of the same
+    /// reference line put it.
+    Approx,
+    /// Not located: the whole page.
+    #[default]
+    Unknown,
+}
+
+impl Precision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Precise => "precise",
+            Self::Approx => "approx",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Where a token is on the page ([`locate`]).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Location {
+    pub how: Precision,
+    /// Precise only: the token's own word box.
+    pub word: Option<Rect>,
+    /// Precise: the token's Vision line; approximate: the region its
+    /// neighbours put it in (one rectangle, or the lines of the two
+    /// neighbours).
+    pub region: Vec<Rect>,
+    /// What a crop shows ([`context_crop`]); `None`: the whole page.
+    pub crop: Option<Rect>,
+    /// The token's text occurs more than once on the page (in the reference
+    /// or in Vision's words).
+    pub repeated: bool,
+}
+
+/// Counts of how a page's tokens were located, for the report.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LocStats {
+    /// Tokens with a text to locate.
+    pub tokens: usize,
+    /// Paired with a Vision word by the alignment (equal or substituted).
+    pub aligned: usize,
+    /// Of those, what the placement alone would have boxed (a word of
+    /// Vision's own, its line neither ambiguous nor moved).
+    pub aligned_plain: usize,
+    pub precise: usize,
+    pub precise_repeated: usize,
+    pub approx: usize,
+    pub unknown: usize,
+}
+
+impl LocStats {
+    pub fn add(&mut self, o: &Self) {
+        self.tokens += o.tokens;
+        self.aligned += o.aligned;
+        self.aligned_plain += o.aligned_plain;
+        self.precise += o.precise;
+        self.precise_repeated += o.precise_repeated;
+        self.approx += o.approx;
+        self.unknown += o.unknown;
+    }
+
+    pub fn of(loc: &[Location], aligned: usize, aligned_plain: usize, tokens: usize) -> Self {
+        let n = |h: Precision| loc.iter().filter(|l| l.how == h).count();
+        Self {
+            tokens,
+            aligned,
+            aligned_plain,
+            precise: n(Precision::Precise),
+            precise_repeated: loc.iter().filter(|l| l.how == Precision::Precise && l.repeated).count(),
+            approx: n(Precision::Approx),
+            unknown: tokens.saturating_sub(n(Precision::Precise) + n(Precision::Approx)),
+        }
+    }
+}
+
+/// The positions of a pattern (`None`: any one word) in `seq`, found
+/// through `index` (each text's positions in `seq`).
+fn occurrences(seq: &[&str], index: &HashMap<&str, Vec<usize>>, pattern: &[Option<&str>]) -> usize {
+    // Anchor on the rarest fixed word of the pattern.
+    let Some((at, list)) = pattern
+        .iter()
+        .enumerate()
+        .filter_map(|(o, w)| w.map(|w| (o, index.get(w).map_or(&[][..], Vec::as_slice))))
+        .min_by_key(|(_, l)| l.len())
+    else {
+        return 0;
+    };
+    list.iter()
+        .filter(|&&p| {
+            p >= at
+                && p - at + pattern.len() <= seq.len()
+                && pattern.iter().enumerate().all(|(o, w)| w.is_none_or(|w| seq[p - at + o] == w))
+        })
+        .count()
+}
+
+fn index_of<'a>(seq: &[&'a str]) -> HashMap<&'a str, Vec<usize>> {
+    let mut m: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, w) in seq.iter().enumerate() {
+        m.entry(*w).or_default().push(i);
+    }
+    m
+}
+
+fn union(a: &Rect, b: &Rect) -> Rect {
+    let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
+    let (x1, y1) = ((a.x + a.width).max(b.x + b.width), (a.y + a.height).max(b.y + b.height));
+    Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }
+}
+
+/// Text lines shown above and below a token's line in its crop.
+pub const CONTEXT_LINES: usize = 2;
+
+/// The crop for a located region: the whole rows of Vision lines that share
+/// a row with it (full width), and the [`CONTEXT_LINES`] nearest rows of
+/// lines above and below that overlap it horizontally (within twelve line
+/// heights), with a margin. `lines`: every Vision line box of the page.
+pub fn context_crop(lines: &[Rect], region: &[Rect]) -> Option<Rect> {
+    let first = region.first()?;
+    let lh = region.iter().map(|r| r.height).fold(0.0_f64, f64::max).max(8.0);
+    let as_box = |r: &Rect| [r.x, r.y, r.width, r.height];
+    // Lines far taller than the token's (vertical text, a logo) are no
+    // reference for rows.
+    let usable: Vec<&Rect> = lines.iter().filter(|l| l.height <= 4.0 * lh).collect();
+    let mut row = region.iter().skip(1).fold(*first, |a, r| union(&a, r));
+    let in_row: Vec<bool> = usable.iter().map(|l| region.iter().any(|r| consensus::same_row(&as_box(l), &as_box(r)))).collect();
+    for (l, _) in usable.iter().zip(&in_row).filter(|(_, r)| **r) {
+        row = union(&row, l);
+    }
+    let overlaps_x = |l: &Rect| l.x < row.x + row.width && l.x + l.width > row.x;
+    let mut out = row;
+    for above in [true, false] {
+        let mut near: Vec<&Rect> = usable
+            .iter()
+            .zip(&in_row)
+            .filter(|(l, r)| !**r && overlaps_x(l))
+            .map(|(l, _)| *l)
+            .filter(|l| {
+                let c = l.y + l.height / 2.0;
+                if above {
+                    c < row.y && row.y - c <= 12.0 * lh
+                } else {
+                    c > row.y + row.height && c - (row.y + row.height) <= 12.0 * lh
+                }
+            })
+            .collect();
+        // Nearest first.
+        near.sort_by(|a, b| if above { (b.y + b.height).total_cmp(&(a.y + a.height)) } else { a.y.total_cmp(&b.y) });
+        let mut rows: Vec<&Rect> = Vec::new();
+        let mut taken = 0;
+        for l in near {
+            if rows.last().is_none_or(|r| !consensus::same_row(&as_box(r), &as_box(l))) {
+                if taken == CONTEXT_LINES {
+                    break;
+                }
+                taken += 1;
+            }
+            rows.push(l);
+            out = union(&out, l);
+        }
+        // Too few lines that side: a margin of the lines that are missing.
+        let missing = (CONTEXT_LINES - taken) as f64 * 1.6 * lh;
+        if above {
+            let y0 = out.y - missing;
+            out = Rect { y: y0, height: out.y + out.height - y0, ..out };
+        } else {
+            out.height += missing;
+        }
+    }
+    let m = 0.6 * lh;
+    Some(Rect { x: out.x - m, y: out.y - m, width: out.width + 2.0 * m, height: out.height + 2.0 * m })
+}
+
+/// Locate each token on the page by Apple Vision's words.
+///
+/// The reference's tokens (those with a text) are the backbone Vision's
+/// words are placed on, as a reading is placed ([`consensus::place`]), once
+/// with Vision's lines in its own order and once in row order
+/// (`by_rows`: a table whose cells Vision reads as lines of their own,
+/// column by column, aligns there). An alignment minimises edits over the
+/// whole page: it pairs a token with *some* Vision word (equal or
+/// substituted), and with repeated text (form blanks, repeated labels and
+/// values, near-identical lines) the word it picks may be another
+/// occurrence. So a pairing is only a candidate. It is *precise* only when
+/// the token's neighbours confirm it (`confirm`):
+///
+/// - the reference tokens next to it on its reference line (tokens whose
+///   winner is "nothing" and that no Vision word was paired with are passed
+///   over) are paired with the Vision words next to its word in row order
+///   (`row_order`), in the same order, with the same text, on the same
+///   Vision line or on a Vision line sharing its row; the immediate
+///   neighbour on each side that has one must confirm (the run is followed
+///   outwards);
+/// - a link across a Vision line boundary is weaker (the next line in row
+///   order may be another column): the token's word must be on its
+///   neighbour's own line when it is confirmed from one side only or is a
+///   substitution, and a token whose text occurs more than once on the page
+///   needs two confirming neighbours on its own Vision line;
+/// - a substitution must be nearer (in edit distance) to the token's text
+///   than to any other text of the line (else it may be a neighbour's word,
+///   the line shifted where Vision missed the token);
+/// - the token beyond each end of the run must not have a text of the run
+///   (the run could slide along repeated values), and a run with two equal
+///   texts side by side must be closed at both ends (the line ends, or the
+///   token beyond is paired with the next word on that row);
+/// - the confirmed run must occur exactly once among Vision's words in row
+///   order (and at most once in Vision's own order) and exactly once in the
+///   reference, the token's place holding its text if Vision read that text
+///   there and any word if not.
+///
+/// A word confirmed in one alignment and not in the other is kept; two
+/// different words confirmed for one token cancel out. The pairing must be
+/// a word of Vision's own (no join). Whether the placement moved the word's
+/// line or found it ambiguous does not matter: those flags are about the
+/// order of whole lines, and the confirmation is about this word. What is
+/// trusted is that Vision's word boxes hold Vision's word texts.
+///
+/// A token not precise is *approximate* when a precise token of its own
+/// reference line lies before or after it: its region runs from the nearest
+/// precise word before it to the nearest after it (when both are on one row
+/// in that order); else from the word before it to the page's right edge
+/// and from the page's left edge to the word after it, on those words'
+/// lines (Vision may not have read the rest of a line). Otherwise it is
+/// *unknown* (the whole page). Each location carries its crop
+/// ([`context_crop`]).
+///
+/// Returns the locations, and how many tokens the alignment paired with a
+/// word and how many of those the placement alone would have boxed.
+pub fn locate(al: &mut Aligner, pc: &PageConsensus, boxed: &geometry::Boxed) -> (Vec<Location>, usize, usize) {
+    let mut out = vec![Location::default(); pc.tokens.len()];
     let idx: Vec<usize> = (0..pc.tokens.len()).filter(|&i| token_text(&pc.tokens[i]).is_some()).collect();
     let seq = Seq::from_words(idx.iter().map(|&i| (token_text(&pc.tokens[i]).unwrap_or(""), pc.tokens[i].starts_line)));
-    let geo = boxed.line_boxes();
-    let Some(p) = consensus::place(al, &seq, &boxed.reading, true, false, Some(&geo)) else { return out };
-    for (k, &i) in idx.iter().enumerate() {
-        if let Slot::Tok(j) = p.at[k]
-            && !p.amb(j)
-        {
-            out[i] = Some((boxed.word[j], boxed.line[j]));
+    let how = consensus::Placing { hyphens: false, ..consensus::Placing::default() };
+    // Per token with a text, the Vision word an alignment paired it with
+    // (equal or substituted; a join is none).
+    let pair = |al: &mut Aligner, b: &geometry::Boxed| {
+        let p = consensus::place(al, &seq, &b.reading, &how, Some(&b.line_boxes()))?;
+        let m: Vec<Option<usize>> = (0..idx.len()).map(|k| if let Slot::Tok(j) = p.at[k] { Some(j) } else { None }).collect();
+        let plain = m.iter().flatten().filter(|&&j| !p.amb(j) && !p.moved(j)).count();
+        Some((m, plain))
+    };
+    let Some((m, aligned_plain)) = pair(al, boxed) else { return (out, 0, 0) };
+    let nothing: Vec<bool> = idx.iter().map(|&i| matches!(pc.tokens[i].winner, Val::Nothing)).collect();
+    let aligned = m.iter().flatten().count();
+    let mut precise = confirm(&seq, &nothing, &m, boxed);
+    // Again with Vision's lines in row order: a table whose cells Vision
+    // reads as lines of their own, column by column, aligns there. A word
+    // confirmed in one alignment and not the other is kept; two different
+    // words confirmed for one token cancel out.
+    let rows = by_rows(boxed);
+    if let Some((m2, _)) = pair(al, &rows) {
+        let at: HashMap<usize, usize> = boxed.orig.iter().enumerate().map(|(j, &o)| (o, j)).collect();
+        let second = confirm(&seq, &nothing, &m2, &rows);
+        for (p, q) in precise.iter_mut().zip(second) {
+            let q = q.and_then(|j2| at.get(&rows.orig[j2]).copied());
+            *p = match (*p, q) {
+                (Some(a), Some(b)) if a != b => None,
+                (a, b) => a.or(b),
+            };
         }
+    }
+    for (k, l) in finish(&seq, &nothing, &precise, boxed).into_iter().enumerate() {
+        out[idx[k]] = l;
+    }
+    (out, aligned, aligned_plain)
+}
+
+/// Vision's words in row order (indices into `boxed`'s words) and each
+/// word's position in it: Vision's lines grouped into rows top to bottom (a
+/// line joins the row whose first line it shares a row with), a row's lines
+/// left to right, each line's words in Vision's own order.
+fn row_order(boxed: &geometry::Boxed) -> (Vec<usize>, Vec<usize>) {
+    let n_src = boxed.src.iter().max().map_or(0, |m| m + 1);
+    let mut words: Vec<Vec<usize>> = vec![Vec::new(); n_src];
+    let mut bbox: Vec<Option<Rect>> = vec![None; n_src];
+    for (j, &s) in boxed.src.iter().enumerate() {
+        words[s].push(j);
+        bbox[s] = Some(boxed.src_box[j]);
+    }
+    let mut lines: Vec<(usize, Rect)> = bbox.iter().enumerate().filter_map(|(s, b)| b.map(|b| (s, b))).collect();
+    lines.sort_by(|a, b| (a.1.y + a.1.height / 2.0).total_cmp(&(b.1.y + b.1.height / 2.0)));
+    let as_box = |r: &Rect| [r.x, r.y, r.width, r.height];
+    let mut rows: Vec<Vec<(usize, Rect)>> = Vec::new();
+    for l in lines {
+        match rows.last_mut() {
+            Some(row) if consensus::same_row(&as_box(&row[0].1), &as_box(&l.1)) => row.push(l),
+            _ => rows.push(vec![l]),
+        }
+    }
+    let mut order = Vec::with_capacity(boxed.src.len());
+    for mut row in rows {
+        row.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
+        for (s, _) in row {
+            let mut w = std::mem::take(&mut words[s]);
+            w.sort_by_key(|&j| boxed.orig[j]);
+            order.extend(w);
+        }
+    }
+    let mut pos = vec![0; boxed.src.len()];
+    for (p, &j) in order.iter().enumerate() {
+        pos[j] = p;
+    }
+    (order, pos)
+}
+
+/// The Levenshtein distance between two texts, in characters.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut diag = row[0];
+        row[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let next = (diag + usize::from(ca != cb)).min(row[j] + 1).min(row[j + 1] + 1);
+            diag = row[j + 1];
+            row[j + 1] = next;
+        }
+    }
+    row[b.len()]
+}
+
+/// The same words with Vision's lines in row order ([`row_order`]), each
+/// Vision line a line of its own.
+fn by_rows(boxed: &geometry::Boxed) -> geometry::Boxed {
+    let (order, _) = row_order(boxed);
+    let mut out = geometry::Boxed { page: boxed.page, ..geometry::Boxed::default() };
+    let mut start = 0;
+    for (i, &j) in order.iter().enumerate() {
+        if i > 0 && boxed.src[j] != boxed.src[order[i - 1]] {
+            out.reading.lines.push(start..i);
+            start = i;
+        }
+        let mut t = boxed.reading.toks[j].clone();
+        t.rebuilt = false;
+        out.reading.toks.push(t);
+        out.word.push(boxed.word[j]);
+        out.line.push(boxed.src_box[j]);
+        out.orig.push(boxed.orig[j]);
+        out.src.push(boxed.src[j]);
+        out.src_box.push(boxed.src_box[j]);
+    }
+    if !order.is_empty() {
+        out.reading.lines.push(start..order.len());
+    }
+    out.block = vec![0; out.reading.lines.len()];
+    out
+}
+
+/// [`locate`] given one alignment: `seq` the reference's words, `nothing`
+/// per word whether its winner is "nothing", `m` the Vision word each was
+/// paired with.
+pub fn locate_paired(seq: &Seq, nothing: &[bool], m: &[Option<usize>], boxed: &geometry::Boxed) -> Vec<Location> {
+    finish(seq, nothing, &confirm(seq, nothing, m, boxed), boxed)
+}
+
+/// Per reference word, the Vision word its neighbours confirm (see
+/// [`locate`]) for the alignment `m`.
+fn confirm(seq: &Seq, nothing: &[bool], m: &[Option<usize>], boxed: &geometry::Boxed) -> Vec<Option<usize>> {
+    let n = seq.len();
+    let mut out = vec![None; n];
+    let vtext: Vec<&str> = boxed.reading.toks.iter().map(|t| t.text.as_str()).collect();
+    // Vision's words in its own order, and the reference's words that are
+    // not passed over, for the uniqueness of a confirmed run.
+    let mut vorig: Vec<&str> = vec![""; vtext.len()];
+    for (j, &o) in boxed.orig.iter().enumerate() {
+        if let Some(s) = vorig.get_mut(o) {
+            *s = vtext[j];
+        }
+    }
+    let vindex = index_of(&vorig);
+    // Vision's words in row order: its lines grouped into rows (top to
+    // bottom), the lines of a row left to right, each line's words in order.
+    // A table row that Vision reads as one line per cell (in any order of
+    // lines) is contiguous here.
+    let (vrow, vrow_pos) = row_order(boxed);
+    let vrow_text: Vec<&str> = vrow.iter().map(|&j| vtext[j]).collect();
+    let vrow_index = index_of(&vrow_text);
+    let skip = |k: usize| nothing[k] && m[k].is_none();
+    let kept: Vec<usize> = (0..n).filter(|&k| !skip(k)).collect();
+    let rpos: HashMap<usize, usize> = kept.iter().enumerate().map(|(a, &k)| (k, a)).collect();
+    let rseq: Vec<&str> = kept.iter().map(|&k| seq.texts[k].as_str()).collect();
+    let rindex = index_of(&rseq);
+    let count = |ix: &HashMap<&str, Vec<usize>>, w: &str| ix.get(w).map_or(0, Vec::len);
+    let same_row = |a: usize, b: usize| {
+        let (la, lb) = (boxed.src_box[a], boxed.src_box[b]);
+        consensus::same_row(&[la.x, la.y, la.width, la.height], &[lb.x, lb.y, lb.width, lb.height])
+    };
+    for k in 0..n {
+        let text = seq.texts[k].as_str();
+        let Some(j) = m[k] else { continue };
+        let repeated = count(&rindex, text) > 1 || count(&vindex, text) > 1 || count(&vindex, vtext[j]) > 1;
+        // Follow the confirmed run outwards on each side: (neighbour exists,
+        // confirmed words in order from the token).
+        // Per side: whether a neighbour exists, the confirmed run, whether
+        // its first link crosses a Vision line boundary, and how many of its
+        // links stay on the token's own Vision line.
+        let side = |step: isize| -> (bool, Vec<usize>, bool, usize, usize) {
+            let mut run = Vec::new();
+            let (mut at, mut pj) = (k as isize, j);
+            let (mut exists, mut crossed, mut same) = (false, false, 0);
+            loop {
+                at += step;
+                if at < 0 || at as usize >= n || seq.line[at as usize] != seq.line[k] {
+                    break;
+                }
+                let a = at as usize;
+                if skip(a) {
+                    continue;
+                }
+                exists = true;
+                // The next word in row order, on the same Vision line or on
+                // a line sharing its row.
+                let ok = m[a].is_some_and(|ja| {
+                    vrow_pos[ja] as isize == vrow_pos[pj] as isize + step
+                        && vtext[ja] == seq.texts[a]
+                        && (boxed.src[ja] == boxed.src[pj] || same_row(pj, ja))
+                });
+                if !ok {
+                    break;
+                }
+                let ja = m[a].unwrap_or(pj);
+                if run.is_empty() {
+                    crossed = boxed.src[ja] != boxed.src[j];
+                }
+                same += usize::from(boxed.src[ja] == boxed.src[j]);
+                pj = ja;
+                run.push(a);
+            }
+            (exists, run, crossed, same, pj)
+        };
+        let (has_l, left, cross_l, same_l, last_l) = side(-1);
+        let (has_r, right, cross_r, same_r, last_r) = side(1);
+        if !(has_l || has_r) || (has_l && left.is_empty()) || (has_r && right.is_empty()) {
+            continue;
+        }
+        // A link across a Vision line boundary is weaker evidence: the next
+        // line in row order may be another column, and a word Vision missed
+        // there leaves another occurrence (or another word) next in line.
+        // So the token's word must be on its neighbour's own Vision line when
+        // it is confirmed from one side only (the end of its reference line)
+        // or is a substitution, and a repeated text needs two confirming
+        // neighbours on its own Vision line.
+        let centre = (vtext[j] == text).then_some(text);
+        if ((left.is_empty() || centre.is_none()) && cross_r) || ((right.is_empty() || centre.is_none()) && cross_l) {
+            continue;
+        }
+        if repeated && same_l + same_r < 2 {
+            continue;
+        }
+        // A run that stops before its reference line ends, next to a token
+        // with a text of the run, could slide by one along a row of repeated
+        // values where Vision missed one of them: it does not pin the token.
+        let run_texts: Vec<&str> = left.iter().chain(&right).map(|&a| seq.texts[a].as_str()).chain([text, vtext[j]]).collect();
+        let beyond = |run: &[usize], step: isize| {
+            let mut at = run.last().copied().unwrap_or(k) as isize;
+            loop {
+                at += step;
+                if at < 0 || at as usize >= n || seq.line[at as usize] != seq.line[k] {
+                    return None;
+                }
+                if !skip(at as usize) {
+                    return Some(at as usize);
+                }
+            }
+        };
+        let (out_l, out_r) = (beyond(&left, -1), beyond(&right, 1));
+        if [out_l, out_r].into_iter().flatten().any(|a| run_texts.contains(&seq.texts[a].as_str())) {
+            continue;
+        }
+        // A run with two equal texts side by side (`___ ___ ___`) can sit
+        // one word off inside itself, a missed word made up by a misread one:
+        // each end must then be closed, the line ending there or the token
+        // beyond paired with the next word in row order.
+        let texts: Vec<&str> =
+            left.iter().rev().chain(std::iter::once(&k)).chain(&right).map(|&a| seq.texts[a].as_str()).collect();
+        if texts.windows(2).any(|w| w[0] == w[1]) {
+            let closed = |out: Option<usize>, last: usize, step: isize| {
+                out.is_none_or(|b| {
+                    m[b].is_some_and(|jb| {
+                        vrow_pos[jb] as isize == vrow_pos[last] as isize + step
+                            && (boxed.src[jb] == boxed.src[last] || same_row(jb, last))
+                    })
+                })
+            };
+            if !closed(out_l, last_l, -1) || !closed(out_r, last_r, 1) {
+                continue;
+            }
+        } // The confirmed run must be unique in Vision's words (once in row
+        // order, at most once in Vision's own order) and in the reference.
+        // The token's own place holds its text when Vision read that text
+        // there, else any word: a substitution may be another occurrence
+        // read differently, or one Vision did not read at all.
+        // A substitution whose Vision word is as close to another token of
+        // the line as to this one may be that token's word, the line shifted
+        // by one where Vision missed this token (values repeated along a
+        // row): a misread of this token must be nearer this token's text.
+        if centre.is_none() {
+            let same_line = |a: &usize| seq.line[*a] == seq.line[k];
+            let before = (0..k).rev().take_while(same_line);
+            let after = (k + 1..n).take_while(same_line);
+            let own = edit_distance(vtext[j], text);
+            if before.chain(after).any(|a| edit_distance(vtext[j], &seq.texts[a]) <= own) {
+                continue;
+            }
+        }
+        let vpat: Vec<Option<&str>> = left
+            .iter()
+            .rev()
+            .map(|&a| Some(seq.texts[a].as_str()))
+            .chain(std::iter::once(centre))
+            .chain(right.iter().map(|&a| Some(seq.texts[a].as_str())))
+            .collect();
+        if occurrences(&vrow_text, &vrow_index, &vpat) != 1 || occurrences(&vorig, &vindex, &vpat) > 1 {
+            continue;
+        }
+        // In the reference the run may have passed over tokens: match it as
+        // it stands among the tokens kept (all of the run's are).
+        let (lo, hi) = (left.last().copied().unwrap_or(k), right.last().copied().unwrap_or(k));
+        let rpat: Vec<Option<&str>> =
+            (rpos[&lo]..=rpos[&hi]).map(|a| if kept[a] == k { centre } else { Some(rseq[a]) }).collect();
+        if occurrences(&rseq, &rindex, &rpat) != 1 {
+            continue;
+        }
+        out[k] = Some(j);
+    }
+    out
+}
+
+/// The locations given each reference word's confirmed Vision word
+/// (`precise`): precise, else approximate from the nearest precise words of
+/// its line, else unknown; each with its crop.
+fn finish(seq: &Seq, nothing: &[bool], precise: &[Option<usize>], boxed: &geometry::Boxed) -> Vec<Location> {
+    let n = seq.len();
+    let mut out = vec![Location::default(); n];
+    let vtext: Vec<&str> = boxed.reading.toks.iter().map(|t| t.text.as_str()).collect();
+    let vindex = index_of(&vtext);
+    let rtext: Vec<&str> = (0..n).filter(|&k| !nothing[k]).map(|k| seq.texts[k].as_str()).collect();
+    let rindex = index_of(&rtext);
+    let count = |ix: &HashMap<&str, Vec<usize>>, w: &str| ix.get(w).map_or(0, Vec::len);
+    for k in 0..n {
+        let text = seq.texts[k].as_str();
+        out[k].repeated = count(&rindex, text) > 1 || count(&vindex, text) > 1;
+        if let Some(j) = precise[k] {
+            let o = &mut out[k];
+            o.how = Precision::Precise;
+            o.word = Some(boxed.word[j]);
+            o.region = vec![boxed.src_box[j]];
+        }
+    }
+    let m = precise;
+    // Approximate: between the nearest precise tokens of the same line.
+    for k in (0..n).filter(|&k| precise[k].is_none()) {
+        let near = |step: isize| -> Option<usize> {
+            let mut at = k as isize;
+            loop {
+                at += step;
+                if at < 0 || at as usize >= n || seq.line[at as usize] != seq.line[k] {
+                    return None;
+                }
+                if precise[at as usize].is_some() {
+                    return Some(at as usize);
+                }
+            }
+        };
+        let (l, r) = (near(-1).and_then(|a| m[a]), near(1).and_then(|a| m[a]));
+        // The token is somewhere after the left neighbour's word (to the
+        // page's edge: Vision may not have read the rest of the line) and
+        // before the right one's.
+        let right_edge = |a: usize| boxed.page[0].max(boxed.src_box[a].x + boxed.src_box[a].width);
+        let after = |a: usize| {
+            let (w, line) = (boxed.word[a], boxed.src_box[a]);
+            Rect { x: w.x, y: line.y, width: (right_edge(a) - w.x).max(1.0), height: line.height }
+        };
+        let before = |b: usize| {
+            let (w, line) = (boxed.word[b], boxed.src_box[b]);
+            let x0 = line.x.min(0.0);
+            Rect { x: x0, y: line.y, width: (w.x + w.width - x0).max(1.0), height: line.height }
+        };
+        let row = |a: usize, b: usize| {
+            let (la, lb) = (boxed.src_box[a], boxed.src_box[b]);
+            consensus::same_row(&[la.x, la.y, la.width, la.height], &[lb.x, lb.y, lb.width, lb.height])
+        };
+        let region = match (l, r) {
+            (Some(a), Some(b))
+                if (boxed.src[a] == boxed.src[b] && boxed.orig[a] < boxed.orig[b])
+                    || (boxed.src[a] != boxed.src[b] && row(a, b) && boxed.word[a].x < boxed.word[b].x) =>
+            {
+                let (wa, wb) = (boxed.word[a], boxed.word[b]);
+                let y = union(&boxed.src_box[a], &boxed.src_box[b]);
+                vec![Rect { x: wa.x, y: y.y, width: (wb.x + wb.width - wa.x).max(1.0), height: y.height }]
+            }
+            (Some(a), Some(b)) => vec![after(a), before(b)],
+            (Some(a), None) => vec![after(a)],
+            (None, Some(b)) => vec![before(b)],
+            (None, None) => continue,
+        };
+        let o = &mut out[k];
+        o.how = Precision::Approx;
+        o.region = region;
+    }
+    // Crops from every Vision line of the page.
+    let mut lines: Vec<Rect> = Vec::new();
+    let mut seen_src: Vec<bool> = vec![false; boxed.src.iter().max().map_or(0, |m| m + 1)];
+    for (j, &s) in boxed.src.iter().enumerate() {
+        if !seen_src[s] {
+            seen_src[s] = true;
+            lines.push(boxed.src_box[j]);
+        }
+    }
+    for o in &mut out {
+        o.crop = context_crop(&lines, &o.region);
     }
     out
 }
@@ -399,7 +1132,7 @@ pub fn is_presence(t: &Token) -> bool {
 }
 
 /// Each token's signature `(sig, sig_n)` (see the module docs).
-pub fn signatures(page: &str, pc: &PageConsensus, located: &[Option<(Rect, Rect)>]) -> Vec<(String, usize)> {
+pub fn signatures(page: &str, pc: &PageConsensus, located: &[Location]) -> Vec<(String, usize)> {
     let in_text: Vec<usize> = (0..pc.tokens.len()).filter(|&i| pc.tokens[i].in_text()).collect();
     let bases: Vec<String> = pc
         .tokens
@@ -423,7 +1156,7 @@ pub fn signatures(page: &str, pc: &PageConsensus, located: &[Option<(Rect, Rect)
             for &j in &in_text[after..(after + 4).min(in_text.len())] {
                 f.add_str(winner_text(&pc.tokens[j].winner));
             }
-            f.add_str(&located.get(i).copied().flatten().map_or_else(|| "-".to_owned(), |(w, _)| rect_json(&w).to_string()));
+            f.add_str(&located.get(i).and_then(|l| l.word).map_or_else(|| "-".to_owned(), |w| rect_json(&w).to_string()));
             f.hex32()
         })
         .collect();
@@ -444,8 +1177,13 @@ pub fn signatures(page: &str, pc: &PageConsensus, located: &[Option<(Rect, Rect)
         .collect()
 }
 
-/// One `tokens.jsonl` line.
-pub fn token_json(i: usize, t: &Token, located: Option<&(Rect, Rect)>, sig: &(String, usize)) -> Value {
+/// One `tokens.jsonl` line. `loc`: how the token was located (`unknown`
+/// without Vision's boxes); `box` is the token's own word box (precise
+/// only), `region` the token's line (precise) or the region its neighbours
+/// put it in (approximate), `crop` what a crop shows ([`context_crop`]),
+/// `repeated` whether its text occurs more than once on the page.
+pub fn token_json(i: usize, t: &Token, located: Option<&Location>, sig: &(String, usize)) -> Value {
+    let loc = located.cloned().unwrap_or_default();
     let cands: Vec<Value> = t
         .candidates()
         .iter()
@@ -466,6 +1204,13 @@ pub fn token_json(i: usize, t: &Token, located: Option<&(Rect, Rect)>, sig: &(St
         "winner": match &t.winner { Val::Text(_) => "text", Val::Nothing => "nothing", Val::Unreadable => "unreadable" },
         "class": t.class.as_str(),
         "kind": t.kind.as_str(),
+        "win_kind": t.win_kind.as_str(),
+        "order_uncertain": t.order_uncertain,
+        "exact_support": t.exact_support,
+        "rebuilt_support": t.rebuilt_support,
+        "bucket": crate::review::bucket_of(t).map(crate::review::Bucket::key),
+        "win_key": crate::review::win_key(t),
+        "why": t.why,
         "presence": is_presence(t),
         "line_start": t.starts_line,
         "share": (t.share * 1000.0).round() / 1000.0,
@@ -475,8 +1220,11 @@ pub fn token_json(i: usize, t: &Token, located: Option<&(Rect, Rect)>, sig: &(St
         "ambiguous": readers_where(t, |v| v.ambiguous && !v.omitted),
         "missing": (0..N).filter(|&r| t.votes[r].is_none()).map(|r| READERS[r]).collect::<Vec<_>>(),
         "hw": readers_where(t, |v| v.hw && !v.omitted),
-        "box": located.map(|(w, _)| rect_json(w)),
-        "line_box": located.map(|(_, l)| rect_json(l)),
+        "loc": loc.how.as_str(),
+        "box": loc.word.as_ref().map(rect_json),
+        "region": loc.region.iter().map(rect_json).collect::<Vec<_>>(),
+        "crop": loc.crop.as_ref().map(rect_json),
+        "repeated": loc.repeated,
     })
 }
 
@@ -484,7 +1232,7 @@ pub fn token_json(i: usize, t: &Token, located: Option<&(Rect, Rect)>, sig: &(St
 /// reference text; per kind, review tokens whose winner is "nothing".
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Counts {
-    pub classes: [[u64; 6]; 3],
+    pub classes: [[u64; NC]; 3],
     pub in_text: [u64; 3],
     pub review_nothing: [u64; 3],
 }
@@ -503,7 +1251,7 @@ impl Counts {
 
     pub fn add(&mut self, o: &Self) {
         for k in 0..3 {
-            for x in 0..6 {
+            for x in 0..NC {
                 self.classes[k][x] += o.classes[k][x];
             }
             self.in_text[k] += o.in_text[k];
@@ -512,7 +1260,7 @@ impl Counts {
     }
 
     /// Per class, all kinds.
-    pub fn all(&self) -> [u64; 6] {
+    pub fn all(&self) -> [u64; NC] {
         std::array::from_fn(|x| (0..3).map(|k| self.classes[k][x]).sum())
     }
 
@@ -521,8 +1269,11 @@ impl Counts {
     }
 }
 
+/// How many classes there are.
+pub const NC: usize = Class::ALL.len();
+
 /// Class counts per kind ([`Kind::ALL`] by [`Class::ALL`]).
-pub fn class_counts(tokens: &[Token]) -> [[u64; 6]; 3] {
+pub fn class_counts(tokens: &[Token]) -> [[u64; NC]; 3] {
     Counts::of(tokens).classes
 }
 
@@ -534,8 +1285,12 @@ fn opt_pct(r: Option<f64>) -> String {
     r.map_or_else(|| "-".into(), |v| format!("{:.1}", v * 100.0))
 }
 
-/// A page's token boxes (word, line).
-type Located = Vec<Option<(Rect, Rect)>>;
+/// A page's token locations.
+type Located = Vec<Location>;
+
+/// A page's leave-one-out scores (as stored; as placed, for Vision and
+/// PaddleOCR-VL) and its handwriting label.
+type LooPage = Option<(Score, Option<Score>, &'static str)>;
 
 /// Settings of `panel consensus`.
 pub struct Run<'a> {
@@ -564,7 +1319,7 @@ impl Group {
         let text = self.counts.in_text_all();
         let d = &self.counts.classes[Kind::Digits.index()];
         let dtext = self.counts.in_text[Kind::Digits.index()];
-        let review = |c: &[u64; 6]| c[Class::Count.index()] + c[Class::Disputed.index()] + c[Class::Boundary.index()];
+        let review = |c: &[u64; NC]| c[Class::Count.index()] + c[Class::Disputed.index()] + c[Class::Boundary.index()];
         format!(
             "{label:<24} {:>5} {:>8} {:>6} {:>6} {:>6} {:>8} {:>8} {:>7} | {:>7} {:>6} {:>6} {:>7}",
             self.pages,
@@ -615,8 +1370,217 @@ pub fn generation(inputs: &[PageInput], geo: &[PageGeo]) -> String {
         f.add_str(&lines);
         let words = g.boxed.as_ref().map_or_else(|| "-".to_owned(), |b| format!("{:?}{:?}", b.reading.texts(), b.word));
         f.add_str(&words);
+        f.add_str(&format!("{:?}", g.line_geo));
     }
     f.hex()
+}
+
+/// Tokens not settled, per class and the winner's kind: how many have each
+/// blocking reason ([`consensus::why`]), and how many have it as their only
+/// reason.
+fn reasons_table(tokens: impl Iterator<Item = (Class, Kind, u16)>) -> String {
+    /// Tokens, with each reason, with it as their only reason.
+    type Row = (u64, Vec<u64>, Vec<u64>);
+    let nr = consensus::why::ALL.len();
+    let mut any: BTreeMap<(usize, usize), Row> = BTreeMap::new();
+    for (class, kind, why) in tokens {
+        if matches!(class, Class::Settled | Class::Filler) {
+            continue;
+        }
+        let e = any.entry((class.index(), kind.index())).or_insert_with(|| (0, vec![0; nr], vec![0; nr]));
+        e.0 += 1;
+        for (b, (bit, _)) in consensus::why::ALL.iter().enumerate() {
+            if why & bit != 0 {
+                e.1[b] += 1;
+                if why == *bit {
+                    e.2[b] += 1;
+                }
+            }
+        }
+    }
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "Blocking reasons of tokens not settled, by class and the winner's kind: tokens with the reason (and with it as\n\
+         their only reason). A token has every reason that applies:"
+    );
+    let _ = write!(s, "{:<10} {:<7} {:>7}", "class", "kind", "tokens");
+    for k in 0..nr {
+        let _ = write!(s, " | {k}");
+    }
+    let _ = writeln!(s);
+    for ((c, k), (n, with, only)) in &any {
+        let _ = write!(s, "{:<10} {:<7} {:>7}", Class::ALL[*c].as_str(), Kind::ALL[*k].as_str(), n);
+        for b in 0..nr {
+            let _ = write!(s, " | {} ({})", with[b], only[b]);
+        }
+        let _ = writeln!(s);
+    }
+    let legend: Vec<String> = consensus::why::ALL.iter().enumerate().map(|(k, (_, l))| format!("{k} = {l}")).collect();
+    let _ = writeln!(s, "  reasons: {}", legend.join("; "));
+    s
+}
+
+/// Where readers' "nothing" keeps a text winner from settling: per reader,
+/// its "nothing" votes (not set aside) in columns whose winner is a text and
+/// that a presence family's "nothing" blocks, split by the length of the
+/// reader's run of such votes over consecutive columns (1, 2-5, 6 or more:
+/// a long run is a region the reader dropped, not a word it judged absent),
+/// and how many of those columns the reader's "nothing" alone blocks (no
+/// other reader votes "nothing" there).
+fn absence_table(results: &[PageConsensus]) -> String {
+    let mut runs = [[0_u64; 3]; N];
+    let mut alone = [0_u64; N];
+    for pc in results.iter().filter(|p| !p.unaligned) {
+        let blocked = |t: &Token| t.why & consensus::why::ABSENT != 0 && matches!(t.winner, Val::Text(_));
+        // Only votes that counted ([`Token::effective`]): not set aside, not
+        // PaddleOCR-VL's shadow of Vision's "nothing", not ambiguous.
+        let says_nothing =
+            |t: &Token, r: usize| t.effective & (1 << r) != 0 && t.votes[r].as_ref().is_some_and(|v| v.val == Val::Nothing);
+        for r in 0..N {
+            let absent = |t: &Token| says_nothing(t, r);
+            let mut k = 0;
+            while k < pc.tokens.len() {
+                if !(blocked(&pc.tokens[k]) && absent(&pc.tokens[k])) {
+                    k += 1;
+                    continue;
+                }
+                let start = k;
+                while k < pc.tokens.len() && absent(&pc.tokens[k]) && matches!(pc.tokens[k].winner, Val::Text(_)) {
+                    k += 1;
+                }
+                let n = pc.tokens[start..k].iter().filter(|t| blocked(t)).count() as u64;
+                runs[r][match k - start {
+                    1 => 0,
+                    2..=5 => 1,
+                    _ => 2,
+                }] += n;
+                for t in &pc.tokens[start..k] {
+                    let others = (0..N).filter(|&o| o != r).any(|o| says_nothing(t, o));
+                    alone[r] += u64::from(blocked(t) && !others);
+                }
+            }
+        }
+    }
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "Absences: per reader, its 'nothing' votes in columns a presence family's 'nothing' keeps from settling (text\n\
+         winner), by the length of the reader's run of 'nothing' over text columns; and columns where it is the only\n\
+         reader with 'nothing':"
+    );
+    let _ = writeln!(s, "{:<8} {:>8} {:>8} {:>8} {:>8}", "reader", "run 1", "run 2-5", "run 6+", "alone");
+    for r in 0..N {
+        let _ = writeln!(s, "{:<8} {:>8} {:>8} {:>8} {:>8}", READERS[r], runs[r][0], runs[r][1], runs[r][2], alone[r]);
+    }
+    s
+}
+
+/// Settled + probable, review (count, disputed, boundary) and single tokens
+/// of a set of results: all kinds, and digits (by column kind).
+fn summary_counts(results: &[PageConsensus]) -> ([u64; 3], [u64; 3]) {
+    let mut c = Counts::default();
+    for pc in results.iter().filter(|p| !p.unaligned) {
+        c.add(&Counts::of(&pc.tokens));
+    }
+    let sum = |row: &[u64; NC]| {
+        [
+            row[Class::Settled.index()] + row[Class::Probable.index()],
+            row[Class::Count.index()] + row[Class::Disputed.index()] + row[Class::Boundary.index()],
+            row[Class::Single.index()],
+        ]
+    };
+    (sum(&c.all()), sum(&c.classes[Kind::Digits.index()]))
+}
+
+/// `panel consensus --explain`: what blocks tokens from settling, and each
+/// rule's effect, measured by rerunning the cross-fitted consensus with the
+/// rule off (one at a time, then cumulatively in [`Rules::NAMES`] order).
+/// Counts only; writes nothing.
+pub fn explain(run_: &Run<'_>) -> Result<String, String> {
+    let t0 = std::time::Instant::now();
+    let turns = upright::load(run_.root);
+    let (inputs, _, _) = load_inputs(run_.store, run_.upright, run_.pages, &turns, run_.root)?;
+    let inputs: Vec<PageInput> = inputs.into_iter().filter(|i| i.usable() >= 1).collect();
+    let geo: Vec<PageGeo> = par_map(&inputs, |inp, _| page_geometry(inp, run_.root));
+    let folds: Vec<usize> = inputs.iter().map(|i| fold_of(&i.page)).collect();
+    let base = cross_fitted(&inputs, &geo, &folds, None, Rules::default());
+    let mut s = String::new();
+    let _ = writeln!(s, "Consensus diagnostics ({ALGO_VERSION}; counts only; no page text)\n");
+    let toks = || base.results.iter().filter(|p| !p.unaligned).flat_map(|p| p.tokens.iter());
+    let _ = writeln!(s, "{}", reasons_table(toks().map(|t| (t.class, t.win_kind, t.why))));
+    let _ = writeln!(s, "By column kind (a column is digits when any candidate is):");
+    let _ = writeln!(s, "{}", reasons_table(toks().map(|t| (t.class, t.kind, t.why))));
+    let order_uncertain = toks().filter(|t| t.order_uncertain).count();
+    let ou_truth = toks().filter(|t| t.order_uncertain && t.class.is_truth()).count();
+    let _ = writeln!(s, "order_uncertain tokens {order_uncertain} (settled or probable {ou_truth})\n");
+    let mut rs = [rows::Stats::default(); 2];
+    for l in &base.linear {
+        rs[0].add(&l.stats[0]);
+        rs[1].add(&l.stats[1]);
+    }
+    for (name, st) in ["vision", "paddle"].iter().zip(&rs) {
+        let _ = writeln!(
+            s,
+            "rows {name}: readings {} rebuilt {}; bands {} rejected {} with a joined junction {}; junctions {} joined {}; lines {} -> {}",
+            st.readings, st.rebuilt, st.bands, st.rejected, st.row_bands, st.junctions, st.confirmed, st.lines_in, st.lines_out
+        );
+    }
+    let mapped = geo.iter().filter(|g| g.paddle_mapped).count();
+    let with_paddle = inputs.iter().filter(|i| i.readings[consensus::PADDLE].is_some()).count();
+    let boxed_lines: usize = geo.iter().map(|g| g.paddle_boxed_lines).sum();
+    let paddle_lines: usize = inputs.iter().filter_map(|i| i.readings[consensus::PADDLE].as_ref()).map(|r| r.lines.len()).sum();
+    let _ = writeln!(
+        s,
+        "paddle mapped to Vision's blocks on {mapped} of {with_paddle} pages; lines with a box {boxed_lines} of {paddle_lines}\n"
+    );
+    let _ = writeln!(s, "{}", absence_table(&base.results));
+    let (b_all, b_dig) = summary_counts(&base.results);
+    let _ = writeln!(
+        s,
+        "Rule effects: totals with the rule(s) off, and the change from all rules on (truth = settled + probable;\n\
+         review = count + disputed + boundary). Columns differ between runs, so these are differences of totals.\n\
+         all on: truth {} review {} single {} | digits truth {} review {} single {}",
+        b_all[0], b_all[1], b_all[2], b_dig[0], b_dig[1], b_dig[2]
+    );
+    let _ = writeln!(
+        s,
+        "{:<6} {:<46} {:>8} {:>8} {:>8} {:>8} | {:>8} {:>8} {:>8} {:>8}",
+        "off", "rule", "truth", "d truth", "review", "d review", "dig tru", "d dig t", "dig rev", "d dig r"
+    );
+    let line = |s: &mut String, key: &str, label: &str, f: &Fitted| {
+        let (a, d) = summary_counts(&f.results);
+        let dl = |x: u64, y: u64| i128::from(x) - i128::from(y);
+        let _ = writeln!(
+            s,
+            "{key:<6} {label:<46} {:>8} {:>+8} {:>8} {:>+8} | {:>8} {:>+8} {:>8} {:>+8}",
+            a[0],
+            dl(a[0], b_all[0]),
+            a[1],
+            dl(a[1], b_all[1]),
+            d[0],
+            dl(d[0], b_dig[0]),
+            d[1],
+            dl(d[1], b_dig[1])
+        );
+    };
+    for (i, (key, label)) in Rules::NAMES.iter().enumerate() {
+        let f = cross_fitted(&inputs, &geo, &folds, None, Rules::default().with(i, false));
+        line(&mut s, key, label, &f);
+        eprintln!("panel: rule {key} off done ({:.0} s)", t0.elapsed().as_secs_f64());
+    }
+    let _ = writeln!(s, "cumulative (rules off from the first to this one):");
+    let mut rules = Rules::default();
+    let mut keys = String::new();
+    for (i, (key, label)) in Rules::NAMES.iter().enumerate() {
+        rules = rules.with(i, false);
+        keys.push_str(key);
+        let f = cross_fitted(&inputs, &geo, &folds, None, rules);
+        line(&mut s, &keys, label, &f);
+        eprintln!("panel: rules {keys} off done ({:.0} s)", t0.elapsed().as_secs_f64());
+    }
+    let _ = writeln!(s, "\n{} pages; {:.0} s", inputs.len(), t0.elapsed().as_secs_f64());
+    Ok(s)
 }
 
 /// The generation id written by the last `panel consensus` under `refdir`.
@@ -654,6 +1618,7 @@ struct Built<'a> {
     inp: &'a PageInput,
     pc: &'a PageConsensus,
     loc: Located,
+    loc_stats: LocStats,
     sigs: Vec<(String, usize)>,
     hw: PageHw,
     geo: &'a PageGeo,
@@ -686,9 +1651,10 @@ pub fn build(run_: &Run<'_>) -> Result<String, String> {
     let (b_none, b_cols) = measure(Options { reorder: true, ..fixed });
     eprintln!("panel: order measures done ({:.1} s)", t0.elapsed().as_secs_f64());
 
-    let (rel_pages, fw, results) = cross_fitted(&inputs, &geo, &folds, None);
+    let fitted = cross_fitted(&inputs, &geo, &folds, None, Rules::default());
+    let (rel_pages, fw, results) = (&fitted.rel_pages, fitted.weights, &fitted.results);
     let mut rel = Reliability::default();
-    for r in &rel_pages {
+    for r in rel_pages {
         rel.add(r);
     }
     let all_weights = Weights::from_reliability(&rel);
@@ -699,9 +1665,14 @@ pub fn build(run_: &Run<'_>) -> Result<String, String> {
     let unaligned = inputs.len() - keep.len();
     let built: Vec<Built<'_>> = par_map(&keep, |&i, al| {
         let (inp, pc, g) = (&inputs[i], &results[i], &geo[i]);
-        let loc = g.boxed.as_ref().map_or_else(|| vec![None; pc.tokens.len()], |b| locate(al, pc, b));
+        let (loc, aligned, plain) = g.boxed.as_ref().map_or_else(
+            || (vec![Location::default(); pc.tokens.len()], 0, 0),
+            |b| locate(al, pc, &locating(inp, g, &fitted.linear[i], b)),
+        );
+        let with_text = pc.tokens.iter().filter(|t| token_text(t).is_some()).count();
+        let loc_stats = LocStats::of(&loc, aligned, plain, with_text);
         let sigs = signatures(&inp.page.id, pc, &loc);
-        Built { inp, pc, loc, sigs, hw: hand::page(pc, &inp.refs()), geo: g }
+        Built { inp, pc, loc, loc_stats, sigs, hw: hand::page(pc, &inp.refs()), geo: g }
     });
     let refdir = run_.root.join("reference");
     let stage = run_.root.join(format!(".reference.staging-{}", random_suffix()));
@@ -714,18 +1685,26 @@ pub fn build(run_: &Run<'_>) -> Result<String, String> {
     eprintln!("panel: reference files staged ({:.1} s)", t0.elapsed().as_secs_f64());
 
     // Leave-one-out: the whole procedure without each reader in turn.
-    let loo: Vec<Vec<Option<(Score, &'static str)>>> = (0..N)
+    // Vision and PaddleOCR-VL are scored as stored and in the rows the
+    // consensus places them in (rebuilt with the evidence of the other eight).
+    let loo: Vec<Vec<LooPage>> = (0..N)
         .map(|r| {
-            let (_, _, res) = cross_fitted(&inputs, &geo, &folds, Some(r));
+            let f = cross_fitted(&inputs, &geo, &folds, Some(r), Rules::default());
             let idx: Vec<usize> = (0..inputs.len()).collect();
             par_map(&idx, |&i, al| {
                 let own = inputs[i].readings[r].as_ref()?;
-                let pc = &res[i];
+                let pc = &f.results[i];
                 if pc.unaligned || pc.tokens.is_empty() {
                     return None;
                 }
                 let label = hand::page(pc, &inputs[i].refs_without(r)).label;
-                Some((score::page(al, &score::ref_toks(pc), Some(own)), label))
+                let refs = score::ref_toks(pc);
+                let as_placed = (r == consensus::VISION || r == consensus::PADDLE).then(|| {
+                    let lin = linear_inputs(&inputs[i], &geo[i], None, true);
+                    let placed = lin.readings[r].as_ref().unwrap_or(own);
+                    score::page(al, &refs, Some(placed))
+                });
+                Some((score::page(al, &refs, Some(own)), as_placed, label))
             })
         })
         .collect();
@@ -764,9 +1743,14 @@ pub fn build(run_: &Run<'_>) -> Result<String, String> {
     let _ = writeln!(
         s,
         "Method ({ALGO_VERSION}; generation {}): backbone = the usable hosted reading with the highest mean pairwise\n\
-         agreement; two passes, a pass-1 presence conflict stays attached in pass 2; each reading placed in its own order\n\
-         or with its lines re-ordered on evidence only (unique anchor words, Vision's line boxes); lines without evidence\n\
-         that sit out of order are ambiguous and cannot settle a column; merges, splits and line-end hyphens are joins\n\
+         agreement; two passes, a pass-1 presence conflict stays attached in pass 2; Vision's and PaddleOCR-VL's readings\n\
+         rebuilt into geometric rows junction by junction, a junction joined only where readers of >= {} families\n\
+         (OvisOCR2, Claude, OpenAI) confirm it and the boxes form consistent rows; each reading placed in its own order\n\
+         or with its lines re-ordered on evidence only (unique exact lines of >= {} tokens, pinned in the alignment;\n\
+         unique anchor words; Vision's line boxes; in pass 2 never the reader's own unsupported words); a moved or\n\
+         rebuilt line's votes support content, its order is flagged (order_uncertain); lines without evidence that sit\n\
+         out of order, and rebuilt lines without evidence, are ambiguous: no support, cannot settle a column; merges,\n\
+         splits and line-end hyphens are joins\n\
          (correspondence only: each vote keeps its own text); omission = whole lines inside a run of 'nothing' that\n\
          readers of >= 2 other presence families have, >= {} lines and >= {} words; weights = log-odds of agreement with\n\
          unanimous others (>= {} others, >= 2 families), per token kind, clamped {}..{}, cross-fitted over {} folds by\n\
@@ -779,6 +1763,8 @@ pub fn build(run_: &Run<'_>) -> Result<String, String> {
          Families: {} (for presence PaddleOCR-VL counts as Apple Vision, and its 'nothing' where Vision has nothing is\n\
          not a vote).\n",
         &gen_id[..16],
+        rows::CONFIRM_FAMILIES,
+        consensus::EXACT_MIN_TOKENS,
         consensus::OMIT_LINES,
         consensus::OMIT_RUN,
         consensus::RELIABILITY_MIN_OTHERS,
@@ -823,12 +1809,14 @@ pub fn build(run_: &Run<'_>) -> Result<String, String> {
     let _ = writeln!(
         s,
         "Tokens per class. in-text = tokens whose winner is a text or [?] (in the reference text); review tokens whose\n\
-         winner is 'nothing' are not in the text and are counted apart:"
+         winner is 'nothing' are not in the text and are counted apart; filler = fill runs (form blanks, leader dots,\n\
+         rules: three or more underscores, dashes, dots or box-drawing characters), kept in the text, never truth,\n\
+         never reviewed:"
     );
     let _ = writeln!(
         s,
-        "{:<10} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} | {:>9} {:>14}",
-        "", "settled", "probable", "count", "disputed", "boundary", "single", "in-text", "review-nothing"
+        "{:<10} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} | {:>9} {:>14}",
+        "", "settled", "probable", "count", "disputed", "boundary", "single", "filler", "in-text", "review-nothing"
     );
     let rows = [("all", all, total.counts.in_text_all(), total.counts.review_nothing.iter().sum::<u64>())].into_iter().chain(
         Kind::ALL.iter().map(|k| {
@@ -838,10 +1826,13 @@ pub fn build(run_: &Run<'_>) -> Result<String, String> {
     for (label, row, text, rn) in rows {
         let _ = writeln!(
             s,
-            "{label:<10} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} | {:>9} {:>14}",
-            row[0], row[1], row[2], row[3], row[4], row[5], text, rn
+            "{label:<10} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} | {:>9} {:>14}",
+            row[0], row[1], row[2], row[3], row[4], row[5], row[6], text, rn
         );
     }
+    let filler_in_text: usize =
+        built.iter().flat_map(|b| &b.pc.tokens).filter(|t| t.class == Class::Filler && t.in_text()).count();
+    let _ = writeln!(s, "filler tokens {} (in the text {filler_in_text})", all[Class::Filler.index()]);
     let mut last = "";
     for ((dim, v), g) in &groups {
         if *dim != last {
@@ -938,22 +1929,21 @@ pub fn build(run_: &Run<'_>) -> Result<String, String> {
         s,
         "\nLeave-one-out: agreement of each reader with the consensus of the other eight (the whole procedure rerun without\n\
          it: weights, backbone, alignment, votes, handwriting label). agr% = the reader's word equals the consensus token,\n\
-         over that consensus's settled + probable tokens; not accuracy against ground truth:"
+         over that consensus's settled + probable tokens; not accuracy against ground truth. Vision and PaddleOCR-VL\n\
+         also as placed (`rows*`): in the geometric rows the consensus rebuilds them into. Those rows are joined only\n\
+         where OvisOCR2, Claude and OpenAI readers confirm them, so a `rows*` line is conditional on the other readers'\n\
+         row evidence and is not an independent measure of the reader:"
     );
     let _ = writeln!(
         s,
-        "{:<8} {:>5} {:>8} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>8} {:>8}",
+        "{:<12} {:>5} {:>8} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>8} {:>8}",
         "reader", "pages", "truth", "agr%", "digit%", "word%", "punct%", "wrong", "missed", "extra", "rev=win", "rev=oth"
     );
-    for (r, scores) in loo.iter().enumerate() {
-        let mut t = Score::default();
-        for (sc, _) in scores.iter().flatten() {
-            t.add(sc);
-        }
+    let loo_line = |s: &mut String, label: &str, t: &Score| {
         let _ = writeln!(
             s,
-            "{:<8} {:>5} {:>8} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>8} {:>8}",
-            READERS[r],
+            "{:<12} {:>5} {:>8} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>8} {:>8}",
+            label,
             t.pages,
             t.truth_all(),
             opt_pct(t.accuracy(None)),
@@ -966,6 +1956,20 @@ pub fn build(run_: &Run<'_>) -> Result<String, String> {
             t.review_winner,
             t.review_other,
         );
+    };
+    for (r, scores) in loo.iter().enumerate() {
+        let mut t = Score::default();
+        let mut placed = Score::default();
+        for (sc, pl, _) in scores.iter().flatten() {
+            t.add(sc);
+            if let Some(p) = pl {
+                placed.add(p);
+            }
+        }
+        loo_line(&mut s, READERS[r], &t);
+        if placed.pages > 0 {
+            loo_line(&mut s, &format!("{} rows*", READERS[r]), &placed);
+        }
     }
     for (dim, key) in [("handwriting label of the other eight's consensus", 0), ("dpi band", 1)] {
         let _ = writeln!(s, "\nLeave-one-out agr% by {dim}:");
@@ -973,7 +1977,7 @@ pub fn build(run_: &Run<'_>) -> Result<String, String> {
         let value = |i: usize, label: &str| if key == 0 { label.to_owned() } else { inputs[i].page.dpi_band().to_owned() };
         let mut values: Vec<String> = loo
             .iter()
-            .flat_map(|scores| scores.iter().enumerate().filter_map(|(i, x)| x.as_ref().map(|(_, l)| value(i, l))))
+            .flat_map(|scores| scores.iter().enumerate().filter_map(|(i, x)| x.as_ref().map(|(_, _, l)| value(i, l))))
             .collect();
         values.sort();
         values.dedup();
@@ -983,7 +1987,7 @@ pub fn build(run_: &Run<'_>) -> Result<String, String> {
                 .map(|scores| {
                     let mut t = Score::default();
                     for (i, x) in scores.iter().enumerate() {
-                        if let Some((sc, l)) = x
+                        if let Some((sc, _, l)) = x
                             && value(i, l) == v
                         {
                             t.add(sc);
@@ -1013,7 +2017,7 @@ pub fn build(run_: &Run<'_>) -> Result<String, String> {
         let tokens: usize = built.iter().map(|b| b.hw.marked[r]).sum();
         let _ = writeln!(s, "  {name:<8} marked handwriting on {pages_marking:>3} pages, {tokens:>6} tokens");
     }
-    let mut hw_classes = [0_u64; 6];
+    let mut hw_classes = [0_u64; NC];
     let mut hw_total = 0;
     for b in &built {
         for (x, n) in b.hw.classes.iter().enumerate() {
@@ -1128,30 +2132,78 @@ pub fn build(run_: &Run<'_>) -> Result<String, String> {
         let _ = writeln!(s, "{}", g.line(&format!("  {label} classes")));
     }
 
-    // Review workload by bucket.
-    let mut buckets = [0_usize; crate::review::Bucket::ALL.len()];
+    // Review workload by bucket (dispute buckets and audit strata).
+    let mut buckets = [0_usize; Bucket::ALL.len()];
     let mut review_pages = 0;
     for b in &built {
         let mut any = false;
         for t in &b.pc.tokens {
-            let text = token_text(t).unwrap_or("");
-            if let Some(k) = crate::review::bucket(t.class.as_str(), t.kind.as_str(), text, is_presence(t)) {
+            if let Some(k) = crate::review::bucket_of(t) {
                 buckets[k as usize] += 1;
-                any |= k != crate::review::Bucket::Single;
+                any |= !k.is_audit() && k != Bucket::Single;
             }
         }
         review_pages += usize::from(any);
     }
+    let dispute = |k: &Bucket| !k.is_audit() && *k != Bucket::Single;
     let _ = writeln!(
         s,
-        "\nReview workload: {} tokens need a ruling on {review_pages} pages, {} single tokens. By review bucket (all exist;\n\
-         `panel review` shows digit and count buckets in full and samples the others):",
-        buckets[..buckets.len() - 1].iter().sum::<usize>(),
-        buckets[buckets.len() - 1]
+        "\nReview workload: {} tokens need a ruling on {review_pages} pages, {} single tokens. By bucket (dispute buckets by\n\
+         the winner's kind; audit strata of the truth tokens in the text); all that exist, `panel review` shows a bounded\n\
+         sample (see its first screen):",
+        Bucket::ALL.iter().zip(buckets).filter(|(k, _)| dispute(k)).map(|(_, n)| n).sum::<usize>(),
+        buckets[Bucket::Single as usize]
     );
-    for (k, n) in crate::review::Bucket::ALL.iter().zip(buckets) {
+    for (k, n) in Bucket::ALL.iter().zip(buckets) {
         let _ = writeln!(s, "  {:<28} {n:>7}", k.label());
     }
+    let toks = || built.iter().flat_map(|b| b.pc.tokens.iter());
+    let _ = writeln!(s, "\n{}", reasons_table(toks().map(|t| (t.class, t.win_kind, t.why))));
+    let _ = writeln!(s, "{}", absence_table(results));
+    let ou = toks().filter(|t| t.order_uncertain).count();
+    let ou_truth = toks().filter(|t| t.order_uncertain && t.class.is_truth()).count();
+    let _ = writeln!(
+        s,
+        "Order uncertain (a voter's line was placed away from its own order and fewer than two character families\n\
+         read the winner in their own order: the content is voted, its place follows the backbone): {ou} tokens, of\n\
+         them settled or probable {ou_truth}."
+    );
+    let mut rs = [rows::Stats::default(); 2];
+    for &i in &keep {
+        rs[0].add(&fitted.linear[i].stats[0]);
+        rs[1].add(&fitted.linear[i].stats[1]);
+    }
+    for (name, st) in ["Vision", "PaddleOCR-VL"].iter().zip(&rs) {
+        let _ = writeln!(
+            s,
+            "Rows, {name}: readings {} of them rebuilt {}; bands {} of them rejected by their geometry {}, with a joined\n\
+             \x20 junction {}; junctions {} joined {}; lines {} -> {}",
+            st.readings, st.rebuilt, st.bands, st.rejected, st.row_bands, st.junctions, st.confirmed, st.lines_in, st.lines_out
+        );
+    }
+    let with_paddle = keep.iter().filter(|&&i| inputs[i].readings[consensus::PADDLE].is_some()).count();
+    let mapped = keep.iter().filter(|&&i| geo[i].paddle_mapped).count();
+    let boxed_lines: usize = keep.iter().map(|&i| geo[i].paddle_boxed_lines).sum();
+    let paddle_lines: usize =
+        keep.iter().filter_map(|&i| inputs[i].readings[consensus::PADDLE].as_ref()).map(|r| r.lines.len()).sum();
+    let _ = writeln!(
+        s,
+        "PaddleOCR-VL split back into Vision's blocks on {mapped} of {with_paddle} pages; lines with Vision's box\n\
+         \x20 {boxed_lines} of {paddle_lines}."
+    );
+    let mut ls = LocStats::default();
+    for b in &built {
+        ls.add(&b.loc_stats);
+    }
+    let _ = writeln!(
+        s,
+        "Location on the page (tokens with a text, on pages with Vision's boxes counted, others unknown): {} tokens; the\n\
+         \x20 alignment in Vision's order paired {} with a Vision word ({} of them in lines neither ambiguous nor moved,\n\
+         \x20 which the earlier rule boxed); precise (confirmed by neighbours on its row, the run unique, either\n\
+         \x20 alignment) {} (on a repeated text {}); approximate (from precise\n\
+         \x20 neighbours of the same line) {}; unknown (whole page) {}",
+        ls.tokens, ls.aligned, ls.aligned_plain, ls.precise, ls.precise_repeated, ls.approx, ls.unknown
+    );
     write_private(&stage.join("report.txt"), s.as_bytes())?;
     let gen_json = json!({
         "generation": gen_id,
@@ -1169,7 +2221,7 @@ pub fn build(run_: &Run<'_>) -> Result<String, String> {
 /// `dir`.
 fn write_pages(dir: &Path, built: &[Built<'_>]) -> Result<(), String> {
     let mut summary = String::from(
-        "page_id\tkind\thw_grade\tdpi_band\torientation\timage\thw_label\treaders\tbackbone\ttokens\tsettled\tprobable\tcount\tdisputed\tboundary\tsingle\truled\tdigits_settled\tdigits_probable\tdigits_count\tdigits_disputed\tdigits_boundary\tomitted\treordered\tambiguous\tlocated\n",
+        "page_id\tkind\thw_grade\tdpi_band\torientation\timage\thw_label\treaders\tbackbone\ttokens\tsettled\tprobable\tcount\tdisputed\tboundary\tsingle\tfiller\truled\taccepted\tdigits_settled\tdigits_probable\tdigits_count\tdigits_disputed\tdigits_boundary\tomitted\treordered\tambiguous\tlocated\tapprox\n",
     );
     let mut hw_tsv = String::from(
         "page_id\tlabel\thw_tokens\ttext_tokens\tshare\treaders_marking\thosted_usable\tmanifest_grade\thw_settled\thw_probable\thw_count\thw_disputed\thw_boundary\n",
@@ -1179,7 +2231,7 @@ fn write_pages(dir: &Path, built: &[Built<'_>]) -> Result<(), String> {
         write_private(&dir.join(format!("{id}.txt")), b.pc.text().as_bytes())?;
         let mut lines = String::new();
         for (i, t) in b.pc.tokens.iter().enumerate() {
-            lines.push_str(&token_json(i, t, b.loc[i].as_ref(), &b.sigs[i]).to_string());
+            lines.push_str(&token_json(i, t, b.loc.get(i), &b.sigs[i]).to_string());
             lines.push('\n');
         }
         write_private(&dir.join(format!("{id}.tokens.jsonl")), lines.as_bytes())
@@ -1193,10 +2245,10 @@ fn write_pages(dir: &Path, built: &[Built<'_>]) -> Result<(), String> {
         let d = c.classes[Kind::Digits.index()];
         let used: Vec<&str> = (0..N).filter(|&r| pc.usable[r]).map(|r| READERS[r]).collect();
         let reordered: Vec<&str> = (0..N).filter(|&r| pc.reordered[r]).map(|r| READERS[r]).collect();
-        let located_n = b.loc.iter().filter(|l| l.is_some()).count();
+        let boxed = |n: usize| if b.geo.boxed.is_some() { n.to_string() } else { "-".into() };
         let _ = writeln!(
             summary,
-            "{id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t0\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t0\t0\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             inp.page.kind,
             inp.page.handwriting,
             inp.page.dpi_band(),
@@ -1212,6 +2264,7 @@ fn write_pages(dir: &Path, built: &[Built<'_>]) -> Result<(), String> {
             all[3],
             all[4],
             all[5],
+            all[6],
             d[0],
             d[1],
             d[2],
@@ -1220,7 +2273,8 @@ fn write_pages(dir: &Path, built: &[Built<'_>]) -> Result<(), String> {
             pc.omitted.iter().sum::<usize>(),
             if reordered.is_empty() { "-".to_owned() } else { reordered.join(",") },
             pc.ambiguous.iter().sum::<usize>(),
-            if b.geo.boxed.is_some() { located_n.to_string() } else { "-".into() },
+            boxed(b.loc_stats.precise),
+            boxed(b.loc_stats.approx),
         );
         let _ = writeln!(
             hw_tsv,
@@ -1293,13 +2347,14 @@ mod tests {
         let mut x = ["a 10"; N];
         x[0] = "a 1O";
         let pc = pc_of(x);
-        let sigs = signatures("p", &pc, &vec![None; pc.tokens.len()]);
+        let sigs = signatures("p", &pc, &vec![Location::default(); pc.tokens.len()]);
         let v = token_json(1, &pc.tokens[1], None, &sigs[1]);
         assert_eq!(v["text"], "10");
         assert_eq!(v["class"], "probable");
         assert_eq!(v["cands"][0]["readers"].as_array().unwrap().len(), 8);
         assert_eq!(v["cands"][1]["readers"][0], "vision");
-        assert!(v["box"].is_null());
+        assert!(v["box"].is_null() && v["crop"].is_null());
+        assert_eq!(v["loc"], "unknown");
         assert_eq!(v["sig"].as_str().unwrap().len(), 32);
         assert_eq!(v["sig_n"], 1);
         let c = Counts::of(&pc.tokens);
@@ -1311,15 +2366,16 @@ mod tests {
     fn repeated_tokens_have_distinct_signatures_and_a_shared_count() {
         // The same row twice: the two "x" columns share context, so their
         // signatures differ only by ordinal and both have sig_n 2.
+        let none = |pc: &PageConsensus| vec![Location::default(); pc.tokens.len()];
         let pc = pc_of(["q x q x q"; N]);
-        let sigs = signatures("p", &pc, &vec![None; pc.tokens.len()]);
+        let sigs = signatures("p", &pc, &none(&pc));
         assert_ne!(sigs[1].0, sigs[3].0);
         assert_eq!(sigs.iter().map(|s| s.1).collect::<Vec<_>>(), [1, 1, 1, 1, 1]);
         let pc = pc_of(["a b c d e x f g h i j k l m n x o p q r s t u v w"; N]);
-        let sigs = signatures("p", &pc, &vec![None; pc.tokens.len()]);
+        let sigs = signatures("p", &pc, &none(&pc));
         assert_eq!((sigs[5].1, sigs[15].1), (1, 1));
         let same = pc_of(["k k k k k k k k k k k k"; N]);
-        let sigs = signatures("p", &same, &vec![None; same.tokens.len()]);
+        let sigs = signatures("p", &same, &none(&same));
         assert!(sigs[4..8].iter().all(|s| s.1 == 4));
     }
 
@@ -1420,15 +2476,79 @@ mod tests {
         let two = pages("Something else entirely\nwith other words 99");
         let geo = vec![PageGeo::default(); 4];
         let folds: Vec<usize> = one.iter().map(|i| fold_of(&i.page)).collect();
-        let (rel_a, w_a, res_a) = cross_fitted(&one, &geo, &folds, Some(4));
-        let (rel_b, w_b, res_b) = cross_fitted(&two, &geo, &folds, Some(4));
-        assert_eq!(res_a, res_b);
-        assert_eq!(w_a, w_b);
-        assert_eq!(rel_a.iter().map(|r| r.seen).collect::<Vec<_>>(), rel_b.iter().map(|r| r.seen).collect::<Vec<_>>());
+        let a = cross_fitted(&one, &geo, &folds, Some(4), Rules::default());
+        let b = cross_fitted(&two, &geo, &folds, Some(4), Rules::default());
+        assert_eq!(a.results, b.results);
+        assert_eq!(a.weights, b.weights);
+        let seen = |f: &Fitted| f.rel_pages.iter().map(|r| r.seen).collect::<Vec<_>>();
+        assert_eq!(seen(&a), seen(&b));
         // And it does change the full run.
-        let (_, _, full_a) = cross_fitted(&one, &geo, &folds, None);
-        let (_, _, full_b) = cross_fitted(&two, &geo, &folds, None);
-        assert_ne!(full_a, full_b);
+        let full_a = cross_fitted(&one, &geo, &folds, None, Rules::default());
+        let full_b = cross_fitted(&two, &geo, &folds, None, Rules::default());
+        assert_ne!(full_a.results, full_b.results);
+    }
+
+    #[test]
+    fn rows_evidence_does_not_see_the_held_out_reader() {
+        // Vision reads a two-column table down its columns; only readers 3
+        // (Claude) and 6 (OpenAI) read it across. Without reader 6, one
+        // family is not enough evidence, so Vision stays in block order.
+        let mut texts = ["a1 b1\na2 b2"; N];
+        texts[consensus::VISION] = "a1\na2\nb1\nb2";
+        texts[consensus::PADDLE] = "a1\na2\nb1\nb2";
+        for r in [2, 4, 5, 7, 8] {
+            texts[r] = "a1\na2\nb1\nb2";
+        }
+        let inp = PageInput {
+            page: Page { id: "p".into(), doc_id: "p".into(), ..Page::default() },
+            readings: std::array::from_fn(|r| Some(Reading::parse(texts[r]).unwrap())),
+            raw: Default::default(),
+            upright_used: [false; N],
+            orientation: "upright".into(),
+            turned: false,
+        };
+        let g = |block: usize, x: f64, y: f64| rows::LineGeo { block, bbox: Some([x, y, 50.0, 10.0]) };
+        let mut geo = PageGeo::default();
+        geo.line_geo[consensus::VISION] = Some(vec![g(0, 0.0, 0.0), g(0, 0.0, 20.0), g(1, 300.0, 0.0), g(1, 300.0, 20.0)]);
+        let all = linear_inputs(&inp, &geo, None, true);
+        assert!(all.rebuilt[consensus::VISION]);
+        assert_eq!(all.readings[consensus::VISION].as_ref().unwrap().texts(), ["a1", "b1", "a2", "b2"]);
+        let held = linear_inputs(&inp, &geo, Some(6), true);
+        assert!(!held.rebuilt[consensus::VISION]);
+        assert!(held.readings[6].is_none());
+        // Off, nothing is rebuilt.
+        assert!(!linear_inputs(&inp, &geo, None, false).rebuilt[consensus::VISION]);
+    }
+
+    #[test]
+    fn paddle_is_used_as_stored_when_vision_is_held_out() {
+        // Regression (review probe, geometry): PaddleOCR-VL's line boxes come
+        // from matching its lines to Vision's text, so with Vision held out
+        // its reading and its placement must not depend on Vision at all.
+        let mut texts = ["a1 b1\na2 b2"; N];
+        texts[consensus::PADDLE] = "a1\na2\nb1\nb2";
+        let inp = PageInput {
+            page: Page { id: "p".into(), doc_id: "p".into(), ..Page::default() },
+            readings: std::array::from_fn(|r| Some(Reading::parse(texts[r]).unwrap())),
+            raw: Default::default(),
+            upright_used: [false; N],
+            orientation: "upright".into(),
+            turned: false,
+        };
+        let g = |block: usize, x: f64, y: f64| rows::LineGeo { block, bbox: Some([x, y, 50.0, 10.0]) };
+        let mut geo = PageGeo::default();
+        geo.line_geo[consensus::PADDLE] = Some(vec![g(0, 0.0, 0.0), g(0, 0.0, 20.0), g(1, 300.0, 0.0), g(1, 300.0, 20.0)]);
+        let with = linear_inputs(&inp, &geo, None, true);
+        assert!(with.rebuilt[consensus::PADDLE] && with.boxes[consensus::PADDLE].is_some());
+        let held = linear_inputs(&inp, &geo, Some(consensus::VISION), true);
+        assert!(!held.rebuilt[consensus::PADDLE] && held.boxes[consensus::PADDLE].is_none());
+        assert_eq!(held.readings[consensus::PADDLE], inp.readings[consensus::PADDLE]);
+        // Whatever Vision's geometry held, the held-out result is the same.
+        let mut other = geo.clone();
+        other.line_geo[consensus::PADDLE] = Some(vec![g(0, 0.0, 0.0), g(1, 300.0, 0.0), g(0, 0.0, 20.0), g(1, 300.0, 20.0)]);
+        let a = cross_fitted(std::slice::from_ref(&inp), &[geo], &[0], Some(consensus::VISION), Rules::default());
+        let b = cross_fitted(std::slice::from_ref(&inp), &[other], &[0], Some(consensus::VISION), Rules::default());
+        assert_eq!(a.results[0].text(), b.results[0].text());
     }
 
     #[test]
@@ -1452,53 +2572,7 @@ mod tests {
         assert!(fw[0].of(0, Kind::Digits) > fw[1].of(0, Kind::Digits));
         assert!((fw[0].of(0, Kind::Digits) - Weights::from_reliability(&rel[1]).of(0, Kind::Digits)).abs() < 1e-12);
     }
-
-    #[test]
-    fn locate_maps_tokens_to_vision_words() {
-        use scand::vision::{Line, Point, Word};
-        let rect = |x: f64, y: f64| Rect { x, y, width: 40.0, height: 10.0 };
-        let corners = [Point { x: 0.0, y: 0.0 }; 4];
-        let line = |ws: &[(&str, f64)], y: f64| Line {
-            text: ws.iter().map(|w| w.0).collect::<Vec<_>>().join(" "),
-            candidates: vec![],
-            bounds: Rect { x: 0.0, y, width: 300.0, height: 10.0 },
-            corners,
-            words: ws.iter().map(|(t, x)| Word { text: (*t).into(), bounds: rect(*x, y), corners }).collect(),
-        };
-        let page = scand::vision::Page { width: 400, height: 100, lines: vec![line(&[("Total", 0.0), ("$5", 50.0)], 20.0)] };
-        let pc = pc_of(["Total $5"; N]);
-        let loc = locate(&mut Aligner::new(), &pc, &geometry::boxed(&page));
-        assert_eq!(loc[1].unwrap().0.x, 50.0);
-        assert_eq!(loc[1].unwrap().1.width, 300.0);
-    }
-
-    #[test]
-    fn crops_of_repeated_rows_follow_the_page_not_the_values() {
-        use scand::vision::{Line, Point, Word};
-        // The reference has rows "charge 20" then "charge 10"; Vision's
-        // boxes list them the other way round. The values are located on
-        // their own words, never swapped.
-        let corners = [Point { x: 0.0, y: 0.0 }; 4];
-        let line = |a: &str, b: &str, y: f64| Line {
-            text: format!("{a} {b}"),
-            candidates: vec![],
-            bounds: Rect { x: 0.0, y, width: 300.0, height: 10.0 },
-            corners,
-            words: vec![
-                Word { text: a.into(), bounds: Rect { x: 0.0, y, width: 40.0, height: 10.0 }, corners },
-                Word { text: b.into(), bounds: Rect { x: 100.0, y, width: 40.0, height: 10.0 }, corners },
-            ],
-        };
-        let page =
-            scand::vision::Page { width: 400, height: 100, lines: vec![line("charge", "10", 20.0), line("charge", "20", 60.0)] };
-        let pc = pc_of(["charge 20\ncharge 10"; N]);
-        let loc = locate(&mut Aligner::new(), &pc, &geometry::boxed(&page));
-        let y_of = |text: &str| {
-            let i = pc.tokens.iter().position(|t| t.best_text() == Some(text)).unwrap();
-            loc[i].map(|l| l.0.y)
-        };
-        // Either located on its own word or not located at all.
-        assert!(matches!(y_of("20"), Some(60.0) | None), "{:?}", y_of("20"));
-        assert!(matches!(y_of("10"), Some(20.0) | None), "{:?}", y_of("10"));
-    }
 }
+
+#[cfg(test)]
+mod locate_tests;

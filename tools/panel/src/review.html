@@ -22,9 +22,13 @@
   .crop { position:relative; display:inline-block; border:1px solid var(--line); background:#fff; max-width:100%; overflow:auto; }
   .crop img { display:block; image-rendering:auto; }
   .crop .mark { position:absolute; border:2px solid var(--mark); border-radius:2px; pointer-events:none; }
+  .crop .shade { position:absolute; background:rgba(232,89,12,0.16); border-top:1px dashed var(--mark); border-bottom:1px dashed var(--mark); pointer-events:none; }
   .where { font-size:13px; color:var(--mark); margin:4px 0 8px; }
   .context { font-family: ui-monospace, Menlo, monospace; background:#fff; border:1px solid var(--line); padding:6px 10px; margin:8px 0; white-space:pre-wrap; }
   .context b { background:#ffe8cc; }
+  .context .around { color:var(--muted); }
+  .badge.audit { background:#e7f5ff; }
+  .audit-note { font-size:14px; background:#e7f5ff; border:1px solid #a5d8ff; border-radius:6px; padding:8px 12px; }
   ol.cands { list-style:none; padding:0; margin:8px 0; }
   ol.cands li { display:flex; gap:12px; align-items:baseline; padding:6px 10px; border:1px solid var(--line); border-radius:6px; margin:4px 0; background:#fff; cursor:pointer; }
   ol.cands li.chosen { border-color:var(--accent); box-shadow:0 0 0 2px #cfe2ff; }
@@ -106,12 +110,13 @@ function showIntro() {
   s.replaceChildren();
   const w = D.workload;
   s.append(el("h2", {}, "Workload"));
+  s.append(el("p", {class: "audit-note"}, w.notes[0]));
   s.append(el("p", {}, items.length + " items on " + D.pages + " pages; about " + Math.ceil(items.length * w.seconds_per_item / 60) + " minutes at " + w.seconds_per_item + " s an item. " + ruledCount() + " ruled so far."));
-  const t = el("table", {class: "work"}, el("tr", {}, el("th", {}, "bucket, in review order"), el("th", {}, "exist"), el("th", {}, "shown"), el("th", {}, "pages")));
-  for (const b of w.buckets) t.append(el("tr", {}, el("td", {}, b.label), el("td", {}, String(b.exist)), el("td", {}, String(b.shown)), el("td", {}, String(b.pages))));
+  const t = el("table", {class: "work"}, el("tr", {}, el("th", {}, "bucket, in review order"), el("th", {}, "exist"), el("th", {}, "shown"), el("th", {}, "pages"), el("th", {}, "what the sample can tell")));
+  for (const b of w.buckets) t.append(el("tr", {}, el("td", {}, (b.audit ? "◆ " : "") + b.label), el("td", {}, String(b.exist)), el("td", {}, String(b.shown)), el("td", {}, String(b.pages)), el("td", {}, b.ci)));
   s.append(t);
-  for (const note of w.notes) s.append(el("p", {class: "muted"}, note));
-  s.append(el("p", {class: "help"}, "Keys: 1–9 choose a reading · 0 none of these (type the text, Enter) · u unreadable · s skip · → or j next · ← or k previous · n next unruled · Esc overview. Progress is saved in this browser (Clear progress deletes it); export rulings.json to keep it."));
+  for (const note of w.notes.slice(1)) s.append(el("p", {class: "muted"}, note));
+  s.append(el("p", {class: "help"}, "Disputes: 1–9 choose a reading · 0 none of these (type the text, Enter) · x not there · u unreadable · s skip. Audit (◆): c correct · w wrong (type the right text, Enter) · x not there · u unreadable · s skip. l wrong place shown: the crop does not show this token (counted apart, never as an answer). An outline marks a precise location; a shaded band an approximate one (the token is somewhere in it); a whole page an unknown one. Everywhere: → or j next · ← or k previous · n next unruled · Esc overview. Progress is saved in this browser (Clear progress deletes it); export rulings.json to keep it."));
   const go = el("button", {class: "primary", id: "start"}, ruledCount() ? "Resume (Enter)" : "Start (Enter)");
   go.onclick = () => showItem(cur);
   s.append(go);
@@ -127,33 +132,50 @@ function showItem(i) {
   s.replaceChildren();
   const it = items[cur];
   const r = state.rulings[it.id];
-  s.append(el("div", {}, el("span", {class: "badge " + it.class}, it.class), el("span", {class: "badge " + (it.kind === "digits" ? "digits" : "")}, it.kind), el("span", {class: "muted"}, it.bucket + " · page " + it.page)));
+  s.append(el("div", {}, it.audit ? el("span", {class: "badge audit"}, "audit") : "", el("span", {class: "badge " + it.class}, it.class), el("span", {class: "badge " + (it.win_kind === "digits" ? "digits" : "")}, it.win_kind), el("span", {class: "muted"}, "column " + it.kind + (it.order_uncertain ? " · line order uncertain" : "") + " · " + it.bucket + " · page " + it.page)));
   const img = D.images[it.img];
   if (img) {
     const box = el("div", {class: "crop"});
     box.append(el("img", {src: img.src, width: String(img.w), height: String(img.h), alt: "page crop"}));
-    if (it.mark) box.append(el("div", {class: "mark", style: "left:" + (it.mark[0] - 3) + "px;top:" + (it.mark[1] - 3) + "px;width:" + (it.mark[2] + 6) + "px;height:" + (it.mark[3] + 6) + "px"}));
+    const at = (r, pad) => "left:" + (r[0] - pad) + "px;top:" + (r[1] - pad) + "px;width:" + (r[2] + 2 * pad) + "px;height:" + (r[3] + 2 * pad) + "px";
+    for (const r of it.shade || []) box.append(el("div", {class: "shade", style: at(r, 0)}));
+    if (it.mark) box.append(el("div", {class: "mark", style: at(it.mark, 3)}));
     s.append(box);
   }
   if (it.where) s.append(el("div", {class: "where"}, it.where));
   const ctx = el("div", {class: "context"});
+  if (it.context_prev) ctx.append(el("span", {class: "around"}, it.context_prev), "\n");
   ctx.append(it.context_before || "", el("b", {}, it.context_token || "⟨here⟩"), it.context_after || "");
+  if (it.context_next) ctx.append("\n", el("span", {class: "around"}, it.context_next));
   s.append(ctx);
   const ol = el("ol", {class: "cands"});
-  it.cands.forEach((c, k) => {
-    const fams = {};
-    for (const rd of c.readers) (fams[FAMILY[rd] || rd] = fams[FAMILY[rd] || rd] || []).push(rd);
-    const who = Object.entries(fams).map(([f, rs]) => f + ": " + rs.join(", ")).join(" · ");
-    const li = el("li", {}, el("span", {class: "key"}, String(k + 1)), el("span", {class: "cand"}, c.label), el("span", {class: "who"}, who));
-    if (r && r.action === "choose" && r.choice === c.key) li.classList.add("chosen");
-    li.onclick = () => choose(k);
-    ol.append(li);
-  });
-  ol.append(el("li", {id: "none"}, el("span", {class: "key"}, "0"), el("span", {}, "none of these")));
+  if (it.audit) {
+    s.append(el("p", {}, "The reference says the marked word is ", el("span", {class: "cand"}, it.context_token), ". Is it?"));
+    const ok = el("li", {id: "correct"}, el("span", {class: "key"}, "c"), el("span", {}, "correct"));
+    if (r && r.action === "choose") ok.classList.add("chosen");
+    ok.onclick = () => rule({action: "choose", choice: it.win_key});
+    ol.append(ok);
+    ol.append(el("li", {id: "none"}, el("span", {class: "key"}, "w"), el("span", {}, "wrong: type the right text")));
+  } else {
+    it.cands.forEach((c, k) => {
+      const fams = {};
+      for (const rd of c.readers) (fams[FAMILY[rd] || rd] = fams[FAMILY[rd] || rd] || []).push(rd);
+      const who = Object.entries(fams).map(([f, rs]) => f + ": " + rs.join(", ")).join(" · ");
+      const li = el("li", {}, el("span", {class: "key"}, String(k + 1)), el("span", {class: "cand"}, c.label), el("span", {class: "who"}, who));
+      if (r && r.action === "choose" && r.choice === c.key) li.classList.add("chosen");
+      li.onclick = () => choose(k);
+      ol.append(li);
+    });
+    ol.append(el("li", {id: "none"}, el("span", {class: "key"}, "0"), el("span", {}, "none of these")));
+  }
+  ol.append(el("li", {id: "absent"}, el("span", {class: "key"}, "x"), el("span", {}, "not there")));
   ol.append(el("li", {id: "unr"}, el("span", {class: "key"}, "u"), el("span", {}, "unreadable")));
   ol.append(el("li", {id: "skip"}, el("span", {class: "key"}, "s"), el("span", {}, "skip")));
+  ol.append(el("li", {id: "place"}, el("span", {class: "key"}, "l"), el("span", {}, "wrong place shown")));
   s.append(ol);
+  ol.querySelector("#place").onclick = () => rule({action: "wrong_place"});
   ol.querySelector("#none").onclick = openOther;
+  ol.querySelector("#absent").onclick = () => rule({action: "absent"});
   ol.querySelector("#unr").onclick = () => rule({action: "unreadable"});
   ol.querySelector("#skip").onclick = () => rule({action: "skip"});
   const other = el("div", {class: "other", id: "otherBox"});
@@ -163,7 +185,9 @@ function showItem(i) {
   s.append(other);
   if (r) {
     const k = r.action === "choose" ? it.cands.findIndex(c => c.key === r.choice) : -1;
-    s.append(el("p", {class: "muted"}, "ruled: " + (r.action === "choose" ? "reading " + (k + 1) : r.action + (r.text ? " “" + r.text + "”" : ""))));
+    const said = r.action === "choose" ? (it.audit ? "correct" : "reading " + (k + 1)) : r.action === "other" && it.audit ? "wrong"
+      : r.action === "wrong_place" ? "wrong place shown" : r.action;
+    s.append(el("p", {class: "muted"}, "ruled: " + said + (r.text ? " “" + r.text + "”" : "")));
   }
   save();
 }
@@ -172,7 +196,7 @@ function openOther() {
   document.getElementById("otherBox").classList.add("open");
   document.getElementById("otherText").focus();
 }
-function choose(k) { const it = items[cur]; if (k < it.cands.length) rule({action: "choose", choice: it.cands[k].key}); }
+function choose(k) { const it = items[cur]; if (!it.audit && k < it.cands.length) rule({action: "choose", choice: it.cands[k].key}); }
 function rule(r) {
   state.rulings[items[cur].id] = r;
   save();
@@ -187,12 +211,12 @@ function exportJson() {
   for (const it of items) {
     const r = state.rulings[it.id];
     if (!r) continue;
-    const x = {page: it.page, sig: it.sig, sig_n: it.sig_n, cands: it.cands.map(c => c.key), action: r.action};
+    const x = {page: it.page, sig: it.sig, sig_n: it.sig_n, bucket: it.bucket_key, cands: it.cands.map(c => c.key), action: r.action};
     if (r.action === "choose") x.choice = r.choice;
     if (r.action === "other") x.text = r.text;
     out.push(x);
   }
-  return JSON.stringify({format: D.format, generation: D.generation, review_id: D.review_id, rulings: out}, null, 1);
+  return JSON.stringify({format: D.format, generation: D.generation, review_id: D.review_id, frame: D.frame, rulings: out}, null, 1);
 }
 function doExport() {
   const json = exportJson();
@@ -215,7 +239,7 @@ function importJson(text) {
     if (!it || it.page !== x.page || !sameKeys(keys, x.cands) || (!same && (x.sig_n !== 1 || it.sig_n !== 1))) { stale++; continue; }
     if (x.action === "choose") { if (!keys.includes(x.choice)) { stale++; continue; } state.rulings[it.id] = {action: "choose", choice: x.choice}; }
     else if (x.action === "other" && typeof x.text === "string" && x.text.trim()) state.rulings[it.id] = {action: "other", text: x.text.trim()};
-    else if (x.action === "unreadable" || x.action === "skip") state.rulings[it.id] = {action: x.action};
+    else if (["unreadable", "skip", "absent", "wrong_place"].includes(x.action)) state.rulings[it.id] = {action: x.action};
     else { stale++; continue; }
     n++;
     if (!same) rebound++;
@@ -242,10 +266,14 @@ document.addEventListener("keydown", (e) => {
   }
   if (e.metaKey || e.ctrlKey || e.altKey) return;
   if (!inItem) { if (e.key === "Enter") { showItem(cur); e.preventDefault(); } return; }
-  if (/^[1-9]$/.test(e.key)) { choose(Number(e.key) - 1); e.preventDefault(); }
-  else if (e.key === "0") { openOther(); e.preventDefault(); }
+  const audit = items[cur].audit;
+  if (!audit && /^[1-9]$/.test(e.key)) { choose(Number(e.key) - 1); e.preventDefault(); }
+  else if (e.key === (audit ? "w" : "0")) { openOther(); e.preventDefault(); }
+  else if (audit && e.key === "c") rule({action: "choose", choice: items[cur].win_key});
+  else if (e.key === "x") rule({action: "absent"});
   else if (e.key === "u") rule({action: "unreadable"});
   else if (e.key === "s") rule({action: "skip"});
+  else if (e.key === "l") rule({action: "wrong_place"});
   else if (e.key === "ArrowRight" || e.key === "j") showItem(cur + 1);
   else if (e.key === "ArrowLeft" || e.key === "k") showItem(cur - 1);
   else if (e.key === "n") nextUnruled();
@@ -260,6 +288,13 @@ function selftest() {
   key("0");
   const input = document.getElementById("otherText"); input.value = "Typed text"; key("Enter", input);
   key("s");
+  // The audit: the first unruled audit item correct, the next one not there.
+  showItem(items.findIndex(it => it.audit && !state.rulings[it.id]));
+  key("c");
+  key("x");
+  // The first item still unruled: the crop shows the wrong place.
+  const free = items.findIndex(it => !state.rulings[it.id]);
+  if (free >= 0) { showItem(free); key("l"); }
   const first = exportJson();
   const saved = localStorage.getItem(KEY) !== null;
   const cleared = clearProgress();
