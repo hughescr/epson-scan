@@ -60,14 +60,23 @@ pub(super) enum Payload<'a> {
     Page(&'a [u8]),
     /// A block crop, shared by every reader that reads that block.
     Crop(Arc<Crop>),
+    /// A whole page as shown upright, encoded once Vision has answered, for
+    /// a page whose file is not shown as stored or that was turned
+    /// ([`crate::orient`]); shared by every page reader of that page.
+    Shown(Arc<Crop>),
 }
 
 impl Payload<'_> {
     pub(super) fn bytes(&self) -> &[u8] {
         match self {
             Self::Page(bytes) => bytes,
-            Self::Crop(crop) => &crop.bytes,
+            Self::Crop(crop) | Self::Shown(crop) => &crop.bytes,
         }
+    }
+
+    /// Whether this is a page as shown upright ([`Payload::Shown`]).
+    pub(super) fn is_shown(&self) -> bool {
+        matches!(self, Self::Shown(_))
     }
 }
 
@@ -187,6 +196,10 @@ pub(super) struct Done {
     pub page: usize,
     pub reader: usize,
     pub outcome: ReadOutcome,
+    /// Whether the call read the page as shown upright ([`Payload::Shown`]):
+    /// a page that was turned after its readers got the file as scanned
+    /// keeps only these readings of the whole page.
+    pub shown: bool,
 }
 
 struct State<'a> {
@@ -263,6 +276,7 @@ impl<'a> Queue<'a> {
                 page: job.page,
                 reader: job.reader,
                 outcome,
+                shown: job.image.is_shown(),
             });
         }
         done

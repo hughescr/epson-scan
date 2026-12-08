@@ -6,6 +6,15 @@
 //! text (rendering mode 3) so that search and selection in a viewer land on the
 //! printed words.
 //!
+//! A JPEG whose EXIF orientation tag is not 1 ([`crate::orient`]) is shown as
+//! the tag says, as Vision and the crop decoder show it: the page has the
+//! shown image's size (width and height exchanged for tags 5 to 8), and the
+//! stored image is drawn through the matrix that turns and mirrors it into
+//! place ([`crate::orient::Orientation::pdf_matrix`]). The text layer is in
+//! the shown image's pixels, so it lies on the shown page. A page that the
+//! pipeline turned upright carries its turn in that tag, so its PDF page is
+//! upright.
+//!
 //! # Lines
 //!
 //! The text layer is built from [`Line`]s, not loose words. A viewer rebuilds
@@ -56,6 +65,8 @@ use pdf_writer::{Chunk, Name, Rect, Ref, Str};
 
 use jpeg::{JpegError, Process};
 use text::Codec;
+
+use crate::orient::{self, Orientation};
 
 /// One recognised word.
 #[derive(Debug, Clone, PartialEq)]
@@ -158,11 +169,13 @@ impl Line {
     }
 }
 
-/// One page to add: the scanner's JPEG exactly as received, its resolution,
-/// and the lines of text found on it.
+/// One page to add: the scanner's JPEG exactly as received (or the copy whose
+/// orientation tag turns it upright), its resolution, and the lines of text
+/// found on it, in the pixels of the image as its tag shows it.
 #[derive(Debug, Clone, Copy)]
 pub struct Page<'a> {
-    /// The JPEG file bytes (embedded as-is).
+    /// The JPEG file bytes (embedded as-is; its EXIF orientation tag is
+    /// applied by the drawing matrix).
     pub jpeg: &'a [u8],
     /// Scan resolution in dots per inch.
     pub dpi: f64,
@@ -376,8 +389,13 @@ impl<W: Write> PdfWriter<W> {
         let (page_ref, content_ref, image_ref) =
             (Ref::new(page_id), Ref::new(page_id + 1), Ref::new(last_id));
 
-        let (width_pt, height_pt) = layout::page_size(info.width, info.height, page.dpi);
-        let counts = self.build_content(page, width_pt, height_pt);
+        let orientation = orient::exif::read(page.jpeg)
+            .and_then(|tag| Orientation::from_tag(u32::from(tag)))
+            .unwrap_or_default();
+        let (shown_width, shown_height) = orientation.shown_size(info.width, info.height);
+        let (width_pt, height_pt) = layout::page_size(shown_width, shown_height, page.dpi);
+        let counts =
+            self.build_content(page, height_pt, orientation.pdf_matrix(width_pt, height_pt));
 
         // Page object.
         let mut chunk = Chunk::new();
@@ -415,14 +433,19 @@ impl<W: Write> PdfWriter<W> {
 
     /// Fill `self.content` with the page's content stream: the image, then
     /// one text object of invisible text per line.
-    fn build_content(&mut self, page: &Page<'_>, width_pt: f64, height_pt: f64) -> Counts {
+    /// `image` is the matrix that draws the image (the unit square) on the
+    /// page, which is `height_pt` high.
+    fn build_content(&mut self, page: &Page<'_>, height_pt: f64, image: [f64; 6]) -> Counts {
         let buf = &mut self.content;
         buf.clear();
         buf.extend_from_slice(b"q\n");
-        push_num(buf, width_pt);
-        buf.extend_from_slice(b" 0 0 ");
-        push_num(buf, height_pt);
-        buf.extend_from_slice(b" 0 0 cm\n/Im0 Do\nQ\n");
+        for (n, value) in image.into_iter().enumerate() {
+            if n > 0 {
+                buf.push(b' ');
+            }
+            push_num(buf, value);
+        }
+        buf.extend_from_slice(b" cm\n/Im0 Do\nQ\n");
         let mut counts = Counts::default();
         for line in page.lines {
             let frame = layout::LineFrame::new(line.baseline, line.height, page.dpi, height_pt);

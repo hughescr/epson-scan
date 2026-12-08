@@ -12,8 +12,9 @@
 //!   plus trap twins described by [`trap`]).
 //! - [`stage`], [`params`]: stage kinds, severities, parameter ranges, drawn specs.
 //! - [`apply`]: runs a spec on an image; [`stages`] holds the stage bodies.
-//! - [`plan`]: the set design (single-defect and realistic-mix variants).
-//! - [`everyday`]: the committed selection of about 300 variants for routine checks.
+//! - [`plan`]: the set design (single-defect and realistic-mix variants, plus the orientation family).
+//! - [`orient`], [`stages::orient`]: turned pages, one block turned in place, EXIF Orientation tags.
+//! - [`everyday`]: the committed selection of about 330 variants for routine checks.
 //! - [`set`]: renders a planned set to disk and replays a manifest.
 //! - [`jpeg`], [`output`]: file encoding. [`score`]: the reading scorer.
 //! - [`check`]: sanity checks of the clean pages.
@@ -30,6 +31,7 @@ pub mod draw;
 pub mod everyday;
 pub mod image;
 pub mod jpeg;
+pub mod orient;
 pub mod output;
 pub mod page;
 pub mod params;

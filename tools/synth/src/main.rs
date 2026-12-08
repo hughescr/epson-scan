@@ -12,7 +12,7 @@ use synth::everyday::{self, Design, Pick};
 use synth::page::PageFamily;
 use synth::plan::{Family, Filter, VariantType};
 use synth::score::{Score, TrapCounts, classify_trap, score, strip_inserted, variant_truth};
-use synth::set::{GenOptions, generate, replay};
+use synth::set::{GenOptions, block_pages, generate, replay};
 use synth::stage::{Kind, Severity};
 use synth::trap::Trap;
 use synth::{check, page, params};
@@ -26,9 +26,9 @@ USAGE
   synth docs     [--json]                            list the realistic documents, their pages and trap twins
   synth generate [--set full|everyday] [--clean DIR] [--out DIR] [--seed N] [--jobs N]
                  [--family stress|realistic|all] [--pages a,b] [--stages a,b] [--severities mild,typical,harsh]
-                 [--families clean,single,mix] [--everyday DIR]
+                 [--families clean,single,mix,orientation] [--everyday DIR]
                                                      --set everyday renders the committed everyday subset
-                                                     (about 300 images; same ids, seeds and pixels as in the full set)
+                                                     (about 330 images; same ids, seeds and pixels as in the full set)
   synth plan     [--set everyday|full] [--clean DIR] [--everyday DIR]
                                                      list the variants of a set with the reason each is there
   synth everyday [--update] [--everyday DIR]         summarise the everyday table and check it against the pages and
@@ -98,7 +98,7 @@ impl Args {
 }
 
 fn family_from(s: &str) -> Option<Family> {
-    [Family::Clean, Family::Single, Family::Mix].into_iter().find(|f| f.name() == s)
+    Family::ALL.into_iter().find(|f| f.name() == s)
 }
 
 fn parse_family(a: &mut Args) -> Result<PageFamily, String> {
@@ -223,9 +223,14 @@ fn plan_cmd(set: SetName, clean: &std::path::Path, dir: &std::path::Path) -> Res
             }
         }
         SetName::Full => {
-            for page in page::list_ids(clean)? {
+            // Mixed variants exist only on pages that have a block to turn: that needs the page images.
+            let ids = page::list_ids(clean)?;
+            let blocks = block_pages(&page::load_all(clean)?, &ids, 6)?;
+            for page in &ids {
                 for t in std::iter::once(VariantType::Clean).chain(VariantType::non_clean()) {
-                    println!("{page}\t{page}__{}\t{}\t{}\tfull set", t.key(), t.key(), page_family(&page));
+                    if t.exists_for(page, &|p| blocks.contains(p)) {
+                        println!("{page}\t{page}__{}\t{}\t{}\tfull set", t.key(), t.key(), page_family(page));
+                    }
                 }
             }
         }
@@ -233,8 +238,25 @@ fn plan_cmd(set: SetName, clean: &std::path::Path, dir: &std::path::Path) -> Res
     Ok(())
 }
 
-fn everyday_cmd(update: bool, dir: &std::path::Path) -> Result<(), String> {
+/// `synth everyday [--clean DIR]`: with the clean pages at hand, the `block` tags are checked against the pages.
+fn everyday_cmd(update: bool, dir: &std::path::Path, clean: Option<&std::path::Path>) -> Result<(), String> {
     let (design, prev) = Design::load(dir)?;
+    let blocks = match clean {
+        Some(c) => {
+            let all = page::load_all(c)?;
+            let ids: Vec<String> = design.pages.iter().map(|p| p.id.clone()).filter(|id| all.contains_key(id)).collect();
+            let fit = block_pages(&all, &ids, 6)?;
+            Some(ids.into_iter().map(|id| (id.clone(), fit.contains(&id))).collect::<BTreeMap<String, bool>>())
+        }
+        None => None,
+    };
+    let bad = design.tag_problems(blocks.as_ref());
+    if !bad.is_empty() {
+        for b in &bad {
+            eprintln!("{b}");
+        }
+        return Err(format!("{} page tags disagree with the pages; fix pages.tsv", bad.len()));
+    }
     let picks = if update {
         let next = everyday::assign::update(&design, &prev)?;
         let kept = next.iter().filter(|p| prev.contains(p)).count();
@@ -328,7 +350,7 @@ fn run() -> Result<(), String> {
                 return Ok(());
             }
             println!("stage (group): parameter  mild | typical | harsh");
-            for &k in Kind::ALL {
+            for &k in Kind::EVERY {
                 println!("{} ({})", k.name(), k.group().name());
                 for &(n, _, r) in &params::table(k) {
                     let f = |x: (f64, f64)| if x.0 == x.1 { format!("{}", x.0) } else { format!("{}..{}", x.0, x.1) };
@@ -377,7 +399,7 @@ fn run() -> Result<(), String> {
         "everyday" => {
             let update = a.flag("--update");
             a.done()?;
-            everyday_cmd(update, &everyday_dir)
+            everyday_cmd(update, &everyday_dir, clean_arg.as_deref())
         }
         "score" => {
             let set = PathBuf::from(a.value("--set")?.ok_or("--set DIR is required")?);

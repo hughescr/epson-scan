@@ -151,7 +151,25 @@ pub fn table(kind: Kind) -> Vec<Row> {
         Kind::ResampleDpi => vec![("dpi", Int, [r(200.0, 200.0), r(150.0, 150.0), r(100.0, 100.0)])],
         Kind::ColourMode => vec![("threshold", Int, [r(0.0, 0.0), r(165.0, 165.0), r(105.0, 105.0)])],
         Kind::JpegQuality => vec![("quality", Int, [r(85.0, 85.0), r(60.0, 60.0), r(30.0, 30.0)])],
+        // orientation: no severity, nothing drawn (see `plan_orient_stage`)
+        Kind::RotateBlock | Kind::Turn90 | Kind::Turn180 | Kind::Turn270 | Kind::ExifOrientation => Vec::new(),
     }
+}
+
+/// An orientation stage: no severity and no drawn range. `turn_cw` is the clockwise turn of a `rotate_block`
+/// (90 or 270), `tag` the EXIF value of an `exif_orientation` (1..=8).
+pub fn plan_orient_stage(kind: Kind, seed: u64, param: Option<u16>) -> StageSpec {
+    let mut params = Map::new();
+    match kind {
+        Kind::RotateBlock => {
+            params.insert("turn_cw".into(), json!(param.expect("rotate_block needs turn_cw")));
+        }
+        Kind::ExifOrientation => {
+            params.insert("tag".into(), json!(param.expect("exif_orientation needs tag")));
+        }
+        _ => {}
+    }
+    StageSpec { kind, severity: Severity::Typical, seed, params }
 }
 
 /// Draw a spec: every table row from its range for `severity`, plus the non-numeric choices.
@@ -204,6 +222,11 @@ pub fn extra_notes(kind: Kind) -> &'static str {
         Kind::Stains => "over_text=true only at harsh (first stain lands on text; lines recorded damaged)",
         Kind::Staples => "type: holes (mild) | staple (typical) | staple_rust (harsh)",
         Kind::ColourMode => "mode: gray (mild) | bw (typical, harsh), threshold on luma",
+        Kind::RotateBlock => "orientation stage, no severity: turn_cw 90 | 270 turns one block of lines in place",
+        Kind::Turn90 | Kind::Turn180 | Kind::Turn270 => "orientation stage, no severity: the whole page turned clockwise",
+        Kind::ExifOrientation => {
+            "orientation stage, no severity: tag 1..8, stored pixels = upright page under the inverse of the tag"
+        }
         _ => "",
     }
 }
@@ -211,7 +234,7 @@ pub fn extra_notes(kind: Kind) -> &'static str {
 /// JSON of the table, for `synth stages --json`.
 pub fn table_json() -> Value {
     let mut o = Map::new();
-    for &k in Kind::ALL {
+    for &k in Kind::EVERY {
         let rows: Vec<Value> = table(k)
             .iter()
             .map(|&(n, f, rg)| {

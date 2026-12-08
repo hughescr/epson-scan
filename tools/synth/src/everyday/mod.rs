@@ -1,18 +1,24 @@
-//! The "everyday" subset: a named, deterministic selection of about 300 variants of the full set, for
-//! routine accuracy checks. The full set (every page x 118 variants) stays as the infrequent checkpoint.
+//! The "everyday" subset: a named, deterministic selection of about 330 variants of the full set, for
+//! routine accuracy checks. The full set (every page x 118 defect variants, plus the orientation family)
+//! stays as the infrequent checkpoint.
 //!
 //! The subset is a *selection*, not a new generation: a variant is identified by `(page, variant type)`
 //! and has the same id, seed and pixels as in the full set ([`crate::plan::plan_variant`]).
 //!
-//! Shape (with no emphasis file): every page appears clean once; every one of the 117 non-clean variant
-//! types appears [`COPIES`] times, on pages of different documents; every page gets at least
-//! [`MIN_PER_PAGE`] degraded variants and the per-page counts differ by at most one.
+//! Shape (with no emphasis file): every page appears clean once; every one of the 130 non-clean variant
+//! types (117 defect types, 3 turns, 2 mixed-orientation types, 8 EXIF types) appears [`COPIES`] times, on
+//! pages of different documents; every page gets at least [`MIN_PER_PAGE`] degraded variants and the
+//! per-page counts differ by at most one. The pinned types (the EXIF ones, see [`Rule::pinned`]) fit only
+//! the pages in [`EXIF_PAGES`]: they are spread evenly over those pages and are left out of the per-page
+//! balance.
 //!
 //! Which page carries which type is stored in a committed table (`everyday/table.tsv`) that is the
 //! source of truth. [`assign::update`] builds the table from nothing and extends it when pages or
 //! emphasis change, moving as few entries as the rules allow. The data the rules read lives beside the
-//! table: `pages.tsv` (page, document, suitability tags), `stages.tsv` (per stage or mix: which page
-//! tags it needs, wants or avoids) and `emphasis.txt` (stages to run harsh-only).
+//! table: `pages.tsv` (page, document, suitability tags: `small_print`, `listing`, `receipt`, `block`
+//! for a page with room to turn a block of lines in place, `exif` for the EXIF pages), `stages.tsv` (per
+//! stage, mix or orientation type: which page tags it needs, wants or avoids, and whether it is pinned)
+//! and `emphasis.txt` (stages to run harsh-only).
 
 pub mod assign;
 
@@ -21,6 +27,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::docs;
+use crate::orient::EXIF_PAGES;
 use crate::plan::VariantType;
 use crate::stage::{Kind, Severity};
 
@@ -76,6 +83,9 @@ pub struct Rule {
     pub wants: Vec<String>,
     /// No copy goes on a page with any of these tags.
     pub avoids: Vec<String>,
+    /// The type can only go on a few pages (its `needs` tag is rare), so its entries do not count toward the
+    /// per-page balance: those pages carry them in addition to their share of the others.
+    pub pinned: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -113,19 +123,26 @@ pub fn parse_pages(text: &str) -> Result<Vec<PageInfo>, String> {
     Ok(out)
 }
 
-/// `stages.tsv`: `key<TAB>needs<TAB>wants<TAB>avoids`; the key is a stage name (all three severities) or
-/// `mix:<recipe>` (`mix:random` for both random mixes).
+/// `stages.tsv`: `key<TAB>needs<TAB>wants<TAB>avoids[<TAB>pinned]`; the key is a stage name (all three
+/// severities), `mix:<recipe>` (`mix:random` for both random mixes) or the key of one orientation variant type
+/// (`turn90`, `mixed270`, `exif5`). The optional fifth column is `pinned` (see [`Rule::pinned`]).
 pub fn parse_rules(text: &str) -> Result<BTreeMap<VariantType, Rule>, String> {
     let mut out = BTreeMap::new();
     for (n, f) in rows(text) {
-        if f.len() != 4 {
-            return Err(format!("stages.tsv:{n}: expected `key<TAB>needs<TAB>wants<TAB>avoids`"));
+        if f.len() != 4 && !(f.len() == 5 && f[4] == "pinned") {
+            return Err(format!("stages.tsv:{n}: expected `key<TAB>needs<TAB>wants<TAB>avoids[<TAB>pinned]`"));
         }
-        let rule = Rule { needs: tag_list(f[1]), wants: tag_list(f[2]), avoids: tag_list(f[3]) };
+        let rule = Rule { needs: tag_list(f[1]), wants: tag_list(f[2]), avoids: tag_list(f[3]), pinned: f.len() == 5 };
         let types: Vec<VariantType> = if let Some(name) = f[0].strip_prefix("mix:") {
             VariantType::non_clean().into_iter().filter(|t| matches!(t, VariantType::Mix(_)) && t.label() == name).collect()
+        } else if let Some(t @ VariantType::Orient(_)) = VariantType::from_key(f[0]) {
+            vec![t]
         } else {
-            let k = Kind::from_name(f[0]).ok_or_else(|| format!("stages.tsv:{n}: unknown stage or mix key `{}`", f[0]))?;
+            let k = Kind::ALL
+                .iter()
+                .copied()
+                .find(|k| k.name() == f[0])
+                .ok_or_else(|| format!("stages.tsv:{n}: unknown stage, mix or orientation key `{}`", f[0]))?;
             Severity::ALL.iter().map(|&s| VariantType::Single(k, s)).collect()
         };
         if types.is_empty() {
@@ -144,7 +161,11 @@ pub fn parse_rules(text: &str) -> Result<BTreeMap<VariantType, Rule>, String> {
 pub fn parse_emphasis(text: &str) -> Result<BTreeSet<Kind>, String> {
     let mut out = BTreeSet::new();
     for (n, f) in rows(text) {
-        let k = Kind::from_name(f[0]).ok_or_else(|| format!("emphasis:{n}: unknown stage `{}`", f[0]))?;
+        let k = Kind::ALL
+            .iter()
+            .copied()
+            .find(|k| k.name() == f[0])
+            .ok_or_else(|| format!("emphasis:{n}: unknown stage `{}` (orientation stages have no severity)", f[0]))?;
         out.insert(k);
     }
     Ok(out)
@@ -189,8 +210,11 @@ pub fn format_table(seed: u64, picks: &[Pick]) -> String {
 pub struct Summary {
     pub images: usize,
     pub pages: usize,
+    /// Entries per page, not counting the pinned ones.
     pub degraded_min: usize,
     pub degraded_max: usize,
+    /// Entries of pinned types (they sit on top of the per-page counts).
+    pub pinned: usize,
     pub stress_images: usize,
     pub realistic_images: usize,
     pub twin_pages: usize,
@@ -207,7 +231,10 @@ impl Summary {
                 "{} images on {} pages ({} stress, {} realistic)",
                 self.images, self.pages, self.stress_images, self.realistic_images
             ),
-            format!("degraded variants per page: min {}, max {}", self.degraded_min, self.degraded_max),
+            format!(
+                "degraded variants per page: min {}, max {} (not counting {} pinned entries)",
+                self.degraded_min, self.degraded_max, self.pinned
+            ),
             format!("{} variants on the {} trap-twin pages", self.twin_variants, self.twin_pages),
             format!("{} of {} variant types have a stress and a realistic page", self.cross_family_types, self.types),
         ]
@@ -254,6 +281,11 @@ impl Design {
         VariantType::non_clean().into_iter().filter(|&t| self.demand(t) > 0).collect()
     }
 
+    /// Whether the type's entries stay out of the per-page balance (see [`Rule::pinned`]).
+    pub fn pinned(&self, t: VariantType) -> bool {
+        self.rules.get(&t).is_some_and(|r| r.pinned)
+    }
+
     /// Whether a page is a suitable place for the type, ignoring what else the type already has.
     pub fn suits(&self, page: &PageInfo, t: VariantType) -> bool {
         self.rules.get(&t).is_none_or(|r| (r.needs.is_empty() || page.has_any(&r.needs)) && !page.has_any(&r.avoids))
@@ -291,7 +323,9 @@ impl Design {
                 v.push(format!("{} on {}: page tags {:?} do not suit it", p.ty.key(), p.page, page.tags));
             }
             by_type.entry(p.ty).or_default().push(page);
-            *load.entry(page.id.as_str()).or_default() += 1;
+            if !self.pinned(p.ty) {
+                *load.entry(page.id.as_str()).or_default() += 1;
+            }
         }
         for t in self.types() {
             let on = by_type.get(&t).map_or(&[][..], Vec::as_slice);
@@ -323,6 +357,36 @@ impl Design {
         v
     }
 
+    /// Where the page tags `exif` and `block` disagree with the code that decides which pages have EXIF and mixed
+    /// variants: `exif` must be on exactly [`EXIF_PAGES`], `block` on exactly the pages that
+    /// [`crate::orient::has_block`] accepts. `blocks` maps the pages whose images are at hand to that answer (a
+    /// page missing from it, or `None`, is not checked for `block`).
+    pub fn tag_problems(&self, blocks: Option<&BTreeMap<String, bool>>) -> Vec<String> {
+        let mut v = Vec::new();
+        for p in &self.pages {
+            let has_exif = p.tags.contains("exif");
+            if has_exif != EXIF_PAGES.contains(&p.id.as_str()) {
+                v.push(format!(
+                    "{}: tag `exif` {} but EXIF_PAGES says otherwise",
+                    p.id,
+                    if has_exif { "set" } else { "missing" }
+                ));
+            }
+            if let Some(&fits) = blocks.and_then(|b| b.get(&p.id))
+                && p.tags.contains("block") != fits
+            {
+                let state = if fits { "has a block that fits but lacks" } else { "has no block that fits but carries" };
+                v.push(format!("{}: {state} the tag `block`", p.id));
+            }
+        }
+        for id in EXIF_PAGES {
+            if self.page(id).is_none() {
+                v.push(format!("{id}: an EXIF page that is not in pages.tsv"));
+            }
+        }
+        v
+    }
+
     /// Everything the subset generates: the picks plus one clean variant per page, in the order of the full set.
     pub fn selection(&self, picks: &[Pick]) -> Vec<Pick> {
         let mut out: Vec<Pick> =
@@ -334,9 +398,13 @@ impl Design {
     pub fn summary(&self, picks: &[Pick]) -> Summary {
         let mut load: BTreeMap<&str, usize> = self.pages.iter().map(|p| (p.id.as_str(), 0)).collect();
         let mut families: BTreeMap<VariantType, BTreeSet<bool>> = BTreeMap::new();
-        let (mut twin_variants, mut stress) = (0, 0);
+        let (mut twin_variants, mut stress, mut pinned) = (0, 0, 0);
         for p in picks {
-            *load.entry(p.page.as_str()).or_default() += 1;
+            if self.pinned(p.ty) {
+                pinned += 1;
+            } else {
+                *load.entry(p.page.as_str()).or_default() += 1;
+            }
             let page = self.page(&p.page);
             families.entry(p.ty).or_default().insert(page.is_some_and(PageInfo::realistic));
             twin_variants += usize::from(page.is_some_and(|x| x.twin_of().is_some()));
@@ -348,6 +416,7 @@ impl Design {
             pages: self.pages.len(),
             degraded_min: load.values().min().copied().unwrap_or(0),
             degraded_max: load.values().max().copied().unwrap_or(0),
+            pinned,
             stress_images: stress + stress_pages,
             realistic_images: picks.len() - stress + self.pages.len() - stress_pages,
             twin_pages: self.pages.iter().filter(|p| p.twin_of().is_some()).count(),

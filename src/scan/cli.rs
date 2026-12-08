@@ -8,13 +8,14 @@
 //!            [--reader SPEC]... [--workers N] [--reader-timeout SECS]
 //!            [--allow-remote-readers] [--show-text] [--strict]
 //!            [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]
+//!            [--orientation auto|off|0|90|180|270]
 //!            [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]
 //!            [--paddle-min-pixels N] [--paddle-strip-lines N]
 //!            [--ovis-glyph-px N] [--ovis-compact]
 //!            [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS]
 //! ```
 //!
-//! The reader, engine, tiebreak and privacy options are those of `scand process`
+//! The reader, engine, tiebreak, orientation and privacy options are those of `scand process`
 //! (see [`crate::pipeline::cli`]). `--name-model` (off by default) asks a
 //! model for the document's title; see [`crate::namegen`] for what it sends.
 //! The order of events, and why:
@@ -58,6 +59,7 @@ use crate::blank::{MAX_DARK_FRACTION, MAX_THRESHOLD};
 use crate::esci2::session::{ScanLimits, sleep_idle};
 use crate::esci2::transcript::Recording;
 use crate::namegen::{self, NameContext, NameModel};
+use crate::orient;
 use crate::pipeline::DEFAULT_WORKERS;
 use crate::pipeline::cli::{
     Recognize, next_value, parse_ovis_glyph_px, parse_ovis_max_pixels, parse_paddle_max_dpi,
@@ -104,6 +106,7 @@ const USAGE: &str = "usage: scand scan <host> [--port 1865] [--dpi 300] [--out-d
 [--blank-threshold X] [--blank-check ocr|pixels]\n  \
 [--reader SPEC]... [--workers N] [--reader-timeout SECS] [--allow-remote-readers]\n  \
 [--show-text] [--strict] [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]\n  \
+[--orientation auto|off|0|90|180|270]\n  \
 [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]\n  \
 [--paddle-min-pixels N] [--paddle-strip-lines N] [--ovis-glyph-px N] [--ovis-compact]\n  \
 [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS]";
@@ -134,6 +137,8 @@ pub struct Args {
     pub strict: bool,
     pub tiebreaks: Vec<Box<dyn Reader>>,
     pub tiebreak_context: Context,
+    /// What to do about each page's orientation (`--orientation`).
+    pub orientation: orient::Setting,
     /// The model that writes the title: `--name-model`, unless
     /// `--name-context none`.
     pub name_model: Option<NameModel>,
@@ -161,6 +166,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
     let mut specs: Vec<String> = Vec::new();
     let mut tiebreak_specs: Vec<String> = Vec::new();
     let mut tiebreak_context = None;
+    let mut orientation = None;
     let mut name_spec: Option<String> = None;
     let mut name_context = None;
     let mut name_timeout = None;
@@ -218,6 +224,11 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
                     .parse::<Context>()
                     .map_err(|e| format!("--tiebreak-context: {e}"))?;
                 once(&mut tiebreak_context, text, context)?;
+            }
+            "--orientation" => {
+                let setting = orient::Setting::parse(&value(text)?)
+                    .map_err(|e| format!("--orientation: {e}"))?;
+                once(&mut orientation, text, setting)?;
             }
             "--name-model" => once(&mut name_spec, text, value(text)?)?,
             "--name-context" => {
@@ -333,6 +344,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
         strict,
         tiebreaks: parse_tiebreaks(&tiebreak_specs, &options)?,
         tiebreak_context: tiebreak_context.unwrap_or_default(),
+        orientation: orientation.unwrap_or_default(),
         name_model,
         name_context,
         name_timeout,
@@ -471,6 +483,7 @@ fn job_settings<'a>(parsed: &'a Args, out_dir: &'a Path) -> Settings<'a> {
         readers: &parsed.readers,
         tiebreaks: &parsed.tiebreaks,
         tiebreak_context: parsed.tiebreak_context,
+        orientation: parsed.orientation,
         strict: parsed.strict,
         show_text: parsed.show_text,
         name_model: parsed.name_model.as_ref(),

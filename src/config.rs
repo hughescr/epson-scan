@@ -13,6 +13,7 @@
 //! | `readers` | `--reader` specs | none |
 //! | `tiebreaks` | `--tiebreak` specs | none |
 //! | `tiebreak_context` | `document`, `paragraph` or `none` | `document` |
+//! | `orientation` | `--orientation`: `auto`, `off`, or a forced turn `0`, `90`, `180`, `270` (see [`crate::orient`]) | `auto` |
 //! | `out_dir` | where PDFs go | `~/Desktop` |
 //! | `spool_dir` | job spools | `~/Library/Application Support/scand/spool` |
 //! | `dpi` | 200, 300 or 600 | 300 |
@@ -65,6 +66,7 @@ use crate::daemon::jobs::JobSettings;
 use crate::discover::{DEFAULT_ESCI2_PORT, DEFAULT_ESCL_PORT};
 use crate::escl::pin::{Fingerprint, parse_fingerprint, to_hex};
 use crate::namegen::{self, NameContext, NameModel};
+use crate::orient;
 use crate::pipeline::DEFAULT_WORKERS;
 use crate::pipeline::cli::{MAX_WORKERS, parse_tiebreaks};
 use crate::publish::{check_private_dir, current_uid, read_regular_nofollow};
@@ -161,6 +163,7 @@ pub struct Raw {
     pub readers: Option<Vec<String>>,
     pub tiebreaks: Option<Vec<String>>,
     pub tiebreak_context: Option<String>,
+    pub orientation: Option<String>,
     pub out_dir: Option<PathBuf>,
     pub spool_dir: Option<PathBuf>,
     pub dpi: Option<u32>,
@@ -199,10 +202,11 @@ pub struct Raw {
 }
 
 /// Every key the file knows, in the order the printed form lists them.
-const KNOWN_KEYS: [&str; 38] = [
+const KNOWN_KEYS: [&str; 39] = [
     "readers",
     "tiebreaks",
     "tiebreak_context",
+    "orientation",
     "out_dir",
     "spool_dir",
     "dpi",
@@ -305,6 +309,7 @@ impl Raw {
                 "readers" => raw.readers = Some(as_strings(key, v)?),
                 "tiebreaks" => raw.tiebreaks = Some(as_strings(key, v)?),
                 "tiebreak_context" => raw.tiebreak_context = Some(as_string(key, v)?),
+                "orientation" => raw.orientation = Some(as_string(key, v)?),
                 "out_dir" => raw.out_dir = Some(PathBuf::from(as_string(key, v)?)),
                 "spool_dir" => raw.spool_dir = Some(PathBuf::from(as_string(key, v)?)),
                 "dpi" => {
@@ -365,6 +370,7 @@ impl Raw {
             readers: over.readers.or(self.readers),
             tiebreaks: over.tiebreaks.or(self.tiebreaks),
             tiebreak_context: over.tiebreak_context.or(self.tiebreak_context),
+            orientation: over.orientation.or(self.orientation),
             out_dir: over.out_dir.or(self.out_dir),
             spool_dir: over.spool_dir.or(self.spool_dir),
             dpi: over.dpi.or(self.dpi),
@@ -504,6 +510,7 @@ pub fn parse_flags(args: &[OsString]) -> Result<DaemonArgs, ConfigError> {
             "--reader" => readers.push(value()?),
             "--tiebreak" => tiebreaks.push(value()?),
             "--tiebreak-context" => once(&mut f.tiebreak_context, option, value()?)?,
+            "--orientation" => once(&mut f.orientation, option, value()?)?,
             "--workers" => {
                 let n = usize::try_from(whole(&value()?)?)
                     .ok()
@@ -569,6 +576,7 @@ pub struct Config {
     pub readers: Vec<String>,
     pub tiebreaks: Vec<String>,
     pub tiebreak_context: Context,
+    pub orientation: orient::Setting,
     pub out_dir: PathBuf,
     pub spool_dir: PathBuf,
     pub dpi: u32,
@@ -727,6 +735,10 @@ impl Config {
                 .parse()
                 .map_err(|e: String| bad("tiebreak_context", e))?,
         };
+        let orientation = match raw.orientation.as_deref() {
+            None => orient::Setting::default(),
+            Some(text) => orient::Setting::parse(text).map_err(|e| bad("orientation", e))?,
+        };
         let scanner_address = match raw.scanner_address {
             None => None,
             Some(text) => {
@@ -865,6 +877,7 @@ impl Config {
             readers: raw.readers.unwrap_or_default(),
             tiebreaks: raw.tiebreaks.unwrap_or_default(),
             tiebreak_context,
+            orientation,
             out_dir,
             spool_dir,
             dpi,
@@ -964,6 +977,7 @@ impl Config {
             "readers": self.readers,
             "tiebreaks": self.tiebreaks,
             "tiebreak_context": self.tiebreak_context.to_string(),
+            "orientation": self.orientation.to_string(),
             "out_dir": path(&self.out_dir),
             "spool_dir": path(&self.spool_dir),
             "dpi": self.dpi,
@@ -1041,6 +1055,7 @@ impl Config {
             readers,
             tiebreaks,
             tiebreak_context: self.tiebreak_context,
+            orientation: self.orientation,
             name_model,
             limits: self.limits,
         })

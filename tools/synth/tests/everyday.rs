@@ -25,9 +25,10 @@ fn changed(prev: &[Pick], next: &[Pick]) -> usize {
     prev.iter().filter(|p| !next.contains(p)).count()
 }
 
+/// Entries per page that count toward the balance (pinned types, the EXIF ones, sit on top).
 fn loads(d: &Design, picks: &[Pick]) -> BTreeMap<String, usize> {
     let mut m: BTreeMap<String, usize> = d.pages.iter().map(|p| (p.id.clone(), 0)).collect();
-    for p in picks {
+    for p in picks.iter().filter(|p| !d.pinned(p.ty)) {
         *m.get_mut(&p.page).expect("pick on a listed page") += 1;
     }
     m
@@ -61,17 +62,26 @@ fn the_committed_table_satisfies_the_design() {
     assert_eq!(d.violations(&picks), Vec::<String>::new());
     assert!(d.emphasis.is_empty(), "no harsh-only stages are listed by default");
 
-    // 1. every non-clean type exactly twice, on two pages; size = pages + 234
+    // 1. every non-clean type exactly twice, on two pages; size = pages + 260
     let mut by_type: BTreeMap<VariantType, Vec<&str>> = BTreeMap::new();
     for p in &picks {
         by_type.entry(p.ty).or_default().push(&p.page);
     }
-    assert_eq!(by_type.len(), 117);
+    assert_eq!(by_type.len(), 130, "117 defect types, 3 turns, 2 mixed, 8 EXIF");
     assert!(by_type.values().all(|v| v.len() == COPIES && v[0] != v[1]), "every type on exactly two different pages");
-    assert_eq!(picks.len(), 234);
+    assert_eq!(picks.len(), 260);
     let sel = d.selection(&picks);
-    assert_eq!(sel.len(), d.pages.len() + 234);
-    assert!((250..=320).contains(&sel.len()), "about 250-320 images, got {}", sel.len());
+    assert_eq!(sel.len(), d.pages.len() + 260);
+    assert!((300..=360).contains(&sel.len()), "about 300-360 images, got {}", sel.len());
+    // EXIF types sit only on the four EXIF pages, four each, one stress and one realistic page per type, and the
+    // page tags agree with the code that decides which pages have EXIF and mixed variants
+    let exif: Vec<&Pick> = picks.iter().filter(|p| matches!(p.ty, VariantType::Orient(synth::plan::Orient::Exif(_)))).collect();
+    assert_eq!(exif.len(), 16);
+    assert!(exif.iter().all(|p| synth::orient::EXIF_PAGES.contains(&p.page.as_str())));
+    for page in synth::orient::EXIF_PAGES {
+        assert_eq!(exif.iter().filter(|p| p.page == *page).count(), 4, "{page}");
+    }
+    assert_eq!(d.tag_problems(None), Vec::<String>::new());
     for p in &d.pages {
         assert_eq!(sel.iter().filter(|s| s.page == p.id && s.ty == VariantType::Clean).count(), 1, "{} clean once", p.id);
     }
@@ -87,7 +97,7 @@ fn the_committed_table_satisfies_the_design() {
     }
     let s = d.summary(&picks);
     assert!(s.twin_variants >= 3 * s.twin_pages, "trap twins get at least the minimum share: {s:?}");
-    assert!(s.twin_variants >= 38, "trap twins get about their fair share (38.5 of 234): {s:?}");
+    assert!(s.twin_variants >= 40, "trap twins get about their fair share (40.7 of 244 balanced entries): {s:?}");
     // stress pages are 19 of 66; every stress entry sits on a different type, so each is paired with a realistic page
     let stress_entries = picks.iter().filter(|p| !docs::is_realistic(&p.page)).count();
     assert_eq!(s.cross_family_types, stress_entries, "no type has two stress pages");
@@ -135,7 +145,8 @@ fn the_committed_table_is_what_update_makes_of_it() {
 // ---- stability ---------------------------------------------------------------------------------------
 
 /// Adding or removing one page moves at most this many existing entries, for every case below.
-/// An added page must take `floor(234 / 67) = 3` entries (the even share), each moved from a page above the
+/// An added page must take `floor(244 / 67) = 3` entries (the even share of the 244 entries that count toward
+/// the balance; the 16 EXIF entries sit on top), each moved from a page above the
 /// share: 3 moves, measured for every case below. A removed page's own 3 or 4 entries are refilled on the
 /// least-loaded suitable pages; at most 2 other entries move (measured: 0, and 1 when a rule blocked a refill).
 const MOVES_ADD: usize = 3;
@@ -193,7 +204,7 @@ fn harsh_only_stages_trade_mild_and_typical_for_extra_harsh() {
     d.emphasis = [Kind::Defocus, Kind::Fade].into_iter().collect();
     let next = assign::update(&d, &picks).unwrap();
     assert_eq!(d.violations(&next), Vec::<String>::new());
-    assert_eq!(next.len(), 234, "the subset keeps its size");
+    assert_eq!(next.len(), 260, "the subset keeps its size");
     for k in [Kind::Defocus, Kind::Fade] {
         let on = |s| next.iter().filter(move |p| p.ty == VariantType::Single(k, s)).collect::<Vec<_>>();
         assert!(on(Severity::Mild).is_empty() && on(Severity::Typical).is_empty(), "{}: mild and typical are gone", k.name());
@@ -203,7 +214,7 @@ fn harsh_only_stages_trade_mild_and_typical_for_extra_harsh() {
         assert_eq!(docs.len(), 6, "{}: six documents", k.name());
     }
     let others = next.iter().filter(|p| !matches!(p.ty, VariantType::Single(Kind::Defocus | Kind::Fade, _))).count();
-    assert_eq!(others, 234 - 12);
+    assert_eq!(others, 260 - 12);
     let kept = changed(&picks, &next);
     println!("emphasis on defocus and fade: {kept} entries changed");
     // Every entry of the four dropped types (8) is freed and 8 harsh entries are added; balancing may move a few more.
@@ -225,8 +236,10 @@ fn emphasis_file_parses_and_rejects_unknown_stages() {
 fn everyday_ids_and_plans_are_those_of_the_full_set() {
     let (d, picks) = committed();
     let ids: Vec<String> = d.pages.iter().map(|p| p.id.clone()).collect();
-    let full = plan_set(&ids, 20_241_207, &Filter::default());
-    assert_eq!(full.len(), 66 * 118);
+    // every page has 118 defect variants, 3 turns and 2 mixed ones (taking every page to have a block), and the
+    // four EXIF pages 8 more
+    let full = plan_set(&ids, 20_241_207, &Filter::default(), &|_| true);
+    assert_eq!(full.len(), 66 * (118 + 5) + 4 * 8);
     let by_id: BTreeMap<&str, &synth::plan::VariantPlan> = full.iter().map(|p| (p.id.as_str(), p)).collect();
     for pick in d.selection(&picks) {
         let one = plan_variant(&pick.page, pick.ty, 20_241_207);
@@ -243,16 +256,17 @@ fn write_clean_page(dir: &Path, id: &str, seed: usize) {
     let (mut truth, mut boxes) = (String::new(), String::new());
     for i in 0..9usize {
         let y0 = 200 + i * 90 + seed % 7;
-        let x1 = 700 + (i * 37) % 120;
+        // bars in the left third of the page: the right side is free paper, so blocks can be turned in place
+        let x1 = 300 + (i * 37) % 80;
         for y in y0..y0 + 26 {
-            for x in 180..x1 {
+            for x in 100..x1 {
                 if (x / 3 + y / 9) % 4 != 0 {
                     rgb[y * w + x] = [22, 22, 26];
                 }
             }
         }
         truth.push_str(&format!("Line {i} total 1,108.442 ref {id}\n"));
-        boxes.push_str(&format!("{i}\t180\t{y0}\t{x1}\t{}\n", y0 + 26));
+        boxes.push_str(&format!("{i}\t100\t{y0}\t{x1}\t{}\n", y0 + 26));
     }
     let file = fs::File::create(dir.join(format!("{id}.png"))).unwrap();
     let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w as u32, h as u32);
@@ -288,17 +302,30 @@ fn everyday_images_are_byte_identical_to_the_full_set_and_score_by_subset() {
         fs::create_dir_all(d).unwrap();
     }
     // Three tiny pages, two of them receipts: enough to exercise `needs`, distinct documents and a realistic id.
-    let ids = ["alpha", "beta", "rd_gamma"];
+    // They carry the ids of EXIF pages (the EXIF variants exist only there) and have a free block each.
+    let ids = ["page_dense", "page_table", "rd_grocery"];
     for (i, id) in ids.iter().enumerate() {
         write_clean_page(&clean, id, i);
     }
-    fs::write(ev.join("pages.tsv"), "alpha\talpha\treceipt\nbeta\tbeta\treceipt\nrd_gamma\tgamma\t-\n").unwrap();
-    fs::write(ev.join("stages.tsv"), "thermal_fade\treceipt\t-\t-\nmix:thermal_receipt\treceipt\t-\t-\n").unwrap();
+    fs::write(
+        ev.join("pages.tsv"),
+        "page_dense\tpage_dense\treceipt,block,exif\npage_table\tpage_table\treceipt,block,exif\nrd_grocery\tgrocery\tblock,exif\n",
+    )
+    .unwrap();
+    let exif_rules: String = (1..=8).map(|t| format!("exif{t}\texif\t-\t-\tpinned\n")).collect();
+    fs::write(
+        ev.join("stages.tsv"),
+        format!(
+            "thermal_fade\treceipt\t-\t-\nmix:thermal_receipt\treceipt\t-\t-\nmixed90\tblock\t-\t-\nmixed270\tblock\t-\t-\n{exif_rules}"
+        ),
+    )
+    .unwrap();
     fs::write(ev.join("emphasis.txt"), "").unwrap();
     let (d, _) = Design::load(&ev).unwrap();
     let table = assign::update(&d, &[]).unwrap();
     fs::write(ev.join("table.tsv"), format_table(d.seed, &table)).unwrap();
-    assert_eq!(table.len(), 234);
+    // 117 defect types, 3 turns, 2 mixed and 8 EXIF types, two pages each
+    assert_eq!(table.len(), 260);
 
     let seed = 20_241_207;
     let opts = |out: &Path, picks| GenOptions {
@@ -312,7 +339,8 @@ fn everyday_images_are_byte_identical_to_the_full_set_and_score_by_subset() {
         picks,
     };
     let full = generate(&opts(&full_out, None)).unwrap();
-    assert_eq!(full.variants, 3 * 118);
+    // per page 118 defect variants, 3 turns and 2 mixed; 8 EXIF variants on each of these EXIF pages
+    assert_eq!(full.variants, 3 * (118 + 5 + 8));
     // the command line path for the subset
     let exe = env!("CARGO_BIN_EXE_synth");
     let run = |args: &[&str]| {
@@ -332,7 +360,7 @@ fn everyday_images_are_byte_identical_to_the_full_set_and_score_by_subset() {
     let (a, b) = (files_under(&full_out), files_under(&ev_out));
     let images: Vec<&String> = b.keys().filter(|k| k.starts_with("variants/") && !k.ends_with(".json")).collect();
     assert_eq!(b.keys().filter(|k| k.starts_with("variants/") && k.ends_with(".json")).count(), images.len());
-    assert_eq!(images.len(), 3 + 234, "everyday size");
+    assert_eq!(images.len(), 3 + 260, "everyday size");
     for (name, bytes) in b.iter().filter(|(k, _)| k.starts_with("variants/")) {
         assert!(a.get(name).is_some_and(|x| x == bytes), "{name} differs from the full set");
     }
@@ -340,7 +368,7 @@ fn everyday_images_are_byte_identical_to_the_full_set_and_score_by_subset() {
 
     // plan lists every entry once, with a reason
     let plan = run(&["plan", "--set", "everyday", "--everyday", evs]);
-    assert_eq!(plan.lines().count(), 1 + 3 + 234);
+    assert_eq!(plan.lines().count(), 1 + 3 + 260);
     assert!(plan.lines().skip(1).all(|l| l.split('\t').count() == 5 && !l.ends_with('\t')));
 
     // score: readings equal to the truth for every variant of the full set; --subset keeps only the everyday ones
@@ -352,8 +380,8 @@ fn everyday_images_are_byte_identical_to_the_full_set_and_score_by_subset() {
     }
     let rows = |args: &[&str]| run(args).lines().filter(|l| l.contains("__") && l.split('\t').count() > 10).count();
     let (fo, rd) = (full_out.to_str().unwrap(), readings.to_str().unwrap());
-    assert_eq!(rows(&["score", "--set", fo, "--readings", rd]), 3 * 118);
-    assert_eq!(rows(&["score", "--set", fo, "--readings", rd, "--subset", "everyday", "--everyday", evs]), 3 + 234);
-    assert_eq!(rows(&["score", "--set", os, "--readings", rd, "--subset", "everyday", "--everyday", evs]), 3 + 234);
+    assert_eq!(rows(&["score", "--set", fo, "--readings", rd]), 3 * (118 + 5 + 8));
+    assert_eq!(rows(&["score", "--set", fo, "--readings", rd, "--subset", "everyday", "--everyday", evs]), 3 + 260);
+    assert_eq!(rows(&["score", "--set", os, "--readings", rd, "--subset", "everyday", "--everyday", evs]), 3 + 260);
     fs::remove_dir_all(&tmp).ok();
 }

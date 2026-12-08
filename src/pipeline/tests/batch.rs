@@ -1099,18 +1099,14 @@ fn a_page_of_over_512_mib_is_sent_as_scanned_without_a_decode() {
 }
 
 #[test]
-fn a_page_with_an_orientation_other_than_up_is_sent_as_scanned() {
+fn a_page_is_reshaped_whatever_its_orientation_tag() {
+    // The cutter decodes the page as shown, in the frame of Vision's words.
     let vision_done = Arc::new(AtomicBool::new(true));
     let options = Options {
         keep_readings: true,
         ..Options::default()
     };
-    for (orientation, reshaped) in [
-        (Some(6), false),
-        (Some(3), false),
-        (Some(1), true),
-        (None, true),
-    ] {
+    for orientation in [Some(6), Some(3), Some(8), Some(1), None] {
         let mut cutter = ReshapeCutter::new(&vision_done);
         cutter.header = Some(crate::imageio::ImageHeader {
             width: 3000,
@@ -1119,24 +1115,8 @@ fn a_page_with_an_orientation_other_than_up_is_sent_as_scanned() {
         });
         let pages = run_reshaped_with(1, &options, &cutter, None);
         let detail = &pages[0].summary.page_inputs[0].detail;
-        assert_eq!(
-            cutter.calls.load(Ordering::SeqCst),
-            usize::from(reshaped),
-            "{orientation:?}"
-        );
-        if reshaped {
-            assert!(detail.starts_with("kept "), "{detail}");
-        } else {
-            assert_eq!(
-                *detail,
-                format!(
-                    "left as scanned: the image is turned (orientation {})",
-                    orientation.unwrap()
-                )
-            );
-            // The reader read the page as scanned.
-            assert_eq!(pages[0].readings[0].result.as_deref(), Ok("pg:1"));
-        }
+        assert_eq!(cutter.calls.load(Ordering::SeqCst), 1, "{orientation:?}");
+        assert!(detail.starts_with("kept "), "{orientation:?}: {detail}");
     }
 }
 

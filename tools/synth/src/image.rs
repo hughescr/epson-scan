@@ -104,6 +104,85 @@ impl Image {
         }
     }
 
+    /// Mirror left to right: output (x, y) is source (w-1-x, y).
+    pub fn mirrored(&self) -> Image {
+        let mut out = self.clone();
+        for row in out.px.chunks_exact_mut(self.w * 3) {
+            let mut l = 0;
+            let mut r = self.w;
+            while l + 1 < r {
+                r -= 1;
+                for c in 0..3 {
+                    row.swap(l * 3 + c, r * 3 + c);
+                }
+                l += 1;
+            }
+        }
+        out
+    }
+
+    /// Turn clockwise by 0, 90, 180 or 270 degrees: a pure permutation of whole pixels, no resampling.
+    /// 90 and 270 swap width and height (output (x, y) is source (y, h-1-x) for 90 and (w-1-y, x) for 270).
+    pub fn turned_cw(&self, deg: u16) -> Image {
+        const TILE: usize = 32;
+        let (w, h) = (self.w, self.h);
+        let src = |x: usize, y: usize| &self.px[(y * w + x) * 3..(y * w + x) * 3 + 3];
+        match deg % 360 {
+            0 => self.clone(),
+            180 => {
+                let mut px = Vec::with_capacity(self.px.len());
+                for p in self.px.chunks_exact(3).rev() {
+                    px.extend_from_slice(p);
+                }
+                Image { w, h, px }
+            }
+            d @ (90 | 270) => {
+                let mut out = Image { w: h, h: w, px: vec![0.0; self.px.len()] };
+                // Walk the source in tiles so both the reads and the writes stay within a few cache lines.
+                for ty in (0..h).step_by(TILE) {
+                    for tx in (0..w).step_by(TILE) {
+                        for y in ty..(ty + TILE).min(h) {
+                            for x in tx..(tx + TILE).min(w) {
+                                let (ox, oy) = if d == 90 { (h - 1 - y, x) } else { (y, w - 1 - x) };
+                                out.px[(oy * h + ox) * 3..(oy * h + ox) * 3 + 3].copy_from_slice(src(x, y));
+                            }
+                        }
+                    }
+                }
+                out
+            }
+            other => panic!("turn of {other} degrees is not a multiple of 90"),
+        }
+    }
+
+    /// The pixels of a rectangle (clipped to the image).
+    pub fn crop(&self, x0: i64, y0: i64, x1: i64, y1: i64) -> Image {
+        let (x0, x1) = (x0.clamp(0, self.w as i64) as usize, x1.clamp(0, self.w as i64) as usize);
+        let (y0, y1) = (y0.clamp(0, self.h as i64) as usize, y1.clamp(0, self.h as i64) as usize);
+        let (w, h) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
+        let mut px = Vec::with_capacity(w * h * 3);
+        for y in y0..y0 + h {
+            px.extend_from_slice(&self.row(y)[x0 * 3..(x0 + w) * 3]);
+        }
+        Image { w, h, px }
+    }
+
+    /// Copy `src` into the image with its top-left corner at (x0, y0), clipped to the image.
+    pub fn paste(&mut self, src: &Image, x0: i64, y0: i64) {
+        for sy in 0..src.h {
+            let y = y0 + sy as i64;
+            if y < 0 || y >= self.h as i64 {
+                continue;
+            }
+            let (from, to) = ((-x0).max(0) as usize, (self.w as i64 - x0).min(src.w as i64).max(0) as usize);
+            if from >= to {
+                continue;
+            }
+            let dst = (x0 + from as i64) as usize;
+            self.row_mut(y as usize)[dst * 3..(dst + to - from) * 3].copy_from_slice(&src.row(sy)[from * 3..to * 3]);
+        }
+    }
+
     /// Separable convolution with a symmetric kernel (odd length), edges replicated.
     pub fn convolve(&mut self, kernel: &[f32]) {
         self.convolve_h(kernel);

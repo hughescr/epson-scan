@@ -48,6 +48,8 @@ pub enum Group {
     Geometry,
     Sensor,
     Encoding,
+    /// Turned pages: whole-page turns, a turned block, the stored orientation under an EXIF tag.
+    Orientation,
 }
 
 impl Group {
@@ -59,21 +61,32 @@ impl Group {
             Group::Geometry => "geometry",
             Group::Sensor => "sensor",
             Group::Encoding => "encoding",
+            Group::Orientation => "orientation",
         }
     }
 }
 
+/// The stage kinds in two lists: the defect stages (`Kind::ALL`: single-defect variants at three severities, the
+/// pool of the random mixes) and the orientation stages (`Kind::ORIENTATION`: their own variant types, never part
+/// of a mix). Adding a defect stage changes every seeded draw that walks `ALL`; orientation stages touch none.
 macro_rules! kinds {
-    ($($v:ident = $name:literal, $group:ident, $rank:literal;)*) => {
+    ($($v:ident = $name:literal, $group:ident, $rank:literal;)* @ $($ov:ident = $oname:literal, $ogroup:ident, $orank:literal;)*) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub enum Kind { $($v),* }
+        pub enum Kind { $($v,)* $($ov),* }
         impl Kind {
+            /// The defect stages, in the order the set enumerates them.
             pub const ALL: &'static [Kind] = &[$(Kind::$v),*];
-            pub fn name(self) -> &'static str { match self { $(Kind::$v => $name),* } }
-            pub fn group(self) -> Group { match self { $(Kind::$v => Group::$group),* } }
+            /// The orientation stages.
+            pub const ORIENTATION: &'static [Kind] = &[$(Kind::$ov),*];
+            /// Every stage kind.
+            pub const EVERY: &'static [Kind] = &[$(Kind::$v,)* $(Kind::$ov),*];
+            pub fn name(self) -> &'static str { match self { $(Kind::$v => $name,)* $(Kind::$ov => $oname),* } }
+            pub fn group(self) -> Group { match self { $(Kind::$v => Group::$group,)* $(Kind::$ov => Group::$ogroup),* } }
             /// Position in the physical order a page goes through: print, marks, paper, feed, sensor, file.
-            pub fn rank(self) -> u32 { match self { $(Kind::$v => $rank),* } }
-            pub fn from_name(s: &str) -> Option<Kind> { match s { $($name => Some(Kind::$v),)* _ => None } }
+            pub fn rank(self) -> u32 { match self { $(Kind::$v => $rank,)* $(Kind::$ov => $orank),* } }
+            pub fn from_name(s: &str) -> Option<Kind> {
+                match s { $($name => Some(Kind::$v),)* $($oname => Some(Kind::$ov),)* _ => None }
+            }
         }
     };
 }
@@ -115,6 +128,14 @@ kinds! {
     ResampleDpi = "resample_dpi", Encoding, 60;
     ColourMode = "colour_mode", Encoding, 61;
     JpegQuality = "jpeg_quality", Encoding, 62;
+    @
+    // A block of the printed page is turned in place: part of the document, before anything else happens to it.
+    RotateBlock = "rotate_block", Orientation, 5;
+    // A page fed turned reaches the sensor turned: after the feed geometry, before the sensor.
+    Turn90 = "turn_90", Orientation, 44;
+    Turn180 = "turn_180", Orientation, 44;
+    Turn270 = "turn_270", Orientation, 44;
+    ExifOrientation = "exif_orientation", Orientation, 44;
 }
 
 /// One stage as recorded in a manifest.
@@ -128,15 +149,21 @@ pub struct StageSpec {
 }
 
 impl StageSpec {
+    /// Orientation stages have no severity: their manifests say `null`.
     pub fn to_json(&self) -> Value {
-        json!({ "stage": self.kind.name(), "group": self.kind.group().name(), "severity": self.severity.name(),
+        let severity = (self.kind.group() != Group::Orientation).then(|| self.severity.name());
+        json!({ "stage": self.kind.name(), "group": self.kind.group().name(), "severity": severity,
                 "seed": self.seed.to_string(), "params": Value::Object(self.params.clone()) })
     }
 
     pub fn from_json(v: &Value) -> Result<StageSpec, String> {
         let name = v["stage"].as_str().ok_or("stage name")?;
         let kind = Kind::from_name(name).ok_or_else(|| format!("unknown stage {name}"))?;
-        let severity = Severity::from_name(v["severity"].as_str().ok_or("severity")?).ok_or("bad severity")?;
+        let severity = if kind.group() == Group::Orientation {
+            Severity::Typical
+        } else {
+            Severity::from_name(v["severity"].as_str().ok_or("severity")?).ok_or("bad severity")?
+        };
         let seed = v["seed"].as_str().ok_or("seed")?.parse::<u64>().map_err(|e| e.to_string())?;
         let params = v["params"].as_object().ok_or("params")?.clone();
         Ok(StageSpec { kind, severity, seed, params })
@@ -195,12 +222,26 @@ pub struct Output {
     pub mode: &'static str,
     pub threshold: u8,
     pub dpi: u32,
+    /// EXIF orientation tag to write into the JPEG (APP1), if any.
+    pub exif_orientation: Option<u8>,
 }
 
 impl Default for Output {
     fn default() -> Self {
-        Self { quality: 92, mode: "colour", threshold: 0, dpi: 300 }
+        Self { quality: 92, mode: "colour", threshold: 0, dpi: 300, exif_orientation: None }
     }
+}
+
+/// A block of consecutive truth lines turned in place on an otherwise upright page.
+#[derive(Clone, Debug)]
+pub struct RotatedBlock {
+    /// Truth line indices, ascending.
+    pub lines: Vec<usize>,
+    /// Clockwise degrees the block was turned (90 or 270).
+    pub turn_cw: u16,
+    /// The block's area on the clean page (blanked) and where its turned image went, both in page pixels.
+    pub from: Rect,
+    pub to: Rect,
 }
 
 /// Everything a stage can read or record besides the pixels.
@@ -215,6 +256,9 @@ pub struct Ctx<'a> {
     /// Text a stage added that is not in the truth (stamp wording).
     pub inserted: Vec<String>,
     pub out: Output,
+    /// Truth lines a stage moved: their box on the page after that stage (clean-page frame, before later geometry).
+    pub moved: BTreeMap<usize, Rect>,
+    pub rotated: Option<RotatedBlock>,
 }
 
 impl<'a> Ctx<'a> {
@@ -228,6 +272,8 @@ impl<'a> Ctx<'a> {
             overlapped: BTreeMap::new(),
             inserted: Vec::new(),
             out: Output::default(),
+            moved: BTreeMap::new(),
+            rotated: None,
         }
     }
 

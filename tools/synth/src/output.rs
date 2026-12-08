@@ -1,7 +1,7 @@
 //! File encoding of a finished variant: colour or gray JPEG, or a 1-bit PNG.
 
 use crate::image::Image;
-use crate::jpeg::{Subsampling, encode_gray, encode_rgb};
+use crate::jpeg::{Subsampling, encode_gray_exif, encode_rgb_exif};
 use crate::stage::Output;
 
 /// Encoded bytes, the file extension, and the format name for the manifest.
@@ -16,11 +16,15 @@ pub fn encode(img: &Image, out: &Output) -> Encoded {
     match out.mode {
         "gray" => {
             let gray: Vec<u8> = img.luma().iter().map(|&v| (v + 0.5).clamp(0.0, 255.0) as u8).collect();
-            Encoded { bytes: encode_gray(img.w, img.h, &gray, out.quality, dpi), ext: "jpg", format: "jpeg-gray" }
+            Encoded {
+                bytes: encode_gray_exif(img.w, img.h, &gray, out.quality, dpi, out.exif_orientation),
+                ext: "jpg",
+                format: "jpeg-gray",
+            }
         }
         "bw" => Encoded { bytes: bilevel_png(img, out.threshold, out.dpi), ext: "png", format: "png-1bit" },
         _ => Encoded {
-            bytes: encode_rgb(img.w, img.h, &img.to_rgb8(), out.quality, Subsampling::S420, dpi),
+            bytes: encode_rgb_exif(img.w, img.h, &img.to_rgb8(), out.quality, Subsampling::S420, dpi, out.exif_orientation),
             ext: "jpg",
             format: "jpeg-rgb-420",
         },

@@ -3,7 +3,10 @@
 //!
 //! [`DecodedImage::decode`] decodes the scanner's JPEG to pixels one time, at
 //! full resolution (`kCGImageSourceShouldCacheImmediately`, so the decode
-//! happens there and not inside the first crop). [`DecodedImage::crop_png`]
+//! happens there and not inside the first crop). The pixels are the page as
+//! shown: a file whose EXIF orientation tag is not 1 is decoded and its
+//! pixels permuted into the shown order ([`crate::orient`]), so every
+//! rectangle below is in the same space as Vision's boxes. [`DecodedImage::crop_png`]
 //! then cuts any rectangle out of those pixels (`CGImageCreateWithImageInRect`
 //! shares the decoded pixels; no copy of the page) and encodes it as PNG,
 //! which is lossless: a reader sees the scan's own pixels, not a second round
@@ -42,13 +45,19 @@ use std::ops::Range;
 
 use objc2_core_foundation::{
     CFBoolean, CFData, CFDictionary, CFMutableData, CFNumber, CFRetained, CFString, CFType,
-    CGPoint, CGRect, CGSize, kCFBooleanTrue,
+    CGPoint, CGRect, CGSize, kCFBooleanFalse, kCFBooleanTrue,
 };
 use objc2_core_graphics::{
-    CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGColorSpaceModel, CGContext,
-    CGImage, CGImageAlphaInfo, CGInterpolationQuality,
+    CGBitmapContextCreate, CGBitmapContextCreateImage, CGBitmapContextGetBytesPerRow,
+    CGBitmapContextGetData, CGColorSpace, CGColorSpaceModel, CGContext, CGImage, CGImageAlphaInfo,
+    CGInterpolationQuality,
 };
-use objc2_image_io::{CGImageDestination, CGImageSource, kCGImageSourceShouldCacheImmediately};
+use objc2_image_io::{
+    CGImageDestination, CGImageSource, kCGImageDestinationLossyCompressionQuality,
+    kCGImageSourceShouldCache, kCGImageSourceShouldCacheImmediately,
+};
+
+use crate::orient::Orientation;
 
 /// A rectangle of whole pixels, origin at the image's top-left.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -302,14 +311,17 @@ impl PageShape {
 }
 
 /// What an image's header says, read without decoding the pixels: its size
-/// and its orientation, for the page input policy
+/// as shown and its orientation tag, for the page input policy
 /// ([`crate::pipeline::compact`]), which must know how much memory a page
-/// takes, and whether it is upright, before it decodes the page.
+/// takes before it decodes the page, and for the orientation step
+/// ([`crate::orient`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImageHeader {
-    /// Width in pixels, as stored.
+    /// Width in pixels as shown: the stored height for an orientation tag
+    /// that exchanges the axes (5 to 8), else the stored width. This is the
+    /// width [`DecodedImage::decode`] gives and Vision reads.
     pub width: u32,
-    /// Height in pixels, as stored.
+    /// Height in pixels as shown.
     pub height: u32,
     /// The orientation tag (EXIF: 1 is upright, 2 to 8 are mirrored or
     /// turned), if the image has one.
@@ -338,18 +350,19 @@ impl ImageHeader {
                 .and_then(|n| u32::try_from(n).ok())
                 .filter(|&n| n > 0)
         };
+        let orientation = number(&properties, "Orientation").and_then(|n| u32::try_from(n).ok());
+        let (width, height) = orientation
+            .and_then(Orientation::from_tag)
+            .unwrap_or_default()
+            .shown_size(
+                side("PixelWidth").ok_or(ImageError::Undecodable)?,
+                side("PixelHeight").ok_or(ImageError::Undecodable)?,
+            );
         Ok(Self {
-            width: side("PixelWidth").ok_or(ImageError::Undecodable)?,
-            height: side("PixelHeight").ok_or(ImageError::Undecodable)?,
-            orientation: number(&properties, "Orientation").and_then(|n| u32::try_from(n).ok()),
+            width,
+            height,
+            orientation,
         })
-    }
-
-    /// Whether the image is upright: it has no orientation tag, or the tag
-    /// is 1.
-    #[must_use]
-    pub fn is_upright(&self) -> bool {
-        matches!(self.orientation, None | Some(1))
     }
 
     /// The bytes [`DecodedImage::rgba`] and the work after it take for a page
@@ -563,11 +576,22 @@ pub struct DecodedImage {
 }
 
 impl DecodedImage {
-    /// Decode the first image in `bytes` (JPEG, PNG, ...) completely.
+    /// Decode the first image in `bytes` (JPEG, PNG, ...) completely, as it
+    /// is shown: an orientation tag other than 1 is applied to the pixels
+    /// ([`crate::orient`]), so the image is the upright pixel buffer that
+    /// Vision's boxes refer to. An image with no tag, or tag 1, is decoded
+    /// as stored. A tagged image is decoded into a buffer of its own and
+    /// moved into a second one in its shown order (an exact permutation of
+    /// the pixels), the first freed before the image is made from the
+    /// second: the turn holds two full-size buffers at most. Its pixels keep
+    /// the image's own colour space and 8-bit grey or colour format where
+    /// the image has one of those ([`paint_channels`](Self::paint_channels)),
+    /// and are converted to 8-bit device RGB otherwise.
     ///
     /// # Errors
     /// [`ImageError::Empty`] for no bytes, [`ImageError::Undecodable`] if
-    /// `ImageIO` cannot open or decode them or the image has no pixels.
+    /// `ImageIO` cannot open or decode them or the image has no pixels,
+    /// [`ImageError::Encode`] if the turned buffer cannot be made.
     pub fn decode(bytes: &[u8]) -> Result<Self, ImageError> {
         if bytes.is_empty() {
             return Err(ImageError::Empty);
@@ -576,9 +600,23 @@ impl DecodedImage {
         // made, and the source retains what it needs from it.
         let source = unsafe { CGImageSource::with_data(&CFData::from_bytes(bytes), None) }
             .ok_or(ImageError::Undecodable)?;
-        // SAFETY: the key is the documented `ImageIO` constant, a live
-        // `CFString`; the value a live `CFBoolean`.
-        let (key, value) = unsafe { (kCGImageSourceShouldCacheImmediately, kCFBooleanTrue) };
+        // SAFETY: index 0 of a live source; `options` is `None`.
+        let orientation = unsafe { source.properties_at_index(0, None) }
+            .and_then(|p| number(&p, "Orientation"))
+            .and_then(|n| u32::try_from(n).ok())
+            .and_then(Orientation::from_tag)
+            .unwrap_or_default();
+        // An upright image is decoded at once into ImageIO's cache; a tagged
+        // one is decoded straight into the buffer it is turned from.
+        // SAFETY: the keys are the documented `ImageIO` constants, live
+        // `CFString`s; the values live `CFBoolean`s.
+        let (key, value) = unsafe {
+            if orientation.is_up() {
+                (kCGImageSourceShouldCacheImmediately, kCFBooleanTrue)
+            } else {
+                (kCGImageSourceShouldCache, kCFBooleanFalse)
+            }
+        };
         let value: &CFBoolean = value.ok_or(ImageError::Undecodable)?;
         let options: CFRetained<CFDictionary<CFString, CFBoolean>> =
             CFDictionary::from_slices(&[key], &[value]);
@@ -587,6 +625,11 @@ impl DecodedImage {
         // function takes).
         let image = unsafe { source.image_at_index(0, Some(options.as_opaque())) }
             .ok_or(ImageError::Undecodable)?;
+        let image = if orientation.is_up() {
+            image
+        } else {
+            shown(&image, orientation)?
+        };
         let width =
             u32::try_from(CGImage::width(Some(&image))).map_err(|_| ImageError::Undecodable)?;
         let height =
@@ -899,24 +942,28 @@ impl DecodedImage {
     /// representation.
     #[must_use]
     pub fn paint_channels(&self) -> Option<usize> {
-        let image = Some(&*self.image);
-        if CGImage::is_mask(image) || CGImage::bits_per_component(image) != 8 {
-            return None;
-        }
-        let alpha = CGImage::alpha_info(image);
-        let opaque = alpha == CGImageAlphaInfo::None
-            || alpha == CGImageAlphaInfo::NoneSkipLast
-            || alpha == CGImageAlphaInfo::NoneSkipFirst;
-        if !opaque {
-            return None;
-        }
-        let space = CGImage::color_space(image)?;
-        let components = CGColorSpace::number_of_components(Some(&space));
-        match CGColorSpace::model(Some(&space)) {
-            CGColorSpaceModel::Monochrome if components == 1 => Some(1),
-            CGColorSpaceModel::RGB if components == 3 => Some(4),
-            _ => None,
-        }
+        paint_channels(&self.image)
+    }
+
+    /// The whole image as a PNG file, in its own colour space and sample
+    /// format: what a page reader is sent for a page whose file is not shown
+    /// as stored (its orientation is applied here; a reader might not apply
+    /// it).
+    ///
+    /// # Errors
+    /// [`ImageError::Encode`] if `CoreGraphics` fails.
+    pub fn png(&self) -> Result<Vec<u8>, ImageError> {
+        encode_png(&self.image)
+    }
+
+    /// The whole image as a JPEG file at `quality` (0 to 1), with no
+    /// orientation tag: for a page whose lossless [`png`](Self::png) is too
+    /// large for a reader.
+    ///
+    /// # Errors
+    /// [`ImageError::Encode`] if `CoreGraphics` fails.
+    pub fn jpeg(&self, quality: f64) -> Result<Vec<u8>, ImageError> {
+        encode(&self.image, "public.jpeg", Some(quality))
     }
 
     /// The pixels of `rect` at their own size, in the page's own colour
@@ -988,17 +1035,163 @@ impl DecodedImage {
     }
 }
 
+/// The bytes a pixel of `image` takes when it is copied in its own colour
+/// space (1 for 8-bit grey, 4 for 8-bit RGB with no alpha), or `None` for
+/// any other format (see [`DecodedImage::paint_channels`]).
+fn paint_channels(image: &CGImage) -> Option<usize> {
+    let image = Some(image);
+    if CGImage::is_mask(image) || CGImage::bits_per_component(image) != 8 {
+        return None;
+    }
+    let alpha = CGImage::alpha_info(image);
+    let opaque = alpha == CGImageAlphaInfo::None
+        || alpha == CGImageAlphaInfo::NoneSkipLast
+        || alpha == CGImageAlphaInfo::NoneSkipFirst;
+    if !opaque {
+        return None;
+    }
+    let space = CGImage::color_space(image)?;
+    let components = CGColorSpace::number_of_components(Some(&space));
+    match CGColorSpace::model(Some(&space)) {
+        CGColorSpaceModel::Monochrome if components == 1 => Some(1),
+        CGColorSpaceModel::RGB if components == 3 => Some(4),
+        _ => None,
+    }
+}
+
+/// A bitmap context of `width` x `height` pixels of `channels` bytes whose
+/// pixels `CoreGraphics` allocates and owns, with exactly
+/// `width * channels` bytes a row.
+fn bitmap(
+    width: usize,
+    height: usize,
+    channels: usize,
+    space: &CGColorSpace,
+) -> Result<CFRetained<CGContext>, ImageError> {
+    let info = if channels == 1 {
+        CGImageAlphaInfo::None
+    } else {
+        CGImageAlphaInfo::NoneSkipLast
+    };
+    let row = width.checked_mul(channels).ok_or(ImageError::Encode)?;
+    // SAFETY: `data` is null, so CoreGraphics allocates and owns the pixels;
+    // the size is at least 1 x 1 (the caller's image has pixels); 8 bits per
+    // component and `row` bytes a row for 1 (grey) or 4 (RGB and one skipped
+    // byte) bytes a pixel; the bitmap info is one that an 8-bit grey or RGB
+    // space supports.
+    let context = unsafe {
+        CGBitmapContextCreate(
+            std::ptr::null_mut(),
+            width,
+            height,
+            8,
+            row,
+            Some(space),
+            info.0,
+        )
+    }
+    .ok_or(ImageError::Encode)?;
+    if CGBitmapContextGetBytesPerRow(Some(&context)) != row
+        || CGBitmapContextGetData(Some(&context)).is_null()
+    {
+        return Err(ImageError::Encode);
+    }
+    Ok(context)
+}
+
+/// `stored`, a decoded image as its file stores it, as `orientation` shows
+/// it ([`Orientation::display`]): drawn once into a bitmap of its own colour
+/// space and format (8-bit device RGB if it has neither of the two that can
+/// be kept), its pixels permuted into a second bitmap of the shown size, the
+/// first freed, and the image made from the second.
+fn shown(stored: &CGImage, orientation: Orientation) -> Result<CFRetained<CGImage>, ImageError> {
+    let width = CGImage::width(Some(stored));
+    let height = CGImage::height(Some(stored));
+    if width == 0 || height == 0 {
+        return Err(ImageError::Undecodable);
+    }
+    let (channels, space) = match paint_channels(stored) {
+        Some(channels) => (
+            channels,
+            CGImage::color_space(Some(stored)).ok_or(ImageError::Encode)?,
+        ),
+        None => (4, CGColorSpace::new_device_rgb().ok_or(ImageError::Encode)?),
+    };
+    let from = bitmap(width, height, channels, &space)?;
+    let to = if orientation.swaps_axes() {
+        bitmap(height, width, channels, &space)?
+    } else {
+        bitmap(width, height, channels, &space)?
+    };
+    // Drawing decodes the stored image into `from` (it was made without
+    // ImageIO's cache).
+    let side = |n: usize| {
+        u32::try_from(n)
+            .map(f64::from)
+            .map_err(|_| ImageError::Encode)
+    };
+    let whole = CGRect::new(
+        CGPoint::new(0.0, 0.0),
+        CGSize::new(side(width)?, side(height)?),
+    );
+    CGContext::draw_image(Some(&from), whole, Some(stored));
+    let bytes = width * height * channels;
+    // SAFETY: `bitmap` checked that each context owns a non-null buffer of
+    // exactly `width * channels` bytes a row for its rows, `width * height
+    // * channels` bytes in all for both (the shown size has the same pixel
+    // count); the two buffers are distinct allocations; neither context is
+    // drawn into, read or dropped while the slices live (they end with this
+    // block).
+    unsafe {
+        let source = std::slice::from_raw_parts(
+            CGBitmapContextGetData(Some(&from))
+                .cast::<u8>()
+                .cast_const(),
+            bytes,
+        );
+        let target =
+            std::slice::from_raw_parts_mut(CGBitmapContextGetData(Some(&to)).cast::<u8>(), bytes);
+        if channels == 1 {
+            let (source, _) = source.as_chunks::<1>();
+            let (target, _) = target.as_chunks_mut::<1>();
+            orientation.display_into(source, width, height, target);
+        } else {
+            let (source, _) = source.as_chunks::<4>();
+            let (target, _) = target.as_chunks_mut::<4>();
+            orientation.display_into(source, width, height, target);
+        }
+    }
+    drop(from);
+    // The context's pixels become the image's (copied only if the context
+    // were drawn into again, which it is not: it is dropped here).
+    let image = CGBitmapContextCreateImage(Some(&to)).ok_or(ImageError::Encode);
+    drop(to);
+    image
+}
+
 /// `image` encoded as a PNG file.
 fn encode_png(image: &CGImage) -> Result<Vec<u8>, ImageError> {
+    encode(image, "public.png", None)
+}
+
+/// `image` encoded as one file of type `uti` (a uniform type identifier),
+/// at `quality` (0 to 1) for a lossy type.
+fn encode(image: &CGImage, uti: &'static str, quality: Option<f64>) -> Result<Vec<u8>, ImageError> {
     let data = CFMutableData::new(None, 0).ok_or(ImageError::Encode)?;
     // SAFETY: `data` is a live `CFMutableData` that the destination
     // appends to; one image, `options` `None`.
-    let destination = unsafe {
-        CGImageDestination::with_data(&data, &CFString::from_static_str("public.png"), 1, None)
-    }
-    .ok_or(ImageError::Encode)?;
-    // SAFETY: `image` is live; `properties` is `None`.
-    unsafe { destination.add_image(image, None) };
+    let destination =
+        unsafe { CGImageDestination::with_data(&data, &CFString::from_static_str(uti), 1, None) }
+            .ok_or(ImageError::Encode)?;
+    let properties: Option<CFRetained<CFDictionary<CFString, CFNumber>>> = quality.map(|q| {
+        // SAFETY: the documented `ImageIO` key, a live `CFString`.
+        let key = unsafe { kCGImageDestinationLossyCompressionQuality };
+        CFDictionary::from_slices(&[key], &[&*CFNumber::new_f64(q)])
+    });
+    // SAFETY: `image` is live; `properties` is `None` or a dictionary of the
+    // documented key and value type (generics erased to what the function
+    // takes).
+    unsafe { destination.add_image(image, properties.as_deref().map(CFDictionary::as_opaque)) };
     // SAFETY: the destination has its one image and is finalised once.
     if !unsafe { destination.finalize() } {
         return Err(ImageError::Encode);

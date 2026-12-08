@@ -237,14 +237,38 @@ fn seg(out: &mut Vec<u8>, marker: u8, body: &[u8]) {
     out.extend_from_slice(body);
 }
 
+/// The body of an APP1 Exif segment holding one IFD0 entry, Orientation (0x0112, SHORT): "Exif\0\0", a big-endian
+/// TIFF header whose IFD0 starts at offset 8, one 12-byte entry, and no next IFD.
+pub fn exif_orientation_app1(orientation: u8) -> Vec<u8> {
+    let mut body = b"Exif\0\0".to_vec();
+    body.extend_from_slice(b"MM\0\x2a\0\0\0\x08"); // byte order, magic 42, offset of IFD0
+    body.extend_from_slice(&[0, 1]); // one entry
+    body.extend_from_slice(&[0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, orientation, 0, 0]); // tag, SHORT, count 1, value left-justified
+    body.extend_from_slice(&[0, 0, 0, 0]); // no next IFD
+    body
+}
+
 #[allow(clippy::too_many_arguments)]
-fn headers(out: &mut Vec<u8>, w: usize, h: usize, comps: usize, sub: Subsampling, ql: &[u16; 64], qc: &[u16; 64], dpi: u16) {
+fn headers(
+    out: &mut Vec<u8>,
+    w: usize,
+    h: usize,
+    comps: usize,
+    sub: Subsampling,
+    ql: &[u16; 64],
+    qc: &[u16; 64],
+    dpi: u16,
+    exif: Option<u8>,
+) {
     out.extend_from_slice(&[0xFF, 0xD8]);
     let mut jfif = b"JFIF\0\x01\x01\x01".to_vec();
     jfif.extend_from_slice(&dpi.to_be_bytes());
     jfif.extend_from_slice(&dpi.to_be_bytes());
     jfif.extend_from_slice(&[0, 0]);
     seg(out, 0xE0, &jfif);
+    if let Some(o) = exif {
+        seg(out, 0xE1, &exif_orientation_app1(o));
+    }
     for (id, t) in [(0u8, ql), (1u8, qc)].into_iter().take(if comps == 1 { 1 } else { 2 }) {
         let mut body = vec![id];
         body.extend(ZIGZAG.iter().map(|&z| t[z] as u8));
@@ -299,10 +323,15 @@ fn new_encoder<'a>(ql: &'a [u16; 64], qc: &'a [u16; 64]) -> Encoder<'a> {
 
 /// One 8-bit gray component.
 pub fn encode_gray(w: usize, h: usize, gray: &[u8], quality: u8, dpi: u16) -> Vec<u8> {
+    encode_gray_exif(w, h, gray, quality, dpi, None)
+}
+
+/// [`encode_gray`] with an EXIF Orientation tag in an APP1 segment after the JFIF one.
+pub fn encode_gray_exif(w: usize, h: usize, gray: &[u8], quality: u8, dpi: u16, exif: Option<u8>) -> Vec<u8> {
     let ql = scaled_table(&Q_LUM, quality);
     let qc = scaled_table(&Q_CHR, quality);
     let mut out = Vec::new();
-    headers(&mut out, w, h, 1, Subsampling::S444, &ql, &qc, dpi);
+    headers(&mut out, w, h, 1, Subsampling::S444, &ql, &qc, dpi, exif);
     let mut enc = new_encoder(&ql, &qc);
     let plane = Plane { w, h, data: gray.iter().map(|&v| f32::from(v)).collect() };
     for by in 0..h.div_ceil(8) {
@@ -318,10 +347,16 @@ pub fn encode_gray(w: usize, h: usize, gray: &[u8], quality: u8, dpi: u16) -> Ve
 
 /// Interleaved 8-bit RGB.
 pub fn encode_rgb(w: usize, h: usize, rgb: &[u8], quality: u8, sub: Subsampling, dpi: u16) -> Vec<u8> {
+    encode_rgb_exif(w, h, rgb, quality, sub, dpi, None)
+}
+
+/// [`encode_rgb`] with an EXIF Orientation tag in an APP1 segment after the JFIF one.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_rgb_exif(w: usize, h: usize, rgb: &[u8], quality: u8, sub: Subsampling, dpi: u16, exif: Option<u8>) -> Vec<u8> {
     let ql = scaled_table(&Q_LUM, quality);
     let qc = scaled_table(&Q_CHR, quality);
     let mut out = Vec::new();
-    headers(&mut out, w, h, 3, sub, &ql, &qc, dpi);
+    headers(&mut out, w, h, 3, sub, &ql, &qc, dpi, exif);
     let mut enc = new_encoder(&ql, &qc);
     let n = w * h;
     let (mut y, mut cb, mut cr) = (vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n]);

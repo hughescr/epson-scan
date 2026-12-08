@@ -1154,7 +1154,6 @@ fn an_outcome_says_what_was_done_without_text() {
             kept: Some(0.95),
             scaling: NoScaling::SamePixelLimit,
         },
-        Reason::Turned { orientation: 6 },
         Reason::TooLarge { mebibytes: 600 },
         Reason::Failed,
     ] {

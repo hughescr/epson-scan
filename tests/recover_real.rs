@@ -190,6 +190,7 @@ fn settings(out: &Path, spool: &Path) -> JobSettings {
         readers: vec![Box::new(Fake("fake-a")), Box::new(Fake("fake-b"))],
         tiebreaks: Vec::new(),
         tiebreak_context: Context::Document,
+        orientation: scand::orient::Setting::Auto,
         name_model: None,
         limits: roomy(),
     }

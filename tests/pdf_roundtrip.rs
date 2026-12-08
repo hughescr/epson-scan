@@ -305,6 +305,77 @@ fn lopdf_text_extraction_returns_each_pages_lines_with_single_spaced_words() {
 }
 
 #[test]
+fn a_tagged_page_is_drawn_as_shown_with_its_text_layer_in_the_shown_frame() {
+    use scand::orient::{Orientation, exif};
+    // The untagged page's size in points (72 dpi: one point a pixel).
+    let plain = {
+        let mut w = PdfWriter::new(Vec::new()).unwrap();
+        w.add_page(&Page {
+            jpeg: BASELINE,
+            dpi: 72.0,
+            lines: &[],
+        })
+        .unwrap();
+        let doc = Document::load_mem(&w.finish().unwrap()).unwrap();
+        let page = doc
+            .get_object(doc.get_pages()[&1])
+            .unwrap()
+            .as_dict()
+            .unwrap();
+        let media_box = page.get(b"MediaBox").unwrap().as_array().unwrap();
+        (number(&media_box[2]), number(&media_box[3]))
+    };
+    for o in Orientation::ALL {
+        let jpeg = exif::retag(BASELINE, o).unwrap();
+        let lines = page_one_lines();
+        let mut w = PdfWriter::new(Vec::new()).unwrap();
+        w.add_page(&Page {
+            jpeg: &jpeg,
+            dpi: 72.0,
+            lines: &lines,
+        })
+        .unwrap();
+        let doc = Document::load_mem(&w.finish().unwrap()).unwrap();
+        let page_id = doc.get_pages()[&1];
+        let page = doc.get_object(page_id).unwrap().as_dict().unwrap();
+        let media_box: Vec<f64> = page
+            .get(b"MediaBox")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(number)
+            .collect();
+        let shown = if o.swaps_axes() {
+            (plain.1, plain.0)
+        } else {
+            plain
+        };
+        assert_eq!(media_box, [0.0, 0.0, shown.0, shown.1], "tag {o}");
+        // The image is drawn by the one `cm` before `Do`.
+        let content = doc.get_and_decode_page_content(page_id).unwrap();
+        let at = content
+            .operations
+            .iter()
+            .position(|op| op.operator == "Do")
+            .unwrap();
+        let cm = &content.operations[at - 1];
+        assert_eq!(cm.operator, "cm");
+        let got: Vec<f64> = cm.operands.iter().map(number).collect();
+        let want = o.pdf_matrix(shown.0, shown.1);
+        for (g, w) in got.iter().zip(want) {
+            assert!((g - w).abs() < 1e-3, "tag {o}: cm {got:?}, want {want:?}");
+        }
+        // The text layer is placed in the shown page's frame, as for an
+        // untagged page of that size.
+        let worst = check_page(&doc, 1, &lines, 72.0);
+        assert!(worst <= TOLERANCE_PT, "tag {o}: max error {worst} pt");
+        let images = doc.get_page_images(page_id).unwrap();
+        assert_eq!(images[0].content, jpeg.as_slice(), "tag {o}: image bytes");
+    }
+}
+
+#[test]
 fn each_page_embeds_its_jpeg_untouched() {
     let pdf = build();
     let doc = Document::load_mem(&pdf).unwrap();

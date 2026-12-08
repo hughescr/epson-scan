@@ -96,6 +96,7 @@ pub(super) fn run(
                     page: item.page,
                     reader: batch.reader,
                     outcome,
+                    shown: item.image.is_shown(),
                 });
                 continue;
             };
@@ -108,6 +109,7 @@ pub(super) fn run(
                     page: item.page,
                     reader: batch.reader,
                     outcome: stitch(parts, part.count),
+                    shown: false,
                 });
             }
         }
@@ -118,6 +120,7 @@ pub(super) fn run(
             page,
             reader,
             outcome: stitch(parts, usize::MAX),
+            shown: false,
         });
     }
     done

@@ -9,7 +9,9 @@
 //! reading order, for the PDF text layer and for cutting correction regions,
 //! is in [`layout`]. The language-model readers that transcribe a page image
 //! blind, whole pages or cropped blocks, are in [`reader`]; the `ImageIO` wrapper
-//! that decodes a page and cuts the crops is in [`imageio`]. The end-to-end run from page JPEGs to a corrected
+//! that decodes a page and cuts the crops is in [`imageio`]. How each page is
+//! brought upright (its file's orientation tag, and a turn that the direction
+//! of its text calls for) is in [`orient`]. The end-to-end run from page JPEGs to a corrected
 //! searchable PDF, and the `scand process` command, are in [`pipeline`]. How
 //! output files are staged and published without replacing anything is in
 //! [`publish`]. The step that asks a larger hosted model to settle the words
@@ -40,6 +42,7 @@ pub mod imageio;
 pub mod layout;
 pub mod namegen;
 pub mod notify;
+pub mod orient;
 pub mod pdf;
 pub mod pipeline;
 pub mod publish;

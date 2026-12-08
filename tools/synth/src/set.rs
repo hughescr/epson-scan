@@ -1,7 +1,7 @@
 //! Renders a planned set to disk: one image and one manifest per variant,
 //! variants in parallel (one per worker thread, nothing parallel inside).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,9 +12,10 @@ use serde_json::{Value, json};
 
 use crate::apply::{Rendered, render};
 use crate::everyday::Pick;
+use crate::orient::{exif_tag, has_block};
 use crate::output::{Encoded, encode};
 use crate::page::{self, Page, PageFamily};
-use crate::plan::{Filter, VariantPlan, plan_set, plan_variant};
+use crate::plan::{Filter, Orient, VariantPlan, VariantType, plan_set, plan_variant};
 use crate::stage::StageSpec;
 use crate::trap::Trap;
 
@@ -55,7 +56,7 @@ pub fn manifest(plan: &VariantPlan, page: &Page, r: &Rendered, enc: &Encoded, fi
     let lines = |m: &BTreeMap<usize, Vec<String>>| -> Vec<Value> {
         m.iter().map(|(i, by)| json!({ "line": i, "by": by, "text": page.truth[*i] })).collect()
     };
-    json!({
+    let mut m = json!({
         "variant": plan.id,
         "page": plan.page,
         "family": plan.family.name(),
@@ -73,7 +74,44 @@ pub fn manifest(plan: &VariantPlan, page: &Page, r: &Rendered, enc: &Encoded, fi
         "overlapped_lines": lines(&r.overlapped),
         "inserted_text": r.inserted,
         "line_boxes": r.line_boxes.iter().map(|b| [b.x0, b.y0, b.x1, b.y1]).collect::<Vec<_>>(),
-    })
+    });
+    // Only the orientation family has this field: every other manifest is unchanged.
+    if let VariantType::Orient(o) = plan.ty {
+        m["orientation"] = orientation_json(o, r);
+    }
+    m
+}
+
+/// The `orientation` object of an orientation variant's manifest. Angles are clockwise degrees.
+///
+/// - `stored_turn_cw`, `mirrored`: the stored pixels are the upright page mirrored left to right if `mirrored`, then
+///   turned `stored_turn_cw`.
+/// - `exif_orientation`: the tag in the JPEG, or null.
+/// - `displayed_turn_cw`: how turned the page looks in a viewer that honours the tag (every EXIF variant: 0).
+/// - `upright_fix_cw`: the clockwise turn that brings the displayed page upright.
+/// - mixed variants add `rotated_lines` (truth line numbers, as in `damaged_lines`), `rotated_turn_cw`,
+///   `rotated_upright_fix_cw` and the block's area before (`rotated_from`) and after (`rotated_to`), `[x0, y0, x1, y1]`
+///   in stored pixels. The page itself is upright: `upright_fix_cw` is 0.
+fn orientation_json(o: Orient, r: &Rendered) -> Value {
+    let fix = |d: u16| (360 - d % 360) % 360;
+    match o {
+        Orient::Turn(d) => json!({ "kind": "turn", "stored_turn_cw": d, "mirrored": false, "exif_orientation": null,
+            "displayed_turn_cw": d, "upright_fix_cw": fix(d) }),
+        Orient::Exif(tag) => {
+            let t = exif_tag(tag).expect("planned EXIF tags are 1..=8");
+            json!({ "kind": "exif", "stored_turn_cw": t.stored_turn_cw, "mirrored": t.mirrored, "exif_orientation": tag,
+                "exif_meaning": t.meaning, "displayed_turn_cw": 0, "upright_fix_cw": 0 })
+        }
+        Orient::Mixed(_) => {
+            let b = r.rotated.as_ref();
+            let rect = |x: Option<&crate::page::Rect>| x.map(|b| [b.x0, b.y0, b.x1, b.y1]);
+            json!({ "kind": "mixed", "stored_turn_cw": 0, "mirrored": false, "exif_orientation": null,
+                "displayed_turn_cw": 0, "upright_fix_cw": 0,
+                "rotated_lines": b.map(|b| b.lines.clone()), "rotated_turn_cw": b.map(|b| b.turn_cw),
+                "rotated_upright_fix_cw": b.map(|b| fix(b.turn_cw)),
+                "rotated_from": rect(b.map(|b| &b.from)), "rotated_to": rect(b.map(|b| &b.to)) })
+        }
+    }
 }
 
 type Pages = BTreeMap<String, Arc<Page>>;
@@ -112,6 +150,15 @@ fn write_variant(
     Ok((index, enc.bytes.len() as u64))
 }
 
+/// The pages among `ids` that have a block which can be turned in place (they get mixed variants).
+pub fn block_pages(all: &Pages, ids: &[String], jobs: usize) -> Result<BTreeSet<String>, String> {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(jobs.max(1)).build().map_err(|e| e.to_string())?;
+    Ok(pool.install(|| {
+        use rayon::prelude::*;
+        ids.par_iter().filter(|id| all.get(*id).is_some_and(|p| has_block(p))).cloned().collect()
+    }))
+}
+
 pub fn generate(opts: &GenOptions) -> Result<GenReport, String> {
     let t0 = Instant::now();
     let all = page::load_all(&opts.clean_dir)?;
@@ -139,14 +186,24 @@ pub fn generate(opts: &GenOptions) -> Result<GenReport, String> {
     if ids.is_empty() {
         return Err(format!("no clean pages of the requested family in {}", opts.clean_dir.display()));
     }
-    let plans = match &opts.picks {
+    // Mixed variants need a block that fits: find the pages that have one, only when a mixed variant is wanted.
+    let mixed = |t: VariantType| matches!(t, VariantType::Orient(Orient::Mixed(_)));
+    let wants_mixed = match &opts.picks {
+        Some(picks) => picks.iter().any(|p| mixed(p.ty) && ids.contains(&p.page) && opts.filter.admits(p.ty)),
+        None => VariantType::non_clean().into_iter().any(|t| mixed(t) && opts.filter.admits(t)),
+    };
+    let blocks = if wants_mixed { block_pages(&all, &ids, opts.jobs)? } else { BTreeSet::new() };
+    let plans: Vec<VariantPlan> = match &opts.picks {
         Some(picks) => picks
             .iter()
             .filter(|p| ids.contains(&p.page) && opts.filter.admits(p.ty))
             .map(|p| plan_variant(&p.page, p.ty, opts.seed))
             .collect(),
-        None => plan_set(&ids, opts.seed, &opts.filter),
+        None => plan_set(&ids, opts.seed, &opts.filter, &|page| blocks.contains(page)),
     };
+    if let Some(bad) = plans.iter().find(|p| mixed(p.ty) && !blocks.contains(&p.page)) {
+        return Err(format!("{}: page {} has no block that can be turned in place", bad.id, bad.page));
+    }
     let (stress, realistic) = (same_family(&all, ""), same_family(&all, crate::docs::PREFIX));
     let mut traps = BTreeMap::new();
     for id in ids.iter().filter(|id| crate::docs::is_realistic(id)) {

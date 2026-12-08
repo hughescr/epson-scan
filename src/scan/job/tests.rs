@@ -139,6 +139,7 @@ fn settings(out_dir: &Path) -> Settings<'_> {
         readers: &[],
         tiebreaks: &[],
         tiebreak_context: crate::tiebreak::Context::default(),
+        orientation: crate::orient::Setting::Auto,
         strict: false,
         show_text: false,
         name_model: None,
@@ -381,6 +382,18 @@ fn a_document_with_no_blank_candidates_asks_vision_once_per_page() {
     let spool = spool_with(&d.scratch, &[TEXT_A, TEXT_B, PENCIL], false);
     let ran = run(spool, complete(), &settings(&d.out), &vision);
     assert!(ran.result.blank_dropped.is_empty());
+    // One batch for the pages, and one more for the one page (the pencil
+    // marks, with no text) that has too little text to tell which way is
+    // up: it is looked at once more, upside down.
+    assert_eq!(vision.images_asked(), 4);
+    assert_eq!(vision.calls(), 2);
+    // With orientation off, once per page.
+    let d = dirs();
+    let mut settings = settings(&d.out);
+    settings.orientation = crate::orient::Setting::Off;
+    let vision = FakeVision::standard();
+    let spool = spool_with(&d.scratch, &[TEXT_A, TEXT_B, PENCIL], false);
+    run(spool, complete(), &settings, &vision);
     assert_eq!(vision.images_asked(), 3);
     assert_eq!(vision.calls(), 1, "one batch for the pages");
 }

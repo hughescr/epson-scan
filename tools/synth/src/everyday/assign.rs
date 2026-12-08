@@ -13,7 +13,7 @@
 //!
 //! Stability: an entry moves only in step 3 (or is dropped in step 1 because it became invalid). Adding a
 //! page that adds no constraint takes exactly the entries it needs to reach the new even share, one per
-//! missing slot (3 for 66 pages, 234 slots), each moved from a page that is above the share. A longer
+//! missing slot (3 for 66 pages, 244 balanced slots), each moved from a page that is above the share. A longer
 //! chain, and so more moves, is needed only when a tag rule blocks the direct move.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -26,7 +26,10 @@ struct State<'a> {
     d: &'a Design,
     types: Vec<VariantType>,
     copies: BTreeMap<VariantType, Vec<usize>>,
+    /// Entries per page that count toward the balance.
     load: Vec<usize>,
+    /// Entries per page of pinned types (see `Rule::pinned`): spread evenly among the pages that can take them.
+    pin_load: Vec<usize>,
     /// Entries carried over from the previous table: moved last when balancing.
     locked: BTreeSet<(usize, VariantType)>,
     /// How many pages the type may go on at all; fewer means more constrained.
@@ -46,6 +49,7 @@ impl<'a> State<'a> {
             copies: types.iter().map(|&t| (t, Vec::new())).collect(),
             types,
             load: vec![0; d.pages.len()],
+            pin_load: vec![0; d.pages.len()],
             locked: BTreeSet::new(),
             options,
             shuffled,
@@ -85,9 +89,13 @@ impl<'a> State<'a> {
         docs.len() == after.len() && (!complete || self.d.wants_met(t, &after))
     }
 
+    fn counter(&mut self, t: VariantType) -> &mut Vec<usize> {
+        if self.d.pinned(t) { &mut self.pin_load } else { &mut self.load }
+    }
+
     fn add(&mut self, t: VariantType, page: usize, lock: bool) {
         self.copies.entry(t).or_default().push(page);
-        self.load[page] += 1;
+        self.counter(t)[page] += 1;
         if lock {
             self.locked.insert((page, t));
         }
@@ -95,7 +103,7 @@ impl<'a> State<'a> {
 
     fn remove(&mut self, t: VariantType, page: usize) {
         self.copies.entry(t).or_default().retain(|&c| c != page);
-        self.load[page] -= 1;
+        self.counter(t)[page] -= 1;
         self.locked.remove(&(page, t));
     }
 
@@ -114,7 +122,8 @@ impl<'a> State<'a> {
     /// Stress pages are few: give each one a type that has no stress page yet, up to the even share, so that
     /// types pair a stress with a realistic page wherever the counts allow.
     fn anchor_stress(&mut self) {
-        let share = self.types.iter().map(|&t| self.d.demand(t)).sum::<usize>() / self.d.pages.len();
+        let share =
+            self.types.iter().filter(|&&t| !self.d.pinned(t)).map(|&t| self.d.demand(t)).sum::<usize>() / self.d.pages.len();
         loop {
             let mut stress: Vec<usize> = (0..self.d.pages.len()).filter(|&i| !self.page(i).realistic()).collect();
             stress.sort_by_key(|&i| (self.load[i], derive(self.d.seed, &self.page(i).id)));
@@ -128,7 +137,10 @@ impl<'a> State<'a> {
                     .iter()
                     .copied()
                     .filter(|&t| {
-                        self.deficit(t) > 0 && self.copies[&t].iter().all(|&c| self.page(c).realistic()) && self.fits(t, p, None)
+                        !self.d.pinned(t)
+                            && self.deficit(t) > 0
+                            && self.copies[&t].iter().all(|&c| self.page(c).realistic())
+                            && self.fits(t, p, None)
                     })
                     .min_by_key(|&t| (self.options[&t], self.hash(p, t)));
                 if let Some(t) = best {
@@ -154,9 +166,18 @@ impl<'a> State<'a> {
                 // type that has one can be paired with a realistic page.
                 let second_stress =
                     |s: &State, p: usize| !s.page(p).realistic() && s.copies[&t].iter().any(|&c| !s.page(c).realistic());
-                let best = (0..self.d.pages.len())
-                    .filter(|&p| self.fits(t, p, None))
-                    .min_by_key(|&p| (self.load[p], second_stress(self, p), self.hash(p, t)));
+                // A pinned type has few pages to choose from: it pairs a stress page with a realistic one where it
+                // can, then spreads over the pages.
+                let same_family =
+                    |s: &State, p: usize| s.copies[&t].iter().any(|&c| s.page(c).realistic() == s.page(p).realistic());
+                let key = |s: &State, p: usize| {
+                    if s.d.pinned(t) {
+                        (usize::from(same_family(s, p)), s.pin_load[p], s.hash(p, t))
+                    } else {
+                        (s.load[p], usize::from(second_stress(s, p)), s.hash(p, t))
+                    }
+                };
+                let best = (0..self.d.pages.len()).filter(|&p| self.fits(t, p, None)).min_by_key(|&p| key(self, p));
                 let Some(p) = best else { return Err(format!("no page can take another copy of {}", t.key())) };
                 self.add(t, p, false);
             }
@@ -165,7 +186,8 @@ impl<'a> State<'a> {
 
     /// The entries of page `a` in the order balancing prefers to move them: new ones first.
     fn movable(&self, a: usize) -> Vec<VariantType> {
-        let mut on: Vec<VariantType> = self.types.iter().copied().filter(|t| self.copies[t].contains(&a)).collect();
+        let mut on: Vec<VariantType> =
+            self.types.iter().copied().filter(|&t| !self.d.pinned(t) && self.copies[&t].contains(&a)).collect();
         on.sort_by_key(|&t| (self.locked.contains(&(a, t)), self.hash(a, t)));
         on
     }
@@ -246,7 +268,7 @@ pub fn update(d: &Design, prev: &[Pick]) -> Result<Vec<Pick>, String> {
     if d.pages.is_empty() {
         return Err("no pages".to_string());
     }
-    let total: usize = d.types().iter().map(|&t| d.demand(t)).sum();
+    let total: usize = d.types().iter().filter(|&&t| !d.pinned(t)).map(|&t| d.demand(t)).sum();
     if total < MIN_PER_PAGE * d.pages.len() {
         return Err(format!("{} entries cannot give {} pages {MIN_PER_PAGE} degraded variants each", total, d.pages.len()));
     }

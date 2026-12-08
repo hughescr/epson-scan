@@ -4,7 +4,7 @@
 //! scand process --out FILE.pdf [--reader SPEC]... [--workers N] [--dpi N]
 //!               [--expected FILE.json] [--dump-readings DIR]
 //!               [--reader-timeout SECS] [--allow-remote-readers]
-//!               [--show-text] [--strict]
+//!               [--show-text] [--strict] [--orientation auto|off|0|90|180|270]
 //!               [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]
 //!               [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]
 //!               [--paddle-min-pixels N] [--paddle-strip-lines N]
@@ -29,6 +29,15 @@
 //! and `--ovis-compact` crops each page to its ink and shrinks its blank
 //! bands ([`compact`](super::compact)); each works alone, both are off by
 //! default, and a page that cannot safely be reshaped is read as scanned.
+//!
+//! `--orientation` says what is done about each page's orientation
+//! ([`orient`]): `auto` (the default) turns a page upright when the direction
+//! of its text is clear, `off` leaves every page as scanned, and `0`, `90`,
+//! `180` or `270` turns every page that much clockwise without looking (for
+//! testing). A file's EXIF orientation tag is applied in every case. Each
+//! page's summary has an `orientation:` line (what was detected, with what
+//! confidence, and what was done), and one `orientation:` line counts the
+//! run's pages.
 //!
 //! After every page is prepared and before the PDF is written, each
 //! `--tiebreak` tier settles the disputes the readers left (see
@@ -80,19 +89,22 @@
 //!
 //! Exit status: 0 on success, 1 if the run failed, 2 on a usage error.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{BufWriter, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::crop::ImageIoCutter;
 use super::{
     DEFAULT_DPI, DEFAULT_WORKERS, MAX_DPI, MIN_DPI, Options, PreparedPage, expected_json,
-    jpeg_is_complete, omissions, prepare_stoppable, write_pdf,
+    jpeg_is_complete, omissions, prepare_upright, write_pdf,
 };
+use crate::orient;
 use crate::publish::{self, Staging};
 use crate::reader::engine::{
     EngineOptions, MAX_OVIS_GLYPH_PX, MAX_OVIS_MAX_PIXELS, MAX_PADDLE_MAX_DPI,
@@ -108,6 +120,7 @@ use crate::vision;
 
 const USAGE: &str = "usage: scand process --out FILE.pdf [--reader SPEC]... [--workers N] [--dpi N] [--expected FILE.json] [--dump-readings DIR]\n  \
 [--reader-timeout SECS] [--allow-remote-readers] [--show-text] [--strict]\n  \
+[--orientation auto|off|0|90|180|270]\n  \
 [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]\n  \
 [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]\n  \
 [--paddle-min-pixels N] [--paddle-strip-lines N] [--ovis-glyph-px N] [--ovis-compact]\n  \
@@ -127,7 +140,10 @@ to 32; off by default); --ovis-compact crops each page to its ink and shrinks it
 blank bands (off by default); both wait for Vision before a page is sent.\n  \
 --tiebreak SPEC (no scope prefix) settles the words the readers disputed, in order\n  \
 of tier; its requests hold pictures of lines of the page and, by default, the\n  \
-document's text";
+document's text.\n  \
+--orientation auto|off|0|90|180|270: auto (the default) turns each page upright\n  \
+when the direction of its text is clear; off leaves pages as scanned (a file's\n  \
+orientation tag is still applied); a number turns every page that much clockwise";
 
 /// A parsed command line.
 pub struct Args {
@@ -161,6 +177,8 @@ pub struct Args {
     pub tiebreaks: Vec<Box<dyn Reader>>,
     /// How much text a tiebreak request holds.
     pub tiebreak_context: Context,
+    /// What to do about each page's orientation (`--orientation`).
+    pub orientation: orient::Setting,
 }
 
 /// The value after an option.
@@ -333,6 +351,7 @@ pub(crate) fn engine_option(
 ///
 /// # Errors
 /// A message naming the offending option or value.
+#[allow(clippy::too_many_lines)] // one flat table of options
 pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
     let mut out = None;
     // Reader specs are kept as text until every option has been seen: their
@@ -349,6 +368,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
     let mut dump_readings = None;
     let mut tiebreak_specs: Vec<String> = Vec::new();
     let mut tiebreak_context = Context::default();
+    let mut orientation = orient::Setting::default();
     let mut engines = EngineOptions::default();
 
     let mut rest = args.iter();
@@ -378,6 +398,12 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
                     .to_string_lossy()
                     .parse()
                     .map_err(|e| format!("--tiebreak-context: {e}"))?;
+            }
+            "--orientation" => {
+                orientation = orient::Setting::parse(
+                    &next_value(&mut rest, "--orientation")?.to_string_lossy(),
+                )
+                .map_err(|e| format!("--orientation: {e}"))?;
             }
             "--reader-timeout" => {
                 reader_timeout =
@@ -435,6 +461,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
         strict,
         tiebreaks,
         tiebreak_context,
+        orientation,
     })
 }
 
@@ -647,8 +674,8 @@ fn preflight(args: &Args) -> Result<(Vec<Vec<u8>>, Preflight), String> {
 
 fn process(args: &Args, err: &mut dyn Write, recognize: Recognize<'_>) -> Result<(), String> {
     let started = Instant::now();
-    let (images, checked) = preflight(args)?;
-    let result = run_checked(args, err, recognize, &images, started);
+    let (mut images, checked) = preflight(args)?;
+    let result = run_checked(args, err, recognize, &mut images, started);
     if result.is_err()
         && let Some(dir) = &checked.dump
     {
@@ -662,7 +689,7 @@ fn run_checked(
     args: &Args,
     err: &mut dyn Write,
     recognize: Recognize<'_>,
-    images: &[Vec<u8>],
+    images: &mut [Vec<u8>],
     started: Instant,
 ) -> Result<(), String> {
     let settings = PageSettings {
@@ -675,6 +702,7 @@ fn run_checked(
         keep_readings: args.dump_readings.is_some(),
         show_text: args.show_text,
         stop: None,
+        orientation: args.orientation,
     };
     let pages = prepare_pages(images, recognize, &settings, err)?;
 
@@ -812,19 +840,24 @@ pub(crate) struct PageSettings<'a> {
     pub keep_readings: bool,
     pub show_text: bool,
     /// The daemon's stop flag: once set, no new engine batch starts
-    /// ([`prepare_stoppable`]).
+    /// ([`super::prepare_stoppable`]).
     pub stop: Option<&'a std::sync::atomic::AtomicBool>,
+    /// What to do about each page's orientation (`--orientation`).
+    pub orientation: orient::Setting,
 }
 
-/// Recognise and correct every page, then settle the readers' disputes with
-/// the tiebreaker tiers (one `tiebreak request:` line each on `err`). The step
-/// of a run before the PDF is written.
+/// Recognise every page upright ([`orient::recognize_upright`]), correct it,
+/// then settle the readers' disputes with the tiebreaker tiers (one
+/// `tiebreak request:` line each on `err`). The step of a run before the PDF
+/// is written. Each page that was turned has its bytes in `images` replaced
+/// by its turned copy (the same JPEG data, with an orientation tag that turns
+/// it upright), so the tiebreaker and the PDF see it upright too.
 ///
 /// # Errors
 /// The pipeline's error as text; it holds document text only with
 /// `show_text`.
 pub(crate) fn prepare_pages(
-    images: &[Vec<u8>],
+    images: &mut [Vec<u8>],
     recognize: Recognize<'_>,
     settings: &PageSettings<'_>,
     err: &mut dyn Write,
@@ -835,21 +868,35 @@ pub(crate) fn prepare_pages(
         keep_readings: settings.keep_readings,
         ..Options::default()
     };
-    let mut pages = prepare_stoppable(
+    let turned: RefCell<Vec<Option<Arc<Vec<u8>>>>> = RefCell::default();
+    let prepared = prepare_upright(
         images,
-        || recognize(images),
+        || {
+            let recognition = orient::recognize_upright(images, settings.orientation, recognize);
+            turned.replace(recognition.turned.clone());
+            recognition
+        },
         settings.readers,
         &options,
         &ImageIoCutter,
         settings.stop,
-    )
-    .map_err(|e| {
+    );
+    // The pipeline has dropped its share of the turned copies: taking them
+    // out of their `Arc`s does not copy them.
+    for (image, copy) in images.iter_mut().zip(turned.into_inner()) {
+        if let Some(copy) = copy {
+            *image = Arc::try_unwrap(copy).unwrap_or_else(|shared| (*shared).clone());
+        }
+    }
+    let mut pages = prepared.map_err(|e| {
         if settings.show_text {
             e.reveal().to_string()
         } else {
             e.to_string()
         }
     })?;
+    let counts = orient::Counts::of(pages.iter().filter_map(|p| p.summary.orientation.as_ref()));
+    let _ = writeln!(err, "{counts}");
 
     // The disputes of the whole document go to the tiebreaker tiers, if any
     // were asked for. With none, nothing is sent anywhere.

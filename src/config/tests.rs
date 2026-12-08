@@ -132,6 +132,7 @@ fn with_no_file_and_no_flags_the_defaults_are_the_scan_defaults_below_home() {
     assert_eq!(c.name_context, NameContext::FirstPage);
     assert_eq!(c.name_timeout, Duration::from_secs(30));
     assert_eq!(c.blank_check, BlankCheck::Ocr);
+    assert_eq!(c.orientation, crate::orient::Setting::Auto);
     assert!((c.blank_threshold - 0.0001).abs() < f64::EPSILON);
     assert_eq!(c.on_failure, OnFailure::PublishPartial);
     assert_eq!(c.scanner_address, None);
@@ -195,6 +196,7 @@ fn the_file_sets_every_documented_option() {
             "name_context": "first-page",
             "name_timeout_seconds": 45,
             "blank_check": "pixels",
+            "orientation": "off",
             "blank_threshold": 0.001,
             "on_failure": "keep-spool",
             "keep_spool": true,
@@ -231,6 +233,7 @@ fn the_file_sets_every_documented_option() {
     assert_eq!(c.name_context, NameContext::FirstPage);
     assert_eq!(c.name_timeout, Duration::from_secs(45));
     assert_eq!(c.blank_check, BlankCheck::Pixels);
+    assert_eq!(c.orientation, crate::orient::Setting::Off);
     assert!((c.blank_threshold - 0.001).abs() < f64::EPSILON);
     assert_eq!(c.on_failure, OnFailure::KeepSpool);
     assert!(c.keep_spool && c.strict);
@@ -338,6 +341,9 @@ fn values_of_the_wrong_type_or_range_name_their_key() {
         (r#"{"name_timeout_seconds": "30"}"#, "name_timeout_seconds"),
         (r#"{"reader_timeout_seconds": 1}"#, "reader_timeout_seconds"),
         (r#"{"blank_check": "eyes"}"#, "blank_check"),
+        (r#"{"orientation": "45"}"#, "orientation"),
+        (r#"{"orientation": "upright"}"#, "orientation"),
+        (r#"{"orientation": 90}"#, "orientation"),
         (r#"{"blank_threshold": 0.9}"#, "blank_threshold"),
         (r#"{"on_failure": "shrug"}"#, "on_failure"),
         (r#"{"workers": 65}"#, "workers"),
@@ -410,6 +416,11 @@ fn flags_override_the_file_and_the_file_overrides_the_defaults() {
         "flag readers replace the file's list"
     );
     assert_eq!(c.out_dir, PathBuf::from("/flag/out"));
+    let c = load(&flags(&["--orientation", "270"]), Some(&home)).unwrap();
+    assert_eq!(
+        c.orientation,
+        crate::orient::Setting::Force(crate::orient::Turn::Cw270)
+    );
     // Untouched settings keep the file's, then the defaults.
     let c = load(&flags(&["--dpi", "300"]), Some(&home)).unwrap();
     assert_eq!(c.readers, ["lmstudio:a", "lmstudio:b"]);
@@ -604,6 +615,7 @@ fn the_printed_configuration_is_json_in_the_files_own_format_and_loads_back_the_
         "readers",
         "tiebreaks",
         "tiebreak_context",
+        "orientation",
         "out_dir",
         "spool_dir",
         "dpi",
@@ -642,7 +654,8 @@ fn the_printed_configuration_is_json_in_the_files_own_format_and_loads_back_the_
     ] {
         assert!(object.contains_key(key), "{key} missing from {text}");
     }
-    assert_eq!(object.len(), 38, "{text}");
+    assert_eq!(object.len(), 39, "{text}");
+    assert_eq!(object["orientation"], serde_json::json!("auto"));
     assert_eq!(object["paddle_min_pixels"], serde_json::json!(112_896));
     assert_eq!(object["paddle_strip_lines"], serde_json::json!(0));
     assert_eq!(object["ovis_glyph_px"], serde_json::json!(0));

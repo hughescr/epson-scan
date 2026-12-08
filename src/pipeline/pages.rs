@@ -14,13 +14,17 @@
 //! A page is decoded as 8-bit colour, so before it is decoded its working
 //! bytes (read from the image's header) are reserved from the run's crop
 //! budget and held until it is reshaped: the pages in flight are bounded by
-//! bytes, not by the thread count. A page whose estimate passes
-//! [`compact::MAX_WORKING_BYTES`], one whose header cannot be read and one
-//! that is not upright are sent as scanned without a decode. A reshaped page
-//! is then held in the budget like a block crop. A page that is not reshaped
-//! (Vision failed on it, the policy found nothing safe to do, or the page
-//! could not be decoded or encoded) is sent as scanned, exactly as the other
-//! page readers get it; what was done to each page is noted for its summary.
+//! bytes, not by the thread count. A page is reshaped upright: it is decoded
+//! from its bytes as the cutter decodes them, which carry the page's turn in
+//! their orientation tag ([`crate::orient`]), so Vision's words and the
+//! pixels are in one frame. A page whose estimate passes
+//! [`compact::MAX_WORKING_BYTES`] and one whose header cannot be read are
+//! sent without a decode. A reshaped page is then held in the budget like a
+//! block crop. A page that is not reshaped (Vision failed on it, the policy
+//! found nothing safe to do, or the page could not be decoded or encoded) is
+//! sent exactly as the other page readers get it (its file, or the page as
+//! shown when its file is not shown as stored or it was turned); what was
+//! done to each page is noted for its summary.
 //!
 //! Once the run's stop flag is set no further page is started: a page that
 //! was not started is handed to the lane as scanned, which fails it as
@@ -37,8 +41,8 @@ use std::thread;
 
 use super::compact::{self, Outcome, Reason};
 use super::crop::Cutter;
-use super::pool::{Crop, CropBudget, Payload, Reservation};
-use super::{LaneFeed, PageInput, PageNotes, Run, lane};
+use super::pool::{Crop, CropBudget, Done, Payload, Reservation};
+use super::{LaneFeed, PageInput, PageNotes, Run, lane, page_failed, page_payload};
 use crate::reader::PagePolicy;
 use crate::vision::{self, VisionError};
 
@@ -70,11 +74,6 @@ fn precheck(image: &[u8], cutter: &dyn Cutter) -> Result<usize, Reshaped> {
         Ok(Ok(None)) => return Ok(0),
         _ => return Err(Reshaped::as_scanned(Reason::Failed)),
     };
-    if !header.is_upright() {
-        return Err(Reshaped::as_scanned(Reason::Turned {
-            orientation: header.orientation.unwrap_or(1),
-        }));
-    }
     let bytes = header.working_bytes();
     if bytes > compact::MAX_WORKING_BYTES {
         return Err(Reshaped::as_scanned(Reason::TooLarge {
@@ -125,10 +124,11 @@ fn reshape_one(
 }
 
 /// What a group of pages is reshaped with.
-struct Group<'g, B> {
+struct Group<'g> {
     /// The page numbers, in order.
     pages: &'g [usize],
-    images: &'g [B],
+    /// Every page's bytes as the cutter decodes them (upright).
+    images: &'g [&'g [u8]],
     recognized: &'g [Result<vision::Page, VisionError>],
     policy: &'g PagePolicy,
     cutter: &'g dyn Cutter,
@@ -139,7 +139,7 @@ struct Group<'g, B> {
     stop: Option<&'g AtomicBool>,
 }
 
-impl<B: AsRef<[u8]> + Sync> Group<'_, B> {
+impl Group<'_> {
     fn stopped(&self) -> bool {
         self.stop.is_some_and(|s| s.load(Ordering::SeqCst))
     }
@@ -148,7 +148,7 @@ impl<B: AsRef<[u8]> + Sync> Group<'_, B> {
     fn reshape(&self, n: usize) -> Reshaped {
         let page = self.pages[n];
         let vision = self.recognized.get(page).and_then(|r| r.as_ref().ok());
-        reshape_one(self.images[page].as_ref(), vision, self.policy, self.cutter)
+        reshape_one(self.images[page], vision, self.policy, self.cutter)
     }
 
     /// Reshape the pages, at most `threads` at once and as many as their
@@ -195,7 +195,7 @@ impl<B: AsRef<[u8]> + Sync> Group<'_, B> {
                 if self.stopped() {
                     break;
                 }
-                let bytes = match precheck(self.images[page].as_ref(), self.cutter) {
+                let bytes = match precheck(self.images[page], self.cutter) {
                     Ok(bytes) => bytes,
                     Err(reshaped) => {
                         put(n, reshaped);
@@ -223,9 +223,12 @@ impl<B: AsRef<[u8]> + Sync> Group<'_, B> {
 pub(super) type Policed = (usize, String, PagePolicy);
 
 /// Queue every page for each of the page readers `policed`, reshaped as its
-/// policy asks, in batches of the reader's size. A page is queued as scanned
-/// if it was not started because the run was stopped. What was done goes to
-/// the page's `notes`.
+/// policy asks, in batches of the reader's size. A page is reshaped upright
+/// (from its bytes as the cutter decodes them); one that is not reshaped is
+/// sent as the other page readers get it ([`super::page_payload`]: its file,
+/// or the page as shown), and one not started because the run was stopped
+/// is queued as its file. What was done goes to the page's `notes`. Returns
+/// the failed calls of pages that could not be made as shown.
 pub(super) fn queue_reshaped_pages<'a, B: AsRef<[u8]> + Sync>(
     images: &'a [B],
     recognized: &[Result<vision::Page, VisionError>],
@@ -234,14 +237,15 @@ pub(super) fn queue_reshaped_pages<'a, B: AsRef<[u8]> + Sync>(
     feed: &mut LaneFeed<'a, '_>,
     stop: Option<&AtomicBool>,
     notes: &mut [PageNotes],
-) {
+) -> Vec<Done> {
     let threads = run.options.workers.clamp(1, MAX_THREADS);
     let pages: Vec<usize> = (0..images.len()).collect();
+    let mut failed = Vec::new();
     for &(reader, ref name, policy) in policed {
         for group in pages.chunks(feed.limit(reader)) {
             let reshaped = Group {
                 pages: group,
-                images,
+                images: &run.upright.bytes,
                 recognized,
                 policy: &policy,
                 cutter: run.cutter,
@@ -266,7 +270,17 @@ pub(super) fn queue_reshaped_pages<'a, B: AsRef<[u8]> + Sync>(
                     Some(Reshaped {
                         bytes: None,
                         outcome,
-                    }) => (Payload::Page(images[page].as_ref()), Some(outcome)),
+                    }) => {
+                        let payload =
+                            page_payload(page, images[page].as_ref(), run, &mut || feed.flush());
+                        match payload {
+                            Ok(payload) => (payload, Some(outcome)),
+                            Err(message) => {
+                                failed.push(page_failed(page, reader, name, run.t0, &message));
+                                continue;
+                            }
+                        }
+                    }
                     None => (Payload::Page(images[page].as_ref()), None),
                 };
                 if let Some(outcome) = detail {
@@ -288,4 +302,5 @@ pub(super) fn queue_reshaped_pages<'a, B: AsRef<[u8]> + Sync>(
         }
     }
     feed.flush();
+    failed
 }

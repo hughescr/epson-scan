@@ -12,18 +12,32 @@ use objc2_image_io::CGImageSource;
 use objc2_vision::{VNRecognizedText, VNRectangleObservation};
 
 use super::geometry::{NormPoint, NormRect};
+use crate::imageio::ImageHeader;
+use crate::orient::Orientation;
 
-/// Pixel size of the first image in `bytes`, or `None` if `ImageIO` cannot
-/// open it. `CGImageSourceCreateImageAtIndex` is lazy for JPEG, so this reads
-/// the header without decoding the pixels; PNG decodes eagerly here (about
-/// 0.12 s for a full page).
+/// Pixel size of the first image in `bytes` as shown, or `None` if `ImageIO`
+/// cannot open it: Vision applies the file's orientation tag and gives its
+/// boxes in the shown image, so a tag that exchanges the axes (5 to 8)
+/// exchanges width and height here too. `CGImageSourceCreateImageAtIndex` is
+/// lazy for JPEG, so this reads the header without decoding the pixels; PNG
+/// decodes eagerly here (about 0.12 s for a full page).
 pub(super) fn image_size(bytes: &[u8]) -> Option<(usize, usize)> {
     // SAFETY: `options` is `None`; the data ref is a live `CFData` we just made
     // (`CGImageSource` copies what it needs from it).
     let source = unsafe { CGImageSource::with_data(&CFData::from_bytes(bytes), None) }?;
     // SAFETY: index 0 and `options` `None`; `source` is live.
     let image = unsafe { source.image_at_index(0, None) }?;
-    Some((CGImage::width(Some(&image)), CGImage::height(Some(&image))))
+    let (width, height) = (CGImage::width(Some(&image)), CGImage::height(Some(&image)));
+    let swaps = ImageHeader::read(bytes)
+        .ok()
+        .and_then(|h| h.orientation)
+        .and_then(Orientation::from_tag)
+        .is_some_and(Orientation::swaps_axes);
+    Some(if swaps {
+        (height, width)
+    } else {
+        (width, height)
+    })
 }
 
 /// The word `range` (UTF-16 code units, inside the string) of `text` as a

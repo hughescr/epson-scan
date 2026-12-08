@@ -103,6 +103,7 @@ use super::outcome::{
 use crate::blank::{self, THUMB_SIDE};
 use crate::imageio::DecodedImage;
 use crate::namegen::NameModel;
+use crate::orient;
 use crate::pipeline::PreparedPage;
 use crate::pipeline::cli::{PageSettings, Recognize, prepare_pages, write_document};
 use crate::publish::{PublishError, Staging};
@@ -152,6 +153,8 @@ pub struct Settings<'a> {
     pub readers: &'a [Box<dyn Reader>],
     pub tiebreaks: &'a [Box<dyn Reader>],
     pub tiebreak_context: Context,
+    /// What to do about each page's orientation (`--orientation`).
+    pub orientation: orient::Setting,
     pub strict: bool,
     pub show_text: bool,
     /// The model that writes the document's title (`--name-model`), if any.
@@ -556,7 +559,7 @@ impl Job<'_, '_> {
         started: DateTime<FixedOffset>,
         clock: Instant,
     ) -> Result<Document, String> {
-        let images = kept
+        let mut images = kept
             .iter()
             .map(|side| {
                 self.spool
@@ -566,7 +569,7 @@ impl Job<'_, '_> {
             .collect::<Result<Vec<_>, _>>()?;
         let settings = self.settings;
         let pages = prepare_pages(
-            &images,
+            &mut images,
             recognize,
             &PageSettings {
                 readers: settings.readers,
@@ -577,6 +580,7 @@ impl Job<'_, '_> {
                 keep_readings: false,
                 show_text: settings.show_text,
                 stop: settings.stop,
+                orientation: settings.orientation,
             },
             self.err,
         )?;

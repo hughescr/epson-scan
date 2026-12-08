@@ -249,14 +249,15 @@ fn jpeg_encoder_output_decodes_close_to_input() {
 #[test]
 fn plan_counts_ids_and_seeds() {
     let ids: Vec<String> = ["alpha", "beta"].iter().map(|s| (*s).to_string()).collect();
-    let all = plan_set(&ids, 1, &Filter::default());
-    let per_page = 1 + Kind::ALL.len() * 3 + RECIPES.len() + 2;
+    // the five orientation variants every page can have (three turns, two mixed); EXIF ones only on EXIF pages
+    let all = plan_set(&ids, 1, &Filter::default(), &|_| true);
+    let per_page = 1 + Kind::ALL.len() * 3 + RECIPES.len() + 2 + 5;
     assert_eq!(all.len(), 2 * per_page);
     let mut seen = std::collections::BTreeSet::new();
     assert!(all.iter().all(|v| seen.insert(v.id.clone())), "variant ids are unique");
-    let again = plan_set(&ids, 1, &Filter::default());
+    let again = plan_set(&ids, 1, &Filter::default(), &|_| true);
     assert!(all.iter().zip(&again).all(|(a, b)| a.id == b.id && a.seed == b.seed && a.stages.len() == b.stages.len()));
-    let other = plan_set(&ids, 2, &Filter::default());
+    let other = plan_set(&ids, 2, &Filter::default(), &|_| true);
     assert_ne!(all[1].seed, other[1].seed);
     let singles = all.iter().filter(|v| v.family == Family::Single).count();
     assert_eq!(singles, 2 * Kind::ALL.len() * 3);

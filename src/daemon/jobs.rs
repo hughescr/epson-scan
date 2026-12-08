@@ -40,6 +40,7 @@ use chrono::{DateTime, FixedOffset};
 use super::{JobEnd, JobRunner, JobTarget, Log, StartError};
 use crate::esci2::session::{ScanLimits, sleep_idle};
 use crate::namegen::NameModel;
+use crate::orient;
 use crate::pipeline::cli::{Recognize, vision_recognize};
 use crate::reader::Reader;
 use crate::scan::acquire::{Acquired, acquire, scan_params};
@@ -67,6 +68,8 @@ pub struct JobSettings {
     pub readers: Vec<Box<dyn Reader>>,
     pub tiebreaks: Vec<Box<dyn Reader>>,
     pub tiebreak_context: Context,
+    /// What to do about each page's orientation (`orientation`).
+    pub orientation: orient::Setting,
     /// The model that writes document titles (`name_model`), if any.
     pub name_model: Option<NameModel>,
     /// The acquisition budgets (bytes, sides, deadline, free space).
@@ -90,6 +93,7 @@ impl JobSettings {
             readers: &self.readers,
             tiebreaks: &self.tiebreaks,
             tiebreak_context: self.tiebreak_context,
+            orientation: self.orientation,
             strict: self.strict,
             show_text: false,
             name_model: self.name_model.as_ref(),

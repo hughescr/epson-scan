@@ -21,8 +21,14 @@
 //! that the caller chose and scales them to an exact size (the page input
 //! policy of `engine:ovis`, [`crate::pipeline::compact`]); a shape that only
 //! scales does not copy the page. [`Cutter::page_header`] gives the page's
-//! size and orientation without a decode, so the caller can reserve the
-//! memory first.
+//! size without a decode, so the caller can reserve the memory first.
+//! [`Cutter::shown_page`] encodes the whole page as shown, for a page reader
+//! of a page that is not shown as its file stores it.
+//!
+//! Every rectangle is in the page as shown: the decode applies the file's
+//! orientation tag ([`crate::orient`]), as Vision does, so a page that was
+//! turned (its bytes carry the turn in their tag) is cut, masked and reshaped
+//! upright.
 //!
 //! A block's rectangle takes in text of its neighbours (a column next door, a
 //! line the margin reaches, the lines of a block nested in an L-shaped one).
@@ -55,6 +61,16 @@ pub use mask::{Run, block_masks};
 
 /// The default crop margin, as a multiple of the page's median line height.
 pub const DEFAULT_MARGIN_FACTOR: f64 = 0.5;
+
+/// The largest lossless PNG of a whole page sent to a page reader
+/// ([`Cutter::shown_page`]): half the local engines' limit on one image
+/// ([`crate::reader::engine::MAX_ITEM_BYTES`]), so a page reader gets a file
+/// of about the size a scanned JPEG has.
+pub const MAX_SHOWN_PNG: usize = 32 << 20;
+
+/// The JPEG quality of a whole page whose PNG would be over
+/// [`MAX_SHOWN_PNG`].
+pub const SHOWN_JPEG_QUALITY: f64 = 0.95;
 
 /// Median of the positive, finite heights of the page's lines, like the
 /// layout step's median (so the margin follows the same text size). With no
@@ -225,11 +241,27 @@ pub trait Cutter: Sync {
         self.cut(image, &rects)
     }
 
-    /// The size and orientation of the encoded page `image`, read from its
-    /// header without decoding it: what the page input policy needs to bound
-    /// the memory of a reshape and to leave a turned page alone. `Ok(None)`
-    /// (the default) if this cutter does not say; the page is then reshaped
-    /// without a reservation.
+    /// The whole page `image` as shown (its orientation tag applied), as one
+    /// encoded file for a page reader: what a page reader is sent for a page
+    /// whose file is not shown as stored or that was turned
+    /// ([`crate::orient`]). The real cutter sends a lossless PNG, or a JPEG
+    /// at quality [`SHOWN_JPEG_QUALITY`] when the PNG would be over
+    /// [`MAX_SHOWN_PNG`]. The default cannot, and fails: those page readers'
+    /// calls on such a page fail, and the page keeps Vision's text and the
+    /// other readings.
+    ///
+    /// # Errors
+    /// Why the page could not be decoded or encoded.
+    fn shown_page(&self, image: &[u8]) -> Result<Vec<u8>, String> {
+        let _ = image;
+        Err("this cutter cannot make the page as shown".to_owned())
+    }
+
+    /// The size (as shown) and orientation tag of the encoded page `image`,
+    /// read from its header without decoding it: what the page input policy
+    /// needs to bound the memory of a reshape. `Ok(None)` (the default) if
+    /// this cutter does not say; the page is then reshaped without a
+    /// reservation.
     ///
     /// # Errors
     /// Why the header could not be read.
@@ -416,6 +448,18 @@ impl Cutter for ImageIoCutter {
         ImageHeader::read(image)
             .map(Some)
             .map_err(|e| e.to_string())
+    }
+
+    fn shown_page(&self, image: &[u8]) -> Result<Vec<u8>, String> {
+        objc2::rc::autoreleasepool(|_| {
+            let decoded = DecodedImage::decode(image).map_err(|e| e.to_string())?;
+            let png = decoded.png().map_err(|e| e.to_string())?;
+            if png.len() <= MAX_SHOWN_PNG {
+                return Ok(png);
+            }
+            drop(png);
+            decoded.jpeg(SHOWN_JPEG_QUALITY).map_err(|e| e.to_string())
+        })
     }
 
     fn reshape_page(

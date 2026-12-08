@@ -116,6 +116,7 @@ pub use crate::correct::is_similar;
 use crate::correct::{self, Class, Decision, Outcome, Params, Reading, Source, Vote, WordVote};
 use crate::imageio::{GrayImage, PixelRect};
 use crate::layout::{self, Layout};
+use crate::orient::{self, PageOrientation, Recognition};
 use crate::pdf::baseline::Fit;
 use crate::pdf::{self, Baseline, PageReport, PdfError, PdfWriter};
 use crate::reader::engine::pixel_scale;
@@ -391,6 +392,10 @@ pub struct PageSummary {
     /// For every reader that asked for reshaped pages, what its page was
     /// sent as.
     pub page_inputs: Vec<PageInput>,
+    /// What was done about the page's orientation ([`crate::orient`]);
+    /// `None` when the run did not orient its pages (Vision's results were
+    /// given as they are).
+    pub orientation: Option<PageOrientation>,
     /// What each dispute tiebreak tier did on this page, in tier order (empty
     /// without `--tiebreak`).
     pub tiebreak: Vec<TierStats>,
@@ -546,6 +551,9 @@ impl PageSummary {
                 PADDLEOCR_MAX_PIXELS,
                 self.crops.elapsed.as_secs_f64()
             )?;
+        }
+        if let Some(orientation) = &self.orientation {
+            write!(f, "\n  orientation: {orientation}")?;
         }
         self.write_strips(f)?;
         for input in &self.page_inputs {
@@ -1393,19 +1401,26 @@ pub fn prepare_page(
 /// once:
 ///
 /// 1. The calls of every `page`-scope reader are queued at once, one per
-///    page.
+///    page whose file is shown as stored (no orientation tag, or tag 1).
 /// 2. `recognize` is called once, on the calling thread, while those run, and
 ///    must return one Vision result per image in order (the normal value is
 ///    `|| vision::recognize_pages(&images, &vision::Options::default(),
-///    vision::DEFAULT_WORKERS)`; tests pass hand-built pages). The page calls
-///    do not wait for Vision, so a Vision failure still costs them.
-/// 3. If any reader has `block` scope, then for each page Vision read: the
+///    vision::DEFAULT_WORKERS)`; tests pass hand-built pages). Each page is
+///    then as its file shows it; [`prepare_upright`] takes a `recognize` that
+///    also brings the pages upright. The early page calls do not wait for
+///    Vision, so a Vision failure still costs them.
+/// 3. Each page whose file is not shown as stored, or that was turned, is
+///    encoded once as shown ([`Cutter::shown_page`]) and its page readers'
+///    calls are queued with it; a page turned after its early calls keeps
+///    only these readings.
+/// 4. If any reader has `block` scope, then for each page Vision read: the
 ///    layout gives the blocks, [`crop::block_rects`] their crop rectangles,
 ///    [`crop::block_masks`] the parts of each that are other blocks' lines
 ///    and not the block's own, the [`Cutter`] cuts all of the page's crops
-///    in one call (one decode of the page) with those parts painted out where
-///    that is safe (never on a page that its orientation tag turns), and one
-///    call per block and block-scope reader is queued.
+///    in one call (one decode of the page, upright: the bytes of a turned
+///    page carry its turn in their orientation tag) with those parts painted
+///    out where that is safe, and one call per block and block-scope reader
+///    is queued.
 ///    A block with no words is neither cut nor read. A crop that cannot be cut
 ///    costs the readers' calls on that block only: each gets a failed outcome
 ///    ([`ReadError::Image`]) and nothing is sent.
@@ -1449,9 +1464,9 @@ where
 /// for room if need be). Returns what the cutting cost, and the outcomes of
 /// the calls that could not be made because a crop could not be cut; the
 /// blocks that went to a strip reader are added to `strips`.
-fn queue_blocks<'a, B: AsRef<[u8]>>(
+fn queue_blocks<'a>(
     page: usize,
-    image: &'a B,
+    image: &[u8],
     vision: &vision::Page,
     readers: &[Box<dyn Reader>],
     run: &Run<'_, 'a>,
@@ -1471,17 +1486,10 @@ fn queue_blocks<'a, B: AsRef<[u8]>>(
     if wanted.is_empty() {
         return (stats, failed_calls);
     }
-    // Vision gives the boxes of a page whose orientation tag turns it in the
-    // turned page's coordinates, and the crops are cut from the stored
-    // pixels: on such a page a mask would paint the wrong pixels, so it is
-    // not masked. So is a page whose header cannot be read.
-    let stored_as_read = catch_unwind(AssertUnwindSafe(|| run.cutter.page_header(image.as_ref())))
-        .is_ok_and(|header| header.is_ok_and(|h| h.is_none_or(|h| h.is_upright())));
-    let masks = if stored_as_read {
-        crop::block_masks(vision, &layout, &all_rects)
-    } else {
-        Vec::new()
-    };
+    // Vision's boxes and the cutter's pixels are both of the page as shown
+    // (its file's orientation tag applied, and its turn), so every page is
+    // masked.
+    let masks = crop::block_masks(vision, &layout, &all_rects);
     let strippers = run.strippers();
     if !strippers.is_empty() {
         let block = Blocks {
@@ -1499,14 +1507,12 @@ fn queue_blocks<'a, B: AsRef<[u8]>>(
         .map(|&(block, rect)| MaskedRect::whole(rect, masks.get(block).map_or(&[], Vec::as_slice)))
         .collect();
     let started = Instant::now();
-    let mut cuts = catch_unwind(AssertUnwindSafe(|| {
-        run.cutter.cut_masked(image.as_ref(), &jobs)
-    }))
-    .unwrap_or_else(|_| {
-        jobs.iter()
-            .map(|_| Err("the cutter panicked".to_owned()))
-            .collect()
-    });
+    let mut cuts = catch_unwind(AssertUnwindSafe(|| run.cutter.cut_masked(image, &jobs)))
+        .unwrap_or_else(|_| {
+            jobs.iter()
+                .map(|_| Err("the cutter panicked".to_owned()))
+                .collect()
+        });
     cuts.resize_with(jobs.len(), || {
         Err("the cutter returned too few crops".to_owned())
     });
@@ -1571,13 +1577,33 @@ fn image_failed(
             elapsed: Duration::ZERO,
             result: Err(ReadError::Image(message.to_owned())),
         },
+        shown: false,
+    }
+}
+
+/// The outcome of a page reader's call (reader `reader`, named `name`) that
+/// could not be made because the page as shown could not be made
+/// (`message`).
+fn page_failed(page: usize, reader: usize, name: &str, t0: Instant, message: &str) -> Done {
+    Done {
+        page,
+        reader,
+        outcome: ReadOutcome {
+            reader: name.to_owned(),
+            block: None,
+            started: t0.elapsed(),
+            elapsed: Duration::ZERO,
+            result: Err(ReadError::Image(message.to_owned())),
+        },
+        shown: true,
     }
 }
 
 /// One page's blocks to cut: what [`queue_striped_blocks`] works on.
-struct Blocks<'p, 'a, B> {
+struct Blocks<'p> {
     page: usize,
-    image: &'a B,
+    /// The page's bytes as the cutter decodes them ([`Recognition::bytes`]).
+    image: &'p [u8],
     vision: &'p vision::Page,
     layout: &'p Layout,
     /// The blocks that have a crop, with its rectangle.
@@ -1594,8 +1620,8 @@ struct Blocks<'p, 'a, B> {
 /// and room for two strips, and no more than [`strips::MAX_GRAY_BYTES`] of
 /// pixels), in one call for the page. Every strip is checked against the
 /// reader's floor and aspect limit ([`strips::strip_fits`]).
-fn plan_strips<B: AsRef<[u8]>>(
-    blocks: &Blocks<'_, '_, B>,
+fn plan_strips(
+    blocks: &Blocks<'_>,
     strippers: &[(usize, StripPolicy)],
     run: &Run<'_, '_>,
 ) -> Vec<Vec<Vec<PixelRect>>> {
@@ -1688,8 +1714,8 @@ struct CropAt {
 /// with its block's mask, painted on the block's whole rectangle (so a strip
 /// is those rows of the painted block); a block's crops are listed together,
 /// so the cutter paints the block once.
-fn crop_list<'p, B>(
-    blocks: &Blocks<'p, '_, B>,
+fn crop_list<'p>(
+    blocks: &Blocks<'p>,
     plans: &[Vec<Vec<PixelRect>>],
     whole_wanted: bool,
 ) -> (Vec<MaskedRect<'p>>, Vec<CropAt>) {
@@ -1744,8 +1770,8 @@ fn cut_crops(
 /// to a strip reader is added to `notes` with the number of strips it was sent
 /// as (1: whole); a block whose crops could not be cut is not.
 #[allow(clippy::too_many_lines)] // one block at a time: whole crop, then strips
-fn queue_striped_blocks<'a, B: AsRef<[u8]>>(
-    blocks: &Blocks<'_, 'a, B>,
+fn queue_striped_blocks<'a>(
+    blocks: &Blocks<'_>,
     readers: &[Box<dyn Reader>],
     strippers: &[(usize, StripPolicy)],
     run: &Run<'_, 'a>,
@@ -1760,7 +1786,7 @@ fn queue_striped_blocks<'a, B: AsRef<[u8]>>(
     let whole_wanted =
         !(run.block_readers.is_empty() && run.block_batchers.len() == strippers.len());
     let (jobs, at) = crop_list(blocks, &plans, whole_wanted);
-    let mut cuts = cut_crops(blocks.image.as_ref(), &jobs, run);
+    let mut cuts = cut_crops(blocks.image, &jobs, run);
     let mut stats = CropStats {
         elapsed: started.elapsed(),
         ..CropStats::default()
@@ -1911,6 +1937,43 @@ struct Run<'q, 'a> {
     /// Per reader position, how the reader wants its blocks cut into strips
     /// (`None`: whole, the default).
     strips: &'q [Option<StripPolicy>],
+    /// Each page as the steps after Vision see it.
+    upright: &'q Upright<'q>,
+}
+
+/// Each page of a run as the steps after Vision see it: upright
+/// ([`crate::orient`]).
+struct Upright<'r> {
+    /// The bytes the cutter decodes ([`Recognition::bytes`]): the file as
+    /// received, or the copy whose orientation tag turns it upright.
+    bytes: Vec<&'r [u8]>,
+    /// Whether a page reader is sent the page as shown
+    /// ([`Cutter::shown_page`]) rather than its file: the file is not shown
+    /// as stored (a reader might not apply its tag), or the page was turned.
+    shown: Vec<bool>,
+}
+
+impl<'r> Upright<'r> {
+    /// The pages of `images` after `recognition`; `stored_up` says which
+    /// files are shown as stored.
+    fn of<B: AsRef<[u8]>>(
+        images: &'r [B],
+        recognition: &'r Recognition,
+        stored_up: &[bool],
+    ) -> Self {
+        Self {
+            bytes: images
+                .iter()
+                .enumerate()
+                .map(|(page, image)| recognition.bytes(page, image.as_ref()))
+                .collect(),
+            shown: stored_up
+                .iter()
+                .enumerate()
+                .map(|(page, &up)| !up || recognition.orientation(page).turn != orient::Turn::None)
+                .collect(),
+        }
+    }
 }
 
 impl Run<'_, '_> {
@@ -1933,9 +1996,13 @@ struct LaneFeed<'a, 's> {
     limits: &'s [Option<usize>],
     /// Per reader position, the items waiting for a full batch.
     pending: Vec<Vec<lane::Item<'a>>>,
-    /// `(page, reader, block)` of every item sent.
-    given: Vec<(usize, usize, Option<usize>)>,
+    /// Every item sent.
+    given: Vec<Given>,
 }
+
+/// `(page, reader, block, shown)` of an item handed to the batch lane
+/// (`shown`: the item is a page as shown upright, [`Payload::Shown`]).
+type Given = (usize, usize, Option<usize>, bool);
 
 impl<'a, 's> LaneFeed<'a, 's> {
     fn new(lane: &'s Sender<lane::Batch<'a>>, limits: &'s [Option<usize>]) -> Self {
@@ -1978,7 +2045,7 @@ impl<'a, 's> LaneFeed<'a, 's> {
             items
                 .iter()
                 .filter(|item| item.part.is_none_or(|part| part.index == 0))
-                .map(|item| (item.page, reader, item.block)),
+                .map(|item| (item.page, reader, item.block, item.image.is_shown())),
         );
         // A lane that did not start or that panicked has dropped its end:
         // the items come back here and are dropped (freeing their crops);
@@ -2062,9 +2129,10 @@ fn strip_policies(
 /// batch readers' crops go to `feed` as they are cut, and what is left over
 /// is sent at the end. Returns each page's cutting statistics and the
 /// outcomes of the calls that could not be made; the strips each block was
-/// cut into go to the page's `notes`.
-fn cut_blocks<'a, B: AsRef<[u8]>>(
-    images: &'a [B],
+/// cut into go to the page's `notes`. `images` are the pages' bytes as the
+/// cutter decodes them ([`Recognition::bytes`]).
+fn cut_blocks<'a>(
+    images: &[&[u8]],
     recognized: &[Result<vision::Page, VisionError>],
     readers: &[Box<dyn Reader>],
     run: &Run<'_, 'a>,
@@ -2077,7 +2145,7 @@ fn cut_blocks<'a, B: AsRef<[u8]>>(
     if !cutting || recognized.len() != images.len() {
         return (crops, done);
     }
-    for (page, (image, result)) in images.iter().zip(recognized).enumerate() {
+    for (page, (&image, result)) in images.iter().zip(recognized).enumerate() {
         if let Ok(vision) = result {
             let (stats, failed_calls) = queue_blocks(
                 page,
@@ -2116,14 +2184,14 @@ fn reader_kinds(infos: &[ReaderInfo], limits: &[Option<usize>]) -> [Vec<usize>; 
 /// start or that panicked: each fails with `error`, so the page keeps
 /// Vision's text and the summary counts the failed calls.
 fn lane_failed(
-    given: &[(usize, usize, Option<usize>)],
+    given: &[Given],
     readers: &[Box<dyn Reader>],
     t0: Instant,
     error: &ReadError,
 ) -> Vec<Done> {
     given
         .iter()
-        .map(|&(page, reader, block)| Done {
+        .map(|&(page, reader, block, shown)| Done {
             page,
             reader,
             outcome: ReadOutcome {
@@ -2133,6 +2201,7 @@ fn lane_failed(
                 elapsed: Duration::ZERO,
                 result: Err(error.clone()),
             },
+            shown,
         })
         .collect()
 }
@@ -2170,7 +2239,6 @@ where
 /// Only if a worker thread of the pool panics, which is a bug. A panic of
 /// the batch lane, or a lane that cannot start, fails the lane's items
 /// instead.
-#[allow(clippy::too_many_lines)] // one run: queue, recognize, reshape, cut, collect
 pub fn prepare_stoppable<B, F>(
     images: &[B],
     recognize: F,
@@ -2182,6 +2250,39 @@ pub fn prepare_stoppable<B, F>(
 where
     B: AsRef<[u8]> + Sync,
     F: FnOnce() -> Vec<Result<vision::Page, VisionError>>,
+{
+    prepare_upright(
+        images,
+        || recognize().into(),
+        readers,
+        options,
+        cutter,
+        stop,
+    )
+}
+
+/// [`prepare_stoppable`] with a `recognize` that brings the pages upright
+/// and says what it did ([`orient::recognize_upright`]): the steps after
+/// Vision use each page's [`Recognition::bytes`], and each page's summary
+/// has its [`PageOrientation`].
+///
+/// # Errors
+/// As [`prepare`].
+///
+/// # Panics
+/// As [`prepare_stoppable`].
+#[allow(clippy::too_many_lines)] // one run: queue, recognize, reshape, cut, collect
+pub fn prepare_upright<B, F>(
+    images: &[B],
+    recognize: F,
+    readers: &[Box<dyn Reader>],
+    options: &Options,
+    cutter: &dyn Cutter,
+    stop: Option<&AtomicBool>,
+) -> Result<Vec<PreparedPage>, PipelineError>
+where
+    B: AsRef<[u8]> + Sync,
+    F: FnOnce() -> Recognition,
 {
     let infos = ReaderInfo::of(readers);
     let limits = batch_limits(readers);
@@ -2261,9 +2362,23 @@ where
         };
 
         let mut feed = LaneFeed::new(&to_lane, &limits);
-        queue_pages(images, &queue, &page_readers, &page_batchers, &mut feed);
-        let recognized = recognize();
-        // The pages' calls do not wait for Vision; the blocks' calls do.
+        // The pages' calls do not wait for Vision when the file is shown as
+        // stored (most pages); the blocks' calls do.
+        let stored_up: Vec<bool> = images
+            .iter()
+            .map(|image| orient::stored_orientation(image.as_ref()).is_up())
+            .collect();
+        queue_pages(
+            images,
+            &stored_up,
+            &queue,
+            &page_readers,
+            &page_batchers,
+            &mut feed,
+        );
+        let recognition = recognize();
+        let upright = Upright::of(images, &recognition, &stored_up);
+        let recognized = &recognition.pages;
 
         let run = Run {
             queue: &queue,
@@ -2274,6 +2389,18 @@ where
             block_batchers: &block_batchers,
             budget: &budget,
             strips: &strips,
+            upright: &upright,
+        };
+        let shown_failed = if recognized.len() == images.len() {
+            queue_shown_pages(
+                images,
+                readers,
+                (&page_readers, &page_batchers),
+                &run,
+                &mut feed,
+            )
+        } else {
+            Vec::new()
         };
         let mut notes: Vec<PageNotes> = images.iter().map(|_| PageNotes::default()).collect();
         // The reshaping of the opted-in readers' pages runs beside the
@@ -2284,16 +2411,16 @@ where
                 let mut own = LaneFeed::new(&to_lane, &limits);
                 let mut inputs: Vec<PageNotes> =
                     images.iter().map(|_| PageNotes::default()).collect();
-                pages::queue_reshaped_pages(
+                let failed = pages::queue_reshaped_pages(
                     images,
-                    &recognized,
+                    recognized,
                     &reshaped_pages,
                     &run,
                     &mut own,
                     stop,
                     &mut inputs,
                 );
-                (inputs, std::mem::take(&mut own.given))
+                (inputs, std::mem::take(&mut own.given), failed)
             };
             let reshaping = (!reshaped_pages.is_empty())
                 .then(|| pool::spawn_worker(inner, workers + 1, reshape))
@@ -2303,18 +2430,26 @@ where
                 Some(Err(())) => Some(reshape()),
                 _ => None,
             };
-            let (crops, done) =
-                cut_blocks(images, &recognized, readers, &run, &mut feed, &mut notes);
-            let (inputs, given) = match (reshaping, inline) {
+            let (crops, mut done) = cut_blocks(
+                &upright.bytes,
+                recognized,
+                readers,
+                &run,
+                &mut feed,
+                &mut notes,
+            );
+            let (inputs, given, failed) = match (reshaping, inline) {
                 (Some(Ok(handle)), _) => match handle.join() {
                     Ok(reshaped) => reshaped,
                     Err(panic) => std::panic::resume_unwind(panic),
                 },
                 (_, Some(reshaped)) => reshaped,
-                (_, None) => (Vec::new(), Vec::new()),
+                (_, None) => (Vec::new(), Vec::new(), Vec::new()),
             };
+            done.extend(failed);
             (crops, done, inputs, given)
         });
+        done.extend(shown_failed);
         for (note, reshaped) in notes.iter_mut().zip(reshape_notes) {
             note.inputs = reshaped.inputs;
         }
@@ -2341,12 +2476,24 @@ where
             Ok(finished) => done.extend(finished),
             Err(error) => done.extend(lane_failed(&given, readers, t0, &error)),
         }
-        Ok((recognized, done, crops, notes))
+        // The readings of a page that was queued before Vision answered and
+        // was turned since are of the page as scanned: the page's readings
+        // as shown replace them.
+        let stale: Vec<bool> = stored_up
+            .iter()
+            .zip(&upright.shown)
+            .map(|(&up, &shown)| up && shown)
+            .collect();
+        done.retain(|d| {
+            let early = page_readers.contains(&d.reader) || page_batchers.contains(&d.reader);
+            !(stale[d.page] && early && d.outcome.block.is_none() && !d.shown)
+        });
+        Ok((recognition, done, crops, notes))
     });
-    let (recognized, done, crops, notes) = scoped?;
+    let (recognition, done, crops, notes) = scoped?;
     assemble(
         images.len(),
-        recognized,
+        recognition,
         done,
         (crops, notes),
         &infos,
@@ -2354,16 +2501,27 @@ where
     )
 }
 
-/// Queue every page item: the pool's page readers' calls, and the batching
-/// page readers' items through `feed` (sent at once, full batch or not).
+/// Queue the page items of the pages whose files are shown as stored
+/// (`stored_up`), before Vision answers: the pool's page readers' calls, and
+/// the batching page readers' items through `feed` (sent at once, full batch
+/// or not). A page that Vision's answer turns is read again as shown
+/// ([`queue_shown_pages`]) and these readings of it are dropped; a page whose
+/// file is not shown as stored waits for that step.
 fn queue_pages<'a, B: AsRef<[u8]>>(
     images: &'a [B],
+    stored_up: &[bool],
     queue: &Queue<'a>,
     page_readers: &[usize],
     page_batchers: &[usize],
     feed: &mut LaneFeed<'a, '_>,
 ) {
-    for (page, image) in images.iter().enumerate() {
+    let early = || {
+        images
+            .iter()
+            .enumerate()
+            .filter(|&(page, _)| stored_up[page])
+    };
+    for (page, image) in early() {
         for &reader in page_readers {
             queue.push(Job {
                 page,
@@ -2374,7 +2532,7 @@ fn queue_pages<'a, B: AsRef<[u8]>>(
         }
     }
     for &reader in page_batchers {
-        for (page, image) in images.iter().enumerate() {
+        for (page, image) in early() {
             feed.push(
                 reader,
                 lane::Item {
@@ -2389,16 +2547,106 @@ fn queue_pages<'a, B: AsRef<[u8]>>(
     feed.flush();
 }
 
+/// The whole page `page` as a page reader is sent it once Vision has
+/// answered: its file as received (`original`), or the page as shown
+/// ([`Cutter::shown_page`]) for a page whose file is not shown as stored or
+/// that was turned ([`Upright::shown`]). Making the page as shown decodes it:
+/// its working bytes (from its header) are reserved from the crop budget
+/// while it is made, as a reshaped page's are. The page as shown is then held
+/// in the crop budget until its last reader is done with it; `flush` is
+/// called before the producer waits for room.
+fn page_payload<'a>(
+    page: usize,
+    original: &'a [u8],
+    run: &Run<'_, 'a>,
+    flush: &mut dyn FnMut(),
+) -> Result<Payload<'a>, String> {
+    if !run.upright.shown[page] {
+        return Ok(Payload::Page(original));
+    }
+    let image = run.upright.bytes[page];
+    let working = match catch_unwind(AssertUnwindSafe(|| run.cutter.page_header(image))) {
+        Ok(Ok(Some(header))) => usize::try_from(header.working_bytes()).unwrap_or(usize::MAX),
+        // A header that cannot be read: the decode below says why.
+        _ => 0,
+    };
+    let reservation = run.budget.reserve(working, &mut *flush);
+    let bytes = catch_unwind(AssertUnwindSafe(|| run.cutter.shown_page(image)))
+        .unwrap_or_else(|_| Err("the cutter panicked".to_owned()));
+    drop(reservation);
+    let bytes = bytes?;
+    run.budget.take(bytes.len(), flush);
+    Ok(Payload::Shown(Arc::new(Crop::new(bytes, run.budget))))
+}
+
+/// Queue the page items that wait for Vision's answer: every page reader's
+/// (pool and batch) call on each page that is sent as shown
+/// ([`Upright::shown`]), one encoded page shared by all of them. Returns the
+/// failed calls of the pages that could not be made.
+fn queue_shown_pages<'a, B: AsRef<[u8]>>(
+    images: &'a [B],
+    readers: &[Box<dyn Reader>],
+    (page_readers, page_batchers): (&[usize], &[usize]),
+    run: &Run<'_, 'a>,
+    feed: &mut LaneFeed<'a, '_>,
+) -> Vec<Done> {
+    let mut failed = Vec::new();
+    if page_readers.is_empty() && page_batchers.is_empty() {
+        return failed;
+    }
+    for (page, image) in images.iter().enumerate() {
+        if !run.upright.shown[page] {
+            continue;
+        }
+        let payload = page_payload(page, image.as_ref(), run, &mut || feed.flush());
+        let crop = match payload {
+            Ok(Payload::Shown(crop)) => crop,
+            Ok(_) => continue,
+            Err(message) => {
+                let all = page_readers.iter().chain(page_batchers);
+                failed.extend(all.map(|&r| {
+                    let name = pool::safe_name(readers[r].as_ref(), r);
+                    page_failed(page, r, &name, run.t0, &message)
+                }));
+                continue;
+            }
+        };
+        for &reader in page_readers {
+            run.queue.push(Job {
+                page,
+                reader,
+                block: None,
+                image: Payload::Shown(Arc::clone(&crop)),
+            });
+        }
+        for &reader in page_batchers {
+            feed.push(
+                reader,
+                lane::Item {
+                    page,
+                    block: None,
+                    image: Payload::Shown(Arc::clone(&crop)),
+                    part: None,
+                },
+            );
+        }
+    }
+    feed.flush();
+    failed
+}
+
 /// The prepared pages of a run: each page's outcomes in reader order, then
 /// block order, through [`prepare_page`].
 fn assemble(
     pages: usize,
-    recognized: Vec<Result<vision::Page, VisionError>>,
+    recognition: Recognition,
     done: Vec<Done>,
     (crops, notes): (Vec<CropStats>, Vec<PageNotes>),
     infos: &[ReaderInfo],
     options: &Options,
 ) -> Result<Vec<PreparedPage>, PipelineError> {
+    let orientations = recognition.orientations;
+    let recognized = recognition.pages;
     if recognized.len() != pages {
         return Err(PipelineError::PageCount {
             expected: pages,
@@ -2423,6 +2671,7 @@ fn assemble(
                     prepared.summary.crops = crops;
                     prepared.summary.strips = notes.strips;
                     prepared.summary.page_inputs = notes.inputs;
+                    prepared.summary.orientation = orientations.get(page).copied();
                     Ok(prepared)
                 }
                 Err(error) => Err(PipelineError::Vision { page, error }),

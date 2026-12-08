@@ -433,6 +433,7 @@ fn a05_scan_job_output_holds_no_document_text() {
         readers: &[],
         tiebreaks: &[],
         tiebreak_context: tiebreak::Context::default(),
+        orientation: scand::orient::Setting::Auto,
         strict: false,
         show_text: false,
         name_model: None,

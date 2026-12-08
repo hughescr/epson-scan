@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 
 use crate::image::Image;
 use crate::page::{Page, Rect};
-use crate::stage::{Ctx, GeoOp, Kind, Output, StageSpec, Touch, background};
-use crate::stages::{geometry, ink, marks, paper, sensor};
+use crate::stage::{Ctx, GeoOp, Kind, Output, RotatedBlock, StageSpec, Touch, background};
+use crate::stages::{geometry, ink, marks, orient, paper, sensor};
 
 /// A variant after its stages ran, before file encoding.
 pub struct Rendered {
@@ -25,6 +25,8 @@ pub struct Rendered {
     pub out: Output,
     /// Each truth line's box in the output image (bounding box of the mapped clean box).
     pub line_boxes: Vec<Rect>,
+    /// The block a `rotate_block` stage turned, if any.
+    pub rotated: Option<RotatedBlock>,
 }
 
 /// Stages run in the order a page physically meets them, whatever order they are listed in.
@@ -45,7 +47,7 @@ pub fn render(page: &Page, pages: &BTreeMap<String, Arc<Page>>, specs: &[StageSp
         applied.push(json!({ "stage": spec.kind.name(), "result": info }));
     }
     // Lines pushed off the page by the feed geometry are lost.
-    let boxes: Vec<Rect> = page.boxes.iter().map(|b| ctx.forward_rect(b)).collect();
+    let boxes: Vec<Rect> = page.boxes.iter().enumerate().map(|(i, b)| ctx.forward_rect(ctx.moved.get(&i).unwrap_or(b))).collect();
     for (i, b) in boxes.iter().enumerate() {
         if b.x0 < 0 || b.y0 < 0 || b.x1 > img.w as i64 || b.y1 > img.h as i64 {
             ctx.note("crop", Touch::Damaged, i);
@@ -59,6 +61,7 @@ pub fn render(page: &Page, pages: &BTreeMap<String, Arc<Page>>, specs: &[StageSp
         inserted: ctx.inserted,
         out: ctx.out,
         line_boxes: boxes,
+        rotated: ctx.rotated,
     }
 }
 
@@ -68,6 +71,11 @@ fn apply_stage(spec: &StageSpec, mut img: Image, ctx: &mut Ctx) -> (Image, Value
         Kind::ScaleError => geometry::scale_error(spec, &img, ctx),
         Kind::FeedJitter => geometry::feed_jitter(spec, &img, ctx),
         Kind::TranslateCrop => geometry::translate_crop(spec, &img, ctx),
+        Kind::Turn90 => orient::turn(90, &img, ctx),
+        Kind::Turn180 => orient::turn(180, &img, ctx),
+        Kind::Turn270 => orient::turn(270, &img, ctx),
+        Kind::ExifOrientation => orient::exif_orientation(spec, &img, ctx),
+        Kind::RotateBlock => orient::rotate_block(spec, &img, ctx),
         Kind::ResampleDpi => {
             let dpi = spec.i("dpi") as u32;
             let (nw, nh) = (
@@ -119,9 +127,16 @@ fn apply_stage(spec: &StageSpec, mut img: Image, ctx: &mut Ctx) -> (Image, Value
                     ctx.out.quality = spec.i("quality") as u8;
                     json!({ "quality": ctx.out.quality })
                 }
-                Kind::Skew | Kind::ScaleError | Kind::FeedJitter | Kind::TranslateCrop | Kind::ResampleDpi => {
-                    unreachable!("handled above")
-                }
+                Kind::Skew
+                | Kind::ScaleError
+                | Kind::FeedJitter
+                | Kind::TranslateCrop
+                | Kind::ResampleDpi
+                | Kind::Turn90
+                | Kind::Turn180
+                | Kind::Turn270
+                | Kind::ExifOrientation
+                | Kind::RotateBlock => unreachable!("handled above"),
             };
             (img, info)
         }

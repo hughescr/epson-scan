@@ -658,6 +658,150 @@ executable are fast. Installation therefore runs one warm-up recognition.
 
 With no readers the Vision text is the text layer.
 
+### Page orientation (built)
+
+Each page is brought upright before layout when its text says clearly which
+way is up (`src/orient.rs`, `src/orient/detect.rs`, `src/orient/exif.rs`).
+There is one coordinate space: the pixels of the page as shown (its file's
+tag applied, then its turn, if it was turned). Vision's boxes, the layout,
+the block crops and their masks, the page readers' images, the tiebreaker's
+pictures and the PDF page all refer to it.
+
+**EXIF.** Vision and the decoder (`DecodedImage::decode`) both apply a
+JPEG's orientation tag, all eight values, mirrored ones included. An
+untagged page, or tag 1, is decoded as before. A tagged page is decoded into
+a buffer of its own, its pixels are permuted into a second buffer in the
+order shown (an exact permutation, 64-pixel tiles for the transposing tags),
+and the first buffer is freed before the image is made from the second. The
+header (`ImageHeader`) gives the size as shown. The PDF writer embeds the
+JPEG untouched and draws it with the tag's matrix on a page of the shown
+size. A page reader that reads whole pages gets, for a tagged or turned
+page, a lossless PNG of the page as shown (a JPEG at quality 0.95 if the PNG
+would pass 32 MiB), since a reader might not apply the tag.
+
+**Turning.** The turn is applied by giving the page's bytes a new
+orientation tag, the composite of the file's tag and the turn
+(`exif::retag`: the tag value is changed in place, or a 36-byte APP1
+segment is added after the JFIF segment, and an old EXIF segment without
+the tag is renamed APP15). The JPEG data is not touched, so the turn is
+lossless, keeps the resolution, and the PDF still embeds the scanner's JPEG.
+The copy is used only if `ImageIO` and the PDF writer's own reader both read
+the new tag back. Everything after the decision decodes the retagged bytes.
+
+**Detection.** Vision's accurate level gives each line's four corners in
+text order, so the top edge (top-left to top-right, plus bottom-left to
+bottom-right) points along the text. Each line within 30° of a right angle
+votes for that quarter turn with its non-space characters; lines further
+off count only in the total. The confidence is the winning direction's
+share of all characters. With `auto`, the page is turned only when at
+least 20 characters run in the winning direction and the confidence is at
+least 0.8. Fewer than 20 characters in all: the page is read once more
+turned 180° (one Vision pass over those pages only), and that reading
+decides if it has enough text in a clear direction (Vision reads some
+upside-down pages, a dense table in the measurements, as nothing). Enough
+text but no such majority: left as scanned. A turned page is read again,
+upright, from its retagged bytes, and the turn stands only if that reading
+is upright by the same rule; otherwise the page keeps its first reading and
+its own bytes, as scanned. That check exists because Vision
+guesses a page's orientation from the text it finds first: on a page of
+5 pt print with one turned block of larger print it read only the block (22
+words of 89), which then looked like a page turned 90°, with confidence
+1.00. A wrong turn is worse than none, so every uncertain case leaves the
+page as scanned and says why in the page summary. Mirrored pages are
+handled only through the EXIF tag. `--orientation` (config key
+`orientation`) is `auto` (default), `off` (the tag is still applied) or a
+forced turn `90`, `180`, `270` for testing: every page is turned whatever
+detection says (detection is still reported), and a turned page that
+Vision cannot read keeps its first reading. A forced `0` is `off` that
+still reports detection. A page that cannot be turned or read again is left
+as scanned (`Failed`).
+
+Page readers: a page whose file is shown as stored is sent to the page
+readers before Vision answers, so that they read while Vision works. A page
+that Vision's answer turns is sent again, as shown, and the reading of its
+file is dropped: one extra page-reader call per turned page (every page
+with a forced turn). A tagged or turned page is sent as shown, made by
+decoding it again; its working bytes (8 bytes a pixel) are reserved from
+the run's crop budget while it is made. `scan --blank-check ocr` confirms a
+blank side with its first Vision pass, before the upside-down look: a side
+the pixel rule calls blank whose few marks Vision reads only the right way
+up is dropped.
+
+Methods considered: (a) the direction of Vision's line corners, (b) reading
+a reduced copy at several orientations, (c) pixel statistics. (a) costs
+nothing: it reads the result of the pass that is made anyway. (b) costs a
+Vision pass per orientation: the accurate level on a 1024 or 1536 px copy
+took about as long as the full page (~200 ms), and the fast level on a 1024
+px copy matched only 45 % of the upright words and almost none on turned
+pages. (c) was not built: line profiles tell 0°/180° from 90°/270° but not
+0° from 180° without glyph-shape rules, and (a) was already right on every
+page in the measurements. Geometry against a second reading: the first
+pass's boxes could have been mapped into the upright frame instead of
+reading the turned page again. Over the 198 turned pages below, Vision's
+bag-of-words error (missing or extra words, order ignored) was lower on the
+upright re-reading on 74 pages and on the first pass on 55 (69 equal); the
+totals favour the first pass (1,259 against 1,700) only through three pages
+(`rd_w2`, `rd_w2_trap`, `fine_5pt`) where Vision misses a block of small
+print on the upright page and reads it on the turned one. Without them the
+re-reading is better (793 against 915). With the re-reading a turned page
+reads as the same page scanned upright, and the second reading is what
+confirms the turn.
+
+*Measured* (synthetic pages, `tools/synth` orientation family; 66 pages
+from the 19 stress pages and the 47 realistic ones):
+
+| Variants | Pages | Right | Left as scanned | Wrong turn |
+|---|---|---|---|---|
+| upright (`clean`) | 66 | 66 | 0 | 0 |
+| turned 90° / 180° / 270° | 198 | 198 | 0 | 0 |
+| EXIF tags 1 to 8 (4 pages) | 32 | 32 | 0 | 0 |
+| one turned block on an upright page | 128 | 93 upright | 35 | 0 |
+| a large picture over a letter, 4 turns | 4 | 4 | 0 | 0 |
+| near-empty (one line of 8 characters) and blank, 4 turns | 8 | 0 | 8 | 0 |
+
+The lowest confidence of a decision on a whole page was 0.92 (a margin
+stamp); the 35 mixed pages left as scanned had confidences 0.57 to 0.79,
+and one more (the 5 pt page above) was left as scanned by the check of
+the second reading. Tilt (6 pages × 4 turns, rotated after the turn): at
+±5° and ±15° all 96 pages were turned right; at ±45° Vision read almost
+nothing (0 to 4 characters a page) on all 48 pages, which were left as
+scanned. Deskew would not help orientation within ±15°, and on these pages
+a tilt of 45° was beyond what Vision reads; no deskew step is built.
+
+Vision's text (`synth score`, 66 pages a variant): on turned pages with
+orientation off, the word error (word-level edit distance against the truth,
+order counted) is 89 % to 97 %, because the lines come out in the turned
+page's order; turned upright it is 31.1 % to 31.2 %, the same as the upright
+pages' 31.2 %. Upright and EXIF pages give the same text as before the
+change on every page but one, which differs by one word between any two
+runs of the same binary (Vision is not deterministic there). On upright
+pages the orientation step adds a header read and one pass over Vision's
+lines: 66 upright pages, Vision only, took 11.72 s before the change and
+11.87 s with it (means of 5 interleaved runs; the runs of each spread over
+2.7 s), so the overhead is under the noise of the measurement.
+
+The readers (`synth score` word error; 27 pages: the 19 stress pages and 8
+realistic ones, each upright, turned three ways and, for 4 pages, with EXIF
+tags 1 to 8): on upright pages Paddle (blocks) and Ovis (whole page) gave
+the same score on all 27 pages before and after the change (25.7 % and
+24.5 %). On turned pages with orientation off, Paddle's error was 43 % to
+82 % and Ovis's 28 % to 32 %; turned upright, 25.4 % to 25.7 % and 24.5 %,
+the same as upright. On the 18 EXIF-tagged pages that both runs read in
+full, Paddle's error fell from 3,801 words to 1,259 and Ovis's from 1,472 to
+1,228 (before the change the block crops and masks of a tagged page did
+not match its pixels, and Ovis got the file as stored).
+
+Memory: a tagged or turned page holds two full-size buffers while it is
+turned, one of them only until the permutation ends. For a 12000 × 8292
+colour page that is 2 × 398 MB (4 bytes a pixel), 2 × 99.5 MB for grey. A
+run of that page, turned 90° by detection, with a block reader and a page
+reader, peaked at 1.10 to 1.36 GB (macOS peak memory footprint, 3 runs);
+the same page upright, with the same readers, at 0.33 GB. Beyond the
+rasters: the retagged JPEG of each turned page is kept beside its file
+until the run ends (the PDF embeds it), and the page as shown for a page
+reader is first encoded as PNG in full; only then is its size checked
+against 32 MiB and a JPEG made instead.
+
 ### Layout (built)
 
 Vision lists lines in its own order, which interleaves side-by-side columns.
@@ -736,10 +880,11 @@ read down each column in turn.
      limits are as without a mask. A crop that no painted run touches is cut
      exactly as without a mask, and so is a crop whose page is not 8-bit grey
      or 8-bit RGB without alpha (its own format is kept), whose painting
-     buffer would be over 64 MiB, or whose pixels cannot be had. A page whose
-     orientation tag turns it is not masked: Vision gives that page's boxes
-     in the turned page's coordinates while crops are cut from the stored
-     pixels (the crops themselves are misplaced there too). The dispute
+     buffer would be over 64 MiB, or whose pixels cannot be had. Vision's
+     boxes, the crops and their masks are all in the pixels of the page as
+     shown, upright (Page orientation, above), so a page whose file carries
+     an orientation tag, or that was turned, is cut and masked like any
+     other. The dispute
      tiebreaker's pictures are not masked; they keep neighbours out with
      their own padding rule (Dispute tiebreaking, below).
    - OvisOCR2 reads **a whole page per call** with the prompt its model card
@@ -1360,9 +1505,11 @@ can be mixed (`src/reader/engine.rs`).
     cutting of the other readers' blocks, so neither waits for the other; its
     pages are reshaped in batches of the reader's batch size (8 pages), by up
     to 4 scoped threads. Before a page is decoded its header is read
-    (`Cutter::page_header`): a page with an orientation tag other than 1, one
-    whose header cannot be read, and one whose working bytes (width × height ×
-    4 × 2) pass 512 MiB are queued as scanned without a decode; any other page
+    (`Cutter::page_header`, which gives the size as shown): a page whose
+    header cannot be read, and one whose working bytes (width × height ×
+    4 × 2) pass 512 MiB are queued as the other page readers get them
+    (their file, without a decode, or for a tagged or turned page the page
+    as shown, which is decoded once more within the budget); any other page
     reserves its working bytes from the run's crop budget (the producer waits
     for room, the reservation is given back when the page is done), so the
     pages reshaped at once are bounded by bytes as well as by threads. The
@@ -1588,9 +1735,12 @@ and final PDF size vs. the all-JPEG version.
 
 The Vision module keeps the four corners of every line and word, which give
 the line angle, and the PDF writer writes a line along its baseline when it is
-tilted by more than about 2°. Not yet handled: the layout grouping assumes
-horizontal lines, and the readers' crops are upright rectangles. Required
-changes:
+tilted by more than about 2°. A whole page turned by a quarter turn is
+brought upright before layout (Page orientation, above). This section is
+about text at other angles within a page, and about a turned block on an
+otherwise upright page, which Page orientation leaves as it is. Not yet
+handled: the layout grouping assumes horizontal lines, and the readers'
+crops are upright rectangles. Required changes:
 
 1. **Separate rotated lines.** Lines more than ~3° off horizontal (and anything
    a model or a heuristic marks as handwriting) leave the block path and are
@@ -1607,10 +1757,12 @@ changes:
 5. **Keep handwriting as image, not stencil.** 1-bit thresholding loses faint
    pencil and coloured ink; put handwriting regions in the image layer
    (greyscale or colour, ~300 dpi) and keep the OCR text over them.
-6. **Open question for the experiments:** whether Vision finds strongly
-   rotated text at all. If it misses notes beyond some angle, add a fallback:
-   detect ink outside known text, try rotations, and run Vision again on the
-   rotated crop.
+6. **Strongly rotated text.** On whole synthetic pages Vision read text tilted
+   by 15° as well as level text, and text tilted by 45° not at all (0 to 4
+   characters a page; Page orientation, above). For notes beyond some angle,
+   add a fallback: detect ink outside known text, try rotations, and run
+   Vision again on the rotated crop. Where that angle lies between 15° and
+   45°, and whether a small note behaves like a whole page, is not measured.
 
 ## Resolution experiments (Stage 4)
 
@@ -1743,7 +1895,9 @@ first needs them:
 - Whether the scanner re-announcing itself (for example after a Wi-Fi drop)
   with paper still loaded would start an unwanted scan.
 - The `PARA` token for double-feed detection, and whether to enable it.
-- Pages fed upside down are not handled; the rotated-text work may cover it.
+- Whether real scans show pages that Page orientation leaves as scanned
+  (mixed-orientation pages, pages of tiny print) often enough to need more
+  than the 180° probe; only synthetic pages have been measured.
 - Local Network permission and notifications for a launchd-started binary
   (see macOS permissions).
 - A G4 or JBIG2 encoder (Stage 3).

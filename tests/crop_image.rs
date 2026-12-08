@@ -702,24 +702,117 @@ fn a_large_grey_block_is_painted_by_its_true_size_and_colour_over_the_limit_is_n
     );
 }
 
+/// Where the pixel shown at `(x, y)` is stored, for EXIF orientation `tag`
+/// on an image stored `width` x `height` (the EXIF 2.3 table, written out
+/// here independently of the crate's own).
+fn stored_at(tag: u16, x: usize, y: usize, width: usize, height: usize) -> (usize, usize) {
+    let (right, bottom) = (width - 1, height - 1);
+    match tag {
+        1 => (x, y),
+        2 => (right - x, y),
+        3 => (right - x, bottom - y),
+        4 => (x, bottom - y),
+        5 => (y, x),
+        6 => (y, bottom - x),
+        7 => (right - y, bottom - x),
+        8 => (right - y, x),
+        _ => unreachable!(),
+    }
+}
+
 #[test]
-fn a_page_turned_by_its_exif_tag_is_masked_in_its_stored_pixels_like_the_plain_crop() {
+fn every_orientation_tag_is_decoded_as_shown_pixel_for_pixel() {
     if !decoder_available() {
         return;
     }
-    // The decoder and the plain crops ignore the orientation tag (the page
-    // is 900 x 360 as stored); the masked crop does too, so its runs, in
-    // the same stored pixels as the crop, land on the same ink.
+    let jpeg = fixture("upright.jpg");
+    let stored = DecodedImage::decode(&jpeg).unwrap().rgba().unwrap();
+    let (width, height) = (900_usize, 360_usize);
+    assert_eq!((stored.width(), stored.height()), (900, 360));
+    for tag in 1..=8_u16 {
+        let shown = DecodedImage::decode(&with_orientation(&jpeg, tag))
+            .unwrap()
+            .rgba()
+            .unwrap();
+        let (sw, sh) = if tag >= 5 {
+            (height, width)
+        } else {
+            (width, height)
+        };
+        assert_eq!(
+            (shown.width() as usize, shown.height() as usize),
+            (sw, sh),
+            "tag {tag}"
+        );
+        let mut wrong = 0_usize;
+        for y in 0..sh {
+            for x in 0..sw {
+                let (sx, sy) = stored_at(tag, x, y, width, height);
+                let a = &shown.pixels()[(y * sw + x) * 4..][..3];
+                let b = &stored.pixels()[(sy * width + sx) * 4..][..3];
+                wrong += usize::from(a != b);
+            }
+        }
+        assert_eq!(wrong, 0, "tag {tag}: pixels not where the tag shows them");
+    }
+}
+
+#[test]
+fn a_turned_page_is_cut_and_masked_in_its_shown_pixels() {
+    if !decoder_available() {
+        return;
+    }
+    // Shown with tag 6, the stored block (40, 55) 60 x 12 is the shown
+    // block (360 - 67, 40) 12 x 60: the same pixels, turned.
     let jpeg = fixture("upright.jpg");
     let turned = with_orientation(&jpeg, 6);
-    let decoded = DecodedImage::decode(&turned).unwrap();
-    assert_eq!((decoded.width(), decoded.height()), (900, 360));
-    let mask = runs(58..63, 40, 50);
-    let job = [MaskedRect::whole(rect(40, 55, 60, 12), &mask)];
-    let a = read_png(ImageIoCutter.cut_masked(&jpeg, &job)[0].as_ref().unwrap());
-    let b = read_png(ImageIoCutter.cut_masked(&turned, &job)[0].as_ref().unwrap());
-    assert_eq!((b.width, b.height), (60, 12));
-    assert_eq!(a.pixels, b.pixels);
+    let stored = read_png(
+        ImageIoCutter.cut(&jpeg, &[rect(40, 55, 60, 12)])[0]
+            .as_ref()
+            .unwrap(),
+    );
+    let shown = read_png(
+        ImageIoCutter.cut(&turned, &[rect(293, 40, 12, 60)])[0]
+            .as_ref()
+            .unwrap(),
+    );
+    assert_eq!((shown.width, shown.height), (12, 60));
+    assert_eq!(shown.channels, stored.channels);
+    for y in 0..60 {
+        for x in 0..12 {
+            let (sx, sy) = stored_at(6, x, y, 60, 12);
+            assert_eq!(shown.pixel(x, y), stored.pixel(sx, sy), "shown ({x}, {y})");
+        }
+    }
+
+    // A 200 x 120 grey page with one black square, stored at columns 50..60
+    // of rows 30..40: shown with tag 6, at columns 80..90 of rows 50..60.
+    let page = png(
+        200,
+        120,
+        8,
+        0,
+        &grey_page(200, 120, &[(50..60, 30..40)]),
+        &[],
+    );
+    let page = DecodedImage::decode(&page).unwrap().jpeg(1.0).unwrap();
+    let turned = with_orientation(&page, 6);
+    let block = rect(70, 40, 30, 30);
+    let masked = |mask: &[Run]| {
+        let cut = ImageIoCutter.cut_masked(&turned, &[MaskedRect::whole(block, mask)]);
+        let crop = read_png(cut[0].as_ref().unwrap());
+        let darkest = crop.pixels.iter().copied().min().unwrap();
+        (crop, darkest)
+    };
+    let (plain, darkest) = masked(&[]);
+    assert!(darkest < 40, "the square is in the crop");
+    assert!(plain.level(15, 15) < 40, "at shown (85, 55)");
+    // A mask in the shown pixels paints the square out.
+    let (_, darkest) = masked(&runs(48..62, 78, 92));
+    assert!(darkest > 200, "darkest {darkest}");
+    // The same mask in the stored pixels misses it.
+    let (_, darkest) = masked(&runs(28..42, 48, 62));
+    assert!(darkest < 40, "darkest {darkest}");
 }
 
 // ---- enlarged grayscale crops (the dispute tiebreaker) --------------------------
@@ -1203,21 +1296,27 @@ fn a_header_gives_the_size_and_orientation_without_a_decode() {
     let jpeg = fixture("upright.jpg");
     let header = ImageIoCutter.page_header(&jpeg).unwrap().unwrap();
     assert_eq!((header.width, header.height), (900, 360));
-    assert!(header.is_upright(), "{header:?}");
+    assert_eq!(header.orientation, None, "{header:?}");
     assert_eq!(header.working_bytes(), 900 * 360 * 8);
-    // The same page tagged as turned, and as upright.
+    // The same page tagged as turned (its size as shown), and as upright.
     let turned = ImageIoCutter
         .page_header(&with_orientation(&jpeg, 6))
         .unwrap()
         .unwrap();
     assert_eq!(turned.orientation, Some(6), "{turned:?}");
-    assert!(!turned.is_upright());
-    assert_eq!((turned.width, turned.height), (900, 360));
+    assert_eq!((turned.width, turned.height), (360, 900));
+    assert_eq!(turned.working_bytes(), 900 * 360 * 8);
+    let flipped = ImageIoCutter
+        .page_header(&with_orientation(&jpeg, 3))
+        .unwrap()
+        .unwrap();
+    assert_eq!((flipped.width, flipped.height), (900, 360));
     let up = ImageIoCutter
         .page_header(&with_orientation(&jpeg, 1))
         .unwrap()
         .unwrap();
-    assert!(up.is_upright(), "{up:?}");
+    assert_eq!(up.orientation, Some(1), "{up:?}");
+    assert_eq!((up.width, up.height), (900, 360));
     // Not an image, and nothing at all.
     assert!(ImageIoCutter.page_header(b"not an image").is_err());
     assert!(ImageIoCutter.page_header(b"").is_err());

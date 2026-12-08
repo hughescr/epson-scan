@@ -286,6 +286,29 @@ fn defaults_are_no_readers_eight_workers_and_300_dpi() {
 }
 
 #[test]
+fn orientation_is_auto_by_default_and_takes_off_or_a_quarter_turn() {
+    use crate::orient::{Setting, Turn};
+    let parsed = parse_args(&args(&["--out", "o.pdf", "a.jpg"])).unwrap();
+    assert_eq!(parsed.orientation, Setting::Auto);
+    for (word, setting) in [
+        ("auto", Setting::Auto),
+        ("off", Setting::Off),
+        ("0", Setting::Force(Turn::None)),
+        ("90", Setting::Force(Turn::Cw90)),
+        ("180", Setting::Force(Turn::Cw180)),
+        ("270", Setting::Force(Turn::Cw270)),
+    ] {
+        let parsed =
+            parse_args(&args(&["--out", "o.pdf", "--orientation", word, "a.jpg"])).unwrap();
+        assert_eq!(parsed.orientation, setting, "{word}");
+    }
+    for bad in ["45", "up", "-90"] {
+        let message = error(&["--out", "o.pdf", "--orientation", bad, "a.jpg"]);
+        assert!(message.contains("--orientation"), "{message}");
+    }
+}
+
+#[test]
 fn by_default_there_are_no_tiebreak_tiers_and_the_context_is_the_document() {
     let parsed = parse_args(&args(&["--out", "o.pdf", "a.jpg"])).unwrap();
     assert!(parsed.tiebreaks.is_empty());

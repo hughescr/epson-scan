@@ -49,6 +49,7 @@ slightly rotated line).
 scand process --out FILE.pdf [--reader SPEC]... [--workers N] [--dpi N] \
     [--expected FILE.json] [--dump-readings DIR] [--reader-timeout SECS] \
     [--allow-remote-readers] [--show-text] [--strict] \
+    [--orientation auto|off|0|90|180|270] \
     [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none] PAGE.jpg...
 ```
 
@@ -79,6 +80,39 @@ readings and why, readings kept re-ordered, the crops cut, and per reader the
 scope, calls made, calls failed, readings the guardrail dropped, readings kept
 re-ordered, and wall time. Details are in the module
 docs of `src/pipeline.rs`.
+
+**Page orientation.** Each page is brought upright, when its text says
+clearly which way is up, before layout. A JPEG's EXIF orientation tag (all
+eight values, mirrored ones included) is applied first. Then the direction of
+the text Vision found decides whether the page is turned 90°, 180° or 270°:
+each line's corners give the direction its text runs, and the direction that
+holds the most of the page's characters wins. With `--orientation auto` (the
+default) a page is turned only when at least 20 characters run in that
+direction and they are at least 80 % of the page's characters (the
+confidence), and only if the turned page then reads upright; otherwise it is
+left as scanned, because a wrong turn is worse than none. A page with fewer
+than 20 characters in all is read once more upside down, which finds pages
+whose upside-down text Vision does not read. Layout, crops, masks, the
+readers, the tiebreaker's pictures and the PDF all use the page as Vision
+read it last: upright when it was turned. The PDF page is shown that way and
+its text layer lies on the printed words. An upright page is read once, as
+before; a turned page is read a second time, upright. A page reader is sent
+an untagged page before Vision has answered, so that it reads while Vision
+works; a page that is then turned is sent again as shown, and the first
+reading is dropped (one extra page-reader call per turned page).
+`--orientation off` leaves pages as scanned (the EXIF tag is still applied),
+and `--orientation 90|180|270` turns every page that much clockwise, for
+testing (`0` is the same as `off`, but still reports what detection found).
+Each page's summary has an `orientation:` line (`turned 90° clockwise;
+detected 90° turn, confidence 1.00, 983 characters`, or why the page was
+left as scanned), and one line before the pages counts the pages upright,
+turned and left as scanned. Limits: on the synthetic test pages Vision read
+almost nothing (0 to 4 characters) on pages tilted by 45°, which are then
+left as scanned; mirrored pages are handled only through the EXIF tag; a
+page whose text runs two ways without an 80 % majority (a turned table
+beside upright text) is left as scanned; `scan --blank-check ocr` decides
+that a side is blank from its first Vision pass, before the upside-down
+look. Measurements are in `DESIGN.md` (Page orientation).
 
 The guardrail drops a reading only if it differs from Vision's words in more
 than 30 % of them **and** in more than 2 words, so one good fix in a short
@@ -344,8 +378,8 @@ most of those lines are painted over with the paper colour around them, and the
 crop keeps its size. Wherever a pixel might be the block's own ink (the gap
 right next to its own lines, its own words' boxes), it is left alone, so a
 neighbour's text close to the block can stay in view; a crop is sent unpainted
-if its page is not 8-bit grey or RGB without alpha, is turned by an orientation
-tag, or the mask would be too large. The tiebreaker's pictures are not painted.
+if its page is not 8-bit grey or RGB without alpha, or the mask would be too
+large. The tiebreaker's pictures are not painted.
 A block with no
 words is not cut or read. A block that cannot be cut, or a failed block call,
 costs only that block's reading.
@@ -499,8 +533,7 @@ that a page of fewer than 448 x 448 pixels is enlarged to the model's
 minimum. A page is also read as scanned, and left untouched, when its median
 grey is below 128 (a dark page), Vision found no words, fewer than 5 words
 with 2 or more letters or digits were found, the page is not the size Vision
-read, the image carries an orientation tag other than upright, or reshaping it
-would take more than 512 MiB of memory (width x height x 8 bytes; the page is
+read, or reshaping it would take more than 512 MiB of memory (width x height x 8 bytes; the page is
 not decoded). Compaction alone is skipped when the compacted page would keep
 more than 90 % of the page's area; the scaling to the print size still
 applies. The run summary of each page says what was done (`page input
@@ -580,6 +613,7 @@ scand scan HOST [--port 1865] [--dpi 300] [--out-dir DIR] [--spool-dir DIR] \
     [--blank-check ocr|pixels] [--blank-threshold X] \
     [--reader SPEC]... [--workers N] [--reader-timeout SECS] [--allow-remote-readers] \
     [--show-text] [--strict] [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none] \
+    [--orientation auto|off|0|90|180|270] \
     [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS]
 ```
 
@@ -782,7 +816,7 @@ scand daemon [--config FILE] [--print-config] [--observe-only] [--duration SECS]
     [--scanner-address IP] [--scanner-fingerprint HEX] [--settle SECS] \
     [--notify | --no-notify] [--pin-file FILE] \
     [--shutdown-wait SECS] [the settings of scand scan: --dpi, --out-dir, --spool-dir,
-    --reader, --tiebreak, --tiebreak-context, --workers, --reader-timeout,
+    --reader, --tiebreak, --tiebreak-context, --orientation, --workers, --reader-timeout,
     --allow-remote-readers, --name-model, --name-context, --name-timeout,
     --keep-spool, --on-failure, --blank-check, --blank-threshold, --strict]
 ```
@@ -919,7 +953,7 @@ specs name models, never keys).
 }
 ```
 
-The keys are `readers`, `tiebreaks`, `tiebreak_context`, `out_dir`,
+The keys are `readers`, `tiebreaks`, `tiebreak_context`, `orientation`, `out_dir`,
 `spool_dir`, `dpi`, `settle_seconds`, `notify`, `workers`,
 `reader_timeout_seconds`, `allow_remote_readers`, `name_model`, `name_context`,
 `name_timeout_seconds`, `blank_check`, `blank_threshold`, `on_failure`, `keep_spool`, `strict`, `scanner_address`,
@@ -1027,8 +1061,8 @@ seed gives byte-identical output. There are two page families:
 cd tools/synth
 cargo build --release
 ./target/release/synth pages       # clean pages -> out/clean (needs zsh and ImageMagick `magick`)
-./target/release/synth generate    # variants -> out/ (stress: 2242, about 1.2 GB, about 30 s on 6 cores)
-./target/release/synth generate --set everyday   # the 300-image everyday subset -> out-everyday/ (see below)
+./target/release/synth generate    # variants -> out/ (stress: 2349, about 1.3 GB, about 30 s on 6 cores)
+./target/release/synth generate --set everyday   # the 326-image everyday subset -> out-everyday/ (see below)
 ./target/release/synth stages      # every stage with its parameter range per severity
 ./target/release/synth docs        # the realistic documents, their pages and trap twins
 ```
@@ -1043,13 +1077,13 @@ point both commands at their own directories:
 ```
 
 The realistic family is 47 clean pages (36 base pages plus 11 trap pages) and
-5546 variants, about 3.7 GB. Show-through, which blends one page into another,
+5797 variants, about 3.8 GB. Show-through, which blends one page into another,
 only uses pages of the same family, so adding the realistic pages to a clean
 directory leaves every stress variant byte-identical.
 
 `out/`, `out-realistic/` and `out-everyday/` are git-ignored; nothing they contain is committed.
 `synth generate` takes `--pages`, `--stages`, `--severities mild,typical,harsh`,
-`--families clean,single,mix`, `--seed` and `--jobs`.
+`--families clean,single,mix,orientation` (default all four), `--seed` and `--jobs`.
 
 Stress pages come from `pages/render.zsh`; realistic pages come from the
 document generators in `src/docs/` (the same ImageMagick `magick`, one batched
@@ -1113,7 +1147,8 @@ stages at 3 severities, for attributing an error to one defect) and 9 mixes
 (7 named recipes of mild and typical stages plus 2 seeded random ones).
 Variant ids are `<page>__clean`, `<page>__<stage>-<severity>` and
 `<page>__mix<N>-<recipe>`. Files are `out/variants/<page>/<id>.{jpg,png,json}`
-(1-bit output is PNG); `out/index.json` lists them all.
+(1-bit output is PNG); `out/index.json` lists them all. The turned-page
+variants described next are a fourth family, `orientation`, on top of these 118.
 
 Each `<id>.json` manifest records the clean page, the variant seed, the ordered
 stages with every parameter and its own seed, the output encoding, the
@@ -1136,10 +1171,96 @@ encoding) whatever order a recipe lists them in. Run `cargo test`,
 `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` inside
 `tools/synth` to check the crate.
 
+### Turned pages (family `orientation`)
+
+Pages come out of a feeder turned, and one block of text on an otherwise
+upright page can be turned too. The `orientation` family covers three cases.
+It has no severity (`"severity": null` in the manifest and in its stage), it is
+a separate family that no mix or single-defect variant draws from, and it
+changes no other variant's id, seed or file. Turns and
+mirrors are exact pixel permutations (no resampling), so the pixels are the
+upright page's and the line boxes follow by arithmetic. Truth text and line
+order do not change.
+
+| Variant id | Stage | What it is | Per page |
+|---|---|---|---|
+| `<page>__turn90`, `__turn180`, `__turn270` | `turn_90`, `turn_180`, `turn_270` | the whole page turned clockwise by that angle; the image of a 90 or 270 turn has width and height swapped | 3 |
+| `<page>__mixed90`, `__mixed270` | `rotate_block` | one block of 2 to 12 consecutive truth lines (at most 40% of the page, at least 24 characters) cut out, turned 90 or 270 degrees clockwise and pasted onto free paper of the same page; its old place is filled with paper colour. The page is otherwise upright | 2, or none |
+| `<page>__exif1` to `__exif8` | `exif_orientation` | the page stored so that a viewer honouring the JPEG EXIF Orientation tag (tag 1 to 8) shows it upright; the file carries an APP1 Exif segment with that tag | 8, on 4 pages |
+
+The block of a `mixed` variant is a seeded pick among the candidates. A
+candidate is a run of lines whose padded box (8 px) touches no other line box
+and holds at most 15% ink cells (4 x 4 px) that belong to no line of the block,
+and whose turned footprint lies on bare paper: at least 14 px clear of other
+ink and 24 px from the page edge. The pick prefers blocks of 3 or more lines
+whose box holds no foreign ink at all (ruled lines and frames would be left
+cut), then relaxes one condition at a time. A page with no candidate has no
+`mixed` variants: of the 66 pages, `page_ids` and `skew_neg` have none, so 64
+pages carry 2 each. The `block` tag in `tools/synth/everyday/pages.tsv` marks
+the pages that have one; `synth everyday --clean DIR` checks the tags against
+the page pixels, and `generate` stops if a `mixed` variant is planned for a
+page without a candidate.
+
+The EXIF variants exist only on `page_dense`, `page_table` (stress) and
+`rd_grocery`, `rd_w2` (realistic): a dense text page, a table, a thermal receipt
+and a tax form, none a trap twin, no two of one document. Eight variants on every
+page would be 528; four pages keep the family at 32. The stored pixels are
+the upright page, mirrored left to right for tags 2, 4, 5 and 7, then turned
+clockwise by 0 (tags 1, 2), 180 (3, 4), 270 (5, 6) or 90 (7, 8), so that the
+viewer's transform in the Exif 2.3 table undoes it; tag 1 stores the upright
+page. A test recomputes the table from the specification. `exiftool
+-Orientation -n` reads each tag back, and macOS ImageIO shows variants 2 to 8
+as variant 1 (the differences are JPEG noise only). The segment is a single
+IFD0 entry, `Orientation`, placed right after the JFIF APP0 segment.
+
+Every orientation manifest has an `orientation` object. Its common fields:
+
+- `kind`: `"turn"`, `"mixed"` or `"exif"`.
+- `stored_turn_cw`: the clockwise turn (0, 90, 180, 270) of the stored pixels
+  against the upright page, after the mirror when `mirrored` is true.
+- `mirrored`: the stored pixels are the upright page mirrored left to right.
+- `exif_orientation`: the tag number 1 to 8, or `null` when there is no tag.
+- `displayed_turn_cw`: the clockwise turn of the page as a tag-honouring viewer
+  shows it (for `turn` variants there is no tag, so it equals `stored_turn_cw`;
+  for `exif` and `mixed` variants it is 0).
+- `upright_fix_cw`: the clockwise turn the displayed page still needs to be
+  upright (270 for `turn90`, 180 for `turn180`, 90 for `turn270`, 0 otherwise).
+  A reader that ignores an EXIF tag works on the stored pixels instead: it must
+  turn them back by `360 - stored_turn_cw` and then undo the mirror if there is
+  one.
+
+```json
+{"kind": "turn",  "stored_turn_cw": 90,  "mirrored": false, "exif_orientation": null,
+ "displayed_turn_cw": 90, "upright_fix_cw": 270}
+{"kind": "exif",  "stored_turn_cw": 270, "mirrored": false, "exif_orientation": 6, "exif_meaning": "turn_90_cw",
+ "displayed_turn_cw": 0,  "upright_fix_cw": 0}
+{"kind": "mixed", "stored_turn_cw": 0,   "mirrored": false, "exif_orientation": null,
+ "displayed_turn_cw": 0,  "upright_fix_cw": 0,
+ "rotated_lines": [16, 17], "rotated_turn_cw": 90, "rotated_upright_fix_cw": 270,
+ "rotated_from": [245, 1711, 1790, 1815], "rotated_to": [2417, 1711, 2521, 3256]}
+```
+
+(Examples are `page_table__turn90`, `page_table__exif6` and
+`page_table__mixed90`.) `exif_meaning` names the viewer transform of the tag
+(`normal`, `mirror_horizontal`, `turn_180`, `mirror_vertical`, `transpose`,
+`turn_90_cw`, `transverse`, `turn_270_cw`). For `mixed` variants `rotated_lines`
+are the 0-based truth-line numbers of the turned block, `rotated_turn_cw` its
+turn, `rotated_upright_fix_cw` the turn that makes it upright again, and
+`rotated_from` and `rotated_to` the old and new pixel box `[x0, y0, x1, y1]`;
+`line_boxes` already hold the new boxes. The expected orientation of the page
+itself is upright (`upright_fix_cw` 0). The manifest's `stages[0].result` adds
+the search outcome (`placements`, `foreign_ink_cells`).
+
+`synth score` scores orientation variants like any other: the reading must
+still be the upright truth, so a reader that does not turn pages back shows up
+as a high error in the `turn_*` and `rotate_block` rows. They get their own
+stage rows in the per-stage totals.
+
 ### Everyday subset
 
-The full set is 66 pages x 118 variants, about 7,800 images: hours of OCR. For
-routine accuracy checks use the **everyday subset**, 300 of those images, and
+The full set is 66 pages x 118 defect variants plus the 358 orientation
+variants (66 x 3 turns, 64 x 2 mixed, 4 x 8 EXIF), 8,146 images: hours of OCR. For
+routine accuracy checks use the **everyday subset**, 326 of those images, and
 keep the full set as the infrequent checkpoint. It is a selection, not a new
 generation: an everyday variant has the same id, seed and pixels as the same
 variant in the full set (a test compares the files byte for byte).
@@ -1147,7 +1268,7 @@ variant in the full set (a test compares the files byte for byte).
 ```sh
 ./target/release/synth pages --family realistic --clean out-everyday/clean   # clean pages for the subset:
 ./target/release/synth pages --family stress    --clean out-everyday/clean   # all 66 in one directory
-./target/release/synth generate --set everyday     # -> out-everyday/ (300 images, 167 MB, about 13 s on 6 cores)
+./target/release/synth generate --set everyday     # -> out-everyday/ (326 images, 189 MB, about 15 s on 6 cores)
 ./target/release/synth plan --set everyday         # page, variant id, type, family and why each is there
 ./target/release/synth score --set out-everyday --readings DIR
 ./target/release/synth score --set out --readings DIR --subset everyday   # the same, from a full set directory
@@ -1157,27 +1278,38 @@ variant in the full set (a test compares the files byte for byte).
 `score --subset everyday` keeps the per-variant rows, the per-stage and
 severity totals and the trap section, restricted to the everyday variants.
 
-Shape: every page appears clean once; each of the 117 non-clean variant types
-(36 stages x 3 severities, 9 mixes) appears exactly twice, on two pages of
-different documents, so the size is the 66 pages plus 234 entries. Every page
-carries 3 or 4 degraded variants (30 pages 3, 36 pages 4). The 19 stress pages
-carry 64 entries, each on a different type, so 64 types pair a stress page with
-a realistic one; the 11 trap-twin pages carry 40 (their even share is 38.5),
-and a base page and its twin never carry the same type.
+Shape: every page appears clean once; each of the 130 non-clean variant types
+(36 stages x 3 severities, 9 mixes, 3 turns, 2 mixed-orientation types, 8 EXIF
+types) appears exactly twice, on two pages of different documents, so the size
+is the 66 pages plus 260 entries. The 16 EXIF entries (8 types x 2) fit only the
+4 EXIF pages and are not counted in the per-page balance: each EXIF page carries
+4 of them, each type sits on one stress and one realistic page. Without them
+every page carries 3 or 4 degraded variants (20 pages 3, 46 pages 4; 244
+entries). The 19 stress pages carry 76 entries, each on a different type, so 76
+types pair a stress page with a realistic one; the 11 trap-twin pages carry 41
+(their even share is 40.7), and a base page and its twin never carry the same
+type.
 
 Which page carries which type is stored in `tools/synth/everyday/table.tsv`,
 the source of truth; the files beside it are the data the rules read:
 
 - `pages.tsv`: every page, its document and suitability tags: `small_print`
   (small type or dense digits), `listing` (statement, ledger or table layout),
-  `receipt` (thermal receipt). A new page needs a row.
-- `stages.tsv`: per stage (all three severities) or `mix:<recipe>`, the tags it
+  `receipt` (thermal receipt), `block` (the page has a place to turn a block
+  of lines in place; 64 pages), `exif` (the 4 EXIF pages). A new page needs a row.
+- `stages.tsv`: per stage (all three severities), `mix:<recipe>` or orientation
+  type (`turn90`, `mixed270`, `exif5`: one type each), the tags it
   `needs` (every copy: `thermal_fade` and the `thermal_receipt` mix need
-  `receipt`, `dot_matrix` and the `dot_matrix_listing` mix need `listing`),
+  `receipt`, `dot_matrix` and the `dot_matrix_listing` mix need `listing`,
+  `mixed90` and `mixed270` need `block`, `exif1` to `exif8` need `exif`),
   `wants` (at least one copy: `resample_dpi`, `jpeg_quality`, `defocus`,
   `broken_strokes`, `colour_mode`, `ink_bleed`, `motion_blur`, `salt_pepper`
   want `small_print`) or `avoids` (`punch_holes`, `staples` and the
-  `stapled_bundle` and `annotated` mixes avoid `receipt`).
+  `stapled_bundle` and `annotated` mixes avoid `receipt`). An optional fifth
+  column, `pinned`, marks a type that fits only a few pages (the EXIF types):
+  its entries are spread evenly over the pages that can take them, one stress
+  and one realistic page each where possible, and stay out of the per-page
+  balance.
 - `emphasis.txt`: stages to run harsh-only. For a stage listed there the mild
   and typical variants leave the subset and the harsh variant goes on six pages
   of six different documents instead of two; the size does not change. None are
@@ -1189,7 +1321,7 @@ suitable pages first, most constrained types first, ties by a seeded hash) and
 only what the per-page balance needs is moved, along the shortest chain of valid
 moves. It is a pure function of the data, the previous table and the seed in
 the table header, so the same inputs always give the same table. Stability:
-adding one page moves 3 existing entries (the new page's even share, 234 / 67),
+adding one page moves 3 existing entries (the new page's even share, 244 / 67),
 removing one moves none or one entry besides the removed page's own; the tests
 check both. `generate`, `plan` and `score --subset` refuse a table that does not
 fit the current pages and rules and say to run `--update`. `--everyday DIR`

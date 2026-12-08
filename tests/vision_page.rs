@@ -13,6 +13,7 @@ use std::fs;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use scand::imageio::{DecodedImage, PixelRect};
 use scand::vision::{Line, Options, Page, TextRecognizer, VisionError, recognize_pages};
 
 const EXPECTED_LINES: [&str; 3] = [
@@ -293,14 +294,30 @@ fn with_orientation(jpeg: &[u8], orientation: u16) -> Vec<u8> {
     out
 }
 
+/// The dark pixels (under 128) of `box_` on `page`, the box widened by
+/// `grow` pixels on every side and kept inside the page.
+fn ink(page: &DecodedImage, box_: &scand::vision::Rect, grow: f64) -> usize {
+    let (w, h) = (f64::from(page.width()), f64::from(page.height()));
+    let x0 = (box_.x - grow).floor().clamp(0.0, w - 1.0);
+    let y0 = (box_.y - grow).floor().clamp(0.0, h - 1.0);
+    let x1 = (box_.right() + grow).ceil().clamp(x0 + 1.0, w);
+    let y1 = (box_.bottom() + grow).ceil().clamp(y0 + 1.0, h);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let rect = PixelRect {
+        x: x0 as u32,
+        y: y0 as u32,
+        width: (x1 - x0) as u32,
+        height: (y1 - y0) as u32,
+    };
+    let gray = page.crop_gray(rect).unwrap();
+    gray.pixels().iter().filter(|&&v| v < 128).count()
+}
+
 #[test]
-fn an_exif_turned_page_is_read_in_turned_coordinates_not_in_its_stored_pixels() {
-    // Vision honours the orientation tag of the bytes it is given: the text
-    // is read, but its boxes are where the text is on the page as displayed,
-    // scaled by the stored size. The page size, the block crops, their masks
-    // and the PDF all use the stored pixels, so on a page whose tag is not 1
-    // the boxes and the pixels disagree. The pipeline therefore does not
-    // mask the crops of such a page.
+fn every_tagged_page_is_read_in_the_pixels_it_decodes_to() {
+    // Vision applies the orientation tag of the bytes it is given, and so
+    // does the decoder: the page's size, and every box, are in the pixels of
+    // the page as shown, the ones its crops are cut from.
     if !vision_available() {
         return;
     }
@@ -309,15 +326,86 @@ fn an_exif_turned_page_is_read_in_turned_coordinates_not_in_its_stored_pixels() 
     let plain = recognizer.recognize(&jpeg).unwrap();
     let up = recognizer.recognize(&with_orientation(&jpeg, 1)).unwrap();
     assert_eq!(up, plain, "tag 1 is the stored page");
-    let first = &plain.lines[0].bounds;
-    assert!(first.x < 45.0 && first.y < 45.0, "{first:?}");
-    for tag in [3_u16, 6, 8] {
-        let turned = recognizer.recognize(&with_orientation(&jpeg, tag)).unwrap();
-        assert_eq!((turned.width, turned.height), (900, 360), "stored size");
-        assert_eq!(turned.lines[0].text, plain.lines[0].text, "tag {tag}");
-        let b = &turned.lines[0].bounds;
-        let moved = (b.x - first.x).abs() > 50.0 || (b.y - first.y).abs() > 50.0;
-        assert!(moved, "tag {tag}: {b:?} is where the stored text is");
+    for tag in 1..=8_u16 {
+        let bytes = with_orientation(&jpeg, tag);
+        let page = recognizer.recognize(&bytes).unwrap();
+        let shown = if tag >= 5 { (360, 900) } else { (900, 360) };
+        assert_eq!((page.width, page.height), shown, "tag {tag}");
+        let decoded = DecodedImage::decode(&bytes).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), shown, "tag {tag}");
+        // A mirrored page is not text Vision can read; the turned ones are.
+        if matches!(tag, 2 | 4 | 5 | 7) {
+            continue;
+        }
+        assert_eq!(page.lines.len(), 3, "tag {tag}");
+        assert_eq!(page.lines[0].text, plain.lines[0].text, "tag {tag}");
+        let (w, h) = (f64::from(page.width), f64::from(page.height));
+        for line in &page.lines {
+            assert_inside(&line.bounds, 0.0, 0.0, w, h, "line box in image");
+            // The line's box holds its ink: little more is found around it.
+            let inside = ink(&decoded, &line.bounds, 0.0);
+            let around = ink(&decoded, &line.bounds, 6.0);
+            assert!(
+                inside > 200,
+                "tag {tag}: {:?} has {inside} ink pixels",
+                line.text
+            );
+            assert!(
+                inside * 100 >= around * 97,
+                "tag {tag}: {:?} holds {inside} of the {around} ink pixels around it",
+                line.text
+            );
+            for word in &line.words {
+                assert!(
+                    ink(&decoded, &word.bounds, 0.0) > 20,
+                    "tag {tag}: no ink under {:?}",
+                    word.text
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_page_turned_by_any_quarter_is_found_turned_and_read_upright() {
+    use scand::orient::{Action, Orientation, Setting, Turn, recognize_upright};
+    if !vision_available() {
+        return;
+    }
+    let jpeg = fixture("upright.jpg");
+    let plain = recognize("upright.jpg");
+    // The tag shows the stored (upright) text turned; the page needs the
+    // opposite turn.
+    let cases = [
+        (Orientation::Up, Turn::None),
+        (Orientation::Right, Turn::Cw270),
+        (Orientation::Down, Turn::Cw180),
+        (Orientation::Left, Turn::Cw90),
+    ];
+    let images: Vec<Vec<u8>> = cases
+        .iter()
+        .map(|&(o, _)| with_orientation(&jpeg, o.tag()))
+        .collect();
+    let read = recognize_upright(&images, Setting::Auto, &|pages| {
+        recognize_pages(pages, &Options::default(), 2)
+    });
+    for (page, &(tag, turn)) in cases.iter().enumerate() {
+        let o = read.orientation(page);
+        assert_eq!(o.turn, turn, "tag {tag}: {o}");
+        let detected = o.detected.unwrap();
+        assert!(detected.confidence > 0.95, "tag {tag}: {o}");
+        let action = if turn == Turn::None {
+            Action::Upright
+        } else {
+            Action::Turned
+        };
+        assert_eq!(o.action, action, "tag {tag}");
+        assert_eq!(o.applied(), Orientation::Up, "tag {tag}: shown upright");
+        let upright = read.pages[page].as_ref().unwrap();
+        assert_eq!((upright.width, upright.height), (900, 360), "tag {tag}");
+        let texts: Vec<_> = upright.lines.iter().map(|l| l.text.as_str()).collect();
+        let want: Vec<_> = plain.lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, want, "tag {tag}");
     }
 }
 

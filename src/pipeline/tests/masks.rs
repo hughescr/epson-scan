@@ -85,25 +85,26 @@ fn masks_with_header(
 }
 
 #[test]
-fn a_page_turned_by_its_orientation_tag_or_with_no_readable_header_is_not_masked() {
+fn every_page_is_masked_whatever_its_orientation_tag_or_header() {
+    // Vision's boxes and the cutter's pixels are both of the page as shown,
+    // so a tag that turns the page changes nothing here.
     let header = |orientation| crate::imageio::ImageHeader {
         width: 3000,
         height: 3000,
         orientation,
     };
-    for upright in [Ok(None), Ok(Some(header(None))), Ok(Some(header(Some(1))))] {
-        let masks = masks_with_header(upright.clone());
-        assert_eq!(masks.len(), 2);
-        assert!(masks.iter().all(|m| !m.is_empty()), "{upright:?}");
-    }
-    for odd in [
+    for any in [
+        Ok(None),
+        Ok(Some(header(None))),
+        Ok(Some(header(Some(1)))),
         Ok(Some(header(Some(6)))),
         Ok(Some(header(Some(3)))),
+        Ok(Some(header(Some(7)))),
         Err("no header".to_owned()),
     ] {
-        let masks = masks_with_header(odd.clone());
+        let masks = masks_with_header(any.clone());
         assert_eq!(masks.len(), 2);
-        assert!(masks.iter().all(Vec::is_empty), "{odd:?}");
+        assert!(masks.iter().all(|m| !m.is_empty()), "{any:?}");
     }
 }
 

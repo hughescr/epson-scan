@@ -63,9 +63,7 @@
 //! dark scan), a page Vision found no words on or fewer than
 //! [`MIN_WORDS`] words of at least two letters or digits (too few to measure
 //! the smallest print), a page without a usable median line height, a page
-//! whose size is not the size Vision read, a page whose orientation tag is not
-//! upright (Vision's boxes may be in another frame; checked by the caller
-//! from the header), a page whose working memory would pass
+//! whose size is not the size Vision read, a page whose working memory would pass
 //! [`MAX_WORKING_BYTES`], and a page whose size does not come out on an exact
 //! grid are left as scanned. Compaction that would keep more than 90 % of the
 //! area is not done (the page is then only scaled, if it is to be). A page
@@ -176,12 +174,6 @@ pub enum Reason {
     NoLineHeight,
     /// The size that results is not an exact grid within the budget.
     BadGrid,
-    /// The image says it is not upright (an orientation tag other than 1):
-    /// Vision's boxes may be in another frame than the pixels.
-    Turned {
-        /// The orientation tag.
-        orientation: u32,
-    },
     /// The page's working memory would pass [`MAX_WORKING_BYTES`]; it was not
     /// decoded.
     TooLarge {
@@ -213,9 +205,6 @@ impl fmt::Display for Reason {
             ),
             Self::NoLineHeight => f.write_str("no line of Vision gives a text height"),
             Self::BadGrid => f.write_str("the size does not come out on an exact grid"),
-            Self::Turned { orientation } => {
-                write!(f, "the image is turned (orientation {orientation})")
-            }
             Self::TooLarge { mebibytes } => write!(
                 f,
                 "the page would take about {mebibytes} MiB to reshape (the limit is {} MiB)",

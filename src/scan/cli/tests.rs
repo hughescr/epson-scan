@@ -49,6 +49,20 @@ fn the_host_alone_gets_every_default() {
     assert_eq!(a.reader_timeout, crate::reader::DEFAULT_TIMEOUT);
     assert!(!a.allow_remote_readers && !a.show_text && !a.strict);
     assert_eq!(a.tiebreak_context, Context::default());
+    assert_eq!(a.orientation, crate::orient::Setting::Auto);
+}
+
+#[test]
+fn orientation_is_given_once_as_auto_off_or_a_quarter_turn() {
+    use crate::orient::{Setting, Turn};
+    let a = parse(&["h", "--orientation", "off"]).unwrap();
+    assert_eq!(a.orientation, Setting::Off);
+    let a = parse(&["h", "--orientation", "90"]).unwrap();
+    assert_eq!(a.orientation, Setting::Force(Turn::Cw90));
+    assert!(error(&["h", "--orientation", "45"]).contains("--orientation"));
+    assert!(
+        error(&["h", "--orientation", "off", "--orientation", "auto"]).contains("--orientation")
+    );
 }
 
 #[test]
