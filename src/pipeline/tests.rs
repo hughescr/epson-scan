@@ -14,6 +14,7 @@ use crate::pdf;
 use crate::vision::{self, Point, Rect};
 
 mod batch;
+mod bleed;
 mod blocks;
 mod masks;
 mod missed;

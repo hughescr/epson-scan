@@ -22,7 +22,7 @@
 //! and reports each line's corners in the order of the text itself
 //! (top-left, top-right, bottom-right, bottom-left of the text). So the one
 //! recognition pass every page gets anyway says which way each line runs
-//! ([`detect`]): the direction of its top and bottom edges, to the nearest
+//! ([`detect()`]): the direction of its top and bottom edges, to the nearest
 //! right angle when it is within [`MAX_TILT_DEG`] of one. The page's answer
 //! is the direction of most of its text, weighed by characters, and its
 //! confidence is that direction's share of all the page's characters (lines
@@ -652,7 +652,7 @@ pub fn turned_copy(image: &[u8], to: Orientation) -> Option<Vec<u8>> {
 ///
 /// 1. One pass over all pages. With the setting [`Setting::Off`] that is
 ///    all: every page is left as its file shows it.
-/// 2. With [`Setting::Auto`], [`detect`] on each page's result. A page with
+/// 2. With [`Setting::Auto`], [`detect()`] on each page's result. A page with
 ///    fewer than [`MIN_CHARACTERS`] characters is recognised again turned by
 ///    180° (one more pass over those pages only), and that pass decides if it
 ///    has enough text.
@@ -661,7 +661,7 @@ pub fn turned_copy(image: &[u8], to: Orientation) -> Option<Vec<u8>> {
 ///    recognised again from its copy, upright (one more pass over those pages
 ///    only; a page the probe turned keeps the probe's reading); a page whose
 ///    copy cannot be made is left as scanned ([`Action::Failed`]).
-/// 4. A detected turn stands only if [`detect`] finds the turned page's
+/// 4. A detected turn stands only if [`detect()`] finds the turned page's
 ///    reading upright; otherwise the page keeps its first reading and its
 ///    bytes, as scanned ([`Action::Unconfirmed`], or [`Action::Failed`] if
 ///    the second reading failed). Vision guesses a page's orientation from

@@ -152,7 +152,7 @@ fn without_fill(text: &str) -> Vec<(&str, bool)> {
 
 /// Whether every reading of a dispute differs from Vision's word `vision`
 /// only in fill, *loosely*: with every fill run of each text taken out (any
-/// family, any length, [`fill::parts`](crate::correct::fill::parts)), the
+/// family, any length, [`fill::parts`]), the
 /// pieces of text that are left are the same, in order and byte for byte,
 /// and are split into words the same way. So a leader against a rule
 /// (`______` against `------`), a reader that leaves a leader out
@@ -162,13 +162,13 @@ fn without_fill(text: &str) -> Vec<(&str, bool)> {
 /// `Total.....1000`, against `Total100` (a run is a boundary between
 /// pieces) or against `Total 100` (the run joined the pieces into one word),
 /// never does. Never fill only: a text that looks like a masked number (a
-/// bullet, star or `#`, or `xx` in any case, [`MASK_GLYPHS`]), and a text
+/// bullet, star or `#`, or `xx` in any case, `MASK_GLYPHS`), and a text
 /// with an identifier's separator (`10---20`, as the correction's strict
 /// rule has it). A reading of "nothing" counts only against a Vision word
 /// that is all fill. Such a dispute is settled as Vision's word and never
 /// asked ([`NotSent::FillOnly`](super::NotSent::FillOnly)); the
 /// correction's votes and replacements are untouched (its own rule,
-/// [`fill::differ_only_in_fill`](crate::correct::fill::differ_only_in_fill),
+/// [`fill::differ_only_in_fill`],
 /// is the strict one).
 #[must_use]
 pub fn differ_only_in_fill_loosely(vision: &str, alternatives: &[Alternative]) -> bool {

@@ -2,8 +2,8 @@
 //! fake text recogniser keyed by image bytes (Apple Vision does not run in
 //! the sandbox), fake readers, and a PDF reader.
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::reader::{ReadError, Reader};
 use crate::vision::{self, Point, Rect, VisionError};
@@ -131,6 +131,8 @@ pub(crate) struct FakeVision {
     asked: AtomicUsize,
     batches: AtomicUsize,
     asked_about: Mutex<Vec<Vec<u8>>>,
+    /// Set on every call: a stop asked for while Vision reads.
+    stop: Option<Arc<AtomicBool>>,
 }
 
 impl FakeVision {
@@ -140,6 +142,15 @@ impl FakeVision {
             asked: AtomicUsize::new(0),
             batches: AtomicUsize::new(0),
             asked_about: Mutex::new(Vec::new()),
+            stop: None,
+        }
+    }
+
+    /// The recogniser, setting `stop` whenever it is called.
+    pub(crate) fn stopping(self, stop: &Arc<AtomicBool>) -> Self {
+        Self {
+            stop: Some(Arc::clone(stop)),
+            ..self
         }
     }
 
@@ -191,6 +202,9 @@ impl FakeVision {
     pub(crate) fn recognize(&self, images: &[Vec<u8>]) -> Vec<Result<vision::Page, VisionError>> {
         self.batches.fetch_add(1, Ordering::SeqCst);
         self.asked.fetch_add(images.len(), Ordering::SeqCst);
+        if let Some(stop) = &self.stop {
+            stop.store(true, Ordering::SeqCst);
+        }
         let known = self.known.lock().unwrap();
         let mut asked_about = self.asked_about.lock().unwrap();
         images

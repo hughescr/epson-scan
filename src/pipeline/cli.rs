@@ -6,6 +6,7 @@
 //!               [--reader-timeout SECS] [--allow-remote-readers]
 //!               [--show-text] [--strict] [--orientation auto|off|0|90|180|270]
 //!               [--allow-damaged-vision] [--recover-missed]
+//!               [--duplex] [--bleed-through remove|keep]
 //!               [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]
 //!               [--tiebreak-omissions] [--vision-timeout SECS]
 //!               [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]
@@ -55,6 +56,16 @@
 //! them; each page's summary gets a `missed words:` line of counts (the
 //! added words' text only with `--show-text`), and `--expected` marks them
 //! (`"added": true`).
+//!
+//! `--duplex` says the images are the sides of duplex sheets, in order:
+//! front, back, front, back (a last image without a back is a sheet of its
+//! own). Then, with `--bleed-through remove` (the default), the words
+//! Vision read on a side that are the other side's print showing through
+//! the paper, faint and mirrored, are removed and painted out before any
+//! reader sees the page ([`crate::bleed`], [`super::sheets`]); each such
+//! page's summary gets a `bleed-through:` line of counts. Without `--duplex`
+//! no image has another side and nothing is removed; `--bleed-through keep`
+//! leaves every word.
 //!
 //! Words that Vision found but that the PDF's text layer lacks (a line with
 //! no usable geometry, a word with no width) are counted per page and
@@ -127,8 +138,9 @@ use std::time::{Duration, Instant};
 use super::crop::ImageIoCutter;
 use super::{
     DEFAULT_DPI, DEFAULT_WORKERS, MAX_DPI, MIN_DPI, Options, PreparedPage, expected_json,
-    jpeg_is_complete, omissions, prepare_upright, write_pdf,
+    jpeg_is_complete, omissions, prepare_painted, write_pdf,
 };
+use crate::bleed;
 use crate::missed;
 use crate::orient;
 use crate::publish::{self, Staging};
@@ -147,6 +159,7 @@ use crate::vision;
 const USAGE: &str = "usage: scand process --out FILE.pdf [--reader SPEC]... [--workers N] [--dpi N] [--expected FILE.json] [--dump-readings DIR]\n  \
 [--reader-timeout SECS] [--allow-remote-readers] [--show-text] [--strict]\n  \
 [--orientation auto|off|0|90|180|270] [--allow-damaged-vision] [--recover-missed]\n  \
+[--duplex] [--bleed-through remove|keep]\n  \
 [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none] [--tiebreak-omissions]\n  \
 [--vision-timeout SECS]\n  \
 [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]\n  \
@@ -175,6 +188,9 @@ orientation tag is still applied); a number turns every page that much clockwise
 --recover-missed adds words Vision missed: a second Vision pass over unread ink,\n  \
 each word read twice and gated; digits and short tokens also need engine:paddle\n  \
 (off by default)\n  \
+--duplex: the images are the sides of duplex sheets, front then back; the words\n  \
+that are the other side's print showing through, faint and mirrored, are removed\n  \
+(--bleed-through remove, the default; keep leaves every word)\n  \
 --vision-timeout SECS limits each Vision read to SECS plus 5 s per megapixel\n  \
 (default 120, 10 to 3600); a read past it is tried once more, then the run fails\n  \
 with exit status 8";
@@ -222,6 +238,12 @@ pub struct Args {
     pub allow_damaged_vision: bool,
     /// Add the words Vision missed (`--recover-missed`, [`crate::missed`]).
     pub recover_missed: bool,
+    /// The images are the sides of duplex sheets, front then back
+    /// (`--duplex`).
+    pub duplex: bool,
+    /// Whether bleed-through is removed where a side's other side is known
+    /// (`--bleed-through`, [`crate::bleed`]).
+    pub bleed_through: bleed::Setting,
     /// The configurable part of each Vision read's limit, in seconds
     /// (`--vision-timeout`, [`vision::watch`]).
     pub vision_timeout: u64,
@@ -538,6 +560,8 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
     let mut strict = false;
     let mut allow_damaged_vision = false;
     let mut recover_missed = false;
+    let mut duplex = false;
+    let mut bleed_through = bleed::Setting::default();
     let mut pages = Vec::new();
     let mut workers = DEFAULT_WORKERS;
     let mut dpi = DEFAULT_DPI;
@@ -599,6 +623,13 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
             "--tiebreak-omissions" => tiebreak_omissions = true,
             "--allow-damaged-vision" => allow_damaged_vision = true,
             "--recover-missed" => recover_missed = true,
+            "--duplex" => duplex = true,
+            "--bleed-through" => {
+                bleed_through = bleed::Setting::parse(
+                    &next_value(&mut rest, "--bleed-through")?.to_string_lossy(),
+                )
+                .map_err(|e| format!("--bleed-through: {e}"))?;
+            }
             "--workers" => {
                 workers = parse_workers(&next_value(&mut rest, "--workers")?.to_string_lossy())?;
             }
@@ -652,6 +683,8 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
         orientation,
         allow_damaged_vision,
         recover_missed,
+        duplex,
+        bleed_through,
         vision_timeout,
     })
 }
@@ -925,6 +958,8 @@ fn run_checked(
         stop: None,
         orientation: args.orientation,
         recover_missed: args.recover_missed,
+        bleed_through: (args.duplex && args.bleed_through == bleed::Setting::Remove)
+            .then(|| bleed::Pairing::consecutive(images.len())),
     };
     let pages = prepare_pages(images, recognize, &settings, err)?;
 
@@ -1073,6 +1108,9 @@ pub(crate) struct PageSettings<'a> {
     pub orientation: orient::Setting,
     /// Add the words Vision missed (`--recover-missed`).
     pub recover_missed: bool,
+    /// Remove bleed-through ([`crate::bleed`]): which pages are the two
+    /// sides of one sheet; `None` with the step off.
+    pub bleed_through: Option<bleed::Pairing>,
 }
 
 /// Recognise every page upright ([`orient::recognize_upright`]), correct it,
@@ -1099,10 +1137,14 @@ pub(crate) fn prepare_pages(
         recover_missed: settings
             .recover_missed
             .then_some(missed::reread_with_vision as missed::Reread),
+        bleed_through: settings.bleed_through.clone(),
         ..Options::default()
     };
     let turned: RefCell<Vec<Option<Arc<Vec<u8>>>>> = RefCell::default();
-    let prepared = prepare_upright(
+    // The tiebreaker cuts its word pictures after the run: from the pages
+    // with their bleed-through painted out, where there are any.
+    let tiebreaking = !settings.tiebreaks.is_empty();
+    let prepared = prepare_painted(
         images,
         || {
             let recognition = orient::recognize_upright(images, settings.orientation, recognize);
@@ -1113,6 +1155,7 @@ pub(crate) fn prepare_pages(
         &options,
         &ImageIoCutter,
         settings.stop,
+        tiebreaking,
     );
     // The pipeline has dropped its share of the turned copies: taking them
     // out of their `Arc`s does not copy them.
@@ -1121,7 +1164,7 @@ pub(crate) fn prepare_pages(
             *image = Arc::try_unwrap(copy).unwrap_or_else(|shared| (*shared).clone());
         }
     }
-    let mut pages = prepared.map_err(|e| RunError {
+    let (mut pages, painted) = prepared.map_err(|e| RunError {
         message: if settings.show_text {
             e.reveal().to_string()
         } else {
@@ -1134,10 +1177,22 @@ pub(crate) fn prepare_pages(
 
     // The disputes of the whole document go to the tiebreaker tiers, if any
     // were asked for. With none, nothing is sent anywhere.
-    if !settings.tiebreaks.is_empty() {
+    if tiebreaking {
+        // Each page as shown, painted where its bleed-through was removed;
+        // the PDF keeps `images` as they are.
+        let pictures: Vec<&[u8]> = images
+            .iter()
+            .enumerate()
+            .map(|(page, image)| {
+                painted
+                    .get(page)
+                    .and_then(Option::as_deref)
+                    .unwrap_or(image.as_slice())
+            })
+            .collect();
         let report = tiebreak::run_stoppable(
             &mut pages,
-            images,
+            &pictures,
             settings.tiebreaks,
             &ImageIoCutter,
             &tiebreak::Options {

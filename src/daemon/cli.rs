@@ -9,7 +9,8 @@
 //!              [--shutdown-wait SECS] [--dpi N] [--out-dir DIR] [--spool-dir DIR]
 //!              [--reader SPEC]... [--tiebreak SPEC]... [--tiebreak-context LEVEL]
 //!              [--tiebreak-omissions] [--orientation auto|off|0|90|180|270]
-//!              [--recover-missed] [--vision-timeout SECS]
+//!              [--recover-missed] [--bleed-through remove|keep]
+//!              [--vision-timeout SECS]
 //!              [--workers N] [--reader-timeout SECS] [--allow-remote-readers]
 //!              [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]
 //!              [--paddle-min-pixels N] [--paddle-strip-lines N]
@@ -102,7 +103,7 @@ const DAEMON_USAGE: &str = "usage: scand daemon [--config FILE] [--print-config]
 [--paddle-min-pixels N] [--paddle-strip-lines N] [--ovis-glyph-px N] [--ovis-compact]\n  \
 [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS] [--keep-spool]\n  \
 [--on-failure publish-partial|keep-spool] [--blank-check ocr|pixels] [--blank-threshold X] [--strict]\n  \
-[--allow-damaged-vision] [--recover-missed] [--vision-timeout SECS]";
+[--allow-damaged-vision] [--recover-missed] [--bleed-through remove|keep] [--vision-timeout SECS]";
 
 const INSTALL_USAGE: &str = "usage: scand install-agent [--dry-run] [--config FILE]";
 const UNINSTALL_USAGE: &str = "usage: scand uninstall-agent";

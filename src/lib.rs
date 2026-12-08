@@ -14,7 +14,8 @@
 //! of its text calls for) is in [`orient`]. The end-to-end run from page JPEGs to a corrected
 //! searchable PDF, and the `scand process` command, are in [`pipeline`]; the
 //! optional stage that adds words Vision missed (`--recover-missed`) is in
-//! [`missed`]. How
+//! [`missed`], and the rule that removes the words that are the other side of
+//! the sheet showing through the paper (`--bleed-through`) is in [`bleed`]. How
 //! output files are staged and published without replacing anything is in
 //! [`publish`]. The step that asks a larger hosted model to settle the words
 //! the readers disputed is in [`tiebreak`]. The optional model-written document title
@@ -34,6 +35,7 @@
 
 pub mod agent;
 pub mod blank;
+pub mod bleed;
 pub mod config;
 pub mod correct;
 pub mod daemon;

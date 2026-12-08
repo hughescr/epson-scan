@@ -252,7 +252,7 @@ pub(super) fn queue_reshaped_pages<'a, B: AsRef<[u8]> + Sync>(
         for group in pages.chunks(feed.limit(reader).min(MAX_GROUP)) {
             let reshaped = Group {
                 pages: group,
-                images: &run.upright.bytes,
+                images: run.bytes,
                 recognized,
                 policy: &policy,
                 cutter: run.cutter,

@@ -418,6 +418,76 @@ impl SideRecord {
     }
 }
 
+/// Which of a job's sides are the two faces of one physical sheet
+/// ([`sheet_pairs`]), and which sheets could not be told.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SheetPairs {
+    /// Per sheet that pairs: the indices of its front and of its back.
+    pub pairs: Vec<(usize, usize)>,
+    /// Per sheet that does not: its number and why (a kind, no text).
+    pub abstained: Vec<(u32, &'static str)>,
+}
+
+/// The sheets of a job (`sides`: every side record, in index order, as the
+/// manifest holds them): the one place that says two side records are the
+/// opposite faces of one physical sheet, for `scand scan`, the daemon and
+/// start-up recovery alike. The spool numbers the sides in the order the
+/// scanner starts them and starts a sheet at each front, so a duplex sheet
+/// is its front then its back, at consecutive indices. Two records pair only
+/// when they carry the same sheet number, one is the front and the other the
+/// back, the back's index is the front's plus one, and both are complete. A
+/// sheet that does not hold exactly that (one face only, two records of one
+/// face, more than two records, the faces out of order or apart, a face that
+/// did not complete) pairs nothing; nor does any sheet after the first sheet
+/// that is not a front and its back (one face only, a front followed by
+/// another front, a back with no front before it), since after such a sheet
+/// the sheet numbers no longer say which back lies behind which front (a
+/// scan of front 1, front 2, back 1 numbers back 1 as sheet 2's). A simplex
+/// job pairs nothing.
+#[must_use]
+pub fn sheet_pairs(sides: &[SideRecord]) -> SheetPairs {
+    let mut out = SheetPairs::default();
+    let mut ordered: Vec<&SideRecord> = sides.iter().collect();
+    ordered.sort_by_key(|s| s.index);
+    let mut lost = false;
+    for group in ordered.chunk_by(|a, b| a.sheet == b.sheet) {
+        let sheet = group[0].sheet;
+        // The same sheet number again, later on, is out of order too.
+        let again = ordered.iter().filter(|s| s.sheet == sheet).count() != group.len();
+        let why = match group {
+            _ if lost => Some("an earlier sheet did not pair"),
+            _ if again => Some("its sides are not together"),
+            [front, back]
+                if front.face == Side::A
+                    && back.face == Side::B
+                    && back.index == front.index + 1 =>
+            {
+                (!(front.complete && back.complete)).then_some("a face did not complete")
+            }
+            [_] => Some("one face only"),
+            [a, b] if a.face == b.face => Some("two records of one face"),
+            [_, _] => Some("its faces are out of order"),
+            _ => Some("more than two records"),
+        };
+        match why {
+            None => out.pairs.push((group[0].index, group[1].index)),
+            Some(why) => {
+                out.abstained.push((sheet, why));
+                // Only a front and its back, one of which did not complete,
+                // leave the order known: after a sheet of one face (a back
+                // that never came, or did not come in its place) or any
+                // other irregular sheet, no back is known to be behind the
+                // front it is numbered with.
+                let in_order = matches!(group, [front, back] if front.face == Side::A
+                    && back.face == Side::B
+                    && back.index == front.index + 1);
+                lost |= !in_order;
+            }
+        }
+    }
+    out
+}
+
 /// The manifest's content.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Manifest {

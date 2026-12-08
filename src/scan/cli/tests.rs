@@ -60,6 +60,33 @@ fn recover_missed_is_off_unless_asked_for() {
 }
 
 #[test]
+fn bleed_removal_is_on_unless_turned_off() {
+    use crate::bleed::Setting;
+    assert_eq!(
+        parse(&["h"]).unwrap().bleed_through,
+        crate::bleed::DEFAULT_SETTING
+    );
+    assert_eq!(parse(&["h"]).unwrap().bleed_through, Setting::Remove);
+    assert_eq!(
+        parse(&["h", "--bleed-through", "keep"])
+            .unwrap()
+            .bleed_through,
+        Setting::Keep
+    );
+    assert_eq!(
+        parse(&["h", "--bleed-through", "remove"])
+            .unwrap()
+            .bleed_through,
+        Setting::Remove
+    );
+    assert!(error(&["h", "--bleed-through", "no"]).contains("--bleed-through"));
+    assert!(
+        error(&["h", "--bleed-through", "keep", "--bleed-through", "remove"])
+            .contains("--bleed-through")
+    );
+}
+
+#[test]
 fn orientation_is_given_once_as_auto_off_or_a_quarter_turn() {
     use crate::orient::{Setting, Turn};
     let a = parse(&["h", "--orientation", "off"]).unwrap();

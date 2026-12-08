@@ -322,6 +322,41 @@ fn recover_missed_is_off_unless_asked_for() {
 }
 
 #[test]
+fn duplex_pairing_is_off_unless_asked_for_and_bleed_removal_is_the_default() {
+    use crate::bleed::Setting;
+    let parsed = parse_args(&args(&["--out", "o.pdf", "a.jpg"])).unwrap();
+    assert!(!parsed.duplex);
+    assert_eq!(parsed.bleed_through, crate::bleed::DEFAULT_SETTING);
+    assert_eq!(parsed.bleed_through, Setting::Remove);
+    let parsed = parse_args(&args(&[
+        "--out",
+        "o.pdf",
+        "--duplex",
+        "--bleed-through",
+        "keep",
+        "a.jpg",
+        "b.jpg",
+    ]))
+    .unwrap();
+    assert!(parsed.duplex);
+    assert_eq!(parsed.bleed_through, Setting::Keep);
+    let parsed = parse_args(&args(&[
+        "--out",
+        "o.pdf",
+        "--duplex",
+        "--bleed-through",
+        "remove",
+        "a.jpg",
+        "b.jpg",
+    ]))
+    .unwrap();
+    assert!(parsed.duplex);
+    assert_eq!(parsed.bleed_through, Setting::Remove);
+    let message = error(&["--out", "o.pdf", "--bleed-through", "off", "a.jpg"]);
+    assert!(message.contains("--bleed-through"), "{message}");
+}
+
+#[test]
 fn by_default_there_are_no_tiebreak_tiers_and_the_context_is_the_document() {
     let parsed = parse_args(&args(&["--out", "o.pdf", "a.jpg"])).unwrap();
     assert!(parsed.tiebreaks.is_empty());

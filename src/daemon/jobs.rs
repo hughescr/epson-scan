@@ -38,6 +38,7 @@ use std::time::Duration;
 use chrono::{DateTime, FixedOffset};
 
 use super::{JobEnd, JobRunner, JobTarget, Log, StartError};
+use crate::bleed;
 use crate::esci2::session::{ScanLimits, sleep_idle};
 use crate::namegen::NameModel;
 use crate::orient;
@@ -76,6 +77,8 @@ pub struct JobSettings {
     pub orientation: orient::Setting,
     /// Add the words Vision missed (`recover_missed`).
     pub recover_missed: bool,
+    /// Remove the bleed-through of a sheet's other side (`bleed_through`).
+    pub bleed_through: bleed::Setting,
     /// The model that writes document titles (`name_model`), if any.
     pub name_model: Option<NameModel>,
     /// The acquisition budgets (bytes, sides, deadline, free space).
@@ -102,6 +105,7 @@ impl JobSettings {
             tiebreak_omissions: self.tiebreak_omissions,
             orientation: self.orientation,
             recover_missed: self.recover_missed,
+            bleed_through: self.bleed_through,
             strict: self.strict,
             show_text: false,
             name_model: self.name_model.as_ref(),

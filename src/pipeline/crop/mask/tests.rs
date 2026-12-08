@@ -1148,3 +1148,135 @@ fn a_mask_touches_a_rectangle_only_if_a_run_is_in_its_rows_and_columns() {
     assert!(touches(&mask, px(0, 20, 1, 1)));
     assert!(!touches(&[], px(0, 0, 10, 10)));
 }
+
+/// A word whose corners are its box.
+fn word_at(x: f64, y: f64, width: f64, height: f64) -> vision::Word {
+    let line = upright(x, y, width, height);
+    vision::Word {
+        text: "w".to_owned(),
+        bounds: line.bounds,
+        corners: line.corners,
+    }
+}
+
+#[test]
+fn removed_words_are_painted_with_a_halo_but_never_over_a_kept_word() {
+    // A kept line 20 px high at rows 100..120 and a removed word 5 px below
+    // it, at rows 125..145, columns 100..200.
+    let mut kept = upright(100.0, 100.0, 200.0, 20.0);
+    kept.words = vec![word_at(100.0, 100.0, 200.0, 20.0)];
+    let page = page(vec![kept]);
+    let removal = |words: Vec<vision::Word>| crate::bleed::Removal {
+        lines: words.len(),
+        words,
+        pieces: vec![None],
+    };
+    let removed = removal(vec![word_at(100.0, 125.0, 100.0, 20.0)]);
+    let mask = removed_mask(&page, &removed, Vec::new()).unwrap();
+    // The word's own runs are the ones painted.
+    assert_eq!(mask.words.len(), 1);
+    assert!(!uncovered(&mask.words[0], &mask.runs));
+    let mask = mask.runs;
+    // The word and its halo (0.2 x 20 = 4 px) are painted ...
+    assert!(covers(&mask, 150, 135));
+    assert!(covers(&mask, 97, 135));
+    assert!(covers(&mask, 150, 148));
+    assert!(!covers(&mask, 150, 150));
+    assert!(!covers(&mask, 205, 135));
+    // ... except where the kept line's zone (0.15 x 20 = 3 px) reaches.
+    assert!(!covers(&mask, 150, 122));
+    assert!(covers(&mask, 150, 124));
+    // Nothing removed: nothing painted.
+    let nothing = removal(Vec::new());
+    assert!(
+        removed_mask(&page, &nothing, Vec::new())
+            .unwrap()
+            .runs
+            .is_empty()
+    );
+    // Show-through runs are painted too, but not over the kept line's zone.
+    let extra = vec![
+        Run {
+            y: 110,
+            x0: 0,
+            x1: 400,
+        },
+        Run {
+            y: 300,
+            x0: 10,
+            x1: 20,
+        },
+    ];
+    let mask = removed_mask(&page, &nothing, extra).unwrap().runs;
+    assert_eq!(row_of(&mask, 110), [(0, 97), (303, 400)]);
+    assert_eq!(row_of(&mask, 300), [(10, 20)]);
+}
+
+#[test]
+fn a_removed_middle_word_is_painted_between_the_kept_ones() {
+    // One line of three words at rows 100..120: 100..160, 180..240 and
+    // 260..320. The middle one is bleed-through.
+    let word = |x: f64| word_at(x, 100.0, 60.0, 20.0);
+    let mut line = upright(100.0, 100.0, 220.0, 20.0);
+    line.words = vec![word(100.0), word(180.0), word(260.0)];
+    let mut page = page(vec![line]);
+    let removal = crate::bleed::remove(&mut page, &[false, true, false]);
+    let mask = removed_mask(&page, &removal, Vec::new()).unwrap();
+    // The middle word and its halo (0.2 x 20 = 4 px) are painted: the
+    // line's own zone does not bridge it, and the kept words are spared.
+    assert_eq!(row_of(&mask.runs, 110), [(176, 244)]);
+    // Protected as one line, the middle word would be spared.
+    let whole = crate::bleed::Removal {
+        pieces: vec![None],
+        ..removal
+    };
+    let bridged = removed_mask(&page, &whole, Vec::new()).unwrap().runs;
+    assert!(!covers(&bridged, 210, 110));
+}
+
+#[test]
+fn a_word_partly_left_unpainted_is_uncovered() {
+    let runs = [
+        Run {
+            y: 5,
+            x0: 10,
+            x1: 20,
+        },
+        Run {
+            y: 6,
+            x0: 10,
+            x1: 20,
+        },
+    ];
+    assert!(!uncovered(&runs, &runs));
+    let wider = [
+        Run {
+            y: 5,
+            x0: 0,
+            x1: 30,
+        },
+        Run {
+            y: 6,
+            x0: 0,
+            x1: 30,
+        },
+    ];
+    assert!(!uncovered(&runs, &wider));
+    assert!(uncovered(&runs, &runs[..1]));
+    assert!(uncovered(
+        &runs,
+        &[
+            Run {
+                y: 5,
+                x0: 10,
+                x1: 20
+            },
+            Run {
+                y: 6,
+                x0: 10,
+                x1: 19
+            }
+        ]
+    ));
+    assert!(!uncovered(&[], &[]));
+}

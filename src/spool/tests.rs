@@ -11,8 +11,8 @@ use serde_json::Value;
 
 use super::{
     Cleanup, JobInfo, JobParams, JobState, LimitError, MANIFEST_NAME, MAX_MANIFEST_BYTES,
-    MAX_PIXELS, MAX_SIDE_PIXELS, Manifest, Origin, Phase, PublishIntent, Spool, SpoolError,
-    SpoolLimits, check_frame,
+    MAX_PIXELS, MAX_SIDE_PIXELS, Manifest, Origin, Phase, PublishIntent, SheetPairs, SideRecord,
+    Spool, SpoolError, SpoolLimits, check_frame, sheet_pairs,
 };
 use crate::esci2::session::ScanSink;
 use crate::esci2::token::{ImageFormat, PageEnd, PageStart, ParaParams, Side};
@@ -1147,4 +1147,101 @@ fn a_new_spool_is_locked_from_the_start() {
         Spool::open(spool.dir(), roomy()).err().expect("locked"),
         SpoolError::Locked(_)
     ));
+}
+
+// ---- sheet pairing -------------------------------------------------------------
+
+/// Side records `(sheet, face)` at indices 1, 2, ..., all complete.
+fn records(sides: &[(u32, Side)]) -> Vec<SideRecord> {
+    sides
+        .iter()
+        .enumerate()
+        .map(|(i, &(sheet, face))| SideRecord {
+            index: i + 1,
+            sheet,
+            face,
+            bytes: 100,
+            complete: true,
+            blank: false,
+        })
+        .collect()
+}
+
+#[test]
+fn a_duplex_job_pairs_each_front_with_the_back_after_it() {
+    use Side::{A, B};
+    let sides = records(&[(1, A), (1, B), (2, A), (2, B)]);
+    assert_eq!(
+        sheet_pairs(&sides),
+        SheetPairs {
+            pairs: vec![(1, 2), (3, 4)],
+            abstained: Vec::new(),
+        }
+    );
+    // A blank flag changes nothing: dropping a side is the caller's.
+    let mut blank = sides.clone();
+    blank[3].blank = true;
+    assert_eq!(sheet_pairs(&blank).pairs, [(1, 2), (3, 4)]);
+    // Given out of order, they are taken in index order.
+    let mut shuffled = sides;
+    shuffled.reverse();
+    assert_eq!(sheet_pairs(&shuffled).pairs, [(1, 2), (3, 4)]);
+}
+
+#[test]
+fn a_simplex_job_pairs_nothing() {
+    use Side::A;
+    let pairs = sheet_pairs(&records(&[(1, A), (2, A), (3, A)]));
+    assert!(pairs.pairs.is_empty());
+    assert_eq!(pairs.abstained.len(), 3);
+    assert_eq!(pairs.abstained[0], (1, "one face only"));
+}
+
+#[test]
+fn a_sheet_that_cannot_be_told_pairs_nothing_from_there_on() {
+    use Side::{A, B};
+    // A front whose back never came (a jam), then two good sheets: after
+    // it, which back lies behind which front is not known.
+    let jam = sheet_pairs(&records(&[(1, A), (1, B), (2, A), (3, A), (3, B)]));
+    assert_eq!(jam.pairs, [(1, 2)]);
+    assert_eq!(
+        jam.abstained,
+        [(2, "one face only"), (3, "an earlier sheet did not pair")]
+    );
+    // A front followed by another front of a later sheet and then a back
+    // (front 1, front 2, back 1 numbered as sheet 2's): nothing pairs.
+    let crossed = sheet_pairs(&records(&[(1, A), (2, A), (2, B)]));
+    assert!(crossed.pairs.is_empty(), "{crossed:?}");
+    // More than two records on a sheet.
+    let three = sheet_pairs(&records(&[(1, A), (1, B), (1, B), (2, A), (2, B)]));
+    assert!(three.pairs.is_empty());
+    assert_eq!(three.abstained[0], (1, "more than two records"));
+    // A back before its front.
+    let swapped = sheet_pairs(&records(&[(1, B), (1, A)]));
+    assert!(swapped.pairs.is_empty());
+    assert_eq!(swapped.abstained, [(1, "its faces are out of order")]);
+}
+
+#[test]
+fn a_face_that_did_not_complete_pairs_only_its_sheet_out() {
+    use Side::{A, B};
+    let mut sides = records(&[(1, A), (1, B), (2, A), (2, B)]);
+    sides[1].complete = false;
+    let pairs = sheet_pairs(&sides);
+    assert_eq!(pairs.pairs, [(3, 4)]);
+    assert_eq!(pairs.abstained, [(1, "a face did not complete")]);
+}
+
+#[test]
+fn a_reopened_manifest_with_two_fronts_on_one_sheet_pairs_nothing() {
+    let scratch = Scratch::new("spool-sheet-pairs");
+    let mut manifest = two_side_job(&scratch);
+    // The manifest as a damaged or hand-edited job leaves it: both sides
+    // recorded as fronts of sheet 1.
+    manifest.sides[1].face = Side::A;
+    write_manifest(&scratch, &manifest);
+    let spool = open(&scratch).unwrap();
+    let pairs = sheet_pairs(&spool.manifest().sides);
+    assert!(pairs.pairs.is_empty());
+    assert_eq!(pairs.abstained, [(1, "two records of one face")]);
 }

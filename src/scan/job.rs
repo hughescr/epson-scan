@@ -53,9 +53,18 @@
 //! on a downscaled gray copy. A side flagged blank is dropped only if it is
 //! also confirmed: with `--blank-check ocr` (the default) Vision must find no
 //! text on it at all, and a Vision failure keeps the side; with
-//! `--blank-check pixels` the pixel rule alone decides. A side that cannot be
+//! `--blank-check pixels` the pixel rule alone decides. Any word Vision finds
+//! keeps the side, whatever the bleed-through setting. A side that cannot be
 //! decoded is kept. Only side indices are reported, never anything read from
-//! a page.
+//! a page. A stop asked for between the confirmation batches ends the check
+//! (the job is then deferred).
+//!
+//! With `--bleed-through remove`, the kept sides go to the page pipeline
+//! with the two faces of each sheet paired for the bleed-through step
+//! ([`crate::bleed`]) by [`crate::spool::sheet_pairs`], from every side
+//! record of the job; a side whose other side was dropped as blank, or
+//! whose sheet could not be told for certain, has no partner, and the count
+//! of such sheets is reported.
 //!
 //! # Before anything is decoded
 //!
@@ -105,6 +114,7 @@ use super::outcome::{
     Document, Failure, HIDDEN_NAME, JobResult, NoDocument, ScanEnd, SpoolFate, log_path,
 };
 use crate::blank::{self, THUMB_SIDE};
+use crate::bleed;
 use crate::imageio::DecodedImage;
 use crate::namegen::NameModel;
 use crate::orient;
@@ -164,6 +174,10 @@ pub struct Settings<'a> {
     pub orientation: orient::Setting,
     /// Add the words Vision missed (`--recover-missed`).
     pub recover_missed: bool,
+    /// Remove the bleed-through of a sheet's other side
+    /// (`--bleed-through`, [`crate::bleed`]), from the pages and in the
+    /// blank check.
+    pub bleed_through: bleed::Setting,
     pub strict: bool,
     pub show_text: bool,
     /// The model that writes the document's title (`--name-model`), if any.
@@ -449,6 +463,12 @@ impl Job<'_, '_> {
         }
         let mut dropped = Vec::new();
         for batch in candidates.chunks(CONFIRM_BATCH) {
+            // A stop asked for while Vision confirmed the last batch: the
+            // job is deferred (the caller sees the flag), nothing more is
+            // read.
+            if self.stopping() {
+                break;
+            }
             let mut images = Vec::with_capacity(batch.len());
             let mut readable = Vec::with_capacity(batch.len());
             for side in batch {
@@ -481,6 +501,35 @@ impl Job<'_, '_> {
             }
         }
         Ok(dropped)
+    }
+
+    /// The pairing of the kept sides (`kept`, in run order) for the
+    /// bleed-through step, from every side record of the job
+    /// ([`crate::spool::sheet_pairs`]), with `--bleed-through remove`; the
+    /// sheets that could not be told are counted on stderr.
+    fn pairing(&mut self, kept: &[SideRecord]) -> Option<bleed::Pairing> {
+        if self.settings.bleed_through != bleed::Setting::Remove {
+            return None;
+        }
+        let sheets = crate::spool::sheet_pairs(&self.spool.manifest().sides);
+        let position = |index: usize| kept.iter().position(|s| s.index == index);
+        let pairs: Vec<(usize, usize)> = sheets
+            .pairs
+            .iter()
+            .filter_map(|&(front, back)| Some((position(front)?, position(back)?)))
+            .collect();
+        if !sheets.abstained.is_empty() {
+            let mut kinds: Vec<&str> = sheets.abstained.iter().map(|&(_, why)| why).collect();
+            kinds.sort_unstable();
+            kinds.dedup();
+            let n = sheets.abstained.len();
+            self.say(&format!(
+                "bleed-through: {n} {} not checked ({})",
+                plural(n, "sheet", "sheets"),
+                kinds.join("; ")
+            ));
+        }
+        Some(bleed::Pairing::of_pairs(kept.len(), &pairs))
     }
 
     /// Publish the staged PDF under `dest` or the next free name, recording
@@ -604,6 +653,7 @@ impl Job<'_, '_> {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let settings = self.settings;
+        let bleed_through = self.pairing(kept);
         let pages = prepare_pages(
             &mut images,
             recognize,
@@ -619,6 +669,7 @@ impl Job<'_, '_> {
                 stop: settings.stop,
                 orientation: settings.orientation,
                 recover_missed: settings.recover_missed,
+                bleed_through,
             },
             self.err,
         )?;

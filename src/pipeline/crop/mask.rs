@@ -741,6 +741,117 @@ fn block_mask(
     mask
 }
 
+/// What to paint of a page's bleed-through ([`removed_mask`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BleedMask {
+    /// All the runs to paint, sorted and merged, in page pixels.
+    pub runs: Vec<Run>,
+    /// Per removed word (in the order given), its own runs among them,
+    /// sorted and merged: the word is out of the readers' sight only if all
+    /// of them were painted ([`uncovered`]).
+    pub words: Vec<Vec<Run>>,
+}
+
+/// The runs of the page to paint over the words removed from it as
+/// bleed-through ([`crate::bleed`], `removal`): each removed word's
+/// quadrilateral grown by [`NEIGHBOUR_HALO`] x its height (its box grown, if
+/// its corners are not usable), and the runs `extra` (the rest of the other
+/// side's show-through, [`crate::bleed::ShowThrough`]), less the protected
+/// zone ([`OWN_HALO`]) of every word left on `page` and of every line left on
+/// it. A line that lost a word between two kept ones is protected piece by
+/// piece ([`crate::bleed::Removal::pieces`]), so its protection does not
+/// bridge the removed word. In page pixels; `None` if the runs would be over
+/// [`MAX_PAGE_BYTES`] (the page cannot be painted).
+#[must_use]
+pub fn removed_mask(
+    page: &vision::Page,
+    removal: &crate::bleed::Removal,
+    extra: Vec<Run>,
+) -> Option<BleedMask> {
+    let area = PixelRect {
+        x: 0,
+        y: 0,
+        width: page.width,
+        height: page.height,
+    };
+    let limit = MAX_PAGE_BYTES / size_of::<Run>();
+    let mut held = extra.len();
+    if held > limit {
+        return None;
+    }
+    let mut words: Vec<Vec<Run>> = Vec::with_capacity(removal.words.len());
+    for word in &removal.words {
+        let shape = match orientation(&word.corners) {
+            Some(sign) => Some(grown(
+                &word.corners,
+                sign,
+                NEIGHBOUR_HALO * heights(&word.corners).0,
+            )),
+            None => protection(word.bounds, &word.corners, NEIGHBOUR_HALO),
+        };
+        let mut runs = Vec::new();
+        if let Some(q) = shape {
+            spans(&q, area, &mut runs);
+        }
+        held += runs.len();
+        if held > limit {
+            return None;
+        }
+        merge(&mut runs);
+        words.push(runs);
+    }
+    let mut spared = Vec::new();
+    for (k, line) in page.lines.iter().enumerate() {
+        let own: Vec<Quad> = match removal.pieces.get(k) {
+            Some(Some(pieces)) => pieces
+                .iter()
+                .filter_map(|p| protection(p.bounds, &p.corners, OWN_HALO))
+                .collect(),
+            _ => protection(line.bounds, &line.corners, OWN_HALO)
+                .into_iter()
+                .collect(),
+        };
+        let kept = line
+            .words
+            .iter()
+            .filter_map(|w| protection(w.bounds, &w.corners, OWN_HALO));
+        for q in own.into_iter().chain(kept) {
+            spans(&q, area, &mut spared);
+        }
+        if held + spared.len() > limit {
+            return None;
+        }
+    }
+    merge(&mut spared);
+    let mut all = extra;
+    for runs in &mut words {
+        let mut left = Vec::with_capacity(runs.len());
+        minus_into(runs, &spared, &mut left);
+        *runs = left;
+        all.extend_from_slice(runs);
+    }
+    merge(&mut all);
+    let mut mask = Vec::with_capacity(all.len());
+    minus_into(&all, &spared, &mut mask);
+    Some(BleedMask { runs: mask, words })
+}
+
+/// Whether some of `runs` lies outside `painted` (both sorted and merged):
+/// a removed word whose place was not all painted.
+#[must_use]
+pub fn uncovered(runs: &[Run], painted: &[Run]) -> bool {
+    let mut left = Vec::new();
+    minus_into(runs, painted, &mut left);
+    !left.is_empty()
+}
+
+/// `runs` sorted, with the runs of a row that overlap or touch joined.
+#[must_use]
+pub fn merge_runs(mut runs: Vec<Run>) -> Vec<Run> {
+    merge(&mut runs);
+    runs
+}
+
 /// Whether painting `mask` over `rect` would change any pixel: some run lies
 /// in the rectangle's rows and overlaps its columns. Any rectangle is taken,
 /// even one whose far edge is past `u32::MAX`.

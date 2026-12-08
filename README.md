@@ -51,6 +51,7 @@ scand process --out FILE.pdf [--reader SPEC]... [--workers N] [--dpi N] \
     [--allow-remote-readers] [--show-text] [--strict] \
     [--orientation auto|off|0|90|180|270] [--allow-damaged-vision] \
     [--recover-missed] [--vision-timeout SECS] \
+    [--duplex] [--bleed-through remove|keep] \
     [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none] \
     [--tiebreak-omissions] PAGE.jpg...
 ```
@@ -402,6 +403,83 @@ page. Limits:
 - an added word is placed by position, so the word order around it can
   differ from the printed order.
 Details are in DESIGN.md (Words Vision missed).
+
+### Bleed-through of the other side (`--duplex`, `--bleed-through`)
+
+On thin paper the print of a sheet's other side shows through, faint and
+mirrored, and Vision reads some of it as words (garbage, mostly), which then
+reach the text layer and the readers. With `--duplex` the images are the
+sides of duplex sheets, front then back. Each side's words are judged
+against the other side of its sheet with `--bleed-through remove`, which is
+the default (`keep` leaves every word; config key `bleed_through`). Without
+`--duplex`, `scand process` pairs nothing and removes nothing; `scand scan` and the
+daemon know the sheets from the scan. A word is removed only if all of
+these hold:
+
+- it matches the other side's pixels at the mirrored place (normalized
+  cross-correlation at least 0.45, searched within 0.2 inch, since the two
+  sides are never registered exactly);
+- the match is distinctive: the best correlation a character's width or
+  more away is at least 0.05 lower. Ruled lines, a form's repeated boxes
+  and rows of repeated digits match at many shifts and are kept;
+- it is faint against that print: its contrast is at most half of the
+  matched print's, and the matched print has at least 60 grey levels of
+  contrast;
+- the other side explains all of it: fitted as a straight-line function of
+  the matched print (as is, or blurred as the paper spreads ink), at most 20
+  grey levels of darkness are left over, and no connected group of more than
+  6 working pixels (at about 150 dpi) is left over 32 grey levels darker.
+  Light print over bleed-through, run together with it into one word, or a
+  small stroke of the side's own (a rule, a digit) keeps the word.
+
+What the rule cannot tell apart: faint print that is an exact,
+proportionally fainter mirror copy of the other side's print at the
+mirrored place looks to it exactly like bleed-through, and is removed.
+
+A side whose other side is not in the run is not judged: faintness alone
+cannot tell bleed-through from pencil or light grey print. The step runs
+right after Vision and before anything is cut or sent to a reader: the
+removed words leave the page, and the page that the crops, the page
+readers, the missed-words stage and the dispute tiebreaker see has them
+painted out with the paper colour around them. On a side where at least 3
+removed words, and more than half of them, matched at one shift, the rest of
+the other side's show-through is painted out too: pixels darker than the
+paper, faint against the print behind them, except around the words that
+were kept. Removal and paint agree: a page whose paint cannot be made (its
+paint runs over the mask budget, its pixels over the painter's limit of 256
+MiB, a decode failure, or the run's painted pages over their budget of 512
+MiB) keeps all its words, and its summary says the removal was skipped and
+why; a removed word whose place could not all be painted (no reliable paper
+colour) is kept. A run in which nothing reads the pages as shown (Vision
+only, no missed-words stage) removes the words without painting. The PDF
+keeps the scan as it is. Each page's summary gets a `bleed-through:` line of
+counts (`removed 25 of 50 words, 9 whole lines; blocks 11 -> 5 (547 ms)`). A
+page reader of a page that is to be checked waits for the step instead of
+reading while Vision works. A page that loses no word is sent to the readers
+with the same input bytes, and Vision's geometry of it is unchanged.
+
+Measured on 54 invented duplex sheets (`synth duplex`, 108 sides, 27,913
+Vision words), each sheet cleared as a run clears it: of 17,889 words of
+the side's own print and 5,560 words mixing own print with the other side's,
+0 were removed (the faint grey and faded backs included); of 4,342 words of
+the other side's print alone, 4,071 were removed (93.8 %). The paint
+covered 6,019 of the 21.4 million own-print pixels (0.03 %, none inside a
+kept word). On a real duplex sheet of thin paper (Vision 205 words on the
+front, 50 on the back): the front kept all 205; the back went from 50 words,
+18 lines and 11 blocks to 25 words, 9 lines and 5 blocks; `engine:paddle`
+read 5 blocks instead of 11 (1 reading discarded instead of 6);
+`engine:ovis`, which had run away on the back (its reply was cut off after
+about 95 s), read it; the run with both engines took 10.7 s instead of 99 s.
+Painting only the removed words was not enough: OvisOCR2 still ran away on
+the faint text that Vision had not read as words. On 296 unrelated
+synthetic pages paired arbitrarily, 293 were unchanged and 4 words were
+removed from 3 pages, none of them in the pages' text. Details are in
+DESIGN.md (Bleed-through).
+
+Limits: a word that Vision ran together from real print and bleed-through
+is kept whole; the shift search assumes the sheet lies still to within 0.2
+inch; the thresholds were set on one scanner's noise and one real sheet; a
+faint exact mirror copy of the other side's print is removed (see above).
 
 ### Privacy
 
@@ -781,7 +859,7 @@ scand scan HOST [--port 1865] [--dpi 300] [--out-dir DIR] [--spool-dir DIR] \
     [--reader SPEC]... [--workers N] [--reader-timeout SECS] [--allow-remote-readers] \
     [--show-text] [--strict] [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none] \
     [--tiebreak-omissions] [--orientation auto|off|0|90|180|270] [--allow-damaged-vision] \
-    [--recover-missed] [--vision-timeout SECS] \
+    [--recover-missed] [--bleed-through remove|keep] [--vision-timeout SECS] \
     [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS]
 ```
 
@@ -830,9 +908,25 @@ before it.
 the long side, the outer 3 % margin ignored) has a paper-coloured median and
 less than `--blank-threshold` (default 0.0001, at most 0.05) of its pixels
 darker than 80 % of that median. With `--blank-check ocr` (the default) Vision
-must also find no text on a candidate before it is dropped; with `pixels` the
-pixel test alone decides. A failed test or a failed OCR keeps the side. The
-count and numbers of dropped sides go to stderr.
+must also find no text on a candidate before it is dropped: any word keeps
+it; with `pixels` the pixel test alone decides. A failed test or a failed
+OCR keeps the side. The count and numbers of dropped sides go to stderr. A
+stop asked for between Vision's confirmation batches (8 sides each) ends the
+check, and the job is left for the next start.
+
+**Bleed-through.** The spool records each side's sheet number and face, so
+`--bleed-through remove` (the default) removes the words that are the
+other side showing through the paper, as `scand process --duplex` does
+(`keep` leaves every word). Two sides are the faces of one sheet only when
+they carry the same sheet number, the first is the front, the second is the
+back, and the back was started right after the front. A sheet that is not exactly that (one face
+only, two records of one face, more than two records, a face that did not
+complete) is not checked, and neither is any sheet after the first sheet
+that is not a front with its back (after a jam, the sheet numbers no longer
+say which back is behind which front). `scand scan`, the daemon and the
+recovery of a job at start-up pair the same way, and stderr gets a count of
+the sheets not checked and why. A side whose other side was dropped as
+blank is not checked.
 
 **Publishing.** Pages go through the same code as `scand process` and are
 published with `Staging::publish_numbered`, so a name that exists becomes
@@ -992,7 +1086,7 @@ scand daemon [--config FILE] [--print-config] [--observe-only] [--duration SECS]
     --reader-timeout,
     --allow-remote-readers, --name-model, --name-context, --name-timeout,
     --keep-spool, --on-failure, --blank-check, --blank-threshold, --strict,
-    --allow-damaged-vision, --recover-missed, --vision-timeout]
+    --allow-damaged-vision, --recover-missed, --bleed-through, --vision-timeout]
 ```
 
 The daemon is the whole job of "put paper in the scanner and turn it on". It
@@ -1163,7 +1257,9 @@ The keys are `readers`, `tiebreaks`, `tiebreak_context`, `tiebreak_omissions`
 `spool_dir`, `dpi`, `settle_seconds`, `notify`, `workers`,
 `reader_timeout_seconds`, `allow_remote_readers`, `name_model`, `name_context`,
 `name_timeout_seconds`, `blank_check`, `blank_threshold`, `on_failure`, `keep_spool`, `strict`,
-`allow_damaged_vision`, `recover_missed` (default `false`), `vision_timeout_seconds`
+`allow_damaged_vision`, `recover_missed` (default `false`), `bleed_through`
+(`remove`, the default, or `keep`: see **Bleed-through of the other side**),
+`vision_timeout_seconds`
 (10 to 3600, default 120: see "When Vision does not answer"), `scanner_address`,
 `escl_port`, `esci2_port`, `scanner_fingerprint`, `scanner_name`, `pin_file`,
 `shutdown_wait_seconds`, `max_side_mib`, `max_job_mib`, `max_sides`,
@@ -1687,6 +1783,32 @@ removing one moves none or one entry besides the removed page's own; the tests
 check both. `generate`, `plan` and `score --subset` refuse a table that does not
 fit the current pages and rules and say to run `--update`. `--everyday DIR`
 points all of these at another data directory.
+
+### Duplex sheets (`synth duplex`)
+
+```sh
+./target/release/synth duplex [--clean out/clean] [--out out-duplex] [--seed N]
+```
+
+Renders 54 duplex sheets from 18 cases (8 with print on both sides, 5 with a
+blank back, 2 with a back of light grey text and 3 with a faded back) at three
+bleed strengths (0.10, 0.18 and 0.28). Each side is its own page times the
+other side seen from behind: mirrored left to right, shifted by the sheet's
+registration offset (the same offset seen from both faces), blurred by the
+paper and darkened by the strength. Then paper tint, fibre texture, sensor
+noise and JPEG coding. Per sheet it writes `<case>__front.jpg` and
+`<case>__back.jpg`, each with `<image>.truth.json` (page, partner, strength,
+offset, truth lines and line boxes) and `<image>.ink.png` (per pixel 0 where
+the side's own print is, 128 where only the other side's is, 255 elsewhere),
+and one `pairs.txt` with `front back` per line. `scand`'s
+`examples/bleed_eval.rs` reads them and clears each sheet as a run does
+(`--truth` labels each Vision word real, mixed, bleed-through or noise from
+the ink labels and reports what was removed of each, the sides the blank
+check would drop, and the own-print pixels the paint covered):
+
+```sh
+cd out-duplex && xargs ../../../target/release/examples/bleed_eval --truth < pairs.txt
+```
 
 ## Private OCR corpus survey: `tools/corpus`
 

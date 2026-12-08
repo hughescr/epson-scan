@@ -133,6 +133,9 @@ fn with_no_file_and_no_flags_the_defaults_are_the_scan_defaults_below_home() {
     assert!(!c.allow_remote_readers && !c.keep_spool && !c.strict);
     // The second pass for missed words is off.
     assert!(!c.recover_missed);
+    // Bleed-through of a sheet's other side is removed unless turned off.
+    assert_eq!(c.bleed_through, crate::bleed::DEFAULT_SETTING);
+    assert_eq!(c.bleed_through, crate::bleed::Setting::Remove);
     // Model-written names are off.
     assert_eq!(c.name_model, None);
     assert_eq!(c.name_context, NameContext::FirstPage);
@@ -210,6 +213,7 @@ fn the_file_sets_every_documented_option() {
             "keep_spool": true,
             "strict": true,
             "recover_missed": true,
+            "bleed_through": "remove",
             "scanner_address": "192.0.2.220",
             "escl_port": 8443,
             "esci2_port": 1866,
@@ -248,6 +252,11 @@ fn the_file_sets_every_documented_option() {
     assert_eq!(c.on_failure, OnFailure::KeepSpool);
     assert!(c.keep_spool && c.strict && c.recover_missed);
     assert!(c.job_settings().unwrap().recover_missed);
+    assert_eq!(c.bleed_through, crate::bleed::Setting::Remove);
+    assert_eq!(
+        c.job_settings().unwrap().bleed_through,
+        crate::bleed::Setting::Remove
+    );
     assert_eq!(c.scanner_address, Some("192.0.2.220".parse().unwrap()));
     assert_eq!(
         c.scanner_fingerprint.map(|f| crate::escl::pin::to_hex(&f)),
@@ -364,6 +373,8 @@ fn values_of_the_wrong_type_or_range_name_their_key() {
         (r#"{"orientation": "45"}"#, "orientation"),
         (r#"{"orientation": "upright"}"#, "orientation"),
         (r#"{"orientation": 90}"#, "orientation"),
+        (r#"{"bleed_through": "erase"}"#, "bleed_through"),
+        (r#"{"bleed_through": true}"#, "bleed_through"),
         (r#"{"blank_threshold": 0.9}"#, "blank_threshold"),
         (r#"{"on_failure": "shrug"}"#, "on_failure"),
         (r#"{"workers": 65}"#, "workers"),
@@ -540,6 +551,8 @@ fn every_daemon_flag_parses() {
         "0.01",
         "--strict",
         "--recover-missed",
+        "--bleed-through",
+        "keep",
         "--vision-timeout",
         "600",
     ]);
@@ -569,6 +582,7 @@ fn every_daemon_flag_parses() {
     assert_eq!(f.keep_spool, Some(true));
     assert_eq!(f.strict, Some(true));
     assert_eq!(f.recover_missed, Some(true));
+    assert_eq!(f.bleed_through.as_deref(), Some("keep"));
     assert_eq!(f.vision_timeout_seconds, Some(600));
     assert_eq!(f.shutdown_wait_seconds, Some(20));
     // With no flags nothing is set.
@@ -698,11 +712,13 @@ fn the_printed_configuration_is_json_in_the_files_own_format_and_loads_back_the_
         "ovis_compact",
         "tiebreak_omissions",
         "vision_timeout_seconds",
+        "bleed_through",
     ] {
         assert!(object.contains_key(key), "{key} missing from {text}");
     }
-    assert_eq!(object.len(), 43, "{text}");
+    assert_eq!(object.len(), 44, "{text}");
     assert_eq!(object["vision_timeout_seconds"], serde_json::json!(120));
+    assert_eq!(object["bleed_through"], serde_json::json!("remove"));
     assert_eq!(object["tiebreak_omissions"], serde_json::json!(false));
     assert_eq!(object["allow_damaged_vision"], serde_json::json!(false));
     assert_eq!(object["recover_missed"], serde_json::json!(false));

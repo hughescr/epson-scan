@@ -3,6 +3,11 @@
 //! Per page:
 //!
 //! 1. **Vision** reads the page ([`vision`]): lines with word boxes.
+//!    With [`Options::bleed_through`], each page whose other side of the
+//!    sheet is in the run then loses the words that are that side showing
+//!    through the paper ([`bleed`], `sheets.rs`), and every later step cuts
+//!    from the page with those words painted out. A page reader of such a
+//!    page waits for this step instead of reading while Vision works.
 //! 2. **Layout** groups the lines into blocks in reading order ([`layout`]),
 //!    and the page's words are numbered in that flattened order: all words of
 //!    the first block, then of the second, and so on. That is the order in
@@ -12,7 +17,8 @@
 //!    ([`Layout::line_ranges`]), to find another order of the lines for a
 //!    reading that does not follow this one.
 //! 3. **Readers** transcribe blind ([`crate::reader`]) at their [`Scope`]. A `page`
-//!    reader gets the whole page image, concurrently with Vision. A `block`
+//!    reader gets the whole page image, concurrently with Vision (except as
+//!    step 1 says). A `block`
 //!    reader gets one lossless crop per layout block ([`crop`]): the block's
 //!    bounds plus a margin of half the page's median line height, cut from the
 //!    original JPEG at full resolution, all of a page's crops from one decode.
@@ -105,6 +111,7 @@ mod lane;
 mod pages;
 mod pool;
 pub mod rows;
+pub mod sheets;
 pub mod textlayer;
 
 use std::fmt;
@@ -119,6 +126,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::bleed;
 pub use crate::correct::is_similar;
 use crate::correct::{self, Class, Decision, Outcome, Params, Reading, Source, Vote, WordVote};
 use crate::imageio::{GrayImage, PixelRect};
@@ -186,10 +194,23 @@ pub struct Options {
     /// ([`missed::reread_with_vision`]; tests pass their own). Default
     /// `None`: off, and the run is as without the stage.
     pub recover_missed: Option<missed::Reread>,
+    /// Remove the words that are bleed-through from the other side of the
+    /// sheet (`--bleed-through`, [`crate::bleed`]): `Some` with which pages
+    /// of the run are the two sides of one sheet. Default `None`: off, and
+    /// the run is as without the step.
+    pub bleed_through: Option<bleed::Pairing>,
+    /// The most bytes of pages with their bleed-through painted out that
+    /// a run keeps for its later steps ([`sheets`]); a page whose painted
+    /// copy would take the run over it keeps its words. Default
+    /// [`DEFAULT_PAINT_BUDGET`].
+    pub paint_budget: usize,
 }
 
 /// The default [`Options::crop_budget`]: 256 MiB.
 pub const DEFAULT_CROP_BUDGET: usize = 256 << 20;
+
+/// The default [`Options::paint_budget`]: 512 MiB.
+pub const DEFAULT_PAINT_BUDGET: usize = 512 << 20;
 
 impl Default for Options {
     fn default() -> Self {
@@ -202,6 +223,8 @@ impl Default for Options {
             keep_readings: false,
             crop_budget: DEFAULT_CROP_BUDGET,
             recover_missed: None,
+            bleed_through: None,
+            paint_budget: DEFAULT_PAINT_BUDGET,
         }
     }
 }
@@ -410,6 +433,10 @@ pub struct PageSummary {
     /// `None` when the run did not orient its pages (Vision's results were
     /// given as they are).
     pub orientation: Option<PageOrientation>,
+    /// What the bleed-through step removed from Vision's words before the
+    /// rest of the run (`None` with it off, or for a page whose other side
+    /// was not in the run). `words` above is after the removal.
+    pub bleed: Option<bleed::Report>,
     /// What each dispute tiebreak tier did on this page, in tier order (empty
     /// without `--tiebreak`).
     pub tiebreak: Vec<TierStats>,
@@ -571,6 +598,9 @@ impl PageSummary {
         }
         if let Some(orientation) = &self.orientation {
             write!(f, "\n  orientation: {orientation}")?;
+        }
+        if let Some(bleed) = &self.bleed {
+            write!(f, "\n  {bleed}")?;
         }
         self.write_strips(f)?;
         for input in &self.page_inputs {
@@ -1998,30 +2028,45 @@ struct Run<'q, 'a> {
     strips: &'q [Option<StripPolicy>],
     /// Each page as the steps after Vision see it.
     upright: &'q Upright<'q>,
+    /// [`Upright::bytes`] of every page.
+    bytes: &'q [&'q [u8]],
 }
 
 /// Each page of a run as the steps after Vision see it: upright
 /// ([`crate::orient`]).
 struct Upright<'r> {
-    /// The bytes the cutter decodes ([`Recognition::bytes`]): the file as
-    /// received, or the copy whose orientation tag turns it upright.
-    bytes: Vec<&'r [u8]>,
+    /// The bytes the cutter decodes for each page that was not painted
+    /// ([`Recognition::bytes`]): the file as received, or the copy whose
+    /// orientation tag turns it upright.
+    files: Vec<&'r [u8]>,
+    /// The page as shown with its bleed-through painted out ([`sheets`]),
+    /// for each page that was painted, until the steps that read it are done
+    /// ([`Upright::take_painted`]).
+    painted: Vec<Option<Vec<u8>>>,
     /// Whether a page reader is sent the page as shown
     /// ([`Cutter::shown_page`]) rather than its file: the file is not shown
-    /// as stored (a reader might not apply its tag), or the page was turned.
+    /// as stored (a reader might not apply its tag), the page was turned, or
+    /// its bleed-through was painted out.
     shown: Vec<bool>,
+    /// Whether the page's page-reader calls were not queued before Vision
+    /// answered ([`queue_pages`]) and are queued with the shown pages.
+    late: Vec<bool>,
 }
 
 impl<'r> Upright<'r> {
     /// The pages of `images` after `recognition`; `stored_up` says which
-    /// files are shown as stored.
+    /// files are shown as stored, `early` which pages' page-reader calls
+    /// were queued before Vision answered, and `painted` holds the pages the
+    /// bleed-through step painted (empty for none).
     fn of<B: AsRef<[u8]>>(
         images: &'r [B],
         recognition: &'r Recognition,
-        stored_up: &[bool],
+        (stored_up, early): (&[bool], &[bool]),
+        mut painted: Vec<Option<Vec<u8>>>,
     ) -> Self {
+        painted.resize_with(images.len(), || None);
         Self {
-            bytes: images
+            files: images
                 .iter()
                 .enumerate()
                 .map(|(page, image)| recognition.bytes(page, image.as_ref()))
@@ -2029,9 +2074,41 @@ impl<'r> Upright<'r> {
             shown: stored_up
                 .iter()
                 .enumerate()
-                .map(|(page, &up)| !up || recognition.orientation(page).turn != orient::Turn::None)
+                .map(|(page, &up)| {
+                    !up || recognition.orientation(page).turn != orient::Turn::None
+                        || painted[page].is_some()
+                })
                 .collect(),
+            painted,
+            late: early.iter().map(|&e| !e).collect(),
         }
+    }
+
+    /// The bytes the cutter decodes for `page`: its painted copy, its turned
+    /// copy, or its file.
+    fn bytes(&self, page: usize) -> &[u8] {
+        self.painted
+            .get(page)
+            .and_then(Option::as_deref)
+            .unwrap_or(self.files[page])
+    }
+
+    /// [`Upright::bytes`] of every page.
+    fn all(&self) -> Vec<&[u8]> {
+        (0..self.files.len()).map(|page| self.bytes(page)).collect()
+    }
+
+    /// Whether `page`'s bytes are its painted copy, already the page as
+    /// shown, encoded: a page reader is sent it as it is.
+    fn is_painted(&self, page: usize) -> bool {
+        self.painted.get(page).is_some_and(Option::is_some)
+    }
+
+    /// The painted copies, taken out (the pages' bytes are their files or
+    /// turned copies after this).
+    fn take_painted(&mut self) -> Vec<Option<Vec<u8>>> {
+        let n = self.painted.len();
+        std::mem::replace(&mut self.painted, vec![None; n])
     }
 }
 
@@ -2330,7 +2407,6 @@ where
 ///
 /// # Panics
 /// As [`prepare_stoppable`].
-#[allow(clippy::too_many_lines)] // one run: queue, recognize, reshape, cut, collect
 pub fn prepare_upright<B, F>(
     images: &[B],
     recognize: F,
@@ -2339,6 +2415,39 @@ pub fn prepare_upright<B, F>(
     cutter: &dyn Cutter,
     stop: Option<&AtomicBool>,
 ) -> Result<Vec<PreparedPage>, PipelineError>
+where
+    B: AsRef<[u8]> + Sync,
+    F: FnOnce() -> Recognition,
+{
+    prepare_painted(images, recognize, readers, options, cutter, stop, false)
+        .map(|(pages, _)| pages)
+}
+
+/// Per page of a run, the page as shown with its bleed-through painted out,
+/// encoded; `None` for a page that was not painted.
+pub(crate) type PaintedPages = Vec<Option<Vec<u8>>>;
+
+/// [`prepare_upright`], and with `keep_painted`, each page as shown with
+/// its bleed-through painted out (`None` for a page that was not painted),
+/// for the dispute tiebreaker, which cuts its word pictures after the run.
+/// Without it the painted pages are dropped as soon as the run's last step
+/// that reads them is done.
+///
+/// # Errors
+/// As [`prepare`].
+///
+/// # Panics
+/// As [`prepare_stoppable`].
+#[allow(clippy::too_many_lines)] // one run: queue, recognize, reshape, cut, collect
+pub(crate) fn prepare_painted<B, F>(
+    images: &[B],
+    recognize: F,
+    readers: &[Box<dyn Reader>],
+    options: &Options,
+    cutter: &dyn Cutter,
+    stop: Option<&AtomicBool>,
+    keep_painted: bool,
+) -> Result<(Vec<PreparedPage>, PaintedPages), PipelineError>
 where
     B: AsRef<[u8]> + Sync,
     F: FnOnce() -> Recognition,
@@ -2422,22 +2531,62 @@ where
 
         let mut feed = LaneFeed::new(&to_lane, &limits);
         // The pages' calls do not wait for Vision when the file is shown as
-        // stored (most pages); the blocks' calls do.
+        // stored (most pages) and its other side is not to be checked for
+        // bleed-through; the blocks' calls do.
         let stored_up: Vec<bool> = images
             .iter()
             .map(|image| orient::stored_orientation(image.as_ref()).is_up())
             .collect();
+        let early: Vec<bool> = stored_up
+            .iter()
+            .enumerate()
+            .map(|(page, &up)| {
+                let paired = options
+                    .bleed_through
+                    .as_ref()
+                    .is_some_and(|pairing| pairing.partner(page).is_some());
+                up && !paired
+            })
+            .collect();
         queue_pages(
             images,
-            &stored_up,
+            &early,
             &queue,
             &page_readers,
             &page_batchers,
             &mut feed,
         );
-        let recognition = recognize();
-        let upright = Upright::of(images, &recognition, &stored_up);
+        let mut recognition = recognize();
+        let sheets::Cleared {
+            reports: bleed_reports,
+            painted,
+            removed,
+        } = match &options.bleed_through {
+            Some(pairing) => sheets::clear(
+                images,
+                &mut recognition,
+                pairing,
+                &sheets::Settings {
+                    cutter,
+                    dpi: options.dpi,
+                    layout: &options.layout,
+                    params: bleed::Params::default(),
+                    // Nothing reads the pages as shown without a reader or
+                    // the missed-words stage: nothing is painted.
+                    paint: !readers.is_empty() || options.recover_missed.is_some(),
+                },
+                &sheets::Limits {
+                    budget: &budget,
+                    stop,
+                    paint_budget: options.paint_budget,
+                    held: std::sync::atomic::AtomicUsize::new(0),
+                },
+            ),
+            None => sheets::Cleared::default(),
+        };
+        let mut upright = Upright::of(images, &recognition, (&stored_up, &early), painted);
         let recognized = &recognition.pages;
+        let bytes = upright.all();
 
         let run = Run {
             queue: &queue,
@@ -2449,6 +2598,7 @@ where
             budget: &budget,
             strips: &strips,
             upright: &upright,
+            bytes: &bytes,
         };
         let shown_failed = if recognized.len() == images.len() {
             queue_shown_pages(
@@ -2489,14 +2639,8 @@ where
                 Some(Err(())) => Some(reshape()),
                 _ => None,
             };
-            let (crops, mut done) = cut_blocks(
-                &upright.bytes,
-                recognized,
-                readers,
-                &run,
-                &mut feed,
-                &mut notes,
-            );
+            let (crops, mut done) =
+                cut_blocks(&bytes, recognized, readers, &run, &mut feed, &mut notes);
             let (inputs, given, failed) = match (reshaping, inline) {
                 (Some(Ok(handle)), _) => match handle.join() {
                     Ok(reshaped) => reshaped,
@@ -2511,6 +2655,13 @@ where
         done.extend(shown_failed);
         for (note, reshaped) in notes.iter_mut().zip(reshape_notes) {
             note.inputs = reshaped.inputs;
+        }
+        // Every block is cut and every page payload made: the painted pages
+        // go now, while the readers work, unless the missed-words stage or
+        // the caller still reads them.
+        let recovering = options.recover_missed.is_some() && recognized.len() == images.len();
+        if !(recovering || keep_painted) {
+            drop(upright.take_painted());
         }
         let mut given = std::mem::take(&mut feed.given);
         given.extend(reshape_given);
@@ -2541,7 +2692,7 @@ where
         // as in a run without it.
         let plans = match options.recover_missed {
             Some(reread) if recognized.len() == images.len() => recover_missed(
-                &upright.bytes,
+                &upright.all(),
                 &recognition,
                 &Recovery {
                     cutter,
@@ -2557,26 +2708,27 @@ where
         // The readings of a page that was queued before Vision answered and
         // was turned since are of the page as scanned: the page's readings
         // as shown replace them.
-        let stale: Vec<bool> = stored_up
+        let stale: Vec<bool> = early
             .iter()
             .zip(&upright.shown)
-            .map(|(&up, &shown)| up && shown)
+            .map(|(&early, &shown)| early && shown)
             .collect();
         done.retain(|d| {
             let early = page_readers.contains(&d.reader) || page_batchers.contains(&d.reader);
             !(stale[d.page] && early && d.outcome.block.is_none() && !d.shown)
         });
-        Ok((recognition, done, crops, notes, plans))
+        let painted = if keep_painted {
+            upright.take_painted()
+        } else {
+            Vec::new()
+        };
+        drop(upright);
+        let extras = (crops, notes, plans, bleed_reports, removed);
+        Ok((recognition, done, extras, painted))
     });
-    let (recognition, done, crops, notes, plans) = scoped?;
-    assemble(
-        images.len(),
-        recognition,
-        done,
-        (crops, notes, plans),
-        &infos,
-        options,
-    )
+    let (recognition, done, extras, painted) = scoped?;
+    let pages = assemble(images.len(), recognition, done, extras, &infos, options)?;
+    Ok((pages, painted))
 }
 
 /// What the missed-words stage of a run works with.
@@ -2680,27 +2832,23 @@ fn recover_missed(
     plans
 }
 
-/// Queue the page items of the pages whose files are shown as stored
-/// (`stored_up`), before Vision answers: the pool's page readers' calls, and
-/// the batching page readers' items through `feed` (sent at once, full batch
-/// or not). A page that Vision's answer turns is read again as shown
-/// ([`queue_shown_pages`]) and these readings of it are dropped; a page whose
-/// file is not shown as stored waits for that step.
+/// Queue the page items of the pages marked `early` (their files are shown
+/// as stored, and their other side is not to be checked for bleed-through),
+/// before Vision answers: the pool's page readers' calls, and the batching
+/// page readers' items through `feed` (sent at once, full batch or not). A
+/// page that Vision's answer turns is read again as shown
+/// ([`queue_shown_pages`]) and these readings of it are dropped; any other
+/// page waits for that step.
 fn queue_pages<'a, B: AsRef<[u8]>>(
     images: &'a [B],
-    stored_up: &[bool],
+    early: &[bool],
     queue: &Queue<'a>,
     page_readers: &[usize],
     page_batchers: &[usize],
     feed: &mut LaneFeed<'a, '_>,
 ) {
-    let early = || {
-        images
-            .iter()
-            .enumerate()
-            .filter(|&(page, _)| stored_up[page])
-    };
-    for (page, image) in early() {
+    let pages = || images.iter().enumerate().filter(|&(page, _)| early[page]);
+    for (page, image) in pages() {
         for &reader in page_readers {
             queue.push(Job {
                 page,
@@ -2711,7 +2859,7 @@ fn queue_pages<'a, B: AsRef<[u8]>>(
         }
     }
     for &reader in page_batchers {
-        for (page, image) in early() {
+        for (page, image) in pages() {
             feed.push(
                 reader,
                 lane::Item {
@@ -2729,11 +2877,12 @@ fn queue_pages<'a, B: AsRef<[u8]>>(
 /// The whole page `page` as a page reader is sent it once Vision has
 /// answered: its file as received (`original`), or the page as shown
 /// ([`Cutter::shown_page`]) for a page whose file is not shown as stored or
-/// that was turned ([`Upright::shown`]). Making the page as shown decodes it:
-/// its working bytes (from its header) are reserved from the crop budget
-/// while it is made, as a reshaped page's are. The page as shown is then held
-/// in the crop budget until its last reader is done with it; `flush` is
-/// called before the producer waits for room.
+/// that was turned or painted ([`Upright::shown`]). Making the page as shown
+/// decodes it (a painted page is already made): its working bytes (from its
+/// header) are reserved from the crop budget while it is made, as a reshaped
+/// page's are. The page as shown is then held in the crop budget until its
+/// last reader is done with it; `flush` is called before the producer waits
+/// for room.
 fn page_payload<'a>(
     page: usize,
     original: &'a [u8],
@@ -2743,7 +2892,14 @@ fn page_payload<'a>(
     if !run.upright.shown[page] {
         return Ok(Payload::Page(original));
     }
-    let image = run.upright.bytes[page];
+    let image = run.bytes[page];
+    if run.upright.is_painted(page) {
+        run.budget.take(image.len(), flush);
+        return Ok(Payload::Shown(Arc::new(Crop::new(
+            image.to_vec(),
+            run.budget,
+        ))));
+    }
     let working = match catch_unwind(AssertUnwindSafe(|| run.cutter.page_header(image))) {
         Ok(Ok(Some(header))) => usize::try_from(header.working_bytes()).unwrap_or(usize::MAX),
         // A header that cannot be read: the decode below says why.
@@ -2760,8 +2916,10 @@ fn page_payload<'a>(
 
 /// Queue the page items that wait for Vision's answer: every page reader's
 /// (pool and batch) call on each page that is sent as shown
-/// ([`Upright::shown`]), one encoded page shared by all of them. Returns the
-/// failed calls of the pages that could not be made.
+/// ([`Upright::shown`]), one encoded page shared by all of them, and on each
+/// page whose calls were not queued before Vision answered
+/// ([`Upright::late`]). Returns the failed calls of the pages that could not
+/// be made.
 fn queue_shown_pages<'a, B: AsRef<[u8]>>(
     images: &'a [B],
     readers: &[Box<dyn Reader>],
@@ -2774,13 +2932,12 @@ fn queue_shown_pages<'a, B: AsRef<[u8]>>(
         return failed;
     }
     for (page, image) in images.iter().enumerate() {
-        if !run.upright.shown[page] {
+        if !(run.upright.shown[page] || run.upright.late[page]) {
             continue;
         }
-        let payload = page_payload(page, image.as_ref(), run, &mut || feed.flush());
-        let crop = match payload {
-            Ok(Payload::Shown(crop)) => crop,
-            Ok(_) => continue,
+        let payload = match page_payload(page, image.as_ref(), run, &mut || feed.flush()) {
+            Ok(payload @ (Payload::Shown(_) | Payload::Page(_))) => payload,
+            Ok(Payload::Crop(_)) => continue,
             Err(message) => {
                 let all = page_readers.iter().chain(page_batchers);
                 failed.extend(all.map(|&r| {
@@ -2790,12 +2947,17 @@ fn queue_shown_pages<'a, B: AsRef<[u8]>>(
                 continue;
             }
         };
+        let share = || match &payload {
+            Payload::Page(bytes) => Payload::Page(bytes),
+            Payload::Shown(crop) => Payload::Shown(Arc::clone(crop)),
+            Payload::Crop(crop) => Payload::Crop(Arc::clone(crop)),
+        };
         for &reader in page_readers {
             run.queue.push(Job {
                 page,
                 reader,
                 block: None,
-                image: Payload::Shown(Arc::clone(&crop)),
+                image: share(),
             });
         }
         for &reader in page_batchers {
@@ -2804,7 +2966,7 @@ fn queue_shown_pages<'a, B: AsRef<[u8]>>(
                 lane::Item {
                     page,
                     block: None,
-                    image: Payload::Shown(Arc::clone(&crop)),
+                    image: share(),
                     part: None,
                 },
             );
@@ -2814,13 +2976,24 @@ fn queue_shown_pages<'a, B: AsRef<[u8]>>(
     failed
 }
 
+/// Per page of a run, what its stages noted besides the readings: the crop
+/// counts, the page notes, the missed-words plan, the bleed-through report
+/// and the boxes of the words removed as bleed-through.
+type Noted = (
+    Vec<CropStats>,
+    Vec<PageNotes>,
+    Vec<Option<missed::Plan>>,
+    Vec<Option<bleed::Report>>,
+    Vec<Vec<vision::Rect>>,
+);
+
 /// The prepared pages of a run: each page's outcomes in reader order, then
 /// block order, through [`prepare_page`].
 fn assemble(
     pages: usize,
     recognition: Recognition,
     done: Vec<Done>,
-    (crops, notes, mut plans): (Vec<CropStats>, Vec<PageNotes>, Vec<Option<missed::Plan>>),
+    (crops, notes, mut plans, mut bleed, removed): Noted,
     infos: &[ReaderInfo],
     options: &Options,
 ) -> Result<Vec<PreparedPage>, PipelineError> {
@@ -2865,10 +3038,15 @@ fn assemble(
                     prepared.summary.strips = notes.strips;
                     prepared.summary.page_inputs = notes.inputs;
                     prepared.summary.orientation = orientations.get(page).copied();
+                    prepared.summary.bleed = bleed.get_mut(page).and_then(Option::take);
                     // The added words join the lines after the correction,
                     // which never saw them.
                     if let Some(plan) = plans.get_mut(page).and_then(Option::take) {
                         let mut outcome = missed::finish(plan);
+                        // Nothing comes back where bleed-through was removed.
+                        if let Some(boxes) = removed.get(page) {
+                            missed::exclude(&mut outcome, boxes);
+                        }
                         missed::settle(&mut outcome, &prepared.lines);
                         prepared.summary.missed = Some(outcome.report.clone());
                         prepared.lines =

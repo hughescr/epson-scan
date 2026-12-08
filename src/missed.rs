@@ -581,7 +581,7 @@ fn unite(reads: Vec<Read>, pass1: &[Area]) -> Vec<Read> {
 /// so they need a witness).
 const SIGNS: &[char] = &['$', '€', '£', '¥', '¢', '&', '%', '§'];
 
-/// Whether `text` is noise: no letter, digit or sign ([`SIGNS`]), or a fill
+/// Whether `text` is noise: no letter, digit or sign (`SIGNS`), or a fill
 /// run.
 #[must_use]
 pub fn is_noise(text: &str) -> bool {
@@ -599,7 +599,7 @@ const MASK: &[char] = &[
     '·', '⁎', '∗', '✱', '✲', '✳', '×', '✕', '✖', '⨯',
 ];
 
-/// Whether `text` looks like a masked value: a mask character ([`MASK`]),
+/// Whether `text` looks like a masked value: a mask character (`MASK`),
 /// or two `x` in a row (`XXXX-1234`, `xx/xx`; a real code with `XX` in it
 /// is lost too).
 #[must_use]
@@ -1422,9 +1422,52 @@ pub fn finish(plan: Plan) -> Outcome {
     }
 }
 
+/// How far a removed word's box ([`exclude`]) is grown on every side, as a
+/// fraction of its height: the neighbour mask's halo of a painted word
+/// ([`crate::pipeline::crop::mask::NEIGHBOUR_HALO`]).
+pub const REMOVED_HALO: f64 = 0.2;
+
+/// The `ghost` gate for the places where bleed-through of the other side
+/// was removed ([`crate::bleed`], `removed`: the removed words' boxes): an
+/// added word whose centre lies in such a box (grown by [`REMOVED_HALO`] x
+/// its height), or half of whose box does, is dropped, and the counts
+/// follow. The page those words were painted out of is the one the stage
+/// read, so this only holds what the paint did not.
+pub fn exclude(outcome: &mut Outcome, removed: &[crate::vision::Rect]) {
+    if removed.is_empty() {
+        return;
+    }
+    let zones: Vec<Area> = removed
+        .iter()
+        .map(|r| {
+            let d = REMOVED_HALO * r.height.abs();
+            Area::of(r.x - d, r.y - d, r.width + 2.0 * d, r.height + 2.0 * d)
+        })
+        .filter(Area::is_valid)
+        .collect();
+    let mut changed = false;
+    for c in outcome.candidates.iter_mut().filter(|c| c.gate.is_none()) {
+        let a = c.area;
+        let (cx, cy) = (f64::midpoint(a.x0, a.x1), f64::midpoint(a.y0, a.y1));
+        let inside = zones.iter().any(|z| {
+            let centre = cx >= z.x0 && cx < z.x1 && cy >= z.y0 && cy < z.y1;
+            let overlap = (a.x1.min(z.x1) - a.x0.max(z.x0)).max(0.0)
+                * (a.y1.min(z.y1) - a.y0.max(z.y0)).max(0.0);
+            centre || (a.area() > 0.0 && 2.0 * overlap >= a.area())
+        });
+        if inside {
+            c.gate = Some(Gate::Ghost);
+            changed = true;
+        }
+    }
+    if changed {
+        recount(&mut outcome.report, &outcome.candidates);
+    }
+}
+
 /// The `duplicate` gate again, against the page's words as they will be
 /// written (`lines`, after the correction, without added words): an added
-/// word that repeats one of them ([`is_duplicate`]) is dropped, and the
+/// word that repeats one of them (`is_duplicate`) is dropped, and the
 /// counts follow.
 pub fn settle(outcome: &mut Outcome, lines: &[pdf::Line]) {
     let words: Vec<(String, Area)> = lines
@@ -1500,7 +1543,7 @@ fn place(lines: &[pdf::Line], a: &Area) -> Option<(usize, usize)> {
 }
 
 /// The page's lines with the added words of `outcome` placed by geometry: a
-/// word that exactly one line takes at its own place across ([`place`])
+/// word that exactly one line takes at its own place across (`place`)
 /// joins it between its neighbours; any other word becomes a line of its
 /// own, after the last line above it that it shares columns with (else
 /// before the first below it, else at the end) and after any line of added

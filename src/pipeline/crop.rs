@@ -74,6 +74,24 @@ pub const MAX_SHOWN_PNG: usize = 32 << 20;
 /// [`MAX_SHOWN_PNG`].
 pub const SHOWN_JPEG_QUALITY: f64 = 0.95;
 
+/// The largest page [`Cutter::paint_page`] paints, in bytes of its pixels at
+/// their own size (4 a colour pixel, 1 a grey one): a 600 dpi legal page in
+/// colour (5100 x 8400 x 4 bytes, 171 MB) fits. The caller reserves the
+/// painter's working memory from its budget before the page is decoded.
+pub const MAX_PAINT_PAGE_BYTES: u64 = 256 << 20;
+
+/// A whole page with runs painted out ([`Cutter::paint_page`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaintedPage {
+    /// The page as shown, painted, encoded as [`Cutter::shown_page`] encodes
+    /// a page: a lossless PNG, or a JPEG at [`SHOWN_JPEG_QUALITY`] when the
+    /// PNG would be over [`MAX_SHOWN_PNG`].
+    pub bytes: Vec<u8>,
+    /// The runs that were painted, sorted, in page pixels: those of the
+    /// mask whose region had a reliable paper colour ([`mask::paint`]).
+    pub painted: Vec<Run>,
+}
+
 /// Median of the positive, finite heights of the page's lines, like the
 /// layout step's median (so the margin follows the same text size). With no
 /// usable height, a fiftieth of the page height, or 1 px if that is no use
@@ -257,6 +275,21 @@ pub trait Cutter: Sync {
     fn shown_page(&self, image: &[u8]) -> Result<Vec<u8>, String> {
         let _ = image;
         Err("this cutter cannot make the page as shown".to_owned())
+    }
+
+    /// The whole page `image` as shown, with the runs of `mask` (page
+    /// pixels, sorted by row) painted out with the paper colour around them
+    /// ([`mask::paint`] on the whole page as one frame), and the runs that
+    /// were painted. The real cutter refuses a page whose pixels cannot be
+    /// edited ([`crate::imageio::DecodedImage::paint_channels`]) or are over
+    /// [`MAX_PAINT_PAGE_BYTES`]; it never returns an unpainted page as
+    /// painted. The default cannot paint, and fails.
+    ///
+    /// # Errors
+    /// Why the page could not be decoded, painted or encoded.
+    fn paint_page(&self, image: &[u8], mask: &[Run]) -> Result<PaintedPage, String> {
+        let _ = (image, mask);
+        Err("this cutter cannot paint pages".to_owned())
     }
 
     /// The size (as shown) and orientation tag of the encoded page `image`,
@@ -485,6 +518,41 @@ impl Cutter for ImageIoCutter {
             }
             drop(png);
             decoded.jpeg(SHOWN_JPEG_QUALITY).map_err(|e| e.to_string())
+        })
+    }
+
+    fn paint_page(&self, image: &[u8], mask: &[Run]) -> Result<PaintedPage, String> {
+        objc2::rc::autoreleasepool(|_| {
+            let decoded = DecodedImage::decode(image).map_err(|e| e.to_string())?;
+            let channels = decoded
+                .paint_channels()
+                .ok_or_else(|| "its pixel format cannot be painted".to_owned())?;
+            let whole = PixelRect {
+                x: 0,
+                y: 0,
+                width: decoded.width(),
+                height: decoded.height(),
+            };
+            let bytes =
+                (u64::from(whole.width) * u64::from(whole.height)).checked_mul(channels as u64);
+            if bytes.is_none_or(|b| b > MAX_PAINT_PAGE_BYTES) {
+                return Err(format!(
+                    "it is over the painter's limit of {} MiB of pixels",
+                    MAX_PAINT_PAGE_BYTES >> 20
+                ));
+            }
+            let mut pixels = decoded.crop_pixels(whole).map_err(|e| e.to_string())?;
+            // The decoded page goes before the painted one is encoded.
+            drop(decoded);
+            let painted = mask::paint(pixels.pixels_mut(), channels, whole, mask);
+            let png = pixels.png().map_err(|e| e.to_string())?;
+            let bytes = if png.len() <= MAX_SHOWN_PNG {
+                png
+            } else {
+                drop(png);
+                pixels.jpeg(SHOWN_JPEG_QUALITY).map_err(|e| e.to_string())?
+            };
+            Ok(PaintedPage { bytes, painted })
         })
     }
 

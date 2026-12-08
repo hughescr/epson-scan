@@ -423,8 +423,11 @@ One job per feeder load:
    before any OCR (see Spool). Sides are numbered in the order the scanner
    starts them, so page order is fixed.
 3. **Drop blank sides** (see Blank sides).
-4. **Vision pass** on each side, then **layout**: group the side's lines into
-   blocks in reading order.
+4. **Vision pass** on each side, then **bleed-through** (`remove` by default;
+   `keep` skips it): remove the words that are the other side of the sheet
+   showing through the paper, and paint them out of what the readers see
+   (see Bleed-through of the other side);
+   then **layout**: group the side's lines into blocks in reading order.
 5. **Text correction:** the local readers, the correction core, and
    tiebreaking of the disputes that remain (see Per-page OCR).
 6. **Assemble** one PDF in page order.
@@ -497,7 +500,9 @@ a blank candidate when the median level of the rest is at least 160 (so paper,
 not a dark page or a photograph) and fewer than 0.01 % of its pixels (a
 `--blank-threshold` of 0.0001, at most 0.05) are darker than 80 % of that
 median. By default a candidate is dropped only if Vision also finds no text on
-it; with `--blank-check pixels` the pixel rule alone decides. A side that
+it: any word keeps it, whatever the bleed-through setting (a side whose only
+words are judged bleed-through is kept, its words removed in the pipeline);
+with `--blank-check pixels` the pixel rule alone decides. A side that
 cannot be judged, or a failed Vision call, keeps the side. The constants are
 chosen from the geometry of a legal-size page at 300 dpi and are not yet tuned
 on real blank sides. A full-page flat tint looks blank to the rule and Vision
@@ -1865,6 +1870,272 @@ words). Regions near rotated blocks are skipped. A misreading that Vision
 and Paddle share (`I2` read as `12`) passes the witness. Added words are
 placed by geometry, so the reading order around them can differ from the
 printed one.
+
+### Bleed-through of the other side (built, on by default)
+
+**Problem.** On thin paper, the print of a sheet's other side shows through,
+faint and mirrored. Vision reads some of it as words: on a real thin sheet,
+50 words on a back that holds about 20 printed words of its own. Those words
+reach the text layer, split the page into extra layout blocks, and are sent
+to the readers, which disagree on them (Paddle's readings of 6 of the back's
+11 blocks were discarded) or run away (OvisOCR2's page reading of the back
+was cut off at its token limit after about 95 s).
+
+**Default.** On: `bleed::DEFAULT_SETTING` (`src/bleed.rs`) is `remove`, the
+one place the default is chosen; the CLIs and the configuration take it from
+there. `keep` (`--bleed-through keep`, config key `bleed_through`) leaves
+every word. A wrong removal loses a real word from the text layer, a kept
+garbage word costs a few wrong characters, and the rule has been measured on
+one real sheet only.
+
+**Rule** (`src/bleed.rs`). In a duplex job both sides of a sheet are at hand.
+Each side is decoded once, to grey, and reduced to about 150 dpi. A word
+Vision found is bleed-through when all of these hold:
+
+1. *Match.* The word's patch (its box plus 0.3 of its height) correlates with
+   the other side's pixels, mirrored left to right, at normalized
+   cross-correlation 0.45 or more, at the best shift within 0.2 in (whole
+   working pixels, never past it: 30 at 150 dpi; the two faces are scanned
+   by two sensors and never registered exactly; on the real sheet the shift
+   was 2 to 3 working pixels, about 0.02 in). The search is coarse to fine:
+   every shift on a raster reduced four times, then the best 3 refined. The
+   correlation's cross sum is taken in `f64` over the word's centred values
+   and the other side's sums of levels and of squares in whole numbers, so a
+   long, nearly white patch loses no precision.
+2. *Distinct.* The best correlation 0.06 in (a character's width) to twice
+   that away from the best shift, across or down, is at least 0.05 lower. A
+   ruled line matches a rule behind it at every shift along it, a form's
+   boxes and a row of repeated digits at several: such a match says nothing
+   about where the word comes from, and the word is kept. On the synthetic
+   set this keeps 28 of 4,342 bleed-through words that would otherwise go
+   (their print behind was itself repetitive); no real word there needed it.
+3. *Faint.* The word's contrast (5th to 95th percentile of its patch) is at
+   most 0.5 of the matched patch's contrast, and the matched patch is print:
+   60 grey levels of contrast or more.
+4. *Explained.* Fitted as a straight line (slope at least 0) of the matched
+   patch, as is or blurred once or twice by a 1-2-1 kernel (the paper spreads
+   ink), the word's patch leaves at most 20 grey levels of darkness (the
+   spread of the leftover from its 5th to its 98th percentile), and no
+   8-connected group of more than 6 working pixels left 32 grey levels or
+   more darker than the fit. The spread alone misses a small stroke of the
+   word's own: in a 2,000-pixel patch with 500 pixels of bleed-through (other
+   side 30, word 204), 1,480 of paper and 20 of the word's own ink (190, over
+   paper), the 98th percentile does not reach the 20, but they are one group
+   of 20 pixels 49 levels darker than the fit, and the word is kept
+   (`bleed::tests`). The size 6: of the words that pass every other
+   condition on the synthetic set, the 5 that hold print of their own
+   (mixed) have groups of 14 to 34 pixels, and 4,032 of the 4,121
+   bleed-through words have none; 6 is under half the smallest mixed group
+   and gives up 50 bleed-through words (groups of 7 to 50 pixels, the
+   paper's noise over dark print). Light print over bleed-through, run
+   together with it into one word, or a rule or digit of the side's own,
+   leaves its strokes and is kept.
+
+A word whose contrast is over half the grey range, whose search area on
+the other side holds no print, whose patch is under 4 working pixels or off
+the page, or whose own patch is flat, is passed without a search. The mirror
+is taken in each file's own frame (before any turn of the orientation step);
+Vision's boxes are mapped back through the page's turn. Two sides whose widths
+or heights differ by more than 2 %, or that were scanned at different
+resolutions, are not compared (the sizes are read from the files' headers
+before anything is decoded).
+
+**What the rule cannot tell.** Faint print on one side that is an exact,
+proportionally fainter mirror copy of the other side's print at the mirrored
+place (a lighter reprint of the other side, mirrored and aligned) passes all
+four conditions: its pixels are a straight-line function of the other
+side's, as bleed-through is. It is removed. Nothing in the pixels of one
+sheet separates the two.
+
+**No partner, no judgement.** A side whose other side is not in the run (a
+`scand process` run without `--duplex`, the odd last image, a side whose
+other side was dropped as blank, a sheet with other than two sides) is not
+judged. Faintness alone cannot tell bleed-through from pencil, light grey
+print or a faded stamp, and the cost of a wrong removal (a real word gone from
+the text layer) is higher than the cost of a garbage word kept.
+
+**Pairing.** `scand process --duplex`: images 2k and 2k+1 are the front and
+back of sheet k. `scand scan`, the daemon and the recovery of a job at
+start-up all call `spool::sheet_pairs` on every side record of the job (the
+blank ones included). The spool numbers sides in the order the scanner
+starts them and starts a new sheet number at each front, so a duplex sheet
+is its front and then its back, at consecutive indices, with one sheet
+number. Two records pair only when exactly that holds and both completed.
+Any other sheet pairs nothing: one face only, two records of one face (a
+damaged or hand-edited manifest), more than two records, a back before its
+front. After the first sheet that is not a front and its back, no later
+sheet pairs either: a scan of front 1, front 2, back 1 (the second sheet
+pulled in before the first one's back) numbers back 1 as sheet 2's, and
+from there the numbers no longer say which back is behind which front.
+Stderr gets the count of sheets not checked and the kinds of reason. The
+pairs are then mapped to the kept sides, so a side whose partner was dropped
+as blank has none. The orientation step runs before the bleed-through step,
+on Vision's first reading, and the step maps Vision's (upright) boxes back
+to each file's frame.
+
+**Where it runs** (`src/pipeline/sheets.rs`). Right after Vision and the
+orientation step, before layout and before any crop is cut: the sheets are
+judged 4 at a time, the bleed-through words leave Vision's page (a line that
+loses all its words goes; one that keeps some is trimmed to them), and the
+page that every later step cuts from (block crops, page-reader payloads, the
+OvisOCR2 page reshape, the missed-words stage, the dispute tiebreaker's word
+pictures) is the page as shown with those words painted out with the paper
+colour around them (the neighbour mask's painter, each word grown by 0.2 of
+its height, never over the protected zone of a kept word, or of a kept line;
+a line that lost a word between two kept ones is protected piece by piece,
+so its zone does not bridge the removed word). On a side where at least 3
+words are bleed-through within 2 working pixels of the median shift, and
+those are more than half of its bleed-through words, the rest of the other
+side's show-through is painted out too: every working pixel behind which
+the other side has print (60 grey levels or more) at that shift, that is at
+least 8 grey levels darker than the side's paper, and whose darkness is at
+most half of that print's plus 12 levels of noise; grown by one pixel into
+neighbours that pass the same test against the print behind them or behind
+the seed; minus the kept words' zones. No pixel as light as the paper is
+painted, and no pixel darker than its print allows. Painting only the
+removed words was not enough on the real sheet: OvisOCR2 still ran away on
+the faint text that Vision had not read as words. The PDF embeds the scan as
+it is.
+
+**Removal and paint agree.** The page is painted whole, once
+(`Cutter::paint_page`: decode, paint, encode as PNG, or JPEG when the PNG is
+over 32 MiB), and only a word whose place was all painted stays removed. A
+page whose paint cannot be made keeps all its words, and its summary says
+`removal skipped, N of M words judged bleed-through kept (why)`: its paint
+runs over the mask budget (32 MiB of runs, counted while they are made), its
+pixels over the painter's limit (256 MiB: a 600 dpi letter or legal colour
+page is 135 or 171 MiB), a format the painter cannot paint, a decode or
+encode failure, or the run's painted pages over `Options::paint_budget` (512
+MiB). A removed word whose region had no reliable paper colour (the painter
+leaves it) is kept and counted (`N kept (no paper colour to paint them
+with)`). Nothing is reported as painted that was not.
+
+**Memory and stopping.** Each sheet's decode (both sides, to grey, one at a
+time) and each page's paint reserve their working bytes (8 bytes a pixel,
+from the files' headers, before anything is decoded) from the run's crop
+budget, the same pool as the block crops and the missed-words stage. The
+painted pages the run keeps are counted against `paint_budget`; they are
+dropped as soon as the blocks are cut and the page payloads made, unless the
+missed-words stage or the tiebreaker still reads them, and then after those.
+A run in which nothing reads the pages as shown (no reader, no missed-words
+stage) paints nothing and removes the words (its summary says `not
+painted`). The step checks the stop flag before it takes each sheet and
+before it paints each page (a sheet not judged, or a page not painted, keeps
+its words: `stopped`), and starts nothing when Vision has timed out on any
+page of the run (the run ends with that error). The missed-words stage
+reads the painted page and, in case the paint left something legible, drops
+any word it would add whose centre, or half of whose box, lies in a removed
+word's box grown by 0.2 of its height (gate `ghost`).
+
+A page that loses no word is untouched: its input bytes to every reader and
+Vision's geometry of it are as without the step. (Readings of such a page
+can still differ between runs where a reader is not deterministic.)
+Page-reader calls of a page that has a partner wait for the step (they are
+not sent while Vision works), which costs throughput on duplex jobs. Each
+page summary has a `bleed-through:` line of counts (words removed of
+Vision's, lines removed whole, layout blocks before and after, time).
+
+**Blank sides.** With `--blank-check ocr`, any word Vision finds on a
+pixel-rule candidate keeps it, with either setting. Dropping a side because
+its words were judged bleed-through would put a whole page at stake on the
+rule (and on the sheet pairing); a kept side only keeps its garbage words
+out of the text layer through the pipeline.
+
+**How the thresholds were set.** `synth duplex` (README) renders 54 invented
+sheets (108 sides: print on both faces, blank backs, light grey text backs,
+faded backs at 0.3 contrast) at bleed strengths 0.10, 0.18 and 0.28, and
+labels every pixel by where its ink comes from. `examples/bleed_eval.rs`
+clears each sheet through `sheets::clear_sheet`, the run's own code (the
+same size and resolution gates, the same rule, the same paint and its check),
+labels each Vision word by the ink in its box (`mixed`: at least 8 pixels of
+its own print and 8 of the other side's; `real`: 8 of its own; `bleed`: 8 of
+the other side's; else `noise`), counts any removed `real` or `mixed` word
+as a real loss, and writes the rule's measurements per word. The first rule
+(match and faint only, correlation 0.6) removed 79 words with print of
+their own, all faint words on the grey and faded backs at strength 0.28
+whose mirrored place held print: their shape matched by chance and they
+were faint. The explained condition separates them: the nearest such word
+leaves 25 grey levels unexplained, the bleed-through words mostly under 15,
+so the limit is 20. With that guard the correlation limit could fall to 0.45
+(the real sheet's faintest bleed-through word correlated at 0.457). The
+leftover's spread alone still let 5 mixed words through (their own print a
+small part of the patch); the group-size limit keeps them (see the rule).
+
+**Measured.**
+
+| | words | removed | kept |
+|---|---|---|---|
+| synthetic, own print only (real) | 17,889 | 0 | 17,889 |
+| synthetic, own and other side's print (mixed) | 5,560 | 0 | 5,560 |
+| synthetic, other side's print only (bleed) | 4,342 | 4,071 (93.8 %) | 271 |
+| synthetic, neither (noise) | 122 | 3 | 119 |
+| real sheet, front | 205 | 0 | 205 |
+| real sheet, back | 50 | 25 | 25 |
+
+On the synthetic set the blank check (`ocr`) drops 1 side, which holds no
+print of its own. The paint covered 6,019 of the 21.4 million pixels of the
+sides' own print (0.03 %, on marks Vision did not read as words: no kept
+real or mixed word lost a pixel) and 12.9 of the 20.8 million pixels of the
+other side's show-through (62 %).
+
+With `engine:paddle` and `engine:ovis` on 6 of the synthetic sheets (12
+sides; the side's own truth compared token by token): Vision kept all 2,897
+of its own-truth tokens (2,900 with the step: the regrouped lines read 3
+more). Paddle's block calls fell from 232 to 153 and its discarded readings
+from 46 to 5; its own-truth tokens went from 2,661 to 2,669 (15 read
+without the step and not with it, 23 the other way, all on pages whose
+blocks were regrouped). OvisOCR2 ran away (its reply cut off) on 6 of the 12
+pages without the step and 2 with it; on 1 page (a light grey back at
+strength 0.18) it read without the step and ran away with it, losing that
+page's 129 own-truth tokens; elsewhere it lost 2. The run took 187 s instead
+of 264 s.
+
+On the real back, every removed word had contrast 21 to 31 grey levels
+against print of 119 to 196 behind it, and all matched at shifts of -2 to -3
+by -3 to -4 working pixels. The other 24 words were passed without a search
+(too dark to be anyone's bleed-through, or no print behind them); one faint
+word with no print behind it (correlation 0.20) was judged and kept. The real sheet with `engine:paddle` and
+`engine:ovis`: the back went from 18 lines and 11 blocks to 9 lines and 5
+blocks; Paddle read 5 blocks instead of 11, with 1 reading discarded instead
+of 6; OvisOCR2 read the back instead of running away; the whole run took 10.7
+s instead of 99 s. The step itself took about 0.1 s on the front and 0.6 s
+on the back (decoding, judging, layout twice and painting the page). Vision
+alone (nothing painted): 0.6 s for both pages.
+
+At 600 dpi (a synthetic sheet scaled to 5,090 x 6,656 pixels, in colour on
+cream paper, with the missed-words stage so the pages are painted): 29 and
+43 words removed, both pages painted, 1.6 and 1.7 s of bleed-through work a
+page; the run's peak memory 727 MB against 694 MB without the step, and 4.7
+s against 6.4 s (the missed-words stage found nothing left to read).
+
+On 296 synthetic pages of the everyday sample (Vision only), paired
+arbitrarily with `--duplex` (unrelated pages, or variants of one page), 269
+had nothing removed, 24 were not compared (sizes differ), and 3 lost 4
+words in all, none of which is a word of the pages' text (misreadings of
+the synthetic show-through and of a stapled bundle's marks). The other 293
+pages' text layers were the same as without the step. `synth score`: each
+of the 3 changed pages scored better (word errors 83 to 81, 154 to 153 and
+135 to 134); bag error of the harsh single stages 8.04 % to 8.02 %,
+digit-string failures 83.4 to 83.0 per 1000, the mix group's bag error 2.98 %
+to 2.95 %, every other group unchanged.
+
+Blank backs of the synthetic set (5 documents x 3 strengths): at strength
+0.28 none is a pixel-rule candidate (the bleed-through is darker than 80 % of
+the paper), so each is kept, with its bleed-through words removed in the
+pipeline. Of the 10 candidates at 0.10 and 0.18, `--blank-check pixels`
+drops all 10 and `ocr` drops 1 (the one on which Vision found no words);
+the others are kept, and with `remove` their bleed-through words are
+removed in the pipeline.
+
+**Known limits.** A word that Vision ran together from real print and
+bleed-through is kept whole. A faint exact mirror copy of the other side's
+print is removed (see the rule). The thresholds were set on synthetic noise
+and one real sheet from one scanner. The orientation step judges a page
+before its bleed-through is removed. OvisOCR2 can still run away on a
+painted page (1 of 12 in the sample above). The show-through paint also
+removes faint real marks that Vision did not read and that lie over the
+other side's print; they were not in the text layer anyway, but the readers
+no longer see them.
 
 ## Language-model access
 

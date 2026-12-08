@@ -6,10 +6,11 @@ use std::cell::RefCell;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{DateTime, FixedOffset, TimeZone};
 
-use super::{BlankCheck, OnFailure, Settings, finish};
+use super::{BlankCheck, CONFIRM_BATCH, OnFailure, Settings, finish};
 use crate::esci2::session::ScanSink;
 use crate::esci2::token::{DeviceError, ImageFormat, PageEnd, PageStart, ParaParams, Side};
 use crate::namegen::NameModel;
@@ -142,6 +143,7 @@ fn settings(out_dir: &Path) -> Settings<'_> {
         tiebreak_omissions: false,
         orientation: crate::orient::Setting::Auto,
         recover_missed: false,
+        bleed_through: crate::bleed::Setting::Remove,
         strict: false,
         show_text: false,
         name_model: None,
@@ -405,6 +407,148 @@ fn text_found_on_a_blank_candidate_keeps_it() {
     };
     assert_eq!(pages, 2);
     assert!(pdf_page_text(&fs::read(path).unwrap(), 2).contains("faint note"));
+}
+
+/// A sheet whose back is blank paper with the front's print showing through
+/// it, faint and mirrored, where the fake Vision reads three words on the
+/// back: the front's and the back's images (grey JPEGs, 900 x 600).
+fn sheet_with_show_through() -> (Vec<u8>, Vec<u8>) {
+    const W: usize = 900;
+    const H: usize = 600;
+    const PAPER: u8 = 240;
+    // Front pixel (x, y) is behind back pixel (W - 1 - x - DX, y - DY).
+    const DX: usize = 5;
+    const DY: usize = 3;
+    let mut front = vec![PAPER; W * H];
+    // The back's words (`vision_page`): line 1, 100 x 30 px, 110 px apart.
+    for (i, seed) in [7_usize, 11, 13].into_iter().enumerate() {
+        let (bx, by) = (20 + 110 * i, 40);
+        let (fx, fy) = (W - 1 - (bx + 99) - DX, by + DY);
+        let mut at = fx;
+        let mut k = seed;
+        while at + 4 < fx + 100 {
+            k = (k * 1_103_515_245 + 12_345) % (1 << 31);
+            let stroke = 2 + k % 3;
+            let top = fy + (k >> 3) % 10;
+            let bottom = fy + 30 - (k >> 7) % 7;
+            for row in top..bottom {
+                front[row * W + at..row * W + (at + stroke).min(fx + 100)].fill(30);
+            }
+            at += stroke + 3 + (k >> 11) % 6;
+        }
+    }
+    let mut back = vec![PAPER; W * H];
+    for y in 0..H - DY {
+        for x in 0..W - DX {
+            let ink = f64::from(PAPER - front[(y + DY) * W + (W - 1 - x - DX)].min(PAPER));
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            {
+                back[y * W + x] = (f64::from(PAPER) - 0.15 * ink).round() as u8;
+            }
+        }
+    }
+    let jpeg = |px: Vec<u8>| {
+        let png = crate::imageio::GrayImage::new(900, 600, px)
+            .unwrap()
+            .png()
+            .unwrap();
+        crate::imageio::DecodedImage::decode(&png)
+            .unwrap()
+            .jpeg(0.95)
+            .unwrap()
+    };
+    (jpeg(front), jpeg(back))
+}
+
+#[test]
+fn a_blank_candidate_with_any_words_is_kept_whatever_they_are() {
+    // The back is blank paper with the front showing through it; Vision
+    // reads words there. Any word keeps the side, with either setting.
+    let (front, back) = sheet_with_show_through();
+    let vision = FakeVision::standard();
+    vision.sees(&front, 900, 600, Sees::Lines(vec!["front".to_owned()]));
+    vision.sees(
+        &back,
+        900,
+        600,
+        Sees::Lines(vec!["through the paper".to_owned()]),
+    );
+    for setting in [crate::bleed::Setting::Remove, crate::bleed::Setting::Keep] {
+        let d = dirs();
+        let spool = spool_with(&d.scratch, &[&front, &back], false);
+        let mut s = settings(&d.out);
+        s.bleed_through = setting;
+        let ran = run(spool, complete(), &s, &vision);
+        assert!(
+            ran.result.blank_dropped.is_empty(),
+            "{setting}: {}",
+            ran.stderr
+        );
+    }
+}
+
+#[test]
+fn a_stop_between_blank_confirmation_batches_reads_no_more() {
+    // More blank candidates than one confirmation batch; the stop is asked
+    // for while Vision reads the first.
+    let d = dirs();
+    let sides: Vec<&[u8]> = std::iter::once(TEXT_A)
+        .chain(std::iter::repeat_n(BLANK, CONFIRM_BATCH + 2))
+        .collect();
+    let spool = spool_with(&d.scratch, &sides, false);
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let vision = FakeVision::standard().stopping(&stop);
+    let mut s = settings(&d.out);
+    s.stop = Some(&*stop);
+    let ran = run(spool, complete(), &s, &vision);
+    assert!(stop.load(Ordering::SeqCst));
+    // One batch of candidates was read; the rest were not.
+    assert!(
+        vision.images_asked() <= CONFIRM_BATCH,
+        "{} images read",
+        vision.images_asked()
+    );
+    assert!(ran.result.blank_dropped.len() <= CONFIRM_BATCH);
+}
+
+#[test]
+fn a_duplex_job_pairs_its_sheets_and_says_which_it_could_not() {
+    let vision = FakeVision::standard();
+    // Two sheets, the second without its back: the first pairs, the second
+    // is counted.
+    let d = dirs();
+    let spool = spool_with(&d.scratch, &[TEXT_A, TEXT_B, TEXT_A], false);
+    let ran = run(spool, complete(), &settings(&d.out), &vision);
+    assert!(
+        ran.stderr
+            .contains("bleed-through: 1 sheet not checked (one face only)"),
+        "{}",
+        ran.stderr
+    );
+    // With `keep` nothing is paired and nothing said.
+    let d = dirs();
+    let spool = spool_with(&d.scratch, &[TEXT_A, TEXT_B, TEXT_A], false);
+    let mut keep = settings(&d.out);
+    keep.bleed_through = crate::bleed::Setting::Keep;
+    let ran = run(spool, complete(), &keep, &vision);
+    assert!(!ran.stderr.contains("bleed-through"), "{}", ran.stderr);
+}
+
+#[test]
+fn a_blank_candidate_whose_other_side_was_not_scanned_is_kept_if_vision_finds_words() {
+    // The back alone: no front to explain its words.
+    let (_, back) = sheet_with_show_through();
+    let vision = FakeVision::standard();
+    vision.sees(
+        &back,
+        900,
+        600,
+        Sees::Lines(vec!["through the paper".to_owned()]),
+    );
+    let d = dirs();
+    let spool = spool_with(&d.scratch, &[TEXT_A, TEXT_B, &back], false);
+    let ran = run(spool, complete(), &settings(&d.out), &vision);
+    assert!(ran.result.blank_dropped.is_empty(), "{}", ran.stderr);
 }
 
 #[test]

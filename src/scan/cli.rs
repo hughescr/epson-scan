@@ -10,16 +10,19 @@
 //!            [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]
 //!            [--tiebreak-omissions]
 //!            [--orientation auto|off|0|90|180|270] [--allow-damaged-vision]
-//!            [--recover-missed] [--vision-timeout SECS]
+//!            [--recover-missed] [--bleed-through remove|keep]
+//!            [--vision-timeout SECS]
 //!            [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]
 //!            [--paddle-min-pixels N] [--paddle-strip-lines N]
 //!            [--ovis-glyph-px N] [--ovis-compact]
 //!            [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS]
 //! ```
 //!
-//! The reader, engine, tiebreak, orientation, missed-words, Vision time limit
-//! and privacy options are those of `scand process`
-//! (see [`crate::pipeline::cli`]). `--name-model` (off by default) asks a
+//! The reader, engine, tiebreak, orientation, missed-words, bleed-through,
+//! Vision time limit and privacy options are those of `scand process`
+//! (see [`crate::pipeline::cli`]); the scan knows which sides are the two
+//! faces of one sheet ([`crate::spool::sheet_pairs`]), so
+//! `--bleed-through remove` (the default) needs no `--duplex`. `--name-model` (off by default) asks a
 //! model for the document's title; see [`crate::namegen`] for what it sends.
 //! The order of events, and why:
 //!
@@ -62,6 +65,7 @@ use super::outcome::{
     Document, EXIT_FAILED, EXIT_USAGE, Failure, JobResult, Link, ScanEnd, ScannerStatus,
 };
 use crate::blank::{MAX_DARK_FRACTION, MAX_THRESHOLD};
+use crate::bleed;
 use crate::esci2::session::{ScanLimits, sleep_idle};
 use crate::esci2::transcript::Recording;
 use crate::namegen::{self, NameContext, NameModel};
@@ -113,7 +117,7 @@ const USAGE: &str = "usage: scand scan <host> [--port 1865] [--dpi 300] [--out-d
 [--reader SPEC]... [--workers N] [--reader-timeout SECS] [--allow-remote-readers]\n  \
 [--show-text] [--strict] [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]\n  \
 [--tiebreak-omissions] [--orientation auto|off|0|90|180|270] [--allow-damaged-vision]\n  \
-[--recover-missed] [--vision-timeout SECS]\n  \
+[--recover-missed] [--bleed-through remove|keep] [--vision-timeout SECS]\n  \
 [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]\n  \
 [--paddle-min-pixels N] [--paddle-strip-lines N] [--ovis-glyph-px N] [--ovis-compact]\n  \
 [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS]";
@@ -153,6 +157,8 @@ pub struct Args {
     pub orientation: orient::Setting,
     /// Add the words Vision missed (`--recover-missed`).
     pub recover_missed: bool,
+    /// Remove the bleed-through of a sheet's other side (`--bleed-through`).
+    pub bleed_through: bleed::Setting,
     /// The configurable part of each Vision read's limit, in seconds
     /// (`--vision-timeout`).
     pub vision_timeout: u64,
@@ -202,6 +208,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
     let mut tiebreak_omissions = false;
     let mut allow_damaged_vision = false;
     let mut recover_missed = false;
+    let mut bleed_through = None;
     let mut vision_timeout = None;
 
     let mut rest = args.iter();
@@ -317,6 +324,11 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
             "--tiebreak-omissions" => tiebreak_omissions = true,
             "--allow-damaged-vision" => allow_damaged_vision = true,
             "--recover-missed" => recover_missed = true,
+            "--bleed-through" => {
+                let setting = bleed::Setting::parse(&value(text)?)
+                    .map_err(|e| format!("--bleed-through: {e}"))?;
+                once(&mut bleed_through, text, setting)?;
+            }
             other => return Err(format!("unknown option {other}")),
         }
     }
@@ -379,6 +391,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
         tiebreak_omissions,
         orientation: orientation.unwrap_or_default(),
         recover_missed,
+        bleed_through: bleed_through.unwrap_or_default(),
         vision_timeout: vision_timeout.unwrap_or(crate::vision::watch::DEFAULT_TIMEOUT_SECONDS),
         name_model,
         name_context,
@@ -531,6 +544,7 @@ fn job_settings<'a>(parsed: &'a Args, out_dir: &'a Path) -> Settings<'a> {
         tiebreak_omissions: parsed.tiebreak_omissions,
         orientation: parsed.orientation,
         recover_missed: parsed.recover_missed,
+        bleed_through: parsed.bleed_through,
         strict: parsed.strict,
         show_text: parsed.show_text,
         name_model: parsed.name_model.as_ref(),

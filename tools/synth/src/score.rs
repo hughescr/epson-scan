@@ -357,7 +357,7 @@ fn remove_surplus(tw: &[String], gw: &mut Vec<String>, line: &[String]) {
 /// destroyed (`scoring_exclude_lines`), `inserted` the phrases a stage added (`inserted_text`).
 ///
 /// The truth is the lines that were not destroyed. From the reading, each inserted phrase and then each
-/// destroyed line is taken out where it lowers the error ([`remove_best`]); a destroyed line that was read only
+/// destroyed line is taken out where it lowers the error (`remove_best`); a destroyed line that was read only
 /// in part has its surplus words taken out instead. So a reader that reads what is there is not charged for
 /// reading more, and a reading equal to the full truth (every line, damaged ones included) scores 0.
 pub fn score_variant(truth: &[String], excluded: &[usize], reading: &str, inserted: &[String]) -> Score {

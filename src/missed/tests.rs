@@ -890,6 +890,36 @@ fn outcome_of(words: &[(&str, Area)]) -> Outcome {
     }
 }
 
+#[test]
+fn nothing_is_added_where_bleed_through_was_removed() {
+    // A word of 200 x 40 at (100, 100) was removed as bleed-through; its
+    // zone is grown by 0.2 x 40 = 8 px.
+    let removed = [crate::vision::Rect {
+        x: 100.0,
+        y: 100.0,
+        width: 200.0,
+        height: 40.0,
+    }];
+    let mut outcome = outcome_of(&[
+        // Inside it.
+        ("ghost", Area::of(150.0, 105.0, 60.0, 30.0)),
+        // Its centre in the grown zone, just past the box.
+        ("edge", Area::of(290.0, 110.0, 30.0, 20.0)),
+        // A third of it over the zone, its centre outside.
+        ("near", Area::of(290.0, 100.0, 54.0, 40.0)),
+        // Elsewhere.
+        ("kept", Area::of(400.0, 100.0, 60.0, 40.0)),
+    ]);
+    exclude(&mut outcome, &removed);
+    let gates: Vec<Option<Gate>> = outcome.candidates.iter().map(|c| c.gate).collect();
+    assert_eq!(gates, [Some(Gate::Ghost), Some(Gate::Ghost), None, None]);
+    assert_eq!(outcome.added().count(), 2);
+    // No removed words: nothing changes.
+    let mut untouched = outcome_of(&[("ghost", Area::of(150.0, 105.0, 60.0, 30.0))]);
+    exclude(&mut untouched, &[]);
+    assert_eq!(untouched.candidates[0].gate, None);
+}
+
 fn pline(words: &[(&str, f64)], y: f64) -> pdf::Line {
     let words: Vec<pdf::Word> = words
         .iter()

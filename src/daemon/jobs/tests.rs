@@ -169,6 +169,7 @@ impl Env {
             tiebreak_omissions: false,
             orientation: crate::orient::Setting::Auto,
             recover_missed: false,
+            bleed_through: crate::bleed::Setting::Remove,
             name_model: None,
             limits: SpoolLimits {
                 min_free_bytes: 0,

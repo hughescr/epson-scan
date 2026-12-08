@@ -169,6 +169,7 @@ fn settings(out: &Path, spool: &Path) -> JobSettings {
         tiebreak_omissions: false,
         orientation: scand::orient::Setting::Auto,
         recover_missed: false,
+        bleed_through: scand::bleed::Setting::Remove,
         name_model: None,
         limits: roomy(),
     }

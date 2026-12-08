@@ -29,6 +29,7 @@ pub mod apply;
 pub mod check;
 pub mod docs;
 pub mod draw;
+pub mod duplex;
 pub mod everyday;
 pub mod image;
 pub mod jpeg;

@@ -436,6 +436,7 @@ fn a05_scan_job_output_holds_no_document_text() {
         tiebreak_omissions: false,
         orientation: scand::orient::Setting::Auto,
         recover_missed: false,
+        bleed_through: scand::bleed::Setting::Remove,
         strict: false,
         show_text: false,
         name_model: None,

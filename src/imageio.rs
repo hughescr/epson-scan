@@ -193,7 +193,7 @@ impl GrayImage {
     }
 
     /// The image as an 8-bit grey PNG file (lossless): the crops that the
-    /// second Vision pass of [`crate::recover`] reads.
+    /// second Vision pass of [`crate::missed`] reads.
     ///
     /// # Errors
     /// [`ImageError::Encode`] if `CoreGraphics` fails.
@@ -269,6 +269,55 @@ impl CropPixels {
     /// [`ImageError::BadRect`] if `part` is empty or not inside the crop,
     /// [`ImageError::Encode`] if `CoreGraphics` fails.
     pub fn png_of(&self, part: PixelRect) -> Result<Vec<u8>, ImageError> {
+        let mut copy = self.part(part)?;
+        encode_pixels(
+            &mut copy,
+            part,
+            self.channels,
+            &self.space,
+            "public.png",
+            None,
+        )
+    }
+
+    /// All the pixels as a PNG file, encoded from the buffer itself (no
+    /// copy of it is made), as [`png_of`](Self::png_of) encodes a part.
+    ///
+    /// # Errors
+    /// [`ImageError::Encode`] if `CoreGraphics` fails.
+    pub fn png(&mut self) -> Result<Vec<u8>, ImageError> {
+        let rect = self.rect;
+        encode_pixels(
+            &mut self.pixels,
+            rect,
+            self.channels,
+            &self.space,
+            "public.png",
+            None,
+        )
+    }
+
+    /// All the pixels as a JPEG file at `quality` (0 to 1), with no
+    /// orientation tag, in the colour space of the page, encoded from the
+    /// buffer itself.
+    ///
+    /// # Errors
+    /// [`ImageError::Encode`] if `CoreGraphics` fails.
+    pub fn jpeg(&mut self, quality: f64) -> Result<Vec<u8>, ImageError> {
+        let rect = self.rect;
+        encode_pixels(
+            &mut self.pixels,
+            rect,
+            self.channels,
+            &self.space,
+            "public.jpeg",
+            Some(quality),
+        )
+    }
+
+    /// The rows of `part` (inside the crop), copied into a buffer of their
+    /// own (a strip of a block is a few rows of it).
+    fn part(&self, part: PixelRect) -> Result<Vec<u8>, ImageError> {
         let inside = part.width > 0
             && part.height > 0
             && part.x >= self.rect.x
@@ -281,12 +330,9 @@ impl CropPixels {
             return Err(ImageError::BadRect(part));
         }
         let stride = self.rect.width as usize * self.channels;
-        let columns = part.width as usize;
-        let row_bytes = columns * self.channels;
+        let row_bytes = part.width as usize * self.channels;
         let left = (part.x - self.rect.x) as usize * self.channels;
         let top = (part.y - self.rect.y) as usize;
-        // The part's rows, copied into a buffer of their own (a strip of a
-        // block is a few rows of it).
         let mut pixels = Vec::with_capacity(row_bytes * part.height as usize);
         for row in self.pixels[top * stride..]
             .chunks_exact(stride)
@@ -294,36 +340,54 @@ impl CropPixels {
         {
             pixels.extend_from_slice(&row[left..left + row_bytes]);
         }
-        let info = if self.channels == 1 {
-            CGImageAlphaInfo::None
-        } else {
-            CGImageAlphaInfo::NoneSkipLast
-        };
-        // SAFETY: `pixels` holds `columns * rows * channels` bytes (the rows
-        // copied above), 8 bits per component and `columns * channels` bytes
-        // a row, as passed; the context and the image made from it are the
-        // only users of the buffer, which is neither moved nor changed until
-        // the PNG is encoded; the bitmap info is one that an 8-bit gray or
-        // RGB space supports.
-        let context = unsafe {
-            CGBitmapContextCreate(
-                pixels.as_mut_ptr().cast(),
-                columns,
-                part.height as usize,
-                8,
-                row_bytes,
-                Some(&self.space),
-                info.0,
-            )
-        }
-        .ok_or(ImageError::Encode)?;
-        let image = CGBitmapContextCreateImage(Some(&context)).ok_or(ImageError::Encode)?;
-        drop(context);
-        let png = encode_png(&image);
-        drop(image);
-        drop(pixels);
-        png
+        Ok(pixels)
     }
+}
+
+/// `pixels` (exactly `rect`'s pixels, `channels` bytes each, rows with no
+/// padding, in `space`) encoded as one file of type `uti` at `quality`.
+fn encode_pixels(
+    pixels: &mut [u8],
+    rect: PixelRect,
+    channels: usize,
+    space: &CGColorSpace,
+    uti: &'static str,
+    quality: Option<f64>,
+) -> Result<Vec<u8>, ImageError> {
+    let columns = rect.width as usize;
+    let rows = rect.height as usize;
+    let row_bytes = columns * channels;
+    if pixels.len() != row_bytes * rows || !matches!(channels, 1 | 4) {
+        return Err(ImageError::Encode);
+    }
+    let info = if channels == 1 {
+        CGImageAlphaInfo::None
+    } else {
+        CGImageAlphaInfo::NoneSkipLast
+    };
+    // SAFETY: `pixels` holds `columns * rows * channels` bytes (checked
+    // above), 8 bits per component and `columns * channels` bytes a row, as
+    // passed; the context and the image made from it are the only users of
+    // the buffer, which is neither moved nor changed until the file is
+    // encoded (the borrow lasts the call); the bitmap info is one that an
+    // 8-bit gray or RGB space supports.
+    let context = unsafe {
+        CGBitmapContextCreate(
+            pixels.as_mut_ptr().cast(),
+            columns,
+            rows,
+            8,
+            row_bytes,
+            Some(space),
+            info.0,
+        )
+    }
+    .ok_or(ImageError::Encode)?;
+    let image = CGBitmapContextCreateImage(Some(&context)).ok_or(ImageError::Encode)?;
+    drop(context);
+    let encoded = encode(&image, uti, quality);
+    drop(image);
+    encoded
 }
 
 /// How a page is reshaped for a reader ([`crate::pipeline::compact`]): the

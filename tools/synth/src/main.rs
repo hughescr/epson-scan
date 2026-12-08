@@ -14,7 +14,7 @@ use synth::plan::{Family, Filter, VariantType};
 use synth::score_set::{Readings, check_names, collect};
 use synth::set::{GenOptions, block_pages, generate, replay};
 use synth::stage::{Kind, Severity};
-use synth::{check, page, params, report};
+use synth::{check, duplex, page, params, report};
 
 const USAGE: &str = "synth: synthetic OCR test set (see tools/synth in the repository README)
 
@@ -33,6 +33,9 @@ USAGE
   synth everyday [--update] [--everyday DIR]         summarise the everyday table and check it against the pages and
                                                      rules; --update rewrites it after pages.tsv, stages.tsv or
                                                      emphasis.txt changed (keeps every entry that is still valid)
+  synth duplex   [--clean DIR] [--out DIR] [--seed N]
+                                                     duplex sheets with bleed-through both ways (and blank or faded
+                                                     backs) for scand's bleed-through rule; default --out out-duplex
   synth stages   [--json]                            stage list with parameter ranges per severity
   synth check-pages [--clean DIR]                    do the line boxes cover the ink
   synth replay MANIFEST [--clean DIR] --to FILE      rebuild a variant's image from its manifest alone
@@ -347,6 +350,15 @@ fn run() -> Result<(), String> {
                 r.seconds,
                 out_dir.display()
             );
+            Ok(())
+        }
+        "duplex" => {
+            let out_dir = a.value("--out")?.map_or_else(|| crate_dir().join("out-duplex"), PathBuf::from);
+            let seed = a.value("--seed")?.map_or(Ok(20_241_207), |s| s.parse::<u64>().map_err(|e| format!("--seed: {e}")))?;
+            a.done()?;
+            let pages = page::load_all(&clean)?;
+            let n = duplex::generate(&pages, &out_dir, seed)?;
+            println!("{n} sheets ({} images) -> {}", 2 * n, out_dir.display());
             Ok(())
         }
         "stages" => {

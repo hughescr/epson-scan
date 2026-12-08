@@ -27,6 +27,7 @@
 //! | `blank_check`, `blank_threshold`, `on_failure`, `keep_spool`, `strict` | as the flags | `ocr`, 0.0001, `publish-partial`, false, false |
 //! | `allow_damaged_vision` | `--allow-damaged-vision`: process jobs with a Vision model that stays damaged after the repairs (with a warning) instead of refusing them (see [`crate::vision::health`]) | false |
 //! | `recover_missed` | `--recover-missed`: add the words Vision missed, read twice by a second Vision pass and gated (see [`crate::missed`]) | false |
+//! | `bleed_through` | `--bleed-through`: `remove` takes out the words that are the other side of the sheet showing through the paper, faint and mirrored; `keep` leaves every word (see [`crate::bleed`]) | `remove` ([`crate::bleed::DEFAULT_SETTING`]) |
 //! | `vision_timeout_seconds` | `--vision-timeout`: each Vision read may take this many seconds plus 5 s per megapixel of its image, 10 to 3600 (see [`crate::vision::watch`]) | 120 |
 //! | `scanner_address` | bypass Bonjour: the scanner's numeric IP address | none |
 //! | `escl_port` | the eSCL status port with `scanner_address` | 443 |
@@ -65,6 +66,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::blank::{MAX_DARK_FRACTION, MAX_THRESHOLD};
+use crate::bleed;
 use crate::daemon::Timing;
 use crate::daemon::jobs::JobSettings;
 use crate::discover::{DEFAULT_ESCI2_PORT, DEFAULT_ESCL_PORT};
@@ -188,6 +190,7 @@ pub struct Raw {
     pub strict: Option<bool>,
     pub allow_damaged_vision: Option<bool>,
     pub recover_missed: Option<bool>,
+    pub bleed_through: Option<String>,
     pub vision_timeout_seconds: Option<u64>,
     pub scanner_address: Option<String>,
     pub escl_port: Option<u16>,
@@ -211,7 +214,7 @@ pub struct Raw {
 }
 
 /// Every key the file knows, in the order the printed form lists them.
-const KNOWN_KEYS: [&str; 43] = [
+const KNOWN_KEYS: [&str; 44] = [
     "readers",
     "tiebreaks",
     "tiebreak_context",
@@ -235,6 +238,7 @@ const KNOWN_KEYS: [&str; 43] = [
     "strict",
     "allow_damaged_vision",
     "recover_missed",
+    "bleed_through",
     "vision_timeout_seconds",
     "scanner_address",
     "escl_port",
@@ -351,6 +355,7 @@ impl Raw {
                 "strict" => raw.strict = Some(as_bool(key, v)?),
                 "allow_damaged_vision" => raw.allow_damaged_vision = Some(as_bool(key, v)?),
                 "recover_missed" => raw.recover_missed = Some(as_bool(key, v)?),
+                "bleed_through" => raw.bleed_through = Some(as_string(key, v)?),
                 // The printed form writes "not set" as null.
                 "scanner_address" | "scanner_fingerprint" | "name_model" | "engine_dir"
                     if v.is_null() => {}
@@ -407,6 +412,7 @@ impl Raw {
             strict: over.strict.or(self.strict),
             allow_damaged_vision: over.allow_damaged_vision.or(self.allow_damaged_vision),
             recover_missed: over.recover_missed.or(self.recover_missed),
+            bleed_through: over.bleed_through.or(self.bleed_through),
             vision_timeout_seconds: over.vision_timeout_seconds.or(self.vision_timeout_seconds),
             scanner_address: over.scanner_address.or(self.scanner_address),
             escl_port: over.escl_port.or(self.escl_port),
@@ -552,6 +558,7 @@ pub fn parse_flags(args: &[OsString]) -> Result<DaemonArgs, ConfigError> {
             "--strict" => f.strict = Some(true),
             "--allow-damaged-vision" => f.allow_damaged_vision = Some(true),
             "--recover-missed" => f.recover_missed = Some(true),
+            "--bleed-through" => once(&mut f.bleed_through, option, value()?)?,
             "--vision-timeout" => once(&mut f.vision_timeout_seconds, option, whole(&value()?)?)?,
             "--engine-dir" => once(&mut f.engine_dir, option, PathBuf::from(value()?))?,
             "--paddle-max-dpi" => once(&mut f.paddle_max_dpi, option, whole(&value()?)?)?,
@@ -626,6 +633,8 @@ pub struct Config {
     pub allow_damaged_vision: bool,
     /// Add the words Vision missed ([`crate::missed`]).
     pub recover_missed: bool,
+    /// Remove the bleed-through of a sheet's other side ([`crate::bleed`]).
+    pub bleed_through: bleed::Setting,
     /// The configurable part of each Vision read's limit
     /// ([`crate::vision::watch`]).
     pub vision_timeout: Duration,
@@ -789,6 +798,10 @@ impl Config {
             None => orient::Setting::default(),
             Some(text) => orient::Setting::parse(text).map_err(|e| bad("orientation", e))?,
         };
+        let bleed_through = match raw.bleed_through.as_deref() {
+            None => bleed::Setting::default(),
+            Some(text) => bleed::Setting::parse(text).map_err(|e| bad("bleed_through", e))?,
+        };
         let scanner_address = match raw.scanner_address {
             None => None,
             Some(text) => {
@@ -947,6 +960,7 @@ impl Config {
             strict: raw.strict.unwrap_or(false),
             allow_damaged_vision: raw.allow_damaged_vision.unwrap_or(false),
             recover_missed: raw.recover_missed.unwrap_or(false),
+            bleed_through,
             vision_timeout: Duration::from_secs(vision_timeout_seconds),
             scanner_address,
             escl_port,
@@ -1059,6 +1073,7 @@ impl Config {
             "strict": self.strict,
             "allow_damaged_vision": self.allow_damaged_vision,
             "recover_missed": self.recover_missed,
+            "bleed_through": self.bleed_through.to_string(),
             "vision_timeout_seconds": self.vision_timeout.as_secs(),
         });
         let rest = json!({
@@ -1123,6 +1138,7 @@ impl Config {
             tiebreak_omissions: self.tiebreak_omissions,
             orientation: self.orientation,
             recover_missed: self.recover_missed,
+            bleed_through: self.bleed_through,
             name_model,
             limits: self.limits,
         })
