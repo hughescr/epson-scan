@@ -1062,7 +1062,7 @@ cd tools/synth
 cargo build --release
 ./target/release/synth pages       # clean pages -> out/clean (needs zsh and ImageMagick `magick`)
 ./target/release/synth generate    # variants -> out/ (stress: 2349, about 1.3 GB, about 30 s on 6 cores)
-./target/release/synth generate --set everyday   # the 326-image everyday subset -> out-everyday/ (see below)
+./target/release/synth generate --set everyday   # the 362-image everyday subset -> out-everyday/ (see below)
 ./target/release/synth stages      # every stage with its parameter range per severity
 ./target/release/synth docs        # the realistic documents, their pages and trap twins
 ```
@@ -1146,9 +1146,20 @@ Each page yields 118 variants: one clean copy, 108 single-defect variants (36
 stages at 3 severities, for attributing an error to one defect) and 9 mixes
 (7 named recipes of mild and typical stages plus 2 seeded random ones).
 Variant ids are `<page>__clean`, `<page>__<stage>-<severity>` and
-`<page>__mix<N>-<recipe>`. Files are `out/variants/<page>/<id>.{jpg,png,json}`
-(1-bit output is PNG); `out/index.json` lists them all. The turned-page
+`<page>__mix<N>-<recipe>`. Files are `out/variants/<page>/<id>.{jpg,json}`;
+`out/index.json` lists them all. The turned-page
 variants described next are a fourth family, `orientation`, on top of these 118.
+
+Every variant image is a JPEG (colour 4:2:0, or gray), because the Epson
+scanner delivers JPEG and `scand` takes nothing else: `scand process` refuses a
+file that does not end in a JPEG end-of-image marker, embeds the scanner's JPEG
+in the PDF as it is and turns a page by rewriting its EXIF orientation tag, so
+a PNG page would need a second image path through the PDF writer, the turn and
+the spool. The `colour_mode` stage in `bw` mode (typical and harsh) therefore
+thresholds the page to pure black and white and codes that as a gray JPEG at
+the variant's quality (manifest format `jpeg-gray-bilevel`), as a scanner that
+returns JPEG for a bilevel page does. The decoded pixels are near, not exactly,
+0 and 255: the ringing of the coding is part of what a reader meets.
 
 Each `<id>.json` manifest records the clean page, the variant seed, the ordered
 stages with every parameter and its own seed, the output encoding, the
@@ -1161,10 +1172,61 @@ transformed line boxes, and these truth fields:
 - `inserted_text`: words that a stage added (rubber stamp wording).
 
 `synth replay MANIFEST --to FILE` rebuilds the image from the manifest and the
-clean page alone. `synth score --set out --readings DIR` compares
-`DIR/<variant>.txt` readings with the truth, leaves out damaged lines, strips
-inserted words, and prints word and character errors, digit-string and
-masked-number (`*` run) mismatches per variant and per stage and severity.
+clean page alone.
+
+#### Scoring readings: `synth score`
+
+```sh
+synth score --set out --readings V=readings/vision --readings O=readings/ovis [--common] [--long FILE]
+            [--subset everyday]
+```
+
+`DIR/<variant>.txt` is a reader's text for a variant. `--readings` is given once
+per reader, as `NAME=DIR` or just `DIR` (named after the directory), so that one
+run compares readers on the same variants. stdout is the long table (one row per
+reader and variant, raw counts; `--long FILE` writes it to FILE instead and
+`--long -` is stdout) followed by Markdown summaries by group (clean, mix, single
+by severity, orientation), by stage and severity, and by mix recipe, and the
+trap sections. Each variant is scored like this:
+
+1. **Markup is stripped** from the truth and the reading alike, and both are
+   reduced to words (`src/markup.rs`): HTML tags (`<table><tr><td>`) become
+   spaces, `&amp;` and its kin are decoded, `\$` is `$`, and Markdown headings
+   (`## `), quote and list markers (`> `, `- `, `* `, `+ `), table pipes and
+   separator rows, and `**bold**` are removed. A run of masking stars
+   (`************1234`) is kept whole. This is a superset of
+   `scand::reader::sanitise`, which does not remove the Markdown; the crate does
+   not depend on `scand`, so the rules are written out in `markup.rs`.
+2. **Inserted words** (`inserted_text`, a rubber stamp's wording) are taken out
+   of the reading as a run of consecutive words, at the occurrence whose removal
+   lowers the error most, and only if it lowers it; the first match is not
+   necessarily the stamp.
+3. **Destroyed lines** (`scoring_exclude_lines`) are left out of the truth, and a
+   reader is not charged for text it read there: each such line is taken out of
+   the reading where that lowers the error; a line read only in part has its
+   surplus words taken out instead. A reading equal to the full truth scores 0 on
+   every variant.
+
+The measures, per variant, then summed over a group (sums of errors over sums of
+what they are errors of, so a long page weighs more):
+
+| Measure | Definition |
+|---|---|
+| word err % | word Levenshtein / truth words (order matters) |
+| bag err % | max(missing, extra) of the word multisets / truth words (order-free: use it to compare readers that order text differently) |
+| char err | Levenshtein on the words joined by single spaces |
+| digit failures per 1000 | max(missing, extra) digit strings / truth digit strings x 1000; a digit string is a digit run joined by `. , : / -` between digits |
+| digit-failing variants | variants with at least one digit-string failure |
+| star-run failures | max(missing, extra) of the `*` runs (keyed by length), against the star runs in the truth |
+| runaway | the reading has more than 3x the truth's words and more than 30 beyond them |
+| noread | no `<variant>.txt` for the variant: counted on its own and left out of every rate |
+
+Every error is capped per variant at what it is an error of (word and bag
+errors at the truth's words, digit and star counts at its digit strings and star
+runs) before it is summed, so one runaway reading counts as at worst a total loss
+of that variant. `--common` keeps only the variants that every `--readings`
+directory has, so that all readers share the same denominators. `--subset
+everyday` restricts the run to the everyday variants (below).
 
 Stages run in a fixed physical order (ink, marks, paper, geometry, sensor,
 encoding) whatever order a recipe lists them in. Run `cargo test`,
@@ -1260,7 +1322,7 @@ stage rows in the per-stage totals.
 
 The full set is 66 pages x 118 defect variants plus the 358 orientation
 variants (66 x 3 turns, 64 x 2 mixed, 4 x 8 EXIF), 8,146 images: hours of OCR. For
-routine accuracy checks use the **everyday subset**, 326 of those images, and
+routine accuracy checks use the **everyday subset**, 362 of those images, and
 keep the full set as the infrequent checkpoint. It is a selection, not a new
 generation: an everyday variant has the same id, seed and pixels as the same
 variant in the full set (a test compares the files byte for byte).
@@ -1268,27 +1330,29 @@ variant in the full set (a test compares the files byte for byte).
 ```sh
 ./target/release/synth pages --family realistic --clean out-everyday/clean   # clean pages for the subset:
 ./target/release/synth pages --family stress    --clean out-everyday/clean   # all 66 in one directory
-./target/release/synth generate --set everyday     # -> out-everyday/ (326 images, 189 MB, about 15 s on 6 cores)
+./target/release/synth generate --set everyday     # -> out-everyday/ (362 images, 211 MB, about 5 s on 6 cores)
 ./target/release/synth plan --set everyday         # page, variant id, type, family and why each is there
 ./target/release/synth score --set out-everyday --readings DIR
 ./target/release/synth score --set out --readings DIR --subset everyday   # the same, from a full set directory
 ./target/release/synth everyday                    # size, per-page counts, family split; checks the table
 ```
 
-`score --subset everyday` keeps the per-variant rows, the per-stage and
-severity totals and the trap section, restricted to the everyday variants.
+`score --subset everyday` keeps the long table, the summaries and the trap
+sections, restricted to the everyday variants.
 
 Shape: every page appears clean once; each of the 130 non-clean variant types
 (36 stages x 3 severities, 9 mixes, 3 turns, 2 mixed-orientation types, 8 EXIF
-types) appears exactly twice, on two pages of different documents, so the size
-is the 66 pages plus 260 entries. The 16 EXIF entries (8 types x 2) fit only the
-4 EXIF pages and are not counted in the per-page balance: each EXIF page carries
-4 of them, each type sits on one stress and one realistic page. Without them
-every page carries 3 or 4 degraded variants (20 pages 3, 46 pages 4; 244
-entries). The 19 stress pages carry 76 entries, each on a different type, so 76
-types pair a stress page with a realistic one; the 11 trap-twin pages carry 41
-(their even share is 40.7), and a base page and its twin never carry the same
-type.
+types) appears at least twice, on pages of different documents: twice by
+default, and 3 or 4 times for the 26 types that `emphasis.txt` lists. The size
+is the 66 pages plus 296 entries (260 at two copies each, plus 36 extra
+copies). The 16 EXIF entries (8 types x 2) fit only the 4 EXIF pages and are not
+counted in the per-page balance: each EXIF page carries 4 of them, each type
+sits on one stress and one realistic page. Without them every page carries 4 or
+5 degraded variants (50 pages 4, 16 pages 5; 280 entries). The 19 stress pages
+carry 86 entries, each on a different type, so 86 types pair a stress page with a
+realistic one (a type with the default two copies never has two stress pages);
+the 11 trap-twin pages carry 48 (their even share is 46.7), and a base page and
+its twin never carry the same type.
 
 Which page carries which type is stored in `tools/synth/everyday/table.tsv`,
 the source of truth; the files beside it are the data the rules read:
@@ -1310,10 +1374,25 @@ the source of truth; the files beside it are the data the rules read:
   its entries are spread evenly over the pages that can take them, one stress
   and one realistic page each where possible, and stay out of the per-page
   balance.
-- `emphasis.txt`: stages to run harsh-only. For a stage listed there the mild
-  and typical variants leave the subset and the harsh variant goes on six pages
-  of six different documents instead of two; the size does not change. None are
-  listed. Fill it from measurement results, then run `synth everyday --update`.
+- `emphasis.txt`: `variant type<TAB>copies` (`dot_matrix-harsh	4`,
+  `mix6-stapled_bundle	4`), 2 to 6 copies on different documents. A type that is
+  not listed has 2, and no type can have fewer, so the subset's coverage rule
+  holds whatever the file says. It lists 26 types from the degraded-set
+  measurement of five readers (Vision, `engine:ovis` default and opt-in,
+  `engine:paddle` default and opt-in) on the 19 stress pages: 4 copies for the 10
+  types that at least 4 of the 5 readers do meaningfully worse on than on the
+  clean pages (`dot_matrix` typical and harsh, `halftone_bg` typical and harsh,
+  `show_through` at all three severities, `ink_bleed` harsh, `broken_strokes`
+  harsh, the `stapled_bundle` mix), 3 copies for the 16 that 2 or 3 do
+  (`colour_mode`, `rubber_stamp`, `motion_blur` and `resample_dpi` harsh, the
+  `office_adf`, `annotated`, `dot_matrix_listing` and both random mixes, and
+  others). "Meaningfully worse" means that the reader's bag-error or
+  digit-failure excess over its own clean baseline, page by page, is more than
+  its median plus 3 sigma over the 108 single-defect cells (sigma = 1.4826 x MAD,
+  floored at 0.15 points and 2.2 per 1000); the thresholds are in the file's
+  header. The 78 single-defect cells with no such reader stay at 2. Rerun the
+  measurement when a reader or a stage changes, edit the file, then run
+  `synth everyday --update`.
 
 `synth everyday --update` rewrites the table from the current data. Entries
 that are still valid are kept; only what is missing is filled (least-loaded
@@ -1321,7 +1400,7 @@ suitable pages first, most constrained types first, ties by a seeded hash) and
 only what the per-page balance needs is moved, along the shortest chain of valid
 moves. It is a pure function of the data, the previous table and the seed in
 the table header, so the same inputs always give the same table. Stability:
-adding one page moves 3 existing entries (the new page's even share, 244 / 67),
+adding one page moves 4 existing entries (the new page's even share, 280 / 67),
 removing one moves none or one entry besides the removed page's own; the tests
 check both. `generate`, `plan` and `score --subset` refuse a table that does not
 fit the current pages and rules and say to run `--update`. `--everyday DIR`

@@ -1,5 +1,52 @@
-# Stages to run harsh-only in the everyday subset, one stage name per line (see `synth stages`).
-# For a stage listed here the mild and typical variants leave the subset and the harsh variant goes on
-# six pages of six different documents instead of two, so the subset keeps its size. Fill this in from
-# measurement results (stages whose mild and typical severities never change a reading), then run
-# `synth everyday --update`. None listed: every stage keeps all three severities.
+# Variant types that carry more than the default two copies in the everyday subset.
+# Format: variant type key <TAB> copies (2 to 6). A type that is not listed has 2 copies, the least any type gets:
+# types that measurement showed no reader to be hurt by stay at that floor and are not thinned further.
+#
+# Source: the degraded-set measurement of five reader configurations (V Apple Vision; O0 and O3 engine:ovis default
+# and opt-in; P0 and P2 engine:paddle default and opt-in) on the 19 stress pages, 2242 variants each.
+# Per reader and per cell (a stage and severity, or a mix recipe) the excess over the reader's own clean baseline
+# is taken page by page: sum over the cell's variants of (error of the variant - error of the same page's clean
+# variant) / truth words (bag-of-words error, in percentage points) or / truth digit strings x 1000 (digit-string
+# failures per 1000). Variants with no reading are left out. A reader "differs meaningfully" on a cell when either
+# excess exceeds median + 3 sigma of that reader's excesses over the 108 single-defect cells, sigma = 1.4826 x MAD
+# with a floor of 0.15 points (bag) and 2.2 per 1000 (digits), the spread of the steadiest readers (O0, O3):
+#   reader  bag excess above (points)  digit excess above (per 1000)
+#   V       5.06                       55.9
+#   O0      0.59                       6.6
+#   O3      0.52                       5.2
+#   P0      5.50                       68.2
+#   P2      5.57                       53.3
+# Copies: 4 where at least 4 of the 5 readers differ, 3 where 2 or 3 differ, else 2 (0 or 1 reader). 78 of the
+# 108 single-defect cells and 3 of the 8 mix recipes (aged_paper, photocopy, thermal_receipt) have no reader that
+# differs: they stay at 2. Ten more cells differ for one reader only and also stay at 2. Rerun the measurement
+# and this file when a reader or the stages change; then `synth everyday --update`.
+
+# 4 copies
+dot_matrix-typical	4
+dot_matrix-harsh	4
+halftone_bg-typical	4
+halftone_bg-harsh	4
+ink_bleed-harsh	4
+show_through-mild	4
+show_through-typical	4
+show_through-harsh	4
+broken_strokes-harsh	4
+mix6-stapled_bundle	4
+
+# 3 copies
+dot_matrix-mild	3
+colour_mode-harsh	3
+rubber_stamp-harsh	3
+motion_blur-harsh	3
+resample_dpi-harsh	3
+salt_pepper-mild	3
+toner_speckle-harsh	3
+wrinkles-harsh	3
+punch_holes-typical	3
+scribble-typical	3
+staples-harsh	3
+mix1-office_adf	3
+mix4-annotated	3
+mix7-dot_matrix_listing	3
+mix8-random1	3
+mix9-random2	3

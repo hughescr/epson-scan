@@ -8,7 +8,8 @@
 //! Shape (with no emphasis file): every page appears clean once; every one of the 130 non-clean variant
 //! types (117 defect types, 3 turns, 2 mixed-orientation types, 8 EXIF types) appears [`COPIES`] times, on
 //! pages of different documents; every page gets at least [`MIN_PER_PAGE`] degraded variants and the
-//! per-page counts differ by at most one. The pinned types (the EXIF ones, see [`Rule::pinned`]) fit only
+//! per-page counts differ by at most one. `emphasis.txt` raises the copies of single types that
+//! measurements showed to hurt readers; no type ever has fewer than [`COPIES`]. The pinned types (the EXIF ones, see [`Rule::pinned`]) fit only
 //! the pages in [`EXIF_PAGES`]: they are spread evenly over those pages and are left out of the per-page
 //! balance.
 //!
@@ -18,7 +19,7 @@
 //! table: `pages.tsv` (page, document, suitability tags: `small_print`, `listing`, `receipt`, `block`
 //! for a page with room to turn a block of lines in place, `exif` for the EXIF pages), `stages.tsv` (per
 //! stage, mix or orientation type: which page tags it needs, wants or avoids, and whether it is pinned)
-//! and `emphasis.txt` (stages to run harsh-only).
+//! and `emphasis.txt` (variant types that get more than [`COPIES`] copies).
 
 pub mod assign;
 
@@ -31,8 +32,11 @@ use crate::orient::EXIF_PAGES;
 use crate::plan::VariantType;
 use crate::stage::{Kind, Severity};
 
-/// How many pages carry each variant type (a harsh-only stage carries its harsh type three times as often).
+/// How many pages carry each variant type, and the fewest any type gets (`emphasis.txt` can only raise it).
 pub const COPIES: usize = 2;
+/// The most copies `emphasis.txt` may ask for: every one must be on a page of its own document, and a
+/// type that wants a tag (see [`Rule::wants`]) or needs one has far fewer pages to choose from.
+pub const MAX_COPIES: usize = 6;
 /// Fewest degraded variants any page gets.
 pub const MIN_PER_PAGE: usize = 2;
 /// Seed of the assignment's tie-breaking hash when there is no table yet.
@@ -92,8 +96,8 @@ pub struct Rule {
 pub struct Design {
     pub pages: Vec<PageInfo>,
     pub rules: BTreeMap<VariantType, Rule>,
-    /// Stages that run harsh-only: their mild and typical slots become extra harsh instances.
-    pub emphasis: BTreeSet<Kind>,
+    /// Variant types that carry more than [`COPIES`] copies, with their number of copies.
+    pub emphasis: BTreeMap<VariantType, usize>,
     pub seed: u64,
 }
 
@@ -157,16 +161,28 @@ pub fn parse_rules(text: &str) -> Result<BTreeMap<VariantType, Rule>, String> {
     Ok(out)
 }
 
-/// `emphasis.txt`: one stage name per line, `#` comments.
-pub fn parse_emphasis(text: &str) -> Result<BTreeSet<Kind>, String> {
-    let mut out = BTreeSet::new();
+/// `emphasis.txt`: `variant type key<TAB>copies` per line (`dot_matrix-harsh`, `mix7-stapled_bundle`), `#` comments.
+/// The copies are at least [`COPIES`] (a type is never thinned below the subset's coverage rule) and at most one
+/// per page, `MAX_COPIES`; a type listed with exactly [`COPIES`] is allowed and means the default.
+pub fn parse_emphasis(text: &str) -> Result<BTreeMap<VariantType, usize>, String> {
+    let mut out = BTreeMap::new();
     for (n, f) in rows(text) {
-        let k = Kind::ALL
-            .iter()
-            .copied()
-            .find(|k| k.name() == f[0])
-            .ok_or_else(|| format!("emphasis:{n}: unknown stage `{}` (orientation stages have no severity)", f[0]))?;
-        out.insert(k);
+        if f.len() != 2 {
+            return Err(format!("emphasis.txt:{n}: expected `variant type<TAB>copies`"));
+        }
+        let ty = VariantType::from_key(f[0]).filter(|t| *t != VariantType::Clean).ok_or_else(|| {
+            format!("emphasis.txt:{n}: unknown variant type `{}` (like dot_matrix-harsh or mix7-stapled_bundle)", f[0])
+        })?;
+        let copies: usize = f[1].parse().map_err(|_| format!("emphasis.txt:{n}: `{}` is not a number of copies", f[1]))?;
+        if !(COPIES..=MAX_COPIES).contains(&copies) {
+            return Err(format!(
+                "emphasis.txt:{n}: {} copies of {}: between {COPIES} and {MAX_COPIES} are allowed",
+                copies, f[0]
+            ));
+        }
+        if out.insert(ty, copies).is_some() {
+            return Err(format!("emphasis.txt:{n}: `{}` listed twice", f[0]));
+        }
     }
     Ok(out)
 }
@@ -261,18 +277,11 @@ impl Design {
         self.pages.iter().find(|p| p.id == id)
     }
 
-    /// Pages carrying the type: [`COPIES`], or for a harsh-only stage none of mild and typical and three times as many of harsh.
+    /// Pages carrying the type: [`COPIES`], or what `emphasis.txt` asks for.
     pub fn demand(&self, t: VariantType) -> usize {
         match t {
             VariantType::Clean => 0,
-            VariantType::Single(k, s) if self.emphasis.contains(&k) => {
-                if s == Severity::Harsh {
-                    COPIES * Severity::ALL.len()
-                } else {
-                    0
-                }
-            }
-            _ => COPIES,
+            _ => self.emphasis.get(&t).copied().unwrap_or(COPIES).max(COPIES),
         }
     }
 
@@ -447,8 +456,8 @@ impl Design {
                 });
             }
         }
-        if matches!(pick.ty, VariantType::Single(k, _) if self.emphasis.contains(&k)) {
-            why.push("harsh-only emphasis".to_string());
+        if self.demand(pick.ty) > COPIES {
+            why.push(format!("emphasis: {} copies", self.demand(pick.ty)));
         }
         let others: Vec<&Pick> = picks.iter().filter(|o| o.ty == pick.ty && o.page != pick.page).collect();
         if !others.is_empty() {

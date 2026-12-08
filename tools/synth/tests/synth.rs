@@ -11,7 +11,7 @@ use synth::page::{Page, Rect};
 use synth::params::plan_stage;
 use synth::plan::{Family, Filter, RECIPES, plan_set};
 use synth::rng::derive;
-use synth::score::{score, strip_inserted, variant_truth};
+use synth::score::{score, score_variant, variant_truth};
 use synth::stage::{Kind, Severity, StageSpec};
 
 const W: usize = 1000;
@@ -247,6 +247,29 @@ fn jpeg_encoder_output_decodes_close_to_input() {
 }
 
 #[test]
+fn a_black_and_white_variant_is_a_complete_gray_jpeg_that_decodes_to_black_and_white() {
+    let pages = pages();
+    let page = &pages["alpha"];
+    let bw = plan_stage(Kind::ColourMode, Severity::Harsh, 11);
+    assert_eq!(bw.s("mode"), "bw");
+    let r = render(page, &pages, &[bw], "dark");
+    assert_eq!(r.out.mode, "bw");
+    let e = encode(&r.image, &r.out);
+    // what `scand process` accepts: a JPEG that starts with SOI and ends with EOI (no PNG, which it refuses)
+    assert_eq!((e.ext, e.format), ("jpg", "jpeg-gray-bilevel"));
+    assert!(e.bytes.starts_with(&[0xFF, 0xD8]) && e.bytes.ends_with(&[0xFF, 0xD9]));
+    let mut dec = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(&e.bytes));
+    let px = dec.decode().expect("independent decoder accepts the stream");
+    let step = px.len() / (W * H);
+    assert!(step == 1 || step == 3);
+    let gray: Vec<u8> = px.iter().step_by(step).copied().collect();
+    // the pixels before coding are exactly black or white; after coding almost all stay near the extremes
+    let near = gray.iter().filter(|&&v| !(40..=215).contains(&v)).count();
+    assert!(near * 100 >= gray.len() * 97, "{near} of {} pixels are near black or white", gray.len());
+    assert!(gray.iter().any(|&v| v < 40) && gray.iter().any(|&v| v > 215), "both ink and paper are there");
+}
+
+#[test]
 fn plan_counts_ids_and_seeds() {
     let ids: Vec<String> = ["alpha", "beta"].iter().map(|s| (*s).to_string()).collect();
     // the five orientation variants every page can have (three turns, two mixed); EXIF ones only on EXIF pages
@@ -273,6 +296,9 @@ fn scorer_ignores_damaged_lines_and_inserted_words() {
     let wrong = score(&t, "Total 1.108.442 ref ***********1224");
     assert_eq!(wrong.digit_missing, 2);
     assert_eq!(wrong.star_missing, 1);
-    let stamped = strip_inserted("Total 1,108.442 PAID ref ************1234", &["PAID".to_string()]);
-    assert_eq!(score(&t, &stamped).word_err, 0);
+    let stamped = score_variant(&truth, &[2], "Total 1,108.442 PAID ref ************1234", &["PAID".to_string()]);
+    assert_eq!(stamped.word_err, 0);
+    // a reader that read the destroyed line too is not charged for it
+    let read_all = score_variant(&truth, &[2], &truth.join("\n"), &[]);
+    assert_eq!((read_all.word_err, read_all.bag_err, read_all.digit_fail()), (0, 0, 0));
 }

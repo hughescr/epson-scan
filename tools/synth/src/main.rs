@@ -11,11 +11,10 @@ use synth::docs;
 use synth::everyday::{self, Design, Pick};
 use synth::page::PageFamily;
 use synth::plan::{Family, Filter, VariantType};
-use synth::score::{Score, TrapCounts, classify_trap, score, strip_inserted, variant_truth};
+use synth::score_set::{Readings, check_names, collect};
 use synth::set::{GenOptions, block_pages, generate, replay};
 use synth::stage::{Kind, Severity};
-use synth::trap::Trap;
-use synth::{check, page, params};
+use synth::{check, page, params, report};
 
 const USAGE: &str = "synth: synthetic OCR test set (see tools/synth in the repository README)
 
@@ -28,7 +27,7 @@ USAGE
                  [--family stress|realistic|all] [--pages a,b] [--stages a,b] [--severities mild,typical,harsh]
                  [--families clean,single,mix,orientation] [--everyday DIR]
                                                      --set everyday renders the committed everyday subset
-                                                     (about 330 images; same ids, seeds and pixels as in the full set)
+                                                     (about 360 images; same ids, seeds and pixels as in the full set)
   synth plan     [--set everyday|full] [--clean DIR] [--everyday DIR]
                                                      list the variants of a set with the reason each is there
   synth everyday [--update] [--everyday DIR]         summarise the everyday table and check it against the pages and
@@ -37,10 +36,18 @@ USAGE
   synth stages   [--json]                            stage list with parameter ranges per severity
   synth check-pages [--clean DIR]                    do the line boxes cover the ink
   synth replay MANIFEST [--clean DIR] --to FILE      rebuild a variant's image from its manifest alone
-  synth score    --set DIR --readings DIR [--subset everyday] [--everyday DIR]
-                                                     score DIR/<variant>.txt readings against the truth,
-                                                     leaving out the lines each manifest marks damaged;
-                                                     --subset everyday scores only the everyday variants
+  synth score    --set DIR --readings [NAME=]DIR [--readings [NAME=]DIR ...] [--common] [--long FILE]
+                 [--subset everyday] [--everyday DIR]
+                                                     score DIR/<variant>.txt readings against the truth: markup
+                                                     (Markdown, HTML tables) is stripped from truth and reading, the
+                                                     lines each manifest marks damaged are left out and not charged
+                                                     if read, inserted (stamp) words are removed where that lowers
+                                                     the error. Prints the long table (or writes it to FILE) and
+                                                     summaries by group, stage x severity and mix, with word, bag
+                                                     (order-free), digit-string, star-run, runaway and noread
+                                                     figures per reading set; --common keeps only the variants every
+                                                     reading set has; --subset everyday scores only the everyday
+                                                     variants
 
 Defaults: --clean out/clean, --out out (both under tools/synth), --seed 20241207, --jobs 6, --family all,
 --set full. With --set everyday: --out out-everyday and --clean out-everyday/clean (render them with
@@ -403,7 +410,16 @@ fn run() -> Result<(), String> {
         }
         "score" => {
             let set = PathBuf::from(a.value("--set")?.ok_or("--set DIR is required")?);
-            let readings = PathBuf::from(a.value("--readings")?.ok_or("--readings DIR is required")?);
+            let mut readings = Vec::new();
+            while let Some(v) = a.value("--readings")? {
+                readings.push(Readings::parse(&v));
+            }
+            if readings.is_empty() {
+                return Err("--readings [NAME=]DIR is required (repeat it to compare several)".into());
+            }
+            check_names(&readings)?;
+            let common = a.flag("--common");
+            let long = a.value("--long")?;
             let only: Option<BTreeSet<String>> = match a.value("--subset")?.as_deref() {
                 None | Some("full") => None,
                 Some("everyday") => {
@@ -413,112 +429,38 @@ fn run() -> Result<(), String> {
                 Some(other) => return Err(format!("--subset: `{other}` is not full or everyday")),
             };
             a.done()?;
-            score_set(&set, &readings, only.as_ref())
+            score_cmd(&set, &readings, only.as_ref(), common, long.as_deref())
         }
         other => Err(format!("unknown command `{other}`\n\n{USAGE}")),
     }
 }
 
+/// Score every reading directory against the set and print the long table and the summary tables.
 /// Overlapped lines are always scored; only damaged lines are left out of the truth.
-/// `only`, when given, restricts the scored variants to those ids.
-fn score_set(set: &std::path::Path, readings: &std::path::Path, only: Option<&BTreeSet<String>>) -> Result<(), String> {
-    let index: Value = serde_json::from_str(&fs::read_to_string(set.join("index.json")).map_err(|e| format!("index.json: {e}"))?)
-        .map_err(|e| e.to_string())?;
-    println!(
-        "variant\tpage\tfamily\tlabel\tseverity\texcluded\twords\tword_err\tbag_err\tchars\tchar_err\tdigit_strings\tdigit_missing\tdigit_extra\tstar_runs\tstar_missing\tstar_extra\tstar_char_delta"
-    );
-    let mut by_stage: BTreeMap<(String, String), Score> = BTreeMap::new();
-    let mut trap_rows: Vec<String> = Vec::new();
-    let mut trap_by: BTreeMap<(String, String), TrapCounts> = BTreeMap::new();
-    let mut trap_all = TrapCounts::default();
-    let mut missing = 0usize;
-    for v in index["variants"].as_array().ok_or("variants")? {
-        let id = v["variant"].as_str().unwrap_or_default();
-        if only.is_some_and(|o| !o.contains(id)) {
-            continue;
-        }
-        let Ok(reading) = fs::read_to_string(readings.join(format!("{id}.txt"))) else {
-            missing += 1;
-            continue;
-        };
-        let m: Value = serde_json::from_str(
-            &fs::read_to_string(set.join(v["manifest"].as_str().unwrap_or_default())).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
-        let truth_file = set.join(m["truth"]["file"].as_str().unwrap_or_default());
-        let truth_text = fs::read_to_string(&truth_file).map_err(|e| format!("{}: {e}", truth_file.display()))?;
-        let truth: Vec<String> = truth_text.lines().map(str::to_string).collect();
-        let excluded: Vec<usize> = m["scoring_exclude_lines"]
-            .as_array()
-            .map(|a| a.iter().filter_map(|x| x.as_u64().map(|n| n as usize)).collect())
-            .unwrap_or_default();
-        let inserted: Vec<String> = m["inserted_text"]
-            .as_array()
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
-            .unwrap_or_default();
-        let s = score(&variant_truth(&truth, &excluded), &strip_inserted(&reading, &inserted));
-        if !m["trap"].is_null() {
-            let trap = Trap::from_json(&m["trap"]).map_err(|e| format!("{id}: {e}"))?;
-            let outcome = classify_trap(&truth, &reading, &trap, &excluded);
-            let label = m["label"].as_str().unwrap_or_default().to_string();
-            let sev = m["severity"].as_str().unwrap_or("-").to_string();
-            trap_rows.push(format!(
-                "{id}\t{}\t{label}\t{sev}\t{}\t{}\t{}\t{}",
-                m["page"].as_str().unwrap_or_default(),
-                outcome.name(),
-                trap.kind,
-                trap.printed,
-                trap.expected
-            ));
-            trap_by.entry((label, sev)).or_default().add(outcome);
-            trap_all.add(outcome);
-        }
-        let (label, sev) =
-            (m["label"].as_str().unwrap_or_default().to_string(), m["severity"].as_str().unwrap_or("-").to_string());
-        println!(
-            "{id}\t{}\t{}\t{label}\t{sev}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            m["page"].as_str().unwrap_or_default(),
-            m["family"].as_str().unwrap_or_default(),
-            excluded.len(),
-            s.words,
-            s.word_err,
-            s.bag_err,
-            s.chars,
-            s.char_err,
-            s.digit_strings,
-            s.digit_missing,
-            s.digit_extra,
-            s.star_runs,
-            s.star_missing,
-            s.star_extra,
-            s.star_char_delta
-        );
-        by_stage.entry((label, sev)).or_default().add(&s);
+/// `only`, when given, restricts the scored variants to those ids; `common` keeps the variants that every
+/// reading directory has; the long table goes to the file `long`, or to stdout before the summary.
+fn score_cmd(
+    set: &std::path::Path,
+    readings: &[Readings],
+    only: Option<&BTreeSet<String>>,
+    common: bool,
+    long: Option<&str>,
+) -> Result<(), String> {
+    let mut rows = collect(set, readings, only)?;
+    if common {
+        report::common(&mut rows, readings.len());
     }
-    println!("\n== per stage and severity, all pages: words word_err | digit strings missing extra | star runs missing extra");
-    for ((label, sev), s) in &by_stage {
-        println!(
-            "{label}\t{sev}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            s.words, s.word_err, s.digit_strings, s.digit_missing, s.digit_extra, s.star_runs, s.star_missing, s.star_extra
-        );
+    let names = report::cfg_names(&rows);
+    let table = report::long_tsv(&rows);
+    match long {
+        Some(path) if path != "-" => fs::write(path, &table).map_err(|e| format!("{path}: {e}"))?,
+        _ => println!("{table}"),
     }
-    if !trap_rows.is_empty() {
-        println!("\n== trap pages: what the reader did with the one printed value that contradicts its context");
-        println!("variant\tpage\tlabel\tseverity\toutcome\tkind\tprinted\texpected");
-        for r in &trap_rows {
-            println!("{r}");
-        }
-        println!("\n== trap outcomes per stage and severity: as_printed corrected other excluded");
-        for ((label, sev), c) in &trap_by {
-            println!("{label}\t{sev}\t{}\t{}\t{}\t{}", c.as_printed, c.corrected, c.other, c.excluded);
-        }
-        println!(
-            "all trap variants\t{} as_printed\t{} corrected\t{} other\t{} excluded",
-            trap_all.as_printed, trap_all.corrected, trap_all.other, trap_all.excluded
-        );
-    }
-    if missing > 0 {
-        eprintln!("{missing} variants had no reading file and were skipped");
+    print!("{}", report::summary(&rows, &names));
+    print!("{}", report::trap_sections(&rows, &names));
+    let unread = rows.iter().filter(|r| r.noread).count();
+    if unread > 0 {
+        eprintln!("{unread} (reading set, variant) pairs had no reading file: counted as noread, left out of the rates");
     }
     Ok(())
 }
