@@ -15,6 +15,7 @@ pub mod preprocess;
 pub mod profile;
 pub mod prompt;
 pub mod refdump;
+pub mod repeat;
 pub mod score;
 pub mod serve;
 pub mod sys;

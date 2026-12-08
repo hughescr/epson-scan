@@ -2038,7 +2038,7 @@ can be mixed (`src/reader/engine.rs`).
   whether two readers name one model and whether a server loaded the model it
   was given. It does not protect against a model directory changed on purpose.
 - **The batch lane.** Engine readers get a document's items in whole batches
-  (48 crops or 8 pages, fewer if the server's limits are lower) on one extra
+  (48 crops or 64 pages, fewer if the server's limits are lower) on one extra
   thread, the batch lane, one batch at a time. Hosted and LM Studio readers
   keep the worker pool. One GPU batch runs at a time in the whole process,
   because the engines share the GPU. A batch of block crops is sent as soon as
@@ -2187,7 +2187,8 @@ can be mixed (`src/reader/engine.rs`).
     are queued before, so the engine reads while Vision works). The reshaping
     runs on its own thread, with its own feed of the batch lane, beside the
     cutting of the other readers' blocks, so neither waits for the other; its
-    pages are reshaped in batches of the reader's batch size (8 pages), by up
+    pages are reshaped in groups of 8 pages (a group's finished pages are
+    counted in the crop budget only when the whole group is done), by up
     to 4 scoped threads. Before a page is decoded its header is read
     (`Cutter::page_header`, which gives the size as shown): a page whose
     header cannot be read, and one whose working bytes (width × height ×

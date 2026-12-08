@@ -298,7 +298,7 @@ loses or garbles. These are synthetic, clean renders; real scans may differ.
 | `src/vision.rs` + `src/kernels/vision.metal` | ViT + merger + token embedding on Metal for a batch of pages sharing one grid. |
 | `src/text.rs` + `src/kernels/text.metal` | Text decoder: batched prefill (int8 GEMM, DeltaNet scan, causal flash attention) writing per-page decode slots (KV cache, DeltaNet and conv state), and the batched greedy decode loop. |
 | `src/tokenizer.rs` | Byte-level BPE detokeniser from `tokenizer.json`, and the model card's post-processing (strip, image-tag filter, truncated-repeat clean-up; ported from the card, Apache-2.0). |
-| `src/pipeline.rs` | `Engine::read_pages`: pages ordered by grid, decode waves cut to `decode_rows` and the KV budget that may span grids (vision and prefill in chunks of one grid, one decode per wave), CPU preprocessing overlapped with GPU work, per-page errors, per-phase timings. |
+| `src/pipeline.rs` | `Engine::read_pages`: pages ordered by grid, continuous batching over `decode_rows` rows cut to the KV budget, rows of any grids (vision and prefill in chunks of one grid as rows free up), CPU preprocessing overlapped with GPU work, per-page errors, per-phase timings. `src/repeat.rs`: the runaway guard. |
 | `src/score.rs` | Word errors against ground truth (`ref/fixtures/*.txt`) after removing Markdown/HTML layout. |
 | `src/refdump.rs`, `tests/parity.rs`, `tests/text_parity.rs`, `tests/detok.rs` | Reference-dump reader and the parity tests (vision, text, detokeniser). |
 | `src/bin/ovis-read.rs` | Images to text with per-phase timings (min / median / max over runs), a digest of all output tokens per run, the repeat-page determinism check, optional reference and ground-truth comparison, and the profile report when `OVIS_PROFILE` is set. |
@@ -360,38 +360,54 @@ Text kernels (`text.metal`):
   step is committed after an invalid token is seen.
 - Job (`Engine::read_pages_timed`, `src/pipeline.rs`): pages are queued
   grid by grid (grids in order of first appearance, input order within a
-  grid) and split into decode waves (`plan_waves`) that may span grids.
-  A wave takes queued pages while it has fewer than `decode_rows` and its
-  KV cache still fits `kv_budget`: `rows x (longest prompt in the wave +
-  largest token limit in the wave + 1) x 12 KiB` (K and V, f16, 6
-  attention layers x 2 KV heads x 256). A page that does not fit alone
-  forms a wave of its own. The default budget is 5 GiB, enough for 16 rows
-  of the largest grid (2880^2, prompt 8083) at the card's 16384-token limit
-  (16 x 24468 x 12 KiB = 4.48 GiB); `ovis-serve --kv-budget-mib` and
-  `ovis-read --kv-budget-mib` set it. A wave is encoded in chunks of at
-  most `batch` consecutive pages of one grid (vision encoder, embedding,
-  prefill into each page's own slot; prefill writes only the chunk's
-  slots), then decoded together. One allocation of slots and decode
-  buffers serves the job, sized for its largest wave: KV for the largest
-  `rows x cap` over the waves, recurrent state (20 MB per row: DeltaNet
-  18.9 MB, conv 1.3 MB) for the most rows, and attention splits for the
-  largest `cap`; each wave lays its slots out over it as `rows` slots of
-  its own `cap`. Allocations return errors instead of panicking: a failed
-  decode allocation fails the job's pages, a failed vision or prefill
-  allocation fails its grid's. Vision and prefill buffers exist for one
-  grid at a time, one set per grid sized for that grid's largest chunk in
-  the job and reused for its smaller chunks (made when its first chunk
-  starts, freed before the next grid's are made). Every kernel's extent and
-  offset follow the chunk's page count, not the buffer's, and the GEMMs
-  load rows past M as zero, so the larger buffer gives the same results.
+  grid) and decoded with continuous batching. Every slot of the job has
+  one capacity, `cap` = longest prompt + largest token limit + 1, and the
+  job gets `rows` = `decode_rows()` slots: at most `decode_rows` and the
+  page count, and as many as fit `kv_budget` at `rows x cap x 12 KiB` (K
+  and V, f16, 6 attention layers x 2 KV heads x 256); at least one, even
+  if one slot alone is over the budget. The default budget is 5 GiB,
+  enough for 16 rows of the largest grid (2880^2, prompt 8083) at the
+  card's 16384-token limit (16 x 24468 x 12 KiB = 4.48 GiB);
+  `ovis-serve --kv-budget-mib` and `ovis-read --kv-budget-mib` set it.
+  Pages are encoded in chunks of at most `batch` consecutive pages of one
+  grid (vision encoder, embedding, prefill into free slots; prefill writes
+  only the chunk's slots) whenever enough slots are free for the next
+  chunk; otherwise the `Decoder` (`src/text.rs`) decodes all rows until
+  enough of them have finished, hands those back and frees their slots.
+  So a finished page's row takes the next page while the other rows carry
+  on, and a request of more pages than rows keeps its rows full until the
+  queue is empty. A `Decoder::run` ends with no step in flight; the next
+  one starts from each row's last token, written by the CPU, so a row's
+  positions and tokens are those of an uninterrupted decode. A reused slot
+  is fully rewritten by prefill (K/V of every prompt position, DeltaNet
+  state from zero, conv window), and decode reads only positions it has
+  written. One allocation of slots and decode buffers serves the job:
+  KV for `rows x cap`, recurrent state (20 MB per row: DeltaNet 18.9 MB,
+  conv 1.3 MB), attention splits for `cap`. Allocations return errors
+  instead of panicking: a failed decode allocation fails the job's pages,
+  a failed vision or prefill allocation fails its grid's. Vision and
+  prefill buffers exist for one grid at a time, one set per grid sized
+  for that grid's largest chunk in the job and reused for its smaller
+  chunks (made when its first chunk starts, freed before the next grid's
+  are made). Every kernel's extent and offset follow the chunk's page
+  count, not the buffer's, and the GEMMs load rows past M as zero, so the
+  larger buffer gives the same results. The CPU preparation of the next
+  chunk runs on a worker thread while the GPU encodes and decodes.
   Failures: an encoding step that fails (vision, embedding or prefill
-  command buffer, or its buffers) fails its grid's pages that have no
-  result yet, in the wave and still queued, and no further CPU preparation
-  is started for that grid; a decode failure, or an invalid token from
-  prefill or decode, fails only that wave's pages, and later waves run. An
-  image that does not decode fails alone. `Timings::cpu_prep` and
-  `prep_wait` count every chunk prepared, including one prepared ahead and
-  then abandoned because its grid or wave failed.
+  command buffer, or its buffers) fails its chunk's pages and every page
+  of its grid still queued, and no further CPU preparation is started for
+  that grid (one already started is joined and dropped); an invalid
+  prefill token fails its chunk's pages; a decode failure, or an invalid
+  decode token, fails the pages decoding at that moment, and the queued
+  pages carry on in the freed slots. An image that does not decode fails
+  alone. `Timings::cpu_prep` counts every chunk encoded, `prep_wait` the
+  time spent waiting for them.
+- Runaway guard (`src/repeat.rs`, `ReadOptions::repeat_span`, default
+  2048): a row whose last 2048 tokens repeat one unit of at most 200
+  tokens is ended without a stop token, so the page is read as not
+  stopped (the server's `truncated`), as it is when it reaches its token
+  limit. The test is exact on token ids and incremental (a match count per
+  period, updated per token). See "Runaway pages" in section 3.4.
 
 **Batch invariance.** Every kernel computes a row's values with the same
 operations in the same order whatever the other rows are: matrix-vector
@@ -405,14 +421,13 @@ prefill batch. Tested: identical tokens at decode batch 1, 2, 3 and 8
 position of a 7-page job with prefill batch 2 and 4 decode rows (`ovis-read`);
 in a job of crops with four different grids at 1024^2 (three crops share
 one; plus an item that is not an image), each page's tokens equal those it
-gets read alone, with all rows in one decode, with prefill chunks of 2 and
-3-row waves that span grids, with chunks of 2 and 2-row waves (the shared
-grid's pages split across a wave boundary, its second chunk of 1 run on
-buffers sized for 2), with a KV budget that forces a wave per page, and
-with one that fits two rows (`tests/text_parity.rs`,
-`mixed_grid_job_matches_pages_read_alone`). Wave planning under a small
-budget and the failure scopes are unit-tested without the GPU
-(`src/pipeline.rs`).
+gets read alone, with a row per page (decode steps = the longest page's),
+with prefill chunks of 2 and 3 rows, with chunks of 2 and 2 rows (pages
+join rows of other grids as rows free up; a chunk of 1 runs on buffers
+sized for 2), with a KV budget that leaves one row (decode steps = the sum
+of the pages'), and with one that fits two rows (`tests/text_parity.rs`,
+`mixed_grid_job_matches_pages_read_alone`). The row count under a budget
+and the failure scopes are unit-tested without the GPU (`src/pipeline.rs`).
 
 ### 3.2 Parity (against mlx-vlm with all parameters widened to f32)
 
@@ -530,7 +545,7 @@ the same for any job size) runs the letter page (332 output tokens), 12
 runs at card resolution in two rounds, 6 runs at 2048^2. Engine 1-page
 job: letter (333 tokens), 5 runs. Engine 8-page
 job: the 6 synthetic pages plus letter and dense again (3670 tokens, mean
-459 per page; one decode wave of 765 steps), 5 runs. Engine phases are
+459 per page; 8 decode rows, 765 steps), 5 runs. Engine phases are
 command-buffer GPU time, mlx-vlm phases are wall time around `mx.eval`;
 "total" is wall time of the whole job divided by pages.
 
@@ -577,12 +592,12 @@ seconds per page:
 | code | vision | prefill | decode (GPU) | decode steps | total s/page |
 |---|---|---|---|---|---|
 | one decode per grid (7a1bf5f) | 0.060 | 0.094 | 1.817 | 2650 | 1.984 |
-| one decode wave for the job (default KV budget) | 0.060 | 0.094 | 0.652 | 765 | **0.816** |
+| one decode of the whole job, a row per page (default KV budget) | 0.060 | 0.094 | 0.652 | 765 | **0.816** |
 
 Same tokens (digest `2588ca8fa280f80c` both; also with `--kv-budget-mib 1`,
-a wave per page). Padding the same pages to a common grid gave 1.01
+one row). Padding the same pages to a common grid gave 1.01
 s/page: more vision and prefill for the padding. The same-grid 8-page job
-at 2048^2 is unchanged by mixed-grid waves and the KV budget: 2.459 s/page
+at 2048^2 is unchanged by mixed-grid decoding and the KV budget: 2.459 s/page
 before, 2.467 after (one cool-GPU session, alternating; vision 1.166 both,
 decode 0.714 vs 0.717; digest `d85d5881fa7642b4`).
 
@@ -596,6 +611,31 @@ interleaved runs, min of 5, GPU s per step at context 8083):
 | 4 | 0.00787 | 0.00736 |
 | 8 | 0.01112 | 0.01032 |
 | 16 | 0.01638 | 0.01664 |
+
+**Runaway pages.** On the 362-page synthetic set of `scand`'s tests
+(2048^2, engine read of every page alone, guard off), 12 pages never emit a
+stop token and decode to the 16384-token limit, repeating one line or table
+row; their reply is `truncated` either way. Among the 350 pages that stop,
+the longest exactly periodic tail is 850 tokens (period 170, a page that
+repeats one paragraph); every other page stays at or below 95. The guard
+(`src/repeat.rs`: 2048 tokens of one unit of at most 200) therefore never
+touches a page that stops, and ends every runaway within 3200 tokens. The
+7 runaway pages stored without an EXIF rotation, read as one 8-row job
+(`ovis-read --rows 8`):
+decode 181.5 -> 25.2 s GPU, the job 193.9 -> 37.5 s; every page still
+`stopped false`, and each page's tokens are a prefix of its unguarded
+tokens (2242-2958 of 16384). Without the guard one runaway holds its row
+for 16384 steps: about 90 s of decode once it runs alone (5.5 ms per
+step).
+
+**`scand` jobs** (continuous batching and 64-page requests; 40 pages of the
+synthetic set, `scand --reader engine:ovis --reader engine:paddle`, 3 runs
+each, load average 1.1-2.7 with the GPU idle before each run): the Ovis
+requests drop from 6 (8, 8, 8, 8, 7, 1 pages) to 2 (39, 1 pages), decode
+steps from 6599 to 2985, Ovis decode from 47.6 to 31.3 s GPU (median),
+Ovis total from 114.7 to 98.3 s; the same 28054 tokens and the same
+readings, byte for byte. With 8-page requests continuous batching alone
+changes nothing (6599 steps): each request already decodes as one row set.
 
 ### 3.5 Server protocol (`src/serve.rs`, `src/bin/ovis-serve.rs`)
 
@@ -640,10 +680,10 @@ this protocol is the whole contract. Version 1.
 - **One library call per request.** The handler owns the request and reads
   the pages in place from it (no copy). The server calls
   `Engine::read_pages_timed` once with all the pages of the request and
-  `ReadOptions { max_pixels, decode_rows: min(16, items), kv_budget, ..ReadOptions::default() }`,
-  never per page, so the engine fills its decode slots across the whole
-  request, whatever the pages' grids, in as few waves as the KV budget
-  allows (section 3.1, "Job").
+  `ReadOptions { max_pixels, kv_budget, ..ReadOptions::default() }` (16
+  decode rows, the runaway guard on), never per page, so the engine keeps
+  its decode rows full across the whole request, whatever the pages' grids
+  (section 3.1, "Job"). `scand` sends up to 64 pages a request.
 - **Engine panic.** `serve::serve` catches a panic of the handler call. It
   still writes that request's reply, with every item
   `{"id":..,"error":"engine","detail":"engine panicked"}` and the top-level
@@ -672,7 +712,11 @@ this protocol is the whole contract. Version 1.
   failed (or stdout can no longer be written, the parent being gone). 2:
   command line, `framing` or `too-large`. 3: the engine panicked (after the
   `exiting` reply). Malformed input never panics.
-- **stderr.** `ovis-serve: model loaded in 0.12 s`, one line per request
+- **stderr.** `ovis-serve: model loaded in 0.12 s`; per request, a line of
+  phase timings (`ovis-serve: timings: 8 pages, 8 rows, 1342 steps, 5674
+  tokens; prep 0.700 (wait 0.090), vision 9.080, embed 0.000, prefill 4.300,
+  decode 9.500 gpu / 9.510 wall, detok 0.002, total 23.100 s`: counts and
+  seconds of `Timings`) and then the request's line
   (`ovis-serve: request 17: 32 items, 31 ok, 1 failed, 88.10 s`, with
   `, engine panicked, exiting` appended after a panic) and one per error
   (`ovis-serve: error framing`). A panic hook prints only
@@ -898,7 +942,7 @@ moved, not yet built.
 
 | # | opportunity | status | gain per page | notes |
 |---|---|---|---|---|
-| 1 | Batched greedy decode (the pages of a job in decode waves of up to `decode_rows` rows within the KV budget, per-row stop, whatever their grids) | **built, measured** | decode per page: 1.74-1.81 s alone -> 0.78 s (card) / 0.72 s (2048^2) in an 8-page job; 8 pages of 6 different grids: 1.82 -> 0.65 s (section 3.4) | GPU s per step at context 8083 (shared GPU, min of runs): 5.2 ms at 1 row, 7.2 ms at 4, 10.5 ms at 8, 16.2 ms at 16, i.e. 1.0 ms per row-token at 16 rows vs 5.2 ms alone. Attention over the KV cache grows with rows and context; the weight reads do not. |
+| 1 | Batched greedy decode (up to `decode_rows` rows within the KV budget, per-row stop, whatever their grids) | **built, measured** | decode per page: 1.74-1.81 s alone -> 0.78 s (card) / 0.72 s (2048^2) in an 8-page job; 8 pages of 6 different grids: 1.82 -> 0.65 s (section 3.4) | GPU s per step at context 8083 (shared GPU, min of runs): 5.2 ms at 1 row, 7.2 ms at 4, 10.5 ms at 8, 16.2 ms at 16, i.e. 1.0 ms per row-token at 16 rows vs 5.2 ms alone. Attention over the KV cache grows with rows and context; the weight reads do not. |
 | 2 | Input resolution | measured (engine and mlx-vlm) | card -> 2048^2: vision 4.03 -> 1.17 s, prefill 1.16 -> 0.54 s per page | Sections 2.4 and 3.4. Accuracy on the 6 synthetic pages was not worse at lower resolution. Reserved for the orchestrator; needs real scans. |
 | 3 | Prefill with int8 dequantised to f16 in the GEMM tile loader; fragment epilogue; layer 23 for the last row only | **built, measured** | prefill 1.16 s per page vs mlx-vlm 1.38 s at card resolution, 0.54 vs 0.67 s at 2048^2 (cool GPU): 16-19% faster. The GEMM layout change alone: -0.43 s / -0.19 s per page; layer 23 last row: -0.063 / -0.021 s | All prefill GEMMs: 0.73 s for 7.8 TFLOP at 10.6 TFLOP/s; full attention 0.22 s, GDN scan 0.145 s (section 3.6). |
 | 4 | Vision encoder | measured (engine and mlx-vlm, cool GPU) | 4.03 s vs mlx-vlm 3.83 s at card resolution (5% slower), 1.17 vs 1.12 s at 2048^2; the GEMM layout change gave -0.26 / -0.13 s per page | Attention 0.287 s/block vs MLX fused attention 0.268 s (0.23 s, the whole gap); GEMMs at 10.9-11.4 TFLOP/s. LayerNorm and RoPE together are 0.025 s per page, so fusing them into the GEMMs gains under 1%. Section 6, item 4. |
@@ -908,6 +952,8 @@ moved, not yet built.
 | 8 | Activations staged in threadgroup memory for decode products (8 simdgroups per threadgroup) | tried, reverted | about 2x slower | Too few threadgroups for N = 1024 outputs, plus barriers. |
 | 9 | Shared-prefix prefill | not worth building | none | Only 4 tokens precede the image; the 123 prompt tokens come after it and depend on it. |
 | 10 | Concurrent prefill encoder (independent projections overlap, barriers between steps) | tried, reverted | 0.004 s per page at 2880^2 and at 2048^2 (1.156 -> 1.152, 0.541 -> 0.537 s), within run-to-run spread; tokens unchanged | With the faster GEMMs little overlap is left to win: kernel level (separate passes, which overlap) gives 1.150 s against 1.156 serial. Not worth the barrier bookkeeping and the race risk. |
+| 11 | Runaway guard (end a row whose last 2048 tokens repeat a unit of at most 200) | **built, measured** | 7 runaway pages: decode 181.5 -> 25.2 s; none of the 350 pages that stop is touched (section 3.4) | A runaway's reply is `truncated` with or without the guard. |
+| 12 | Continuous batching: a finished row takes the next queued page, whatever its grid; `scand` sends up to 64 pages a request | **built, measured** | 40-page `scand` job: decode steps 6599 -> 2985, Ovis decode 47.6 -> 31.3 s, 0.41 s per page; same readings (section 3.4) | Vision and prefill still run in chunks of one grid (up to the free rows); the gain comes from never waiting on a request's longest page. |
 
 **int8 vs dequantise-to-f16.** For decode (bandwidth bound), keep int8: f16
 weights would double the bytes per step (about 1.5 GB vs 0.8 GB). For prefill
@@ -976,7 +1022,7 @@ $S/venv/bin/python -I ref/ovis_ref.py bench $F/page_letter.jpg --runs 6 --skip-s
 OVIS_PROFILE=0 ./target/release/ovis-read --raw --runs 5 --warmup 1 --max-pixels 8294400 $F/page_letter.jpg
 # Mixed grids (section 3.4): ref/fixtures/mixed holds the 6 synthetic pages cropped
 # to their ink and scaled so their smallest print is 16 px (committed PNGs; token
-# digest 2588ca8fa280f80c). Add --kv-budget-mib N to see the waves a budget forms.
+# digest 2588ca8fa280f80c). Add --kv-budget-mib N to see the rows a budget leaves.
 C=$F/mixed
 OVIS_PROFILE=0 ./target/release/ovis-read --raw --runs 5 --warmup 1 $C/page_letter.png $C/page_dense.png $C/page_codes.png \
   $C/page_small.png $C/page_table.png $C/page_ids.png $C/page_letter.png $C/page_dense.png
@@ -1019,15 +1065,12 @@ kernel change must keep the batch-invariance rules of section 3.1.
 
 1. **Resolution** (decision reserved for the orchestrator): the largest
    lever by far (sections 2.4 and 3.3). Needs a check on real scans.
-2. **Continuous batching.** A wave of decode rows currently runs until its
-   longest page stops; refilling a finished row with the next page's prefill
-   removes the idle rows. Gain depends on the spread of page lengths.
-3. **Decode products.** Each simdgroup re-reads the batch rows' activations
+2. **Decode products.** Each simdgroup re-reads the batch rows' activations
    for every 4 outputs; computing 8 outputs per simdgroup (or staging the
    activations while keeping enough threadgroups) should cut the per-row
    cost at 8-16 rows. Decode attention reads the f16 KV cache at about
    150 GB/s; wider loads should roughly double that.
-4. **Vision attention and GEMMs** (tokens unchanged if each output keeps
+3. **Vision attention and GEMMs** (tokens unchanged if each output keeps
    its order of accumulation). The whole remaining vision gap to mlx-vlm
    (0.20 s at 2880^2) is the ViT attention, 7% slower per block than
    MLX's fused kernel (0.23 s per page). `qgemm` and `gemm_h` run at
@@ -1036,7 +1079,7 @@ kernel change must keep the batch-invariance rules of section 3.1.
    section 6), so larger tiles (64 x 128) might save about 0.11 s of
    prefill and 0.06 s of vision per page at 2880^2 (estimated). Prefetching
    the next k tile into registers was 9-15% slower (section 3.3).
-5. **Prefill structure** (tokens unchanged): find the 11-30 ms delay
+4. **Prefill structure** (tokens unchanged): find the 11-30 ms delay
    between commit and GPU start of every prefill command buffer; cut the
    0.1 s of job setup outside command buffers. Changes to numerics, each
    needing a parity decision: prefill attention runs at 6.1 TFLOP/s
@@ -1045,18 +1088,17 @@ kernel change must keep the batch-invariance rules of section 3.1.
    a chunked GDN scan in place of the sequential one (0.145 s; about 0.1 s
    to gain, estimated). Overlapping independent prefill projections was
    measured at 0.004 s and not kept (section 4, item 10).
-6. **Memory.** A decode wave's KV cache is `rows x (longest prompt in the
-   wave + largest token limit in the wave + 1) x 12 KiB`, kept within
-   `kv_budget` (default 5 GiB; a page over it alone runs alone), plus 20 MB
-   of DeltaNet and conv state per row; the job allocates the largest
-   wave's need once (section 3.1, "Job"). At the card's 16384-token limit,
-   16 rows of 2880^2 (prompt 8083) need 16 x 24468 x 12 KiB = 4.48 GiB.
-   All slots of a wave share one capacity, so a short-prompt row in a wave
-   with a long one reserves the long one's: one 2880^2 page with fifteen
-   448^2 pages in one wave holds the same 4.48 GiB. Per-row slot offsets
-   would cut that to each row's own need (not built). Passing a realistic
-   per-page limit (2048 tokens covers 900 words) cuts the 16-row 2880^2
-   wave to 16 x 10132 x 12 KiB = 1.86 GiB.
+5. **Memory.** The decode slots' KV cache is `rows x (longest prompt in
+   the job + largest token limit in the job + 1) x 12 KiB`, kept within
+   `kv_budget` (default 5 GiB; fewer rows when it does not fit, one row at
+   least), plus 20 MB of DeltaNet and conv state per row (section 3.1,
+   "Job"). At the card's 16384-token limit, 16 rows of 2880^2 (prompt
+   8083) need 16 x 24468 x 12 KiB = 4.48 GiB. All slots share one
+   capacity, so a short-prompt page in a job with a long one reserves the
+   long one's: one 2880^2 page with fifteen 448^2 pages holds the same
+   4.48 GiB. Per-row slot offsets would cut that to each row's own need
+   (not built). Passing a realistic per-page limit (2048 tokens covers 900
+   words) cuts 16 rows of 2880^2 to 16 x 10132 x 12 KiB = 1.86 GiB.
 
 Python (`ref/ovis_ref.py`) is debt: the engine no longer needs it to run.
 It remains only to regenerate the reference dumps and the mlx-vlm baseline;

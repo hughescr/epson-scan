@@ -114,7 +114,7 @@ fn engine_kinds_know_their_programs_models_and_scopes() {
     assert_eq!(EngineKind::Paddle.scope(), Scope::Block);
     assert_eq!(EngineKind::Ovis.scope(), Scope::Page);
     assert_eq!(EngineKind::Paddle.batch_limit(), 48);
-    assert_eq!(EngineKind::Ovis.batch_limit(), 8);
+    assert_eq!(EngineKind::Ovis.batch_limit(), 64);
     let home = Path::new("/Users/Shared");
     assert_eq!(
         EngineKind::Paddle.default_model_dir(Some(home)),

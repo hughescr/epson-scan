@@ -70,7 +70,8 @@ fn prefill_and_check(m: &Model, slots: &Slots, names: &[&str], slot0: usize, tol
         let toks = rc.i32("tokens").unwrap();
         assert_eq!(first[p], toks[0], "{name}: first token");
         let next_pos = posid[2 * l + l - 1] + 1;
-        rows.push(RowInit { slot: slot0 + p, first: first[p], len: l, pos: next_pos, max_tokens: MAX_TOKENS });
+        // The runaway guard is on, as in the engine's defaults: it must not cut a reference page.
+        rows.push(RowInit { slot: slot0 + p, first: first[p], len: l, pos: next_pos, max_tokens: MAX_TOKENS, repeat_span: ovis_engine::repeat::SPAN });
     }
     rows
 }
@@ -146,13 +147,14 @@ fn crop_png(file: &str, x: u32, y: u32, w: u32, h: u32) -> Vec<u8> {
 /// A job whose pages have four different patch grids (three pages share one,
 /// not next to each other) plus an item that is not an image. Read as one
 /// job, each page's tokens are exactly those it gets read alone, the bad
-/// item fails alone, and with every page in one wave the decode takes as
+/// item fails alone, and with a row for every page the decode takes as
 /// many steps as the longest page alone (one batched decode, not one per grid).
-/// Read again in waves that span grids: prefill chunks of 2 with 3 decode
-/// rows; chunks of 2 with 2 rows, so the shared grid's pages are split
-/// across a wave boundary (a chunk of 2, then a chunk of 1 run on buffers
-/// sized for 2); a KV budget too small for any two rows (a wave per page);
-/// and a budget that fits two rows of the longest prompt.
+/// Read again with fewer rows than pages, so finished rows take the next
+/// pages while others decode (continuous batching, rows of mixed grids):
+/// prefill chunks of 2 with 3 decode rows; chunks of 2 with 2 rows (a chunk
+/// of 2, then a chunk of 1 run on buffers sized for 2); a KV budget too
+/// small for any two rows (one row); and a budget that fits two rows of the
+/// longest prompt.
 #[test]
 fn mixed_grid_job_matches_pages_read_alone() {
     let eng = Engine::load(&ovis_engine::default_model_dir()).unwrap();
@@ -194,20 +196,16 @@ fn mixed_grid_job_matches_pages_read_alone() {
     let longest = grids.iter().flatten().map(|g| ovis_engine::prompt::ids(g.tokens()).len()).max().unwrap();
     let two_rows = kv_bytes(2, longest + base.max_tokens + 1);
     let runs = [
-        ("one wave", ReadOptions { decode_rows: 16, ..base.clone() }, Some(1)),
-        ("chunks of 2, 3 rows", ReadOptions { batch: 2, decode_rows: 3, ..base.clone() }, Some(2)),
-        ("chunks of 2, 2 rows", ReadOptions { batch: 2, decode_rows: 2, ..base.clone() }, Some(3)),
-        ("tiny KV budget", ReadOptions { batch: 2, kv_budget: 1, ..base.clone() }, Some(images)),
-        ("two-row KV budget", ReadOptions { kv_budget: two_rows, ..base.clone() }, None),
+        ("a row per page", ReadOptions { decode_rows: 16, ..base.clone() }, images),
+        ("chunks of 2, 3 rows", ReadOptions { batch: 2, decode_rows: 3, ..base.clone() }, 3),
+        ("chunks of 2, 2 rows", ReadOptions { batch: 2, decode_rows: 2, ..base.clone() }, 2),
+        ("tiny KV budget", ReadOptions { batch: 2, kv_budget: 1, ..base.clone() }, 1),
+        ("two-row KV budget", ReadOptions { kv_budget: two_rows, ..base.clone() }, 2),
     ];
-    for (label, opts, waves) in runs {
+    for (label, opts, rows) in runs {
         let (res, tm) = eng.read_pages_timed(&refs, &opts);
-        println!("{label}: {} waves, {} decode steps, {} output tokens", tm.waves, tm.decode_steps, tm.out_tokens);
-        match waves {
-            Some(w) => assert_eq!(tm.waves, w, "{label}: waves"),
-            // Any two rows fit, so greedy waves hold at least two pages (the last may hold one).
-            None => assert!((2..=images.div_ceil(2)).contains(&tm.waves), "{label}: {} waves", tm.waves),
-        }
+        println!("{label}: {} rows, {} decode steps, {} output tokens", tm.rows, tm.decode_steps, tm.out_tokens);
+        assert_eq!(tm.rows, rows, "{label}: rows");
         for (i, (r, a)) in res.iter().zip(&alone).enumerate() {
             match (r, a) {
                 (Ok(p), Some((want, _))) => assert_eq!(&p.tokens, want, "{label}: page {i} tokens differ from the page read alone"),
@@ -215,9 +213,11 @@ fn mixed_grid_job_matches_pages_read_alone() {
                 (r, _) => panic!("{label}: page {i}: unexpected {:?}", r.as_ref().map(|p| p.tokens.len())),
             }
         }
-        if tm.waves == 1 {
-            let longest = alone.iter().flatten().map(|a| a.1).max().unwrap();
-            assert_eq!(tm.decode_steps, longest, "{label}: one decode of all rows");
+        let steps_alone = alone.iter().flatten().map(|a| a.1);
+        if rows == images {
+            assert_eq!(tm.decode_steps, steps_alone.max().unwrap(), "{label}: one decode of all rows");
+        } else if rows == 1 {
+            assert_eq!(tm.decode_steps, steps_alone.sum::<usize>(), "{label}: one page after another");
         }
     }
 }

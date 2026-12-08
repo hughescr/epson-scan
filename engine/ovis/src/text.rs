@@ -11,6 +11,7 @@
 //! small per-step table, so finished rows drop out without moving any state.
 
 use crate::config::Config;
+use crate::repeat::{Guard, MAX_PERIOD};
 use crate::sys::{self, Arg, Buf, Cmd, Enc, Gpu, Pso};
 use crate::weights::{DType, Weights};
 
@@ -453,6 +454,10 @@ pub struct RowInit {
     pub pos: i32,
     /// Maximum number of output tokens, the first one included.
     pub max_tokens: usize,
+    /// Length of a periodic output tail (period up to
+    /// [`repeat::MAX_PERIOD`](crate::repeat::MAX_PERIOD)) that ends the row
+    /// as a runaway, without a stop token ([`crate::repeat`]); 0: off.
+    pub repeat_span: usize,
 }
 
 /// Decode statistics.
@@ -1211,57 +1216,150 @@ impl Text {
     }
 
     /// Greedy decode of `rows` (each already prefilled into its slot) until
-    /// every row has emitted a stop token or reached its token limit.
-    /// Returns each row's tokens: the prefill token first, the stop token
-    /// (if reached) last. Steps are pipelined two deep; a finished row is
-    /// noticed one step late and dropped from the following step.
-    ///
-    /// Every token is checked against the vocabulary before it is returned:
-    /// the prefill tokens before step 0 is committed, each step's tokens when
-    /// they are read back. Step n + 1 is committed before step n's tokens are
-    /// read back (its embedding reads them on the GPU), so it can run on an
-    /// invalid id; `embed_rows` clamps the id into the table, so that step
-    /// reads no memory out of bounds, and the error is returned only after it
-    /// completes, so no command buffer of this call outlives it. No step is
-    /// committed after an invalid token has been read back. An `Err` means
+    /// every row has finished ([`Decoder`]). Returns each row's tokens: the
+    /// prefill token first, the stop token (if reached) last. An `Err` means
     /// the state of every slot in `rows` is unusable.
     pub fn decode(&self, gpu: &Gpu, w: &Weights, slots: &Slots, db: &DecodeBuf, rows: &[RowInit]) -> Result<(Vec<Vec<i32>>, DecodeStats), String> {
-        let t0 = std::time::Instant::now();
-        let wb = w.buf();
+        let mut d = Decoder::new(self, gpu, w, slots, db);
         for (i, r) in rows.iter().enumerate() {
-            if r.slot >= slots.n || r.len + r.max_tokens + 1 > slots.cap {
-                return Err(format!("row {r:?} does not fit slots (n {}, cap {})", slots.n, slots.cap));
-            }
-            self.check_token(r.first).map_err(|e| format!("row {i}, prefill token: {e}"))?;
+            d.add(i, *r).map_err(|e| format!("row {i}: {e}"))?;
         }
-        let mut out: Vec<Vec<i32>> = rows.iter().map(|r| vec![r.first]).collect();
-        let finished = |o: &[i32], r: &RowInit| o.last().is_some_and(|t| STOP.contains(t)) || o.len() >= r.max_tokens;
-        let mut done: Vec<bool> = out.iter().zip(rows).map(|(o, r)| finished(o, r)).collect();
-        let mut cur: Vec<usize> = (0..rows.len()).filter(|&i| !done[i]).collect();
-        Self::check_fit(db, slots, cur.len())?;
-        // Step 0 reads tok[1]: the prefill tokens, in `cur` order (src = identity).
-        let first: Vec<i32> = cur.iter().map(|&i| rows[i].first).collect();
-        sys::write(&db.tok[1], 0, &first);
-        let mut fed = vec![0usize; rows.len()];
+        let mut out = vec![Vec::new(); rows.len()];
+        for (i, toks) in d.run(usize::MAX)? {
+            out[i] = toks;
+        }
+        Ok((out, d.stats))
+    }
+}
+
+/// A row in a [`Decoder`]: the caller's id, its start, its output so far,
+/// how many tokens it has been fed, its runaway guard, and whether it has
+/// finished.
+struct Row {
+    id: usize,
+    init: RowInit,
+    out: Vec<i32>,
+    fed: usize,
+    guard: Option<Guard>,
+    done: bool,
+}
+
+impl Row {
+    /// Ended on a stop token or reached its token limit.
+    fn finished(&self) -> bool {
+        self.out.last().is_some_and(|t| STOP.contains(t)) || self.out.len() >= self.init.max_tokens
+    }
+}
+
+/// Greedy decode of rows that join between steps: each row is prefilled
+/// into its own slot, then [`Decoder::add`]ed; [`Decoder::run`] decodes all
+/// rows together until enough of them have finished (stop token, token
+/// limit, or a periodic tail of `repeat_span` tokens, [`crate::repeat`]) and
+/// hands those back, so their slots can take new rows while the others carry
+/// on. A row's tokens do not depend on the other rows or on when it joined
+/// (batch invariance, `kernels/text.metal`).
+///
+/// Within a run, steps are pipelined two deep: step n + 1 is committed
+/// before step n's tokens are read back (its embedding reads them on the
+/// GPU through the per-step row table's `src`), so a finished row is
+/// noticed one step late and dropped from the following step. A run ends
+/// with no step in flight; the next run starts from each row's last token,
+/// written by the CPU.
+///
+/// Every token is checked against the vocabulary: the prefill token by
+/// `add`, each step's tokens when they are read back. A step can run on an
+/// invalid id read back too late; `embed_rows` clamps the id into the table,
+/// so that step reads no memory out of bounds, and the error is returned
+/// only after it completes, so no command buffer outlives the run. No step
+/// is committed after an invalid token has been read back.
+pub struct Decoder<'a> {
+    text: &'a Text,
+    gpu: &'a Gpu,
+    w: &'a Weights,
+    slots: &'a Slots,
+    db: &'a DecodeBuf,
+    rows: Vec<Row>,
+    pub stats: DecodeStats,
+}
+
+impl<'a> Decoder<'a> {
+    pub fn new(text: &'a Text, gpu: &'a Gpu, w: &'a Weights, slots: &'a Slots, db: &'a DecodeBuf) -> Decoder<'a> {
+        Decoder { text, gpu, w, slots, db, rows: Vec::new(), stats: DecodeStats::default() }
+    }
+
+    /// Rows in the decoder (not yet handed back).
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// Adds a row prefilled into slot `row.slot` (no other row of the decoder
+    /// may use it); `id` names it in [`Decoder::run`]'s result.
+    pub fn add(&mut self, id: usize, row: RowInit) -> Result<(), String> {
+        let (n, cap) = (self.slots.n, self.slots.cap);
+        if row.slot >= n || row.len + row.max_tokens + 1 > cap || self.rows.iter().any(|r| r.init.slot == row.slot) {
+            return Err(format!("row {row:?} does not fit slots (n {n}, cap {cap}, or its slot is taken)"));
+        }
+        self.text.check_token(row.first).map_err(|e| format!("prefill token: {e}"))?;
+        let guard = (row.repeat_span > 0).then(|| Guard::new(MAX_PERIOD, row.repeat_span));
+        self.rows.push(Row { id, init: row, out: vec![row.first], fed: 0, guard, done: false });
+        Ok(())
+    }
+
+    /// Decodes until at least `want` rows have finished (rows already
+    /// finished when added count) or none is left, and returns the finished
+    /// rows' ids and tokens (prefill token first, stop token last if
+    /// reached), in the order they were added. On `Err` every row is dropped
+    /// and the state of their slots is unusable.
+    pub fn run(&mut self, want: usize) -> Result<Vec<(usize, Vec<i32>)>, String> {
+        let r = self.step_until(want);
+        if r.is_err() {
+            self.rows.clear();
+        }
+        r?;
+        let (fin, keep): (Vec<Row>, Vec<Row>) = std::mem::take(&mut self.rows).into_iter().partition(|r| r.done);
+        self.rows = keep;
+        Ok(fin.into_iter().map(|r| (r.id, r.out)).collect())
+    }
+
+    /// The step loop of [`Decoder::run`]: marks finished rows `done`.
+    fn step_until(&mut self, want: usize) -> Result<(), String> {
+        let t0 = std::time::Instant::now();
+        let (text, gpu, slots, db) = (self.text, self.gpu, self.slots, self.db);
+        let wb = self.w.buf();
+        let rows = &mut self.rows;
+        let st = &mut self.stats;
+        for r in rows.iter_mut() {
+            r.done = r.finished();
+        }
+        let mut nfin = rows.iter().filter(|r| r.done).count();
+        let mut cur: Vec<usize> = (0..rows.len()).filter(|&i| !rows[i].done).collect();
+        Text::check_fit(db, slots, cur.len())?;
+        // Step 0 reads tok[1]: each row's last token, in `cur` order (src = identity).
+        let last: Vec<i32> = cur.iter().map(|&i| *rows[i].out.last().expect("a row has its prefill token")).collect();
+        sys::write(&db.tok[1], 0, &last);
         let mut prev_list: Vec<usize> = cur.clone();
         let mut inflight: Option<(Cmd, Vec<usize>, usize)> = None;
-        let mut st = DecodeStats::default();
         let mut step = 0usize;
         loop {
             let mut this: Option<(Cmd, Vec<usize>, usize)> = None;
-            if !cur.is_empty() {
+            if !cur.is_empty() && nfin < want {
                 let par = step % 2;
                 let mut rp = Vec::with_capacity(cur.len() * 4);
                 for (j, &i) in cur.iter().enumerate() {
                     let src = if step == 0 { j } else { prev_list.iter().position(|&x| x == i).expect("row in previous step") };
-                    let k = fed[i];
-                    rp.extend_from_slice(&[rows[i].slot as i32, (rows[i].len + k) as i32, rows[i].pos + k as i32, src as i32]);
-                    fed[i] += 1;
+                    let r = &mut rows[i];
+                    let k = r.fed;
+                    rp.extend_from_slice(&[r.init.slot as i32, (r.init.len + k) as i32, r.init.pos + k as i32, src as i32]);
+                    r.fed += 1;
                 }
                 sys::write(&db.rp[par], 0, &rp);
                 let cmd = gpu.cmd();
                 let e = cmd.encoder();
-                self.decode_step(&e, wb, db, slots, cur.len(), par);
+                text.decode_step(&e, wb, db, slots, cur.len(), par);
                 e.end();
                 cmd.commit();
                 st.steps += 1;
@@ -1274,13 +1372,15 @@ impl Text {
                     st.gpu_s += s;
                     let toks: Vec<i32> = sys::read(&db.tok[par], 0, list.len());
                     for (j, &i) in list.iter().enumerate() {
-                        if done[i] {
+                        let r = &mut rows[i];
+                        if r.done {
                             continue;
                         }
                         let t = toks[j];
-                        self.check_token(t).map_err(|e| format!("row {i}: {e}"))?;
-                        out[i].push(t);
-                        done[i] = finished(&out[i], &rows[i]);
+                        text.check_token(t).map_err(|e| format!("row {}: {e}", r.id))?;
+                        r.out.push(t);
+                        r.done = r.finished() || r.guard.as_mut().is_some_and(|g| g.push(&r.out));
+                        nfin += usize::from(r.done);
                     }
                     Ok(())
                 });
@@ -1290,19 +1390,20 @@ impl Text {
                     if let Some((cmd, _, _)) = this {
                         let _ = cmd.wait();
                     }
+                    st.wall_s += t0.elapsed().as_secs_f64();
                     return Err(e);
                 }
             }
             match this {
                 Some((cmd, list, par)) => {
                     prev_list = list.clone();
-                    cur = list.iter().copied().filter(|&i| !done[i]).collect();
+                    cur = list.iter().copied().filter(|&i| !rows[i].done).collect();
                     inflight = Some((cmd, list, par));
                 }
                 None => break,
             }
         }
-        st.wall_s = t0.elapsed().as_secs_f64();
-        Ok((out, st))
+        st.wall_s += t0.elapsed().as_secs_f64();
+        Ok(())
     }
 }

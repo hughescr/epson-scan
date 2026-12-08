@@ -49,6 +49,12 @@ use crate::vision::{self, VisionError};
 /// The most pages reshaped at once, whatever the budget would allow.
 const MAX_THREADS: usize = 4;
 
+/// The most pages reshaped in one group: a group's finished pages are held
+/// until the whole group is done and only then counted in the crop budget,
+/// so this bounds that uncounted memory (the reader's batch can be larger;
+/// the lane feed fills it from several groups).
+const MAX_GROUP: usize = 8;
+
 /// One page after the policy: its new image, if it has one, and what was done.
 struct Reshaped {
     bytes: Option<Vec<u8>>,
@@ -223,7 +229,8 @@ impl Group<'_> {
 pub(super) type Policed = (usize, String, PagePolicy);
 
 /// Queue every page for each of the page readers `policed`, reshaped as its
-/// policy asks, in batches of the reader's size. A page is reshaped upright
+/// policy asks, in groups of at most [`MAX_GROUP`] pages, sent in batches of
+/// the reader's size. A page is reshaped upright
 /// (from its bytes as the cutter decodes them); one that is not reshaped is
 /// sent as the other page readers get it ([`super::page_payload`]: its file,
 /// or the page as shown), and one not started because the run was stopped
@@ -242,7 +249,7 @@ pub(super) fn queue_reshaped_pages<'a, B: AsRef<[u8]> + Sync>(
     let pages: Vec<usize> = (0..images.len()).collect();
     let mut failed = Vec::new();
     for &(reader, ref name, policy) in policed {
-        for group in pages.chunks(feed.limit(reader)) {
+        for group in pages.chunks(feed.limit(reader).min(MAX_GROUP)) {
             let reshaped = Group {
                 pages: group,
                 images: &run.upright.bytes,

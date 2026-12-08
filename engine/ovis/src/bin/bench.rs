@@ -204,7 +204,7 @@ fn profile_text(m: &mut Model, vb: &ovis_engine::vision::VisionBatch, ids: &[i32
     let db = m.text.decode_buf(&m.gpu, rows_max, slots.cap())?;
     println!("decode step (GPU s, min of {runs}), context {l}; separate vs paired products, interleaved runs:");
     for b in [1usize, 2, 4, 8, 16] {
-        let rows: Vec<RowInit> = (0..b).map(|s| RowInit { slot: s, first: 0, len: l, pos: 300, max_tokens: 2 }).collect();
+        let rows: Vec<RowInit> = (0..b).map(|s| RowInit { slot: s, first: 0, len: l, pos: 300, max_tokens: 2, repeat_span: 0 }).collect();
         let mut best = [f64::INFINITY; 2];
         for _ in 0..runs {
             for (fused, slot) in best.iter_mut().enumerate() {
@@ -222,7 +222,7 @@ fn profile_text(m: &mut Model, vb: &ovis_engine::vision::VisionBatch, ids: &[i32
     }
     m.text.fused_decode = true;
     for b in [1usize, 8] {
-        let rows: Vec<RowInit> = (0..b).map(|s| RowInit { slot: s, first: 0, len: l, pos: 300, max_tokens: 2 }).collect();
+        let rows: Vec<RowInit> = (0..b).map(|s| RowInit { slot: s, first: 0, len: l, pos: 300, max_tokens: 2, repeat_span: 0 }).collect();
         let mut prof = m.text.profile_decode_ops(&m.gpu, &m.weights, &slots, &db, &rows, 20)?;
         for _ in 1..runs {
             for (slot, (_, s)) in prof.iter_mut().zip(m.text.profile_decode_ops(&m.gpu, &m.weights, &slots, &db, &rows, 20)?) {

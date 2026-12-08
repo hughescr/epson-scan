@@ -894,7 +894,7 @@ fn engine_specs_parse_and_check_their_files() {
     let ovis = parse_spec(&f.spec("ovis"), &options).unwrap();
     assert_eq!(ovis.scope, Scope::Page);
     let built = ovis.build();
-    assert_eq!(built.batch_limit(), Some(8));
+    assert_eq!(built.batch_limit(), Some(64));
     assert_eq!(built.name(), f.spec("ovis"));
     // A scope prefix still works.
     let prefixed = parse_spec(&format!("page={}", f.spec("paddle")), &options).unwrap();

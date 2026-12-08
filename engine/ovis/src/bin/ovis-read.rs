@@ -1,9 +1,12 @@
 //! Reads page images to text with the engine and prints per-phase timings.
 //!
 //! Usage: ovis-read [--pages N] [--runs R] [--warmup W] [--batch B] [--rows R]
-//!                  [--kv-budget-mib M] [--max-pixels P] [--max-tokens T] [--raw] [--out DIR]
-//!                  [--ref REFDUMP_DIR] [--truth] [--vision-f32] IMAGE...
+//!                  [--kv-budget-mib M] [--max-pixels P] [--max-tokens T] [--repeat-span S]
+//!                  [--raw] [--out DIR] [--ref REFDUMP_DIR] [--truth] [--vision-f32] IMAGE...
 //!
+//! `--repeat-span S` sets the runaway guard (`ReadOptions::repeat_span`; 0: off).
+//! `--out DIR` writes each image's text to `DIR/<stem>.md` and its output
+//! token ids (space-separated, the stop token included) to `DIR/<stem>.tokens`.
 //! `--vision-f32` runs the vision encoder at reference precision (about 3x
 //! slower) instead of the default f16-operand path.
 //!
@@ -27,7 +30,7 @@ use std::path::Path;
 
 use ovis_engine::{Engine, PageText, ReadOptions, Timings, profile};
 
-const USAGE: &str = "usage: ovis-read [--pages N] [--runs R] [--warmup W] [--batch B] [--rows R] [--kv-budget-mib M] [--max-pixels P] [--max-tokens T] [--raw] [--out DIR] [--ref DIR] [--truth] [--vision-f32] IMAGE...";
+const USAGE: &str = "usage: ovis-read [--pages N] [--runs R] [--warmup W] [--batch B] [--rows R] [--kv-budget-mib M] [--max-pixels P] [--max-tokens T] [--repeat-span S] [--raw] [--out DIR] [--ref DIR] [--truth] [--vision-f32] IMAGE...";
 
 struct Args {
     pages: Option<usize>,
@@ -59,6 +62,7 @@ fn parse() -> Result<Args, String> {
             "--kv-budget-mib" => a.opts.kv_budget = num(it.next())?.checked_mul(1 << 20).ok_or(USAGE)?,
             "--max-pixels" => a.opts.max_pixels = num(it.next())?,
             "--max-tokens" => a.opts.max_tokens = num(it.next())?,
+            "--repeat-span" => a.opts.repeat_span = num(it.next())?,
             "--raw" => a.opts.postprocess = false,
             "--out" => a.out = Some(it.next().ok_or(USAGE)?),
             "--ref" => a.refdir = Some(it.next().ok_or(USAGE)?),
@@ -194,10 +198,10 @@ fn main() -> Result<(), String> {
         }
     }
     println!(
-        "output tokens {} | decode steps {} in {} wave(s) | {:.0} tok/s aggregate decode",
+        "output tokens {} | decode steps {} on {} row(s) | {:.0} tok/s aggregate decode",
         b.out_tokens,
         b.decode_steps,
-        b.waves,
+        b.rows,
         b.out_tokens.saturating_sub(n) as f64 / b.decode_wall.max(1e-9)
     );
     // Per-image results and cross-position determinism.
@@ -237,6 +241,9 @@ fn main() -> Result<(), String> {
                 if let Some(dir) = &args.out {
                     let path = Path::new(dir).join(format!("{}.md", stem(&args.images[img])));
                     std::fs::write(&path, &p.text).map_err(|e| format!("{}: {e}", path.display()))?;
+                    let ids: Vec<String> = p.tokens.iter().map(i32::to_string).collect();
+                    let path = Path::new(dir).join(format!("{}.tokens", stem(&args.images[img])));
+                    std::fs::write(&path, ids.join(" ") + "\n").map_err(|e| format!("{}: {e}", path.display()))?;
                 }
             }
             Err(e) => println!("page {i} ({}): error {e}", args.images[img]),

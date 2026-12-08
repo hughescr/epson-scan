@@ -3,14 +3,14 @@
 //! protocol" (frames, limits, hello, request and reply JSON, exit statuses).
 //!
 //! Usage: ovis-serve [--model-dir DIR] [--kv-budget-mib N]
-//! `--kv-budget-mib` caps the KV cache of each decode wave
+//! `--kv-budget-mib` caps the KV cache of a request's decode rows
 //! (`ReadOptions::kv_budget`; default 5 GiB = 5120 MiB).
 //! stderr carries the load time and one line per request (counts and seconds);
 //! never recognised text or image data. No files are read except the model
 //! and none are written.
 
 use ovis_engine::serve::{self, Exit, Hello, ItemResult, Request, USAGE};
-use ovis_engine::{Engine, ReadOptions, default_model_dir};
+use ovis_engine::{Engine, ReadOptions, Timings, default_model_dir};
 use std::io::Write;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -18,6 +18,27 @@ use std::time::Instant;
 fn log(line: &str) {
     // Not eprintln!: a closed stderr must not panic the server.
     let _ = writeln!(std::io::stderr(), "ovis-serve: {line}");
+}
+
+/// The per-phase line logged before each request's own line: counts and
+/// seconds only (GPU phases are command-buffer GPU time, `total` is wall).
+fn timings_line(tm: &Timings) -> String {
+    format!(
+        "timings: {} pages, {} rows, {} steps, {} tokens; prep {:.3} (wait {:.3}), vision {:.3}, embed {:.3}, prefill {:.3}, decode {:.3} gpu / {:.3} wall, detok {:.3}, total {:.3} s",
+        tm.pages,
+        tm.rows,
+        tm.decode_steps,
+        tm.out_tokens,
+        tm.cpu_prep,
+        tm.prep_wait,
+        tm.vision,
+        tm.embed,
+        tm.prefill,
+        tm.decode_gpu,
+        tm.decode_wall,
+        tm.detok,
+        tm.total
+    )
 }
 
 /// Write one frame to stdout, ignoring a closed pipe (the parent is gone).
@@ -64,8 +85,10 @@ fn main() -> ExitCode {
     let handler = |req: Request| -> Vec<ItemResult> {
         let pages: Vec<&[u8]> = req.items.iter().map(|i| i.data.as_slice()).collect();
         let defaults = ReadOptions::default();
-        let opts = ReadOptions { max_pixels: req.options.max_pixels.unwrap_or(defaults.max_pixels), decode_rows: pages.len().min(16), kv_budget, ..defaults };
-        serve::map_page_results(engine.read_pages_timed(&pages, &opts).0)
+        let opts = ReadOptions { max_pixels: req.options.max_pixels.unwrap_or(defaults.max_pixels), kv_budget, ..defaults };
+        let (results, tm) = engine.read_pages_timed(&pages, &opts);
+        log(&timings_line(&tm));
+        serve::map_page_results(results)
     };
     let exit = serve::serve(std::io::stdin().lock(), std::io::stdout().lock(), &hello, log, handler);
     ExitCode::from(exit.code())

@@ -7,7 +7,7 @@
 //! never recognised text or image data. No files are read except the model
 //! and none are written.
 
-use paddle_engine::api::{Crop, CropImage, ReadOptions};
+use paddle_engine::api::{Crop, CropImage, ReadOptions, ReadStats};
 use paddle_engine::serve::{self, Exit, Hello, ItemResult, Request, USAGE};
 use paddle_engine::{Engine, default_model_dir};
 use std::io::Write;
@@ -17,6 +17,26 @@ use std::time::Instant;
 fn log(line: &str) {
     // Not eprintln!: a closed stderr must not panic the server.
     let _ = writeln!(std::io::stderr(), "paddle-serve: {line}");
+}
+
+/// The per-phase line logged before each request's own line: counts and
+/// seconds only (GPU phases are command-buffer GPU time, `wall` is wall).
+fn timings_line(s: &ReadStats) -> String {
+    format!(
+        "timings: {} crops, {} batches, {} patches, {} steps, {} tokens, {} regrows; preprocess {:.3}, vision {:.3} (wait {:.3}), prefill {:.3}, decode {:.3}, wall {:.3} s",
+        s.crops,
+        s.batches,
+        s.patches,
+        s.decode_steps,
+        s.new_tokens,
+        s.regrows,
+        s.preprocess,
+        s.vision_gpu,
+        s.vision_wait,
+        s.prefill_gpu,
+        s.decode_gpu,
+        s.wall
+    )
 }
 
 /// Write one frame to stdout, ignoring a closed pipe (the parent is gone).
@@ -64,7 +84,9 @@ fn main() -> ExitCode {
             ReadOptions { pixel_scale: req.options.pixel_scale, min_pixels: req.options.min_pixels, ..ReadOptions::default() };
         let crops: Vec<Crop> =
             req.items.into_iter().map(|i| Crop { image: CropImage::Encoded(i.data), max_tokens: None }).collect();
-        serve::map_read_results(engine.read_crops(&crops, &opts))
+        let (results, stats) = engine.read_crops_with_stats(&crops, &opts);
+        log(&timings_line(&stats));
+        serve::map_read_results(results)
     };
     let exit = serve::serve(std::io::stdin().lock(), std::io::stdout().lock(), &hello, log, handler);
     ExitCode::from(exit.code())

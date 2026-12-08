@@ -715,7 +715,11 @@ this protocol is the whole contract. Version 1.
   failed (or stdout can no longer be written, the parent being gone). 2:
   command line, `framing` or `too-large`. 3: the engine panicked (after the
   `exiting` reply). Malformed input never panics.
-- **stderr.** `paddle-serve: model loaded in 0.12 s`, one line per request
+- **stderr.** `paddle-serve: model loaded in 0.12 s`; per request, a line of
+  phase timings (`paddle-serve: timings: 48 crops, 1 batches, 31584 patches,
+  190 steps, 1270 tokens, 0 regrows; preprocess 0.016, vision 2.970 (wait
+  2.985), prefill 0.468, decode 0.716, wall 4.240 s`: counts and seconds of
+  `ReadStats`) and then the request's line
   (`paddle-serve: request 17: 48 items, 47 ok, 1 failed, 9.81 s`, with
   `, engine panicked, exiting` appended after a panic) and one per error
   (`paddle-serve: error framing`). A panic hook prints only

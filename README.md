@@ -727,7 +727,7 @@ Limits that are known and not yet checked on real scans:
   waits for the other. The memory a page takes to reshape (width x height x 8
   bytes) is held in the 256 MiB crop budget while it is reshaped, so the pages
   reshaped at once are bounded by bytes (and by 4 threads), and the reshaped
-  pages count against the same budget, the 8-page batch and the batch
+  pages count against the same budget, the 64-page batch and the batch
   deadline like any other crop. A page that cannot be decoded or reshaped is
   read as scanned. Once a run is stopped no further page is started: the
   pages not yet reshaped are handed to the engine's lane as scanned and fail
@@ -738,7 +738,7 @@ Limits that are known and not yet checked on real scans:
 How they run: each engine is one child process per reader, started with the
 first batch of a run (or of the daemon's first document) and kept until
 `scand` ends, so the model is loaded once. It gets a document's items in
-batches (48 crops or 8 pages a request, fewer if the server's own limits are
+batches (48 crops or 64 pages a request, fewer if the server's own limits are
 lower), on one extra thread, one batch at a time, while the other readers keep
 the `--workers` pool. A batch of block crops is sent as soon as it is full,
 while later pages are still being cut; the crops cut and not yet read are held

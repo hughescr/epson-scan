@@ -307,14 +307,16 @@ impl EngineKind {
     }
 
     /// The most items in one batch: 48 crops for `PaddleOCR-VL` (about what
-    /// its 8 GiB memory budget holds at once), 8 pages for `OvisOCR2` (its
-    /// decode memory grows with every page in flight: about 4 GB for 16
-    /// pages of 2048 x 2048).
+    /// its 8 GiB memory budget holds at once), 64 pages for `OvisOCR2` (it
+    /// decodes at most 16 pages at a time whatever the batch, about 4 GB of
+    /// decode memory for 16 pages of 2048 x 2048, and gives a finished
+    /// page's row to the next page of the batch, so a larger batch keeps its
+    /// rows full for longer).
     #[must_use]
     pub fn batch_limit(self) -> usize {
         match self {
             Self::Paddle => 48,
-            Self::Ovis => 8,
+            Self::Ovis => 64,
         }
     }
 
