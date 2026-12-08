@@ -139,6 +139,7 @@ fn settings(out_dir: &Path) -> Settings<'_> {
         readers: &[],
         tiebreaks: &[],
         tiebreak_context: crate::tiebreak::Context::default(),
+        tiebreak_omissions: false,
         orientation: crate::orient::Setting::Auto,
         strict: false,
         show_text: false,

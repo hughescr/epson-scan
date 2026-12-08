@@ -1,8 +1,9 @@
 //! Reading the tiebreaker's answer.
 //!
-//! The answer must be one JSON object that maps each dispute number, as a
-//! string, to the letter of a candidate (`"A"` is the first candidate) or to
-//! `"?"` for "cannot tell". The parse is strict:
+//! The answer must be one JSON object that maps each dispute's key (five
+//! lower-case letters, [`request::Keys`](super::request::Keys)) to the letter
+//! of a candidate (`"A"` is the first candidate) or to `"?"` for "cannot
+//! tell". The parse is strict:
 //!
 //! - One surrounding code fence (a first line of three backticks with an
 //!   optional language word, a last line of three backticks and nothing
@@ -11,8 +12,9 @@
 //! - The object's keys and values must all be strings with no escape sequence,
 //!   and no key may repeat.
 //! - Prose, a truncated object, an array, a number or any other shape makes
-//!   the whole reply invalid, and so does a key that is not a number of one of
-//!   the disputes in the request.
+//!   the whole reply invalid, and so does a key that is not exactly the key
+//!   of one of the disputes in the request (an answer keyed by image
+//!   numbers or positions is invalid: no mapping is ever guessed).
 //! - A dispute with no entry, or whose letter is not one of its candidates'
 //!   letters (a lower-case letter, a letter past its last candidate, more than
 //!   one character), is invalid on its own; the other disputes of the reply
@@ -33,9 +35,9 @@
 
 /// A dispute that was asked, with how many candidates it has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Asked {
-    /// The dispute's number in the request.
-    pub number: usize,
+pub struct Asked<'a> {
+    /// The dispute's key in the request.
+    pub key: &'a str,
     /// The number of its candidates (at most 26).
     pub candidates: usize,
 }
@@ -79,7 +81,7 @@ fn verdicts<'a>(
     else {
         return vec![Verdict::Invalid; asked.len()];
     };
-    let known = |key: &str| asked.iter().any(|a| a.number.to_string() == key);
+    let known = |key: &str| asked.iter().any(|a| a.key == key);
     let repeated = pairs
         .iter()
         .enumerate()
@@ -90,17 +92,16 @@ fn verdicts<'a>(
     asked
         .iter()
         .map(|a| {
-            let key = a.number.to_string();
-            pairs
-                .iter()
-                .find(|(k, _)| *k == key)
-                .map_or(Verdict::Invalid, |(_, (pick, stands))| {
+            pairs.iter().find(|(k, _)| *k == a.key).map_or(
+                Verdict::Invalid,
+                |(_, (pick, stands))| {
                     if *stands {
                         letter(pick, a.candidates)
                     } else {
                         Verdict::Invalid
                     }
-                })
+                },
+            )
         })
         .collect()
 }
@@ -119,22 +120,28 @@ fn letter(value: &str, candidates: usize) -> Verdict {
     }
 }
 
+/// JSON's whitespace: space, tab, line feed and carriage return. Other
+/// Unicode whitespace (a no-break space) around the reply makes it invalid.
+fn json_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r')
+}
+
 /// The reply without one surrounding code fence, or `None` for a fence that
-/// is not closed or not on its own lines.
+/// is not closed or not on its own lines. Only JSON whitespace is trimmed.
 pub(crate) fn unfence(reply: &str) -> Option<&str> {
-    let text = reply.trim();
+    let text = reply.trim_matches(json_space);
     let Some(rest) = text.strip_prefix("```") else {
         return Some(text);
     };
     let (language, body) = rest.split_once('\n')?;
     let plain = language
-        .trim()
+        .trim_matches(json_space)
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
     // The closing fence is the whole of the last line: a fence glued to the
     // end of the object (`{...}```) is not one.
-    let (inner, last) = body.trim_end().rsplit_once('\n')?;
-    (plain && last.trim() == "```").then_some(inner.trim())
+    let (inner, last) = body.trim_end_matches(json_space).rsplit_once('\n')?;
+    (plain && last.trim_matches(json_space) == "```").then_some(inner.trim_matches(json_space))
 }
 
 /// The key and value of each entry of a JSON object whose keys are strings

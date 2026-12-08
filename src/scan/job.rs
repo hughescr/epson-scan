@@ -138,6 +138,7 @@ pub enum BlankCheck {
 }
 
 /// Everything [`finish`] needs besides the scan.
+#[allow(clippy::struct_excessive_bools)]
 pub struct Settings<'a> {
     pub out_dir: &'a Path,
     /// The validated `--name`, if given.
@@ -153,6 +154,8 @@ pub struct Settings<'a> {
     pub readers: &'a [Box<dyn Reader>],
     pub tiebreaks: &'a [Box<dyn Reader>],
     pub tiebreak_context: Context,
+    /// Ask the tiebreaker about lone omissions (`--tiebreak-omissions`).
+    pub tiebreak_omissions: bool,
     /// What to do about each page's orientation (`--orientation`).
     pub orientation: orient::Setting,
     pub strict: bool,
@@ -575,6 +578,7 @@ impl Job<'_, '_> {
                 readers: settings.readers,
                 tiebreaks: settings.tiebreaks,
                 tiebreak_context: settings.tiebreak_context,
+                tiebreak_omissions: settings.tiebreak_omissions,
                 workers: settings.workers,
                 dpi: settings.dpi,
                 keep_readings: false,

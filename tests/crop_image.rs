@@ -820,6 +820,60 @@ fn a_turned_page_is_cut_and_masked_in_its_shown_pixels() {
     assert!(darkest < 40, "darkest {darkest}");
 }
 
+// ---- faded crops (the dispute tiebreaker) ----------------------------------------
+
+#[test]
+fn overlapping_faded_rectangles_fade_once_to_the_same_grey() {
+    if !decoder_available() {
+        return;
+    }
+    // A black page; two faded rectangles that overlap, one with no area and
+    // one far outside. Every faded pixel is the same grey (80 % of the way
+    // to white: 204), overlap or not; the rest stays black.
+    let mut pixels = vec![0; 16 * 16 * 4];
+    for alpha in pixels.iter_mut().skip(3).step_by(4) {
+        *alpha = 255;
+    }
+    let png = RgbaImage::new(16, 16, pixels)
+        .unwrap()
+        .into_png_scaled(16, 16)
+        .unwrap();
+    let image = DecodedImage::decode(&png).unwrap();
+    let whole = rect(0, 0, 16, 16);
+    let dims = [
+        rect(2, 2, 8, 8),
+        rect(4, 4, 8, 8),
+        rect(2, 2, 0, 3),
+        rect(u32::MAX, 0, u32::MAX, 3),
+    ];
+    let faded = image.crop_png_marked_dimmed(whole, 1, None, &dims).unwrap();
+    let grey = DecodedImage::decode(&faded)
+        .unwrap()
+        .crop_gray(whole)
+        .unwrap();
+    let at = |x: usize, y: usize| grey.pixels()[y * 16 + x];
+    assert_eq!(at(0, 0), 0, "outside every rectangle");
+    assert_eq!(at(15, 15), 0, "outside every rectangle");
+    for (x, y) in [(3, 3), (6, 6), (11, 11), (9, 3), (3, 9)] {
+        assert!((203..=205).contains(&at(x, y)), "({x}, {y}): {}", at(x, y));
+    }
+    // The same pixels as one rectangle per faded part.
+    let once = image
+        .crop_png_marked_dimmed(whole, 1, None, &[rect(2, 2, 8, 8), rect(4, 10, 8, 2)])
+        .unwrap();
+    let once = DecodedImage::decode(&once)
+        .unwrap()
+        .crop_gray(whole)
+        .unwrap();
+    for (x, y) in [(3, 3), (6, 6), (11, 11)] {
+        assert_eq!(
+            once.pixels()[y * 16 + x] > 200,
+            at(x, y) > 200,
+            "({x}, {y})"
+        );
+    }
+}
+
 // ---- enlarged grayscale crops (the dispute tiebreaker) --------------------------
 
 #[test]
@@ -1017,6 +1071,97 @@ fn a_mark_outside_the_crop_is_an_error_and_no_mark_means_no_band() {
     }
     let none = read_png(&image.crop_png_marked(area, 2, None).unwrap());
     assert_eq!((none.width, none.height), (400, 200));
+}
+
+#[test]
+fn a_dimmed_crop_fades_only_its_rectangles_and_leaves_the_band_and_the_rest_alone() {
+    if !decoder_available() {
+        return;
+    }
+    let image = DecodedImage::decode(&fixture("upright.jpg")).unwrap();
+    let area = rect(30, 40, 200, 100);
+    let mark = Some(Mark { x: 70, width: 50 });
+    let factor = 2_u32;
+    // Inside the crop at crop columns 120..160, rows 20..50; and one that
+    // runs off the crop's right edge (page columns 220..260: clipped to
+    // crop columns 190..200), rows 0..10.
+    let dims = [rect(150, 60, 40, 30), rect(220, 40, 40, 10)];
+    let plain = read_png(&image.crop_png_marked(area, factor, mark).unwrap());
+    let faded = read_png(
+        &image
+            .crop_png_marked_dimmed(area, factor, mark, &dims)
+            .unwrap(),
+    );
+    assert_eq!((faded.width, faded.height), (plain.width, plain.height));
+    let inside = |x: usize, y: usize| {
+        ((240..320).contains(&x) && (40..100).contains(&y))
+            || ((380..400).contains(&x) && (0..20).contains(&y))
+    };
+    let mut changed = 0;
+    for y in 0..plain.height {
+        for x in 0..plain.width {
+            let (was, now) = (plain.level(x, y), faded.level(x, y));
+            if inside(x, y) {
+                // White at 0.8 over the scan: 0.2 of the ink is left.
+                let expected = 0.2 * f64::from(was) + 0.8 * 255.0;
+                assert!(
+                    (f64::from(now) - expected).abs() <= 2.0,
+                    "({x}, {y}): {was} -> {now}, expected {expected}"
+                );
+                changed += usize::from(now != was);
+            } else {
+                assert_eq!(now, was, "({x}, {y}) outside the faded parts");
+            }
+        }
+    }
+    assert!(changed > 0, "the fixture has ink to fade there");
+    // Nothing to fade: the marked crop, byte for byte.
+    assert_eq!(
+        image.crop_png_marked_dimmed(area, factor, mark, &[]),
+        image.crop_png_marked(area, factor, mark)
+    );
+    // A rectangle wholly outside the crop fades nothing.
+    assert_eq!(
+        image.crop_png_marked_dimmed(area, factor, mark, &[rect(0, 0, 20, 20)]),
+        image.crop_png_marked(area, factor, mark)
+    );
+}
+
+#[test]
+fn the_cutter_fades_each_job_s_own_rectangles() {
+    if !decoder_available() {
+        return;
+    }
+    let jobs = [
+        ScaledRect {
+            rect: rect(0, 0, 100, 50),
+            scale: 2,
+            mark: Some(Mark { x: 10, width: 30 }),
+        },
+        ScaledRect {
+            rect: rect(0, 0, 100, 50),
+            scale: 2,
+            mark: Some(Mark { x: 10, width: 30 }),
+        },
+    ];
+    let page = fixture("upright.jpg");
+    let dims: [&[PixelRect]; 2] = [&[rect(60, 0, 40, 50)], &[]];
+    let cuts = ImageIoCutter.cut_scaled_dimmed(&page, &jobs, &dims);
+    let plain = ImageIoCutter.cut_scaled(&page, &jobs);
+    assert_eq!(cuts[1], plain[1], "nothing to fade: the plain cut");
+    let (a, b) = (
+        read_png(cuts[0].as_ref().unwrap()),
+        read_png(plain[0].as_ref().unwrap()),
+    );
+    for y in 0..100 {
+        for x in 0..120 {
+            assert_eq!(a.level(x, y), b.level(x, y), "({x}, {y})");
+        }
+        for x in 120..200 {
+            assert!(a.level(x, y) >= b.level(x, y), "({x}, {y})");
+            assert!(a.level(x, y) >= 200, "({x}, {y}) faded");
+        }
+    }
 }
 
 #[test]

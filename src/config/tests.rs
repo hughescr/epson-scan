@@ -124,6 +124,10 @@ fn with_no_file_and_no_flags_the_defaults_are_the_scan_defaults_below_home() {
     assert!(!c.notify);
     assert!(c.readers.is_empty() && c.tiebreaks.is_empty());
     assert_eq!(c.tiebreak_context, Context::Document);
+    assert!(
+        !c.tiebreak_omissions,
+        "lone omissions are not asked by default"
+    );
     assert_eq!(c.workers, 8);
     assert_eq!(c.reader_timeout, Duration::from_secs(120));
     assert!(!c.allow_remote_readers && !c.keep_spool && !c.strict);
@@ -433,6 +437,23 @@ fn flags_override_the_file_and_the_file_overrides_the_defaults() {
 }
 
 #[test]
+fn lone_omissions_are_asked_only_when_the_file_or_the_flag_turns_them_on() {
+    let dir = Scratch::new("cfg-omissions");
+    let home = home(&dir);
+    write_config(&home, r#"{"dpi": 300}"#);
+    let off = load(&flags(&[]), Some(&home)).unwrap();
+    assert!(!off.tiebreak_omissions);
+    assert!(!off.job_settings().unwrap().tiebreak_omissions);
+    let on = load(&flags(&["--tiebreak-omissions"]), Some(&home)).unwrap();
+    assert!(on.tiebreak_omissions);
+    assert!(on.job_settings().unwrap().tiebreak_omissions);
+    write_config(&home, r#"{"tiebreak_omissions": true}"#);
+    assert!(load(&flags(&[]), Some(&home)).unwrap().tiebreak_omissions);
+    write_config(&home, r#"{"tiebreak_omissions": "yes"}"#);
+    assert!(load(&flags(&[]), Some(&home)).is_err(), "not a boolean");
+}
+
+#[test]
 fn a_named_config_file_replaces_the_default_one() {
     let dir = Scratch::new("cfg-named");
     let home = home(&dir);
@@ -652,10 +673,12 @@ fn the_printed_configuration_is_json_in_the_files_own_format_and_loads_back_the_
         "ovis_max_pixels",
         "ovis_glyph_px",
         "ovis_compact",
+        "tiebreak_omissions",
     ] {
         assert!(object.contains_key(key), "{key} missing from {text}");
     }
-    assert_eq!(object.len(), 40, "{text}");
+    assert_eq!(object.len(), 41, "{text}");
+    assert_eq!(object["tiebreak_omissions"], serde_json::json!(false));
     assert_eq!(object["allow_damaged_vision"], serde_json::json!(false));
     assert_eq!(object["orientation"], serde_json::json!("auto"));
     assert_eq!(object["paddle_min_pixels"], serde_json::json!(112_896));

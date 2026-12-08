@@ -40,7 +40,9 @@
 //! close to the block's own can stay. A crop that no painted run touches is
 //! cut exactly as by [`Cutter::cut`]; so is a crop of a page whose sample
 //! format could not be kept (anything but 8-bit grey or RGB without alpha).
-//! The dispute tiebreaker's crops ([`Cutter::cut_scaled`]) are not masked.
+//! The dispute tiebreaker's crops ([`Cutter::cut_scaled`]) are not masked;
+//! a line that another line crowds has that line's boxes faded instead
+//! ([`Cutter::cut_scaled_dimmed`]).
 //!
 //! [`strips`] cuts a block's rectangle into full-width strips of a few text
 //! lines for the readers that ask for them ([`crate::reader::StripPolicy`]).
@@ -310,6 +312,30 @@ pub trait Cutter: Sync {
         }
         cuts
     }
+
+    /// Like [`cut_scaled`](Self::cut_scaled), with the rectangles
+    /// `dims[i]` (page pixels) of job `i` faded to light grey
+    /// ([`DecodedImage::crop_png_marked_dimmed`]): the tiebreaker's picture
+    /// of a line that another line crowds. The default cannot fade: a job
+    /// with something to fade fails (it is never cut unfaded), the others
+    /// are cut by `cut_scaled`.
+    fn cut_scaled_dimmed(
+        &self,
+        image: &[u8],
+        jobs: &[ScaledRect],
+        dims: &[&[PixelRect]],
+    ) -> Vec<Result<Vec<u8>, String>> {
+        let mut cuts = self.cut_scaled(image, jobs);
+        cuts.resize_with(jobs.len(), || {
+            Err("the cutter returned too few crops".to_owned())
+        });
+        for (k, cut) in cuts.iter_mut().enumerate() {
+            if dims.get(k).is_some_and(|d| !d.is_empty()) {
+                *cut = Err("this cutter cannot fade".to_owned());
+            }
+        }
+        cuts
+    }
 }
 
 /// Whether `outer` holds `inner`.
@@ -498,6 +524,31 @@ impl Cutter for ImageIoCutter {
                 .map(|j| {
                     decoded
                         .crop_png_marked(j.rect, j.scale, j.mark)
+                        .map_err(|e| e.to_string())
+                })
+                .collect(),
+            Err(e) => jobs.iter().map(|_| Err(e.to_string())).collect(),
+        })
+    }
+
+    fn cut_scaled_dimmed(
+        &self,
+        image: &[u8],
+        jobs: &[ScaledRect],
+        dims: &[&[PixelRect]],
+    ) -> Vec<Result<Vec<u8>, String>> {
+        objc2::rc::autoreleasepool(|_| match DecodedImage::decode(image) {
+            Ok(decoded) => jobs
+                .iter()
+                .enumerate()
+                .map(|(k, j)| {
+                    decoded
+                        .crop_png_marked_dimmed(
+                            j.rect,
+                            j.scale,
+                            j.mark,
+                            dims.get(k).copied().unwrap_or_default(),
+                        )
                         .map_err(|e| e.to_string())
                 })
                 .collect(),

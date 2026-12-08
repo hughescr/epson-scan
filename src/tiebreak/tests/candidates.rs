@@ -3,7 +3,9 @@
 
 use super::fixture::{page, prepared, text_line};
 use crate::pipeline::Alternative;
-use crate::tiebreak::candidates::{candidates, has_digit, is_digit_dispute};
+use crate::tiebreak::candidates::{
+    candidates, differ_only_in_fill_loosely, has_digit, is_digit_dispute,
+};
 
 fn alt(text: Option<&str>, readers: &[&str]) -> Alternative {
     Alternative {
@@ -133,6 +135,133 @@ fn one_reader_that_skips_a_word_does_not_make_it_a_candidate() {
         candidates(&gamma.vision, &gamma.alternatives),
         [some("gamma")]
     );
+}
+
+// ---- fill only, loosely ------------------------------------------------------
+
+fn loosely(vision: &str, readings: &[Option<&str>]) -> bool {
+    let alternatives: Vec<Alternative> = readings
+        .iter()
+        .enumerate()
+        .map(|(k, t)| alt(*t, &[["r1", "r2", "r3"][k % 3]]))
+        .collect();
+    differ_only_in_fill_loosely(vision, &alternatives)
+}
+
+#[test]
+fn a_dispute_whose_readings_differ_only_in_fill_runs_is_fill_only() {
+    // Another length or another family of leader.
+    assert!(loosely("Contents......", &[Some("Contents........")]));
+    assert!(loosely("______", &[Some("------"), Some("=====")]));
+    assert!(loosely(
+        "Page......12",
+        &[Some("Page___12"), Some("Page.........12")]
+    ));
+    // A reader that leaves the leader out, or reads it as a word of its own
+    // (one word each side of a split is one piece: the same pieces).
+    assert!(loosely("Contents......", &[Some("Contents")]));
+    assert!(loosely("Contents", &[Some("Contents.......")]));
+    assert!(loosely("Name:........", &[Some("Name: ........")]));
+    // Mixed families and spaced runs.
+    assert!(loosely("Total----===", &[Some("Total.  .  .  .")]));
+    // A Vision word that is all fill against a reader that saw nothing.
+    assert!(loosely("..........", &[None]));
+    assert!(loosely("..........", &[None, Some("______")]));
+}
+
+#[test]
+fn a_dispute_with_any_other_difference_is_not_fill_only() {
+    // The text beside the run differs.
+    assert!(!loosely("Total.....100", &[Some("Total.....1000")]));
+    assert!(!loosely("Total.....100", &[Some("Tota1.....100")]));
+    // A run is a boundary: pieces either side of it are not one word.
+    assert!(!loosely("Total.....100", &[Some("Total100")]));
+    // A short run (one or two characters) is text, not fill.
+    assert!(!loosely("e.g.", &[Some("e.g")]));
+    assert!(!loosely("1.5", &[Some("1,5")]));
+    assert!(!loosely("co-op", &[Some("coop")]));
+    assert!(!loosely(
+        "Contents......",
+        &[Some("Contents.."), Some("Contents....")]
+    ));
+    // One reading of several differs.
+    assert!(!loosely(
+        "Contents......",
+        &[Some("Contents...."), Some("Contacts....")]
+    ));
+    // Nothing against a word that is not all fill.
+    assert!(!loosely("Contents......", &[None]));
+    // No fill anywhere: an ordinary dispute.
+    assert!(!loosely("beta", &[Some("bexa")]));
+    assert!(!loosely("beta", &[Some("beta")]));
+    // Nothing to compare.
+    assert!(!loosely("......", &[]));
+}
+
+#[test]
+fn a_masked_number_is_never_fill_only() {
+    for (vision, other) in [
+        ("***-**-5336", "***-***-5336"),
+        ("****......", "***......"),
+        ("••••1234", "•••1234"),
+        ("####.....", "###....."),
+        ("XX-....", "XXX-...."),
+        ("xx.....", "xxx....."),
+        ("Account.....", "Account.....**"),
+    ] {
+        assert!(!loosely(vision, &[Some(other)]), "{vision} {other}");
+        assert!(!loosely(other, &[Some(vision)]), "{other} {vision}");
+    }
+}
+
+#[test]
+fn a_short_dash_run_between_letters_or_digits_is_text_not_fill() {
+    // A run of dashes of weight under 5 between alphanumerics is a
+    // separator (a range, a code), as in the correction's strict rule.
+    for (vision, other) in [
+        ("10---20", "10----20"),
+        ("10----20", "10---20"),
+        ("A---B", "A----B"),
+        ("10\u{2014}\u{2014}20", "10\u{2014}\u{2014}\u{2014}20"),
+    ] {
+        assert!(!loosely(vision, &[Some(other)]), "{vision} {other}");
+        assert!(!loosely(other, &[Some(vision)]), "{other} {vision}");
+    }
+    // A long dash run, or a short one at the edge of a word, is fill.
+    assert!(loosely("10----------20", &[Some("10-----------20")]));
+    assert!(loosely("Total---", &[Some("Total----")]));
+}
+
+#[test]
+fn removing_fill_that_changes_the_word_boundaries_is_not_fill_only() {
+    // "US...CA" is two pieces glued by a run; "US CA" is two words: not
+    // the same text with the fill taken out.
+    assert!(!loosely("US...CA", &[Some("US CA")]));
+    assert!(!loosely("US CA", &[Some("US...CA")]));
+    assert!(!loosely("US...CA", &[Some("USCA")]));
+    // A run between the same two pieces either way is fill.
+    assert!(loosely("US...CA", &[Some("US.....CA")]));
+}
+
+#[test]
+fn any_double_x_or_mask_glyph_is_never_fill_only() {
+    for (vision, other) in [
+        ("xXxX____1234", "xXxX______1234"),
+        ("Xx......", "Xx........"),
+        ("xX______", "xX____"),
+        ("Acct:xx......", "Acct:xx...."),
+        ("\u{2022}\u{2022}......", "\u{2022}\u{2022}...."),
+        ("\u{25cf}\u{25cf}......", "\u{25cf}\u{25cf}...."),
+        ("\u{2217}\u{2217}......", "\u{2217}\u{2217}...."),
+        ("\u{ff0a}......", "\u{ff0a}...."),
+        ("\u{ff03}......", "\u{ff03}...."),
+        ("Name......", "Name......#"),
+    ] {
+        assert!(!loosely(vision, &[Some(other)]), "{vision} {other}");
+        assert!(!loosely(other, &[Some(vision)]), "{other} {vision}");
+    }
+    // A single x is a letter like any other.
+    assert!(loosely("Box......", &[Some("Box........")]));
 }
 
 #[test]

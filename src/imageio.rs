@@ -103,6 +103,12 @@ pub const MARK_GAP: u32 = 6;
 /// The height of the black bar, in output pixels.
 pub const MARK_BAR: u32 = 8;
 
+/// The opacity of the white that
+/// [`DecodedImage::crop_png_marked_dimmed`] lays over a faded part of a
+/// crop: black ink there becomes grey level 0.8 (204 of 255), paper stays
+/// paper.
+pub const DIM_ALPHA: f64 = 0.8;
+
 /// A horizontal extent of the page, in whole page pixels, that
 /// [`DecodedImage::crop_png_marked`] marks with a black bar under the crop:
 /// the target word of a dispute.
@@ -691,6 +697,29 @@ impl DecodedImage {
         factor: u32,
         mark: Option<Mark>,
     ) -> Result<Vec<u8>, ImageError> {
+        self.crop_png_marked_dimmed(rect, factor, mark, &[])
+    }
+
+    /// [`crop_png_marked`](Self::crop_png_marked) with parts of the picture
+    /// faded: the union of the rectangles of `dim` (page pixels; the parts
+    /// inside `rect`, overlapping or not) is covered once with white at
+    /// [`DIM_ALPHA`] after the crop is drawn, so ink there turns light grey,
+    /// all of it alike, and paper stays paper. The dispute tiebreaker fades
+    /// the other lines that crowd a line's picture
+    /// ([`crate::tiebreak::geometry`]). Fading is presentation, not
+    /// redaction: the faded ink is still in the picture. Nothing outside the
+    /// rectangles changes; with no rectangle this is `crop_png_marked`,
+    /// pixel for pixel.
+    ///
+    /// # Errors
+    /// As [`crop_png_marked`](Self::crop_png_marked).
+    pub fn crop_png_marked_dimmed(
+        &self,
+        rect: PixelRect,
+        factor: u32,
+        mark: Option<Mark>,
+        dim: &[PixelRect],
+    ) -> Result<Vec<u8>, ImageError> {
         let band = if mark.is_some() { MARK_BAND } else { 0 };
         let side = |len: u32, extra: u32| {
             len.checked_mul(factor)
@@ -767,6 +796,14 @@ impl DecodedImage {
             CGContext::set_should_antialias(Some(&context), true);
         }
         CGContext::draw_image(Some(&context), target, Some(&source));
+        let faded = faded_rects(rect, factor, band, dim);
+        if !faded.is_empty() {
+            CGContext::set_should_antialias(Some(&context), false);
+            CGContext::set_gray_fill_color(Some(&context), 1.0, DIM_ALPHA);
+            for r in faded {
+                CGContext::fill_rect(Some(&context), r);
+            }
+        }
         let scaled = CGBitmapContextCreateImage(Some(&context)).ok_or(ImageError::Encode)?;
         encode_png(&scaled)
     }
@@ -1169,6 +1206,108 @@ fn shown(stored: &CGImage, orientation: Orientation) -> Result<CFRetained<CGImag
     image
 }
 
+/// The faded part of a crop of `rect` enlarged `factor` times over a band of
+/// `band` rows: the union of the parts of `dim` (page pixels) inside `rect`,
+/// as rectangles that do not overlap ([`disjoint_union`]), in `CoreGraphics`
+/// units (rows counted from the bottom). Every faded pixel is covered once,
+/// so all fade alike.
+fn faded_rects(rect: PixelRect, factor: u32, band: u32, dim: &[PixelRect]) -> Vec<CGRect> {
+    let right = u64::from(rect.x) + u64::from(rect.width);
+    let bottom = u64::from(rect.y) + u64::from(rect.height);
+    // The parts of the rectangles inside the crop, in crop pixels.
+    let inside: Vec<[u64; 4]> = dim
+        .iter()
+        .filter_map(|d| {
+            let x0 = u64::from(d.x.max(rect.x));
+            let y0 = u64::from(d.y.max(rect.y));
+            let x1 = (u64::from(d.x) + u64::from(d.width)).min(right);
+            let y1 = (u64::from(d.y) + u64::from(d.height)).min(bottom);
+            (x0 < x1 && y0 < y1).then(|| {
+                let (x, y) = (u64::from(rect.x), u64::from(rect.y));
+                [x0 - x, y0 - y, x1 - x, y1 - y]
+            })
+        })
+        .collect();
+    disjoint_union(&inside)
+        .into_iter()
+        .map(|[left, top, x1, y1]| {
+            // Whole crop pixels times the factor: exact in f64.
+            #[allow(clippy::cast_precision_loss)]
+            let at = |v: u64| (v * u64::from(factor)) as f64;
+            let (w, h) = (x1 - left, y1 - top);
+            // CoreGraphics counts rows from the bottom, band below.
+            let from_bottom = u64::from(rect.height) - top - h;
+            CGRect::new(
+                CGPoint::new(at(left), at(from_bottom) + f64::from(band)),
+                CGSize::new(at(w), at(h)),
+            )
+        })
+        .collect()
+}
+
+/// The union of `rects` (`[left, top, right, bottom]`, each non-empty) as
+/// rectangles that do not overlap: the edges of the rectangles cut the
+/// plane into a grid, the cells that any rectangle covers are found with one
+/// two-dimensional prefix sum, and each row of the grid gives one rectangle
+/// per run of covered cells. Linear in the grid's cells (the grid has at
+/// most twice as many columns and rows as there are rectangles) and in the
+/// rectangles.
+pub(crate) fn disjoint_union(rects: &[[u64; 4]]) -> Vec<[u64; 4]> {
+    let mut xs: Vec<u64> = rects.iter().flat_map(|r| [r[0], r[2]]).collect();
+    let mut ys: Vec<u64> = rects.iter().flat_map(|r| [r[1], r[3]]).collect();
+    for edges in [&mut xs, &mut ys] {
+        edges.sort_unstable();
+        edges.dedup();
+    }
+    if xs.len() < 2 || ys.len() < 2 {
+        return Vec::new();
+    }
+    let (columns, rows) = (xs.len(), ys.len());
+    // Coverage changes at the grid's corners, summed into cells below.
+    let mut cover = vec![0_i64; columns * rows];
+    let at = |edges: &[u64], v: u64| edges.binary_search(&v).unwrap_or(0);
+    for r in rects {
+        let (x0, x1) = (at(&xs, r[0]), at(&xs, r[2]));
+        let (y0, y1) = (at(&ys, r[1]), at(&ys, r[3]));
+        cover[y0 * columns + x0] += 1;
+        cover[y0 * columns + x1] -= 1;
+        cover[y1 * columns + x0] -= 1;
+        cover[y1 * columns + x1] += 1;
+    }
+    for y in 0..rows {
+        for x in 0..columns {
+            let left = if x > 0 { cover[y * columns + x - 1] } else { 0 };
+            let up = if y > 0 {
+                cover[(y - 1) * columns + x]
+            } else {
+                0
+            };
+            let corner = if x > 0 && y > 0 {
+                cover[(y - 1) * columns + x - 1]
+            } else {
+                0
+            };
+            cover[y * columns + x] += left + up - corner;
+        }
+    }
+    let mut out = Vec::new();
+    for y in 0..rows - 1 {
+        let mut x = 0;
+        while x < columns - 1 {
+            if cover[y * columns + x] <= 0 {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < columns - 1 && cover[y * columns + x] > 0 {
+                x += 1;
+            }
+            out.push([xs[start], ys[y], xs[x], ys[y + 1]]);
+        }
+    }
+    out
+}
+
 /// `image` encoded as a PNG file.
 fn encode_png(image: &CGImage) -> Result<Vec<u8>, ImageError> {
     encode(image, "public.png", None)
@@ -1197,4 +1336,42 @@ fn encode(image: &CGImage, uti: &'static str, quality: Option<f64>) -> Result<Ve
         return Err(ImageError::Encode);
     }
     Ok(data.to_vec())
+}
+
+#[cfg(test)]
+mod disjoint_union_tests {
+    use super::disjoint_union;
+
+    /// The cells `rects` cover, each once, in a `side` x `side` grid.
+    fn cover(rects: &[[u64; 4]], side: u64) -> Vec<u32> {
+        let mut cells = vec![0; usize::try_from(side * side).unwrap()];
+        for r in rects {
+            for y in r[1]..r[3] {
+                for x in r[0]..r[2] {
+                    cells[usize::try_from(y * side + x).unwrap()] += 1;
+                }
+            }
+        }
+        cells
+    }
+
+    #[test]
+    fn the_union_covers_every_cell_of_the_rectangles_exactly_once() {
+        let cases: [&[[u64; 4]]; 5] = [
+            &[],
+            &[[2, 2, 10, 10]],
+            &[[2, 2, 10, 10], [4, 4, 12, 12]],
+            &[[0, 0, 5, 5], [0, 0, 5, 5], [5, 0, 9, 5], [1, 1, 3, 12]],
+            &[[3, 3, 3, 9], [1, 1, 15, 2], [7, 0, 8, 16], [2, 6, 14, 7]],
+        ];
+        for rects in cases {
+            let union = disjoint_union(rects);
+            let want: Vec<u32> = cover(rects, 16).iter().map(|&n| n.min(1)).collect();
+            assert_eq!(cover(&union, 16), want, "{rects:?}");
+            assert!(
+                union.iter().all(|r| r[0] < r[2] && r[1] < r[3]),
+                "{union:?}"
+            );
+        }
+    }
 }

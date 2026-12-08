@@ -4,22 +4,51 @@ use crate::tiebreak::answer::{Asked, Verdict, parse, parse_counted};
 
 use Verdict::{CannotTell, Invalid, Pick};
 
-/// Disputes 3, 7 and 9 with 3, 2 and 4 candidates.
-fn asked() -> Vec<Asked> {
+/// Disputes keyed "3", "7" and "9" with 3, 2 and 4 candidates (the parse
+/// takes any key text; real keys are five letters).
+fn asked() -> Vec<Asked<'static>> {
     vec![
         Asked {
-            number: 3,
+            key: "3",
             candidates: 3,
         },
         Asked {
-            number: 7,
+            key: "7",
             candidates: 2,
         },
         Asked {
-            number: 9,
+            key: "9",
             candidates: 4,
         },
     ]
+}
+
+#[test]
+fn a_reply_keyed_by_image_numbers_instead_of_the_keys_is_wholly_invalid() {
+    let keyed = [
+        Asked {
+            key: "kqzb",
+            candidates: 2,
+        },
+        Asked {
+            key: "tvhn",
+            candidates: 2,
+        },
+    ];
+    assert_eq!(
+        parse(r#"{"kqzb": "B", "tvhn": "?"}"#, &keyed),
+        [Pick(1), CannotTell]
+    );
+    // Renumbered 1, 2 (the images' order): never mapped back.
+    for bad in [
+        r#"{"1": "B", "2": "?"}"#,
+        r#"{"kqzb": "B", "2": "?"}"#,
+        r#"{"KQZB": "B", "tvhn": "?"}"#,
+        r#"{"kqz": "B", "tvhn": "?"}"#,
+        r#"{"kqzb ": "B", "tvhn": "?"}"#,
+    ] {
+        assert_eq!(parse(bad, &keyed), [Invalid, Invalid], "{bad:?}");
+    }
 }
 
 const GOOD: &str = r#"{"3": "B", "7": "?", "9": "A"}"#;
@@ -67,6 +96,28 @@ fn anything_else_around_the_object_makes_the_whole_reply_invalid() {
     ] {
         assert_eq!(parse(&bad, &asked()), all_invalid(), "{bad:?}");
     }
+}
+
+#[test]
+fn only_json_whitespace_may_pad_the_reply() {
+    // Space, tab, line feed and carriage return are JSON's whitespace; a
+    // no-break space or another Unicode space is not, around the object or
+    // around a fence.
+    for pad in ["\u{a0}", "\u{2003}", "\u{3000}", "\u{feff}", "\u{85}"] {
+        for bad in [
+            format!("{pad}{GOOD}"),
+            format!("{GOOD}{pad}"),
+            format!("{pad}{GOOD}{pad}"),
+            format!("{pad}```json\n{GOOD}\n```"),
+            format!("```json\n{GOOD}\n```{pad}"),
+        ] {
+            assert_eq!(parse(&bad, &asked()), all_invalid(), "{bad:?}");
+        }
+    }
+    assert_eq!(
+        parse(&format!(" \t\r\n{GOOD} \t\r\n"), &asked()),
+        [Pick(1), CannotTell, Pick(0)]
+    );
 }
 
 #[test]
@@ -177,13 +228,13 @@ fn a_letter_that_is_not_a_candidate_is_invalid_for_that_dispute_alone() {
 #[test]
 fn twenty_six_candidates_are_the_most_and_z_is_the_last() {
     let many = [Asked {
-        number: 1,
+        key: "1",
         candidates: 26,
     }];
     assert_eq!(parse(r#"{"1": "Z"}"#, &many), [Pick(25)]);
     assert_eq!(parse(r#"{"1": "A"}"#, &many), [Pick(0)]);
     let few = [Asked {
-        number: 1,
+        key: "1",
         candidates: 25,
     }];
     assert_eq!(parse(r#"{"1": "Z"}"#, &few), [Invalid]);

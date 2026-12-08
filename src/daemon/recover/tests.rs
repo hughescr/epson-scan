@@ -79,6 +79,7 @@ impl Env {
             readers: Vec::new(),
             tiebreaks: Vec::new(),
             tiebreak_context: Context::Document,
+            tiebreak_omissions: false,
             orientation: crate::orient::Setting::Auto,
             name_model: None,
             limits: roomy(),

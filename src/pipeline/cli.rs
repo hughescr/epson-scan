@@ -7,6 +7,7 @@
 //!               [--show-text] [--strict] [--orientation auto|off|0|90|180|270]
 //!               [--allow-damaged-vision]
 //!               [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]
+//!               [--tiebreak-omissions]
 //!               [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]
 //!               [--paddle-min-pixels N] [--paddle-strip-lines N]
 //!               [--ovis-glyph-px N] [--ovis-compact]
@@ -130,7 +131,7 @@ use crate::vision;
 const USAGE: &str = "usage: scand process --out FILE.pdf [--reader SPEC]... [--workers N] [--dpi N] [--expected FILE.json] [--dump-readings DIR]\n  \
 [--reader-timeout SECS] [--allow-remote-readers] [--show-text] [--strict]\n  \
 [--orientation auto|off|0|90|180|270] [--allow-damaged-vision]\n  \
-[--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]\n  \
+[--tiebreak SPEC]... [--tiebreak-context document|paragraph|none] [--tiebreak-omissions]\n  \
 [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]\n  \
 [--paddle-min-pixels N] [--paddle-strip-lines N] [--ovis-glyph-px N] [--ovis-compact]\n  \
 PAGE.jpg...\n  \
@@ -149,7 +150,8 @@ to 32; off by default); --ovis-compact crops each page to its ink and shrinks it
 blank bands (off by default); both wait for Vision before a page is sent.\n  \
 --tiebreak SPEC (no scope prefix) settles the words the readers disputed, in order\n  \
 of tier; its requests hold pictures of lines of the page and, by default, the\n  \
-document's text.\n  \
+document's text. --tiebreak-omissions also asks it about a word only one reader\n  \
+left out (off by default; a word with a digit is never removed that way).\n  \
 --orientation auto|off|0|90|180|270: auto (the default) turns each page upright\n  \
 when the direction of its text is clear; off leaves pages as scanned (a file's\n  \
 orientation tag is still applied); a number turns every page that much clockwise";
@@ -187,6 +189,9 @@ pub struct Args {
     pub tiebreaks: Vec<Box<dyn Reader>>,
     /// How much text a tiebreak request holds.
     pub tiebreak_context: Context,
+    /// Ask the tiebreaker about lone omissions (`--tiebreak-omissions`,
+    /// [`tiebreak::Options::ask_lone_omissions`]).
+    pub tiebreak_omissions: bool,
     /// What to do about each page's orientation (`--orientation`).
     pub orientation: orient::Setting,
     /// Read with a Vision model that failed its self-check (after the
@@ -464,6 +469,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
     let mut dump_readings = None;
     let mut tiebreak_specs: Vec<String> = Vec::new();
     let mut tiebreak_context = Context::default();
+    let mut tiebreak_omissions = false;
     let mut orientation = orient::Setting::default();
     let mut engines = EngineOptions::default();
 
@@ -508,6 +514,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
             "--allow-remote-readers" => allow_remote_readers = true,
             "--show-text" => show_text = true,
             "--strict" => strict = true,
+            "--tiebreak-omissions" => tiebreak_omissions = true,
             "--allow-damaged-vision" => allow_damaged_vision = true,
             "--workers" => {
                 workers = parse_workers(&next_value(&mut rest, "--workers")?.to_string_lossy())?;
@@ -558,6 +565,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
         strict,
         tiebreaks,
         tiebreak_context,
+        tiebreak_omissions,
         orientation,
         allow_damaged_vision,
     })
@@ -810,6 +818,7 @@ fn run_checked(
         readers: &args.readers,
         tiebreaks: &args.tiebreaks,
         tiebreak_context: args.tiebreak_context,
+        tiebreak_omissions: args.tiebreak_omissions,
         workers: args.workers,
         dpi: args.dpi,
         // Raw readings are held only to be written out.
@@ -948,13 +957,16 @@ pub(crate) struct PageSettings<'a> {
     pub readers: &'a [Box<dyn Reader>],
     pub tiebreaks: &'a [Box<dyn Reader>],
     pub tiebreak_context: Context,
+    /// [`tiebreak::Options::ask_lone_omissions`].
+    pub tiebreak_omissions: bool,
     pub workers: usize,
     pub dpi: f64,
     /// Hold the readers' raw text (only to write it out).
     pub keep_readings: bool,
     pub show_text: bool,
     /// The daemon's stop flag: once set, no new engine batch starts
-    /// ([`super::prepare_stoppable`]).
+    /// ([`super::prepare_stoppable`]) and no further tiebreak call is made
+    /// ([`tiebreak::run_stoppable`]).
     pub stop: Option<&'a std::sync::atomic::AtomicBool>,
     /// What to do about each page's orientation (`--orientation`).
     pub orientation: orient::Setting,
@@ -1015,15 +1027,17 @@ pub(crate) fn prepare_pages(
     // The disputes of the whole document go to the tiebreaker tiers, if any
     // were asked for. With none, nothing is sent anywhere.
     if !settings.tiebreaks.is_empty() {
-        let report = tiebreak::run(
+        let report = tiebreak::run_stoppable(
             &mut pages,
             images,
             settings.tiebreaks,
             &ImageIoCutter,
             &tiebreak::Options {
                 context: settings.tiebreak_context,
+                ask_lone_omissions: settings.tiebreak_omissions,
                 ..tiebreak::Options::default()
             },
+            settings.stop,
         );
         for request in &report.requests {
             let _ = writeln!(err, "tiebreak request: {request}");

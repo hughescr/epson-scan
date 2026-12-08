@@ -7,10 +7,95 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::{
-    Damaged, PROBES, ProbeResult, Report, Status, all_request_failures, ane_names, cache_hint,
-    lock_within,
+    CHECK_TIMEOUT, COMPILE_SECONDS, Damaged, MAX_ATTEMPTS, MAX_RESTARTS, PROBES, ProbeResult,
+    REPAIR_WAIT, Report, Status, all_request_failures, ane_names, cache_hint, lock_within,
+    repair_message,
 };
 use crate::testdir::Scratch;
+
+/// The measured rate of damaged compiles (DESIGN.md), and the upper end of
+/// its 95 % confidence interval (Clopper-Pearson, 35 of 84).
+const DAMAGED: f64 = 35.0 / 84.0;
+const DAMAGED_UPPER: f64 = 0.53;
+
+#[test]
+fn a_fresh_install_refuses_by_bad_luck_alone_less_than_once_in_ten_thousand() {
+    // A fresh install compiles once, then once after each removal, and
+    // refuses only when every compile is damaged.
+    let compiles = MAX_ATTEMPTS + 1;
+    let p = |rate: f64| rate.powi(i32::try_from(compiles).unwrap());
+    assert!(p(DAMAGED) < 1e-4, "{}", p(DAMAGED));
+    assert!(p(DAMAGED_UPPER) < 1e-4, "{}", p(DAMAGED_UPPER));
+    // And not by much more than needed: one removal fewer would not do at
+    // the upper rate.
+    assert!(DAMAGED_UPPER.powi(i32::try_from(compiles - 1).unwrap()) >= 1e-4);
+    // Restarts that remove nothing cannot use up the removals.
+    const { assert!(MAX_RESTARTS >= 2 * MAX_ATTEMPTS) };
+}
+
+#[test]
+fn the_repair_message_says_what_happens_and_how_long_it_may_take() {
+    let text = repair_message(
+        "3 of 6 self-check lines read wrong (a, b, c)",
+        "/Users/Shared/Library/Caches/scand/com.apple.e5rt.e5bundlecache",
+        0,
+    );
+    for part in [
+        "vision self-check: 3 of 6 self-check lines read wrong (a, b, c).",
+        "macOS compiled it wrongly about 2 times in 5 in the measurements",
+        // Said before the lock is tried: the removal may not happen.
+        "attempting to remove /Users/Shared/Library/Caches/scand/com.apple.e5rt.e5bundlecache \
+         and restart so that it is compiled again",
+        "(repair 1 of at most 14;",
+        "the removal waits for other processes of this program",
+        "A compile takes 30 to 120 s on a machine not busy with other work (an estimate)",
+        // 14 compiles left, each 120 s plus 30 s for the lock: 35 min. A
+        // hung compile is not repaired, so it adds nothing.
+        "up to about 35 min before giving up",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    for stale in ["removing /", "at random", "hung"] {
+        assert!(!text.contains(stale), "{stale}: {text}");
+    }
+    assert_eq!(COMPILE_SECONDS, (30, 120));
+    assert_eq!((CHECK_TIMEOUT.as_secs(), REPAIR_WAIT.as_secs()), (300, 30));
+    // The time left shrinks with each repair.
+    let last = repair_message("x", "y", MAX_ATTEMPTS - 1);
+    assert!(last.contains("(repair 14 of at most 14;"), "{last}");
+    assert!(last.contains("up to about 3 min"), "{last}");
+}
+
+#[test]
+fn a_hung_check_is_refused_without_removing_the_cache() {
+    // The check's thread may still be inside Vision: settling a hung check
+    // neither removes the cache nor restarts; it refuses, saying why.
+    let dir = Scratch::new("hung-cache");
+    let cache = dir.path("com.apple.e5rt.e5bundlecache");
+    fs::create_dir_all(cache.join("inner")).unwrap();
+    fs::write(cache.join("inner/model.bin"), b"x").unwrap();
+    let report = Arc::new(Report {
+        status: Status::Hung,
+        probes: Vec::new(),
+        elapsed: CHECK_TIMEOUT,
+        cache_dir: Some(cache.clone()),
+        repairs_before: 0,
+    });
+    let mut out = Vec::new();
+    let refused = super::settle(Arc::clone(&report), &mut out).expect_err("refused");
+    let said = String::from_utf8(out).unwrap();
+    assert!(!said.contains("attempting to remove"), "{said}");
+    assert!(cache.join("inner/model.bin").exists(), "the cache is kept");
+    let text = refused.to_string();
+    for part in [
+        "could not be checked",
+        "did not finish",
+        "the model cache was not removed: Vision may still be using it",
+        "removing that directory while no copy of this program runs",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+}
 
 fn result(i: usize, reading: Result<&str, &str>) -> ProbeResult {
     ProbeResult {

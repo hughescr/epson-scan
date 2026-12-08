@@ -68,6 +68,8 @@ pub struct JobSettings {
     pub readers: Vec<Box<dyn Reader>>,
     pub tiebreaks: Vec<Box<dyn Reader>>,
     pub tiebreak_context: Context,
+    /// Ask the tiebreaker about lone omissions (`tiebreak_omissions`).
+    pub tiebreak_omissions: bool,
     /// What to do about each page's orientation (`orientation`).
     pub orientation: orient::Setting,
     /// The model that writes document titles (`name_model`), if any.
@@ -93,6 +95,7 @@ impl JobSettings {
             readers: &self.readers,
             tiebreaks: &self.tiebreaks,
             tiebreak_context: self.tiebreak_context,
+            tiebreak_omissions: self.tiebreak_omissions,
             orientation: self.orientation,
             strict: self.strict,
             show_text: false,

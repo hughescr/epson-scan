@@ -23,7 +23,8 @@
 //! The verdict is behavioural: it never depends on the cache's undocumented
 //! file format (that is looked at only for a hint in [`cache_hint`]). Warm, it
 //! costs six small Vision calls, about 0.5 s; on the first run of a new
-//! executable it also includes Vision's own compile (30 to 120 s).
+//! executable it also includes Vision's own compile (30 to 120 s, an
+//! uncontended estimate).
 //!
 //! Only a [`Status::Sound`] model is used. A check that cannot run Vision
 //! (the Claude command sandbox, where every request fails) or cannot take
@@ -36,7 +37,10 @@
 //! check it removes this executable's own model cache directory (only that
 //! one, see [`super::cache::remove_model_cache`]) and executes itself again
 //! with the same arguments; the new process compiles a fresh model and checks
-//! it. A process cannot repair itself in place: removing the cache under a
+//! it. A check that hung ([`Status::Hung`]) is never repaired this way: its
+//! thread may still be in Vision, compiling or reading the cache, so the
+//! cache is not removed under it, and the model is refused as one that could
+//! not be checked. A process cannot repair itself in place: removing the cache under a
 //! running process makes its Vision return empty readings, and the model is
 //! not compiled again until a new process starts. Removals are counted across
 //! these restarts in [`ATTEMPT_VAR`] and stop after [`MAX_ATTEMPTS`];
@@ -104,17 +108,38 @@ pub const ATTEMPT_VAR: &str = "SCAND_VISION_REPAIR_ATTEMPT";
 pub const RESTART_VAR: &str = "SCAND_VISION_RESTARTS";
 
 /// Most cache removals (each followed by a fresh compile) before giving up.
-pub const MAX_ATTEMPTS: u32 = 3;
+///
+/// Chosen so that a refusal by bad luck alone is rarer than 1 in 10,000
+/// fresh installs, *assuming* that compiles are damaged independently of
+/// each other. A fresh install makes up to `MAX_ATTEMPTS + 1` compiles (the
+/// first one and one after each removal) and refuses only if every one is
+/// damaged; 35 of 84 measured compiles were damaged (DESIGN.md, "Vision
+/// model self-check"). At that rate 11 compiles would do (0.417^11 =
+/// 6.6e-5); at the upper end of its 95 % confidence interval, 0.53, 15 are
+/// needed (0.53^15 = 7e-5), hence 14 removals. Independence is an
+/// assumption, not a measured fact: runs of 3 and of 7 damaged compiles in
+/// a row were seen while the machine was under heavy load (cause unknown),
+/// and if damage clusters like that, refusals are more likely than the
+/// figure above.
+pub const MAX_ATTEMPTS: u32 = 14;
 
 /// Most restarts in a row (with or without a removal; the daemon's count
-/// starts again after each job it lets run).
-pub const MAX_RESTARTS: u32 = 6;
+/// starts again after each job it lets run): twice [`MAX_ATTEMPTS`], so
+/// that restarts which removed nothing (another process held or replaced
+/// the cache) cannot use up the removals.
+pub const MAX_RESTARTS: u32 = 2 * MAX_ATTEMPTS;
+
+/// What one compile of the model takes, in seconds: an uncontended
+/// estimate from the measurements (a machine busy with other work takes
+/// longer), the range that the progress message names
+/// ([`repair_message`]).
+pub const COMPILE_SECONDS: (u64, u64) = (30, 120);
 
 /// The lock file, in `~/Library/Caches/<executable name>/`.
 pub const LOCK_FILE: &str = ".scand-vision-check.lock";
 
 /// Longest wait for the probes, Vision's compile included (measured 30 to
-/// 100 s; one damaged build was seen to hang for 11 minutes).
+/// 100 s uncontended; one damaged build was seen to hang for 11 minutes).
 pub const CHECK_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Longest wait for the lock: a first compile by another process may hold it
@@ -238,6 +263,17 @@ impl fmt::Display for Damaged {
                 f,
                 "Apple Vision's compiled text model for this program could not be checked \
                  ({why}; {}), so nothing is read with it. Its compiled model is in {cache}.",
+                self.not_repaired
+            );
+        }
+        if self.report.status == Status::Hung {
+            return write!(
+                f,
+                "Apple Vision's compiled text model for this program could not be checked \
+                 ({}; {}), so nothing is read with it. Its compiled model is in {cache}; \
+                 removing that directory while no copy of this program runs makes the next \
+                 run compile it again.",
+                self.report.problem(),
                 self.not_repaired
             );
         }
@@ -840,6 +876,15 @@ fn settle(report: Arc<Report>, out: &mut dyn Write) -> Result<Arc<Report>, Damag
     if matches!(report.status, Status::Unavailable(_)) {
         return verdict(report, "removing the model cache would not help", out);
     }
+    if report.status == Status::Hung {
+        // The check's thread may still be in Vision, compiling or reading
+        // the cache: it is not removed under it.
+        return verdict(
+            report,
+            "the model cache was not removed: Vision may still be using it",
+            out,
+        );
+    }
     let done = report.repairs_before;
     if done >= MAX_ATTEMPTS {
         return verdict(
@@ -860,12 +905,7 @@ fn settle(report: Arc<Report>, out: &mut dyn Write) -> Result<Arc<Report>, Damag
         .cache_dir
         .as_ref()
         .map_or_else(|| "?".to_owned(), |p| p.display().to_string());
-    let _ = writeln!(
-        out,
-        "vision self-check: {}; removing {cache} and restarting to compile it again (repair {} of {MAX_ATTEMPTS})",
-        report.problem(),
-        done + 1
-    );
+    let _ = writeln!(out, "{}", repair_message(&report.problem(), &cache, done));
     match remove_for_repair() {
         Ok(step) => {
             let (done_now, removals) = match step {
@@ -896,6 +936,31 @@ fn settle(report: Arc<Report>, out: &mut dyn Write) -> Result<Arc<Report>, Damag
         }
         Err(why) => verdict(report, &format!("not removed: {why}"), out),
     }
+}
+
+/// The progress message of a repair, after `done` removals and before the
+/// removal is tried (its lock may not be had): what failed, what is
+/// attempted now, and how long it may take. The longest wait from here is
+/// every compile left coming out damaged: one more for each removal left,
+/// each at most [`COMPILE_SECONDS`] after a wait of at most [`REPAIR_WAIT`]
+/// for the lock. The times are uncontended estimates; a compile that hangs
+/// ends the repairs ([`Status::Hung`] is not repaired).
+#[must_use]
+pub fn repair_message(problem: &str, cache: &str, done: u32) -> String {
+    let left = u64::from(MAX_ATTEMPTS.saturating_sub(done));
+    let (fast, slow) = COMPILE_SECONDS;
+    let minutes = |seconds: u64| seconds.div_ceil(60);
+    format!(
+        "vision self-check: {problem}. The copy of Apple Vision's text model that macOS \
+         compiled for this program is not usable (macOS compiled it wrongly about 2 times in 5 \
+         in the measurements); attempting to remove {cache} and restart so that it is compiled \
+         again (repair {} of at most {MAX_ATTEMPTS}; the removal waits for other processes of \
+         this program to let go of the model). A compile takes {fast} to {slow} s on a machine \
+         not busy with other work (an estimate), and most installs need one or two. If every \
+         compile left came out damaged, this would take up to about {} min before giving up",
+        done + 1,
+        minutes(left * (slow + REPAIR_WAIT.as_secs())),
+    )
 }
 
 /// Refuse, or warn and continue, as chosen. Continuing needs the shared
@@ -931,6 +996,8 @@ fn verdict(report: Arc<Report>, why: &str, out: &mut dyn Write) -> Result<Arc<Re
 ///   verification run must not pass on skipped tests); inside the Claude
 ///   command sandbox (`SANDBOX_RUNTIME` set) it prints a distinct `SKIPPED:`
 ///   line naming the test and returns `false`; anywhere else it fails.
+/// - The check hung: the test fails, and the cache is left alone (Vision
+///   may still be using it).
 /// - The model is damaged: the test binary repairs itself as [`startup`]
 ///   does (one thread removes the binary's own model cache and executes the
 ///   binary again with the same arguments; the tests that were running are
@@ -969,7 +1036,15 @@ pub fn vision_for_test() -> bool {
             );
             false
         }
-        Status::Damaged | Status::Hung => {
+        Status::Hung => panic!(
+            "Vision did not finish its self-check for this test binary; its model cache was \
+             not removed (Vision may still be using it). {}",
+            Damaged {
+                report: Arc::clone(&report),
+                not_repaired: "a hung check is never repaired automatically".to_owned(),
+            }
+        ),
+        Status::Damaged => {
             // One thread repairs: it removes the cache and runs the whole test
             // binary again, as `startup` does for a program (the other tests
             // of this process are cut off and run again in the new one).

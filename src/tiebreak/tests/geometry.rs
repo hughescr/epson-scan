@@ -1,7 +1,7 @@
 //! Crop geometry as pure logic: padding, clipping against neighbouring lines,
 //! clamping, the target's mark, the scale factor and the pixel limits.
 
-use super::fixture::{corners, page, text_line};
+use super::fixture::{corners, page, rect, text_line};
 use crate::imageio::{MARK_BAND, Mark, PixelRect};
 use crate::tiebreak::geometry::{MAX_SCALE, MAX_SIDE, PageGeometry, Refusal, line_crop, scale_for};
 use crate::vision;
@@ -254,6 +254,162 @@ fn a_line_that_does_not_overlap_the_crop_horizontally_does_not_clip_it() {
     // Poking into the crop from the side: more than a sliver, so refused.
     side.lines[1] = moved(side.lines[1].clone(), -155.0, 0.0);
     assert_eq!(line_crop(&side, 0, 0), Err(Refusal::Crowded));
+}
+
+#[test]
+fn a_crowded_picture_is_made_with_the_crowding_faded_when_asked() {
+    // Line 2 pokes 5 px into the first line's crop from the side (ccc starts
+    // at 245; the crop ends at 250): more than a sliver, so crowded.
+    let mut side = page(vec![
+        text_line("aaa bbb", 100.0, 100.0),
+        text_line("ccc ddd", 400.0, 100.0),
+    ]);
+    side.lines[1] = moved(side.lines[1].clone(), -155.0, 0.0);
+    let geometry = PageGeometry::new(&side);
+    assert_eq!(geometry.crop(0, 0), Err(Refusal::Crowded));
+    assert_eq!(geometry.picture(0, 0, false, false), Err(Refusal::Crowded));
+    let (crop, dims) = geometry.picture(0, 0, false, true).expect("a picture");
+    assert_eq!(crop.rect, px(90, 90, 160, 60));
+    // The faded part: ccc's box inside the crop, less what lies within
+    // 0.15 of a line height (6 px) of the line's own words (bbb ends at 240).
+    assert_eq!(dims, [px(246, 100, 4, 40)]);
+    // The same picture as without crowding otherwise.
+    let alone = page(vec![text_line("aaa bbb", 100.0, 100.0)]);
+    let plain = PageGeometry::new(&alone)
+        .picture(0, 0, false, true)
+        .unwrap();
+    assert_eq!(plain, (crop, Vec::new()), "nothing to fade");
+}
+
+#[test]
+fn a_crowding_box_over_the_line_s_own_words_is_never_faded() {
+    // The lines overlap by 6 px: the second line's boxes cover the first
+    // line's words by more than a sliver. Fading them would fade the words.
+    let deep = two_lines(-6.0);
+    let geometry = PageGeometry::new(&deep);
+    for count in [false, true] {
+        assert_eq!(
+            geometry.picture(0, 0, count, true),
+            Err(Refusal::Crowded),
+            "count {count}"
+        );
+        assert_eq!(geometry.picture(1, 0, count, true), Err(Refusal::Crowded));
+    }
+}
+
+#[test]
+fn a_faded_rectangle_never_covers_the_line_s_own_words_or_leaves_the_crop() {
+    // "one two three" runs 100..360 (crop 90..370); "zz" ends at 95 and
+    // "six" starts at 365: each pokes 5 px into the crop, one on each side.
+    let p = page(vec![
+        text_line("one two three", 100.0, 300.0),
+        text_line("six seven", 365.0, 300.0),
+        text_line("zz", 55.0, 300.0),
+    ]);
+    let geometry = PageGeometry::new(&p);
+    let (crop, mut dims) = geometry.picture(0, 2, false, true).expect("a picture");
+    assert_eq!(crop.rect, px(90, 290, 280, 60));
+    dims.sort_by_key(|d| d.x);
+    // Each less the 6 px kept clear around the line's own words.
+    assert_eq!(dims, [px(90, 300, 4, 40), px(366, 300, 4, 40)]);
+    let grow = 6.0;
+    for d in &dims {
+        assert!(d.x >= crop.rect.x && d.x + d.width <= crop.rect.x + crop.rect.width);
+        assert!(d.y >= crop.rect.y && d.y + d.height <= crop.rect.y + crop.rect.height);
+        for w in &p.lines[0].words {
+            let b = w.bounds;
+            let apart = f64::from(d.x + d.width) <= b.x - grow
+                || f64::from(d.x) >= b.x + b.width + grow
+                || f64::from(d.y + d.height) <= b.y - grow
+                || f64::from(d.y) >= b.y + b.height + grow;
+            assert!(apart, "{d:?} covers {b:?}");
+        }
+    }
+}
+
+/// A line of one word, `text`, whose boxes are `bounds`.
+fn boxed(text: &str, bounds: vision::Rect) -> vision::Line {
+    vision::Line {
+        text: text.to_owned(),
+        candidates: vec![text.to_owned()],
+        bounds,
+        corners: corners(bounds),
+        words: vec![vision::Word {
+            text: text.to_owned(),
+            bounds,
+            corners: corners(bounds),
+        }],
+    }
+}
+
+#[test]
+fn a_crowding_box_inside_the_halo_of_the_line_s_own_words_is_refused_not_left_unfaded() {
+    // The reviewer's case: "note", a small line just under "alpha", lies
+    // wholly within the halo kept clear around alpha. Fading would leave
+    // all of it in plain view (it once gave a picture with nothing faded).
+    let alpha = vision::Word {
+        text: "alpha".to_owned(),
+        bounds: rect(100.0, 100.0, 80.0, 40.0),
+        corners: corners(rect(100.0, 100.0, 80.0, 40.0)),
+    };
+    let beta = vision::Word {
+        text: "beta".to_owned(),
+        bounds: rect(220.0, 120.0, 80.0, 40.0),
+        corners: corners(rect(220.0, 120.0, 80.0, 40.0)),
+    };
+    let bounds = rect(100.0, 100.0, 200.0, 60.0);
+    let first = vision::Line {
+        text: "alpha beta".to_owned(),
+        candidates: vec!["alpha beta".to_owned()],
+        bounds,
+        corners: corners(bounds),
+        words: vec![alpha, beta],
+    };
+    let p = page(vec![
+        first,
+        boxed("note", rect(110.0, 139.0, 40.0, 6.0)),
+        text_line("ordinary line", 100.0, 350.0),
+    ]);
+    let geometry = PageGeometry::new(&p);
+    assert_eq!(geometry.crop(0, 0), Err(Refusal::Crowded));
+    assert_eq!(geometry.picture(0, 0, false, true), Err(Refusal::Crowded));
+    // The count crop ends at y = 140: "note" reaches into it by 1 px, a
+    // sliver, so that picture is not crowded at all.
+    let (crop, dims) = geometry.picture(0, 0, true, true).expect("a count picture");
+    assert_eq!(crop.rect.y + crop.rect.height, 140);
+    assert!(dims.is_empty());
+}
+
+#[test]
+fn a_crowding_box_whose_unfaded_edge_from_rounding_is_more_than_a_sliver_is_refused() {
+    // Lines 5 px high: the sliver is 0.5 px and the halo 0.75 px. The
+    // neighbour sits between the line's two words; fading covers whole
+    // pixels only, so its left 0.7 px stays unfaded: more than a sliver.
+    let line = |neighbour_x: f64| {
+        page(vec![
+            with_height(text_line("a b", 100.0, 100.0), 5.0),
+            boxed("c", rect(neighbour_x, 100.0, 133.0 - neighbour_x, 5.0)),
+        ])
+    };
+    let off_grid = line(126.3);
+    let geometry = PageGeometry::new(&off_grid);
+    assert_eq!(geometry.picture(0, 0, false, true), Err(Refusal::Crowded));
+    // On whole pixels, nothing is lost to rounding: faded.
+    let on_grid = line(127.0);
+    let (_, dims) = PageGeometry::new(&on_grid)
+        .picture(0, 0, false, true)
+        .expect("a picture");
+    assert_eq!(dims, [px(127, 100, 6, 5)]);
+    // A box narrower than a pixel but wider than a sliver, with no whole
+    // pixel to fade: refused too.
+    let thin = page(vec![
+        with_height(text_line("a b", 100.0, 100.0), 5.0),
+        boxed("c", rect(126.2, 100.0, 0.7, 5.0)),
+    ]);
+    assert_eq!(
+        PageGeometry::new(&thin).picture(0, 0, false, true),
+        Err(Refusal::Crowded)
+    );
 }
 
 // ---- the scale and the pixel limits ----------------------------------------------------------

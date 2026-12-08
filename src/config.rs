@@ -13,6 +13,7 @@
 //! | `readers` | `--reader` specs | none |
 //! | `tiebreaks` | `--tiebreak` specs | none |
 //! | `tiebreak_context` | `document`, `paragraph` or `none` | `document` |
+//! | `tiebreak_omissions` | `--tiebreak-omissions`: also ask the tiebreaker about a word only one reader left out (see [`crate::tiebreak::Options::ask_lone_omissions`]) | false |
 //! | `orientation` | `--orientation`: `auto`, `off`, or a forced turn `0`, `90`, `180`, `270` (see [`crate::orient`]) | `auto` |
 //! | `out_dir` | where PDFs go | `~/Desktop` |
 //! | `spool_dir` | job spools | `~/Library/Application Support/scand/spool` |
@@ -164,6 +165,7 @@ pub struct Raw {
     pub readers: Option<Vec<String>>,
     pub tiebreaks: Option<Vec<String>>,
     pub tiebreak_context: Option<String>,
+    pub tiebreak_omissions: Option<bool>,
     pub orientation: Option<String>,
     pub out_dir: Option<PathBuf>,
     pub spool_dir: Option<PathBuf>,
@@ -204,10 +206,11 @@ pub struct Raw {
 }
 
 /// Every key the file knows, in the order the printed form lists them.
-const KNOWN_KEYS: [&str; 40] = [
+const KNOWN_KEYS: [&str; 41] = [
     "readers",
     "tiebreaks",
     "tiebreak_context",
+    "tiebreak_omissions",
     "orientation",
     "out_dir",
     "spool_dir",
@@ -312,6 +315,7 @@ impl Raw {
                 "readers" => raw.readers = Some(as_strings(key, v)?),
                 "tiebreaks" => raw.tiebreaks = Some(as_strings(key, v)?),
                 "tiebreak_context" => raw.tiebreak_context = Some(as_string(key, v)?),
+                "tiebreak_omissions" => raw.tiebreak_omissions = Some(as_bool(key, v)?),
                 "orientation" => raw.orientation = Some(as_string(key, v)?),
                 "out_dir" => raw.out_dir = Some(PathBuf::from(as_string(key, v)?)),
                 "spool_dir" => raw.spool_dir = Some(PathBuf::from(as_string(key, v)?)),
@@ -374,6 +378,7 @@ impl Raw {
             readers: over.readers.or(self.readers),
             tiebreaks: over.tiebreaks.or(self.tiebreaks),
             tiebreak_context: over.tiebreak_context.or(self.tiebreak_context),
+            tiebreak_omissions: over.tiebreak_omissions.or(self.tiebreak_omissions),
             orientation: over.orientation.or(self.orientation),
             out_dir: over.out_dir.or(self.out_dir),
             spool_dir: over.spool_dir.or(self.spool_dir),
@@ -515,6 +520,7 @@ pub fn parse_flags(args: &[OsString]) -> Result<DaemonArgs, ConfigError> {
             "--reader" => readers.push(value()?),
             "--tiebreak" => tiebreaks.push(value()?),
             "--tiebreak-context" => once(&mut f.tiebreak_context, option, value()?)?,
+            "--tiebreak-omissions" => f.tiebreak_omissions = Some(true),
             "--orientation" => once(&mut f.orientation, option, value()?)?,
             "--workers" => {
                 let n = usize::try_from(whole(&value()?)?)
@@ -582,6 +588,8 @@ pub struct Config {
     pub readers: Vec<String>,
     pub tiebreaks: Vec<String>,
     pub tiebreak_context: Context,
+    /// Ask the tiebreaker about lone omissions (`tiebreak_omissions`).
+    pub tiebreak_omissions: bool,
     pub orientation: orient::Setting,
     pub out_dir: PathBuf,
     pub spool_dir: PathBuf,
@@ -886,6 +894,7 @@ impl Config {
             readers: raw.readers.unwrap_or_default(),
             tiebreaks: raw.tiebreaks.unwrap_or_default(),
             tiebreak_context,
+            tiebreak_omissions: raw.tiebreak_omissions.unwrap_or(false),
             orientation,
             out_dir,
             spool_dir,
@@ -987,6 +996,7 @@ impl Config {
             "readers": self.readers,
             "tiebreaks": self.tiebreaks,
             "tiebreak_context": self.tiebreak_context.to_string(),
+            "tiebreak_omissions": self.tiebreak_omissions,
             "orientation": self.orientation.to_string(),
             "out_dir": path(&self.out_dir),
             "spool_dir": path(&self.spool_dir),
@@ -1066,6 +1076,7 @@ impl Config {
             readers,
             tiebreaks,
             tiebreak_context: self.tiebreak_context,
+            tiebreak_omissions: self.tiebreak_omissions,
             orientation: self.orientation,
             name_model,
             limits: self.limits,

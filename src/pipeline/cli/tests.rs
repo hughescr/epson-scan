@@ -313,6 +313,12 @@ fn by_default_there_are_no_tiebreak_tiers_and_the_context_is_the_document() {
     let parsed = parse_args(&args(&["--out", "o.pdf", "a.jpg"])).unwrap();
     assert!(parsed.tiebreaks.is_empty());
     assert_eq!(parsed.tiebreak_context, Context::Document);
+    assert!(
+        !parsed.tiebreak_omissions,
+        "lone omissions are off by default"
+    );
+    let on = parse_args(&args(&["--out", "o.pdf", "--tiebreak-omissions", "a.jpg"])).unwrap();
+    assert!(on.tiebreak_omissions);
 }
 
 #[test]
@@ -435,6 +441,7 @@ fn the_usage_text_documents_the_tiebreak_options() {
     let text = String::from_utf8(err).unwrap();
     assert!(text.contains("--tiebreak SPEC"), "{text}");
     assert!(text.contains("--tiebreak-context"), "{text}");
+    assert!(text.contains("--tiebreak-omissions"), "{text}");
 }
 
 #[test]

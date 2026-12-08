@@ -851,15 +851,41 @@ fn without_a_tiebreak_tier_nothing_is_asked_and_the_summary_says_nothing_of_it()
     let run = go_tiny(&args);
     assert_eq!(run.status, 0, "{}", run.stderr);
     assert!(run.stderr.contains("1 disputed"), "{}", run.stderr);
-    assert!(!run.stderr.contains("tiebreak"), "{}", run.stderr);
+    // No tier's summary line and no request line (the scratch path, which
+    // may hold the word, is no such line).
+    let tier_summary = |line: &str| {
+        line.match_indices("tiebreak ").any(|(at, _)| {
+            let rest = &line[at + "tiebreak ".len()..];
+            rest.split_once(": ").is_some_and(|(tier, counts)| {
+                !tier.contains(char::is_whitespace)
+                    && counts
+                        .split_once(" sent")
+                        .is_some_and(|(n, _)| n.parse::<usize>().is_ok())
+            })
+        })
+    };
+    assert!(
+        !run.stderr
+            .lines()
+            .any(|line| line.contains("tiebreak request:") || tier_summary(line)),
+        "{}",
+        run.stderr
+    );
     // Vision's word stands.
     assert_eq!(expected_words(&expected)[2], "payment");
+}
+
+/// The answer `{"<key>": "<letter>"}` to a request about the one dispute of
+/// [`tiebreak_args`], whose key is that of dispute 1 at a first request.
+fn answer(letter: &str) -> String {
+    let key = crate::tiebreak::request::slot_key(0, 0, 1).unwrap();
+    completion(&format!("{{\"{key}\": \"{letter}\"}}"))
 }
 
 #[test]
 fn the_tiebreaker_settles_the_dispute_and_the_pdf_text_follows() {
     let dir = Scratch::new("tb-settle");
-    let (port, seen) = stub_recording("200 OK", completion("{\"1\": \"B\"}"));
+    let (port, seen) = stub_recording("200 OK", answer("B"));
     let (args, expected) = tiebreak_args(&dir, Some(port), &[]);
     let run = go_tiny(&args);
     assert_eq!(run.status, 0, "{}", run.stderr);
@@ -885,8 +911,14 @@ fn the_tiebreaker_settles_the_dispute_and_the_pdf_text_follows() {
     // The request: one image, the gap in the document text, no candidate in
     // place of the gap.
     assert_eq!(body.matches("data:image/png;base64,").count(), 1, "{body}");
-    assert!(body.contains("[[1]]"), "{body}");
-    assert!(body.contains("Please remit [[1]] within"), "{body}");
+    let gap = format!(
+        "[[{}]]",
+        crate::tiebreak::request::slot_key(0, 0, 1).unwrap()
+    );
+    assert!(
+        body.contains(&format!("Please remit {gap} within")),
+        "{body}"
+    );
     // No omission is reported for the page.
     assert!(!run.stderr.contains("missing from"), "{}", run.stderr);
 }
@@ -894,7 +926,7 @@ fn the_tiebreaker_settles_the_dispute_and_the_pdf_text_follows() {
 #[test]
 fn the_default_stderr_holds_no_word_of_the_disputes_and_show_text_lists_them() {
     let dir = Scratch::new("tb-privacy");
-    let port = stub("200 OK", completion("{\"1\": \"B\"}"));
+    let port = stub("200 OK", answer("B"));
     let (args, _) = tiebreak_args(&dir, Some(port), &[]);
     let run = go_tiny(&args);
     assert_eq!(run.status, 0, "{}", run.stderr);
@@ -908,7 +940,7 @@ fn the_default_stderr_holds_no_word_of_the_disputes_and_show_text_lists_them() {
     assert!(run.stderr.contains("tiebreak openai:"), "{}", run.stderr);
 
     let dir = Scratch::new("tb-privacy-show");
-    let port = stub("200 OK", completion("{\"1\": \"B\"}"));
+    let port = stub("200 OK", answer("B"));
     let (args, _) = tiebreak_args(&dir, Some(port), &["--show-text"]);
     let run = go_tiny(&args);
     assert_eq!(run.status, 0, "{}", run.stderr);
@@ -944,13 +976,13 @@ fn an_answer_that_is_not_the_strict_shape_leaves_vision_s_word() {
 #[test]
 fn context_none_sends_no_document_text() {
     let dir = Scratch::new("tb-context-none");
-    let (port, seen) = stub_recording("200 OK", completion("{\"1\": \"A\"}"));
+    let (port, seen) = stub_recording("200 OK", answer("A"));
     let (args, expected) = tiebreak_args(&dir, Some(port), &["--tiebreak-context", "none"]);
     let run = go_tiny(&args);
     assert_eq!(run.status, 0, "{}", run.stderr);
     let body = request_body(&seen);
     assert!(!body.contains("Please"), "{body}");
-    assert!(!body.contains("[[1]]"), "{body}");
+    assert!(!body.contains("[["), "{body}");
     assert!(body.contains("image_url"), "{body}");
     assert!(run.stderr.contains("1 to Vision's word"), "{}", run.stderr);
     assert_eq!(expected_words(&expected)[2], "payment");

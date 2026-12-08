@@ -674,8 +674,9 @@ the same cache gave identical results, and a cache was reused unchanged until
 it was removed. A rebuilt test binary of the same name kept its cache; a
 different program copied under a name that had a cache compiled a new one
 (what exactly Apple keys the cache on beyond the name is not known). Removing
-the cache makes the next process compile again (30 to 120 s, depending on
-load); a process that already loaded the model
+the cache makes the next process compile again (30 to 120 s on a machine
+not busy with other work, an estimate; longer under load); a process that
+already loaded the model
 does not recompile, and reads nothing (every line empty) once its cache is
 removed under it. A compile killed half-way leaves a `.tmp` bundle; the next
 process compiles cleanly. No request option avoids it: on a damaged cache,
@@ -727,7 +728,13 @@ Vision's request queue), or unavailable (the check could not run: every
 request failed, as inside the Claude command sandbox, or the lock below could
 not be taken within 330 s). Only a sound model is used: an unavailable check
 is refused like a damaged one (no repair is tried; removing the cache would
-not help). The report is cached for the process. Cost, measured
+not help), and so is a hung one, without a repair: the check's thread may
+still be in Vision, compiling or reading the cache, so the cache is not
+removed under it (isolating the probe in a child process would allow a
+repair, at the cost of a second process per check; refusing is the simpler
+safe choice). The refusal says the model "could not be checked" and that
+removing the cache by hand while no copy of the program runs makes the next
+run compile it again; `scand doctor` exits 1 and attempts no repair. The report is cached for the process. Cost, measured
 on a machine busy with other Vision compiles: 0.57 to 0.58 s for a process's
 first check of a compiled cache (loading the model included), 0.47 to 0.49 s
 for a recheck (55 to 130 ms a probe), plus the compile when the cache is new.
@@ -762,8 +769,27 @@ collect`):
    (standard input, output and error; Rust opens files and sockets
    close-on-exec). If the exec fails, the lock is let go before the refusal.
 
-After 3 removals, or 6 restarts in a row (restarts that removed nothing
-count too), the model is declared damaged: exit status 7 with the message
+Each repair prints, before it tries the lock, what failed and that it is
+attempting to remove the cache and restart (repair n of at most 14; the
+removal waits for other processes, and may not happen), that a compile
+takes 30 to 120 s on a machine not busy with other work (an estimate), and
+the longest wait left if every compile left came out damaged.
+
+After 14 removals, or 28 restarts in a row (restarts that removed nothing
+count too), the model is declared damaged. The limit makes a refusal by bad
+luck alone rarer than 1 in 10,000 fresh installs: a fresh install makes up
+to 15 compiles (the first and one after each removal) and refuses only if
+all are damaged. At the measured rate, 35 of 84, that is 0.417^15 = 2e-6;
+at the upper end of its 95 % confidence interval (Clopper-Pearson, 0.53),
+7.2e-5 (14 compiles would give 1.4e-4). This assumes that each compile is
+damaged independently of the one before. That is an assumption, not a
+measured fact: runs of 3 and of 7 damaged compiles in a row were seen, both
+while the machine was heavily loaded, cause unknown; if damage clusters,
+the refusal rate is higher than these figures. Most installs need
+one or two compiles (1.7 on average). The longest wait before a refusal,
+with the uncontended compile estimate, is 15 compiles of 30 to 120 s and 14
+lock waits of at most 30 s: 37 minutes (a hung check ends the repairs at
+once, above). A refusal then gives exit status 7 with the message
 "Apple Vision's compiled text model for this program is damaged: …", or,
 with `--allow-damaged-vision` (config `allow_damaged_vision`), a warning on
 stderr and in the summary, and the PDF as usual (no mark in its metadata).
@@ -803,7 +829,7 @@ modification times in the cache tree: a few dozen `stat` calls) with the one
 taken at its last check. If it changed, the loaded model is checked again; a
 failure, or a change after a failed check (such as `scand doctor --repair`
 run by the owner), restarts the daemon, which loads the cache as it is and
-repairs it if needed. If that restart fails, or would be the 7th in a row
+repairs it if needed. If that restart fails, or would be the 29th in a row
 without a job let run, the job is refused with the newest check's report.
 No restart is made once a stop was asked for (`SIGTERM` or `SIGINT`). A
 refused job counts as a failed job: with paper still in the feeder the
@@ -815,7 +841,7 @@ empties the feeder and loads it again.
 the sandbox it skips with a `SKIPPED:` line, `REQUIRE_VISION=1` turns that
 skip into a failure, and a damaged model makes the test binary repair itself
 like a program (remove its cache, execute itself again with the same
-arguments; at most 3 times), after which its Vision tests fail with "Vision
+arguments; at most 14 times), after which its Vision tests fail with "Vision
 model cache damaged for this test binary".
 
 **Limits.** The probes see only the two slots that were seen damaged
@@ -1312,10 +1338,34 @@ leaves the Mac. Each tier gets the disputes that no earlier tier settled.
   a class-A text is never cut for a class-B one), including a replacement
   the correction step held back (as
   dissimilar, or by the digit rule). "Nothing is printed here" is a candidate
-  only if at least two readers read nothing there; choosing it removes the
-  word from the text layer. The tiebreaker may only choose among the
-  candidates some reader produced, or say "?" (cannot tell); it cannot write
-  a new word.
+  if at least two readers read nothing there; choosing it removes the word
+  from the text layer. A *lone omission*, where exactly one reader read
+  nothing and no reader read another text, is not asked by default (Vision's
+  word stays): asked, it removed real words (below). `--tiebreak-omissions`
+  (config `tiebreak_omissions`) asks it as Vision's word against nothing,
+  but never for a Vision word that holds an ASCII digit, which one reader's
+  omission never removes.
+  The tiebreaker may only choose among the candidates some reader produced,
+  or say "?" (cannot tell); it cannot write a new word.
+- **Fill only.** A dispute (count disputes included) whose every reading
+  differs from Vision's word only in fill runs is not asked: Vision's word
+  stays, and the summary counts it. The comparison is looser than the
+  correction's own fill rule: with every fill run of each text taken out
+  (runs of three or more dots, dashes, underscores, equals signs or tildes,
+  any family, any length, spaces allowed between them), the pieces of text
+  left must be the same, in order and byte for byte. So another length or
+  family of leader, a reader that leaves the leader out or splits it off as
+  a word of its own, all count; a different character beside the run, a
+  run that joins two pieces another reader reads as one word, or a run whose
+  removal changes where words begin and end (`US...CA` against `US CA`)
+  never does. A dash run of weight under 5 between letters or digits
+  (`10---20`) is a separator, as in the correction's strict rule, not fill.
+  A text with a bullet, star, `#`, or two or more `x` in any case (a masked
+  number) is never fill only, and a reading of "nothing" counts only
+  against a Vision word that is all fill. A fill-only word is still a gap
+  in the context text of other disputes. The correction's votes and
+  replacements are untouched: this applies only to the list of disputes the
+  tiebreaker would ask.
 - **Pictures.** Two kinds. An ordinary dispute has a picture of the word's
   whole printed line, so the model reads the word among its neighbours,
   enlarged by a whole factor of at most 4 until the text is about 48 px
@@ -1325,20 +1375,46 @@ leaves the Mac. Each tier gets the disputes that no earlier tier settled.
   median line height, and never pass 4000 px on a side. Vertical padding
   stops midway to any line that overlaps the picture's columns, so the
   picture does not show neighbouring lines. A white band is added under the
-  picture, and a solid black bar in it marks the word in question; no scanned
-  pixel is drawn over. A dispute is not asked, and is counted with its
-  reason, if its word's box is unusable, if another line's box reaches into
-  the picture by more than a tenth of the median line height, or if the
-  picture would be too large (over 4000 px even at 1×, or over 16 MiB). Model
-  cost follows pixel count, not file size.
+  picture, and a solid black bar in it marks the word in question. Where
+  another line's box still reaches into the picture by more than a tenth of
+  the median line height (a line beside it, or a tilted or overlapping box),
+  that part of the box is faded: white at 80 % opacity is laid once over the
+  union of the faded parts (so overlapping parts fade alike), its ink turns
+  light grey, and the instructions of that request say that faded parts
+  belong to other lines. The line's own word boxes, grown by 0.15 of the
+  median line height, are never faded. If more than a tenth of the median
+  line height of a crowding box would stay unfaded, whether inside that
+  protected margin (a box over one of the line's own words, or a small box
+  wholly inside the margin), or lost when the faded part is rounded inwards
+  to whole pixels, the dispute is not asked. Otherwise no scanned pixel is
+  drawn over. Fading is presentation, not redaction: the faded ink is still
+  in the picture that is sent, and some crowded pictures that were refused
+  before fading existed are now sent. A dispute is not asked,
+  and is counted with its reason, if its word's box is unusable, if its
+  picture stays crowded, or if the picture would be too large (over 4000 px
+  even at 1×, or over 16 MiB). Model cost follows pixel count, not file
+  size.
 - **Requests.** The disputes of a document go in requests of at most 40
   disputes (and so 40 pictures), 16 MiB of encoded pictures and 256 KiB of
   text. The fixed instructions are the system part. The user part is data:
-  the context text inside delimiters, then, per dispute, its number, its
-  picture and its lettered candidates.
-- **Context text.** Every word that was ever disputed is a numbered gap such
-  as `[[7]]`, asked or not and settled or not, for every tier, so a later tier
-  never sees an earlier tier's answer in place of a gap. Every ASCII digit in
+  the context text inside delimiters, then, per dispute, its key, the number
+  of its picture and its lettered candidates. A key is five lower-case
+  consonants with no letter twice in a row (2,606,420 keys), never a small
+  number that a model could confuse with a picture number or a place in the
+  list. One allocator per run hands them out: each call of dispute `n` at
+  attempt `a` of tier `t` has its own index, scrambled into letters by a
+  fixed bijection, so no key repeats across first calls, retries, halves,
+  tiers or requests built at once, and the same document gets the same keys
+  from run to run. A key that holds a consonant-only word or abbreviation
+  (`psst`, `html`, `pdf`) or equals an example of the instructions
+  (`kqzbt`, `tvhnd`) is replaced by the call's second index; one that
+  occurs in the page text or in the request's candidates (ASCII case
+  ignored) is replaced by an index from a range no call has, handed out by a
+  counter.
+- **Context text.** Every word that was ever disputed is a gap, asked or not
+  and settled or not, for every tier, so a later tier never sees an earlier
+  tier's answer in place of a gap. The gap of a dispute in the request holds
+  its key (`[[kqzbt]]`); every other gap is `[[other]]`. Every ASCII digit in
   the context text is masked as `#` (`B-1` becomes `B-#`), and `<`, `>`, `[`
   and `]` of the page are written as character references, so page text can
   neither close the data section nor forge a gap. The candidates and the
@@ -1356,7 +1432,7 @@ leaves the Mac. Each tier gets the disputes that no earlier tier settled.
   count, and the tiebreaker must count from the image character by character
   and rule on which count is right. After each candidate the runs that the
   candidates disagree about are written out (`3 times "*"`). The answer maps
-  each dispute number to `{"count": "...", "pick": "B"}`, the count written
+  each dispute key to `{"count": "...", "pick": "B"}`, the count written
   before the pick (it is not checked against the pick: it is there to make
   the model count first); any other shape makes the whole reply invalid; a
   count that is blank or not valid text once its JSON escapes are decoded
@@ -1383,15 +1459,23 @@ leaves the Mac. Each tier gets the disputes that no earlier tier settled.
   picture's rows, a part of the line picture, so a count picture is refused
   only where the line picture would be (and often made where that one is
   not: its columns meet fewer other lines).
-- **Answer.** One strict JSON object that maps each dispute number to a
+- **Answer.** One strict JSON object that maps each dispute key to a
   candidate letter or `"?"` (for count disputes, the object above). One
-  surrounding code fence is tolerated; any
-  other shape makes the whole reply invalid and leaves its disputes open for
-  the next tier.
+  surrounding code fence is tolerated, and only JSON whitespace around it;
+  any other shape, or any key that was not asked (an image number, a key in
+  upper case, a key of an earlier call, so a reply replayed for a retry),
+  makes the whole reply invalid. An answer is never mapped to a dispute by its position or by a
+  guess. The disputes whose answer was invalid are asked again, with new
+  keys: once all together, then, if two or more are still invalid, in two
+  halves. So one request makes at most four calls. A dispute still invalid
+  after that stays open for the next tier; a retry that fails leaves it
+  invalid.
 - **Failure and result.** A failed or timed-out request never fails the
   document: its disputes go to the next tier. A dispute that no tier settles
   keeps Vision's word. A dispute settled on another candidate changes the
-  word's text; positions stay Vision's.
+  word's text; positions stay Vision's. The daemon's stop is checked before
+  every call (first, retry, half, each tier): once it is set, no call is
+  made and the disputes not yet settled keep Vision's word.
 
 Page text is untrusted: a scan could hold words that look like instructions.
 Keeping it out of the system part, delimited and escaped, and accepting only a
@@ -1399,6 +1483,52 @@ dispute's own candidates as an answer, reduces the risk that a page steers the
 model; it does not remove it. The summary prints counts, sizes, context levels
 and timings; the words, candidates and answers appear only with `--show-text`.
 How much text leaves the Mac is set by the privacy setting (see Privacy).
+
+Measured on the 120 synthetic pages of the tiebreak test set (readers
+`engine:paddle` and `engine:ovis`, tier `claude:haiku` at the `document`
+level; 1861 disputes), two runs each of: the code before keys, lone
+omissions, fill-only and fading (*before*); that code with keys, fill-only,
+fading and lone omissions asked, measured with lone omissions on and before
+the digit guard, the run-wide keys and the stricter fill-only and fading
+rules (*lone omissions on*); and the current code with its defaults, lone
+omissions not asked (*current default*):
+
+| | before | lone omissions on | current default |
+|---|---|---|---|
+| disputes asked | 1038, 1040 | 1655, 1657 | 1029, 1029 |
+| not asked: no alternative / lone omission | 654 | 0 | 652 |
+| not asked: crowded | 121 | 189 | 117 |
+| not asked: fill only | (asked) | 13 | 13 |
+| invalid answers | 28, 0 | 0, 0 | 0, 0 |
+| fixing rulings (Vision wrong, ruling right) | 67, 79 | 87, 93 | 68, 74 |
+| harmful rulings (Vision right, ruling changed it) | 2, 14 | 11, 22 | 3, 1 |
+| bag error % (clean / mix / single, all / orientation) | 1.98–1.99 / 4.65 / 6.76–6.94 / 3.78 | 2.05–2.07 / 4.36–4.43 / 6.81–6.82 / 3.94 | 1.98–2.03 / 4.72 / 6.97–6.98 / 4.11 |
+| digit-string failures per 1000 (same groups) | 25.0–27.9 / 44.6 / 84.9–85.5 / 36.8 | 25.0 / 41.4 / 83.2–84.4 / 36.8 | 25.0 / 44.6 / 84.9–86.0 / 36.8 |
+
+With the current defaults no reply was invalid and no retry was needed; of
+the 4 harmful rulings, 2 (one run) were count disputes on masked numbers
+(`***-**-5336` read as `***-***-5336`) and 2 (one per run) were a trailing
+period added to a name. Not asking lone omissions gives up their fixes
+(the mix group's bag error is 4.72 % instead of 4.36–4.43 %) and removes
+no real word.
+
+Lone omissions, measured with lone omissions on (before the digit guard):
+578 of 654 asked (74 crowded, 2 fill only); 8 and 13
+fixing rulings (mostly a stray `•` or `_` removed), 6 and 11 harmful ones
+(a real word removed: initials, names, a state code, mostly on clean
+pages), no harmful ruling on a digit. Faded neighbours: 9 disputes asked
+that were crowded before (most crowded pictures stay refused, because the
+other line's box covers a word of the line itself); 2 fixing and 0 harmful
+rulings in each run. The fill-only disputes have no word in the truth (rule
+lines); the scorer ignores a dash rule but not an underscore one, so keeping
+Vision's `_________` costs one word of bag error on each of the pages where
+the reader's dashes were chosen before. A run of the old code answered 40
+disputes of one request by picture number, which made them invalid; no run
+of the current code had an invalid answer, so no retry was needed. Harmful
+rulings on disputes both versions ask vary from run to run (2 and 14 for
+the old code): most are a candidate from the wrong place on the page (a
+reader that read a table in another order), picked as if the model looked
+at another picture.
 
 ## Language-model access
 

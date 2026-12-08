@@ -249,10 +249,13 @@ impl Reader for Judge {
         assert_eq!(request.images[0].media_type, "image/png");
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
         let text = request.text;
+        // The one dispute is named by its key, in its gap and in the list.
+        let key = scand::tiebreak::request::slot_key(0, 0, 1).unwrap();
         assert!(
-            text.contains("Invoice received from Caf\u{e9} [[1]]"),
+            text.contains(&format!("Invoice received from Caf\u{e9} [[{key}]]")),
             "{text}"
         );
+        assert!(text.contains(&format!("Dispute {key} (image 1)")), "{text}");
         // Digits of the page are masked in the context text.
         assert!(text.contains("Total amount due is ## dollars"), "{text}");
         assert!(
@@ -274,7 +277,7 @@ impl Reader for Judge {
             .lines()
             .find_map(|l| l.strip_suffix(". \"Rome\""))
             .expect("Rome is a candidate");
-        Ok(format!("{{\"1\": \"{letter}\"}}"))
+        Ok(format!("{{\"{key}\": \"{letter}\"}}"))
     }
 }
 

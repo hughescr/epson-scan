@@ -12,7 +12,8 @@ use crate::imageio::{Mark, PixelRect};
 use crate::pipeline::crop::{Cutter, ScaledRect};
 use crate::pipeline::{self, Alternative, PreparedPage};
 use crate::reader::{MultiRequest, ReadError, Reader};
-use crate::tiebreak::{Context, Fate, NotSent, Options, Report, run};
+use crate::tiebreak::request;
+use crate::tiebreak::{Context, Fate, LAST_ATTEMPT, NotSent, Options, Report, run};
 
 // ---- fakes ---------------------------------------------------------------------
 
@@ -110,14 +111,63 @@ fn tiers(fakes: &[&Arc<Fake>]) -> Vec<Box<dyn Reader>> {
         .collect()
 }
 
-/// The dispute numbers of a request, in order of appearance.
-fn numbers(text: &str) -> Vec<usize> {
+/// The dispute keys of a request, in order of appearance.
+fn keys_of(text: &str) -> Vec<String> {
     text.lines()
         .filter_map(|l| {
             let rest = l.strip_prefix("Dispute ")?;
-            rest.split_once(" (image ")?.0.parse().ok()
+            Some(rest.split_once(" (image ")?.0.to_owned())
         })
         .collect()
+}
+
+/// The dispute number and attempt whose key is `key` (the key of its slot,
+/// [`request::slot_key`]; any tier).
+fn decode(key: &str) -> (usize, u32) {
+    let (_, attempt, number) =
+        request::slot_of(key).unwrap_or_else(|| panic!("{key} is no slot key of a dispute"));
+    (number, attempt)
+}
+
+/// The dispute numbers of a request, in order of appearance.
+fn numbers(text: &str) -> Vec<usize> {
+    keys_of(text).iter().map(|k| decode(k).0).collect()
+}
+
+/// The attempt a request is (0 for a first request).
+fn attempt(text: &str) -> u32 {
+    keys_of(text).first().map_or(0, |k| decode(k).1)
+}
+
+/// `reply` with each `"<n>"` key (written as a dispute number) replaced by
+/// that dispute's key in the request `seen`.
+fn keyed(seen: &Seen, reply: &str) -> String {
+    keys_of(&seen.text)
+        .iter()
+        .fold(reply.to_owned(), |reply, key| {
+            reply.replace(&format!("\"{}\"", decode(key).0), &format!("\"{key}\""))
+        })
+}
+
+/// The key of dispute `number` in a first request of the first tier.
+fn first_key(number: usize) -> String {
+    request::slot_key(0, 0, number).unwrap()
+}
+
+/// The gap of dispute `number` in the text of a first request.
+fn gap(number: usize) -> String {
+    format!("[[{}]]", first_key(number))
+}
+
+/// The gap of dispute `number` in the text of a first request of the second
+/// tier.
+fn second_tier_gap(number: usize) -> String {
+    format!("[[{}]]", request::slot_key(1, 0, number).unwrap())
+}
+
+/// The heading of dispute `number` in a first request, with its image.
+fn heading(number: usize, image: usize) -> String {
+    format!("Dispute {} (image {image})", first_key(number))
 }
 
 /// A JSON answer that gives `letter` to every dispute of the request.
@@ -126,11 +176,25 @@ fn answer_all(seen: &Seen, letter: &str) -> String {
 }
 
 fn answer_with(seen: &Seen, letter: impl Fn(usize) -> String) -> String {
-    let body: Vec<String> = numbers(&seen.text)
+    let body: Vec<String> = keys_of(&seen.text)
         .iter()
-        .map(|&n| format!("\"{n}\": \"{}\"", letter(n)))
+        .map(|k| format!("\"{k}\": \"{}\"", letter(decode(k).0)))
         .collect();
     format!("{{{}}}", body.join(", "))
+}
+
+#[test]
+fn the_slot_keys_of_every_tier_attempt_and_dispute_are_all_different() {
+    let mut seen = std::collections::HashSet::new();
+    for t in 0..3 {
+        for a in 0..=LAST_ATTEMPT {
+            for n in 1..=500 {
+                let key = request::slot_key(t, a, n).unwrap();
+                assert_eq!(request::slot_of(&key), Some((t, a, n)));
+                assert!(seen.insert(key), "{n} at {a} of tier {t}");
+            }
+        }
+    }
 }
 
 /// Cuts nothing: each crop is a fake PNG that says where it came from.
@@ -138,6 +202,8 @@ fn answer_with(seen: &Seen, letter: impl Fn(usize) -> String) -> String {
 struct FakeCutter {
     calls: AtomicUsize,
     jobs: Mutex<Vec<Vec<ScaledRect>>>,
+    /// The rectangles to fade of each job, per call that had any.
+    dims: Mutex<Vec<Vec<Vec<PixelRect>>>>,
     /// Indices of jobs that cannot be cut.
     fail: Vec<usize>,
 }
@@ -171,6 +237,27 @@ impl Cutter for FakeCutter {
                 }
             })
             .collect()
+    }
+
+    fn cut_scaled_dimmed(
+        &self,
+        image: &[u8],
+        jobs: &[ScaledRect],
+        dims: &[&[PixelRect]],
+    ) -> Vec<Result<Vec<u8>, String>> {
+        self.dims
+            .lock()
+            .unwrap()
+            .push(dims.iter().map(|d| d.to_vec()).collect());
+        let mut cuts = self.cut_scaled(image, jobs);
+        for (cut, d) in cuts.iter_mut().zip(dims) {
+            if let Ok(png) = cut
+                && !d.is_empty()
+            {
+                png.extend_from_slice(format!("dim{}", d.len()).as_bytes());
+            }
+        }
+        cuts
     }
 }
 
@@ -295,15 +382,20 @@ fn a_word_two_readers_say_is_absent_is_removed_when_chosen() {
     assert_eq!((words[2].text.as_str(), words[2].x), ("delta", 440.0));
 }
 
-#[test]
-fn a_word_one_reader_skipped_is_not_asked_about_and_keeps_vision_s_word() {
+fn lone_omission_doc() -> PreparedPage {
     let vision = page(vec![text_line("alpha beta gamma delta", 100.0, 100.0)]);
-    let mut pages = [prepared(
-        &vision,
-        &["alpha beta delta", "alpha beta gamma delta"],
-    )];
+    prepared(&vision, &["alpha beta delta", "alpha beta gamma delta"])
+}
+
+#[test]
+fn a_word_one_reader_skipped_is_not_asked_about_when_lone_omissions_are_off() {
+    let mut pages = [lone_omission_doc()];
     let fake = Fake::new("tier-1", |s| Ok(answer_all(s, "A")));
-    let report = go(&mut pages, &[&fake], &Options::default());
+    let options = Options {
+        ask_lone_omissions: false,
+        ..Options::default()
+    };
+    let report = go(&mut pages, &[&fake], &options);
     assert!(report.requests.is_empty(), "nothing to choose between");
     assert_eq!(texts(&pages[0]), ["alpha beta gamma delta"]);
     let stats = &pages[0].summary.tiebreak[0];
@@ -312,6 +404,159 @@ fn a_word_one_reader_skipped_is_not_asked_about_and_keeps_vision_s_word() {
         pages[0].summary.tiebreak_records[0].fates,
         [("tier-1".to_owned(), Fate::NotSent(NotSent::NoAlternative))]
     );
+}
+
+#[test]
+fn a_word_one_reader_skipped_is_asked_as_the_word_or_nothing_when_lone_omissions_are_on() {
+    for (letter, text) in [
+        ("A", "alpha beta gamma delta"),
+        ("B", "alpha beta delta"),
+        ("?", "alpha beta gamma delta"),
+    ] {
+        let mut pages = [lone_omission_doc()];
+        let fake = Fake::new("tier-1", move |s| {
+            assert!(
+                s.text
+                    .contains("A. \"gamma\"\nB. nothing: no word is printed here"),
+                "{}",
+                s.text
+            );
+            Ok(answer_all(s, letter))
+        });
+        let options = Options {
+            ask_lone_omissions: true,
+            ..Options::default()
+        };
+        let report = go(&mut pages, &[&fake], &options);
+        assert_eq!(report.requests.len(), 1, "{letter}");
+        assert_eq!(texts(&pages[0]), [text], "{letter}");
+        let stats = &pages[0].summary.tiebreak[0];
+        assert_eq!((stats.sent, stats.not_sent), (1, 0), "{letter}");
+        assert!(pages[0].summary.tiebreak_records[0].lone, "{letter}");
+        let shown = pages[0].summary.with_text().to_string();
+        assert!(shown.contains("(one reader saw nothing)"), "{shown}");
+    }
+}
+
+#[test]
+fn a_lone_omission_of_a_digit_word_is_never_asked_even_when_lone_omissions_are_on() {
+    // The reviewer's case: one reader left 4521 out, and a tiebreaker that
+    // answers "nothing" to everything would have removed it.
+    for options in [
+        Options::default(),
+        Options {
+            ask_lone_omissions: true,
+            ..Options::default()
+        },
+    ] {
+        let vision = page(vec![text_line("alpha 4521 gamma delta", 100.0, 100.0)]);
+        let mut pages = [prepared(
+            &vision,
+            &["alpha gamma delta", "alpha 4521 gamma delta"],
+        )];
+        let fake = Fake::new("tier-1", |s| Ok(answer_all(s, "B")));
+        let report = go(&mut pages, &[&fake], &options);
+        assert!(report.requests.is_empty(), "{options:?}");
+        assert!(fake.requests().is_empty());
+        assert_eq!(texts(&pages[0]), ["alpha 4521 gamma delta"]);
+        let record = &pages[0].summary.tiebreak_records[0];
+        assert!(!record.lone);
+        assert_eq!(record.candidates, [Some("4521".to_owned())]);
+        assert_eq!(
+            record.fates,
+            [("tier-1".to_owned(), Fate::NotSent(NotSent::NoAlternative))]
+        );
+    }
+}
+
+#[test]
+fn lone_omissions_are_off_by_default_the_word_stays_and_nothing_is_asked() {
+    assert!(!Options::default().ask_lone_omissions);
+    let mut pages = [lone_omission_doc()];
+    let fake = Fake::new("tier-1", |s| Ok(answer_all(s, "B")));
+    let report = go(&mut pages, &[&fake], &Options::default());
+    assert!(report.requests.is_empty());
+    assert!(fake.requests().is_empty());
+    assert_eq!(texts(&pages[0]), ["alpha beta gamma delta"]);
+    let record = &pages[0].summary.tiebreak_records[0];
+    assert!(!record.lone);
+    assert_eq!(
+        record.fates,
+        [("tier-1".to_owned(), Fate::NotSent(NotSent::NoAlternative))]
+    );
+}
+
+#[test]
+fn a_dispute_that_differs_only_in_fill_keeps_vision_s_word_is_never_asked_and_stays_a_gap() {
+    let vision = page(vec![
+        text_line("Contents...... ix", 100.0, 100.0),
+        text_line("alpha beta gamma", 100.0, 300.0),
+    ]);
+    let mut pages = [prepared(
+        &vision,
+        &[
+            "Contents ix alpha bexa gamma",
+            "Contents_________ ix alpha beda gamma",
+        ],
+    )];
+    let disputed: Vec<(String, Vec<Option<String>>)> = pages[0]
+        .summary
+        .disputed
+        .iter()
+        .map(|d| {
+            (
+                d.vision.clone(),
+                d.alternatives.iter().map(|a| a.text.clone()).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(disputed.len(), 2, "{disputed:?}");
+    assert_eq!(disputed[0].0, "Contents......", "{disputed:?}");
+    let fake = Fake::new("tier-1", |s| Ok(answer_all(s, "B")));
+    let report = go(&mut pages, &[&fake], &Options::default());
+    // Only beta is asked; the leader's word keeps Vision's text, and in the
+    // context of the other dispute it is a gap like every disputed word.
+    let seen = fake.requests();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(numbers(&seen[0].text), [2]);
+    let (context, _) = seen[0].text.split_once("\nDISPUTES\n").unwrap();
+    assert!(context.contains("[[other]] ix"), "{context}");
+    assert!(!context.contains("Contents"), "{context}");
+    assert_eq!(report.requests.len(), 1);
+    assert_eq!(texts(&pages[0]), ["Contents...... ix", "alpha bexa gamma"]);
+    let stats = &pages[0].summary.tiebreak[0];
+    assert_eq!(stats.not_sent_why.get(&NotSent::FillOnly), Some(&1));
+    assert_eq!(
+        pages[0].summary.tiebreak_records[0].fates,
+        [("tier-1".to_owned(), Fate::NotSent(NotSent::FillOnly))]
+    );
+    let shown = pages[0].summary.with_text().to_string();
+    assert!(
+        shown.contains("not asked (fill only, Vision's word kept)"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn a_word_that_two_readers_read_differently_is_no_lone_omission() {
+    use crate::tiebreak::candidates::lone_omission;
+    let alt = |text: Option<&str>, readers: &[&str]| Alternative {
+        text: text.map(str::to_owned),
+        readers: readers.iter().map(|r| (*r).to_owned()).collect(),
+    };
+    assert!(lone_omission("gamma", &[alt(None, &["r1"])]));
+    assert!(lone_omission(
+        "gamma",
+        &[alt(None, &["r1"]), alt(Some("gamma"), &["r2"])]
+    ));
+    // Two readers read nothing: the existing rule offers "nothing" already.
+    assert!(!lone_omission("gamma", &[alt(None, &["r1", "r2"])]));
+    // A reader read another text: that is an ordinary dispute.
+    assert!(!lone_omission(
+        "gamma",
+        &[alt(None, &["r1"]), alt(Some("gamna"), &["r2"])]
+    ));
+    assert!(!lone_omission("gamma", &[]));
 }
 
 #[test]
@@ -356,16 +601,20 @@ fn a_dispute_a_tier_cannot_settle_goes_to_the_next_tier_alone() {
     // disputed is a gap in the text of every later tier, so what the first
     // tier chose is not echoed to the second.
     assert!(
-        two[0].text.contains("alpha [[1]] gamma delta"),
+        two[0].text.contains("alpha [[other]] gamma delta"),
         "{}",
         two[0].text
     );
     assert!(
-        two[0].text.contains("second line [[2]] zeta"),
+        two[0]
+            .text
+            .contains(&format!("second line {} zeta", second_tier_gap(2))),
         "{}",
         two[0].text
     );
     assert!(!two[0].text.contains("bexa gamma"), "{}", two[0].text);
+    // The second tier names the dispute by a key the first tier never used.
+    assert!(!two[0].text.contains(&gap(2)), "{}", two[0].text);
 
     let stats = &pages[0].summary.tiebreak;
     assert_eq!(stats.len(), 2);
@@ -544,15 +793,368 @@ fn a_letter_that_is_not_a_candidate_is_invalid_for_that_dispute_alone() {
 }
 
 #[test]
-fn an_answer_for_a_number_that_was_not_asked_resolves_nothing() {
-    let fake = Fake::new("tier-1", |_| {
-        Ok(r#"{"1": "B", "2": "B", "9": "A"}"#.to_owned())
+fn an_answer_for_a_key_that_was_not_asked_resolves_nothing() {
+    let fake = Fake::new("tier-1", |s| {
+        Ok(keyed(s, r#"{"1": "B", "2": "B", "zzzz": "A"}"#))
     });
     let mut pages = [doc()];
     let before = pages[0].lines.clone();
     let _ = go(&mut pages, &[&fake], &Options::default());
     assert_eq!(pages[0].lines, before);
     assert_eq!(pages[0].summary.tiebreak[0].invalid, 2);
+}
+
+// ---- invalid answers: retries -----------------------------------------------------
+
+/// A reply keyed by image numbers ("1", "2", ...) instead of the keys: the
+/// fault of the measured runs, where a model numbered its answers by image.
+fn by_image(seen: &Seen, letter: &str) -> String {
+    let body: Vec<String> = (1..=keys_of(&seen.text).len())
+        .map(|i| format!("\"{i}\": \"{letter}\""))
+        .collect();
+    format!("{{{}}}", body.join(", "))
+}
+
+#[test]
+fn a_reply_keyed_by_image_numbers_is_never_mapped_and_is_asked_again_with_new_keys() {
+    // The first answer is keyed by image number; the retry is keyed right.
+    let fake = Fake::new("tier-1", |s| {
+        Ok(if attempt(&s.text) == 0 {
+            by_image(s, "B")
+        } else {
+            answer_all(s, "B")
+        })
+    });
+    let mut pages = [doc()];
+    let report = go(&mut pages, &[&fake], &Options::default());
+    assert_eq!(
+        texts(&pages[0]),
+        ["alpha bexa gamma delta", "second line epsiln zeta"]
+    );
+    let seen = fake.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2, "the request and one retry");
+    let (first, again) = (keys_of(&seen[0].text), keys_of(&seen[1].text));
+    assert_eq!(numbers(&seen[0].text), numbers(&seen[1].text));
+    assert!(first.iter().all(|k| !again.contains(k)), "new keys");
+    let stats = &pages[0].summary.tiebreak[0];
+    assert_eq!(
+        (stats.sent, stats.to_other, stats.invalid),
+        (2, 2, 0),
+        "{stats}"
+    );
+    assert_eq!((stats.requests, stats.retries), (2, 1), "{stats}");
+    assert!(
+        stats
+            .to_string()
+            .contains("(1 retries after an invalid answer)"),
+        "{stats}"
+    );
+    let attempts: Vec<u32> = report.requests.iter().map(|r| r.attempt).collect();
+    assert_eq!(attempts, [0, 1]);
+    assert!(
+        report.requests[1]
+            .to_string()
+            .contains("(retry 1 after an invalid answer)"),
+        "{}",
+        report.requests[1]
+    );
+}
+
+#[test]
+fn disputes_still_invalid_after_a_retry_are_asked_in_two_halves_then_left_unresolved() {
+    // Every answer is keyed by image number: never valid.
+    let fake = Fake::new("tier-1", |s| Ok(by_image(s, "B")));
+    let mut pages = [many_disputes()];
+    let before = pages[0].lines.clone();
+    let asked = pages[0].summary.disputed.len();
+    assert!(asked >= 4, "{asked}");
+    let _ = go(&mut pages, &[&fake], &Options::default());
+    assert_eq!(pages[0].lines, before, "no answer is guessed");
+    let seen = fake.seen.lock().unwrap().clone();
+    let first_requests = seen.iter().filter(|s| attempt(&s.text) == 0).count();
+    let mut by_attempt = [0_usize; 3];
+    for s in &seen {
+        by_attempt[attempt(&s.text) as usize] += 1;
+    }
+    // Each first request is asked again once whole, then in two halves.
+    assert_eq!(
+        by_attempt,
+        [first_requests, first_requests, 2 * first_requests]
+    );
+    // Every dispute is asked exactly once at each attempt.
+    for a in 0..=LAST_ATTEMPT {
+        let mut asked_now: Vec<usize> = seen
+            .iter()
+            .filter(|s| attempt(&s.text) == a)
+            .flat_map(|s| numbers(&s.text))
+            .collect();
+        asked_now.sort_unstable();
+        assert_eq!(asked_now, (1..=asked).collect::<Vec<_>>(), "attempt {a}");
+    }
+    let stats = &pages[0].summary.tiebreak[0];
+    assert_eq!((stats.sent, stats.invalid), (asked, asked), "{stats}");
+    assert_eq!(stats.retries, 3 * first_requests, "{stats}");
+}
+
+#[test]
+fn an_earlier_reply_replayed_for_a_retry_is_invalid() {
+    // The reviewer's case: the first reply answers dispute 1 and leaves out
+    // dispute 2; the tiebreaker sends the same reply again for the retry.
+    // The retry's key for dispute 2 is new, so the old reply names a key
+    // the retry never asked: wholly invalid, and nothing it says is applied.
+    let first_reply = Arc::new(Mutex::new(None::<String>));
+    let remembered = Arc::clone(&first_reply);
+    let fake = Fake::new("tier-1", move |s| {
+        let mut first = remembered.lock().unwrap();
+        let reply = first
+            .get_or_insert_with(|| format!(r#"{{"{}": "B"}}"#, keys_of(&s.text)[0]))
+            .clone();
+        Ok(reply)
+    });
+    let mut pages = [doc()];
+    let _ = go(&mut pages, &[&fake], &Options::default());
+    let seen = fake.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2, "the first request and one retry");
+    assert_eq!(numbers(&seen[1].text), [2]);
+    let first_keys = keys_of(&seen[0].text);
+    let retry_keys = keys_of(&seen[1].text);
+    assert!(retry_keys.iter().all(|k| !first_keys.contains(k)));
+    assert_eq!(
+        texts(&pages[0]),
+        ["alpha bexa gamma delta", "second line epsilon zeta"]
+    );
+    let stats = &pages[0].summary.tiebreak[0];
+    assert_eq!(
+        (stats.sent, stats.invalid, stats.retries),
+        (2, 1, 1),
+        "{stats}"
+    );
+    assert_eq!(
+        pages[0].summary.tiebreak_records[1].fates,
+        [("tier-1".to_owned(), Fate::Invalid)]
+    );
+}
+
+#[test]
+fn no_key_is_used_twice_in_a_run_across_attempts_halves_and_tiers() {
+    // Every reply is invalid: each dispute is asked at every attempt by
+    // both tiers, with requests in flight at once.
+    let one = Fake::new("tier-1", |s| Ok(by_image(s, "B")));
+    let two = Fake::new("tier-2", |s| Ok(by_image(s, "B")));
+    let mut pages = [many_disputes(), many_disputes()];
+    let _ = go(&mut pages, &[&one, &two], &Options::default());
+    let mut seen = std::collections::HashSet::new();
+    let mut total = 0;
+    for fake in [&one, &two] {
+        for s in fake.seen.lock().unwrap().iter() {
+            for key in keys_of(&s.text) {
+                total += 1;
+                assert!(seen.insert(key.clone()), "{key} asked twice");
+            }
+        }
+    }
+    let disputes: usize = pages.iter().map(|p| p.summary.disputed.len()).sum();
+    assert_eq!(total, 2 * 3 * disputes, "two tiers, three attempts");
+}
+
+#[test]
+fn a_key_that_is_in_the_page_text_is_not_used() {
+    // The document holds the key that dispute 1 would get; the request
+    // names that dispute by another key, so the key never stands for two
+    // things in one request.
+    let taken = first_key(1);
+    let vision = page(vec![
+        text_line("alpha beta gamma delta", 100.0, 100.0),
+        text_line(&format!("ref {taken} here"), 100.0, 500.0),
+    ]);
+    let mut pages = [prepared(
+        &vision,
+        &[
+            &format!("alpha bexa gamma delta ref {taken} here"),
+            &format!("alpha beda gamma delta ref {taken} here"),
+        ],
+    )];
+    let fake = Fake::new("tier-1", |s| {
+        let key = keys_of(&s.text)[0].clone();
+        Ok(format!(r#"{{"{key}": "B"}}"#))
+    });
+    let _ = go(&mut pages, &[&fake], &Options::default());
+    let seen = fake.requests();
+    assert_eq!(seen.len(), 1);
+    let keys = keys_of(&seen[0].text);
+    assert_eq!(keys.len(), 1);
+    assert_ne!(keys[0], taken);
+    assert_eq!(
+        seen[0].text.matches(keys[0].as_str()).count(),
+        2,
+        "gap and heading"
+    );
+    assert_eq!(texts(&pages[0])[0], "alpha bexa gamma delta");
+}
+
+// ---- stopping -----------------------------------------------------------------------
+
+/// [`go`] with a stop flag.
+fn go_stoppable(
+    pages: &mut [PreparedPage],
+    fakes: &[&Arc<Fake>],
+    options: &Options,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Report {
+    crate::tiebreak::run_stoppable(
+        pages,
+        &page_images(pages.len()),
+        &tiers(fakes),
+        &FakeCutter::default(),
+        options,
+        Some(stop),
+    )
+}
+
+#[test]
+fn once_the_run_is_asked_to_stop_no_further_call_is_made_and_vision_s_words_stay() {
+    use std::sync::atomic::AtomicBool;
+    // The first call asks the run to stop (as a signal would) and answers
+    // validly. One request at a time: no other call may follow, at any
+    // attempt or tier; the pending disputes keep Vision's word.
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    let one = Fake::new("tier-1", move |s| {
+        flag.store(true, Ordering::SeqCst);
+        Ok(answer_all(s, "B"))
+    });
+    let two = Fake::new("tier-2", |s| Ok(answer_all(s, "B")));
+    let mut pages = [many_disputes()];
+    let before = pages[0].lines.clone();
+    let options = Options {
+        workers: 1,
+        ..Options::default()
+    };
+    let report = go_stoppable(&mut pages, &[&one, &two], &options, &stop);
+    assert_eq!(one.seen.lock().unwrap().len(), 1);
+    assert!(two.seen.lock().unwrap().is_empty());
+    assert_eq!(report.requests.len(), 1);
+    let asked = numbers(&one.seen.lock().unwrap()[0].text);
+    let records = &pages[0].summary.tiebreak_records;
+    for (i, record) in records.iter().enumerate() {
+        if asked.contains(&(i + 1)) {
+            assert_eq!(record.fates[0].1, Fate::ToCandidate(1), "{i}");
+        } else {
+            assert_eq!(
+                record.fates,
+                [("tier-1".to_owned(), Fate::NotSent(NotSent::Stopped))],
+                "{i}"
+            );
+        }
+    }
+    // Words of disputes never asked are as Vision read them.
+    let unasked = records.len() - asked.len();
+    assert!(unasked > 0);
+    let changed = pages[0]
+        .lines
+        .iter()
+        .zip(&before)
+        .flat_map(|(a, b)| a.words.iter().zip(&b.words))
+        .filter(|(a, b)| a.text != b.text)
+        .count();
+    assert_eq!(changed, asked.len());
+}
+
+#[test]
+fn a_retry_due_after_the_stop_is_not_made_and_its_dispute_keeps_vision_s_word() {
+    use std::sync::atomic::AtomicBool;
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    // An invalid reply would be retried; the stop comes first.
+    let fake = Fake::new("tier-1", move |_| {
+        flag.store(true, Ordering::SeqCst);
+        Ok("not json".to_owned())
+    });
+    let mut pages = [doc()];
+    let before = pages[0].lines.clone();
+    let _ = go_stoppable(&mut pages, &[&fake], &Options::default(), &stop);
+    assert_eq!(fake.seen.lock().unwrap().len(), 1, "no retry");
+    assert_eq!(pages[0].lines, before);
+    for record in &pages[0].summary.tiebreak_records {
+        assert_eq!(record.fates, [("tier-1".to_owned(), Fate::Invalid)]);
+    }
+    let stats = &pages[0].summary.tiebreak[0];
+    assert_eq!(
+        (stats.sent, stats.invalid, stats.retries),
+        (2, 2, 0),
+        "{stats}"
+    );
+}
+
+#[test]
+fn a_run_asked_to_stop_before_it_starts_makes_no_call() {
+    use std::sync::atomic::AtomicBool;
+    let stop = AtomicBool::new(true);
+    let fake = Fake::new("tier-1", |s| Ok(answer_all(s, "B")));
+    let mut pages = [doc()];
+    let before = pages[0].lines.clone();
+    let report = go_stoppable(&mut pages, &[&fake], &Options::default(), &stop);
+    assert!(fake.seen.lock().unwrap().is_empty());
+    assert!(report.requests.is_empty());
+    assert_eq!(pages[0].lines, before);
+    let stats = &pages[0].summary.tiebreak[0];
+    assert_eq!(
+        stats.not_sent_why.get(&NotSent::Stopped),
+        Some(&2),
+        "{stats}"
+    );
+}
+
+#[test]
+fn a_retry_asks_only_the_disputes_whose_answer_was_invalid() {
+    // The first answer is right for dispute 1 and names a letter past the
+    // candidates for dispute 2; the retry answers dispute 2.
+    let fake = Fake::new("tier-1", |s| {
+        Ok(if attempt(&s.text) == 0 {
+            answer_with(s, |n| if n == 1 { "B" } else { "F" }.to_owned())
+        } else {
+            answer_all(s, "C")
+        })
+    });
+    let mut pages = [doc()];
+    let _ = go(&mut pages, &[&fake], &Options::default());
+    assert_eq!(
+        texts(&pages[0]),
+        ["alpha bexa gamma delta", "second line epsilo zeta"]
+    );
+    let seen = fake.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(numbers(&seen[1].text), [2]);
+    assert_eq!(
+        seen[1].images.len(),
+        1,
+        "only the retried dispute's picture"
+    );
+}
+
+#[test]
+fn a_single_dispute_still_invalid_after_its_retry_is_not_asked_a_third_time() {
+    let vision = page(vec![text_line("alpha beta gamma delta", 100.0, 100.0)]);
+    let mut pages = [prepared(
+        &vision,
+        &["alpha bexa gamma delta", "alpha beda gamma delta"],
+    )];
+    let fake = Fake::new("tier-1", |_| Ok("not json".to_owned()));
+    let _ = go(&mut pages, &[&fake], &Options::default());
+    assert_eq!(fake.seen.lock().unwrap().len(), 2);
+    assert_eq!(texts(&pages[0]), ["alpha beta gamma delta"]);
+}
+
+#[test]
+fn a_failed_call_is_not_retried_as_an_invalid_answer() {
+    let fake = Fake::new("tier-1", |_| {
+        Err(ReadError::Protocol("the service is down".to_owned()))
+    });
+    let mut pages = [doc()];
+    let _ = go(&mut pages, &[&fake], &Options::default());
+    assert_eq!(fake.seen.lock().unwrap().len(), 1);
+    let stats = &pages[0].summary.tiebreak[0];
+    assert_eq!(stats.retries, 0);
 }
 
 // ---- the digit rule and the context levels ----------------------------------------------
@@ -597,9 +1199,11 @@ fn digit_disputes_are_asked_apart_with_no_document_text_at_every_context_level()
         }
         // The other has the level that was asked for.
         let has = |needle: &str| words.text.contains(needle);
+        // Dispute 2, a digit dispute, is not asked in this request.
+        let gapped = format!("Pay {} office [[other]] now", gap(1));
         match level {
-            Context::Document => assert!(has("DOCUMENT TEXT") && has("Pay [[1]] office [[2]] now")),
-            Context::Paragraph => assert!(has("PARAGRAPH 1") && has("Pay [[1]] office [[2]] now")),
+            Context::Document => assert!(has("DOCUMENT TEXT") && has(&gapped)),
+            Context::Paragraph => assert!(has("PARAGRAPH 1") && has(&gapped)),
             Context::None => assert!(!has("DOCUMENT TEXT") && !has("PARAGRAPH") && !has("[[")),
         }
         let kinds: Vec<(bool, Context)> = report
@@ -618,8 +1222,14 @@ fn the_context_text_has_a_numbered_gap_for_every_disputed_word_and_shows_no_cand
     let _ = go(&mut pages, &[&fake], &Options::default());
     let text = &fake.requests()[0].text;
     let (before, after) = text.split_once("\nDISPUTES\n").expect("a list of disputes");
-    assert!(before.contains("alpha [[1]] gamma delta"), "{before}");
-    assert!(before.contains("second line [[2]] zeta"), "{before}");
+    assert!(
+        before.contains(&format!("alpha {} gamma delta", gap(1))),
+        "{before}"
+    );
+    assert!(
+        before.contains(&format!("second line {} zeta", gap(2))),
+        "{before}"
+    );
     for candidate in ["beta", "bexa", "beda", "epsilon", "epsiln", "epsilo"] {
         assert!(
             !before.contains(candidate),
@@ -643,11 +1253,17 @@ fn the_paragraph_level_shows_only_the_block_of_each_dispute() {
     );
     let text = &fake.requests()[0].text;
     assert!(
-        text.contains("<paragraph-text>\nalpha [[1]] gamma delta\n</paragraph-text>"),
+        text.contains(&format!(
+            "<paragraph-text>\nalpha {} gamma delta\n</paragraph-text>",
+            gap(1)
+        )),
         "{text}"
     );
     assert!(
-        text.contains("<paragraph-text>\nsecond line [[2]] zeta\n</paragraph-text>"),
+        text.contains(&format!(
+            "<paragraph-text>\nsecond line {} zeta\n</paragraph-text>",
+            gap(2)
+        )),
         "{text}"
     );
     assert!(text.contains("PARAGRAPH 1 ("), "{text}");
@@ -657,18 +1273,26 @@ fn the_paragraph_level_shows_only_the_block_of_each_dispute() {
 
 #[test]
 fn a_disputed_word_that_is_not_asked_is_still_a_gap() {
-    // Gamma was skipped by one reader only (no alternative: not asked), beta
-    // is asked. Neither word appears in the document text.
+    // Gamma was skipped by one reader only (with lone omissions off: no
+    // alternative, not asked), beta is asked. Neither word appears in the
+    // document text.
     let vision = page(vec![text_line("alpha beta gamma delta", 100.0, 100.0)]);
     let mut pages = [prepared(
         &vision,
         &["alpha bexa delta", "alpha beda gamma delta"],
     )];
     let fake = Fake::new("tier-1", |s| Ok(answer_all(s, "A")));
-    let _ = go(&mut pages, &[&fake], &Options::default());
+    let options = Options {
+        ask_lone_omissions: false,
+        ..Options::default()
+    };
+    let _ = go(&mut pages, &[&fake], &options);
     let text = &fake.requests()[0].text;
     let (before, _) = text.split_once("\nDISPUTES\n").unwrap();
-    assert!(before.contains("alpha [[1]] [[2]] delta"), "{before}");
+    assert!(
+        before.contains(&format!("alpha {} [[other]] delta", gap(1))),
+        "{before}"
+    );
 }
 
 #[test]
@@ -688,7 +1312,10 @@ fn a_digit_dispute_an_earlier_tier_settled_is_still_a_gap_for_the_next_tier() {
     assert_eq!(asked.len(), 1);
     let text = &asked[0].text;
     assert_eq!(numbers(text), [1]);
-    assert!(text.contains("Pay [[1]] office [[2]] now"), "{text}");
+    assert!(
+        text.contains(&format!("Pay {} office [[other]] now", second_tier_gap(1))),
+        "{text}"
+    );
     for digits in ["42", "4Z", "41"] {
         assert!(!text.contains(digits), "{digits} leaked to tier 2: {text}");
     }
@@ -720,7 +1347,10 @@ fn digits_in_the_context_are_masked_and_gaps_survive() {
         assert_eq!(requests.len(), 1, "{level}");
         let text = &requests[0].text;
         assert!(
-            text.contains("Dated ##/##/#### see B-# [[1]] ok Box # total #,###.## due"),
+            text.contains(&format!(
+                "Dated ##/##/#### see B-# {} ok Box # total #,###.## due",
+                gap(1)
+            )),
             "{level}: {text}"
         );
         assert!(!text.contains("12/31"), "{level}: {text}");
@@ -848,8 +1478,8 @@ fn every_dispute_has_one_picture_in_order_and_the_pictures_are_cut_once_per_page
     assert_eq!(seen[0].images.len(), 2);
     assert_eq!(seen[0].media_types, ["image/png", "image/png"]);
     assert!(seen[0].images[0].ends_with(b"page0:90:90:460:60x2m220+80"));
-    assert!(seen[0].text.contains("Dispute 1 (image 1)"));
-    assert!(seen[0].text.contains("Dispute 2 (image 2)"));
+    assert!(seen[0].text.contains(&heading(1, 1)));
+    assert!(seen[0].text.contains(&heading(2, 2)));
     // The word is shown by a bar in the picture, not named by a count.
     assert!(
         seen[0].system.contains("the one above the black bar"),
@@ -957,11 +1587,14 @@ fn disputes_go_forty_to_a_request_in_document_order() {
         assert_eq!(s.images.len(), numbers(&s.text).len());
     }
     // Every request still shows all 85 gaps: no candidate is ever in place.
+    // Its own disputes' gaps hold their keys, the others' are [[other]].
     for s in &seen {
-        assert!(
-            s.text.contains("[[85]]") && s.text.contains("[[1]]"),
-            "gaps"
-        );
+        let own = numbers(&s.text).len();
+        assert_eq!(s.text.matches("[[").count(), 85, "gaps");
+        assert_eq!(s.text.matches("[[other]]").count(), 85 - own, "gaps");
+        for key in keys_of(&s.text) {
+            assert_eq!(s.text.matches(&format!("[[{key}]]")).count(), 1);
+        }
     }
     let stats = &pages[0].summary.tiebreak[0];
     assert_eq!((stats.sent, stats.to_other, stats.requests), (85, 85, 3));
@@ -1011,7 +1644,10 @@ fn one_request_covers_the_whole_document_and_each_page_is_corrected() {
     let text = &fake.requests()[0].text;
     assert_eq!(numbers(text), [1, 2, 3], "numbered across pages");
     assert!(text.contains("--- page break ---"), "{text}");
-    assert!(text.contains("omega [[3]] chi phi"), "{text}");
+    assert!(
+        text.contains(&format!("omega {} chi phi", gap(3))),
+        "{text}"
+    );
     assert_eq!(
         texts(&pages[0]),
         ["alpha beda gamma delta", "second line epsilo zeta"]
@@ -1133,7 +1769,7 @@ fn the_instructions_are_the_system_part_and_the_user_part_is_only_data() {
             },
         );
         let seen = fake.requests();
-        assert_eq!(seen[0].system, instruction(with_text), "{level}");
+        assert_eq!(seen[0].system, instruction(with_text, false), "{level}");
         assert!(!seen[0].text.contains("Several OCR systems"), "{level}");
         assert!(!seen[0].text.contains("JSON object"), "{level}");
     }
@@ -1146,7 +1782,7 @@ fn the_instructions_are_the_system_part_and_the_user_part_is_only_data() {
         .iter()
         .filter(|s| !s.text.contains("DOCUMENT"))
     {
-        assert_eq!(seen.system, instruction(false));
+        assert_eq!(seen.system, instruction(false, false));
     }
 }
 
@@ -1195,7 +1831,10 @@ fn page_text_that_looks_like_a_delimiter_or_a_gap_is_escaped() {
         );
         // The only gap is the disputed word's own.
         assert_eq!(before.matches("[[").count(), 1, "{level}: {before}");
-        assert!(before.contains("alpha [[1]] "), "{level}: {before}");
+        assert!(
+            before.contains(&format!("alpha {} ", gap(1))),
+            "{level}: {before}"
+        );
     }
 }
 
@@ -1295,11 +1934,7 @@ fn a_batch_whose_pictures_pass_the_byte_budget_is_split_into_requests() {
         // request shows the gaps of the disputes that are in the others.
         assert_eq!(pages[0].summary.tiebreak[0].sent, 2);
         for s in fake.requests() {
-            assert!(
-                s.text.contains("[[1]]") && s.text.contains("[[2]]"),
-                "{}",
-                s.text
-            );
+            assert_eq!(s.text.matches("[[").count(), 2, "{}", s.text);
         }
     }
 }
@@ -1369,6 +2004,112 @@ fn a_line_too_long_for_4000_px_even_at_1x_is_not_sent() {
 /// Lines 1 and 2 overlap deeply; the dispute in line 1 is not sent, the one
 /// in the far line is.
 #[test]
+fn a_crowded_picture_is_sent_with_the_other_line_faded_when_that_is_on() {
+    // "omega psi" starts at 425, 5 px inside the crop of the first line
+    // (alpha .. gamma, 100..420, crop 90..430), beside it.
+    let vision = page(vec![
+        text_line("alpha beta gamma", 100.0, 100.0),
+        text_line("omega psi", 425.0, 100.0),
+    ]);
+    let readings = ["alpha bexa gamma omega psi", "alpha beda gamma omega psi"];
+    for dim in [true, false] {
+        let mut pages = [prepared(&vision, &readings)];
+        assert_eq!(pages[0].summary.disputed.len(), 1);
+        let fake = Fake::new("tier-1", |s| Ok(answer_all(s, "B")));
+        let cutter = FakeCutter::default();
+        let options = Options {
+            dim_crowded: dim,
+            ..Options::default()
+        };
+        let report = run(
+            &mut pages,
+            &page_images(1),
+            &tiers(&[&fake]),
+            &cutter,
+            &options,
+        );
+        let stats = &pages[0].summary.tiebreak[0];
+        if !dim {
+            assert!(report.requests.is_empty());
+            assert_eq!(stats.not_sent_why.get(&NotSent::Crowded), Some(&1));
+            assert!(cutter.dims.lock().unwrap().is_empty());
+            continue;
+        }
+        assert_eq!(report.requests.len(), 1);
+        assert!(texts(&pages[0])[0].starts_with("alpha bexa gamma"));
+        // The faded part: omega's box inside the crop, less the 6 px kept
+        // clear around gamma (which ends at 420).
+        let dims = cutter.dims.lock().unwrap().clone();
+        assert_eq!(
+            dims,
+            [vec![vec![PixelRect {
+                x: 426,
+                y: 100,
+                width: 4,
+                height: 40
+            }]]]
+        );
+        let seen = fake.requests();
+        assert!(seen[0].images[0].ends_with(b"dim1"));
+        // The instructions say what the fading is.
+        assert!(
+            seen[0].system.contains("faded to light grey"),
+            "{}",
+            seen[0].system
+        );
+        assert!(pages[0].summary.tiebreak_records[0].dimmed);
+        let shown = pages[0].summary.with_text().to_string();
+        assert!(shown.contains("(neighbours faded)"), "{shown}");
+    }
+}
+
+#[test]
+fn a_request_without_a_faded_picture_does_not_mention_fading() {
+    let fake = Fake::new("tier-1", |s| Ok(answer_all(s, "A")));
+    let mut pages = [doc()];
+    let _ = go(&mut pages, &[&fake], &Options::default());
+    assert!(!fake.requests()[0].system.contains("faded"));
+}
+
+#[test]
+fn a_cutter_that_cannot_fade_costs_only_the_crowded_dispute() {
+    // The default `cut_scaled_dimmed` refuses a job with something to fade.
+    struct Plain(FakeCutter);
+    impl Cutter for Plain {
+        fn cut(&self, image: &[u8], rects: &[PixelRect]) -> Vec<Result<Vec<u8>, String>> {
+            self.0.cut(image, rects)
+        }
+        fn cut_scaled(&self, image: &[u8], jobs: &[ScaledRect]) -> Vec<Result<Vec<u8>, String>> {
+            self.0.cut_scaled(image, jobs)
+        }
+    }
+    let vision = page(vec![
+        text_line("alpha beta gamma", 100.0, 100.0),
+        text_line("omega psi", 425.0, 100.0),
+        text_line("far away zeta", 100.0, 900.0),
+    ]);
+    let mut pages = [prepared(
+        &vision,
+        &[
+            "alpha bexa gamma omega psi far away zetx",
+            "alpha beda gamma omega psi far away zety",
+        ],
+    )];
+    assert_eq!(pages[0].summary.disputed.len(), 2);
+    let fake = Fake::new("tier-1", |s| Ok(answer_all(s, "B")));
+    let _ = run(
+        &mut pages,
+        &page_images(1),
+        &tiers(&[&fake]),
+        &Plain(FakeCutter::default()),
+        &Options::default(),
+    );
+    assert_eq!(numbers(&fake.requests()[0].text), [2]);
+    let stats = &pages[0].summary.tiebreak[0];
+    assert_eq!(stats.not_sent_why.get(&NotSent::NoCrop), Some(&1));
+}
+
+#[test]
 fn a_dispute_whose_picture_would_show_another_line_is_not_sent() {
     let vision = page(vec![
         text_line("alpha beta gamma", 100.0, 100.0),
@@ -1396,7 +2137,7 @@ fn a_dispute_whose_picture_would_show_another_line_is_not_sent() {
     );
     // The word that was not sent keeps Vision's text and is still a gap.
     assert_eq!(texts(&pages[0])[0], "alpha beta gamma");
-    assert!(seen[0].text.contains("[[1]]"), "{}", seen[0].text);
+    assert!(seen[0].text.contains("[[other]]"), "{}", seen[0].text);
 }
 
 /// A page with a long block that no dispute is in, so the document level is
@@ -1515,14 +2256,17 @@ fn count_doc() -> PreparedPage {
 }
 
 fn is_count_request(seen: &Seen) -> bool {
-    seen.system == crate::tiebreak::request::count_instruction()
+    seen.system == crate::tiebreak::request::count_instruction(false)
 }
 
 #[test]
 fn a_count_dispute_is_asked_apart_with_the_count_instructions_and_its_pick_is_applied() {
     let fake = Fake::new("tier-1", |s| {
         Ok(if is_count_request(s) {
-            r#"{"1": {"count": "3 stars, a dash, 3 stars, a dash, 5336", "pick": "B"}}"#.to_owned()
+            keyed(
+                s,
+                r#"{"1": {"count": "3 stars, a dash, 3 stars, a dash, 5336", "pick": "B"}}"#,
+            )
         } else {
             answer_all(s, "A")
         })
@@ -1621,7 +2365,7 @@ fn a_count_answer_outside_the_candidates_or_in_the_plain_format_keeps_vision_s_w
     ] {
         let fake = Fake::new("tier-1", move |s| {
             Ok(if is_count_request(s) {
-                reply.to_owned()
+                keyed(s, reply)
             } else {
                 answer_all(s, "A")
             })
@@ -1646,7 +2390,7 @@ fn a_count_that_is_blank_or_not_text_once_decoded_keeps_vision_s_word() {
         let reply = format!(r#"{{"1":{{"count":"{count}","pick":"B"}}}}"#).replace("BS", r"\");
         let fake = Fake::new("tier-1", move |s| {
             Ok(if is_count_request(s) {
-                reply.clone()
+                keyed(s, &reply)
             } else {
                 answer_all(s, "A")
             })
@@ -1657,7 +2401,7 @@ fn a_count_that_is_blank_or_not_text_once_decoded_keeps_vision_s_word() {
         )];
         assert_eq!(pages[0].summary.count_disputes(), 1);
         let _ = go(&mut pages, &[&fake], &Options::default());
-        assert_eq!(fake.requests().len(), 1, "{count}");
+        assert_eq!(fake.requests().len(), 2, "the request and a retry: {count}");
         assert_eq!(texts(&pages[0]), ["Account A000 END"], "{count}");
         let stats = &pages[0].summary.tiebreak[0];
         assert_eq!((stats.invalid, stats.to_other), (1, 0), "{count}");
@@ -1665,7 +2409,7 @@ fn a_count_that_is_blank_or_not_text_once_decoded_keeps_vision_s_word() {
     // The same answer with a count in it picks B.
     let fake = Fake::new("tier-1", |s| {
         Ok(if is_count_request(s) {
-            r#"{"1":{"count":"A, 4 zeros","pick":"B"}}"#.to_owned()
+            keyed(s, r#"{"1":{"count":"A, 4 zeros","pick":"B"}}"#)
         } else {
             answer_all(s, "A")
         })
@@ -1703,7 +2447,7 @@ fn a_count_variant_after_many_other_variants_is_still_a_candidate() {
     );
     let fake = Fake::new("tier-1", |s| {
         Ok(if is_count_request(s) {
-            r#"{"1": {"count": "A, 4 zeros", "pick": "B"}}"#.to_owned()
+            keyed(s, r#"{"1": {"count": "A, 4 zeros", "pick": "B"}}"#)
         } else {
             answer_all(s, "A")
         })
@@ -1787,7 +2531,7 @@ fn with_no_tier_a_count_dispute_keeps_vision_s_word_and_is_labelled() {
 fn the_tiebreak_record_of_a_count_dispute_is_labelled() {
     let fake = Fake::new("tier-1", |s| {
         Ok(if is_count_request(s) {
-            r#"{"1": {"count": "unclear", "pick": "?"}}"#.to_owned()
+            keyed(s, r#"{"1": {"count": "unclear", "pick": "?"}}"#)
         } else {
             answer_all(s, "A")
         })

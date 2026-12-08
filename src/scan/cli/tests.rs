@@ -49,6 +49,7 @@ fn the_host_alone_gets_every_default() {
     assert_eq!(a.reader_timeout, crate::reader::DEFAULT_TIMEOUT);
     assert!(!a.allow_remote_readers && !a.show_text && !a.strict);
     assert_eq!(a.tiebreak_context, Context::default());
+    assert!(!a.tiebreak_omissions, "lone omissions are off by default");
     assert_eq!(a.orientation, crate::orient::Setting::Auto);
 }
 
@@ -102,6 +103,7 @@ fn a_full_command_line_parses() {
         "claude:sonnet",
         "--tiebreak-context",
         "paragraph",
+        "--tiebreak-omissions",
     ])
     .unwrap();
     assert_eq!(a.host, "scanner.local");
@@ -122,6 +124,7 @@ fn a_full_command_line_parses() {
     assert!(a.show_text && a.strict);
     assert_eq!(a.tiebreaks.len(), 1);
     assert_eq!(a.tiebreak_context, Context::Paragraph);
+    assert!(a.tiebreak_omissions);
 }
 
 #[test]

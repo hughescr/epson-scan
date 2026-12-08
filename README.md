@@ -50,7 +50,8 @@ scand process --out FILE.pdf [--reader SPEC]... [--workers N] [--dpi N] \
     [--expected FILE.json] [--dump-readings DIR] [--reader-timeout SECS] \
     [--allow-remote-readers] [--show-text] [--strict] \
     [--orientation auto|off|0|90|180|270] [--allow-damaged-vision] \
-    [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none] PAGE.jpg...
+    [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none] \
+    [--tiebreak-omissions] PAGE.jpg...
 ```
 
 Runs the whole OCR pipeline on scanner JPEGs and writes one searchable PDF
@@ -180,21 +181,41 @@ extra leaves the machine. Per tier, over the disputes no earlier tier settled:
 
 - **Candidates.** Vision's text, then every distinct text that a reader read in
   that place, including a replacement the correction step held back (dissimilar,
-  or by the digit rule). "Nothing is printed here" is a candidate only if at
-  least two readers read nothing there; choosing it removes the word from the
-  text layer. The tiebreaker may pick only among the candidates, or say "?"
-  (cannot tell); anything else is invalid and leaves the dispute open.
+  or by the digit rule). "Nothing is printed here" is a candidate if at least
+  two readers read nothing there; choosing it removes the word from the text
+  layer. A word that exactly one reader left out, where no reader read another
+  text (a *lone omission*), is not asked by default and keeps Vision's word;
+  `--tiebreak-omissions` (config `tiebreak_omissions`) asks it as Vision's
+  word against nothing, except when Vision's word holds an ASCII digit: such a
+  word is never removed on one reader's omission. The tiebreaker may pick only among the
+  candidates, or say "?" (cannot tell); anything else is invalid and leaves
+  the dispute open.
+- **Fill only.** A dispute whose readings all differ from Vision's word only
+  in leader or rule characters (runs of three or more dots, dashes,
+  underscores, equals signs or tildes, of any length or kind, also when a
+  reader leaves the run out or reads it as a word of its own) is not asked:
+  Vision's word stays, and the summary counts it as *fill only*; it is still a
+  gap in the text sent for other disputes. A masked number (bullets, stars,
+  `#`, or two or more `x` in any case) is never fill only; nor is a dash run
+  of weight under 5 between letters or digits (`10---20`, a separator), nor a
+  dispute in which taking the runs out changes where words begin and end
+  (`US...CA` against `US CA`), nor one in which any other character differs.
 - **Requests.** The disputes of the document are asked in requests of at most
   40 disputes and 40 pictures, at most 16 MiB of encoded pictures and at most
   256 KiB of text. The fixed instructions are the *system* part of the request
   (the Claude CLI's `--system-prompt`; an OpenAI `system` message). The *user*
   part is data: the context text between `<document-text>` or
-  `<paragraph-text>` tags, then, per dispute, its number, its picture's number
-  and its lettered candidates. In the context text every disputed word is
-  replaced by a numbered gap such as `[[7]]`: a word that was ever disputed is
-  a gap in the text of every tier, asked or not and settled or not, so no
-  candidate is ever shown in place of a gap and a later tier cannot see an
-  earlier tier's answer. `--tiebreak-context` sets the text: `document` (the
+  `<paragraph-text>` tags, then, per dispute, its key (five lower-case
+  consonants, no letter twice in a row, never a number), its picture's number
+  and its lettered candidates. Every call of a run, first or retry, half or
+  later tier, gets keys no other call of that run had; a key never holds a
+  consonant-only word or abbreviation, never equals the instructions'
+  examples (`kqzbt`, `tvhnd`), and never occurs in the page text or the
+  request's candidates. In the context text every disputed word is replaced by
+  a gap: `[[kqzbt]]` for a dispute of the request, `[[other]]` for any other.
+  So a word that was ever disputed is a gap in the text of every tier, asked
+  or not and settled or not, so no candidate is ever shown in place of a gap and
+  a later tier cannot see an earlier tier's answer. `--tiebreak-context` sets the text: `document` (the
   default), `paragraph` (only the layout block that holds each dispute) or
   `none` (no text). A request whose text would pass 256 KiB falls back from
   `document` to `paragraph` to `none` for that request only (counted in the
@@ -250,22 +271,43 @@ extra leaves the machine. Per tier, over the disputes no earlier tier settled:
   marked by a solid black bar in a white band that is *added* under the
   picture (24 px high; no scanned pixel is drawn over), as wide as the word;
   the instructions say "the word in question is the one above the black bar".
-  A dispute is not asked, and is counted with its reason, if its word's box is
-  degenerate or mostly outside its line or the page, if another line's box
-  reaches into the picture by more than a tenth of the median line height, if
-  the picture is over 4000 px on a side even at 1x, or if one picture alone is
-  over 16 MiB. Pictures are cut for one batch of requests at a time and
-  dropped when the request returns.
-- **Answer.** One JSON object that maps each dispute number to a candidate
-  letter or `"?"`. One surrounding code fence is tolerated; anything else is
-  invalid and leaves every dispute of that request open for the next tier. A
-  failed or timed-out request never fails the document: its disputes go to the
-  next tier, and a dispute no tier settles keeps Vision's word.
+  Where another line's box still reaches into the picture by more than a
+  tenth of the median line height (a *sliver*), that part of it is faded to
+  light grey (white at 80 % laid over the union of the faded parts once, so
+  overlaps fade alike; the line's own words and a margin of 0.15 line height
+  around them are never faded), and the instructions say that faded parts
+  belong to other lines. Fading is presentation, not redaction: the faded
+  ink is still in the picture that is sent. A dispute is not asked, and is
+  counted with its reason, if its word's box is degenerate or mostly outside
+  its line or the page, if more than a sliver of another line's box would
+  stay unfaded (inside that margin, over one of the line's own words, or lost
+  to rounding to whole pixels), if the picture is over 4000 px on a side
+  even at 1x, or if one picture alone is over 16 MiB. Pictures are cut for
+  one batch of requests at a time and dropped when the request returns.
+- **Answer.** One JSON object that maps each dispute key to a candidate
+  letter or `"?"`. One surrounding code fence is tolerated; any other shape,
+  or a key that was not asked (such as a picture number, or a key of an
+  earlier call, so a reply replayed for a retry is invalid), makes the reply
+  invalid; only JSON whitespace (space, tab, line feed, carriage return) may
+  pad it. The disputes whose answer was invalid are asked again with new
+  keys, once together and then (if two or more are still invalid) in two
+  halves: at most four calls per request, and an answer is never matched to
+  a dispute by guesswork. A dispute still invalid after that, and every
+  dispute of a failed or timed-out request, goes to the next tier; a failed
+  request never fails the document, and a dispute no tier settles keeps
+  Vision's word. Once the job is asked to stop (the daemon's stop), no
+  further call is made, first, retry or later tier: the disputes not yet
+  settled keep Vision's word (counted as *stopped before asking*).
 - **Applying.** A dispute settled on another candidate changes the word's text,
   one settled on "nothing" removes the word; word positions stay Vision's. The
   summary lists, per page and tier, the disputes sent (and how many on a count), settled to Vision's word,
   settled to another candidate, removed, cannot-tell, invalid and failed, the
-  request count and the wall time. Words removed on purpose are not counted as
+  disputes not asked with their reasons, the request count (and how many of
+  those requests were retries after an invalid answer) and the wall time.
+  With `--show-text`, a dispute asked as a lone omission (with
+  `--tiebreak-omissions`) is labelled *(one
+  reader saw nothing)* and one whose picture had neighbours faded
+  *(neighbours faded)*. Words removed on purpose are not counted as
   missing from the text layer.
 
 A `claude:` tier runs the Claude Code CLI with the images in one stream-json
@@ -633,7 +675,7 @@ scand scan HOST [--port 1865] [--dpi 300] [--out-dir DIR] [--spool-dir DIR] \
     [--blank-check ocr|pixels] [--blank-threshold X] \
     [--reader SPEC]... [--workers N] [--reader-timeout SECS] [--allow-remote-readers] \
     [--show-text] [--strict] [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none] \
-    [--orientation auto|off|0|90|180|270] [--allow-damaged-vision] \
+    [--tiebreak-omissions] [--orientation auto|off|0|90|180|270] [--allow-damaged-vision] \
     [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS]
 ```
 
@@ -838,7 +880,8 @@ scand daemon [--config FILE] [--print-config] [--observe-only] [--duration SECS]
     [--scanner-address IP] [--scanner-fingerprint HEX] [--settle SECS] \
     [--notify | --no-notify] [--pin-file FILE] \
     [--shutdown-wait SECS] [the settings of scand scan: --dpi, --out-dir, --spool-dir,
-    --reader, --tiebreak, --tiebreak-context, --orientation, --workers, --reader-timeout,
+    --reader, --tiebreak, --tiebreak-context, --tiebreak-omissions, --orientation, --workers,
+    --reader-timeout,
     --allow-remote-readers, --name-model, --name-context, --name-timeout,
     --keep-spool, --on-failure, --blank-check, --blank-threshold, --strict,
     --allow-damaged-vision]
@@ -858,7 +901,7 @@ runs until it gets `SIGTERM` or `SIGINT` (Ctrl-C) and does this:
    then present while its status answers.
 2. **Checks Vision** (see "Vision self-check: `scand doctor`" below), first
    at start, before recovery: a damaged model is repaired by removing
-   `scand`'s model cache and restarting the daemon (at most 3 times). A model
+   `scand`'s model cache and restarting the daemon (at most 14 times). A model
    that is still damaged does not stop the daemon (launchd would only start it
    again): it logs the problem, posts a notice, skips recovery (an interrupted
    job stays in the spool for the next start), and refuses every job before
@@ -993,7 +1036,8 @@ specs name models, never keys).
 }
 ```
 
-The keys are `readers`, `tiebreaks`, `tiebreak_context`, `orientation`, `out_dir`,
+The keys are `readers`, `tiebreaks`, `tiebreak_context`, `tiebreak_omissions`
+(`false`, the default, or `true`: `--tiebreak-omissions`), `orientation`, `out_dir`,
 `spool_dir`, `dpi`, `settle_seconds`, `notify`, `workers`,
 `reader_timeout_seconds`, `allow_remote_readers`, `name_model`, `name_context`,
 `name_timeout_seconds`, `blank_check`, `blank_threshold`, `on_failure`, `keep_spool`, `strict`,
@@ -1094,11 +1138,14 @@ macOS compiles Apple Vision's text model separately for each executable
 `~/Library/Caches/<name>/com.apple.e5rt.e5bundlecache`, and reuses it until
 that directory is removed (a rebuild under the same name was seen to keep
 it; a different program copied under the name compiled a new one). Some
-compiles come out damaged, at random: such a
+compiles come out damaged: such a
 model silently drops whole lines of some widths, on every run, with no error.
 Measured on this Mac: 35 of 84 fresh compiles were damaged (DESIGN.md,
 "Vision model self-check", has the numbers and the effects; a damaged model
-lost up to 78 % of a page's words).
+lost up to 78 % of a page's words). The repair limits below assume that each
+compile is damaged independently of the last; that is an assumption, not a
+measurement: runs of 3 and of 7 damaged compiles in a row were seen under
+heavy machine load, cause unknown.
 
 So every program here that reads with Vision checks it first. The first
 `TextRecognizer` in a process reads six built-in lines of text (each a few KB,
@@ -1106,14 +1153,25 @@ compiled into the binary) and compares the readings with the known text,
 exactly; a sound model reads all six right, and every damaged compile seen in
 the measurements read at least three of them wrong. The check runs once per
 process, costs about half a second when the model is already compiled (plus
-the compile, 30 to 120 s, the first time a name is used), and never looks at
+the compile the first time a name is used: 30 to 120 s on a machine not busy
+with other work, an estimate), and never looks at
 Apple's cache
 file format to decide.
 
 When the check fails, `scand process`, `scand scan`, `scand daemon`, `corpus
 triage` and `panel collect` repair it: they remove that program's own model
 cache directory and start themselves again (the same arguments), which
-compiles a fresh model; at most 3 removals and 6 restarts in a row. Nothing
+compiles a fresh model; at most 14 removals and 28 restarts in a row, so
+that a refusal by bad luck alone is rarer than 1 in 10,000 fresh installs.
+Each repair first prints that it is attempting the removal (the lock may
+not be had, and then nothing is removed) and how long it may take: a compile
+takes 30 to 120 s on a machine not busy with other work (an estimate, longer
+under load) and most installs need one or two; if every compile left came
+out damaged, the wait before a refusal would be about 35 minutes. A check
+that does not finish within 300 s (*hung*) is never repaired: Vision may
+still be using the cache, so it is not removed; the command stops with exit
+status 7 and a message that the model "could not be checked", which says
+to remove the cache by hand while no copy of the program runs. Nothing
 else is deleted: only
 `~/Library/Caches/<this program's name>/com.apple.e5rt.e5bundlecache`, reached
 from the home folder without following symbolic links and without crossing
@@ -1135,9 +1193,10 @@ would remove. It also lists any directory that a removal renamed and could
 not finish removing (`com.apple.e5rt.e5bundlecache.scand-removing-…`): those
 are never removed automatically; delete them by hand. Exit status: 0 sound,
 7 damaged, 1 not checked (Vision cannot run here, such as inside the Claude
-command sandbox, or the lock could not be taken), 2 usage error. `scand doctor --repair`
-does the repair when the model is damaged, then prints the check of the fresh
-model.
+command sandbox, the lock could not be taken, or the check hung), 2 usage
+error. `scand doctor --repair` does the repair when the model is damaged,
+then prints the check of the fresh model; after a hung check it removes
+nothing.
 
 The cache belongs to the executable's name, so a copy or a symbolic link under
 another name has its own model: check the name you run.
@@ -2369,7 +2428,7 @@ Every test that uses Vision starts with the Vision self-check of its own test
 binary (`scand::vision::health::vision_for_test`). Each test binary name
 (`vision_page-<hash>` and so on) compiles its own Vision model the first time
 it runs, with its own chance of damage. If the model is damaged, the test binary removes its own model cache and runs
-itself again with the same arguments (its output says so; at most 3 times);
+itself again with the same arguments (its output says so; at most 14 times);
 if that does not help, its Vision tests fail with "Vision model cache
 damaged for this test binary".
 

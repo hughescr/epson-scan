@@ -8,6 +8,7 @@
 //!            [--reader SPEC]... [--workers N] [--reader-timeout SECS]
 //!            [--allow-remote-readers] [--show-text] [--strict]
 //!            [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]
+//!            [--tiebreak-omissions]
 //!            [--orientation auto|off|0|90|180|270] [--allow-damaged-vision]
 //!            [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]
 //!            [--paddle-min-pixels N] [--paddle-strip-lines N]
@@ -109,7 +110,7 @@ const USAGE: &str = "usage: scand scan <host> [--port 1865] [--dpi 300] [--out-d
 [--blank-threshold X] [--blank-check ocr|pixels]\n  \
 [--reader SPEC]... [--workers N] [--reader-timeout SECS] [--allow-remote-readers]\n  \
 [--show-text] [--strict] [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]\n  \
-[--orientation auto|off|0|90|180|270] [--allow-damaged-vision]\n  \
+[--tiebreak-omissions] [--orientation auto|off|0|90|180|270] [--allow-damaged-vision]\n  \
 [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]\n  \
 [--paddle-min-pixels N] [--paddle-strip-lines N] [--ovis-glyph-px N] [--ovis-compact]\n  \
 [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS]";
@@ -143,6 +144,8 @@ pub struct Args {
     pub allow_damaged_vision: bool,
     pub tiebreaks: Vec<Box<dyn Reader>>,
     pub tiebreak_context: Context,
+    /// `--tiebreak-omissions`.
+    pub tiebreak_omissions: bool,
     /// What to do about each page's orientation (`--orientation`).
     pub orientation: orient::Setting,
     /// The model that writes the title: `--name-model`, unless
@@ -188,6 +191,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
     let mut allow_remote_readers = false;
     let mut show_text = false;
     let mut strict = false;
+    let mut tiebreak_omissions = false;
     let mut allow_damaged_vision = false;
 
     let mut rest = args.iter();
@@ -293,6 +297,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
             "--allow-remote-readers" => allow_remote_readers = true,
             "--show-text" => show_text = true,
             "--strict" => strict = true,
+            "--tiebreak-omissions" => tiebreak_omissions = true,
             "--allow-damaged-vision" => allow_damaged_vision = true,
             other => return Err(format!("unknown option {other}")),
         }
@@ -353,6 +358,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
         allow_damaged_vision,
         tiebreaks: parse_tiebreaks(&tiebreak_specs, &options)?,
         tiebreak_context: tiebreak_context.unwrap_or_default(),
+        tiebreak_omissions,
         orientation: orientation.unwrap_or_default(),
         name_model,
         name_context,
@@ -501,6 +507,7 @@ fn job_settings<'a>(parsed: &'a Args, out_dir: &'a Path) -> Settings<'a> {
         readers: &parsed.readers,
         tiebreaks: &parsed.tiebreaks,
         tiebreak_context: parsed.tiebreak_context,
+        tiebreak_omissions: parsed.tiebreak_omissions,
         orientation: parsed.orientation,
         strict: parsed.strict,
         show_text: parsed.show_text,

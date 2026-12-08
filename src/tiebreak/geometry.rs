@@ -56,6 +56,28 @@
 //!   columns meet fewer other lines).
 //!
 //! The crowding check, the bar and the size limits are as for a line picture.
+//!
+//! # Crowded lines
+//!
+//! A picture that another line crowds (lines set close together, a small
+//! label printed over a form field, a line of another column beside this
+//! one) is not refused when the caller asks for fading
+//! ([`PageGeometry::picture`] with `dim`, the tiebreaker's
+//! [`Options::dim_crowded`](super::Options::dim_crowded)): the parts of
+//! each crowding box inside the picture are faded to light grey
+//! ([`crate::imageio::DecodedImage::crop_png_marked_dimmed`]), except within
+//! [`DIM_PROTECT_FACTOR`] x the median line height of the line's own word
+//! boxes, so the line stands out and its own ink is never faded. Only whole
+//! pixels are faded (each piece's edges are rounded inwards). If more than a
+//! sliver of a crowding box would stay unfaded, inside that protected halo
+//! (a box that covers one of the line's own words is in it) or lost to the
+//! rounding, the dispute is still not sent ([`Refusal::Crowded`]); so is one
+//! whose fading would take more than [`MAX_DIMS`] rectangles. The frame, the
+//! bar and the enlargement are those of the picture without fading.
+//!
+//! Fading is presentation, not redaction: the faded ink is still in the
+//! picture, lighter, and is sent with it. With fading on, some pictures that
+//! another line crowds are sent that would be refused without it.
 
 use crate::imageio::{MARK_BAND, Mark, PixelRect};
 use crate::pipeline::crop::median_line_height;
@@ -99,6 +121,16 @@ pub const COUNT_CONTEXT_FACTOR: f64 = 1.0;
 /// The most rounds of narrowing a count dispute's picture away from
 /// crowding boxes before the last resort (see [`PageGeometry::count_crop`]).
 const COUNT_ROUNDS: usize = 32;
+
+/// How far around each of the line's own word boxes nothing is faded, as a
+/// multiple of the page's median line height (the block masks' own halo,
+/// [`crate::pipeline::crop::mask::OWN_HALO`]): the ascenders, descenders
+/// and punctuation just outside Vision's tight boxes.
+pub const DIM_PROTECT_FACTOR: f64 = 0.15;
+
+/// The most rectangles one picture fades; a picture that would need more
+/// stays crowded.
+pub const MAX_DIMS: usize = 256;
 
 /// How a picture is framed and enlarged.
 #[derive(Debug, Clone, Copy)]
@@ -219,7 +251,25 @@ impl<'a> PageGeometry<'a> {
     /// # Errors
     /// A [`Refusal`] says why the dispute gets no picture.
     pub fn crop(&self, line: usize, word: usize) -> Result<LineCrop, Refusal> {
-        self.frame(line, word, LINE)
+        self.frame(line, word, LINE, false).map(|(crop, _)| crop)
+    }
+
+    /// The picture of word `word` of line `line`: [`Self::count_crop`] for
+    /// a count dispute (`count`), else [`Self::crop`]. With `dim`, a picture
+    /// that another line crowds is made all the same where the crowding can
+    /// be faded (see the module docs, "Crowded lines"): the second value is
+    /// then the rectangles to fade, else it is empty.
+    ///
+    /// # Errors
+    /// A [`Refusal`] says why the dispute gets no picture.
+    pub fn picture(
+        &self,
+        line: usize,
+        word: usize,
+        count: bool,
+        dim: bool,
+    ) -> Result<(LineCrop, Vec<PixelRect>), Refusal> {
+        self.frame(line, word, if count { COUNT } else { LINE }, dim)
     }
 
     /// The picture of a count dispute for word `word` of line `line`: the
@@ -230,10 +280,16 @@ impl<'a> PageGeometry<'a> {
     /// # Errors
     /// A [`Refusal`] says why the dispute gets no picture.
     pub fn count_crop(&self, line: usize, word: usize) -> Result<LineCrop, Refusal> {
-        self.frame(line, word, COUNT)
+        self.frame(line, word, COUNT, false).map(|(crop, _)| crop)
     }
 
-    fn frame(&self, line: usize, word: usize, shape: Shape) -> Result<LineCrop, Refusal> {
+    fn frame(
+        &self,
+        line: usize,
+        word: usize,
+        shape: Shape,
+        dim: bool,
+    ) -> Result<(LineCrop, Vec<PixelRect>), Refusal> {
         let page = self.page;
         let l = page.lines.get(line).ok_or(Refusal::NoBox)?;
         let w = l.words.get(word).ok_or(Refusal::NoBox)?;
@@ -267,10 +323,8 @@ impl<'a> PageGeometry<'a> {
         let line_rows = self.rows(line, &union, line_columns);
         let Some(factor) = shape.around else {
             let rect = rectangle(line_columns, line_rows).ok_or(Refusal::BadTarget)?;
-            if self.crowding(line, rect).next().is_some() {
-                return Err(Refusal::Crowded);
-            }
-            return self.finish(l, &target, rect, shape);
+            let dims = self.uncrowd(line, rect, dim)?;
+            return Ok((self.finish(l, &target, rect, shape)?, dims));
         };
 
         // A count picture: the target and its context, never wider than the
@@ -316,7 +370,7 @@ impl<'a> PageGeometry<'a> {
             }
             if !crowded {
                 if let Ok(crop) = self.finish(l, &target, rect, shape) {
-                    return Ok(crop);
+                    return Ok((crop, Vec::new()));
                 }
                 break;
             }
@@ -332,10 +386,93 @@ impl<'a> PageGeometry<'a> {
         // never refused where the line picture is not.
         let rect =
             rectangle(self.columns(least.0, least.1), line_rows).ok_or(Refusal::BadTarget)?;
-        if self.crowding(line, rect).next().is_some() {
+        let dims = self.uncrowd(line, rect, dim)?;
+        Ok((self.finish(l, &target, rect, shape)?, dims))
+    }
+
+    /// For a picture `rect` of line `line`: nothing to fade if no other
+    /// line crowds it; else, with `dim`, the rectangles to fade (see the
+    /// module docs, "Crowded lines"; they may overlap), or
+    /// [`Refusal::Crowded`] when more than a sliver of a crowding box would
+    /// stay unfaded (in the line's own protected zone, or lost to rounding
+    /// to whole pixels), or the fading would take more than [`MAX_DIMS`]
+    /// rectangles.
+    fn uncrowd(&self, line: usize, rect: PixelRect, dim: bool) -> Result<Vec<PixelRect>, Refusal> {
+        let mut crowding = self.crowding(line, rect).peekable();
+        if crowding.peek().is_none() {
+            return Ok(Vec::new());
+        }
+        if !dim {
             return Err(Refusal::Crowded);
         }
-        self.finish(l, &target, rect, shape)
+        let crop = [
+            f64::from(rect.x),
+            f64::from(rect.y),
+            f64::from(rect.x + rect.width),
+            f64::from(rect.y + rect.height),
+        ];
+        let grow = DIM_PROTECT_FACTOR * self.median;
+        let own = self.boxes.get(line).map_or(&[][..], Vec::as_slice);
+        let protected: Vec<Edges> = own
+            .iter()
+            .map(|(_, e)| [e[0] - grow, e[1] - grow, e[2] + grow, e[3] + grow])
+            .collect();
+        // More than a sliver across, both ways.
+        let fat = |r: &Edges| (r[2] - r[0]).min(r[3] - r[1]) > self.sliver;
+        let mut dims = Vec::new();
+        for o in crowding {
+            let Some(inside) = intersection(&o, &crop) else {
+                continue;
+            };
+            // What fading leaves of the crowding box: the part inside the
+            // protected halo of the line's own words (a box that covers a
+            // word of the line is in it too). More than a sliver of another
+            // line's ink would stay in plain view: the picture stays
+            // crowded.
+            let kept: Vec<Edges> = protected
+                .iter()
+                .filter_map(|p| intersection(&inside, p))
+                .collect();
+            if kept.iter().any(fat)
+                || kept
+                    .iter()
+                    .enumerate()
+                    .any(|(i, a)| kept[i + 1..].iter().any(|b| joined(a, b).iter().any(fat)))
+            {
+                return Err(Refusal::Crowded);
+            }
+            let mut pieces = vec![inside];
+            for p in &protected {
+                pieces = pieces.iter().flat_map(|q| subtract(q, p)).collect();
+                if pieces.len() > MAX_DIMS {
+                    return Err(Refusal::Crowded);
+                }
+            }
+            for piece in &pieces {
+                // Whole pixels only: what rounding inwards loses stays
+                // unfaded, and must be a sliver too.
+                match inner_pixels(piece) {
+                    Some(r) => {
+                        let whole = [
+                            f64::from(r.x),
+                            f64::from(r.y),
+                            f64::from(r.x) + f64::from(r.width),
+                            f64::from(r.y) + f64::from(r.height),
+                        ];
+                        if subtract(piece, &whole).iter().any(fat) {
+                            return Err(Refusal::Crowded);
+                        }
+                        dims.push(r);
+                    }
+                    None if fat(piece) => return Err(Refusal::Crowded),
+                    None => {}
+                }
+            }
+            if dims.len() > MAX_DIMS {
+                return Err(Refusal::Crowded);
+            }
+        }
+        Ok(dims)
     }
 
     /// The columns from `left` to `right`, rounded outwards, on the page.
@@ -460,6 +597,77 @@ impl<'a> PageGeometry<'a> {
             .flat_map(|(_, words)| words.iter().map(|(_, e)| *e))
             .filter(move |e| e[2] > x0 && e[0] < x1)
     }
+}
+
+/// The overlap of boxes `a` and `b`, or `None` if they do not overlap.
+fn intersection(a: &Edges, b: &Edges) -> Option<Edges> {
+    let r = [
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+        a[2].min(b[2]),
+        a[3].min(b[3]),
+    ];
+    (r[2] > r[0] && r[3] > r[1]).then_some(r)
+}
+
+/// The rectangles that boxes `a` and `b` cover together beyond either one
+/// when they overlap or touch: the band of rows both cover, across the
+/// columns of both, and the band of columns both cover, down the rows of
+/// both. Empty when they neither overlap nor touch.
+fn joined(a: &Edges, b: &Edges) -> Vec<Edges> {
+    let columns_meet = a[0] <= b[2] && b[0] <= a[2];
+    let rows_meet = a[1] <= b[3] && b[1] <= a[3];
+    if !(columns_meet && rows_meet) {
+        return Vec::new();
+    }
+    [
+        [
+            a[0].min(b[0]),
+            a[1].max(b[1]),
+            a[2].max(b[2]),
+            a[3].min(b[3]),
+        ],
+        [
+            a[0].max(b[0]),
+            a[1].min(b[1]),
+            a[2].min(b[2]),
+            a[3].max(b[3]),
+        ],
+    ]
+    .into_iter()
+    .filter(|r| r[2] > r[0] && r[3] > r[1])
+    .collect()
+}
+
+/// Box `a` without box `b`: at most four boxes that do not overlap (the
+/// parts above and below `b` full width, then those left and right of it).
+fn subtract(a: &Edges, b: &Edges) -> Vec<Edges> {
+    let Some(cut) = intersection(a, b) else {
+        return vec![*a];
+    };
+    [
+        [a[0], a[1], a[2], cut[1]],
+        [a[0], cut[3], a[2], a[3]],
+        [a[0], cut[1], cut[0], cut[3]],
+        [cut[2], cut[1], a[2], cut[3]],
+    ]
+    .into_iter()
+    .filter(|r| r[2] > r[0] && r[3] > r[1])
+    .collect()
+}
+
+/// The whole pixels inside box `e` (its edges rounded inwards, so a faded
+/// rectangle never reaches past the box), or `None` if no whole pixel is.
+fn inner_pixels(e: &Edges) -> Option<PixelRect> {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let edge = |v: f64| v.clamp(0.0, f64::from(u32::MAX)) as u32;
+    let (x0, y0, x1, y1) = (
+        edge(e[0].ceil()),
+        edge(e[1].ceil()),
+        edge(e[2].floor()),
+        edge(e[3].floor()),
+    );
+    rectangle((x0, x1), (y0, y1))
 }
 
 /// The rectangle of `columns` and `rows`, or `None` if it is empty.

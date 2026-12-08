@@ -16,7 +16,7 @@ const EXIT_UNAVAILABLE: u8 = 1;
 
 /// Run `scand doctor` with the arguments after `doctor`. Returns the exit
 /// status: 0 sound, [`health::EXIT_MODEL_DAMAGED`] damaged, 1 Vision cannot
-/// run here, 2 usage.
+/// run here or did not finish the check (nothing is removed then), 2 usage.
 pub fn run(args: &[OsString], out: &mut dyn Write) -> u8 {
     let mut repair = false;
     for arg in args {
@@ -60,7 +60,18 @@ pub fn run(args: &[OsString], out: &mut dyn Write) -> u8 {
             0
         }
         Status::Unavailable(_) => EXIT_UNAVAILABLE,
-        Status::Damaged | Status::Hung => {
+        Status::Hung => {
+            // Vision may still be in the check: its cache is not removed
+            // under it.
+            let _ = writeln!(
+                out,
+                "repair: not attempted: Vision did not finish its self-check and may still be \
+                 using the model cache; remove it by hand while no scand runs, or run \
+                 `scand doctor` again later"
+            );
+            EXIT_UNAVAILABLE
+        }
+        Status::Damaged => {
             let target = cache_dir.as_ref().map_or_else(
                 || format!("~/Library/Caches/<this program>/{MODEL_CACHE_DIR}"),
                 |d| d.display().to_string(),
@@ -172,7 +183,10 @@ fn describe_probes(report: &health::Report, out: &mut dyn Write) {
     let verdict = match &report.status {
         Status::Sound => "sound".to_owned(),
         Status::Damaged => "DAMAGED".to_owned(),
-        Status::Hung => "DAMAGED (Vision did not finish)".to_owned(),
+        Status::Hung => format!(
+            "not checked (Vision did not finish within {} s)",
+            health::CHECK_TIMEOUT.as_secs()
+        ),
         Status::Unavailable(why) => format!("not checked ({why})"),
     };
     let _ = writeln!(

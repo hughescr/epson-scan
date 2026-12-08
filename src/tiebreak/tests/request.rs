@@ -1,8 +1,27 @@
 //! Planning requests (chunking, the digit rule, the limits) and writing their
 //! text: the instruction (the system role) and the data (the user message).
 
-use crate::tiebreak::Context;
-use crate::tiebreak::request::{Gapped, Item, instruction, plan, render};
+use std::collections::HashSet;
+
+use crate::tiebreak::request::{
+    self, Avoid, Gapped, Item, KEY_EXAMPLES, KEY_LEN, Keys, Rendered, instruction, plan, slot_key,
+    slot_of,
+};
+use crate::tiebreak::{Context, LAST_ATTEMPT};
+
+/// The keys of `items` at attempt `attempt` of the first tier: their slot
+/// keys ([`slot_key`]).
+fn keys_at(items: &[&Item], attempt: u32) -> Vec<String> {
+    items
+        .iter()
+        .map(|item| slot_key(0, attempt, item.number).unwrap())
+        .collect()
+}
+
+/// The request at a first attempt ([`request::render`] with slot keys).
+fn render(items: &[&Item], gapped: &Gapped, context: Context, max: usize) -> Option<Rendered> {
+    request::render(items, gapped, context, max, &keys_at(items, 0))
+}
 
 #[allow(clippy::unnecessary_wraps)]
 fn some(text: &str) -> Option<String> {
@@ -17,6 +36,145 @@ fn item(number: usize, page: usize, block: usize, candidates: &[&str]) -> Item {
         candidates: candidates.iter().map(|c| some(c)).collect(),
         image_bytes: 10,
         count: false,
+        dimmed: false,
+    }
+}
+
+/// The key of dispute `number` at a first request.
+fn k(number: usize) -> String {
+    slot_key(0, 0, number).unwrap()
+}
+
+// ---- keys --------------------------------------------------------------------
+
+/// Keys for `items` from `keys`, one call of the first tier at `attempt`.
+fn assign(keys: &Keys, attempt: u32, items: &[&Item], page: &Avoid) -> Vec<String> {
+    keys.assign(0, attempt, items, page).expect("keys left")
+}
+
+#[test]
+fn keys_are_five_consonants_never_a_letter_twice_in_a_row() {
+    let letters = "bcdfghjklmnpqrstvwxz";
+    let mut overflow = 0;
+    for number in 1..=20_000 {
+        // Rarely both choices of a call hold an avoided word: it gets a key
+        // from the overflow.
+        let Some(key) = slot_key(0, 0, number) else {
+            overflow += 1;
+            continue;
+        };
+        assert_eq!(key.len(), KEY_LEN, "{key}");
+        assert!(key.chars().all(|c| letters.contains(c)), "{key}");
+        assert!(
+            key.as_bytes().windows(2).all(|w| w[0] != w[1]),
+            "{key} repeats a letter"
+        );
+    }
+    assert!(
+        overflow <= 10,
+        "{overflow} of 20000 calls past both choices"
+    );
+    // Consecutive numbers do not get consecutive-looking keys.
+    assert_ne!(k(1)[1..], k(2)[1..]);
+}
+
+#[test]
+fn the_reviewers_collision_is_gone_no_key_of_a_run_repeats() {
+    // The old keys wrapped at 160 000: dispute 1 at attempt 0 and dispute
+    // 63 002 at attempt 1 had the same key. Every (tier, attempt, dispute)
+    // call now has its own.
+    assert_ne!(slot_key(0, 0, 1), slot_key(0, 1, 63_002));
+    assert_ne!(slot_key(0, 1, 1), slot_key(0, 2, 63_002));
+    assert_ne!(slot_key(0, 0, 1), slot_key(0, 2, 126_003));
+    assert_ne!(slot_key(0, 0, 3), slot_key(0, 0, 160_003));
+
+    // A whole run: every slot of 65 536 disputes at every attempt of two
+    // tiers, then disputes past the slots (from the overflow), all apart.
+    let keys = Keys::new();
+    let none = Avoid::default();
+    let mut seen = HashSet::new();
+    let mut total = 0;
+    for tier in 0..2 {
+        for attempt in 0..=LAST_ATTEMPT {
+            let items: Vec<Item> = (1..=65_536)
+                .map(|n| item(n, 0, 0, &["alpha", "alpho"]))
+                .collect();
+            for chunk in items.chunks(40) {
+                let refs: Vec<&Item> = chunk.iter().collect();
+                for key in keys.assign(tier, attempt, &refs, &none).unwrap() {
+                    total += 1;
+                    assert!(seen.insert(key), "a key repeats");
+                }
+            }
+        }
+    }
+    let far: Vec<Item> = [1, 63_002, 160_001, 160_003, 320_001]
+        .into_iter()
+        .map(|n| item(n + 65_536, 0, 0, &["alpha", "alpho"]))
+        .collect();
+    let refs: Vec<&Item> = far.iter().collect();
+    for attempt in 0..=LAST_ATTEMPT {
+        for key in keys.assign(0, attempt, &refs, &none).unwrap() {
+            total += 1;
+            assert!(seen.insert(key), "an overflow key repeats");
+        }
+    }
+    assert_eq!(seen.len(), total);
+}
+
+#[test]
+fn keys_avoid_the_examples_words_the_page_text_and_the_candidates() {
+    // The examples of the instructions are never keys.
+    let keys = Keys::new();
+    for example in KEY_EXAMPLES {
+        assert_eq!(slot_of(example), None, "{example}");
+    }
+    // A dispute whose slot key is in the page text, ASCII case ignored, or
+    // in a candidate of the same request gets another key.
+    let taken = k(1);
+    let page = Avoid::from_texts([format!("Ref. {}-7", taken.to_uppercase()).as_str()]);
+    assert!(page.contains(&taken));
+    let one = item(1, 0, 0, &["alpha", "alpho"]);
+    let got = assign(&keys, 0, &[&one], &page);
+    assert_ne!(got[0], taken);
+    assert!(!page.contains(&got[0]));
+    let second = k(2);
+    let two = item(2, 0, 0, &["alpha", &format!("x{second}")]);
+    let got = assign(&keys, 0, &[&two], &Avoid::default());
+    assert_ne!(got[0], second);
+    // Nothing avoided: the slot key.
+    let three = item(3, 0, 0, &["alpha", "alpho"]);
+    assert_eq!(assign(&keys, 0, &[&three], &Avoid::default()), [k(3)]);
+    // No key holds a consonant-only word or abbreviation: such a call gets
+    // its second choice, which still names it.
+    for n in 1..=65_536 {
+        let Some(key) = slot_key(0, 0, n) else {
+            continue;
+        };
+        for word in ["psst", "html", "http", "pdf", "nth", "tsk", "sql", "kqzbt"] {
+            assert!(!key.contains(word), "{key}");
+        }
+        assert_eq!(slot_of(&key), Some((0, 0, n)));
+    }
+}
+
+#[test]
+fn the_instructions_name_example_keys_of_the_key_length() {
+    for text in [
+        instruction(true, false),
+        instruction(false, false),
+        request::count_instruction(false),
+    ] {
+        assert!(text.contains(&format!("key of {KEY_LEN} lower-case letters")));
+        for example in KEY_EXAMPLES {
+            assert_eq!(example.len(), KEY_LEN);
+            assert!(text.contains(example), "{text}");
+        }
+        // The instructions themselves hold no stretch a key could be.
+        let own = Avoid::from_texts([text.as_str()]);
+        for n in 1..=2_000 {
+            assert!(!own.contains(&k(n)));
+        }
     }
 }
 
@@ -111,9 +269,15 @@ fn a_request_stays_within_its_picture_budget_but_always_holds_one_dispute() {
 
 #[test]
 fn the_instruction_states_the_task_the_bar_rule_and_the_answer_format() {
-    let with = instruction(true);
-    let without = instruction(false);
+    let with = instruction(true, false);
+    let without = instruction(false, false);
     for text in [&with, &without] {
+        // Answers are keyed by the dispute's key, not by a number.
+        assert!(text.contains("key of 5 lower-case letters"), "{text}");
+        assert!(text.contains(r#"{"kqzbt": "B", "tvhnd": "?"}"#), "{text}");
+        assert!(text.contains("never by an image number"), "{text}");
+        assert!(!text.contains(r#""3": "B""#), "{text}");
+        assert!(!text.contains("faded"), "{text}");
         assert!(text.contains("candidates"), "{text}");
         assert!(
             text.contains("The word in question is the one above the black bar"),
@@ -128,7 +292,9 @@ fn the_instruction_states_the_task_the_bar_rule_and_the_answer_format() {
         assert!(!text.contains("counting words"), "{text}");
         assert!(!text.contains("position"), "{text}");
     }
-    assert!(with.contains("[[7]]"), "{with}");
+    assert!(with.contains("[[kqzbt]]"), "{with}");
+    assert!(with.contains("[[other]]"), "{with}");
+    assert!(!with.contains("[[7]]"), "{with}");
     assert!(with.contains("document text"), "{with}");
     assert!(with.contains("<document-text>"), "{with}");
     assert!(
@@ -139,20 +305,33 @@ fn the_instruction_states_the_task_the_bar_rule_and_the_answer_format() {
     assert!(!without.contains("[["), "{without}");
     assert!(without.contains("No document text is given"), "{without}");
     assert_ne!(with, without);
+    // A request with a faded picture says what the fading is.
+    for text in [
+        instruction(true, true),
+        instruction(false, true),
+        crate::tiebreak::request::count_instruction(true),
+    ] {
+        assert!(
+            text.contains("faded to light grey: they are not part of the line"),
+            "{text}"
+        );
+    }
 }
 
 // ---- the text of a request (the user message) ---------------------------------------------
 
-fn gapped() -> Gapped {
-    Gapped {
-        pages: vec![
-            vec![
-                "First block with [[1]] in it".to_owned(),
-                "Second block, also [[2]] and [[3]]".to_owned(),
-            ],
-            vec!["Page two has [[4]] too".to_owned()],
+fn gapped_pages() -> Vec<Vec<String>> {
+    vec![
+        vec![
+            "First block with [[1]] in it".to_owned(),
+            "Second block, also [[2]] and [[3]]".to_owned(),
         ],
-    }
+        vec!["Page two has [[4]] too".to_owned()],
+    ]
+}
+
+fn gapped() -> Gapped {
+    Gapped::new(gapped_pages())
 }
 
 fn items() -> Vec<Item> {
@@ -178,7 +357,11 @@ fn rendered(items: &[Item], context: Context) -> crate::tiebreak::request::Rende
 fn the_instruction_is_the_system_text_and_the_user_text_holds_only_data() {
     for level in [Context::Document, Context::Paragraph, Context::None] {
         let r = rendered(&items(), level);
-        assert_eq!(r.system, instruction(level != Context::None), "{level}");
+        assert_eq!(
+            r.system,
+            instruction(level != Context::None, false),
+            "{level}"
+        );
         for fixed in [
             "Never write a word of your own",
             "JSON object",
@@ -205,29 +388,62 @@ fn the_document_level_gives_the_whole_text_of_every_page_in_reading_order_betwee
     let open = before.find("<document-text>\n").expect("an opening marker");
     let close = before.find("\n</document-text>").expect("a closing marker");
     let doc = &before[open..close];
-    let first = doc.find("First block with [[1]] in it").expect("block 1");
+    // The request's disputes 1, 3 and 4 show their keys in their gaps;
+    // dispute 2 is not asked here.
+    let first = doc
+        .find(&format!("First block with [[{}]] in it", k(1)))
+        .expect("block 1");
     let second = doc
-        .find("Second block, also [[2]] and [[3]]")
+        .find(&format!("Second block, also [[other]] and [[{}]]", k(3)))
         .expect("block 2");
     let page_break = doc.find("--- page break ---").expect("a page break");
-    let third = doc.find("Page two has [[4]] too").expect("page 2");
+    let third = doc
+        .find(&format!("Page two has [[{}]] too", k(4)))
+        .expect("page 2");
     assert!(first < second && second < page_break && page_break < third);
     assert!(!before.contains("PARAGRAPH"), "{before}");
     assert_eq!(before.matches("<document-text>").count(), 1);
     assert_eq!(before.matches("</document-text>").count(), 1);
+    // No dispute number is left anywhere: only keys and image numbers.
+    for number in [
+        "[[1]]",
+        "[[2]]",
+        "[[3]]",
+        "[[4]]",
+        "Dispute 1 ",
+        "Dispute 3 ",
+    ] {
+        assert!(!r.text.contains(number), "{number}: {}", r.text);
+    }
+    assert_eq!(r.keys, [k(1), k(3), k(4)]);
+}
+
+#[test]
+fn a_retry_names_its_disputes_by_new_keys() {
+    let items = items();
+    let refs: Vec<&Item> = items.iter().collect();
+    let first = render(&refs, &gapped(), Context::Document, usize::MAX).unwrap();
+    let retry = keys_at(&refs, 1);
+    let again = request::render(&refs, &gapped(), Context::Document, usize::MAX, &retry).unwrap();
+    assert_eq!(again.keys, retry);
+    for (old, new) in first.keys.iter().zip(&again.keys) {
+        assert_ne!(old, new);
+        assert!(again.text.contains(&format!("Dispute {new} (image")));
+        assert!(again.text.contains(&format!("[[{new}]]")));
+        assert!(!again.text.contains(old.as_str()), "{old}: {}", again.text);
+    }
 }
 
 #[test]
 fn a_one_page_document_has_no_page_break() {
-    let one = Gapped {
-        pages: vec![vec!["A [[1]] b".to_owned(), "C d".to_owned()]],
-    };
+    let one = Gapped::new(vec![vec!["A [[1]] b".to_owned(), "C d".to_owned()]]);
     let items = [item(1, 0, 0, &["x", "y"])];
     let refs: Vec<&Item> = items.iter().collect();
     let r = render(&refs, &one, Context::Document, usize::MAX).unwrap();
     assert!(!r.text.contains("page break"), "{}", r.text);
     assert!(
-        r.text.contains("A [[1]] b\n\nC d\n</document-text>"),
+        r.text
+            .contains(&format!("A [[{}]] b\n\nC d\n</document-text>", k(1))),
         "{}",
         r.text
     );
@@ -244,19 +460,26 @@ fn the_paragraph_level_gives_only_the_blocks_that_hold_a_dispute_of_the_request(
     );
     let (before, after) = split(&r.text);
     assert!(
-        before.contains(
-            "PARAGRAPH 1 (digits in the text below are masked as #)\n<paragraph-text>\nFirst block with [[1]] in it\n</paragraph-text>"
-        ),
+        before.contains(&format!(
+            "PARAGRAPH 1 (digits in the text below are masked as #)\n<paragraph-text>\nFirst block with [[{}]] in it\n</paragraph-text>",
+            k(1)
+        )),
         "{before}"
     );
     assert!(
-        before.contains("<paragraph-text>\nSecond block, also [[2]] and [[3]]\n</paragraph-text>"),
+        before.contains(&format!(
+            "<paragraph-text>\nSecond block, also [[other]] and [[{}]]\n</paragraph-text>",
+            k(3)
+        )),
         "{before}"
     );
     assert!(!before.contains("Page two"), "{before}");
     assert!(!before.contains("DOCUMENT TEXT"), "{before}");
     // Each dispute says which paragraph is its context.
-    assert!(after.contains("Dispute 1 (image 1)"), "{after}");
+    assert!(
+        after.contains(&format!("Dispute {} (image 1)", k(1))),
+        "{after}"
+    );
     assert!(after.contains("paragraph 1"), "{after}");
     assert!(after.contains("paragraph 2"), "{after}");
 }
@@ -273,7 +496,7 @@ fn two_disputes_in_one_block_share_one_paragraph() {
 fn the_none_level_has_no_document_text_and_no_gap() {
     let r = rendered(&items(), Context::None);
     assert_eq!(r.context, Context::None);
-    assert_eq!(r.system, instruction(false));
+    assert_eq!(r.system, instruction(false, false));
     for leaked in [
         "First block",
         "Second block",
@@ -295,8 +518,9 @@ fn a_request_too_long_falls_back_from_document_to_paragraph_to_no_context() {
     let items = items();
     let refs: Vec<&Item> = items.iter().collect();
     // A document with a long block that no dispute is in.
-    let mut long = gapped();
-    long.pages[1].push("filler words that no dispute is in ".repeat(100));
+    let mut pages = gapped_pages();
+    pages[1].push("filler words that no dispute is in ".repeat(100));
+    let long = Gapped::new(pages);
     let size = |level| {
         let r = render(&refs, &long, level, usize::MAX).unwrap();
         r.system.len() + r.text.len()
@@ -329,7 +553,7 @@ fn a_request_too_long_falls_back_from_document_to_paragraph_to_no_context() {
         (bare.context, bare.requested),
         (Context::None, Context::Document)
     );
-    assert_eq!(bare.system, instruction(false));
+    assert_eq!(bare.system, instruction(false, false));
     assert!(!bare.text.contains("First block"), "{}", bare.text);
     // Not even the pictures' questions fit: nothing to send.
     assert_eq!(at(none - 1), None);
@@ -340,9 +564,7 @@ fn a_request_too_long_falls_back_from_document_to_paragraph_to_no_context() {
         (Context::None, Context::Paragraph)
     );
     // The limit is on the whole text, instruction and data together, in bytes.
-    let multibyte = Gapped {
-        pages: vec![vec!["é".repeat(1000)]],
-    };
+    let multibyte = Gapped::new(vec![vec!["é".repeat(1000)]]);
     let one = [item(1, 0, 0, &["x", "y"])];
     let r: Vec<&Item> = one.iter().collect();
     let big = render(&r, &multibyte, Context::Document, usize::MAX).unwrap();
@@ -365,8 +587,12 @@ fn every_dispute_lists_its_image_the_bar_rule_and_lettered_candidates() {
     ];
     let r = rendered(&items, Context::None);
     let (_, after) = split(&r.text);
-    let first = after.find("Dispute 7 (image 1)").expect("dispute 7");
-    let second = after.find("Dispute 12 (image 2)").expect("dispute 12");
+    let first = after
+        .find(&format!("Dispute {} (image 1)", k(7)))
+        .expect("dispute 7");
+    let second = after
+        .find(&format!("Dispute {} (image 2)", k(12)))
+        .expect("dispute 12");
     assert!(first < second);
     assert!(
         after.contains("The word in question is the one above the black bar in image 1."),
@@ -427,8 +653,7 @@ fn count_disputes_are_planned_apart_after_the_digit_disputes() {
 
 #[test]
 fn a_count_request_has_the_count_instructions_no_context_and_the_disputed_runs_spelled_out() {
-    let mut gapped = Gapped::default();
-    gapped.pages.push(vec!["Total [[1]] due".to_owned()]);
+    let gapped = Gapped::new(vec![vec!["Total [[1]] due".to_owned()]]);
     let items = [
         Item {
             candidates: vec![
@@ -445,7 +670,7 @@ fn a_count_request_has_the_count_instructions_no_context_and_the_disputed_runs_s
     let refs: Vec<&Item> = items.iter().collect();
     for level in [Context::Document, Context::Paragraph, Context::None] {
         let r = render(&refs, &gapped, level, usize::MAX).expect("fits");
-        assert_eq!(r.system, crate::tiebreak::request::count_instruction());
+        assert_eq!(r.system, crate::tiebreak::request::count_instruction(false));
         assert_eq!(r.context, Context::None);
         assert!(!r.text.contains("Total"), "{}", r.text);
         assert!(!r.text.contains("[["), "{}", r.text);
@@ -463,7 +688,7 @@ fn a_count_request_has_the_count_instructions_no_context_and_the_disputed_runs_s
         }
     }
     // The instructions ask for the count before the pick.
-    let system = crate::tiebreak::request::count_instruction();
+    let system = crate::tiebreak::request::count_instruction(false);
     assert!(system.contains("how many times a character repeats"));
     assert!(system.contains("you included"));
     assert!(system.contains("character by character"));
@@ -512,7 +737,7 @@ fn spelling_out_long_runs_is_linear_and_stops_at_the_size_limit() {
     // writing stops at the limit, within the first candidate, not at the
     // end (finding and grouping the runs is 2.5 steps a run, spelling one
     // out one more).
-    let system = crate::tiebreak::request::count_instruction();
+    let system = crate::tiebreak::request::count_instruction(false);
     let limit = system.len() + 3 * (short.len() + long.len());
     assert!(whole.bytes() > limit);
     assert_eq!(
@@ -535,7 +760,7 @@ fn spelling_out_long_runs_is_linear_and_stops_at_the_size_limit() {
 
 #[test]
 fn the_count_instructions_ask_for_a_candidate_that_matches_the_whole_word() {
-    let system = crate::tiebreak::request::count_instruction();
+    let system = crate::tiebreak::request::count_instruction(false);
     // Candidates may differ in other characters than the run.
     assert!(system.contains("A000, A0000 and B0000"), "{system}");
     // The pick matches every character and every run, else "?".

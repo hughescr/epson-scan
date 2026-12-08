@@ -8,7 +8,7 @@
 //!              [--notify | --no-notify] [--scanner-name TEXT] [--pin-file FILE]
 //!              [--shutdown-wait SECS] [--dpi N] [--out-dir DIR] [--spool-dir DIR]
 //!              [--reader SPEC]... [--tiebreak SPEC]... [--tiebreak-context LEVEL]
-//!              [--orientation auto|off|0|90|180|270]
+//!              [--tiebreak-omissions] [--orientation auto|off|0|90|180|270]
 //!              [--workers N] [--reader-timeout SECS] [--allow-remote-readers]
 //!              [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]
 //!              [--paddle-min-pixels N] [--paddle-strip-lines N]
@@ -80,7 +80,7 @@ const DAEMON_USAGE: &str = "usage: scand daemon [--config FILE] [--print-config]
 [--settle SECS] [--notify | --no-notify]\n  \
 [--scanner-name TEXT] [--pin-file FILE] [--shutdown-wait SECS] [--dpi N] [--out-dir DIR]\n  \
 [--spool-dir DIR] [--reader SPEC]... [--tiebreak SPEC]... [--tiebreak-context LEVEL]\n  \
-[--orientation auto|off|0|90|180|270]\n  \
+[--tiebreak-omissions] [--orientation auto|off|0|90|180|270]\n  \
 [--workers N] [--reader-timeout SECS] [--allow-remote-readers]\n  \
 [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]\n  \
 [--paddle-min-pixels N] [--paddle-strip-lines N] [--ovis-glyph-px N] [--ovis-compact]\n  \
@@ -348,8 +348,11 @@ fn vision_check_at_start(allow_damaged: bool, notify: bool, log: &Arc<dyn Log>) 
                 health::Status::Unavailable(why) => {
                     format!("could not run ({why}); reading anyway, as configured")
                 }
-                health::Status::Damaged | health::Status::Hung => {
+                health::Status::Damaged => {
                     "FAILED; reading with it anyway, as configured".to_owned()
+                }
+                health::Status::Hung => {
+                    "did not finish; reading with it anyway, as configured".to_owned()
                 }
             };
             log.line(&format!(
