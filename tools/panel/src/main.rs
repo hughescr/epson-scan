@@ -23,9 +23,11 @@ const USAGE: &str = "usage: panel pilot   [--selected DIR] [--root DIR] [--count
        panel orient  [--selected DIR] [--root DIR] [--pages FILE]
        panel consensus [--selected DIR] [--root DIR] [--pages FILE] [--selection FILE] [--explain]
        panel review  [--selected DIR] [--root DIR] [--counts N] [--amounts N] [--sample N] [--audit N] [--audit-other N]
-                     [--seed N] [--full]
+                     [--seed N] [--full] [--rulings FILE] [--out FILE]
+       panel locate-check [--selected DIR] [--root DIR]
        panel apply-rulings [--root DIR] [--rulings FILE]
        panel estimate [--root DIR] [--rulings FILE]
+       panel rulings-report [--root DIR] [--rulings FILE]
        panel accept  --bucket KEY [--root DIR] [--rulings FILE]
        panel score   --reading DIR [--geometry] [--selected DIR] [--root DIR]
 LIST: comma-separated reader names (vision,paddle,ovis,haiku,sonnet,opus,luna,terra,sol), or local, hosted, all
@@ -61,6 +63,7 @@ struct Args {
     selection: PathBuf,
     review: panel::review::ReviewOptions,
     rulings: Option<PathBuf>,
+    out: Option<PathBuf>,
     reading: Option<PathBuf>,
     explain: bool,
     bucket: Option<String>,
@@ -87,6 +90,7 @@ fn parse() -> Result<Args, String> {
         selection: PathBuf::from("private/corpus/selection.json"),
         review: panel::review::ReviewOptions::default(),
         rulings: None,
+        out: None,
         reading: None,
         explain: false,
         bucket: None,
@@ -140,6 +144,7 @@ fn parse() -> Result<Args, String> {
             "--full" => a.review.full = true,
             "--explain" => a.explain = true,
             "--rulings" => a.rulings = Some(PathBuf::from(val()?)),
+            "--out" => a.out = Some(PathBuf::from(val()?)),
             "--reading" => a.reading = Some(PathBuf::from(val()?)),
             _ => return Err(format!("unknown option {flag}\n{USAGE}")),
         }
@@ -310,10 +315,17 @@ fn run() -> Result<(), String> {
             let pages = listed_pages(&a)?;
             let refdir = a.root.join("reference");
             let lookup = panel::review::image_lookup(&refdir, &a.root, &pages)?;
+            let geo = panel::review::geometry_lookup(&refdir, &a.root, &pages)?;
+            let mut opts = a.review.clone();
+            if let Some(file) = &a.rulings {
+                opts.prior = Some(panel::review::read_prior(&refdir, file)?);
+            }
             let t0 = Instant::now();
-            let built = panel::review::build(&refdir, &lookup, &a.review)?;
-            let path = a.root.join("review").join("review.html");
-            panel::review::write(&path, &built)?;
+            let built = panel::review::build(&refdir, &lookup, &geo, &opts)?;
+            let path = a.out.clone().unwrap_or_else(|| a.root.join("review").join("review.html"));
+            let frame = panel::review::write(&path, &built)?;
+            let generation = panel::reference::load_generation(&refdir)?;
+            let algorithm = panel::review::load_algorithm(&refdir).unwrap_or_else(|| "not recorded".into());
             println!(
                 "review page: {} items on {} pages (sample seed {}, review {}); {:.1} MB, {:.0} s",
                 built.items,
@@ -324,9 +336,86 @@ fn run() -> Result<(), String> {
                 t0.elapsed().as_secs_f64()
             );
             println!(
-                "  location: precise {} (outlined; {} on a text repeated on its page), approximate {} (line shaded), \
-                 unknown {} (whole page)",
-                built.exact, built.exact_repeated, built.approx, built.whole
+                "  drawn from the reference as stored: generation {}, built by {algorithm} (this program's consensus is {})",
+                &generation[..16],
+                panel::consensus::ALGO_VERSION
+            );
+            println!("  frame: {frame}");
+            #[allow(clippy::items_after_statements)]
+            type L = panel::review::locate::Class;
+            let n = |c: L| built.classes.get(&c).copied().unwrap_or(0);
+            println!(
+                "  location: 1 exact {} + word found {}, 2 on a located line {}, 3 between located words {}, 4 cannot be located {}",
+                n(L::Exact),
+                n(L::Found),
+                n(L::Line),
+                n(L::Region),
+                n(L::Whole)
+            );
+            if opts.prior.is_some() {
+                let p = |c: L| built.prior_place.get(&c).copied().unwrap_or(0);
+                println!(
+                    "  prior rulings: {} attached, {} stale (candidates differ), {} for no item (kept in the export); \
+                     marked wrong place: {} now exact, {} found, {} line, {} region, {} cannot be located; {} re-queued first",
+                    built.prior_attached,
+                    built.prior_stale,
+                    built.prior_outside,
+                    p(L::Exact),
+                    p(L::Found),
+                    p(L::Line),
+                    p(L::Region),
+                    p(L::Whole),
+                    built.requeued
+                );
+                println!(
+                    "  asked again on scheme {}: {} earlier rulings reopened; {} superseded rulings of the file kept in the export",
+                    panel::review::SCHEME,
+                    built.reopened,
+                    built.superseded
+                );
+            }
+            let s = built.signals;
+            println!(
+                "  tabular items by signal: rebuilt-row support {}, line order uncertain {}, line is a rebuilt row {}, grid of aligned cells {}",
+                s[0], s[1], s[2], s[3]
+            );
+            let g = built.groups;
+            println!(
+                "  queue: re-queued {}, asked again {}, audit {}, dispute {}, cannot be located {}",
+                g[0], g[1], g[2], g[3], g[4]
+            );
+            println!(
+                "  {:<28} {:>6} {:>6} {:>6} {:>6} {:>6} {:>8} {:>6} {:>6} {:>6}",
+                "bucket, drawn items", "drawn", "frag.", "table", "row", "header", "reopened", "kept", "done", "open"
+            );
+            let mut sum = panel::review::ItemCounts::default();
+            for (k, c) in &built.items_by_bucket {
+                println!(
+                    "  {:<28} {:>6} {:>6} {:>6} {:>6} {:>6} {:>8} {:>6} {:>6} {:>6}",
+                    k.label(),
+                    c.drawn,
+                    c.fragments,
+                    c.tabular,
+                    c.rows,
+                    c.headers,
+                    c.reopened,
+                    c.kept,
+                    c.done,
+                    c.open
+                );
+                sum.drawn += c.drawn;
+                sum.fragments += c.fragments;
+                sum.tabular += c.tabular;
+                sum.rows += c.rows;
+                sum.headers += c.headers;
+                sum.reopened += c.reopened;
+                sum.kept += c.kept;
+                sum.done += c.done;
+                sum.open += c.open;
+            }
+            println!(
+                "  {:<28} {:>6} {:>6} {:>6} {:>6} {:>6} {:>8} {:>6} {:>6} {:>6}",
+                "all", sum.drawn, sum.fragments, sum.tabular, sum.rows, sum.headers, sum.reopened, sum.kept, sum.done, sum.open
             );
             if let Some(s) = built.scaling {
                 println!(
@@ -353,6 +442,19 @@ fn run() -> Result<(), String> {
             println!("open it with: open {}", path.display());
             Ok(())
         }
+        "locate-check" => {
+            let pages = listed_pages(&a)?;
+            let refdir = a.root.join("reference");
+            let geo = panel::review::geometry_lookup(&refdir, &a.root, &pages)?;
+            print!("{}", panel::review::locate_check(&refdir, &geo)?.table());
+            print!("{}", panel::review::fragment_check(&refdir)?.table());
+            // The readings, read only: the rows the consensus rebuilt.
+            let store = Store::open_existing(&a.root)?;
+            let up_root = a.root.join("upright");
+            let upright = if up_root.join("runs.jsonl").is_file() { Some(Store::open_existing(&up_root)?) } else { None };
+            print!("{}", panel::review::table_check(&a.root, &pages, &store, upright.as_ref())?.table());
+            Ok(())
+        }
         "accept" => {
             let refdir = a.root.join("reference");
             let file = a.rulings.clone().unwrap_or_else(|| a.root.join("review").join("rulings.json"));
@@ -369,6 +471,12 @@ fn run() -> Result<(), String> {
                 "rulings applied {} (of them from an earlier reference {}), already applied {}, skipped {}, wrong place shown {}, stale {}, pages changed {}",
                 r.applied, r.rebound, r.unchanged, r.skipped, r.wrong_place, r.stale, r.pages
             );
+            Ok(())
+        }
+        "rulings-report" => {
+            let refdir = a.root.join("reference");
+            let file = a.rulings.clone().unwrap_or_else(|| a.root.join("review").join("rulings.json"));
+            print!("{}", panel::review::rulings_report(&refdir, &file)?.table());
             Ok(())
         }
         "estimate" => {

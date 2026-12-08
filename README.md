@@ -1729,8 +1729,12 @@ tools/panel/target/release/panel collect --upright --readers hosted,vision   # r
 tools/panel/target/release/panel consensus                # reference texts and report
 tools/panel/target/release/panel consensus --explain      # why tokens do not settle, each rule's effect (writes nothing)
 tools/panel/target/release/panel review                   # the review page for the user: disputes and the truth audit
+tools/panel/target/release/panel review --rulings private/corpus/panel/review/rulings.json --out private/corpus/panel/review/review2.html
+                                                          # the same draw again, with the rulings so far embedded
 tools/panel/target/release/panel apply-rulings            # after exporting rulings.json from the page
 tools/panel/target/release/panel estimate                 # per bucket, how often the winner was right (writes nothing)
+tools/panel/target/release/panel rulings-report           # per reader, how often it agrees with the rulings (writes nothing)
+tools/panel/target/release/panel locate-check             # how well the review page locates tokens (writes nothing)
 tools/panel/target/release/panel accept --bucket KEY      # accept a dispute bucket that its sample proves
 tools/panel/target/release/panel score --reading DIR      # score any <page_id>.txt folder ([--geometry]: Vision-form .json)
 ```
@@ -2055,8 +2059,13 @@ repeated text), approximate and unknown.
 
 ### Review: `panel review`, `panel apply-rulings`
 
-`review` writes `review/review.html`, one self-contained, owner-only page,
-and `review/frame.json`. The page holds two kinds of item. *Dispute
+`review` writes `review/review.html` (or `--out FILE`), one self-contained,
+owner-only page, and `frame.json` next to it: left as it is when it already
+holds this draw's frame, else written, with a frame of another draw first
+kept as `frame-<its review id>.json`. The page is drawn from the reference as
+stored: its generation id (`reference/generation.json`) binds the frame and
+the rulings, whatever consensus version this program has (`review` prints
+both). The page holds two kinds of item. *Dispute
 buckets* hold the tokens that need a ruling and single-reader tokens, by the
 kind of the winning text, in this order: count differences (only where every
 run the candidates differ in is of digits, letters or mask characters `*`
@@ -2084,19 +2093,109 @@ exported with the rulings and written to `frame.json`; the review id is its
 hash. The first screen explains the audit first, then states, per bucket,
 how many items exist and are shown, and what the sample can tell: the exact
 one-sided 95 % lower bound on the winner-was-right rate if every shown
-winner is right, and with one wrong. Within a bucket items are grouped by
-page in reading order. Each shows the crop stored with the token (the full
-width of its row and two text lines above and below) and its line of the
-reference with one line either side. A precise token's word is outlined; an
-approximate token's region is shaded and labelled approximate; an unknown
-one shows the whole page and says so. Crops are greyscale JPEGs at about
-150 dpi, a line crop fitted to 1,500 × 900 px but never below 100 dpi, and
-the page steps down to 125 and then 100 dpi if it would be over 150 MB.
-`review` prints the items by location (and how many precise ones are on a
-repeated text), the resolution used and the page's size. Dispute items also
-show the winner's kind and the column's, whether the line order is
-uncertain, and the candidates with their readers by family; a count item
-also says in one line what differs, run by run (`2 vs 3 × `*``).
+winner is right, and with one wrong.
+
+Every item is located on its page (`src/review/locate.rs`) by the best
+evidence it has, and says which, with a class number:
+
+1. *exact*: a precise token, its own word box outlined in the crop stored
+   with it; or *word found*: the one Vision word whose text is the token's
+   (its Vision reading, else its text) between the token's nearest anchors
+   (precise tokens: their Vision words are known), in the reference's order
+   and in Vision's row order, outlined.
+2. *on a located line*: an anchor on the token's reference line shares its
+   Vision row; a dashed outline marks only the span where the token should
+   be, interpolated by character offset between the nearest anchors of that
+   line (extrapolated past the last one), and those anchors are outlined in
+   blue.
+3. *between located words*: no anchor on its line; the crop spans the
+   nearest anchors before and after it in reading order (outlined in blue
+   and named in the caption, "between ‹word› and ‹word›") with two text
+   lines of margin, at most a quarter of the page high. Anchors further
+   apart give a crop of that height around the Vision word that best fits
+   the token's place, else next to the nearer anchor, and the caption says
+   so.
+4. *cannot be located*: no anchor on the page; the whole page.
+
+The queue: first the items ruled "wrong place shown" before that are
+located now (classes 1 to 3), then the items asked again (below), then the
+audit strata, then the dispute buckets, last the items that cannot be
+located; within each, the draw's order (bucket, then page in reading order).
+Under the crop the item shows its reference line with the token marked and
+at most one line above and below, each on its own line: where a reference
+line joins pieces that are on different Vision lines, it is split there,
+cells of one row separated by `│`, and a piece on another row becomes a line
+of its own. A token whose line order is uncertain shows only its own cell
+and says why.
+
+Three kinds of item ask their own question:
+
+- *Whole values* (`src/review/fragment.rs`): a token in a *fragment group*,
+  a run of two to six adjacent tokens of one reference line that a reader
+  read as one token (a join: its text at the lead, its joined "nothing" on
+  the rest) or that two readers read with the same characters cut in other
+  places (two or three tokens; the group is the tokens where the cuts
+  differ). The item asks for the whole value, outlines it, and lists each
+  reader's reading of the whole group (its tokens separated by a space). The
+  answer still binds to the item's own token: the whole value is split back
+  into the group's tokens (the reference's own cut when the characters are
+  the same, whitespace aside; otherwise the cut nearest the reference's
+  tokens by edit distance, ties giving the earlier tokens the more
+  characters), and the item's piece is its answer: the winner when the
+  characters are the reference's, a candidate with the piece's characters,
+  "nothing" for an empty piece, else the piece typed; the unreadable marker
+  `[?]` is never cut, and a piece that holds it makes the token unreadable.
+  Whitespace is Unicode's White_Space on the page as in the Rust code, so a
+  typed value and a listed reading give the same answer. The ruling also keeps
+  the whole value (`whole`). `apply-rulings` applies the token's answer
+  only; it does not change where the reference cuts the value.
+- *Text present or absent* (presence items that are not whole values): "Is
+  this text on the page at about this place?", with the text, the crop and
+  the nearest located words before and after it outlined in blue and named.
+  y present here (the text chosen), 1 to 9 present but reads as another
+  reader's text, 0 type the reading, x not on the page here ("not there"),
+  u unreadable, l wrong place shown.
+- *Table items*: a token is tabular when its winning support includes a row
+  rebuilt from geometry, its line order is uncertain, another token of its
+  reference line has rebuilt-row support, or its Vision line is a cell of a
+  grid row (two or more Vision lines of five words or fewer on average side
+  by side in one row, with another such row within twelve line heights
+  whose cells line up with two of its cells, left or right edges within 0.6
+  of a line height). It asks only for the value at its place. Under the crop
+  it shows the row as it lies on the page (`src/review/table.rs`: the
+  Vision lines that share the cell's row, as `rows.rs` groups them, left to
+  right, Vision's reading of each), the cell dashed in green on the crop
+  and in the row, and the column's header (the topmost line of the column
+  above the cell, each within three line heights of the next, when it holds
+  a letter); with no row on the page's geometry it shows no context, never
+  the reference's order. The audit question stays "The reference says the
+  marked word is X. Is it?": it asks for the value, not the order, so the
+  rebuilt-row and order-uncertain strata measure the same thing as before.
+
+Crops are
+greyscale JPEGs at about 150 dpi, a crop fitted to 1,500 × 900 px but never
+below 100 dpi, and the page steps down to 125 and then 100 dpi if it would
+be over 150 MB. `review` prints the items by location class, the prior
+rulings attached, re-queued and asked again, the tabular items by signal,
+the queue's groups, per bucket the items drawn, whole values, tabular, with
+a row and a header, asked again, kept done, done and open, the resolution
+used and the page's size.
+Dispute items also show the winner's kind and the column's, whether the line
+order is uncertain, and the candidates with their readers by family; a count
+item also says in one line what differs, run by run (`2 vs 3 × `*``).
+
+`locate-check` measures the location on every anchor (writes nothing): it
+places each as if its box were unknown (the anchor alone left out, or every
+anchor of its line), with and without looking for its Vision word, and
+prints per class how often the crop holds the true box and how often the
+outline overlaps it. It then checks the whole values on every page (groups
+where every reader has the same characters have them in the reference's
+parts too; a reading cut as the reference cuts it splits back to that
+reader's own votes; every split keeps the reading's characters) and the
+table rows: every row the consensus rebuilt from two or more Vision lines
+(`rows.rs`, from the readings and geometry, read only) against the rows the
+page builds from the same line boxes (all lines in one row, line pairs in
+one row, grid rows).
 
 The page loads nothing: its Content-Security-Policy allows only its own
 script and style (by SHA-256), `data:` images, no `<base>` and no form
@@ -2107,19 +2206,49 @@ Open it with `open private/corpus/panel/review/review.html`. Dispute items:
 1 to 9 choose a reading, 0 "none of these" (type the text, Enter), x not
 there, u unreadable, s skip. Audit items (marked "audit") show the reference
 token: c correct, w wrong (type the right text, Enter), x not there, u
-unreadable, s skip. Everywhere: l "wrong place shown" (the crop does not show
-this token: a location fault, recorded in the export, never an answer),
-arrows or j/k move, n next item without a ruling, Esc the overview. Progress (rulings so far and the position) is kept
-in the browser's `localStorage` under a key bound to the reference's
-generation id and the review id, so a page built from another reference or
-frame starts afresh; "Clear progress" deletes it (and older review
-progress). Export offers `rulings.json` (with the frame and the review id)
-as a download and shows it for copying; the browser saves it with its usual
-permissions (often readable by other local users), so move it to
+unreadable, s skip. Whole values: 1 to 9 choose a reading of the whole
+value, 0 type it (Enter); on an audit item c correct (the reference's whole
+value), w type it. Text present or absent: the keys above. Everywhere: l
+"wrong place shown" (the crop does not show
+this token: a location fault, recorded in the export, never an answer); on
+an item that cannot be located, d dismisses it as such (recorded as "wrong
+place shown"); arrows or j/k move, n the next open item, Esc the overview,
+which gives per bucket and per location class the items done and open.
+Progress (rulings so far and the position) is kept in the browser's
+`localStorage` under a key bound to the reference's generation id and the
+review id, so a page built from another reference or frame starts afresh,
+and every page of one review shares it; "Clear progress" deletes it (and
+older review progress). Export offers `rulings.json` (with the frame and the
+review id) as a download and shows it for copying; the browser saves it with
+its usual permissions (often readable by other local users), so move it to
 `private/corpus/panel/review/rulings.json`. Import reads one back.
 
+`review --rulings FILE` embeds the rulings of a file of the same generation
+and review id (the same seed and sample sizes; anything else is refused):
+their items open as done and can be changed, rulings in this browser take
+precedence, and "Clear progress" leaves the embedded ones. An item ruled
+"wrong place shown" that is located now is open again and queued first; a
+new ruling replaces the old one. The page's questions have a *scheme*
+(now 2): every presence item, and every whole-value item in the amount,
+date, identifier and other-number buckets, ruled under scheme 1 is asked
+again (open, queued after the re-queued items); a ruling on a whole value
+in another bucket stays done. The page applies these rules to every ruling
+it holds, embedded, imported or made in the browser: a scheme-1 answer on
+such an item is open, and a "wrong place shown" on an item located now is
+open unless it was made on this page. Answering such an item again keeps the
+earlier ruling in the export's `superseded` list, once. The export holds
+every ruling: those on the page (an embedded one not changed exactly as the
+file has it), those of the file for no item of the page (or whose candidates
+differ now) as they were, and the file's superseded list as it is plus those
+superseded or imported since; with nothing changed it is the file's rulings.
+An import keeps the file's superseded rulings too, and refuses a ruling whose
+`scheme` or `whole` has the wrong type.
+
 A ruling names the page, the token's occurrence signature and count, its
-bucket, its candidates and the action (`panel-rulings/3`).
+bucket, its candidates and the action (`panel-rulings/3`); a ruling made on
+this page also carries `scheme` (absent means 1) and, for a whole value,
+`whole`. A file may hold `superseded` rulings, checked like the others and
+never applied.
 `apply-rulings [--rulings FILE]` checks the whole file first (known keys and
 types, sizes, a choice among the token's candidates, "nothing" only when
 offered, no two different rulings for one token) and applies nothing if any
@@ -2138,9 +2267,14 @@ rulings; apply them again after `consensus`.
 generation, a frame that does not hash to the review id, and populations
 that differ from the reference's. Per bucket it prints the population and
 the items drawn, answered, right (the ruling is the winner at build time),
-wrong, unreadable (counted against the winner), skipped, wrong place shown
-(neither right, wrong nor answered), untouched and stale, and the location
-faults in all. A bucket is eligible when every drawn item is answered; otherwise its
+wrong (other characters than the winner), unreadable (counted against the
+winner), cut (the winner's characters, whitespace aside, cut into tokens in
+other places: the token's own text, the whole group's, or a whole value with
+the reference's characters cut otherwise; neither right nor wrong, counted
+against the winner), skipped, wrong place shown (neither right, wrong nor
+answered), re-answer (ruled under scheme 1 on an item asked again: not
+answered), untouched and stale, and the location faults and cut differences
+in all. A bucket is eligible when every drawn item is answered; otherwise its
 bound counts every unanswered item as wrong. The bound is the exact
 one-sided 95 % lower bound on the right tokens in the bucket from the
 hypergeometric distribution (sampling without replacement from a finite
@@ -2152,6 +2286,15 @@ whole stratum, and their sums (a sum of separate bounds, not a joint one).
 dispute bucket that is eligible with a lower bound of 98 % or more: its
 tokens without a ruling get class `accepted_by_sample` (the winner kept;
 `score` counts them as truth).
+
+`rulings-report [--rulings FILE]` only reports, in counts and shares: over
+the answered dispute items (a ruling applies as in `apply-rulings`), per
+reader and per bucket, how often the reader's reading at the token is the
+ruling (of the items where it has a reading there), how often the panel's
+winner is, how often the ruling differs from it only in the cut, and how
+often the ruling is no reader's reading; rulings to re-answer are left out
+and counted. Per bucket it also gives the scheme-1 answers that are not the
+winner (unreadable aside) and how many of those differ only in the cut.
 
 ### Scoring: `panel score`
 
@@ -2183,13 +2326,23 @@ Run `cargo test`, `cargo clippy --all-targets -- -D warnings` and
 made-up text, fake CLI scripts, fake readers and blank page images only; no
 test sends a request. `cargo test -- --ignored` also runs the review page's
 script in headless Google Chrome (`PANEL_CHROME` names another binary): the
-dispute and audit keys and "wrong place shown", export with the frame, clear
-progress, import, the estimate and the rulings applied, and hostile page
-text that must stay text under the page's Content-Security-Policy. The
-location tests build synthetic pages with every word's box known (forms
-with repeated blanks and lines alike, tables of repeated values, two
-columns), let Vision drop or misread words at random, and check that no
-precise box is ever another occurrence's.
+dispute and audit keys, "wrong place shown" and d, export with the frame,
+clear progress, import, the estimate and the rulings applied, the page built
+again with those rulings embedded (they open as done and export unchanged),
+the page's counts-only check (`#selftest-counts`: done and open per bucket,
+the queue's groups, and whether the export with nothing changed is the
+rulings and superseded list embedded, field by field; it shows no ruling or
+page text), an item asked again (an imported scheme-1 answer opens it; two
+answers supersede it once; an import keeps both), the page's whole-value
+split and answers against the Rust ones on made-up values (Unicode
+whitespace and the unreadable marker included), and hostile page text that must stay text under the page's
+Content-Security-Policy. The location tests build synthetic pages with every
+word's box known (forms with repeated blanks and lines alike, tables of
+repeated values, two columns), let Vision drop or misread words at random,
+and check that no precise box is ever another occurrence's; the review's
+location classes, context splitting, prior rulings, queue order, whole
+values, presence and table items, schemes and superseded rulings are tested
+on made-up pages too.
 
 ## Development gate
 

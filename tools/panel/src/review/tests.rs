@@ -102,28 +102,217 @@ fn embedded_json_cannot_end_its_block() {
     assert!(html.contains(&format!("script-src {script}")));
 }
 
-#[test]
-fn crops_outline_only_precise_tokens_and_shade_approximate_ones() {
-    let precise =
-        json!({"loc": "precise", "box": [100, 200, 50, 20], "region": [[90, 200, 3000, 20]], "crop": [60, 100, 3100, 220]});
-    let c = crop_for(&precise, 2550, 3300);
-    // Clamped to the page; the word outlined, nothing shaded.
-    assert_eq!((c.rect.x, c.rect.y, c.rect.width, c.rect.height, c.how), (60, 100, 2490, 220, 0));
-    assert_eq!((c.mark, c.shade.len()), (Some([100.0, 200.0, 50.0, 20.0]), 0));
-    assert!(c.note().starts_with("precise"));
-    let approx = json!({"loc": "approx", "box": null, "region": [[300, 200, 400, 20]], "crop": [60, 100, 1000, 220]});
-    let c = crop_for(&approx, 2550, 3300);
-    assert_eq!((c.mark, c.shade.clone(), c.how), (None, vec![[300.0, 200.0, 400.0, 20.0]], 1));
-    assert!(c.note().starts_with("approximate"));
-    // An approximate token with a stray box still gets no outline.
-    let stray = json!({"loc": "approx", "box": [1, 2, 3, 4], "region": [[300, 200, 400, 20]], "crop": [60, 100, 1000, 220]});
-    assert!(crop_for(&stray, 2550, 3300).mark.is_none());
-    for unknown in [json!({"loc": "unknown", "box": null}), json!({"box": [1, 2, 3, 4]}), json!({"loc": "precise", "box": null})]
-    {
-        let c = crop_for(&unknown, 2550, 3300);
-        assert_eq!((c.rect.width, c.rect.height, c.how, c.mark), (2550, 3300, 2, None));
-        assert!(c.note().contains("whole page"));
+use scand::vision::{self, Rect};
+
+/// A made-up token line: its text, whether it starts a reference line, its
+/// precise box (an anchor) and the text Vision gave it.
+fn tok(text: &str, starts: bool, anchor: Option<[f64; 4]>, vision: Option<&str>) -> Value {
+    let mut cands = vec![json!({"val": "text", "text": text, "readers": ["opus", "sol"]})];
+    if let Some(v) = vision {
+        if v == text {
+            cands[0]["readers"] = json!(["opus", "sol", "vision"]);
+        } else {
+            cands.push(json!({"val": "text", "text": v, "readers": ["vision"]}));
+        }
     }
+    json!({"text": text, "in_text": true, "line_start": starts, "loc": if anchor.is_some() { "precise" } else { "unknown" },
+           "box": anchor, "cands": cands, "sig": "0".repeat(32)})
+}
+
+/// A Vision line of `words` (text, x) at height `y`, each word 50 wide.
+fn vline(words: &[(&str, f64)], y: f64) -> vision::Line {
+    let x0 = words.first().map_or(0.0, |w| w.1);
+    let x1 = words.last().map_or(0.0, |w| w.1 + 50.0);
+    let bounds = Rect { x: x0, y, width: x1 - x0, height: 20.0 };
+    let p = |x: f64, y: f64| vision::Point { x, y };
+    let corners = [p(x0, y), p(x1, y), p(x1, y + 20.0), p(x0, y + 20.0)];
+    let words = words
+        .iter()
+        .map(|(t, x)| vision::Word { text: (*t).into(), bounds: Rect { x: *x, y, width: 50.0, height: 20.0 }, corners })
+        .collect::<Vec<_>>();
+    let text = words_text(&words);
+    vision::Line { candidates: vec![text.clone()], text, bounds, corners, words }
+}
+
+fn words_text(words: &[vision::Word]) -> String {
+    words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ")
+}
+
+/// A precise word box (an anchor) at `(x, y)`.
+#[allow(clippy::unnecessary_wraps)]
+fn wbox(x: f64, y: f64) -> Option<[f64; 4]> {
+    Some([x, y, 50.0, 20.0])
+}
+
+#[test]
+fn every_item_is_placed_by_the_best_evidence_it_has() {
+    use locate::{Class as L, PageMap};
+    let page = vision::Page {
+        width: 1000,
+        height: 1200,
+        lines: vec![
+            vline(&[("Alpha", 10.0), ("Beta", 70.0), ("Gamma", 130.0)], 100.0),
+            vline(&[("Delta", 10.0), ("Eps", 70.0), ("Zeta", 130.0)], 140.0),
+            vline(&[("Smudge", 10.0)], 180.0),
+            vline(&[("Omega", 10.0)], 220.0),
+        ],
+    };
+    let toks = vec![
+        tok("Alpha", true, wbox(10.0, 100.0), Some("Alpha")),
+        // Vision read it, but it is not confirmed: found between the anchors.
+        tok("Beta", false, None, Some("Beta")),
+        tok("Gamma", false, wbox(130.0, 100.0), Some("Gamma")),
+        tok("Delta", true, wbox(10.0, 140.0), Some("Delta")),
+        // Vision gave it no reading, and its word there reads otherwise:
+        // estimated on its line.
+        tok("Epsilon", false, None, None),
+        tok("Zeta", false, wbox(130.0, 140.0), Some("Zeta")),
+        // A line with nothing located: between the anchors around it.
+        tok("Lost", true, None, None),
+        tok("Omega", true, wbox(10.0, 220.0), Some("Omega")),
+    ];
+    let map = PageMap::new(&toks, Some(&page), None);
+    let all = |_: usize| true;
+    let classes: Vec<L> = (0..toks.len()).map(|k| map.place(k, &all).class).collect();
+    assert_eq!(classes, [L::Exact, L::Found, L::Exact, L::Exact, L::Line, L::Exact, L::Region, L::Exact]);
+    // The found word is Vision's own box.
+    let found = map.place(1, &all);
+    assert_eq!(found.mark, Some(Rect { x: 70.0, y: 100.0, width: 50.0, height: 20.0 }));
+    assert_eq!(found.around, [Some(0), Some(2)]);
+    // On its line: only the gap between its anchors is outlined, not the
+    // line.
+    let line = map.place(4, &all);
+    let m = line.mark.unwrap();
+    assert!(m.x >= 60.0 - 1e-9 && m.right() <= 130.0 + 1e-9, "{m:?}");
+    assert!(locate::overlaps(&m, &Rect { x: 70.0, y: 140.0, width: 50.0, height: 20.0 }));
+    assert_eq!(line.anchors.iter().map(|a| a.0).collect::<Vec<_>>(), [3, 5]);
+    // Between located words: a band from the anchor before to the one after,
+    // both outlined, no mark, within the cap.
+    let region = map.place(6, &all);
+    assert!(region.mark.is_none() && !region.capped);
+    assert_eq!(region.anchors.iter().map(|a| a.0).collect::<Vec<_>>(), [5, 7]);
+    assert!(locate::contains(&region.crop, &Rect { x: 10.0, y: 180.0, width: 50.0, height: 20.0 }));
+    assert!(region.crop.height <= locate::CAP * 1200.0);
+    // No anchor at all: the whole page.
+    let bare = vec![tok("One", true, None, None), tok("Two", false, None, None)];
+    let none = PageMap::new(&bare, Some(&page), None);
+    assert_eq!(none.place(0, &all).class, L::Whole);
+    // Without Vision's words: anchors still place the line and the region.
+    let blind = PageMap::new(&toks, None, Some((1000.0, 1200.0)));
+    let classes: Vec<L> = (0..toks.len()).map(|k| blind.place(k, &all).class).collect();
+    assert_eq!(classes, [L::Exact, L::Line, L::Exact, L::Exact, L::Line, L::Exact, L::Region, L::Exact]);
+}
+
+#[test]
+fn far_apart_anchors_cap_the_crop_next_to_the_better_one() {
+    use locate::{Class as L, PageMap};
+    // Anchors at the top and the bottom of a tall page, many lines between.
+    let mut toks = vec![tok("Top", true, wbox(10.0, 100.0), None)];
+    for i in 0..40 {
+        toks.push(tok(&format!("w{i}"), true, None, None));
+    }
+    toks.push(tok("Bottom", true, wbox(10.0, 3000.0), None));
+    let map = PageMap::new(&toks, None, Some((2000.0, 3300.0)));
+    let near_top = map.place(2, &|_| true);
+    assert_eq!(near_top.class, L::Region);
+    assert!(near_top.capped && near_top.crop.height <= locate::CAP * 3300.0 + 1e-9);
+    // Next to the anchor before it, below it.
+    assert!(locate::contains(&near_top.crop, &Rect { x: 10.0, y: 100.0, width: 50.0, height: 20.0 }));
+    assert!(!locate::contains(&near_top.crop, &Rect { x: 10.0, y: 3000.0, width: 50.0, height: 20.0 }));
+    let near_bottom = map.place(39, &|_| true);
+    assert!(locate::contains(&near_bottom.crop, &Rect { x: 10.0, y: 3000.0, width: 50.0, height: 20.0 }));
+    let c = caption(&near_top, |i| locate::display(&toks[i]));
+    assert!(c.starts_with("3 ·") && c.contains("‹Top›") && c.contains("‹Bottom›") && c.contains("far apart"), "{c}");
+}
+
+#[test]
+fn the_check_measures_each_method_on_the_anchors() {
+    use locate::{Class as L, PageMap};
+    let page = vision::Page {
+        width: 1000,
+        height: 1200,
+        lines: vec![vline(&[("Pay", 10.0), ("the", 70.0), ("sum", 130.0), ("now", 190.0)], 100.0)],
+    };
+    let toks = vec![
+        tok("Pay", true, wbox(10.0, 100.0), Some("Pay")),
+        tok("the", false, wbox(70.0, 100.0), Some("the")),
+        tok("sum", false, wbox(130.0, 100.0), Some("sum")),
+        tok("now", false, wbox(190.0, 100.0), Some("now")),
+    ];
+    let c = locate::check(&PageMap::new(&toks, Some(&page), None));
+    let one = c.rows[&("one", L::Found)];
+    assert_eq!((one.n, one.crop_has, one.mark_exact), (4, 4, 4));
+    let line_only = c.rows[&("one-nf", L::Line)];
+    assert_eq!((line_only.n, line_only.crop_has), (4, 4));
+    assert_eq!(line_only.mark_overlaps, 4);
+    assert!(c.table().contains("crop%"));
+}
+
+#[test]
+fn context_shows_the_tokens_row_with_its_cells_apart() {
+    use locate::PageMap;
+    // One reference line joining two cells of one row and a part of the
+    // next row; one line before and after.
+    let page = vision::Page {
+        width: 1000,
+        height: 1200,
+        lines: vec![
+            vline(&[("Head", 10.0)], 60.0),
+            vline(&[("Name", 10.0)], 100.0),
+            vline(&[("Paid", 400.0), ("100", 460.0)], 100.0),
+            vline(&[("Later", 10.0)], 140.0),
+            vline(&[("Tail", 10.0)], 180.0),
+        ],
+    };
+    let toks = vec![
+        tok("Head", true, wbox(10.0, 60.0), None),
+        tok("Name", true, wbox(10.0, 100.0), None),
+        tok("Paid", false, wbox(400.0, 100.0), None),
+        tok("100", false, None, None),
+        tok("Later", false, wbox(10.0, 140.0), None),
+        tok("Tail", true, wbox(10.0, 180.0), None),
+    ];
+    let map = PageMap::new(&toks, Some(&page), None);
+    let (ctx, note) = context::context(&toks, &map, 3, None);
+    assert!(note.is_null());
+    let lines = ctx.as_array().unwrap();
+    let roles: Vec<&str> = lines.iter().map(|l| l["role"].as_str().unwrap()).collect();
+    // The row the token is on; the line before it; its line's part on the
+    // next row as the line after (never run together).
+    assert_eq!(roles, ["prev", "own", "next"]);
+    assert_eq!(lines[0]["cells"], json!([["Head"]]));
+    assert_eq!(lines[1]["cells"], json!([["Name"], ["Paid", {"tok": "100"}]]));
+    assert_eq!(lines[2]["cells"], json!([["Later"]]));
+    // Without Vision's words: the reference lines as they are.
+    let blind = PageMap::new(&toks, None, Some((1000.0, 1200.0)));
+    let (ctx, _) = context::context(&toks, &blind, 3, None);
+    assert_eq!(ctx[1]["cells"], json!([["Name", "Paid", {"tok": "100"}, "Later"]]));
+    assert_eq!((ctx[0]["role"].as_str(), ctx[2]["cells"].clone()), (Some("prev"), json!([["Tail"]])));
+    // Line order uncertain: only the token's own cell, and why.
+    let mut unsure = toks.clone();
+    unsure[3]["order_uncertain"] = json!(true);
+    let (ctx, note) = context::context(&unsure, &map, 3, None);
+    assert_eq!(ctx, json!([{"role": "own", "cells": [["Paid", {"tok": "100"}]]}]));
+    assert!(note.as_str().unwrap().contains("order uncertain"));
+}
+
+#[test]
+fn the_queue_puts_relocated_items_first_and_unlocatable_ones_last() {
+    use locate::Class as L;
+    let mut v = [
+        (queue_group(L::Line, false, false, false), 0),
+        (queue_group(L::Region, true, false, false), 1),
+        (queue_group(L::Whole, false, true, false), 2),
+        (queue_group(L::Exact, false, true, false), 3),
+        (queue_group(L::Whole, true, false, false), 4),
+        (queue_group(L::Found, true, false, false), 5),
+        // Asked again: after the re-queued items, before the audit.
+        (queue_group(L::Line, false, false, true), 6),
+        (queue_group(L::Exact, true, true, true), 7),
+        (queue_group(L::Whole, false, false, true), 8),
+    ];
+    v.sort_unstable();
+    assert_eq!(v.iter().map(|x| x.1).collect::<Vec<_>>(), [3, 7, 6, 1, 5, 0, 2, 4, 8]);
 }
 
 #[test]
@@ -156,12 +345,149 @@ fn context_gives_the_line_around_the_token_and_one_line_either_side() {
         json!({"text": "Next", "in_text": true, "line_start": true}),
         json!({"text": "Last", "in_text": true, "line_start": true}),
     ];
-    let c = context(&toks, 2);
-    assert_eq!((c.0.as_str(), c.1.as_str(), c.2.as_str(), c.3.as_str(), c.4.as_str()), ("Head", "Pay ", "100", " now", "Next"));
-    let c = context(&toks, 3);
-    assert_eq!((c.1.as_str(), c.2.as_str()), ("Pay 100 ", "xx"));
-    let c = context(&toks, 0);
-    assert_eq!((c.0.as_str(), c.4.as_str()), ("", "Pay 100 now"));
+    let map = locate::PageMap::new(&toks, None, Some((100.0, 100.0)));
+    let (c, _) = context::context(&toks, &map, 2, None);
+    assert_eq!(
+        c,
+        json!([{"role": "prev", "cells": [["Head"]]}, {"role": "own", "cells": [["Pay", {"tok": "100"}, "now"]]},
+               {"role": "next", "cells": [["Next"]]}])
+    );
+    // A token not in the text is shown in its place; others not in the text
+    // are left out.
+    let (c, _) = context::context(&toks, &map, 3, None);
+    assert_eq!(c[1]["cells"], json!([["Pay", "100", {"tok": "xx"}, "now"]]));
+    let (c, _) = context::context(&toks, &map, 0, None);
+    assert_eq!((c[0]["role"].as_str(), c[1]["cells"].clone()), (Some("own"), json!([["Pay", "100", "now"]])));
+}
+
+/// A reference of one page "p" whose tokens are placed in every class: an
+/// anchor, a token on its line, one between lines, and on page "q" (no
+/// anchor) one that cannot be located. Buckets: two dispute, one audit.
+fn placed_reference(tag: &str) -> PathBuf {
+    let dir = crate::testutil::temp_root(tag);
+    std::fs::create_dir_all(&dir).unwrap();
+    let t = |sig: char, text: &str, starts: bool, anchor: Option<[f64; 4]>, bucket: &str| {
+        let mut v = tok(text, starts, anchor, None);
+        v["sig"] = json!(sig.to_string().repeat(32));
+        v["sig_n"] = json!(1);
+        v["bucket"] = json!(bucket);
+        v["class"] = json!(if bucket.starts_with("audit") { "settled" } else { "disputed" });
+        v["win_key"] = json!(format!("t:{text}"));
+        v["cands"] =
+            json!([{"val": "text", "text": text, "readers": ["opus"]}, {"val": "nothing", "text": null, "readers": ["sol"]}]);
+        v
+    };
+    let p = [
+        t('a', "Anchor", true, wbox(10.0, 100.0), "words"),
+        t('b', "Online", false, None, "words"),
+        t('c', "Between", true, None, "audit_settled_words"),
+        t('d', "Below", true, wbox(10.0, 180.0), "single"),
+    ];
+    let q = [t('e', "Lost", true, None, "words")];
+    let lines = |ts: &[Value]| ts.iter().map(|t| t.to_string() + "\n").collect::<String>();
+    write_private(&dir.join("p.tokens.jsonl"), lines(&p).as_bytes()).unwrap();
+    write_private(&dir.join("q.tokens.jsonl"), lines(&q).as_bytes()).unwrap();
+    write_private(&dir.join("summary.tsv"), b"page_id\ttokens\np\t4\nq\t1\n").unwrap();
+    write_private(&dir.join("generation.json"), json!({"generation": "a".repeat(64)}).to_string().as_bytes()).unwrap();
+    dir
+}
+
+fn prior_file(frame: &Frame, rulings: &[Value]) -> Rulings {
+    parse_rulings(&json!({"format": FORMAT, "generation": "a".repeat(64), "review_id": frame.review_id(),
+        "frame": frame.to_json(), "rulings": rulings}))
+    .unwrap()
+}
+
+fn prior_rule(sig: char, page: &str, cands: &[&str], action: &str) -> Value {
+    json!({"page": page, "sig": sig.to_string().repeat(32), "sig_n": 1, "cands": cands, "action": action})
+}
+
+#[test]
+fn prior_rulings_open_as_done_and_wrong_place_ones_come_first_when_located() {
+    let dir = placed_reference("review-prior");
+    let opts = ReviewOptions::default();
+    let base = build(&dir, &|_| None, &|_| None, &opts).unwrap();
+    let frame = base.frame.clone().unwrap();
+    let ids = |b: &Built| -> Vec<String> {
+        let d = data_of(&b.html);
+        d["items"].as_array().unwrap().iter().map(|i| i["sig"].as_str().unwrap()[..1].to_owned()).collect()
+    };
+    // Without rulings: the audit item first, the dispute items, the item that
+    // cannot be located last.
+    assert_eq!(ids(&base), ["c", "a", "b", "d", "e"]);
+    let cands = ["nothing", "t:Online"];
+    let mut choose = prior_rule('a', "p", &["nothing", "t:Anchor"], "choose");
+    choose["choice"] = json!("t:Anchor");
+    let rulings = [
+        choose,
+        // Marked "wrong place shown" before, and located now (on a line).
+        prior_rule('b', "p", &cands, "wrong_place"),
+        // Marked so too, and still not located: not re-queued.
+        prior_rule('e', "q", &["nothing", "t:Lost"], "wrong_place"),
+        // Its candidates differ now: stale, kept as it was.
+        prior_rule('d', "p", &["t:Other"], "skip"),
+        // For no item of this page: kept as it was.
+        prior_rule('f', "p", &["t:Gone"], "absent"),
+    ];
+    let with = ReviewOptions { prior: Some(prior_file(&frame, &rulings)), ..ReviewOptions::default() };
+    let built = build(&dir, &|_| None, &|_| None, &with).unwrap();
+    assert_eq!(built.frame, base.frame, "rulings do not change the draw");
+    assert_eq!(ids(&built), ["b", "c", "a", "d", "e"]);
+    assert_eq!((built.prior_attached, built.prior_stale, built.prior_outside, built.requeued), (3, 1, 1, 1));
+    assert_eq!(built.prior_place.get(&locate::Class::Line), Some(&1));
+    assert_eq!(built.prior_place.get(&locate::Class::Whole), Some(&1));
+    let d = data_of(&built.html);
+    let items = d["items"].as_array().unwrap();
+    assert_eq!(items[0]["requeue"], true);
+    assert_eq!(items[0]["prior"], json!({"action": "wrong_place"}));
+    assert_eq!(items[2]["prior"], json!({"action": "choose", "choice": "t:Anchor"}));
+    assert_eq!((items[4]["requeue"].clone(), items[4]["rank"].clone()), (json!(false), json!(4)));
+    // Every prior ruling is on the page: attached to its item or carried for
+    // the export as it was.
+    let carried: Vec<&str> = d["carry"].as_array().unwrap().iter().map(|r| &r["sig"].as_str().unwrap()[..1]).collect();
+    assert_eq!(carried, ["d", "f"]);
+    assert_eq!(d["carry"][1], json!({"page": "p", "sig": "f".repeat(32), "sig_n": 1, "cands": ["t:Gone"], "action": "absent"}));
+    // Rulings of another draw or generation are refused.
+    let mut other = prior_file(&frame, &rulings);
+    other.review_id = Some("0".repeat(16));
+    assert!(build(&dir, &|_| None, &|_| None, &ReviewOptions { prior: Some(other), ..ReviewOptions::default() }).is_err());
+    let mut old = prior_file(&frame, &rulings);
+    old.generation = "b".repeat(64);
+    assert!(build(&dir, &|_| None, &|_| None, &ReviewOptions { prior: Some(old), ..ReviewOptions::default() }).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn data_of(html: &str) -> Value {
+    let tag = "<script id=\"data\" type=\"application/json\">";
+    let start = html.find(tag).unwrap() + tag.len();
+    let end = start + html[start..].find("</script>").unwrap();
+    serde_json::from_str(&html[start..end]).unwrap()
+}
+
+#[test]
+fn readers_are_measured_against_the_rulings() {
+    let dir = placed_reference("review-readers");
+    let frame = build(&dir, &|_| None, &|_| None, &ReviewOptions::default()).unwrap().frame.unwrap();
+    let mut a = prior_rule('a', "p", &["nothing", "t:Anchor"], "choose");
+    a["choice"] = json!("t:Anchor");
+    let mut b = prior_rule('b', "p", &["nothing", "t:Online"], "other");
+    b["text"] = json!("Typed");
+    let rulings =
+        [a, b, prior_rule('e', "q", &["nothing", "t:Lost"], "absent"), prior_rule('c', "p", &["nothing", "t:Between"], "absent")];
+    let f = dir.join("rulings.json");
+    let v = json!({"format": FORMAT, "generation": "a".repeat(64), "review_id": frame.review_id(), "frame": frame.to_json(), "rulings": rulings});
+    std::fs::write(&f, v.to_string()).unwrap();
+    let r = rulings_report(&dir, &f).unwrap();
+    let w = &r.buckets[&Bucket::Words];
+    // Words: "Anchor" (opus right), "Typed" (no reader), "nothing" (sol
+    // right); the audit item is left out.
+    assert_eq!((w.answered, w.winner, w.no_reader, r.audit), (3, 1, 1, 1));
+    let opus = crate::report::READERS.iter().position(|x| *x == "opus").unwrap();
+    let sol = crate::report::READERS.iter().position(|x| *x == "sol").unwrap();
+    assert_eq!((w.readers[opus], w.readers[sol]), ((1, 3), (1, 3)));
+    let table = r.table();
+    assert!(table.contains("matched no reader") && !table.contains("Anchor") && !table.contains("Typed"));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn file(rulings: &Value) -> Value {
@@ -337,7 +663,7 @@ fn amounts_reference(tag: &str, n: usize, key: &str) -> PathBuf {
 /// A rulings file for the review built from `dir`: `rule(k)` gives the
 /// action of the k-th drawn item (`None`: no ruling).
 fn rulings_for(dir: &Path, generation: &str, rule: impl Fn(usize) -> Option<Value>) -> (PathBuf, Frame) {
-    let built = build(dir, &|_| None, &ReviewOptions::default()).unwrap();
+    let built = build(dir, &|_| None, &|_| None, &ReviewOptions::default()).unwrap();
     let frame = built.frame.unwrap();
     let mut list = Vec::new();
     let mut k = 0;
@@ -385,6 +711,220 @@ fn estimates_count_unanswered_items_against_the_bucket() {
     assert!(toks.iter().all(|t| t["class"] == "accepted_by_sample" && t["class_before"] == "disputed" && t["in_text"] == false));
     assert!(std::fs::read_to_string(dir.join("summary.tsv")).unwrap().ends_with("p\t0\t0\t0\t592\n"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A page "p" of invented text: a table (a header row and two value rows,
+/// each cell its own Vision line), its first value row's date cut in two by
+/// readers A and read as one token by readers B (a fragment group, bucket
+/// dates), the row's amount with rebuilt-row support (amount_digits), and a
+/// prose line with a word only one reader has (presence).
+fn mixed_reference(tag: &str) -> (PathBuf, vision::Page) {
+    const A: &[&str] = &["opus", "sol", "sonnet", "haiku"];
+    const B: &[&str] = &["vision", "ovis"];
+    let dir = crate::testutil::temp_root(tag);
+    std::fs::create_dir_all(&dir).unwrap();
+    let page = vision::Page {
+        width: 1000,
+        height: 1200,
+        lines: vec![
+            vline(&[("Date", 10.0)], 60.0),
+            vline(&[("Amount", 300.0)], 60.0),
+            vline(&[("12/15/16", 10.0)], 100.0),
+            vline(&[("40.00", 300.0)], 100.0),
+            vline(&[("1/2/17", 10.0)], 140.0),
+            vline(&[("50.00", 300.0)], 140.0),
+            vline(&[("Note", 10.0), ("Paid", 70.0), ("here", 130.0)], 300.0),
+        ],
+    };
+    let t =
+        |sig: char, text: &str, starts: bool, anchor: Option<[f64; 4]>, bucket: Option<&str>, cands: Value, joined: &[&str]| {
+            json!({"sig": sig.to_string().repeat(32), "sig_n": 1, "text": text, "in_text": true, "line_start": starts,
+               "loc": if anchor.is_some() { "precise" } else { "unknown" }, "box": anchor, "bucket": bucket,
+               "class": if bucket.is_some() { "disputed" } else { "settled" }, "win_key": format!("t:{text}"),
+               "cands": cands, "joined": joined})
+        };
+    let all = ["opus", "sol", "sonnet", "haiku", "vision", "ovis"];
+    let plain = |text: &str| json!([{"val": "text", "text": text, "readers": all}]);
+    let toks = [
+        t('0', "Date", true, wbox(10.0, 60.0), None, plain("Date"), &[]),
+        t('1', "Amount", false, wbox(300.0, 60.0), None, plain("Amount"), &[]),
+        t(
+            '2',
+            "12/",
+            true,
+            None,
+            Some("dates"),
+            json!([{"val": "text", "text": "12/", "readers": A}, {"val": "text", "text": "12/15/16", "readers": B}]),
+            B,
+        ),
+        t(
+            '3',
+            "15/16",
+            false,
+            None,
+            Some("dates"),
+            json!([{"val": "text", "text": "15/16", "readers": A}, {"val": "nothing", "text": null, "readers": B}]),
+            B,
+        ),
+        {
+            let mut x = t(
+                '4',
+                "40.00",
+                false,
+                wbox(300.0, 100.0),
+                Some("amount_digits"),
+                json!([{"val": "text", "text": "40.00", "readers": A}, {"val": "text", "text": "40.08", "readers": B}]),
+                &[],
+            );
+            x["rebuilt_support"] = json!(true);
+            x
+        },
+        t('5', "1/2/17", true, wbox(10.0, 140.0), None, plain("1/2/17"), &[]),
+        t('6', "50.00", false, wbox(300.0, 140.0), None, plain("50.00"), &[]),
+        t('7', "Note", true, wbox(10.0, 300.0), None, plain("Note"), &[]),
+        t(
+            '8',
+            "Paid",
+            false,
+            None,
+            Some("presence"),
+            json!([{"val": "text", "text": "Paid", "readers": ["opus"]}, {"val": "nothing", "text": null, "readers": ["sol"]}]),
+            &[],
+        ),
+        t('9', "here", false, wbox(130.0, 300.0), None, plain("here"), &[]),
+    ];
+    let lines: String = toks.iter().map(|t| t.to_string() + "\n").collect();
+    write_private(&dir.join("p.tokens.jsonl"), lines.as_bytes()).unwrap();
+    write_private(&dir.join("summary.tsv"), b"page_id\ttokens\np\t10\n").unwrap();
+    write_private(&dir.join("generation.json"), json!({"generation": "a".repeat(64)}).to_string().as_bytes()).unwrap();
+    (dir, page)
+}
+
+#[test]
+fn presence_fragments_and_tables_are_asked_their_own_question() {
+    let (dir, page) = mixed_reference("review-mixed");
+    let geo = move |_: &str| Some(page.clone());
+    let base = build(&dir, &|_| None, &geo, &ReviewOptions::default()).unwrap();
+    let frame = base.frame.clone().unwrap();
+    let sig = |c: char| c.to_string().repeat(32);
+    let rule = |c: char, cands: &[&str], action: &str, extra: Value| {
+        let mut r = json!({"page": "p", "sig": sig(c), "sig_n": 1, "cands": cands, "action": action});
+        for (k, v) in extra.as_object().unwrap() {
+            r[k] = v.clone();
+        }
+        r
+    };
+    let dates2 = ["t:12/", "t:12/15/16"];
+    let dates3 = ["nothing", "t:15/16"];
+    let rulings = json!([
+        // Earlier pages (scheme 1): the whole date chosen at its first part
+        // (cut only), the presence word not there, the amount right.
+        rule('2', &dates2, "choose", json!({"choice": "t:12/15/16"})),
+        rule('8', &["nothing", "t:Paid"], "absent", json!({})),
+        rule('4', &["t:40.00", "t:40.08"], "choose", json!({"choice": "t:40.00"})),
+        // This page: the whole date as one token, for its second part.
+        rule('3', &dates3, "choose", json!({"choice": "t:15/16", "scheme": 2, "whole": "12/15/16"})),
+    ]);
+    let superseded = json!([rule('3', &dates3, "skip", json!({}))]);
+    let v = json!({"format": FORMAT, "generation": "a".repeat(64), "review_id": frame.review_id(), "frame": frame.to_json(),
+                   "rulings": rulings, "superseded": superseded});
+    let prior = parse_rulings(&v).unwrap();
+    assert_eq!((prior.rulings.len(), prior.superseded.len(), prior.rulings[3].scheme), (4, 1, 2));
+    let with = ReviewOptions { prior: Some(prior), ..ReviewOptions::default() };
+    let built = build(&dir, &|_| None, &geo, &with).unwrap();
+    assert_eq!(built.frame, base.frame);
+    assert_eq!((built.reopened, built.superseded, built.prior_attached), (2, 1, 4));
+    let d = data_of(&built.html);
+    let items = d["items"].as_array().unwrap();
+    let by = |c: char| items.iter().find(|i| i["sig"] == sig(c)).unwrap();
+    // Asked again first (in the draw's order), then the disputes.
+    let order: Vec<&str> = items.iter().map(|i| &i["sig"].as_str().unwrap()[..1]).collect();
+    assert_eq!(order, ["2", "8", "4", "3"]);
+    assert_eq!(built.groups, [0, 2, 0, 2, 0]);
+    assert_eq!(
+        (by('2')["reopen"].clone(), by('3')["reopen"].clone(), by('4')["reopen"].clone()),
+        (json!(true), json!(false), json!(false))
+    );
+    // The file's rulings ride along as the file has them, for an export
+    // that changes nothing.
+    assert_eq!(d["superseded"], superseded);
+    assert_eq!(by('3')["prior_raw"], v["rulings"][3]);
+    // What can be asked again follows the bucket and the group, not the
+    // ruling: the browser opens an imported scheme-1 answer too.
+    assert_eq!(
+        (by('3')["reopenable"].clone(), by('4')["reopenable"].clone(), by('8')["reopenable"].clone()),
+        (json!(true), json!(false), json!(true))
+    );
+    // The date: the whole value asked, each reading with its answer for the
+    // item's own token.
+    let f = &by('2')["frag"];
+    assert_eq!(
+        (by('2')["q"].as_str(), f["ref"].as_str(), f["at"].as_u64(), f["n"].as_u64()),
+        (Some("frag"), Some("12/ 15/16"), Some(0), Some(2))
+    );
+    assert_eq!(f["cands"][0]["act"], json!({"action": "choose", "choice": "t:12/", "whole": "12/ 15/16"}));
+    assert_eq!(f["cands"][1]["act"], json!({"action": "choose", "choice": "t:12/", "whole": "12/15/16"}));
+    assert_eq!(by('3')["frag"]["at"], 1);
+    // The presence word: its question, its located neighbours named.
+    assert_eq!((by('8')["q"].as_str(), by('8')["near"].clone()), (Some("presence"), json!(["Note", "here"])));
+    // The amount: a table item, its row as on the page and its header; no
+    // reference-order context.
+    let a = by('4');
+    assert_eq!((a["q"].as_str(), a["table"].clone(), a["ctx"].clone()), (Some("dispute"), json!(true), Value::Null));
+    assert_eq!(a["row"], json!({"cells": ["12/15/16", "40.00"], "at": 1, "header": "Amount"}));
+    assert!(a["table_why"].as_array().unwrap().iter().any(|w| w == "rebuilt-row support"));
+    assert!(a["table_why"].as_array().unwrap().iter().any(|w| w == "grid of aligned cells"));
+    assert_eq!(by('8')["table"], false);
+    let c = &built.items_by_bucket;
+    assert_eq!((c[&Bucket::Dates].fragments, c[&Bucket::Dates].reopened, c[&Bucket::Dates].kept), (2, 1, 1));
+    assert_eq!((c[&Bucket::AmountDigits].tabular, c[&Bucket::AmountDigits].rows, c[&Bucket::AmountDigits].headers), (1, 1, 1));
+    assert_eq!((c[&Bucket::Presence].open, c[&Bucket::Presence].done), (1, 0));
+
+    // Estimates: the earlier answers asked again are to re-answer; the whole
+    // date cut otherwise than the reference is a cut difference.
+    let file = dir.join("rulings.json");
+    std::fs::write(&file, v.to_string()).unwrap();
+    let e = estimate(&dir, &file).unwrap();
+    let dates = &e.buckets[&Bucket::Dates];
+    assert_eq!((dates.drawn, dates.right, dates.wrong, dates.cut, dates.reanswer, dates.answered()), (2, 0, 0, 1, 1, 1));
+    let pres = &e.buckets[&Bucket::Presence];
+    assert_eq!((pres.reanswer, pres.wrong, pres.answered()), (1, 0, 0));
+    assert_eq!(e.buckets[&Bucket::AmountDigits].right, 1);
+    let table = e.table();
+    assert!(table.contains("re-ans.") && table.contains("differs only in where the value is cut: 1"));
+    let r = rulings_report(&dir, &file).unwrap();
+    assert_eq!((r.reanswer, r.buckets[&Bucket::Dates].answered, r.buckets[&Bucket::Dates].cut), (2, 1, 1));
+    // The earlier "winner wrong" answers: the date's is cut only.
+    assert_eq!((r.earlier[&Bucket::Dates], r.earlier[&Bucket::Presence]), ((1, 1), (1, 0)));
+    assert!(r.table().contains("cut only"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn schemes_and_whole_values_are_checked() {
+    let mut choose = one("choose");
+    choose["choice"] = json!("t:x");
+    let mut s2 = choose.clone();
+    s2["scheme"] = json!(SCHEME);
+    s2["whole"] = json!("x y");
+    let r = parse_rulings(&file(&json!([s2.clone()]))).unwrap();
+    assert_eq!((r.rulings[0].scheme, r.rulings[0].whole.as_deref()), (SCHEME, Some("x y")));
+    assert_eq!(parse_rulings(&file(&json!([choose.clone()]))).unwrap().rulings[0].scheme, 1);
+    for (k, bad) in
+        [("scheme", json!(0)), ("scheme", json!(SCHEME + 1)), ("scheme", json!("2")), ("whole", json!("  ")), ("whole", json!(3))]
+    {
+        let mut x = choose.clone();
+        x[k] = bad.clone();
+        assert!(parse_rulings(&file(&json!([x]))).is_err(), "{k}: {bad}");
+    }
+    // Superseded rulings: checked as rulings, kept apart.
+    let mut f = file(&json!([s2]));
+    f["superseded"] = json!([choose.clone(), choose]);
+    assert_eq!(parse_rulings(&f).unwrap().superseded.len(), 2);
+    f["superseded"] = json!([{"page": "p"}]);
+    assert!(parse_rulings(&f).is_err());
+    f["superseded"] = json!({});
+    assert!(parse_rulings(&f).is_err());
 }
 
 #[test]

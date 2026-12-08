@@ -129,9 +129,11 @@ use std::path::{Path, PathBuf};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use scand::imageio::{DecodedImage, PixelRect};
+use scand::vision::Rect;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use self::locate::{Class as LocClass, PageMap, Placed};
 use crate::consensus::{Class, Kind, Token, text_of};
 use crate::digits;
 use crate::manifest::Page;
@@ -143,6 +145,24 @@ const TEMPLATE: &str = include_str!("review.html");
 
 /// The rulings file format.
 pub const FORMAT: &str = "panel-rulings/3";
+
+/// The question scheme of this page build: presence items ask whether the
+/// text is on the page at about this place, fragment items ask about the
+/// whole value, table items ask only for the value at its place. A ruling
+/// records the scheme it was made on (`scheme`; absent: 1, the pages before).
+pub const SCHEME: u32 = 2;
+
+/// The dispute buckets whose fragment items made before [`SCHEME`] are asked
+/// again on the whole value.
+pub const REOPEN_FRAGMENTS: [Bucket; 5] =
+    [Bucket::AmountDigits, Bucket::Amounts, Bucket::Dates, Bucket::Identifiers, Bucket::Numbers];
+
+/// Whether a ruling made before [`SCHEME`] on an item of bucket `b` must be
+/// answered again: every presence item, and fragment items (`fragment`) of
+/// [`REOPEN_FRAGMENTS`].
+pub fn reopens(b: Bucket, fragment: bool) -> bool {
+    b == Bucket::Presence || (fragment && REOPEN_FRAGMENTS.contains(&b))
+}
 
 /// The size the default page aims to stay under, in bytes.
 pub const PAGE_BUDGET: usize = 150_000_000;
@@ -166,11 +186,14 @@ pub struct ReviewOptions {
     pub seed: u64,
     /// Show every item of the dispute buckets.
     pub full: bool,
+    /// Rulings already made on this review (`--rulings`), embedded so their
+    /// items open as done; they do not change the draw.
+    pub prior: Option<Rulings>,
 }
 
 impl Default for ReviewOptions {
     fn default() -> Self {
-        Self { sample: 50, amounts: 200, counts: 150, audit: 150, audit_other: 100, seed: 1, full: false }
+        Self { sample: 50, amounts: 200, counts: 150, audit: 150, audit_other: 100, seed: 1, full: false, prior: None }
     }
 }
 
@@ -576,102 +599,115 @@ struct Pick {
     bucket: Bucket,
 }
 
-/// The reference text of the line range `r` of `tokens`.
-fn line_text(tokens: &[Value], r: std::ops::Range<usize>) -> String {
-    text_of(r.map(|i| {
-        let t = &tokens[i];
-        let in_text = t.get("in_text").and_then(Value::as_bool).unwrap_or(false);
-        (false, in_text.then(|| t.get("text").and_then(Value::as_str).unwrap_or("")))
-    }))
-    .trim_end()
-    .to_owned()
-}
-
-/// The context of token `col`: the line before, its reference line split
-/// around it, and the line after.
-fn context(tokens: &[Value], col: usize) -> (String, String, String, String, String) {
-    let starts = |t: &Value| t.get("line_start").and_then(Value::as_bool).unwrap_or(false);
-    let line_start = |mut a: usize| {
-        while a > 0 && !starts(&tokens[a]) {
-            a -= 1;
-        }
-        a
-    };
-    let line_end = |mut b: usize| {
-        while b < tokens.len() && !starts(&tokens[b]) {
-            b += 1;
-        }
-        b
-    };
-    let a = line_start(col);
-    let b = line_end(col + 1);
-    let prev = if a == 0 { String::new() } else { line_text(tokens, line_start(a - 1)..a) };
-    let next = if b >= tokens.len() { String::new() } else { line_text(tokens, b..line_end(b + 1)) };
-    let before = line_text(tokens, a..col);
-    let after = line_text(tokens, col + 1..b);
-    (
-        prev,
-        if before.is_empty() { String::new() } else { format!("{before} ") },
-        token_display(&tokens[col]).unwrap_or_default(),
-        if after.is_empty() { String::new() } else { format!(" {after}") },
-        next,
-    )
-}
-
-fn rect_of(v: &Value) -> Option<[f64; 4]> {
-    let a = v.as_array()?;
-    Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?, a.get(2)?.as_f64()?, a.get(3)?.as_f64()?])
-}
-
-/// How an item's place on the page is shown.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Crop {
-    /// The part of the page shown (page pixels).
-    pub rect: PixelRect,
-    /// Precise: the token's own word box (page pixels), outlined.
-    pub mark: Option<[f64; 4]>,
-    /// Approximate: the region its neighbours put it in (page pixels),
-    /// shaded.
-    pub shade: Vec<[f64; 4]>,
-    /// 0 precise, 1 approximate, 2 whole page.
-    pub how: usize,
-}
-
-impl Crop {
-    /// What the page says under the crop.
-    pub fn note(&self) -> &'static str {
-        match self.how {
-            0 => "precise: the outlined word is the token (its own word on the page, confirmed by the words next to it)",
-            1 => {
-                "approximate: no precise box for this token; the shaded part is where the precisely located words next to it in its line put it"
-            }
-            _ => "location unknown: the whole page (find the line from the reference text below)",
-        }
-    }
-}
-
-/// The crop for a token line: its stored crop rectangle (the full width of
-/// its row and two text lines above and below, [`crate::reference::context_crop`])
-/// with its word outlined when precise, its region shaded when approximate,
-/// else the whole page. Clamped to the page (`w` x `h`).
-pub fn crop_for(t: &Value, w: u32, h: u32) -> Crop {
+/// A crop in whole page pixels: `r` clipped to a page of `w` x `h`, at least
+/// one pixel each way.
+pub fn pixel_rect(r: &scand::vision::Rect, w: u32, h: u32) -> PixelRect {
     let (wf, hf) = (f64::from(w), f64::from(h));
-    let clip = |r: [f64; 4]| {
-        let x0 = r[0].clamp(0.0, wf - 1.0).floor();
-        let y0 = r[1].clamp(0.0, hf - 1.0).floor();
-        let x1 = (r[0] + r[2]).clamp(x0 + 1.0, wf).ceil();
-        let y1 = (r[1] + r[3]).clamp(y0 + 1.0, hf).ceil();
-        PixelRect { x: x0 as u32, y: y0 as u32, width: (x1 - x0) as u32, height: (y1 - y0) as u32 }
+    let x0 = r.x.clamp(0.0, wf - 1.0).floor();
+    let y0 = r.y.clamp(0.0, hf - 1.0).floor();
+    let x1 = r.right().clamp(x0 + 1.0, wf).ceil();
+    let y1 = r.bottom().clamp(y0 + 1.0, hf).ceil();
+    PixelRect { x: x0 as u32, y: y0 as u32, width: (x1 - x0) as u32, height: (y1 - y0) as u32 }
+}
+
+/// The longest anchor name a caption quotes, in characters.
+const NAME_CHARS: usize = 32;
+
+/// What the page says under an item's crop: how it was located and how far
+/// to trust it; `name` gives an anchor's text.
+pub fn caption(p: &Placed, name: impl Fn(usize) -> String) -> String {
+    let q = |i: usize| {
+        let n = name(i);
+        let short: String = n.chars().take(NAME_CHARS).collect();
+        format!("‹{short}{}›", if n.chars().count() > NAME_CHARS { "…" } else { "" })
     };
-    let whole = Crop { rect: clip([0.0, 0.0, wf, hf]), mark: None, shade: Vec::new(), how: 2 };
-    let crop = t.get("crop").and_then(rect_of);
-    let region: Vec<[f64; 4]> =
-        t.get("region").and_then(Value::as_array).map(|a| a.iter().filter_map(rect_of).collect()).unwrap_or_default();
-    match (t.get("loc").and_then(Value::as_str), crop, t.get("box").and_then(rect_of)) {
-        (Some("precise"), Some(c), Some(word)) => Crop { rect: clip(c), mark: Some(word), shade: Vec::new(), how: 0 },
-        (Some("approx"), Some(c), _) if !region.is_empty() => Crop { rect: clip(c), mark: None, shade: region, how: 1 },
-        _ => whole,
+    let around = match (p.around[0], p.around[1]) {
+        (Some(a), Some(b)) => format!("between {} and {}", q(a), q(b)),
+        (Some(a), None) => format!("after {} (no located word after it on the page)", q(a)),
+        (None, Some(b)) => format!("before {} (no located word before it on the page)", q(b)),
+        (None, None) => String::new(),
+    };
+    match p.class {
+        LocClass::Exact => {
+            "1 · exact: the outlined word is this token (its own word on the page, confirmed by the words next to it).".into()
+        }
+        LocClass::Found => format!(
+            "1 · word found: the outlined word is Apple Vision's reading of this token, the only word with that text {around} \
+             (located words, outlined in blue where in view); not confirmed by its neighbours."
+        ),
+        LocClass::Line => {
+            let from = match (p.around[0], p.around[1]) {
+                (Some(a), Some(b)) => format!("the located words {} and {}", q(a), q(b)),
+                (Some(a), None) | (None, Some(a)) => format!("the located word {}", q(a)),
+                (None, None) => "its line".into(),
+            };
+            format!(
+                "2 · on a located line: the dashed outline is where this token should be, estimated from its place in the line \
+                 relative to {from} (outlined in blue); it can be off by a word or so."
+            )
+        }
+        LocClass::Region => {
+            let mut s = format!(
+                "3 · between located words: nothing on this token's line is located; the token is on a line {around} \
+                 (outlined in blue where in view)."
+            );
+            if p.capped {
+                s.push_str(
+                    " Those two are far apart, so only part of the page between them is shown: where Apple Vision read this \
+                     token's text, else its line's place between them, else next to the nearer one. If it is not in view, press l.",
+                );
+            }
+            s
+        }
+        LocClass::Whole => {
+            "4 · cannot be located: nothing on this page is located, so the whole page is shown. If you cannot find \
+                         the token, press d (dismissed as cannot be located: a location fault, like l)."
+                .into()
+        }
     }
+}
+
+/// The place of an item in the review queue: items marked "wrong place
+/// shown" before and located now (class 1 to 3) first, then the items to
+/// answer again on this scheme ([`reopens`]), then the audit strata, then
+/// the dispute buckets, and the items that cannot be located (class 4) last.
+pub fn queue_group(class: LocClass, audit: bool, requeued: bool, reopened: bool) -> u8 {
+    if class == LocClass::Whole {
+        4
+    } else if requeued {
+        0
+    } else if reopened {
+        1
+    } else if audit {
+        2
+    } else {
+        3
+    }
+}
+
+/// A ruling as the page keeps it (`{"action", "choice"?, "text"?}`).
+fn state_of(a: &Action) -> Value {
+    match a {
+        Action::Choose(k) => json!({"action": "choose", "choice": k}),
+        Action::Other(t) => json!({"action": "other", "text": t}),
+        Action::Absent => json!({"action": "absent"}),
+        Action::Unreadable => json!({"action": "unreadable"}),
+        Action::Skip => json!({"action": "skip"}),
+        Action::WrongPlace => json!({"action": "wrong_place"}),
+    }
+}
+
+/// A ruling as the page keeps it, with its scheme (when not 1) and whole
+/// value.
+fn prior_state(r: &Ruling) -> Value {
+    let mut v = state_of(&r.action);
+    if r.scheme > 1 {
+        v["scheme"] = json!(r.scheme);
+    }
+    if let Some(w) = &r.whole {
+        v["whole"] = json!(w);
+    }
+    v
 }
 
 /// How crops are drawn: the resolution aimed at, never below the floor, and
@@ -762,10 +798,69 @@ pub fn render(data: &Value) -> String {
     html.replacen(DATA_TAG, &format!("<script id=\"data\" type=\"application/json\">{}</script>", embed_json(data)), 1)
 }
 
-/// One page's items (with their place in the review order), its crops (id,
-/// image), how its items were located (precise, approximate, whole page),
-/// and how many precise ones are of a repeated text.
-type PageOut = Result<(Vec<(usize, Value)>, Vec<(String, Value)>, [usize; 3], usize), String>;
+/// One item as made for the page.
+#[allow(clippy::struct_excessive_bools, reason = "independent facts about one item, each counted on its own")]
+struct Made {
+    /// Its place among the picks (bucket, then page and column).
+    i: usize,
+    item: Value,
+    class: LocClass,
+    audit: bool,
+    /// A prior ruling for this token: attached (`Some(true)`), or stale (its
+    /// candidates differ, `Some(false)`).
+    prior: Option<bool>,
+    /// The attached prior ruling is "wrong place shown".
+    prior_place: bool,
+    /// Re-queued first: marked "wrong place shown" and located now.
+    requeued: bool,
+    /// Its attached prior ruling was made before [`SCHEME`] on an item that
+    /// is asked again ([`reopens`]).
+    reopened: bool,
+    /// The attached prior ruling is a skip.
+    prior_skip: bool,
+    bucket: Bucket,
+    /// A fragment of a whole value ([`fragment`]).
+    fragment: bool,
+    /// Why it is tabular ([`table::Signals`]), whether its row was built
+    /// from geometry, and whether a column header was found.
+    table: table::Signals,
+    row: bool,
+    header: bool,
+}
+
+impl Made {
+    /// Open on the page: no ruling, re-queued, or to answer again.
+    fn open(&self) -> bool {
+        self.prior != Some(true) || self.requeued || self.reopened
+    }
+
+    /// Done on the page: an attached ruling that is not a skip, not open.
+    fn done(&self) -> bool {
+        !self.open() && !self.prior_skip
+    }
+}
+
+/// One bucket's drawn items on the page.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ItemCounts {
+    pub drawn: usize,
+    /// Fragments of a whole value.
+    pub fragments: usize,
+    /// Tabular, and of those with a row built from geometry, with a column
+    /// header.
+    pub tabular: usize,
+    pub rows: usize,
+    pub headers: usize,
+    /// Prior rulings attached and asked again; attached and kept done.
+    pub reopened: usize,
+    pub kept: usize,
+    /// Done and open on the page as built (embedded rulings only).
+    pub done: usize,
+    pub open: usize,
+}
+
+/// One page's items and its crops (id, image).
+type PageOut = Result<(Vec<Made>, Vec<(String, Value)>), String>;
 
 /// One bucket of a frame: its population and the items drawn (page, sig).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -857,12 +952,30 @@ pub struct Built {
     /// Per bucket in [`Bucket::ALL`] order: items that exist, items shown,
     /// pages shown.
     pub buckets: Vec<(Bucket, usize, usize, usize)>,
-    /// Items by how they were located.
-    pub exact: usize,
-    pub approx: usize,
-    pub whole: usize,
-    /// Precise items whose text occurs more than once on its page.
-    pub exact_repeated: usize,
+    /// Items by how they were located ([`locate::Class`]).
+    pub classes: BTreeMap<LocClass, usize>,
+    /// Prior rulings (`--rulings`): attached to their items, for an item
+    /// whose candidates differ now (stale, kept as they were in the export),
+    /// for no item of the page (kept as they were).
+    pub prior_attached: usize,
+    pub prior_stale: usize,
+    pub prior_outside: usize,
+    /// Items with an attached "wrong place shown" ruling, by how they are
+    /// located now.
+    pub prior_place: BTreeMap<LocClass, usize>,
+    /// Of those, re-queued first (located now, class 1 to 3).
+    pub requeued: usize,
+    /// Prior rulings asked again on this scheme ([`reopens`]).
+    pub reopened: usize,
+    /// Superseded rulings of the file, kept in the export.
+    pub superseded: usize,
+    /// Per bucket: its drawn items ([`ItemCounts`]).
+    pub items_by_bucket: BTreeMap<Bucket, ItemCounts>,
+    /// Tabular items by signal: rebuilt support, order uncertain, a rebuilt
+    /// line, a grid row ([`table::Signals`]).
+    pub signals: [usize; 4],
+    /// The items by queue group ([`queue_group`]).
+    pub groups: [usize; 5],
     /// The scaling the page was drawn at ([`SCALINGS`]).
     pub scaling: Option<Scaling>,
 }
@@ -891,12 +1004,18 @@ fn populations(pages: &[(String, Vec<Value>)]) -> Result<BTreeMap<Bucket, Vec<(u
 /// Where a page's image is and its resolution (dots per inch).
 pub type ImageOf<'a> = &'a (dyn Fn(&str) -> Option<(PathBuf, f64)> + Sync);
 
-/// The items of `picks` with their crops, drawn at `scaling`.
+/// Prior rulings by page and signature.
+type PriorOf<'a> = HashMap<(&'a str, &'a str), (&'a Ruling, &'a Value)>;
+
+/// The items of `picks` with their crops, drawn at `scaling`; each placed on
+/// its page ([`locate`]) with its context ([`context`]) and its prior ruling.
 fn items_of(
     picks: &[Pick],
     pages: &[(String, Vec<usize>)],
     tokens: &HashMap<&str, &Vec<Value>>,
     image_of: ImageOf<'_>,
+    geo_of: GeoOf<'_>,
+    prior: &PriorOf<'_>,
     scaling: Scaling,
 ) -> Vec<PageOut> {
     par_map(pages, |(id, idx), _| {
@@ -904,53 +1023,199 @@ fn items_of(
         let found = image_of(id);
         let dpi = found.as_ref().map_or(300.0, |(_, d)| *d);
         let img = found.and_then(|(p, _)| std::fs::read(p).ok()).and_then(|b| DecodedImage::decode(&b).ok());
+        let geo = geo_of(id);
+        let map = PageMap::new(toks, geo.as_ref(), img.as_ref().map(|i| (f64::from(i.width()), f64::from(i.height()))));
+        let groups = fragment::groups(toks);
+        let vlines: Vec<Rect> = map.vision_lines().map(<[Rect]>::to_vec).unwrap_or_default();
+        let vtexts = map.line_texts();
+        let vwords: Vec<usize> = vtexts.iter().map(Vec::len).collect();
+        let flag = |t: &Value, key: &str| t.get(key).and_then(Value::as_bool).unwrap_or(false);
         let mut items = Vec::new();
         let mut images: Vec<(String, Value)> = Vec::new();
         let mut seen: HashMap<(u32, u32, u32, u32), (String, f64)> = HashMap::new();
-        let mut how = [0_usize; 3];
-        let mut repeated = 0;
         for &i in idx {
             let p = &picks[i];
-            let t = &toks[p.col];
-            let (prev, before, token, after, next) = context(toks, p.col);
-            let (mut img_id, mut mark, mut shade) = (Value::Null, Value::Null, Value::Null);
-            let where_;
-            if let Some(img) = &img {
-                let c = crop_for(t, img.width(), img.height());
-                how[c.how] += 1;
-                repeated += usize::from(c.how == 0 && t.get("repeated").and_then(Value::as_bool).unwrap_or(false));
-                let key = (c.rect.x, c.rect.y, c.rect.width, c.rect.height);
-                let (iid, scale) = if let Some(k) = seen.get(&key) {
-                    k.clone()
+            let k = p.col;
+            let t = &toks[k];
+            let mut placed = map.place(k, &|_| true);
+            let span = groups.span(k);
+            let presence = p.bucket == Bucket::Presence && span.is_none();
+            let mut whole_mark = false;
+            // A fragment: the whole value outlined, its located parts on the
+            // item's row joined to its own mark.
+            if let (Some(sp), Some(own)) = (&span, placed.mark) {
+                let whole = sp
+                    .clone()
+                    .filter(|&j| j != k)
+                    .filter_map(|j| {
+                        let q = map.place(j, &|_| true);
+                        matches!(q.class, LocClass::Exact | LocClass::Found | LocClass::Line).then_some(q.mark).flatten()
+                    })
+                    .filter(|m| locate::same_row(m, &own))
+                    .fold(own, |a, m| locate::union(&a, &m));
+                if whole != own {
+                    whole_mark = true;
+                    placed.mark = Some(whole);
+                    if !locate::contains(&locate::clip(&placed.crop, map.w, map.h), &whole) {
+                        placed.crop = map.crop_around(&whole);
+                    }
+                }
+            }
+            // A presence item: the nearest located words before and after it
+            // outlined and named, in the crop when that keeps it short.
+            let near = if presence { map.near(k) } else { [None, None] };
+            if presence && placed.class != LocClass::Whole {
+                let grown = near.iter().flatten().filter_map(|&a| map.anchor(a)).fold(placed.crop, |c, b| locate::union(&c, &b));
+                if grown.height <= locate::CAP * map.h {
+                    placed.crop = grown;
+                }
+                let crop = locate::clip(&placed.crop, map.w, map.h);
+                for &a in near.iter().flatten() {
+                    if let Some(b) = map.anchor(a).filter(|b| locate::contains(&crop, b))
+                        && !placed.anchors.iter().any(|(x, _)| *x == a)
+                    {
+                        placed.anchors.push((a, b));
+                    }
+                }
+            }
+            // Tabular content: the row as it lies on the page, never the
+            // reference's order.
+            let cell = map.cell_of(k, &placed);
+            let line = map.lines[map.line_of(k)].clone();
+            let signals = table::Signals {
+                rebuilt: flag(t, "rebuilt_support"),
+                order_uncertain: flag(t, "order_uncertain"),
+                rebuilt_line: line.clone().any(|j| j != k && flag(&toks[j], "in_text") && flag(&toks[j], "rebuilt_support")),
+                grid: cell.is_some_and(|s| table::grid_row(&vlines, &vwords, s)),
+            };
+            let tabular = signals.any();
+            let row = if tabular {
+                cell.map(|s| {
+                    let members = table::row_of(&vlines, s);
+                    let letter = |l: usize| vtexts[l].iter().any(|w| w.chars().any(char::is_alphabetic));
+                    (members, s, table::header_of(&vlines, letter, s))
+                })
+            } else {
+                None
+            };
+            let (ctx, ctx_note) = if tabular {
+                let note = if row.is_some() {
+                    "In a table: under the crop, the row as it lies on the page (Apple Vision's reading of each cell, left to right; \
+                     its reading may itself be wrong), and the column's header when one is found above. Only the value at this \
+                     place is asked, not the order of the reference's line."
                 } else {
-                    let scale = crop_scale(c.rect.width, c.rect.height, dpi, c.how == 2, scaling);
-                    let (src, w, h) = crop_jpeg(img, c.rect, scale, scaling.quality)?;
-                    let k = format!("{}/{}", t.get("sig").and_then(Value::as_str).unwrap_or(""), seen.len());
-                    images.push((k.clone(), json!({"src": src, "w": w, "h": h})));
-                    seen.insert(key, (k.clone(), scale));
-                    (k, scale)
+                    "In a table whose row could not be found on the page's geometry: compare the crop only. Only the value at \
+                     this place is asked, not the order of the reference's line."
+                };
+                (Value::Null, json!(note))
+            } else {
+                context::context(toks, &map, k, placed.word)
+            };
+            let row_json = row.as_ref().map(|(members, s, header)| {
+                let text = |l: usize| vtexts.get(l).map(|w| w.join(" ")).unwrap_or_default();
+                json!({
+                    "cells": members.iter().map(|&l| text(l)).collect::<Vec<_>>(),
+                    "at": members.iter().position(|l| l == s),
+                    "header": header.map(text),
+                })
+            });
+            let (mut img_id, mut mark, mut anchors, mut cell_box) = (Value::Null, Value::Null, json!([]), Value::Null);
+            let mut where_ = caption(&placed, |a| locate::display(&toks[a]));
+            if let Some(img) = &img {
+                let whole = placed.class == LocClass::Whole;
+                let rect = pixel_rect(&placed.crop, img.width(), img.height());
+                let key = (rect.x, rect.y, rect.width, rect.height);
+                let (iid, scale) = if let Some(hit) = seen.get(&key) {
+                    hit.clone()
+                } else {
+                    let scale = crop_scale(rect.width, rect.height, dpi, whole, scaling);
+                    let (src, w, h) = crop_jpeg(img, rect, scale, scaling.quality)?;
+                    let name = format!("{}/{}", t.get("sig").and_then(Value::as_str).unwrap_or(""), seen.len());
+                    images.push((name.clone(), json!({"src": src, "w": w, "h": h})));
+                    seen.insert(key, (name.clone(), scale));
+                    (name, scale)
                 };
                 // Overlays in the drawn crop's pixels.
-                let at = |r: &[f64; 4]| {
+                let at = |r: &scand::vision::Rect| {
                     [
-                        ((r[0] - f64::from(c.rect.x)) * scale).round(),
-                        ((r[1] - f64::from(c.rect.y)) * scale).round(),
-                        (r[2] * scale).round().max(1.0),
-                        (r[3] * scale).round().max(1.0),
+                        ((r.x - f64::from(rect.x)) * scale).round(),
+                        ((r.y - f64::from(rect.y)) * scale).round(),
+                        (r.width * scale).round().max(1.0),
+                        (r.height * scale).round().max(1.0),
                     ]
                 };
                 img_id = json!(iid);
-                if let Some(m) = &c.mark {
+                if let Some(m) = &placed.mark {
                     mark = json!(at(m));
                 }
-                if !c.shade.is_empty() {
-                    shade = json!(c.shade.iter().map(at).collect::<Vec<_>>());
+                anchors = json!(placed.anchors.iter().map(|(_, r)| at(r)).collect::<Vec<_>>());
+                if let Some((_, s, _)) = &row
+                    && let Some(b) = vlines.get(*s)
+                {
+                    cell_box = json!(at(b));
                 }
-                where_ = json!(c.note());
             } else {
-                how[2] += 1;
-                where_ = json!("the page image could not be read: no crop");
+                where_ = format!("The page image could not be read: no crop. {where_}");
             }
+            let mut keys = cand_keys(t);
+            keys.sort();
+            let sig = t.get("sig").and_then(Value::as_str).unwrap_or("");
+            let (prior_json, prior_raw, prior_ok, prior_place, prior_skip, prior_scheme) = match prior.get(&(id.as_str(), sig)) {
+                Some((r, raw)) if r.cands == keys => (
+                    prior_state(r),
+                    (*raw).clone(),
+                    Some(true),
+                    r.action == Action::WrongPlace,
+                    r.action == Action::Skip,
+                    r.scheme,
+                ),
+                Some(_) => (Value::Null, Value::Null, Some(false), false, false, SCHEME),
+                None => (Value::Null, Value::Null, None, false, false, SCHEME),
+            };
+            let requeued = prior_place && placed.class != LocClass::Whole;
+            let reopenable = reopens(p.bucket, span.is_some());
+            let reopened = prior_ok == Some(true) && prior_scheme < SCHEME && reopenable;
+            let win = t.get("win_key").and_then(Value::as_str).unwrap_or("nothing");
+            // A fragment: the whole value's readings, each with the answer it
+            // gives this token.
+            let frag = span.as_ref().map(|sp| {
+                let parts = fragment::ref_parts(toks, sp.clone());
+                let at = k - sp.start;
+                let whole: Vec<Value> = fragment::readings(toks, sp.clone())
+                    .into_iter()
+                    .map(|w| {
+                        let (act, label) = if w.text.is_empty() {
+                            (fragment::token_action("", &keys, win, false), "(nothing: the value is not there)".to_owned())
+                        } else {
+                            (fragment::whole_action(&w.text, &parts, at, &keys, win), w.text.clone())
+                        };
+                        let mut act = state_of(&act);
+                        if !w.text.is_empty() {
+                            act["whole"] = json!(fragment::norm(&w.text));
+                        }
+                        json!({"label": label, "readers": w.readers, "act": act})
+                    })
+                    .collect();
+                json!({"ref": fragment::ref_display(&parts), "parts": parts, "at": at, "n": sp.len(), "cands": whole})
+            });
+            let q = if span.is_some() {
+                "frag"
+            } else if presence {
+                "presence"
+            } else if p.bucket.is_audit() {
+                "audit"
+            } else {
+                "dispute"
+            };
+            let why: Vec<&str> = [
+                (signals.rebuilt, "rebuilt-row support"),
+                (signals.order_uncertain, "line order uncertain"),
+                (signals.rebuilt_line, "its line is a rebuilt row"),
+                (signals.grid, "grid of aligned cells"),
+            ]
+            .into_iter()
+            .filter_map(|(on, s)| on.then_some(s))
+            .collect();
             let cands: Vec<Value> = t
                 .get("cands")
                 .and_then(Value::as_array)
@@ -981,44 +1246,73 @@ fn items_of(
                     .collect();
                 count_note(&count_runs(&texts))
             });
-            items.push((
+            let item = json!({
+                "id": t.get("sig"),
+                "page": id,
+                "sig": t.get("sig"),
+                "sig_n": t.get("sig_n"),
+                "bucket": p.bucket.label(),
+                "bucket_key": p.bucket.key(),
+                "audit": p.bucket.is_audit(),
+                "win_key": t.get("win_key"),
+                "class": t.get("class"),
+                "kind": t.get("kind"),
+                "win_kind": t.get("win_kind").or_else(|| t.get("kind")),
+                "order_uncertain": t.get("order_uncertain").and_then(Value::as_bool).unwrap_or(false),
+                "img": img_id,
+                "loc": placed.class.key(),
+                "rank": placed.class.rank(),
+                "mark": mark,
+                "mark_kind": if matches!(placed.class, LocClass::Exact | LocClass::Found) && !whole_mark { "word" } else { "span" },
+                "anchors": anchors,
+                "near": near.map(|a| a.map(|a| locate::display(&toks[a]))),
+                "where": where_,
+                "ctx": ctx,
+                "ctx_note": ctx_note,
+                "context_token": locate::display(t),
+                "cands": cands,
+                "count_note": count_note,
+                "prior": prior_json,
+                "prior_raw": prior_raw,
+                "requeue": requeued,
+                "locatable": placed.class != LocClass::Whole,
+                "reopen": reopened,
+                "reopenable": reopenable,
+                "q": q,
+                "frag": frag,
+                "table": tabular,
+                "table_why": why,
+                "row": row_json,
+                "cell": cell_box,
+            });
+            items.push(Made {
                 i,
-                json!({
-                    "id": t.get("sig"),
-                    "page": id,
-                    "sig": t.get("sig"),
-                    "sig_n": t.get("sig_n"),
-                    "bucket": p.bucket.label(),
-                    "bucket_key": p.bucket.key(),
-                    "audit": p.bucket.is_audit(),
-                    "win_key": t.get("win_key"),
-                    "class": t.get("class"),
-                    "kind": t.get("kind"),
-                    "win_kind": t.get("win_kind").or_else(|| t.get("kind")),
-                    "order_uncertain": t.get("order_uncertain").and_then(Value::as_bool).unwrap_or(false),
-                    "img": img_id,
-                    "mark": mark,
-                    "shade": shade,
-                    "where": where_,
-                    "context_prev": prev,
-                    "context_before": before,
-                    "context_token": token,
-                    "context_after": after,
-                    "context_next": next,
-                    "cands": cands,
-                    "count_note": count_note,
-                }),
-            ));
+                item,
+                class: placed.class,
+                audit: p.bucket.is_audit(),
+                prior: prior_ok,
+                prior_place,
+                requeued,
+                reopened,
+                prior_skip,
+                bucket: p.bucket,
+                fragment: span.is_some(),
+                table: signals,
+                row: row.is_some(),
+                header: row.as_ref().is_some_and(|r| r.2.is_some()),
+            });
         }
-        Ok((items, images, how, repeated))
+        Ok((items, images))
     })
 }
 
 /// Build the page from the reference under `refdir`; `image_of` gives each
-/// page's image (the one its token boxes refer to) and its resolution. The
-/// crops are drawn at the first of [`SCALINGS`] that keeps the page under
-/// [`PAGE_BUDGET`] (the last if none does).
-pub fn build(refdir: &Path, image_of: ImageOf<'_>, opts: &ReviewOptions) -> Result<Built, String> {
+/// page's image (the one its token boxes refer to) and its resolution,
+/// `geo_of` its Vision geometry. The crops are drawn at the first of
+/// [`SCALINGS`] that keeps the page under [`PAGE_BUDGET`] (the last if none
+/// does). Prior rulings (`opts.prior`) must be of this reference generation
+/// and this draw's review id.
+pub fn build(refdir: &Path, image_of: ImageOf<'_>, geo_of: GeoOf<'_>, opts: &ReviewOptions) -> Result<Built, String> {
     let generation = load_generation(refdir)?;
     let pages_toks = all_tokens(refdir)?;
     let tokens: HashMap<&str, &Vec<Value>> = pages_toks.iter().map(|(id, t)| (id.as_str(), t)).collect();
@@ -1041,6 +1335,25 @@ pub fn build(refdir: &Path, image_of: ImageOf<'_>, opts: &ReviewOptions) -> Resu
         picks.extend(chosen.into_iter().map(|(p, col)| Pick { page: pages_toks[p].0.clone(), col, bucket: k }));
     }
     let review_id = frame.review_id();
+    let prior: PriorOf<'_> = match &opts.prior {
+        Some(r) => {
+            if r.generation != generation {
+                return Err(format!(
+                    "the rulings are for reference generation {}, the reference is {}",
+                    &r.generation[..16],
+                    &generation[..16]
+                ));
+            }
+            if r.review_id.as_deref() != Some(review_id.as_str()) {
+                return Err(format!(
+                    "the rulings are for review {}, this draw is review {review_id}: use the seed and sample sizes they were drawn with",
+                    r.review_id.as_deref().unwrap_or("(none)")
+                ));
+            }
+            r.rulings.iter().zip(&r.raw).map(|(x, raw)| ((x.page.as_str(), x.sig.as_str()), (x, raw))).collect()
+        }
+        None => HashMap::new(),
+    };
     // Crops, page by page on all cores.
     let mut by_page: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, p) in picks.iter().enumerate() {
@@ -1070,53 +1383,106 @@ pub fn build(refdir: &Path, image_of: ImageOf<'_>, opts: &ReviewOptions) -> Resu
     ));
     notes.push("Single-reader tokens are not in the reference text unless you rule them in.".to_owned());
     notes.push(
-        "Each crop shows the token's whole row and two text lines above and below. Precise: the outlined word is the token, located on its own word and confirmed by the words next to it. Approximate: the shaded part is where its precisely located neighbours put it. Unknown: the whole page. If the crop shows another place than the reference text describes, press l (wrong place shown): it is counted as a location fault, not as an answer.".to_owned(),
+        "Each item says how it was located, best first. 1 exact: the outlined word is the token, its own word confirmed by the words next to it; or word found: the outlined word is Apple Vision's reading of it, the only one with that text between the located words around it. 2 on a located line: a dashed outline where it should be on its line, estimated from the located words on that line (outlined in blue). 3 between located words: nothing on its line is located; the crop is the part of the page between the nearest located words before and after it (outlined in blue, named in the caption), at most a quarter of the page. 4 cannot be located: the whole page; d dismisses it as such. If the crop shows another place than the reference text describes, press l (wrong place shown): a location fault, not an answer.".to_owned(),
     );
+    notes.push(
+        "Under the crop: the token's line as the reference orders it, the token marked, with at most one line above and below. Where a line joins parts that lie apart on the page, it is split: cells of one row are separated by │, and a part on another row is a line of its own. A token in a table shows instead the row as it lies on the page, cell by cell (Apple Vision's reading), with the column's header when one is found; there only the value at its place is asked, never the order of the reference's line.".to_owned(),
+    );
+    notes.push(
+        "Text present or absent: the question is whether the text is on the page at about this place (it may be a little beside the outline); the nearest located words before and after it are outlined in blue and named. Whole values: where readers cut a value (a date, an amount, an identifier) into tokens differently, the item asks about the whole value and lists each reading of it; your answer is kept for the item's own part.".to_owned(),
+    );
+    let reopen_why = format!(
+        "Asked again: every \"text present or absent\" item, and the whole values among dates, amounts, identifiers and other numbers, answered on an earlier page (scheme 1, before this one's scheme {SCHEME}). Your earlier answer stays in the export, marked superseded once you answer again; until then panel estimate counts it as to re-answer."
+    );
+    notes.push(reopen_why);
     // Crops, page by page on all cores, at the first scaling that fits.
     for (n, scaling) in SCALINGS.iter().enumerate() {
-        let made = items_of(&picks, &pages, &tokens, image_of, *scaling);
-        let (mut how, mut repeated) = ([0_usize; 3], 0);
-        let mut flat: Vec<(usize, Value)> = Vec::with_capacity(picks.len());
+        let made = items_of(&picks, &pages, &tokens, image_of, geo_of, &prior, *scaling);
+        let mut flat: Vec<Made> = Vec::with_capacity(picks.len());
         let mut images = serde_json::Map::new();
         for m in made {
-            let (items, imgs, h, r) = m?;
-            for k in 0..3 {
-                how[k] += h[k];
-            }
-            repeated += r;
+            let (items, imgs) = m?;
             flat.extend(items);
             images.extend(imgs);
         }
-        flat.sort_by_key(|(i, _)| *i);
-        let items: Vec<Value> = flat.into_iter().map(|(_, v)| v).collect();
-        let mut notes = notes.clone();
-        if how[1] + how[2] > 0 {
-            notes.push(format!(
-                "{} items have no precise word box: {} approximate (a shaded region), {} the whole page.",
-                how[1] + how[2],
-                how[1],
-                how[2]
-            ));
+        let group = |m: &Made| queue_group(m.class, m.audit, m.requeued, m.reopened);
+        flat.sort_by_key(|m| (group(m), m.i));
+        out.classes = BTreeMap::new();
+        out.prior_place = BTreeMap::new();
+        out.items_by_bucket = BTreeMap::new();
+        out.signals = [0; 4];
+        out.groups = [0; 5];
+        for m in &flat {
+            *out.classes.entry(m.class).or_default() += 1;
+            if m.prior_place {
+                *out.prior_place.entry(m.class).or_default() += 1;
+            }
+            let c = out.items_by_bucket.entry(m.bucket).or_default();
+            c.drawn += 1;
+            c.fragments += usize::from(m.fragment);
+            c.tabular += usize::from(m.table.any());
+            c.rows += usize::from(m.row);
+            c.headers += usize::from(m.header);
+            c.reopened += usize::from(m.reopened);
+            c.kept += usize::from(m.prior == Some(true) && !m.reopened);
+            c.done += usize::from(m.done());
+            c.open += usize::from(m.open());
+            for (k, on) in [m.table.rebuilt, m.table.order_uncertain, m.table.rebuilt_line, m.table.grid].into_iter().enumerate()
+            {
+                out.signals[k] += usize::from(on);
+            }
+            out.groups[usize::from(group(m))] += 1;
         }
+        out.requeued = flat.iter().filter(|m| m.requeued).count();
+        out.reopened = flat.iter().filter(|m| m.reopened).count();
+        out.prior_attached = flat.iter().filter(|m| m.prior == Some(true)).count();
+        out.prior_stale = flat.iter().filter(|m| m.prior == Some(false)).count();
+        // Prior rulings attached to no item are kept as they were, so the
+        // page's export loses none.
+        let attached: HashSet<(&str, &str)> = flat
+            .iter()
+            .filter(|m| m.prior == Some(true))
+            .filter_map(|m| Some((m.item.get("page")?.as_str()?, m.item.get("sig")?.as_str()?)))
+            .collect();
+        // Carried and superseded rulings as the file has them.
+        let carry: Vec<Value> = opts
+            .prior
+            .iter()
+            .flat_map(|r| r.rulings.iter().zip(&r.raw))
+            .filter(|(r, _)| !attached.contains(&(r.page.as_str(), r.sig.as_str())))
+            .map(|(_, raw)| raw.clone())
+            .collect();
+        out.prior_outside = carry.len() - out.prior_stale;
+        let superseded: Option<Vec<Value>> = opts.prior.as_ref().and_then(|r| r.superseded_raw.clone());
+        out.superseded = superseded.as_ref().map_or(0, Vec::len);
+        let g = out.groups;
+        let mut notes = notes.clone();
+        notes.push(format!(
+            "Order: first the {} items you marked \"wrong place shown\" that are located now; then the {} items asked again; then the {} audit items; then the {} dispute items; last the {} items that cannot be located. Items you have answered open as done (you can still change them); n goes to the next one not done.",
+            g[0], g[1], g[2], g[3], g[4]
+        ));
+        let items: Vec<Value> = flat.into_iter().map(|m| m.item).collect();
         let data = json!({
             "generation": generation,
             "review_id": review_id,
             "format": FORMAT,
+            "scheme": SCHEME,
+            "superseded": superseded,
             "frame": frame.to_json(),
             "workload": {
                 "seconds_per_item": SECONDS_PER_ITEM,
                 "seed": opts.seed,
-                "buckets": out.buckets.iter().map(|(k, e, s, p)| json!({"label": k.label(), "audit": k.is_audit(), "exist": e, "shown": s, "pages": p, "ci": sample_power(*s, *e)})).collect::<Vec<_>>(),
+                "buckets": out.buckets.iter().map(|(k, e, s, p)| json!({"key": k.key(), "label": k.label(), "audit": k.is_audit(), "exist": e, "shown": s, "pages": p, "ci": sample_power(*s, *e)})).collect::<Vec<_>>(),
                 "notes": notes,
+                "locations": LocClass::ALL.iter().map(|c| json!({"key": c.key(), "rank": c.rank(), "items": out.classes.get(c).copied().unwrap_or(0)})).collect::<Vec<_>>(),
             },
             "pages": out.pages,
             "items": items,
+            "carry": carry,
             "images": images,
         });
         out.html = render(&data);
         out.items = items.len();
-        [out.exact, out.approx, out.whole] = how;
-        out.exact_repeated = repeated;
         out.scaling = Some(*scaling);
         if out.html.len() <= PAGE_BUDGET || n + 1 == SCALINGS.len() {
             break;
@@ -1124,6 +1490,29 @@ pub fn build(refdir: &Path, image_of: ImageOf<'_>, opts: &ReviewOptions) -> Resu
     }
     out.frame = Some(frame);
     Ok(out)
+}
+
+/// The prior rulings `panel review --rulings FILE` embeds: checked in full
+/// ([`parse_rulings`]) and of the reference under `refdir` (the review id is
+/// checked against the draw by [`build`]).
+pub fn read_prior(refdir: &Path, rulings: &Path) -> Result<Rulings, String> {
+    let file = read_rulings(rulings)?;
+    let current = load_generation(refdir)?;
+    if file.generation != current {
+        return Err(format!(
+            "{}: the rulings are for reference generation {}, the reference is {}",
+            rulings.display(),
+            &file.generation[..16],
+            &current[..16]
+        ));
+    }
+    Ok(file)
+}
+
+/// The algorithm recorded with the reference (`generation.json`), if any.
+pub fn load_algorithm(refdir: &Path) -> Option<String> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(refdir.join("generation.json")).ok()?).ok()?;
+    v.get("algorithm").and_then(Value::as_str).map(str::to_owned)
 }
 
 /// The image a page's boxes refer to (the upright copy if the reference
@@ -1143,13 +1532,134 @@ pub fn image_lookup(refdir: &Path, root: &Path, pages: &[Page]) -> Result<impl F
     })
 }
 
-/// Write the page owner-only, and its frame next to it.
-pub fn write(path: &Path, built: &Built) -> Result<(), String> {
-    write_private(path, built.html.as_bytes())?;
-    if let Some(f) = &built.frame {
-        write_private(&path.with_file_name("frame.json"), f.to_json().to_string().as_bytes())?;
+/// A page's Vision geometry (`None`: none bound to its image).
+pub type GeoOf<'a> = &'a (dyn Fn(&str) -> Option<scand::vision::Page> + Sync);
+
+/// Each page's Vision geometry of the image its boxes refer to (the upright
+/// copy if the reference located it there, else the page as scanned), bound
+/// to that image by its SHA-256 ([`crate::geometry::load_bound`]).
+pub fn geometry_lookup(
+    refdir: &Path,
+    root: &Path,
+    pages: &[Page],
+) -> Result<impl Fn(&str) -> Option<scand::vision::Page> + Sync, String> {
+    let summary = load_summary(refdir)?;
+    let upright_ids: HashSet<String> = summary
+        .iter()
+        .filter(|r| r.get("image").map(String::as_str) == Some("upright"))
+        .filter_map(|r| r.get("page_id").cloned())
+        .collect();
+    let png: HashMap<String, PathBuf> = pages.iter().map(|p| (p.id.clone(), p.png.clone())).collect();
+    let root = root.to_owned();
+    Ok(move |id: &str| {
+        let up = upright_ids.contains(id);
+        let path = if up { upright::image_path(&root, id) } else { png.get(id)?.clone() };
+        let sha = crate::hash::file_sha256(&path)?;
+        crate::geometry::load_bound(&root, id, up, &path, &sha)
+    })
+}
+
+/// `panel locate-check`: the location methods measured on every anchor of
+/// the reference ([`locate::check`]). Reads only.
+pub fn locate_check(refdir: &Path, geo_of: GeoOf<'_>) -> Result<locate::Check, String> {
+    let pages = all_tokens(refdir)?;
+    let checks = par_map(&pages, |(id, toks), _| {
+        let g = geo_of(id);
+        locate::check(&locate::PageMap::new(toks, g.as_ref(), None))
+    });
+    let mut out = locate::Check::default();
+    for c in &checks {
+        out.add(c);
     }
-    Ok(())
+    Ok(out)
+}
+
+/// The fragment self-check over every page of the reference
+/// ([`fragment::check`]). Reads only.
+pub fn fragment_check(refdir: &Path) -> Result<fragment::Check, String> {
+    let pages = all_tokens(refdir)?;
+    let checks = par_map(&pages, |(_, toks), _| fragment::check(toks));
+    let mut out = fragment::Check::default();
+    for c in &checks {
+        out.add(c);
+    }
+    Ok(out)
+}
+
+/// The table rows self-check ([`table::Check`]): every row the consensus
+/// rebuilt from Vision's lines ([`crate::rows`], with the readers' evidence
+/// as `consensus` uses it) against the rows [`table::row_of`] builds from the
+/// same line boxes. Reads the readings and geometry only.
+pub fn table_check(
+    root: &Path,
+    pages: &[Page],
+    store: &crate::store::Store,
+    upright_store: Option<&crate::store::Store>,
+) -> Result<table::Check, String> {
+    use crate::reference::{linear_inputs, load_inputs, page_geometry};
+    let turns = upright::load(root);
+    let (inputs, _, _) = load_inputs(store, upright_store, pages, &turns, root)?;
+    let checks = par_map(&inputs, |inp, _| {
+        let mut c = table::Check { pages: 1, ..table::Check::default() };
+        let g = page_geometry(inp, root);
+        let Some(b) = &g.boxed else { return c };
+        let lin = linear_inputs(inp, &g, None, true);
+        let Some((order, lines)) = &lin.vision_order else { return c };
+        if inp.upright_used[crate::consensus::VISION] != (g.image == "upright") || order.len() != b.reading.len() {
+            return c;
+        }
+        // Vision's line boxes, by line, as the review page has them.
+        let mut boxes: Vec<Rect> = Vec::new();
+        let mut words: Vec<usize> = Vec::new();
+        for (j, &s) in b.src.iter().enumerate() {
+            if s == boxes.len() {
+                boxes.push(b.src_box[j]);
+                words.push(0);
+            }
+            if let Some(w) = words.get_mut(s) {
+                *w += 1;
+            }
+        }
+        for l in lines {
+            let members: Vec<usize> = l.clone().filter_map(|i| b.src.get(*order.get(i)?).copied()).collect();
+            if members.iter().all(|&s| s < boxes.len()) {
+                c.row(&boxes, &words, &members);
+            }
+        }
+        c
+    });
+    let mut out = table::Check::default();
+    for c in &checks {
+        out.add(c);
+    }
+    Ok(out)
+}
+
+/// Write the page owner-only, and its frame next to it (`frame.json`): left
+/// alone when it already holds this frame; a frame of another draw is first
+/// kept as `frame-<its review id>.json`. Returns what was done to the frame.
+pub fn write(path: &Path, built: &Built) -> Result<String, String> {
+    write_private(path, built.html.as_bytes())?;
+    let Some(f) = &built.frame else { return Ok("no frame".into()) };
+    let fpath = path.with_file_name("frame.json");
+    let bytes = f.to_json().to_string().into_bytes();
+    match std::fs::read(&fpath) {
+        Ok(old) if old == bytes => Ok(format!("{} unchanged (the same draw)", fpath.display())),
+        Ok(old) => {
+            let id = serde_json::from_slice::<Value>(&old)
+                .ok()
+                .and_then(|v| Frame::from_json(&v).ok())
+                .map_or_else(|| "unreadable".to_owned(), |f| f.review_id());
+            let keep = path.with_file_name(format!("frame-{id}.json"));
+            write_private(&keep, &old)?;
+            write_private(&fpath, &bytes)?;
+            Ok(format!("{} written; the frame of review {id} it held is kept as {}", fpath.display(), keep.display()))
+        }
+        Err(_) => {
+            write_private(&fpath, &bytes)?;
+            Ok(format!("{} written", fpath.display()))
+        }
+    }
 }
 
 // ---------------------------------------------------------------- rulings
@@ -1187,6 +1697,12 @@ pub struct Ruling {
     /// Candidate keys, sorted.
     pub cands: Vec<String>,
     pub action: Action,
+    /// The question scheme it was made on ([`SCHEME`]; 1 when the file does
+    /// not say).
+    pub scheme: u32,
+    /// On a fragment item: the whole value the owner gave (the action is its
+    /// piece for this token, [`fragment::whole_action`]).
+    pub whole: Option<String>,
 }
 
 /// A checked rulings file.
@@ -1196,6 +1712,14 @@ pub struct Rulings {
     pub review_id: Option<String>,
     pub frame: Option<Frame>,
     pub rulings: Vec<Ruling>,
+    /// Each ruling of `rulings` as the file has it (same index), so a page
+    /// built with them exports them unchanged.
+    pub raw: Vec<Value>,
+    /// Earlier rulings replaced by a ruling on a later scheme: kept as they
+    /// were, never applied or counted.
+    pub superseded: Vec<Ruling>,
+    /// The file's `superseded` list as it has it (`None`: no such key).
+    pub superseded_raw: Option<Vec<Value>>,
 }
 
 fn plain_text(s: &str, what: &str, max: usize) -> Result<(), String> {
@@ -1223,10 +1747,91 @@ fn only_keys(v: &serde_json::Map<String, Value>, allowed: &[&str], what: &str) -
     }
 }
 
+/// Check one ruling of a file (`what` names it in errors).
+fn parse_one(r: &Value, what: &str) -> Result<Ruling, String> {
+    let o = r.as_object().ok_or_else(|| format!("{what} is not an object"))?;
+    only_keys(o, &["page", "sig", "sig_n", "cands", "action", "choice", "text", "bucket", "scheme", "whole"], what)?;
+    let page = o.get("page").and_then(Value::as_str).ok_or_else(|| format!("{what}: page is missing or not a string"))?;
+    plain_text(page, &format!("{what}: page"), 512)?;
+    if page.is_empty() || page.contains(['/', '\\']) || page.starts_with('.') {
+        return Err(format!("{what}: not a page id"));
+    }
+    let sig = hex_of(o.get("sig"), &format!("{what}: sig"), 32)?;
+    let sig_n = o
+        .get("sig_n")
+        .and_then(Value::as_u64)
+        .filter(|n| (1..=1_000_000).contains(n))
+        .ok_or_else(|| format!("{what}: sig_n is missing or not a count"))? as usize;
+    let cands_v = o.get("cands").and_then(Value::as_array).ok_or_else(|| format!("{what}: cands is missing or not a list"))?;
+    if cands_v.is_empty() || cands_v.len() > MAX_CANDS {
+        return Err(format!("{what}: 1 to {MAX_CANDS} candidates expected"));
+    }
+    let mut cands = Vec::with_capacity(cands_v.len());
+    for c in cands_v {
+        let c = c.as_str().ok_or_else(|| format!("{what}: a candidate is not a string"))?;
+        plain_text(c, &format!("{what}: a candidate"), MAX_TEXT)?;
+        if !(c == "nothing" || c == "unreadable" || c.starts_with("t:")) {
+            return Err(format!("{what}: a candidate key is not nothing, unreadable or t:<text>"));
+        }
+        cands.push(c.to_owned());
+    }
+    cands.sort();
+    if cands.windows(2).any(|w| w[0] == w[1]) {
+        return Err(format!("{what}: a candidate is listed twice"));
+    }
+    if let Some(b) = o.get("bucket").filter(|b| !b.is_null()) {
+        b.as_str().and_then(Bucket::from_key).ok_or_else(|| format!("{what}: an unknown bucket"))?;
+    }
+    let scheme = match o.get("scheme") {
+        None | Some(Value::Null) => 1,
+        Some(s) => s
+            .as_u64()
+            .filter(|s| (1..=u64::from(SCHEME)).contains(s))
+            .ok_or_else(|| format!("{what}: scheme is not 1 to {SCHEME}"))? as u32,
+    };
+    let whole = match o.get("whole") {
+        None | Some(Value::Null) => None,
+        Some(w) => {
+            let w = w.as_str().map(str::trim).filter(|w| !w.is_empty()).ok_or_else(|| format!("{what}: whole is not a text"))?;
+            plain_text(w, &format!("{what}: whole"), MAX_TEXT)?;
+            Some(w.to_owned())
+        }
+    };
+    let text = o.get("text");
+    let choice = o.get("choice");
+    let action = match o.get("action").and_then(Value::as_str) {
+        Some("choose") => {
+            let k = choice.and_then(Value::as_str).ok_or_else(|| format!("{what}: choose needs a choice"))?;
+            if !cands.iter().any(|c| c == k) {
+                return Err(format!("{what}: the choice is not one of its candidates"));
+            }
+            Action::Choose(k.to_owned())
+        }
+        Some("other") => {
+            let t = text.and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty());
+            let t = t.ok_or_else(|| format!("{what}: other needs a text"))?;
+            plain_text(t, &format!("{what}: text"), MAX_TEXT)?;
+            Action::Other(t.to_owned())
+        }
+        Some("absent") => Action::Absent,
+        Some("unreadable") => Action::Unreadable,
+        Some("skip") => Action::Skip,
+        Some("wrong_place") => Action::WrongPlace,
+        _ => return Err(format!("{what}: action is not choose, other, absent, unreadable, skip or wrong_place")),
+    };
+    if !matches!(action, Action::Choose(_)) && choice.is_some_and(|c| !c.is_null()) {
+        return Err(format!("{what}: a choice without the choose action"));
+    }
+    if !matches!(action, Action::Other(_)) && text.is_some_and(|t| !t.is_null()) {
+        return Err(format!("{what}: a text without the other action"));
+    }
+    Ok(Ruling { page: page.to_owned(), sig, sig_n, cands, action, scheme, whole })
+}
+
 /// Check a rulings file's JSON in full (see the module docs).
 pub fn parse_rulings(v: &Value) -> Result<Rulings, String> {
     let top = v.as_object().ok_or("the rulings file is not a JSON object")?;
-    only_keys(top, &["format", "generation", "review_id", "frame", "rulings"], "the rulings file")?;
+    only_keys(top, &["format", "generation", "review_id", "frame", "rulings", "superseded"], "the rulings file")?;
     if top.get("format").and_then(Value::as_str) != Some(FORMAT) {
         return Err(format!("not a panel rulings file (format {FORMAT})"));
     }
@@ -1244,82 +1849,37 @@ pub fn parse_rulings(v: &Value) -> Result<Rulings, String> {
         return Err(format!("more than {MAX_RULINGS} rulings"));
     }
     let mut out: Vec<Ruling> = Vec::with_capacity(list.len());
+    let mut raw: Vec<Value> = Vec::with_capacity(list.len());
     let mut seen: HashMap<(String, String), usize> = HashMap::new();
     for (n, r) in list.iter().enumerate() {
         let what = format!("ruling {}", n + 1);
-        let o = r.as_object().ok_or_else(|| format!("{what} is not an object"))?;
-        only_keys(o, &["page", "sig", "sig_n", "cands", "action", "choice", "text", "bucket"], &what)?;
-        let page = o.get("page").and_then(Value::as_str).ok_or_else(|| format!("{what}: page is missing or not a string"))?;
-        plain_text(page, &format!("{what}: page"), 512)?;
-        if page.is_empty() || page.contains(['/', '\\']) || page.starts_with('.') {
-            return Err(format!("{what}: not a page id"));
-        }
-        let sig = hex_of(o.get("sig"), &format!("{what}: sig"), 32)?;
-        let sig_n = o
-            .get("sig_n")
-            .and_then(Value::as_u64)
-            .filter(|n| (1..=1_000_000).contains(n))
-            .ok_or_else(|| format!("{what}: sig_n is missing or not a count"))? as usize;
-        let cands_v =
-            o.get("cands").and_then(Value::as_array).ok_or_else(|| format!("{what}: cands is missing or not a list"))?;
-        if cands_v.is_empty() || cands_v.len() > MAX_CANDS {
-            return Err(format!("{what}: 1 to {MAX_CANDS} candidates expected"));
-        }
-        let mut cands = Vec::with_capacity(cands_v.len());
-        for c in cands_v {
-            let c = c.as_str().ok_or_else(|| format!("{what}: a candidate is not a string"))?;
-            plain_text(c, &format!("{what}: a candidate"), MAX_TEXT)?;
-            if !(c == "nothing" || c == "unreadable" || c.starts_with("t:")) {
-                return Err(format!("{what}: a candidate key is not nothing, unreadable or t:<text>"));
-            }
-            cands.push(c.to_owned());
-        }
-        cands.sort();
-        if cands.windows(2).any(|w| w[0] == w[1]) {
-            return Err(format!("{what}: a candidate is listed twice"));
-        }
-        if let Some(b) = o.get("bucket").filter(|b| !b.is_null()) {
-            b.as_str().and_then(Bucket::from_key).ok_or_else(|| format!("{what}: an unknown bucket"))?;
-        }
-        let text = o.get("text");
-        let choice = o.get("choice");
-        let action = match o.get("action").and_then(Value::as_str) {
-            Some("choose") => {
-                let k = choice.and_then(Value::as_str).ok_or_else(|| format!("{what}: choose needs a choice"))?;
-                if !cands.iter().any(|c| c == k) {
-                    return Err(format!("{what}: the choice is not one of its candidates"));
-                }
-                Action::Choose(k.to_owned())
-            }
-            Some("other") => {
-                let t = text.and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty());
-                let t = t.ok_or_else(|| format!("{what}: other needs a text"))?;
-                plain_text(t, &format!("{what}: text"), MAX_TEXT)?;
-                Action::Other(t.to_owned())
-            }
-            Some("absent") => Action::Absent,
-            Some("unreadable") => Action::Unreadable,
-            Some("skip") => Action::Skip,
-            Some("wrong_place") => Action::WrongPlace,
-            _ => return Err(format!("{what}: action is not choose, other, absent, unreadable, skip or wrong_place")),
-        };
-        if !matches!(action, Action::Choose(_)) && choice.is_some_and(|c| !c.is_null()) {
-            return Err(format!("{what}: a choice without the choose action"));
-        }
-        if !matches!(action, Action::Other(_)) && text.is_some_and(|t| !t.is_null()) {
-            return Err(format!("{what}: a text without the other action"));
-        }
-        let ruling = Ruling { page: page.to_owned(), sig, sig_n, cands, action };
+        let ruling = parse_one(r, &what)?;
         match seen.get(&(ruling.page.clone(), ruling.sig.clone())) {
             Some(&k) if out[k] == ruling => {}
             Some(_) => return Err(format!("{what}: another ruling for the same token says otherwise")),
             None => {
                 seen.insert((ruling.page.clone(), ruling.sig.clone()), out.len());
                 out.push(ruling);
+                raw.push(r.clone());
             }
         }
     }
-    Ok(Rulings { generation, review_id, frame, rulings: out })
+    let (superseded, superseded_raw) = match top.get("superseded") {
+        None | Some(Value::Null) => (Vec::new(), None),
+        Some(s) => {
+            let s = s.as_array().ok_or("superseded is not a list")?;
+            if s.len() + list.len() > MAX_RULINGS {
+                return Err(format!("more than {MAX_RULINGS} rulings"));
+            }
+            let parsed = s
+                .iter()
+                .enumerate()
+                .map(|(n, r)| parse_one(r, &format!("superseded ruling {}", n + 1)))
+                .collect::<Result<_, _>>()?;
+            (parsed, Some(s.clone()))
+        }
+    };
+    Ok(Rulings { generation, review_id, frame, rulings: out, raw, superseded, superseded_raw })
 }
 
 fn read_rulings(rulings: &Path) -> Result<Rulings, String> {
@@ -1487,24 +2047,44 @@ fn answer(a: &Action) -> Option<String> {
     }
 }
 
+/// The reference's parts of token `col`'s fragment group and its place in it
+/// (the token alone when it is in none).
+fn group_parts(toks: &[Value], g: &fragment::Groups, col: usize) -> (Vec<String>, usize) {
+    match g.span(col) {
+        Some(sp) => {
+            let at = col - sp.start;
+            (fragment::ref_parts(toks, sp), at)
+        }
+        None => (fragment::ref_parts(toks, col..col + 1), 0),
+    }
+}
+
 /// One bucket's estimate.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BucketEstimate {
     pub population: usize,
     pub drawn: usize,
     pub right: usize,
+    /// The ruling has other characters than the winner.
     pub wrong: usize,
     pub unreadable: usize,
+    /// The ruling has the winner's characters, cut into tokens in other
+    /// places ([`fragment::Verdict::Cut`]): neither right nor wrong, counted
+    /// against the winner in the bound.
+    pub cut: usize,
     pub skipped: usize,
     /// Marked "wrong place shown": not answered, not wrong.
     pub wrong_place: usize,
+    /// Ruled before [`SCHEME`] on an item asked again ([`reopens`]): not
+    /// answered.
+    pub reanswer: usize,
     pub untouched: usize,
     pub stale: usize,
 }
 
 impl BucketEstimate {
     pub fn answered(&self) -> usize {
-        self.right + self.wrong + self.unreadable
+        self.right + self.wrong + self.unreadable + self.cut
     }
 
     /// Every drawn item answered.
@@ -1580,6 +2160,7 @@ pub fn estimate(refdir: &Path, rulings: &Path) -> Result<Estimate, String> {
     }
     let mut out = Estimate { review_id: frame.review_id(), seed: frame.seed, ..Estimate::default() };
     let mut in_frame: HashSet<(&str, &str)> = HashSet::new();
+    let mut groups: HashMap<usize, fragment::Groups> = HashMap::new();
     for fb in &frame.buckets {
         let population = pops.get(&fb.bucket).map_or(0, Vec::len);
         if population != fb.population {
@@ -1594,13 +2175,16 @@ pub fn estimate(refdir: &Path, rulings: &Path) -> Result<Estimate, String> {
             in_frame.insert((page.as_str(), sig.as_str()));
             let tok = page_ix.get(page.as_str()).and_then(|&p| {
                 let toks = &pages[p].1;
-                let found: Vec<&Value> = toks.iter().filter(|t| t.get("sig").and_then(Value::as_str) == Some(sig)).collect();
-                if let [t] = found[..] { Some(t) } else { None }
+                let found: Vec<usize> =
+                    (0..toks.len()).filter(|&i| toks[i].get("sig").and_then(Value::as_str) == Some(sig)).collect();
+                if let [i] = found[..] { Some((p, i)) } else { None }
             });
-            let Some(tok) = tok.filter(|t| stored_bucket(t).ok().flatten() == Some(fb.bucket)) else {
+            let Some((p, col)) = tok.filter(|&(p, i)| stored_bucket(&pages[p].1[i]).ok().flatten() == Some(fb.bucket)) else {
                 e.stale += 1;
                 continue;
             };
+            let toks = &pages[p].1;
+            let tok = &toks[col];
             let Some(r) = by_tok.get(&(page.as_str(), sig.as_str())) else {
                 e.untouched += 1;
                 continue;
@@ -1611,6 +2195,11 @@ pub fn estimate(refdir: &Path, rulings: &Path) -> Result<Estimate, String> {
                 e.stale += 1;
                 continue;
             }
+            let g = groups.entry(p).or_insert_with(|| fragment::groups(toks));
+            if r.scheme < SCHEME && reopens(fb.bucket, g.span(col).is_some()) {
+                e.reanswer += 1;
+                continue;
+            }
             if r.action == Action::WrongPlace {
                 e.wrong_place += 1;
                 continue;
@@ -1619,13 +2208,13 @@ pub fn estimate(refdir: &Path, rulings: &Path) -> Result<Estimate, String> {
                 e.skipped += 1;
                 continue;
             };
-            let win = tok.get("win_key").and_then(Value::as_str);
-            if ans == "unreadable" && win != Some("unreadable") {
-                e.unreadable += 1;
-            } else if Some(ans.as_str()) == win {
-                e.right += 1;
-            } else {
-                e.wrong += 1;
+            let win = tok.get("win_key").and_then(Value::as_str).unwrap_or("");
+            let (parts, at) = group_parts(toks, g, col);
+            match fragment::verdict(&ans, win, &parts, at, r.whole.as_deref()) {
+                fragment::Verdict::Unreadable => e.unreadable += 1,
+                fragment::Verdict::Right => e.right += 1,
+                fragment::Verdict::Wrong => e.wrong += 1,
+                fragment::Verdict::Cut => e.cut += 1,
             }
         }
         out.buckets.insert(fb.bucket, e);
@@ -1641,9 +2230,12 @@ impl Estimate {
         let _ = writeln!(
             s,
             "review {} (seed {}). Bounds: exact one-sided 95 % hypergeometric (finite-population Clopper-Pearson) lower bound\n\
-             on the winner-was-right rate; unreadable counts against the winner; place = marked \"wrong place shown\" (a\n\
-             location fault: not answered, not wrong); a bucket with an unanswered drawn item is not eligible and its bound\n\
-             counts every unanswered item as wrong; a bucket reviewed in full shows its exact rate.\n\
+             on the winner-was-right rate; unreadable counts against the winner; wrong = other characters than the winner;\n\
+             cut = the winner's characters cut into tokens in other places (neither right nor wrong, counted against the\n\
+             winner); place = marked \"wrong place shown\" (a location fault: not answered, not wrong); re-ans. = answered on\n\
+             an earlier page (scheme 1) for an item this page (scheme {SCHEME}) asks again: not answered; a bucket with an\n\
+             unanswered drawn item is not eligible and its bound counts every unanswered item as wrong; a bucket reviewed in\n\
+             full shows its exact rate.\n\
              accept = eligible and lower bound >= {:.0} % (panel accept --bucket KEY)",
             self.review_id,
             self.seed,
@@ -1651,7 +2243,7 @@ impl Estimate {
         );
         let _ = writeln!(
             s,
-            "  {:<24} {:>7} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>9} {:>7}",
+            "  {:<24} {:>7} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>7} {:>6} {:>6} {:>9} {:>7}",
             "bucket",
             "popul.",
             "drawn",
@@ -1659,8 +2251,10 @@ impl Estimate {
             "right",
             "wrong",
             "unrd.",
+            "cut",
             "skip",
             "place",
+            "re-ans.",
             "untch.",
             "stale",
             "lower%",
@@ -1670,7 +2264,7 @@ impl Estimate {
             let (_, exact) = e.right_lower();
             let _ = writeln!(
                 s,
-                "  {:<24} {:>7} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>9} {:>7}",
+                "  {:<24} {:>7} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>7} {:>6} {:>6} {:>9} {:>7}",
                 b.key(),
                 e.population,
                 e.drawn,
@@ -1678,8 +2272,10 @@ impl Estimate {
                 e.right,
                 e.wrong,
                 e.unreadable,
+                e.cut,
                 e.skipped,
                 e.wrong_place,
+                e.reanswer,
                 e.untouched,
                 e.stale,
                 if e.drawn == 0 {
@@ -1703,15 +2299,17 @@ impl Estimate {
         );
         let _ = writeln!(
             s,
-            "  {:<24} {:>7} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>8} {:>8} {:>9} {:>8}",
+            "  {:<24} {:>7} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>7} {:>6} {:>6} {:>8} {:>8} {:>9} {:>8}",
             "stratum",
             "popul.",
             "drawn",
             "answ.",
             "wrong",
             "unrd.",
+            "cut",
             "skip",
             "place",
+            "re-ans.",
             "untch.",
             "stale",
             "err%",
@@ -1729,15 +2327,17 @@ impl Estimate {
             let bad = e.drawn - e.right;
             let _ = writeln!(
                 s,
-                "  {:<24} {:>7} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>8} {:>8} {:>9.0} {:>8}",
+                "  {:<24} {:>7} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>7} {:>6} {:>6} {:>8} {:>8} {:>9.0} {:>8}",
                 b.key(),
                 e.population,
                 e.drawn,
                 e.answered(),
                 e.wrong,
                 e.unreadable,
+                e.cut,
                 e.skipped,
                 e.wrong_place,
+                e.reanswer,
                 e.untouched,
                 e.stale,
                 if e.drawn == 0 { "-".to_owned() } else { format!("{:.1}", bad as f64 * 100.0 / e.drawn as f64) },
@@ -1754,8 +2354,187 @@ impl Estimate {
         );
         let drawn: usize = self.buckets.values().map(|e| e.drawn).sum();
         let place: usize = self.buckets.values().map(|e| e.wrong_place).sum();
+        let cut: usize = self.buckets.values().map(|e| e.cut).sum();
+        let reanswer: usize = self.buckets.values().map(|e| e.reanswer).sum();
         let _ = writeln!(s, "location faults (\"wrong place shown\"): {place} of {drawn} drawn items");
+        let _ =
+            writeln!(s, "differs only in where the value is cut: {cut}; earlier answers to re-answer on this scheme: {reanswer}");
         let _ = writeln!(s, "rulings outside the frame (not counted): {}", self.outside);
+        s
+    }
+}
+
+/// One bucket's line of [`ReaderAgreement`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgreeTally {
+    /// Answered dispute items.
+    pub answered: usize,
+    /// Per reader ([`crate::report::READERS`]): items where its reading at
+    /// the token equals the ruling, and items it has a reading at the token.
+    pub readers: [(usize, usize); crate::consensus::N],
+    /// The ruling is the consensus's winner.
+    pub winner: usize,
+    /// The ruling has the winner's characters, cut in other places
+    /// ([`fragment::Verdict::Cut`]).
+    pub cut: usize,
+    /// The ruling is no reader's reading.
+    pub no_reader: usize,
+}
+
+impl AgreeTally {
+    fn add(&mut self, o: &Self) {
+        self.answered += o.answered;
+        self.winner += o.winner;
+        self.cut += o.cut;
+        self.no_reader += o.no_reader;
+        for (a, b) in self.readers.iter_mut().zip(&o.readers) {
+            a.0 += b.0;
+            a.1 += b.1;
+        }
+    }
+}
+
+/// `panel rulings-report`: per reader, how often its reading at a token
+/// equals the owner's ruling, over the answered dispute items (aggregates
+/// only).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReaderAgreement {
+    pub buckets: BTreeMap<Bucket, AgreeTally>,
+    /// Rulings left out: skipped, wrong place shown, audit items, stale,
+    /// made before [`SCHEME`] on an item asked again ([`reopens`]).
+    pub not_answers: usize,
+    pub audit: usize,
+    pub stale: usize,
+    pub reanswer: usize,
+    /// Per dispute bucket, the answers made before [`SCHEME`]: those that do
+    /// not give the winner (unreadable aside), and of those the ones that
+    /// differ from it only in where the value is cut.
+    pub earlier: BTreeMap<Bucket, (usize, usize)>,
+}
+
+/// [`ReaderAgreement`] of a rulings file against the reference under
+/// `refdir`. A ruling applies to its token as in `apply-rulings` (the same
+/// signature and candidates). Reads only.
+pub fn rulings_report(refdir: &Path, rulings: &Path) -> Result<ReaderAgreement, String> {
+    let file = read_rulings(rulings)?;
+    let same = file.generation == load_generation(refdir)?;
+    let pages = all_tokens(refdir)?;
+    let page_ix: HashMap<&str, usize> = pages.iter().enumerate().map(|(i, (id, _))| (id.as_str(), i)).collect();
+    let mut groups: HashMap<usize, fragment::Groups> = HashMap::new();
+    let mut out = ReaderAgreement::default();
+    for r in &file.rulings {
+        let Some(p) = page_ix.get(r.page.as_str()).copied() else {
+            out.stale += 1;
+            continue;
+        };
+        let toks = &pages[p].1;
+        let Some(i) = ruled_token(toks, r, same) else {
+            out.stale += 1;
+            continue;
+        };
+        let t = &toks[i];
+        let Some(b) = stored_bucket(t)? else {
+            out.stale += 1;
+            continue;
+        };
+        if b.is_audit() {
+            out.audit += 1;
+            continue;
+        }
+        let g = groups.entry(p).or_insert_with(|| fragment::groups(toks));
+        let win = t.get("win_key").and_then(Value::as_str).unwrap_or("");
+        let (parts, at) = group_parts(toks, g, i);
+        let verdict = answer(&r.action).map(|ans| fragment::verdict(&ans, win, &parts, at, r.whole.as_deref()));
+        if r.scheme < SCHEME
+            && let Some(v) = verdict
+        {
+            let x = out.earlier.entry(b).or_default();
+            x.0 += usize::from(matches!(v, fragment::Verdict::Wrong | fragment::Verdict::Cut));
+            x.1 += usize::from(v == fragment::Verdict::Cut);
+        }
+        if r.scheme < SCHEME && reopens(b, g.span(i).is_some()) {
+            out.reanswer += 1;
+            continue;
+        }
+        let Some(ans) = answer(&r.action) else {
+            out.not_answers += 1;
+            continue;
+        };
+        let e = out.buckets.entry(b).or_default();
+        e.answered += 1;
+        e.winner += usize::from(win == ans.as_str());
+        e.cut += usize::from(verdict == Some(fragment::Verdict::Cut));
+        let cands = t.get("cands").and_then(Value::as_array).cloned().unwrap_or_default();
+        e.no_reader += usize::from(!cands.iter().any(|c| cand_key(c) == ans));
+        for (k, name) in crate::report::READERS.iter().enumerate() {
+            let read = cands.iter().find(|c| {
+                c.get("readers").and_then(Value::as_array).is_some_and(|rs| rs.iter().any(|x| x.as_str() == Some(name)))
+            });
+            if let Some(c) = read {
+                e.readers[k].1 += 1;
+                e.readers[k].0 += usize::from(cand_key(c) == ans);
+            }
+        }
+    }
+    Ok(out)
+}
+
+impl ReaderAgreement {
+    /// The table `panel rulings-report` prints: counts and shares only.
+    pub fn table(&self) -> String {
+        let cell =
+            |a: usize, b: usize| if b == 0 { "-".to_owned() } else { format!("{a}/{b} {:.0}%", a as f64 * 100.0 / b as f64) };
+        let mut all = AgreeTally::default();
+        for e in self.buckets.values() {
+            all.add(e);
+        }
+        let cols: Vec<(&str, &AgreeTally)> =
+            std::iter::once(("all", &all)).chain(self.buckets.iter().map(|(b, e)| (b.key(), e))).collect();
+        let mut s = String::new();
+        let _ = writeln!(
+            s,
+            "Readers against the owner's rulings: {} answered dispute items (left out: {} skipped or wrong place shown, {} audit, \
+             {} stale, {} answered on an earlier page for an item asked again: to re-answer).\n\
+             Per reader: its reading at the token equals the ruling / the items it has a reading at the token.",
+            all.answered, self.not_answers, self.audit, self.stale, self.reanswer
+        );
+        let width = 15;
+        let _ = write!(s, "  {:<18}", "reader");
+        for (k, _) in &cols {
+            let _ = write!(s, " {k:>width$}");
+        }
+        s.push('\n');
+        for (r, name) in crate::report::READERS.iter().enumerate() {
+            let _ = write!(s, "  {name:<18}");
+            for (_, e) in &cols {
+                let _ = write!(s, " {:>width$}", cell(e.readers[r].0, e.readers[r].1));
+            }
+            s.push('\n');
+        }
+        let _ = write!(s, "  {:<18}", "panel winner");
+        for (_, e) in &cols {
+            let _ = write!(s, " {:>width$}", cell(e.winner, e.answered));
+        }
+        s.push('\n');
+        let _ = write!(s, "  {:<18}", "cut only");
+        for (_, e) in &cols {
+            let _ = write!(s, " {:>width$}", cell(e.cut, e.answered));
+        }
+        s.push('\n');
+        let _ = write!(s, "  {:<18}", "matched no reader");
+        for (_, e) in &cols {
+            let _ = write!(s, " {:>width$}", cell(e.no_reader, e.answered));
+        }
+        s.push('\n');
+        let _ = writeln!(
+            s,
+            "cut only: the ruling has the winner's characters, cut into tokens in other places (the joined readings are equal).\n\
+             Answers made on an earlier page (scheme 1), the items asked again included: not the winner (unreadable aside) /\n\
+             of those, differing from it only in where the value is cut."
+        );
+        for (b, (wrong, cut)) in &self.earlier {
+            let _ = writeln!(s, "  {:<18} {wrong:>6} {cut:>6}", b.key());
+        }
         s
     }
 }
@@ -1917,6 +2696,11 @@ fn rewrite_summary(refdir: &Path, counts: &HashMap<String, BTreeMap<&'static str
     }
     Ok(out)
 }
+
+mod context;
+pub mod fragment;
+pub mod locate;
+pub mod table;
 
 #[cfg(test)]
 mod tests;

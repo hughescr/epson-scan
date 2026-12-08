@@ -761,7 +761,7 @@ pub fn locate(al: &mut Aligner, pc: &PageConsensus, boxed: &geometry::Boxed) -> 
 /// word's position in it: Vision's lines grouped into rows top to bottom (a
 /// line joins the row whose first line it shares a row with), a row's lines
 /// left to right, each line's words in Vision's own order.
-fn row_order(boxed: &geometry::Boxed) -> (Vec<usize>, Vec<usize>) {
+pub(crate) fn row_order(boxed: &geometry::Boxed) -> (Vec<usize>, Vec<usize>) {
     let n_src = boxed.src.iter().max().map_or(0, |m| m + 1);
     let mut words: Vec<Vec<usize>> = vec![Vec::new(); n_src];
     let mut bbox: Vec<Option<Rect>> = vec![None; n_src];

@@ -115,7 +115,8 @@ fn build(root: &Path, pages: &[Page], store: &Store) -> review::Built {
     assert!(!report.contains("Invoice") && !report.contains("ACCT"), "the report holds no page text");
     let refdir = root.join("reference");
     let lookup = review::image_lookup(&refdir, root, pages).unwrap();
-    let built = review::build(&refdir, &lookup, &ReviewOptions::default()).unwrap();
+    let geo = review::geometry_lookup(&refdir, root, pages).unwrap();
+    let built = review::build(&refdir, &lookup, &geo, &ReviewOptions::default()).unwrap();
     review::write(&root.join("review").join("review.html"), &built).unwrap();
     built
 }
@@ -153,8 +154,9 @@ fn consensus_review_rulings_and_score_round_trip() {
     assert_eq!(data["generation"], generation.as_str());
     let items: Vec<&Value> = data["items"].as_array().unwrap().iter().collect();
     assert!(items.len() >= 4, "items: {}", items.len());
-    // Dispute buckets first (digits first), then the audit of the truth
-    // tokens, then single readers.
+    // In the draw's order (all items here cannot be located, one queue
+    // group): dispute buckets first (digits first), then the audit of the
+    // truth tokens, then single readers.
     assert_eq!(items[0]["kind"], "digits");
     let keys: Vec<&str> = items.iter().map(|i| i["bucket_key"].as_str().unwrap()).collect();
     assert_eq!(keys[..3], ["counts", "amount_digits", "words"]);
@@ -178,9 +180,10 @@ fn consensus_review_rulings_and_score_round_trip() {
     assert_eq!(buckets.len(), review::Bucket::ALL.len());
     let shown: u64 = buckets.iter().map(|b| b["shown"].as_u64().unwrap()).sum();
     assert_eq!(shown as usize, items.len());
-    // No Vision geometry here, so every crop is the whole page and says so.
-    assert!(items.iter().all(|i| i["where"].as_str().unwrap().contains("whole page")));
-    assert_eq!(built.whole, items.len());
+    // No Vision geometry here, so every crop is the whole page and says so;
+    // all are in the last queue group, so the draw's order stands.
+    assert!(items.iter().all(|i| i["where"].as_str().unwrap().contains("whole page") && i["rank"] == 4));
+    assert_eq!(built.classes.get(&review::locate::Class::Whole), Some(&items.len()));
 
     // Rulings as the page exports them: choose, other, unreadable, skip.
     let ruling = |it: &Value, action: &str, choice: Option<usize>, text: Option<&str>| {
@@ -272,10 +275,139 @@ fn review_page_script_in_headless_chrome() {
         .map_or_else(|| PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"), PathBuf::from);
     assert!(chrome.is_file(), "Google Chrome not found (set PANEL_CHROME)");
     let (root, pages, store) = setup("chrome");
-    build(&root, &pages, &store);
+    let built = build(&root, &pages, &store);
     let html = root.join("review").join("review.html");
-    let profile = root.join("chrome-profile");
-    let out = std::process::Command::new(&chrome)
+    let v = run_selftest(&chrome, &html, &root.join("chrome-profile"), "selftest");
+    let n = built.items;
+    assert_eq!(v["roundtrip"], true, "{v}");
+    // Four disputes, two audit items, one more in the wrong place, and one
+    // that cannot be located dismissed with d (here every item is so).
+    assert_eq!(v["imported"], 8, "{v}");
+    assert!(n >= 8, "items: {n}");
+    assert_eq!(v["stale"], 0);
+    // Progress was saved, and "clear progress" removed it.
+    assert_eq!((&v["saved"], &v["afterClear"]), (&json!(true), &json!(true)), "{v}");
+    // The hostile text is on the page as text: no script was added or run.
+    assert_eq!(v["scripts"], 2, "{v}");
+    assert_eq!(v["pwned"], false, "{v}");
+    assert!(v["hostile"].as_u64().unwrap() >= 1, "{v}");
+    // The page splits a whole value as the Rust code does.
+    let cases = [
+        ("12/15/16", vec!["12/", "15/16"]),
+        ("12 / 15/16", vec!["12/", "15/16"]),
+        ("12/15/17", vec!["12/", "15/16"]),
+        ("$1,204.00", vec!["$", "1,204.00"]),
+        ("AB-1234", vec!["AB-", "12", "34"]),
+        ("ABX1234", vec!["AB-", "1234"]),
+        ("", vec!["a", "b"]),
+        ("x", vec!["abc", "def"]),
+        ("Zürich 8001", vec!["Zür", "ich8001"]),
+        ("a\u{A0}b", vec!["a", "b"]),
+        ("a\u{FEFF}b", vec!["a", "b"]),
+        ("a\u{85}b", vec!["a", "b"]),
+        ("𝟙𝟚", vec!["𝟙", "𝟚"]),
+    ];
+    let rust: Vec<Vec<String>> =
+        cases.iter().map(|(w, p)| review::fragment::split(w, &p.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())).collect();
+    assert_eq!(v["splits"], json!(rust), "{v}");
+    let parts = ["12/".to_owned(), "15/16".to_owned()];
+    let acts = [
+        ("12/15/16", 0, vec!["t:12/", "t:12/15/16"], "t:12/"),
+        ("18/15/16", 0, vec!["t:12/", "t:12/15/16"], "t:12/"),
+        ("12/", 1, vec!["nothing", "t:15/16"], "t:15/16"),
+        ("12/", 1, vec!["t:15/16"], "t:15/16"),
+        ("12/ 15/17", 1, vec!["nothing", "t:15/16", "t:15/17"], "t:15/16"),
+        ("12/[?]", 1, vec!["unreadable", "t:15/16"], "t:15/16"),
+        ("[?] 15/16", 0, vec!["unreadable", "t:12/"], "t:12/"),
+        ("[?]", 1, vec!["nothing", "t:15/16"], "t:15/16"),
+        ("12/\u{FEFF}15/16", 0, vec!["t:12/", "t:12/\u{FEFF}"], "t:12/"),
+    ];
+    for (k, (w, at, keys, win)) in acts.iter().enumerate() {
+        let keys: Vec<String> = keys.iter().map(|s| (*s).to_owned()).collect();
+        let a = review::fragment::whole_action(w, &parts, *at, &keys, win);
+        let mut want = match a {
+            review::Action::Choose(c) => json!({"action": "choose", "choice": c}),
+            review::Action::Other(t) => json!({"action": "other", "text": t}),
+            review::Action::Absent => json!({"action": "absent"}),
+            review::Action::Unreadable => json!({"action": "unreadable"}),
+            other => panic!("{other:?}"),
+        };
+        want["whole"] = json!(review::fragment::norm(w));
+        assert_eq!(v["acts"][k], want, "{k}: {v}");
+    }
+    assert_eq!(v["frag"]["mismatches"], 0, "{v}");
+    // An item asked again: open with an imported scheme-1 answer; answered
+    // twice, the earlier answer is superseded once, and survives an import.
+    assert_eq!(
+        v["supersede"],
+        json!({"openBefore": true, "openAfter": false, "superseded": ["absent"], "current": ["skip"], "scheme": [2],
+               "reimported": 1, "reexported": 1}),
+        "{v}"
+    );
+    let rulings = &v["export"]["rulings"];
+    let actions: Vec<&str> = rulings.as_array().unwrap().iter().map(|r| r["action"].as_str().unwrap()).collect();
+    // Disputes: choose, unreadable, other, skip; the audit: correct (the
+    // winner chosen), then not there; and one item's crop in the wrong
+    // place (the first item left, wherever it is).
+    let rest: Vec<&str> = actions.iter().copied().filter(|a| *a != "wrong_place").collect();
+    assert_eq!(rest, ["choose", "unreadable", "other", "skip", "choose", "absent"]);
+    assert_eq!(actions.iter().filter(|a| **a == "wrong_place").count(), 2);
+    assert_eq!(rulings.as_array().unwrap().iter().find(|r| r["action"] == "other").unwrap()["text"], "Typed text");
+    assert!(v["export"]["frame"].is_object() && v["export"]["review_id"].is_string());
+    assert!(rulings.as_array().unwrap().iter().all(|r| r["bucket"].is_string()));
+    let file = root.join("review").join("rulings.json");
+    std::fs::write(&file, v["export"].to_string()).unwrap();
+    let refdir = root.join("reference");
+    let est = review::estimate(&refdir, &file).unwrap();
+    let audit: Vec<&review::BucketEstimate> = est.buckets.iter().filter(|(b, _)| b.is_audit()).map(|(_, e)| e).collect();
+    assert_eq!(audit.iter().map(|e| (e.right, e.wrong)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1)), (1, 1));
+    let place: usize = est.buckets.values().map(|e| e.wrong_place).sum();
+    assert_eq!(place, 2);
+
+    // The page built again with these rulings (`panel review --rulings`), in
+    // a fresh browser: they open as done, and its export is the same rulings.
+    let prior = review::read_prior(&refdir, &file).unwrap();
+    let lookup = review::image_lookup(&refdir, &root, &pages).unwrap();
+    let geo = review::geometry_lookup(&refdir, &root, &pages).unwrap();
+    let opts = ReviewOptions { prior: Some(prior), ..ReviewOptions::default() };
+    let again = review::build(&refdir, &lookup, &geo, &opts).unwrap();
+    assert_eq!((again.prior_attached, again.prior_stale, again.prior_outside, again.requeued), (8, 0, 0, 0));
+    assert_eq!(again.frame, built.frame);
+    let html2 = root.join("review").join("review2.html");
+    let frame = review::write(&html2, &again).unwrap();
+    assert!(frame.contains("unchanged"), "{frame}");
+    let p = run_selftest(&chrome, &html2, &root.join("chrome-profile-2"), "selftest-prior");
+    // Done: all but the skip; open: the items with no ruling.
+    assert_eq!((p["priors"].as_u64(), p["done"].as_u64(), p["open"].as_u64()), (Some(8), Some(7), Some(n as u64 - 8)), "{p}");
+    // Every ruling comes back, in the same form.
+    let sorted = |v: &Value| {
+        let mut r: Vec<String> = v["rulings"].as_array().unwrap().iter().map(Value::to_string).collect();
+        r.sort();
+        r
+    };
+    assert_eq!(sorted(&p["export"]), sorted(&v["export"]));
+    assert_eq!(p["cur"], p["first"]);
+    // The counts-only check of a page with rulings: its export with no
+    // changes is the rulings embedded, in counts and in content.
+    let c = run_selftest(&chrome, &html2, &root.join("chrome-profile-3"), "selftest-counts");
+    assert_eq!(
+        (c["export_is_input"].clone(), c["exported"].as_u64(), c["done"].as_u64()),
+        (json!(true), Some(8), Some(7)),
+        "{c}"
+    );
+    assert_eq!(c["queue"].as_array().unwrap().iter().map(|r| r[1].as_u64().unwrap()).sum::<u64>(), n as u64);
+    assert_eq!(c["superseded_is_input"], true, "{c}");
+    assert!(c.get("export").is_none(), "counts only: {c}");
+
+    let applied = review::apply_rulings(&refdir, &file).unwrap();
+    assert_eq!((applied.applied + applied.unchanged, applied.skipped, applied.stale, applied.wrong_place), (5, 1, 0, 2));
+    let _ = std::fs::remove_dir_all(root.parent().unwrap());
+}
+
+/// The page's self-test (`#mode`) in headless Chrome, with its own profile:
+/// the JSON it writes.
+fn run_selftest(chrome: &Path, html: &Path, profile: &Path, mode: &str) -> Value {
+    let out = std::process::Command::new(chrome)
         .args([
             "--headless=new",
             "--disable-gpu",
@@ -285,7 +417,7 @@ fn review_page_script_in_headless_chrome() {
             "--virtual-time-budget=5000",
             &format!("--user-data-dir={}", profile.display()),
             "--dump-dom",
-            &format!("file://{}#selftest", html.display()),
+            &format!("file://{}#{mode}", html.display()),
         ])
         .output()
         .unwrap();
@@ -294,36 +426,5 @@ fn review_page_script_in_headless_chrome() {
     let body = &dom[start..];
     let body = &body[body.find('>').unwrap() + 1..body.find("</pre>").unwrap()];
     let text = body.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&");
-    let v: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(v["roundtrip"], true, "{v}");
-    assert_eq!(v["imported"], 7);
-    assert_eq!(v["stale"], 0);
-    // Progress was saved, and "clear progress" removed it.
-    assert_eq!((&v["saved"], &v["afterClear"]), (&json!(true), &json!(true)), "{v}");
-    // The hostile text is on the page as text: no script was added or run.
-    assert_eq!(v["scripts"], 2, "{v}");
-    assert_eq!(v["pwned"], false, "{v}");
-    assert!(v["hostile"].as_u64().unwrap() >= 1, "{v}");
-    let rulings = &v["export"]["rulings"];
-    let actions: Vec<&str> = rulings.as_array().unwrap().iter().map(|r| r["action"].as_str().unwrap()).collect();
-    // Disputes: choose, unreadable, other, skip; the audit: correct (the
-    // winner chosen), then not there; and one item's crop in the wrong
-    // place (the first item left, wherever it is).
-    let rest: Vec<&str> = actions.iter().copied().filter(|a| *a != "wrong_place").collect();
-    assert_eq!(rest, ["choose", "unreadable", "other", "skip", "choose", "absent"]);
-    assert_eq!(actions.iter().filter(|a| **a == "wrong_place").count(), 1);
-    assert_eq!(rulings[2]["text"], "Typed text");
-    assert!(v["export"]["frame"].is_object() && v["export"]["review_id"].is_string());
-    assert!(rulings.as_array().unwrap().iter().all(|r| r["bucket"].is_string()));
-    let file = root.join("review").join("rulings.json");
-    std::fs::write(&file, v["export"].to_string()).unwrap();
-    let refdir = root.join("reference");
-    let est = review::estimate(&refdir, &file).unwrap();
-    let audit: Vec<&review::BucketEstimate> = est.buckets.iter().filter(|(b, _)| b.is_audit()).map(|(_, e)| e).collect();
-    assert_eq!(audit.iter().map(|e| (e.right, e.wrong)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1)), (1, 1));
-    let applied = review::apply_rulings(&refdir, &file).unwrap();
-    assert_eq!((applied.applied + applied.unchanged, applied.skipped, applied.stale, applied.wrong_place), (5, 1, 0, 1));
-    let place: usize = est.buckets.values().map(|e| e.wrong_place).sum();
-    assert_eq!(place, 1);
-    let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    serde_json::from_str(&text).unwrap()
 }
