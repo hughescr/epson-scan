@@ -5,9 +5,9 @@
 //!               [--expected FILE.json] [--dump-readings DIR]
 //!               [--reader-timeout SECS] [--allow-remote-readers]
 //!               [--show-text] [--strict] [--orientation auto|off|0|90|180|270]
-//!               [--allow-damaged-vision]
+//!               [--allow-damaged-vision] [--recover-missed]
 //!               [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]
-//!               [--tiebreak-omissions]
+//!               [--tiebreak-omissions] [--vision-timeout SECS]
 //!               [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]
 //!               [--paddle-min-pixels N] [--paddle-strip-lines N]
 //!               [--ovis-glyph-px N] [--ovis-compact]
@@ -46,6 +46,15 @@
 //! [`tiebreak`]); one `tiebreak request:` line per request
 //! (counts, sizes, context level, time, error kind) goes to stderr. With no
 //! `--tiebreak` nothing is sent anywhere.
+//!
+//! `--recover-missed` (off by default) adds words that Vision's first pass
+//! missed: a second Vision pass over the ink no word covers, each word read
+//! twice and passed through gates, risky ones (digits, short tokens) only
+//! with an `engine:paddle` reader's confirmation ([`crate::missed`]). The
+//! added words join the text layer after the correction, which never sees
+//! them; each page's summary gets a `missed words:` line of counts (the
+//! added words' text only with `--show-text`), and `--expected` marks them
+//! (`"added": true`).
 //!
 //! Words that Vision found but that the PDF's text layer lacks (a line with
 //! no usable geometry, a word with no width) are counted per page and
@@ -96,8 +105,14 @@
 //! unless `--allow-damaged-vision` is given: then it reads anyway and the
 //! summary ends with a warning.
 //!
+//! Every Vision read has a time limit ([`vision::watch`]): `--vision-timeout`
+//! seconds (default 120, 10 to 3600) plus 5 s per megapixel of the image. A
+//! read past it is made once more on a fresh recognizer; a second expiry
+//! fails the run with "Vision did not answer within N s", naming the page
+//! and the read, and nothing is written.
+//!
 //! Exit status: 0 on success, 1 if the run failed, 2 on a usage error, 7 if
-//! Vision's model is damaged.
+//! Vision's model is damaged, 8 if a Vision read did not answer in time.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -114,6 +129,7 @@ use super::{
     DEFAULT_DPI, DEFAULT_WORKERS, MAX_DPI, MIN_DPI, Options, PreparedPage, expected_json,
     jpeg_is_complete, omissions, prepare_upright, write_pdf,
 };
+use crate::missed;
 use crate::orient;
 use crate::publish::{self, Staging};
 use crate::reader::engine::{
@@ -130,8 +146,9 @@ use crate::vision;
 
 const USAGE: &str = "usage: scand process --out FILE.pdf [--reader SPEC]... [--workers N] [--dpi N] [--expected FILE.json] [--dump-readings DIR]\n  \
 [--reader-timeout SECS] [--allow-remote-readers] [--show-text] [--strict]\n  \
-[--orientation auto|off|0|90|180|270] [--allow-damaged-vision]\n  \
+[--orientation auto|off|0|90|180|270] [--allow-damaged-vision] [--recover-missed]\n  \
 [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none] [--tiebreak-omissions]\n  \
+[--vision-timeout SECS]\n  \
 [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]\n  \
 [--paddle-min-pixels N] [--paddle-strip-lines N] [--ovis-glyph-px N] [--ovis-compact]\n  \
 PAGE.jpg...\n  \
@@ -154,7 +171,13 @@ document's text. --tiebreak-omissions also asks it about a word only one reader\
 left out (off by default; a word with a digit is never removed that way).\n  \
 --orientation auto|off|0|90|180|270: auto (the default) turns each page upright\n  \
 when the direction of its text is clear; off leaves pages as scanned (a file's\n  \
-orientation tag is still applied); a number turns every page that much clockwise";
+orientation tag is still applied); a number turns every page that much clockwise\n  \
+--recover-missed adds words Vision missed: a second Vision pass over unread ink,\n  \
+each word read twice and gated; digits and short tokens also need engine:paddle\n  \
+(off by default)\n  \
+--vision-timeout SECS limits each Vision read to SECS plus 5 s per megapixel\n  \
+(default 120, 10 to 3600); a read past it is tried once more, then the run fails\n  \
+with exit status 8";
 
 /// A parsed command line.
 #[allow(clippy::struct_excessive_bools)]
@@ -197,6 +220,44 @@ pub struct Args {
     /// Read with a Vision model that failed its self-check (after the
     /// repairs), with a warning, instead of refusing (`--allow-damaged-vision`).
     pub allow_damaged_vision: bool,
+    /// Add the words Vision missed (`--recover-missed`, [`crate::missed`]).
+    pub recover_missed: bool,
+    /// The configurable part of each Vision read's limit, in seconds
+    /// (`--vision-timeout`, [`vision::watch`]).
+    pub vision_timeout: u64,
+}
+
+/// The value of `--vision-timeout`: whole seconds, from
+/// [`vision::watch::MIN_TIMEOUT_SECONDS`] to
+/// [`vision::watch::MAX_TIMEOUT_SECONDS`].
+pub(crate) fn parse_vision_timeout(text: &str) -> Result<u64, String> {
+    use vision::watch::{MAX_TIMEOUT_SECONDS, MIN_TIMEOUT_SECONDS};
+    text.parse::<u64>()
+        .ok()
+        .filter(|s| (MIN_TIMEOUT_SECONDS..=MAX_TIMEOUT_SECONDS).contains(s))
+        .ok_or_else(|| {
+            format!(
+                "--vision-timeout needs a whole number of seconds from {MIN_TIMEOUT_SECONDS} to {MAX_TIMEOUT_SECONDS}, got {text:?}"
+            )
+        })
+}
+
+/// Why the page pipeline of a run failed: the message (document text only
+/// with `--show-text`), and whether it was a Vision read that did not answer
+/// in time (exit status [`vision::EXIT_VISION_TIMEOUT`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RunError {
+    pub message: String,
+    pub vision_timeout: bool,
+}
+
+impl From<String> for RunError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            vision_timeout: false,
+        }
+    }
 }
 
 /// The Vision self-check before a command's real work
@@ -274,10 +335,24 @@ impl Drop for Prefixed<'_> {
     }
 }
 
-/// The loud warning at the end of a run that read with a damaged model.
+/// The loud warning at the end of a run that read with a damaged model, and
+/// the count of Vision reads that passed their time limit (each was read
+/// again on a fresh recognizer; its stuck thread ends with the process).
 pub(crate) fn damaged_vision_summary(command: &str, err: &mut dyn Write) {
     if let Some(warning) = vision::health::degraded_warning() {
         let _ = writeln!(err, "scand {command}: {warning}");
+    }
+    let abandoned = vision::watch::abandoned();
+    if abandoned > 0 {
+        let _ = writeln!(
+            err,
+            "scand {command}: warning: {abandoned} Vision {} did not answer within {} s plus {} s \
+             per megapixel and {} abandoned (each was tried once more on a fresh recognizer)",
+            if abandoned == 1 { "read" } else { "reads" },
+            vision::watch::deadline().base.as_secs(),
+            vision::watch::PER_MEGAPIXEL.as_secs(),
+            if abandoned == 1 { "was" } else { "were" },
+        );
     }
 }
 
@@ -462,6 +537,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
     let mut show_text = false;
     let mut strict = false;
     let mut allow_damaged_vision = false;
+    let mut recover_missed = false;
     let mut pages = Vec::new();
     let mut workers = DEFAULT_WORKERS;
     let mut dpi = DEFAULT_DPI;
@@ -472,6 +548,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
     let mut tiebreak_omissions = false;
     let mut orientation = orient::Setting::default();
     let mut engines = EngineOptions::default();
+    let mut vision_timeout = vision::watch::DEFAULT_TIMEOUT_SECONDS;
 
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
@@ -511,11 +588,17 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
                 reader_timeout =
                     parse_timeout(&next_value(&mut rest, "--reader-timeout")?.to_string_lossy())?;
             }
+            "--vision-timeout" => {
+                vision_timeout = parse_vision_timeout(
+                    &next_value(&mut rest, "--vision-timeout")?.to_string_lossy(),
+                )?;
+            }
             "--allow-remote-readers" => allow_remote_readers = true,
             "--show-text" => show_text = true,
             "--strict" => strict = true,
             "--tiebreak-omissions" => tiebreak_omissions = true,
             "--allow-damaged-vision" => allow_damaged_vision = true,
+            "--recover-missed" => recover_missed = true,
             "--workers" => {
                 workers = parse_workers(&next_value(&mut rest, "--workers")?.to_string_lossy())?;
             }
@@ -568,6 +651,8 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
         tiebreak_omissions,
         orientation,
         allow_damaged_vision,
+        recover_missed,
+        vision_timeout,
     })
 }
 
@@ -626,6 +711,7 @@ pub fn run(args: &[OsString], err: &mut dyn Write) -> u8 {
     if let Err(code) = vision_startup("process", parsed.allow_damaged_vision, err) {
         return code;
     }
+    vision::watch::set_timeout_seconds(parsed.vision_timeout);
     let code = run_parsed(&parsed, err, &vision_recognize);
     damaged_vision_summary("process", err);
     code
@@ -646,9 +732,21 @@ pub fn run_with(args: &[OsString], err: &mut dyn Write, recognize: Recognize<'_>
 fn run_parsed(parsed: &Args, err: &mut dyn Write, recognize: Recognize<'_>) -> u8 {
     match process(parsed, err, recognize) {
         Ok(()) => 0,
-        Err(message) => {
+        Err(RunError {
+            message,
+            vision_timeout,
+        }) => {
             let _ = writeln!(err, "scand process: {message}");
-            1
+            if vision_timeout {
+                let _ = writeln!(
+                    err,
+                    "scand process: nothing was written; the stuck Vision read ends with this \
+                     process"
+                );
+                vision::EXIT_VISION_TIMEOUT
+            } else {
+                1
+            }
         }
     }
 }
@@ -794,7 +892,7 @@ fn preflight(args: &Args) -> Result<(Vec<Vec<u8>>, Preflight), String> {
 
 // ---- the run -------------------------------------------------------------------
 
-fn process(args: &Args, err: &mut dyn Write, recognize: Recognize<'_>) -> Result<(), String> {
+fn process(args: &Args, err: &mut dyn Write, recognize: Recognize<'_>) -> Result<(), RunError> {
     let started = Instant::now();
     let (mut images, checked) = preflight(args)?;
     let result = run_checked(args, err, recognize, &mut images, started);
@@ -813,7 +911,7 @@ fn run_checked(
     recognize: Recognize<'_>,
     images: &mut [Vec<u8>],
     started: Instant,
-) -> Result<(), String> {
+) -> Result<(), RunError> {
     let settings = PageSettings {
         readers: &args.readers,
         tiebreaks: &args.tiebreaks,
@@ -826,6 +924,7 @@ fn run_checked(
         show_text: args.show_text,
         stop: None,
         orientation: args.orientation,
+        recover_missed: args.recover_missed,
     };
     let pages = prepare_pages(images, recognize, &settings, err)?;
 
@@ -856,7 +955,7 @@ fn run_checked(
     // The sidecar first: publishing the PDF is the last step.
     let sidecar = match &args.expected {
         Some(path) => {
-            let doc = expected_json(&pages, &reports, args.dpi);
+            let doc = expected_json(&pages, &reports, args.dpi, args.show_text);
             let bytes = serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?;
             let mut file =
                 Staging::create_beside(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -952,7 +1051,9 @@ pub fn dump_readings(dir: &Path, pages: &[PreparedPage]) -> Result<(), String> {
 }
 
 /// What [`prepare_pages`] needs besides the images: the page pipeline's
-/// settings, shared by `scand process` and `scand scan`.
+/// settings, shared by `scand process` and `scand scan`. One field per
+/// option, so the switches are separate booleans.
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct PageSettings<'a> {
     pub readers: &'a [Box<dyn Reader>],
     pub tiebreaks: &'a [Box<dyn Reader>],
@@ -970,6 +1071,8 @@ pub(crate) struct PageSettings<'a> {
     pub stop: Option<&'a std::sync::atomic::AtomicBool>,
     /// What to do about each page's orientation (`--orientation`).
     pub orientation: orient::Setting,
+    /// Add the words Vision missed (`--recover-missed`).
+    pub recover_missed: bool,
 }
 
 /// Recognise every page upright ([`orient::recognize_upright`]), correct it,
@@ -981,17 +1084,21 @@ pub(crate) struct PageSettings<'a> {
 ///
 /// # Errors
 /// The pipeline's error as text; it holds document text only with
-/// `show_text`.
+/// `show_text`. A page whose Vision read did not answer in time
+/// ([`vision::VisionError::TimedOut`]) is marked as such.
 pub(crate) fn prepare_pages(
     images: &mut [Vec<u8>],
     recognize: Recognize<'_>,
     settings: &PageSettings<'_>,
     err: &mut dyn Write,
-) -> Result<Vec<PreparedPage>, String> {
+) -> Result<Vec<PreparedPage>, RunError> {
     let options = Options {
         workers: settings.workers,
         dpi: settings.dpi,
         keep_readings: settings.keep_readings,
+        recover_missed: settings
+            .recover_missed
+            .then_some(missed::reread_with_vision as missed::Reread),
         ..Options::default()
     };
     let turned: RefCell<Vec<Option<Arc<Vec<u8>>>>> = RefCell::default();
@@ -1014,12 +1121,13 @@ pub(crate) fn prepare_pages(
             *image = Arc::try_unwrap(copy).unwrap_or_else(|shared| (*shared).clone());
         }
     }
-    let mut pages = prepared.map_err(|e| {
-        if settings.show_text {
+    let mut pages = prepared.map_err(|e| RunError {
+        message: if settings.show_text {
             e.reveal().to_string()
         } else {
             e.to_string()
-        }
+        },
+        vision_timeout: matches!(&e, super::PipelineError::Vision { error, .. } if error.is_timeout()),
     })?;
     let counts = orient::Counts::of(pages.iter().filter_map(|p| p.summary.orientation.as_ref()));
     let _ = writeln!(err, "{counts}");
@@ -1069,19 +1177,38 @@ pub(crate) fn write_document(
     // published (the staging file goes away with `staged`).
     let missing = omissions(pages, &reports);
     for o in &missing {
-        let _ = writeln!(
-            err,
-            "{}: page {}: {} {} the text layer ({} lines refused by the writer)",
-            label.display(),
-            o.page + 1,
-            o.words,
-            if o.words == 1 {
-                "word is missing from"
-            } else {
-                "words are missing from"
-            },
-            o.lines_skipped
-        );
+        // A page where only added words are missing has only the line below.
+        if o.words > 0 || o.lines_skipped > 0 {
+            let _ = writeln!(
+                err,
+                "{}: page {}: {} {} the text layer ({} lines refused by the writer)",
+                label.display(),
+                o.page + 1,
+                o.words,
+                if o.words == 1 {
+                    "word is missing from"
+                } else {
+                    "words are missing from"
+                },
+                o.lines_skipped
+            );
+        }
+        if o.added > 0 {
+            // An added word the writer could not place is not one of
+            // Vision's; it is said, and `--strict` does not count it.
+            let _ = writeln!(
+                err,
+                "{}: page {}: {} added {} not written",
+                label.display(),
+                o.page + 1,
+                o.added,
+                if o.added == 1 {
+                    "word was"
+                } else {
+                    "words were"
+                }
+            );
+        }
     }
     let total: usize = missing.iter().map(|o| o.words).sum();
     if strict && total > 0 {

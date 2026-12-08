@@ -81,6 +81,11 @@ pub struct Word {
     pub width: f64,
     /// Box height in pixels.
     pub height: f64,
+    /// `Some(id)` for a word that Vision's first pass missed and the second
+    /// pass added ([`crate::missed`]): the writer wraps its text in
+    /// `/ScandAdded <</Id id>> BDC … EMC` marked content, so a reader of the
+    /// PDF can tell it from Vision's words. `None` for every other word.
+    pub added: Option<u32>,
 }
 
 impl Word {
@@ -93,6 +98,7 @@ impl Word {
             y,
             width,
             height,
+            added: None,
         }
     }
 }
@@ -201,6 +207,9 @@ pub struct PageReport {
     /// Words left out: empty, with a horizontal extent that is empty,
     /// negative or not finite, or in a skipped line.
     pub words_skipped: usize,
+    /// Of [`words_written`](Self::words_written), the added words
+    /// ([`Word::added`]), each in its own `/ScandAdded` marked content.
+    pub added_written: usize,
 }
 
 /// Why a page or document could not be written.
@@ -428,6 +437,7 @@ impl<W: Write> PdfWriter<W> {
             lines_skipped: counts.lines_skipped,
             words_written: counts.words_written,
             words_skipped: counts.words_skipped,
+            added_written: counts.added_written,
         })
     }
 
@@ -463,27 +473,59 @@ impl<W: Write> PdfWriter<W> {
             push_num(buf, frame.font_size);
             buf.extend_from_slice(b" Tf\n");
             let matrix = frame.matrix();
-            let mut prev: Option<(f64, f64)> = None;
-            for word in &line.words {
-                let Some((left, right)) = word_extent(word) else {
-                    continue;
-                };
-                if let Some(prev) = prev {
-                    // A real space, stretched across the gap, so extraction
-                    // gives "a b" and the gap belongs to the text.
-                    let (from, to) = frame.space_extent(prev, (left, right));
+            // The words that can be placed, with their extents.
+            let placed: Vec<(&Word, (f64, f64))> = line
+                .words
+                .iter()
+                .filter_map(|w| word_extent(w).map(|e| (w, e)))
+                .collect();
+            // An added word is marked content of its own, inside the line's
+            // text object, so a reader can tell it from Vision's words. The
+            // space before it is inside its mark, and so is the space after
+            // it when no Vision word comes before it on the line: with the
+            // marked content taken out, Vision's words read exactly as
+            // without the added words.
+            let mut base_seen = false;
+            for (n, &(word, extent)) in placed.iter().enumerate() {
+                // A real space, stretched across the gap, so extraction
+                // gives "a b" and the gap belongs to the text.
+                let space = n
+                    .checked_sub(1)
+                    .map(|p| frame.space_extent(placed[p].1, extent));
+                if word.added.is_none() {
+                    // After an added word that leads its line, the space is
+                    // in that word's mark.
+                    let led = n > 0 && placed[n - 1].0.added.is_some() && !base_seen;
+                    if !led && let Some((from, to)) = space {
+                        let codec = &mut self.codec;
+                        push_space(buf, &mut self.glyphs, codec, &frame, matrix, (from, to));
+                    }
                     self.glyphs.clear();
-                    let glyphs = self.codec.encode(" ", &mut self.glyphs);
-                    if let Some(run) = frame.run(from, to, glyphs) {
+                    let glyphs = self.codec.encode(&word.text, &mut self.glyphs);
+                    if let Some(run) = frame.run(extent.0, extent.1, glyphs) {
                         push_run(buf, &run, matrix, &self.glyphs);
                     }
+                    base_seen = true;
+                    continue;
                 }
                 self.glyphs.clear();
                 let glyphs = self.codec.encode(&word.text, &mut self.glyphs);
-                if let Some(run) = frame.run(left, right, glyphs) {
-                    push_run(buf, &run, matrix, &self.glyphs);
+                let Some(run) = frame.run(extent.0, extent.1, glyphs) else {
+                    continue;
+                };
+                let shown = self.glyphs.clone();
+                let _ = writeln!(buf, "/ScandAdded <</Id {}>> BDC", word.added.unwrap_or(0));
+                counts.added_written += 1;
+                if let Some(gap) = space {
+                    push_space(buf, &mut self.glyphs, &mut self.codec, &frame, matrix, gap);
                 }
-                prev = Some((left, right));
+                push_run(buf, &run, matrix, &shown);
+                let next = placed.get(n + 1).filter(|next| next.0.added.is_none());
+                if let Some(&(_, after)) = next.filter(|_| !base_seen) {
+                    let gap = frame.space_extent(extent, after);
+                    push_space(buf, &mut self.glyphs, &mut self.codec, &frame, matrix, gap);
+                }
+                buf.extend_from_slice(b"EMC\n");
             }
             buf.extend_from_slice(b"ET\n");
         }
@@ -606,6 +648,7 @@ struct Counts {
     lines_skipped: usize,
     words_written: usize,
     words_skipped: usize,
+    added_written: usize,
 }
 
 /// The horizontal extent `(left, right)` of a word that can be placed: it has
@@ -617,6 +660,23 @@ fn word_extent(word: &Word) -> Option<(f64, f64)> {
 }
 
 /// Append one run: `Tz`, the text matrix and the encoded string.
+/// A space glyph stretched over `(from, to)` on the line's frame (nothing if
+/// the frame cannot place it). `glyphs` is scratch.
+fn push_space(
+    buf: &mut Vec<u8>,
+    glyphs: &mut Vec<u8>,
+    codec: &mut Codec,
+    frame: &layout::LineFrame,
+    matrix: [f64; 4],
+    (from, to): (f64, f64),
+) {
+    glyphs.clear();
+    let count = codec.encode(" ", glyphs);
+    if let Some(run) = frame.run(from, to, count) {
+        push_run(buf, &run, matrix, glyphs);
+    }
+}
+
 fn push_run(buf: &mut Vec<u8>, run: &layout::Run, matrix: [f64; 4], glyphs: &[u8]) {
     push_num(buf, run.h_scale);
     buf.extend_from_slice(b" Tz ");
@@ -870,6 +930,30 @@ mod tests {
         assert_eq!(count(&pdf, b" Tj\n"), 4);
         assert_eq!(count(&pdf, b" Tz "), 4);
         assert_eq!(count(&pdf, b" Tf\n"), 2, "one font setting per line");
+    }
+
+    #[test]
+    fn only_an_added_word_is_wrapped_in_scand_added_marked_content() {
+        let plain = level_line(&[("Hello", 10.0, 12.0), ("world", 24.0, 12.0)], 8.0, 6.0);
+        let mut marked = plain.clone();
+        marked.words[1].added = Some(12);
+        let without = pdf_with(std::slice::from_ref(&plain), 72.0);
+        assert_eq!(count(&without, b"BDC"), 0);
+        assert_eq!(count(&without, b"EMC"), 0);
+        let with = pdf_with(&[marked], 72.0);
+        let text = String::from_utf8_lossy(&with);
+        assert_eq!(count(&with, b"/ScandAdded <</Id 12>> BDC\n"), 1, "{text}");
+        assert_eq!(count(&with, b"EMC\n"), 1);
+        // The mark wraps the space before the word and the word's own run,
+        // inside the line's text object: without it, the line's text is the
+        // line without the word.
+        let open = find(&with, b"/ScandAdded").unwrap();
+        let close = find(&with, b"EMC\n").unwrap();
+        let shown = &with[open..close];
+        assert_eq!(count(shown, b" Tj\n"), 2);
+        assert_eq!(count(&with[..open], b" Tj\n"), 1, "only Hello before it");
+        assert!(find(&with, b"BT\n").unwrap() < open && close < find(&with, b"ET\n").unwrap());
+        assert_eq!(shown_text(&with), shown_text(&without));
     }
 
     #[test]

@@ -143,6 +143,26 @@ impl CropBudget {
             bytes: n,
         }
     }
+
+    /// Take `n` bytes now if they fit beside what is held, without waiting;
+    /// `None` if they do not.
+    pub(super) fn try_reserve(self: &Arc<Self>, n: usize) -> Option<Reservation> {
+        let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
+        if used.saturating_add(n) > self.limit {
+            return None;
+        }
+        *used = used.saturating_add(n);
+        drop(used);
+        Some(Reservation {
+            budget: Arc::clone(self),
+            bytes: n,
+        })
+    }
+
+    /// The most bytes it lets be held.
+    pub(super) fn limit(&self) -> usize {
+        self.limit
+    }
 }
 
 /// Bytes of a [`CropBudget`] held for work in progress, given back on drop.

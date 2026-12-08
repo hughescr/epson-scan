@@ -131,10 +131,13 @@ fn with_no_file_and_no_flags_the_defaults_are_the_scan_defaults_below_home() {
     assert_eq!(c.workers, 8);
     assert_eq!(c.reader_timeout, Duration::from_secs(120));
     assert!(!c.allow_remote_readers && !c.keep_spool && !c.strict);
+    // The second pass for missed words is off.
+    assert!(!c.recover_missed);
     // Model-written names are off.
     assert_eq!(c.name_model, None);
     assert_eq!(c.name_context, NameContext::FirstPage);
     assert_eq!(c.name_timeout, Duration::from_secs(30));
+    assert_eq!(c.vision_timeout, Duration::from_secs(120));
     assert_eq!(c.blank_check, BlankCheck::Ocr);
     assert_eq!(c.orientation, crate::orient::Setting::Auto);
     assert!((c.blank_threshold - 0.0001).abs() < f64::EPSILON);
@@ -199,12 +202,14 @@ fn the_file_sets_every_documented_option() {
             "name_model": "claude:haiku",
             "name_context": "first-page",
             "name_timeout_seconds": 45,
+            "vision_timeout_seconds": 300,
             "blank_check": "pixels",
             "orientation": "off",
             "blank_threshold": 0.001,
             "on_failure": "keep-spool",
             "keep_spool": true,
             "strict": true,
+            "recover_missed": true,
             "scanner_address": "192.0.2.220",
             "escl_port": 8443,
             "esci2_port": 1866,
@@ -236,11 +241,13 @@ fn the_file_sets_every_documented_option() {
     assert_eq!(c.name_model.as_deref(), Some("claude:haiku"));
     assert_eq!(c.name_context, NameContext::FirstPage);
     assert_eq!(c.name_timeout, Duration::from_secs(45));
+    assert_eq!(c.vision_timeout, Duration::from_secs(300));
     assert_eq!(c.blank_check, BlankCheck::Pixels);
     assert_eq!(c.orientation, crate::orient::Setting::Off);
     assert!((c.blank_threshold - 0.001).abs() < f64::EPSILON);
     assert_eq!(c.on_failure, OnFailure::KeepSpool);
-    assert!(c.keep_spool && c.strict);
+    assert!(c.keep_spool && c.strict && c.recover_missed);
+    assert!(c.job_settings().unwrap().recover_missed);
     assert_eq!(c.scanner_address, Some("192.0.2.220".parse().unwrap()));
     assert_eq!(
         c.scanner_fingerprint.map(|f| crate::escl::pin::to_hex(&f)),
@@ -343,6 +350,15 @@ fn values_of_the_wrong_type_or_range_name_their_key() {
         (r#"{"name_timeout_seconds": 4}"#, "name_timeout_seconds"),
         (r#"{"name_timeout_seconds": 301}"#, "name_timeout_seconds"),
         (r#"{"name_timeout_seconds": "30"}"#, "name_timeout_seconds"),
+        (r#"{"vision_timeout_seconds": 9}"#, "vision_timeout_seconds"),
+        (
+            r#"{"vision_timeout_seconds": 3601}"#,
+            "vision_timeout_seconds",
+        ),
+        (
+            r#"{"vision_timeout_seconds": -1}"#,
+            "vision_timeout_seconds",
+        ),
         (r#"{"reader_timeout_seconds": 1}"#, "reader_timeout_seconds"),
         (r#"{"blank_check": "eyes"}"#, "blank_check"),
         (r#"{"orientation": "45"}"#, "orientation"),
@@ -523,6 +539,9 @@ fn every_daemon_flag_parses() {
         "--blank-threshold",
         "0.01",
         "--strict",
+        "--recover-missed",
+        "--vision-timeout",
+        "600",
     ]);
     assert_eq!(a.config, Some(PathBuf::from("/c.json")));
     assert!(a.print_config && a.observe_only);
@@ -549,6 +568,8 @@ fn every_daemon_flag_parses() {
     assert_eq!(f.name_timeout_seconds, Some(40));
     assert_eq!(f.keep_spool, Some(true));
     assert_eq!(f.strict, Some(true));
+    assert_eq!(f.recover_missed, Some(true));
+    assert_eq!(f.vision_timeout_seconds, Some(600));
     assert_eq!(f.shutdown_wait_seconds, Some(20));
     // With no flags nothing is set.
     assert_eq!(flags(&[]).flags, Raw::default());
@@ -601,6 +622,7 @@ fn flag_values_are_checked_like_file_values_when_resolved() {
         (&["--name-context", "x"], "name_context"),
         (&["--name-timeout", "4"], "name_timeout_seconds"),
         (&["--name-timeout", "301"], "name_timeout_seconds"),
+        (&["--vision-timeout", "5"], "vision_timeout_seconds"),
         (
             &["--name-model", "openai:http://example.com/v1#m"],
             "name_model",
@@ -654,6 +676,7 @@ fn the_printed_configuration_is_json_in_the_files_own_format_and_loads_back_the_
         "keep_spool",
         "strict",
         "allow_damaged_vision",
+        "recover_missed",
         "scanner_address",
         "escl_port",
         "esci2_port",
@@ -674,12 +697,15 @@ fn the_printed_configuration_is_json_in_the_files_own_format_and_loads_back_the_
         "ovis_glyph_px",
         "ovis_compact",
         "tiebreak_omissions",
+        "vision_timeout_seconds",
     ] {
         assert!(object.contains_key(key), "{key} missing from {text}");
     }
-    assert_eq!(object.len(), 41, "{text}");
+    assert_eq!(object.len(), 43, "{text}");
+    assert_eq!(object["vision_timeout_seconds"], serde_json::json!(120));
     assert_eq!(object["tiebreak_omissions"], serde_json::json!(false));
     assert_eq!(object["allow_damaged_vision"], serde_json::json!(false));
+    assert_eq!(object["recover_missed"], serde_json::json!(false));
     assert_eq!(object["orientation"], serde_json::json!("auto"));
     assert_eq!(object["paddle_min_pixels"], serde_json::json!(112_896));
     assert_eq!(object["paddle_strip_lines"], serde_json::json!(0));

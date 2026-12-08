@@ -218,6 +218,7 @@ impl Reader for VisionReader {
                 E::Request(_) => "vision_request",
                 E::MissingWordBox { .. } => "vision_word_box",
                 E::ModelDamaged(_) => "vision_model_damaged",
+                E::TimedOut { .. } => "vision_timeout",
             }
             .into()),
         }

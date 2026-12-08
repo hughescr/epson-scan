@@ -244,6 +244,122 @@ fn a01_a_failed_run_leaves_nothing_behind_and_touches_nothing_else() {
     );
 }
 
+#[test]
+fn a_vision_read_that_timed_out_twice_fails_with_status_8_and_writes_nothing() {
+    let dir = Scratch::new("vision-timeout");
+    let one = dir.page("p1.jpg");
+    let two = dir.page("p2.jpg");
+    let out = dir.path("out.pdf");
+    let mut args = simple(&out, &one, &["--expected", "", "--dump-readings", ""]);
+    args[3] = dir.path("out.json").into_os_string();
+    args[5] = dir.path("dump").into_os_string();
+    args.push(two.into_os_string());
+    let mut err = Vec::new();
+    // The first page reads; the second timed out on the first read and on
+    // the retry (what the watched pool gives).
+    let recognise = |images: &[Vec<u8>]| -> Vec<Result<vision::Page, VisionError>> {
+        images
+            .iter()
+            .enumerate()
+            .map(|(k, _)| {
+                if k == 1 {
+                    Err(VisionError::TimedOut {
+                        limit: std::time::Duration::from_secs(162),
+                        read: vision::ReadKind::Page,
+                    })
+                } else {
+                    Ok(page_with("Hello world"))
+                }
+            })
+            .collect()
+    };
+    let status = run_with(&args, &mut err, &recognise);
+    let text = String::from_utf8(err).unwrap();
+    assert_eq!(status, vision::EXIT_VISION_TIMEOUT, "{text}");
+    assert!(
+        text.contains(
+            "page 2: Vision did not answer within 162 s (first read of the page; tried twice)"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("nothing was written"), "{text}");
+    assert!(!text.contains("Hello"), "{text}");
+    // No PDF, no sidecar, no staging file, and the dump directory is gone.
+    assert_eq!(dir.names(), ["p1.jpg", "p2.jpg"]);
+}
+
+#[test]
+fn a_timeout_wins_over_an_ordinary_vision_error_on_an_earlier_page() {
+    let dir = Scratch::new("vision-timeout-order");
+    let one = dir.page("p1.jpg");
+    let two = dir.page("p2.jpg");
+    let out = dir.path("out.pdf");
+    let mut args = simple(&out, &one, &[]);
+    args.push(two.into_os_string());
+    let mut err = Vec::new();
+    let recognise = |images: &[Vec<u8>]| -> Vec<Result<vision::Page, VisionError>> {
+        images
+            .iter()
+            .enumerate()
+            .map(|(k, _)| {
+                if k == 0 {
+                    Err(VisionError::Request("failed".to_owned()))
+                } else {
+                    Err(VisionError::TimedOut {
+                        limit: std::time::Duration::from_secs(162),
+                        read: vision::ReadKind::Page,
+                    })
+                }
+            })
+            .collect()
+    };
+    let status = run_with(&args, &mut err, &recognise);
+    let text = String::from_utf8(err).unwrap();
+    assert_eq!(status, vision::EXIT_VISION_TIMEOUT, "{text}");
+    assert!(text.contains("page 2: Vision did not answer"), "{text}");
+    assert_eq!(dir.names(), ["p1.jpg", "p2.jpg"]);
+}
+
+#[test]
+fn an_orientation_re_read_that_timed_out_fails_the_run_and_names_the_read() {
+    let dir = Scratch::new("vision-timeout-turned");
+    let page = dir.page("p.jpg");
+    let out = dir.path("out.pdf");
+    let calls = Cell::new(0);
+    let mut err = Vec::new();
+    // The first pass reads the page; the forced turn's re-read times out.
+    let recognise = |images: &[Vec<u8>]| -> Vec<Result<vision::Page, VisionError>> {
+        calls.set(calls.get() + 1);
+        images
+            .iter()
+            .map(|_| {
+                if calls.get() == 1 {
+                    Ok(page_with("Hello world"))
+                } else {
+                    Err(VisionError::TimedOut {
+                        limit: std::time::Duration::from_secs(130),
+                        read: vision::ReadKind::Page,
+                    })
+                }
+            })
+            .collect()
+    };
+    let status = run_with(
+        &simple(&out, &page, &["--orientation", "180"]),
+        &mut err,
+        &recognise,
+    );
+    let text = String::from_utf8(err).unwrap();
+    assert_eq!(status, vision::EXIT_VISION_TIMEOUT, "{text}");
+    assert!(
+        text.contains(
+            "page 1: Vision did not answer within 130 s (re-read of the turned page; tried twice)"
+        ),
+        "{text}"
+    );
+    assert_eq!(dir.names(), ["p.jpg"]);
+}
+
 // ---- A2: no replacing -----------------------------------------------------
 
 #[test]

@@ -51,6 +51,12 @@ fn the_host_alone_gets_every_default() {
     assert_eq!(a.tiebreak_context, Context::default());
     assert!(!a.tiebreak_omissions, "lone omissions are off by default");
     assert_eq!(a.orientation, crate::orient::Setting::Auto);
+    assert!(!a.recover_missed);
+}
+
+#[test]
+fn recover_missed_is_off_unless_asked_for() {
+    assert!(parse(&["h", "--recover-missed"]).unwrap().recover_missed);
 }
 
 #[test]

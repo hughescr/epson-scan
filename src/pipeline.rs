@@ -123,6 +123,7 @@ pub use crate::correct::is_similar;
 use crate::correct::{self, Class, Decision, Outcome, Params, Reading, Source, Vote, WordVote};
 use crate::imageio::{GrayImage, PixelRect};
 use crate::layout::{self, Layout};
+use crate::missed;
 use crate::orient::{self, PageOrientation, Recognition};
 use crate::pdf::baseline::Fit;
 use crate::pdf::{self, Baseline, PageReport, PdfError, PdfWriter};
@@ -180,6 +181,11 @@ pub struct Options {
     /// the worker pool and the batch lane (at least one crop is always let
     /// through). Default [`DEFAULT_CROP_BUDGET`].
     pub crop_budget: usize,
+    /// Add the words Vision missed (`--recover-missed`, [`crate::missed`]):
+    /// `Some` with the second Vision pass to use
+    /// ([`missed::reread_with_vision`]; tests pass their own). Default
+    /// `None`: off, and the run is as without the stage.
+    pub recover_missed: Option<missed::Reread>,
 }
 
 /// The default [`Options::crop_budget`]: 256 MiB.
@@ -195,6 +201,7 @@ impl Default for Options {
             crop_margin: crop::DEFAULT_MARGIN_FACTOR,
             keep_readings: false,
             crop_budget: DEFAULT_CROP_BUDGET,
+            recover_missed: None,
         }
     }
 }
@@ -410,6 +417,9 @@ pub struct PageSummary {
     /// what each tier did. Holds document text; printed only by
     /// [`PageSummary::with_text`].
     pub tiebreak_records: Vec<tiebreak::Record>,
+    /// What the missed-words stage did on this page (`None` with it off).
+    /// Its added words' text is printed only by [`PageSummary::with_text`].
+    pub missed: Option<missed::Report>,
     /// Anything else worth saying (a correction that could not run).
     pub warnings: Vec<String>,
 }
@@ -582,6 +592,10 @@ impl PageSummary {
         for tier in &self.tiebreak {
             write!(f, "\n  {tier}")?;
         }
+        if let Some(missed) = &self.missed {
+            f.write_str("\n  ")?;
+            missed.write(f, show_text)?;
+        }
         if show_text {
             for record in &self.tiebreak_records {
                 f.write_str("\n  ")?;
@@ -670,13 +684,20 @@ pub struct PreparedPage {
     /// tiebreaker can read and correct them ([`PreparedPage::retext`]). Set
     /// by [`prepare_page`]; `None` for a page built by hand.
     pub text: Option<TextLayer>,
+    /// The words that the missed-words stage added, and every candidate it
+    /// dropped ([`crate::missed`]); `None` with the stage off. The added
+    /// words are in [`lines`](Self::lines) but never in
+    /// [`text`](Self::text): they are not corrected, never vote and the
+    /// tiebreaker never sees them.
+    pub missed: Option<missed::Outcome>,
 }
 
 impl PreparedPage {
     /// Apply tiebreak edits to the page's words and rebuild
-    /// [`lines`](Self::lines) from them. Returns how many words changed; 0
-    /// (and nothing rebuilt) for a page without a [`TextLayer`] or with no
-    /// effective edit. Positions stay Vision's.
+    /// [`lines`](Self::lines) from them (the added words placed again).
+    /// Returns how many words changed; 0 (and nothing rebuilt) for a page
+    /// without a [`TextLayer`] or with no effective edit. Positions stay
+    /// Vision's.
     pub fn retext(&mut self, edits: &[WordEdit]) -> usize {
         let Some(text) = self.text.as_mut() else {
             return 0;
@@ -684,8 +705,38 @@ impl PreparedPage {
         let changed = text.apply(edits);
         if changed > 0 {
             self.lines = text.lines();
+            if let Some(outcome) = &mut self.missed {
+                missed::settle(outcome, &self.lines);
+                self.summary.missed = Some(outcome.report.clone());
+                self.lines = missed::compose(std::mem::take(&mut self.lines), outcome);
+            }
         }
         changed
+    }
+
+    /// The page's lines without the added words: Vision's words as
+    /// corrected, for uses that must not rest on the second pass (the
+    /// document's name).
+    #[must_use]
+    pub fn base_lines(&self) -> Vec<pdf::Line> {
+        if self.missed.is_none() {
+            return self.lines.clone();
+        }
+        self.lines
+            .iter()
+            .filter_map(|line| {
+                let words: Vec<pdf::Word> = line
+                    .words
+                    .iter()
+                    .filter(|w| w.added.is_none())
+                    .cloned()
+                    .collect();
+                (!words.is_empty()).then(|| pdf::Line {
+                    words,
+                    ..line.clone()
+                })
+            })
+            .collect()
     }
 }
 
@@ -1396,6 +1447,7 @@ pub fn prepare_page(
             Vec::new()
         },
         text: Some(text),
+        missed: None,
     }
 }
 
@@ -2483,6 +2535,25 @@ where
             Ok(finished) => done.extend(finished),
             Err(error) => done.extend(lane_failed(&given, readers, t0, &error)),
         }
+        // The missed-words stage runs only now, once every reader call of
+        // the run has returned: its Vision and witness calls cannot delay
+        // or time out a correction's, and the readers' batches are the same
+        // as in a run without it.
+        let plans = match options.recover_missed {
+            Some(reread) if recognized.len() == images.len() => recover_missed(
+                &upright.bytes,
+                &recognition,
+                &Recovery {
+                    cutter,
+                    reread,
+                    readers,
+                    budget: &budget,
+                    dpi: options.dpi,
+                    stop,
+                },
+            ),
+            _ => Vec::new(),
+        };
         // The readings of a page that was queued before Vision answered and
         // was turned since are of the page as scanned: the page's readings
         // as shown replace them.
@@ -2495,17 +2566,118 @@ where
             let early = page_readers.contains(&d.reader) || page_batchers.contains(&d.reader);
             !(stale[d.page] && early && d.outcome.block.is_none() && !d.shown)
         });
-        Ok((recognition, done, crops, notes))
+        Ok((recognition, done, crops, notes, plans))
     });
-    let (recognition, done, crops, notes) = scoped?;
+    let (recognition, done, crops, notes, plans) = scoped?;
     assemble(
         images.len(),
         recognition,
         done,
-        (crops, notes),
+        (crops, notes, plans),
         &infos,
         options,
     )
+}
+
+/// What the missed-words stage of a run works with.
+struct Recovery<'a> {
+    cutter: &'a dyn Cutter,
+    reread: missed::Reread,
+    readers: &'a [Box<dyn Reader>],
+    /// The run's crop budget, free by the time the stage runs.
+    budget: &'a Arc<CropBudget>,
+    dpi: f64,
+    stop: Option<&'a AtomicBool>,
+}
+
+/// The missed-words stage on every page Vision read, up to
+/// [`missed::finish`]; `None` for a page Vision failed on. It holds the whole
+/// crop budget while it runs (every page is skipped as over budget if the
+/// budget is not free). Page by page, the stop signal is checked, the page's
+/// grey pixels come from the cutter, and [`missed::plan_page`] reads its
+/// regions again and makes the witness bands of its risky words (only when
+/// the run has an `engine:paddle` reader). The bands wait for the witness
+/// across pages, at most half the budget: they are read whenever they fill
+/// a whole batch, before a page could find too little room, and at the end.
+fn recover_missed(
+    images: &[&[u8]],
+    recognition: &Recognition,
+    run: &Recovery<'_>,
+) -> Vec<Option<missed::Plan>> {
+    let pages = &recognition.pages;
+    let Some(_held) = run.budget.try_reserve(run.budget.limit()) else {
+        return pages
+            .iter()
+            .map(|p| {
+                p.as_ref()
+                    .ok()
+                    .map(|_| missed::Plan::skipped(missed::Skip::Budget))
+            })
+            .collect();
+    };
+    let crop_bytes = run.budget.limit();
+    let half = crop_bytes / 2;
+    let witness = missed::witness_reader(run.readers)
+        .map(|(reader, limit)| (run.readers[reader].as_ref(), limit));
+    let waiting = |plans: &[Option<missed::Plan>]| {
+        plans
+            .iter()
+            .flatten()
+            .map(missed::Plan::waiting)
+            .fold((0, 0), |(n, b), (m, c)| (n + m, b + c))
+    };
+    let mut plans: Vec<Option<missed::Plan>> = Vec::with_capacity(pages.len());
+    for (page, (&image, vision)) in images.iter().zip(pages).enumerate() {
+        let Ok(vision) = vision else {
+            plans.push(None);
+            continue;
+        };
+        if let Some((reader, limit)) = witness {
+            // Room for this page's bands: the waiting ones are read first
+            // when they hold more than half of theirs.
+            if waiting(&plans).1 > half / 2 {
+                missed::witness(&mut plans, Some((reader, limit)), run.dpi, run.stop, false);
+            }
+        }
+        if run
+            .stop
+            .is_some_and(|s| s.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            plans.push(Some(missed::Plan::skipped(missed::Skip::Stopped)));
+            continue;
+        }
+        let action = recognition.orientations.get(page).map(|o| o.action);
+        let gray = (missed::may_try(action) && vision.width > 0 && vision.height > 0)
+            .then(|| {
+                let whole = PixelRect {
+                    x: 0,
+                    y: 0,
+                    width: vision.width,
+                    height: vision.height,
+                };
+                catch_unwind(AssertUnwindSafe(|| run.cutter.cut_gray(image, &[whole])))
+                    .ok()
+                    .and_then(|mut cut| cut.pop())
+                    .and_then(Result::ok)
+            })
+            .flatten();
+        let limits = missed::Limits {
+            crop_bytes,
+            band_bytes: half.saturating_sub(waiting(&plans).1),
+            stop: run.stop,
+            witness: witness.is_some(),
+        };
+        let plan = missed::plan_page(vision, gray.as_ref(), action, run.reread, &limits);
+        drop(gray);
+        plans.push(Some(plan));
+        if let Some((reader, limit)) = witness
+            && waiting(&plans).0 >= limit
+        {
+            missed::witness(&mut plans, Some((reader, limit)), run.dpi, run.stop, true);
+        }
+    }
+    missed::witness(&mut plans, witness, run.dpi, run.stop, false);
+    plans
 }
 
 /// Queue the page items of the pages whose files are shown as stored
@@ -2648,7 +2820,7 @@ fn assemble(
     pages: usize,
     recognition: Recognition,
     done: Vec<Done>,
-    (crops, notes): (Vec<CropStats>, Vec<PageNotes>),
+    (crops, notes, mut plans): (Vec<CropStats>, Vec<PageNotes>, Vec<Option<missed::Plan>>),
     infos: &[ReaderInfo],
     options: &Options,
 ) -> Result<Vec<PreparedPage>, PipelineError> {
@@ -2658,6 +2830,20 @@ fn assemble(
         return Err(PipelineError::PageCount {
             expected: pages,
             got: recognized.len(),
+        });
+    }
+    // A Vision read that did not answer in time is reported before any other
+    // failure: it decides the exit status and that the program ends (a
+    // reader may still be stuck, see `vision::watch`).
+    if let Some((page, error)) = recognized.iter().enumerate().find_map(|(page, r)| {
+        r.as_ref()
+            .err()
+            .filter(|e| e.is_timeout())
+            .map(|e| (page, e))
+    }) {
+        return Err(PipelineError::Vision {
+            page,
+            error: error.clone(),
         });
     }
     let mut per_page: Vec<Vec<(usize, ReadOutcome)>> = vec![Vec::new(); pages];
@@ -2679,6 +2865,16 @@ fn assemble(
                     prepared.summary.strips = notes.strips;
                     prepared.summary.page_inputs = notes.inputs;
                     prepared.summary.orientation = orientations.get(page).copied();
+                    // The added words join the lines after the correction,
+                    // which never saw them.
+                    if let Some(plan) = plans.get_mut(page).and_then(Option::take) {
+                        let mut outcome = missed::finish(plan);
+                        missed::settle(&mut outcome, &prepared.lines);
+                        prepared.summary.missed = Some(outcome.report.clone());
+                        prepared.lines =
+                            missed::compose(std::mem::take(&mut prepared.lines), &outcome);
+                        prepared.missed = Some(outcome);
+                    }
                     Ok(prepared)
                 }
                 Err(error) => Err(PipelineError::Vision { page, error }),
@@ -2740,6 +2936,9 @@ pub struct Omission {
     /// missing, whether a line was never built (no usable geometry) or the
     /// writer refused it.
     pub words: usize,
+    /// Added words ([`crate::missed`]) that the writer did not write,
+    /// counted apart so that they neither hide nor add to Vision's losses.
+    pub added: usize,
     /// Lines the writer refused ([`PageReport::lines_skipped`]).
     pub lines_skipped: usize,
 }
@@ -2760,10 +2959,16 @@ pub fn omissions(pages: &[PreparedPage], reports: &[PageReport]) -> Vec<Omission
                 .summary
                 .words
                 .saturating_sub(removed)
-                .saturating_sub(report.words_written);
-            (words > 0 || report.lines_skipped > 0).then_some(Omission {
+                .saturating_sub(report.words_written.saturating_sub(report.added_written));
+            let added = prepared
+                .missed
+                .as_ref()
+                .map_or(0, |m| m.report.added)
+                .saturating_sub(report.added_written);
+            (words > 0 || added > 0 || report.lines_skipped > 0).then_some(Omission {
                 page,
                 words,
+                added,
                 lines_skipped: report.lines_skipped,
             })
         })
@@ -2772,28 +2977,95 @@ pub fn omissions(pages: &[PreparedPage], reports: &[PageReport]) -> Vec<Omission
 
 /// The lines, words and page sizes a PDF should report, in the JSON format of
 /// `tools/pdf-text-check.swift` (the same file `examples/sample_pdf.rs`
-/// writes next to its PDF).
+/// writes next to its PDF). The text of a missed-words candidate that was
+/// not added is in it only with `show_text` (`--show-text`).
 #[must_use]
-pub fn expected_json(pages: &[PreparedPage], reports: &[PageReport], dpi: f64) -> Value {
+pub fn expected_json(
+    pages: &[PreparedPage],
+    reports: &[PageReport],
+    dpi: f64,
+    show_text: bool,
+) -> Value {
     let pages: Vec<Value> = pages
         .iter()
         .zip(reports)
         .map(|(page, report)| {
-            json!({
+            let word = |w: &pdf::Word| {
+                let mut entry = json!({
+                    "text": w.text, "x": w.x, "y": w.y, "w": w.width, "h": w.height
+                });
+                if let Some(id) = w.added {
+                    let witness = page
+                        .missed
+                        .as_ref()
+                        .and_then(|m| m.candidates.get(id as usize))
+                        .and_then(|c| c.witness.clone());
+                    entry["added"] = json!(true);
+                    entry["reads"] = json!(["plain", "doubled"]);
+                    entry["witness"] = json!(witness);
+                }
+                entry
+            };
+            let mut entry = json!({
                 "width_pt": report.width_pt,
                 "height_pt": report.height_pt,
                 "dpi": dpi,
                 "lines": page.lines.iter().map(|l| json!({
                     "baseline": [l.baseline.start, l.baseline.end],
                     "height": l.height,
-                    "words": l.words.iter().map(|w| json!({
-                        "text": w.text, "x": w.x, "y": w.y, "w": w.width, "h": w.height
-                    })).collect::<Vec<_>>(),
+                    "words": l.words.iter().map(word).collect::<Vec<_>>(),
                 })).collect::<Vec<_>>(),
-            })
+            });
+            if let Some(m) = &page.missed {
+                entry["missed"] = missed_json(m, show_text);
+            }
+            entry
         })
         .collect();
     json!({ "pages": pages })
+}
+
+/// The missed-words stage of one page for the `--expected` file: its counts,
+/// and every candidate with its box and the gate that dropped it (`null`
+/// for an added word). A dropped candidate's text is in it only with
+/// `show_text`: it is document text that is in no other output (an added
+/// word's text is in the PDF anyway).
+fn missed_json(m: &missed::Outcome, show_text: bool) -> Value {
+    let r = &m.report;
+    let dropped: serde_json::Map<String, Value> = missed::Gate::ALL
+        .iter()
+        .zip(r.dropped)
+        .map(|(g, n)| (g.name().to_owned(), json!(n)))
+        .collect();
+    json!({
+        "skipped": r.skipped.map(|s| format!("{s:?}")),
+        "regions": r.regions,
+        "regions_read": r.regions_read,
+        "images": r.images,
+        "candidates": r.candidates,
+        "added": r.added,
+        "dropped": dropped,
+        "bands": r.bands,
+        "over_budget": r.over_budget,
+        "seconds": r.elapsed.as_secs_f64(),
+        "witness_seconds": r.witness_elapsed.as_secs_f64(),
+        "words": m.candidates.iter().map(|c| {
+            let mut word = json!({
+                "x": c.area.x0, "y": c.area.y0, "w": c.area.width(), "h": c.area.height(),
+                "gate": c.gate.map(missed::Gate::name),
+                "risky": c.risky,
+                "witness": c.witness,
+                "contrast": c.contrast,
+                "ink_fill": c.ink.fill,
+                "ink_columns": c.ink.columns,
+                "aspect": c.aspect,
+            });
+            if show_text || c.gate.is_none() {
+                word["text"] = json!(c.text);
+            }
+            word
+        }).collect::<Vec<_>>(),
+    })
 }
 
 #[cfg(test)]

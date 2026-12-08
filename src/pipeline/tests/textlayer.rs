@@ -250,6 +250,7 @@ fn words_the_tiebreaker_removed_are_not_counted_as_omissions() {
         lines_skipped: 0,
         words_written,
         words_skipped: 0,
+        added_written: 0,
     };
     let mut p = two_blocks();
     assert_eq!(layer(&p).removed(), 0);

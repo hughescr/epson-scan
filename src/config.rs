@@ -26,6 +26,8 @@
 //! | `name_timeout_seconds` | the deadline of the one title request, 5 to 300 | 30 |
 //! | `blank_check`, `blank_threshold`, `on_failure`, `keep_spool`, `strict` | as the flags | `ocr`, 0.0001, `publish-partial`, false, false |
 //! | `allow_damaged_vision` | `--allow-damaged-vision`: process jobs with a Vision model that stays damaged after the repairs (with a warning) instead of refusing them (see [`crate::vision::health`]) | false |
+//! | `recover_missed` | `--recover-missed`: add the words Vision missed, read twice by a second Vision pass and gated (see [`crate::missed`]) | false |
+//! | `vision_timeout_seconds` | `--vision-timeout`: each Vision read may take this many seconds plus 5 s per megapixel of its image, 10 to 3600 (see [`crate::vision::watch`]) | 120 |
 //! | `scanner_address` | bypass Bonjour: the scanner's numeric IP address | none |
 //! | `escl_port` | the eSCL status port with `scanner_address` | 443 |
 //! | `esci2_port` | the ESC/I-2 port (Bonjour's `_scanner` port is ignored) | 1865 |
@@ -88,6 +90,7 @@ use crate::scan::cli::DEFAULT_DPI;
 use crate::scan::job::{BlankCheck, OnFailure};
 use crate::spool::{MAX_SIDE_INDEX, SpoolLimits};
 use crate::tiebreak::Context;
+use crate::vision;
 
 /// The config file, below the home directory.
 pub const CONFIG_RELATIVE: &str = "Library/Application Support/scand/config.json";
@@ -184,6 +187,8 @@ pub struct Raw {
     pub keep_spool: Option<bool>,
     pub strict: Option<bool>,
     pub allow_damaged_vision: Option<bool>,
+    pub recover_missed: Option<bool>,
+    pub vision_timeout_seconds: Option<u64>,
     pub scanner_address: Option<String>,
     pub escl_port: Option<u16>,
     pub esci2_port: Option<u16>,
@@ -206,7 +211,7 @@ pub struct Raw {
 }
 
 /// Every key the file knows, in the order the printed form lists them.
-const KNOWN_KEYS: [&str; 41] = [
+const KNOWN_KEYS: [&str; 43] = [
     "readers",
     "tiebreaks",
     "tiebreak_context",
@@ -229,6 +234,8 @@ const KNOWN_KEYS: [&str; 41] = [
     "keep_spool",
     "strict",
     "allow_damaged_vision",
+    "recover_missed",
+    "vision_timeout_seconds",
     "scanner_address",
     "escl_port",
     "esci2_port",
@@ -336,12 +343,14 @@ impl Raw {
                 "allow_remote_readers" => raw.allow_remote_readers = Some(as_bool(key, v)?),
                 "name_context" => raw.name_context = Some(as_string(key, v)?),
                 "name_timeout_seconds" => raw.name_timeout_seconds = Some(as_uint(key, v)?),
+                "vision_timeout_seconds" => raw.vision_timeout_seconds = Some(as_uint(key, v)?),
                 "blank_check" => raw.blank_check = Some(as_string(key, v)?),
                 "blank_threshold" => raw.blank_threshold = Some(as_number(key, v)?),
                 "on_failure" => raw.on_failure = Some(as_string(key, v)?),
                 "keep_spool" => raw.keep_spool = Some(as_bool(key, v)?),
                 "strict" => raw.strict = Some(as_bool(key, v)?),
                 "allow_damaged_vision" => raw.allow_damaged_vision = Some(as_bool(key, v)?),
+                "recover_missed" => raw.recover_missed = Some(as_bool(key, v)?),
                 // The printed form writes "not set" as null.
                 "scanner_address" | "scanner_fingerprint" | "name_model" | "engine_dir"
                     if v.is_null() => {}
@@ -397,6 +406,8 @@ impl Raw {
             keep_spool: over.keep_spool.or(self.keep_spool),
             strict: over.strict.or(self.strict),
             allow_damaged_vision: over.allow_damaged_vision.or(self.allow_damaged_vision),
+            recover_missed: over.recover_missed.or(self.recover_missed),
+            vision_timeout_seconds: over.vision_timeout_seconds.or(self.vision_timeout_seconds),
             scanner_address: over.scanner_address.or(self.scanner_address),
             escl_port: over.escl_port.or(self.escl_port),
             esci2_port: over.esci2_port.or(self.esci2_port),
@@ -540,6 +551,8 @@ pub fn parse_flags(args: &[OsString]) -> Result<DaemonArgs, ConfigError> {
             "--blank-threshold" => once(&mut f.blank_threshold, option, number(&value()?)?)?,
             "--strict" => f.strict = Some(true),
             "--allow-damaged-vision" => f.allow_damaged_vision = Some(true),
+            "--recover-missed" => f.recover_missed = Some(true),
+            "--vision-timeout" => once(&mut f.vision_timeout_seconds, option, whole(&value()?)?)?,
             "--engine-dir" => once(&mut f.engine_dir, option, PathBuf::from(value()?))?,
             "--paddle-max-dpi" => once(&mut f.paddle_max_dpi, option, whole(&value()?)?)?,
             "--paddle-min-pixels" => once(&mut f.paddle_min_pixels, option, whole(&value()?)?)?,
@@ -611,6 +624,11 @@ pub struct Config {
     /// Process jobs even when Vision's compiled model stays damaged after
     /// the repairs (with a warning), instead of refusing them.
     pub allow_damaged_vision: bool,
+    /// Add the words Vision missed ([`crate::missed`]).
+    pub recover_missed: bool,
+    /// The configurable part of each Vision read's limit
+    /// ([`crate::vision::watch`]).
+    pub vision_timeout: Duration,
     /// The scanner's numeric address (skips Bonjour).
     pub scanner_address: Option<IpAddr>,
     /// The eSCL status port with `scanner_address` (443).
@@ -704,6 +722,21 @@ impl Config {
             return Err(bad(
                 "reader_timeout_seconds",
                 format!("must be from {MIN_TIMEOUT_SECS} to {MAX_TIMEOUT_SECS}"),
+            ));
+        }
+        let vision_timeout_seconds = raw
+            .vision_timeout_seconds
+            .unwrap_or(vision::watch::DEFAULT_TIMEOUT_SECONDS);
+        if !(vision::watch::MIN_TIMEOUT_SECONDS..=vision::watch::MAX_TIMEOUT_SECONDS)
+            .contains(&vision_timeout_seconds)
+        {
+            return Err(bad(
+                "vision_timeout_seconds",
+                format!(
+                    "must be from {} to {}",
+                    vision::watch::MIN_TIMEOUT_SECONDS,
+                    vision::watch::MAX_TIMEOUT_SECONDS
+                ),
             ));
         }
         let name_timeout_seconds = raw
@@ -913,6 +946,8 @@ impl Config {
             keep_spool: raw.keep_spool.unwrap_or(false),
             strict: raw.strict.unwrap_or(false),
             allow_damaged_vision: raw.allow_damaged_vision.unwrap_or(false),
+            recover_missed: raw.recover_missed.unwrap_or(false),
+            vision_timeout: Duration::from_secs(vision_timeout_seconds),
             scanner_address,
             escl_port,
             esci2_port,
@@ -992,7 +1027,9 @@ impl Config {
     #[must_use]
     pub fn to_json(&self) -> String {
         let path = |p: &Path| json!(p.to_string_lossy());
-        let object = json!({
+        // Two `json!` calls: one with every key passes the macro's recursion
+        // limit.
+        let mut object = json!({
             "readers": self.readers,
             "tiebreaks": self.tiebreaks,
             "tiebreak_context": self.tiebreak_context.to_string(),
@@ -1021,6 +1058,10 @@ impl Config {
             "keep_spool": self.keep_spool,
             "strict": self.strict,
             "allow_damaged_vision": self.allow_damaged_vision,
+            "recover_missed": self.recover_missed,
+            "vision_timeout_seconds": self.vision_timeout.as_secs(),
+        });
+        let rest = json!({
             "scanner_address": self.scanner_address.map(|ip| ip.to_string()),
             "escl_port": self.escl_port,
             "esci2_port": self.esci2_port,
@@ -1041,6 +1082,9 @@ impl Config {
             "ovis_glyph_px": self.ovis_glyph_px,
             "ovis_compact": self.ovis_compact,
         });
+        if let (Some(first), serde_json::Value::Object(rest)) = (object.as_object_mut(), rest) {
+            first.extend(rest);
+        }
         let mut text = serde_json::to_string_pretty(&object).unwrap_or_default();
         text.push('\n');
         text
@@ -1078,6 +1122,7 @@ impl Config {
             tiebreak_context: self.tiebreak_context,
             tiebreak_omissions: self.tiebreak_omissions,
             orientation: self.orientation,
+            recover_missed: self.recover_missed,
             name_model,
             limits: self.limits,
         })

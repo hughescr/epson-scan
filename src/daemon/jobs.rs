@@ -54,7 +54,9 @@ use crate::spool::{FreeSpace, JobInfo, JobParams, Origin, Phase, SpoolLimits};
 use crate::tiebreak::Context;
 use crate::trigger::Feeder;
 
-/// Everything a job needs from the configuration.
+/// Everything a job needs from the configuration. One field per setting, so
+/// the switches are separate booleans.
+#[allow(clippy::struct_excessive_bools)]
 pub struct JobSettings {
     pub out_dir: PathBuf,
     pub spool_dir: PathBuf,
@@ -72,6 +74,8 @@ pub struct JobSettings {
     pub tiebreak_omissions: bool,
     /// What to do about each page's orientation (`orientation`).
     pub orientation: orient::Setting,
+    /// Add the words Vision missed (`recover_missed`).
+    pub recover_missed: bool,
     /// The model that writes document titles (`name_model`), if any.
     pub name_model: Option<NameModel>,
     /// The acquisition budgets (bytes, sides, deadline, free space).
@@ -97,6 +101,7 @@ impl JobSettings {
             tiebreak_context: self.tiebreak_context,
             tiebreak_omissions: self.tiebreak_omissions,
             orientation: self.orientation,
+            recover_missed: self.recover_missed,
             strict: self.strict,
             show_text: false,
             name_model: self.name_model.as_ref(),

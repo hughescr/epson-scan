@@ -706,6 +706,76 @@ fn a_page_with_little_text_is_looked_at_upside_down_once() {
 }
 
 #[test]
+fn a_probe_or_turned_re_read_that_timed_out_fails_the_page_and_names_the_read() {
+    if !image_io() {
+        return;
+    }
+    let timed_out = || {
+        Err(VisionError::TimedOut {
+            limit: std::time::Duration::from_secs(130),
+            read: crate::vision::ReadKind::Page,
+        })
+    };
+    // Little text: the upside-down probe does not answer in time.
+    let fake = Fake::new(0, 10);
+    let read = recognize_upright(&[JPEG.to_vec()], Setting::Auto, &|i| {
+        if fake.calls.get() == 0 {
+            fake.recognize(i)
+        } else {
+            fake.calls.set(fake.calls.get() + 1);
+            i.iter().map(|_| timed_out()).collect()
+        }
+    });
+    let e = read.pages[0].as_ref().unwrap_err();
+    assert!(e.is_timeout());
+    assert_eq!(
+        e.to_string(),
+        "Vision did not answer within 130 s (upside-down probe of the page; tried twice)"
+    );
+    // A turned page: its re-read does not answer in time.
+    let fake = Fake::new(1, 200);
+    let read = recognize_upright(&[JPEG.to_vec()], Setting::Auto, &|i| {
+        if fake.calls.get() == 0 {
+            fake.recognize(i)
+        } else {
+            fake.calls.set(fake.calls.get() + 1);
+            i.iter().map(|_| timed_out()).collect()
+        }
+    });
+    let e = read.pages[0].as_ref().unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "Vision did not answer within 130 s (re-read of the turned page; tried twice)"
+    );
+    assert_eq!(read.orientation(0).action, Action::Failed);
+}
+
+#[test]
+fn a_forced_turn_never_replaces_a_first_read_that_timed_out() {
+    if !image_io() {
+        return;
+    }
+    let fake = Fake::new(0, 200);
+    let read = recognize_upright(&[JPEG.to_vec()], Setting::Force(Turn::Cw180), &|i| {
+        if fake.calls.get() == 0 {
+            fake.calls.set(1);
+            i.iter()
+                .map(|_| {
+                    Err(VisionError::TimedOut {
+                        limit: std::time::Duration::from_secs(130),
+                        read: crate::vision::ReadKind::Page,
+                    })
+                })
+                .collect()
+        } else {
+            fake.recognize(i)
+        }
+    });
+    assert!(read.pages[0].as_ref().is_err_and(VisionError::is_timeout));
+    assert_eq!(fake.calls.get(), 1, "no turned read was asked for");
+}
+
+#[test]
 fn off_reads_once_and_force_turns_whatever_detection_says() {
     if !image_io() {
         return;

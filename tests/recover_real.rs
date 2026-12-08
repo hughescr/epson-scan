@@ -168,6 +168,7 @@ fn settings(out: &Path, spool: &Path) -> JobSettings {
         tiebreak_context: Context::Document,
         tiebreak_omissions: false,
         orientation: scand::orient::Setting::Auto,
+        recover_missed: false,
         name_model: None,
         limits: roomy(),
     }

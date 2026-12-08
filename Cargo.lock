@@ -958,6 +958,7 @@ dependencies = [
  "rustls",
  "serde_json",
  "signal-hook",
+ "unicode-normalization",
  "ureq",
 ]
 

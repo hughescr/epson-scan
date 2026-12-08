@@ -9,6 +9,7 @@
 //!              [--shutdown-wait SECS] [--dpi N] [--out-dir DIR] [--spool-dir DIR]
 //!              [--reader SPEC]... [--tiebreak SPEC]... [--tiebreak-context LEVEL]
 //!              [--tiebreak-omissions] [--orientation auto|off|0|90|180|270]
+//!              [--recover-missed] [--vision-timeout SECS]
 //!              [--workers N] [--reader-timeout SECS] [--allow-remote-readers]
 //!              [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]
 //!              [--paddle-min-pixels N] [--paddle-strip-lines N]
@@ -34,12 +35,27 @@
 //! at once (exit status 1): the scanner is then left to time out its lock,
 //! and the spool is still recovered at the next start.
 //!
+//! # A Vision read that hangs
+//!
+//! Every Vision read has a time limit ([`crate::vision::watch`]); a read past
+//! it leaves a thread stuck inside Vision that nothing can end. Once a job
+//! (or start-up recovery) that abandoned such a thread has been reported,
+//! the daemon executes itself again ([`health::restart_keeping_repairs`],
+//! the self-check's restart), so that no stuck thread and its memory live
+//! on. A job that failed that way is a failed job like any other: it is
+//! notified, its pages stay in the spool, and start-up recovery of the new
+//! process finishes them; it counts as an attempt that ended the program,
+//! so a job that does it twice is quarantined. The restart waits while paper
+//! a failed job left in the feeder is still there (the machine is
+//! `Blocked`), and is never made once a stop was asked for.
+//!
 //! # Exit status
 //!
 //! 0 after a stop, `--print-config`, or a finished `install-agent`; 1 when
 //! the daemon cannot start (the output directory, Bonjour, the signal
 //! handlers) or an agent file cannot be written; 2 for a wrong command line
-//! or configuration.
+//! or configuration; 8 when the restart after a Vision read that hung
+//! failed (launchd then starts the daemon again).
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -65,7 +81,7 @@ use crate::notify::{Fanout, LogNotifier, MacNotifier, Notice, Notifier};
 use crate::pipeline::cli::vision_recognize;
 use crate::scan::cli::check_out_dir;
 use crate::scan::name::local_now;
-use crate::vision::health;
+use crate::vision::{self, health};
 
 /// Exit status of a wrong command line or configuration.
 const EXIT_USAGE: u8 = 2;
@@ -86,7 +102,7 @@ const DAEMON_USAGE: &str = "usage: scand daemon [--config FILE] [--print-config]
 [--paddle-min-pixels N] [--paddle-strip-lines N] [--ovis-glyph-px N] [--ovis-compact]\n  \
 [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS] [--keep-spool]\n  \
 [--on-failure publish-partial|keep-spool] [--blank-check ocr|pixels] [--blank-threshold X] [--strict]\n  \
-[--allow-damaged-vision]";
+[--allow-damaged-vision] [--recover-missed] [--vision-timeout SECS]";
 
 const INSTALL_USAGE: &str = "usage: scand install-agent [--dry-run] [--config FILE]";
 const UNINSTALL_USAGE: &str = "usage: scand uninstall-agent";
@@ -255,6 +271,7 @@ fn serve(args: &DaemonArgs, config: &Config, err: &mut dyn Write) -> u8 {
     // anything is read with it. A restart is never made once a stop was
     // asked for (it would be lost with the process image).
     health::refuse_restart_when(Arc::clone(&stop));
+    vision::watch::set_timeout_seconds(config.vision_timeout.as_secs());
     let vision_refused = !observe_only
         && !vision_check_at_start(config.allow_damaged_vision, config.notify, &dyn_log);
 
@@ -275,6 +292,9 @@ fn serve(args: &DaemonArgs, config: &Config, err: &mut dyn Write) -> u8 {
     if stop.load(Ordering::SeqCst) {
         log.line("stopped");
         return 0;
+    }
+    if vision_reads_abandoned() {
+        return restart_after_hang(&stop, &*dyn_log);
     }
 
     let Some(mut discovery) = start_discovery(config, err) else {
@@ -314,6 +334,7 @@ fn serve(args: &DaemonArgs, config: &Config, err: &mut dyn Write) -> u8 {
         );
         daemon.set_observe_only(observe_only);
         daemon.set_esci2_port(config.esci2_port);
+        daemon.set_restart_when(&vision_reads_abandoned);
         daemon.run()
     };
     match outcome.shutdown {
@@ -323,8 +344,47 @@ fn serve(args: &DaemonArgs, config: &Config, err: &mut dyn Write) -> u8 {
             spool.display()
         )),
         Shutdown::WaitExpired => log.line("stopped with a scan still running"),
+        Shutdown::Restart => return restart_after_hang(&stop, &*dyn_log),
     }
     0
+}
+
+/// Whether this process abandoned a Vision read ([`vision::watch`]): its
+/// thread may still be stuck inside Vision.
+fn vision_reads_abandoned() -> bool {
+    vision::watch::abandoned() > 0
+}
+
+/// Execute the daemon again after a Vision read was abandoned, so that the
+/// stuck thread and its memory do not live on (the self-check's restart:
+/// engine servers stopped, output flushed, same arguments). Returns only if
+/// that fails: then the daemon ends with [`vision::EXIT_VISION_TIMEOUT`],
+/// and launchd starts it again; or 0 if a stop was asked for meanwhile.
+fn restart_after_hang(stop: &AtomicBool, log: &dyn Log) -> u8 {
+    if stop.load(Ordering::SeqCst) {
+        log.line("stopped");
+        return 0;
+    }
+    log.line(&format!(
+        "{} Vision {} did not answer in time and cannot be ended; restarting the daemon so that \
+         no stuck thread lives on (start-up recovery then finishes any job left in the spool)",
+        vision::watch::abandoned(),
+        if vision::watch::abandoned() == 1 {
+            "read"
+        } else {
+            "reads"
+        }
+    ));
+    let e = health::restart_keeping_repairs();
+    if stop.load(Ordering::SeqCst) {
+        log.line("stopped");
+        return 0;
+    }
+    log.line(&format!(
+        "the restart failed ({e}); the daemon ends with exit status {} so that it is started again",
+        vision::EXIT_VISION_TIMEOUT
+    ));
+    vision::EXIT_VISION_TIMEOUT
 }
 
 /// The Vision self-check at start ([`health::startup`]: a damaged model is

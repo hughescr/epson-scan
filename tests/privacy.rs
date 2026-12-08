@@ -435,6 +435,7 @@ fn a05_scan_job_output_holds_no_document_text() {
         tiebreak_context: tiebreak::Context::default(),
         tiebreak_omissions: false,
         orientation: scand::orient::Setting::Auto,
+        recover_missed: false,
         strict: false,
         show_text: false,
         name_model: None,

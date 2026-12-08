@@ -191,6 +191,42 @@ impl GrayImage {
     pub fn pixels(&self) -> &[u8] {
         &self.pixels
     }
+
+    /// The image as an 8-bit grey PNG file (lossless): the crops that the
+    /// second Vision pass of [`crate::recover`] reads.
+    ///
+    /// # Errors
+    /// [`ImageError::Encode`] if `CoreGraphics` fails.
+    pub fn png(&self) -> Result<Vec<u8>, ImageError> {
+        let columns = usize::try_from(self.width).map_err(|_| ImageError::Encode)?;
+        let rows = usize::try_from(self.height).map_err(|_| ImageError::Encode)?;
+        let mut pixels = self.pixels.clone();
+        let space = CGColorSpace::new_device_gray().ok_or(ImageError::Encode)?;
+        // SAFETY: `pixels` holds `columns * rows` bytes (checked by
+        // `GrayImage::new`), 8 bits of one gray component per pixel and
+        // `columns` bytes a row, as passed; the context and the image made
+        // from it are the only users of the buffer, which is neither moved
+        // nor changed until the PNG is encoded; the bitmap info is
+        // `kCGImageAlphaNone`, which DeviceGray at 8 bits supports.
+        let context = unsafe {
+            CGBitmapContextCreate(
+                pixels.as_mut_ptr().cast(),
+                columns,
+                rows,
+                8,
+                columns,
+                Some(&space),
+                CGImageAlphaInfo::None.0,
+            )
+        }
+        .ok_or(ImageError::Encode)?;
+        let image = CGBitmapContextCreateImage(Some(&context)).ok_or(ImageError::Encode)?;
+        drop(context);
+        let png = encode_png(&image);
+        drop(image);
+        drop(pixels);
+        png
+    }
 }
 
 /// A crop's pixels at its own size, in the page's own colour space and

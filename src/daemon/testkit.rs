@@ -337,6 +337,9 @@ pub(crate) struct Scenario {
     world: World,
     timing: Timing,
     observe: bool,
+    /// The restart check says yes once a job has been started (as if that
+    /// job abandoned a Vision read).
+    restart_after_a_job: bool,
 }
 
 /// What a scenario did.
@@ -401,7 +404,14 @@ impl Scenario {
             world,
             timing: Timing::default(),
             observe: false,
+            restart_after_a_job: false,
         }
+    }
+
+    /// The restart check says yes once a job has been started.
+    pub(crate) fn restart_after_a_job(mut self) -> Self {
+        self.restart_after_a_job = true;
+        self
     }
 
     pub(crate) fn timing(mut self, timing: Timing) -> Self {
@@ -504,6 +514,8 @@ impl Scenario {
             world: self.world.clone(),
         };
         let log = Lines::default();
+        let world = self.world.clone();
+        let after_a_job = move || !world.borrow().started.is_empty();
         let outcome = {
             let mut daemon = Daemon::new(
                 Parts {
@@ -518,6 +530,9 @@ impl Scenario {
                 &stop,
             );
             daemon.set_observe_only(self.observe);
+            if self.restart_after_a_job {
+                daemon.set_restart_when(&after_a_job);
+            }
             daemon.run()
         };
         let w = self.world.borrow();

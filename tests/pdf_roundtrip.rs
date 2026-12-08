@@ -305,6 +305,157 @@ fn lopdf_text_extraction_returns_each_pages_lines_with_single_spaced_words() {
 }
 
 #[test]
+fn an_added_word_is_its_own_marked_content_inside_the_line_and_reads_back_in_place() {
+    // A line of Vision's words with one added word between them, and a line
+    // of only an added word.
+    let mut added = Word::new("quill", 18.0, 3.0, 14.0, 6.0);
+    added.added = Some(4);
+    let mut alone = Word::new("fern", 2.0, 14.0, 12.0, 6.0);
+    alone.added = Some(7);
+    let lines = vec![
+        Line::from_boxes(vec![
+            Word::new("Hello", 2.0, 3.0, 14.0, 6.0),
+            added,
+            Word::new("there", 34.0, 3.0, 4.0, 6.0),
+        ])
+        .expect("a usable line"),
+        Line::from_boxes(vec![alone]).expect("a usable line"),
+    ];
+    let mut w = PdfWriter::new(Vec::new()).unwrap();
+    let report = w
+        .add_page(&Page {
+            jpeg: BASELINE,
+            dpi: 72.0,
+            lines: &lines,
+        })
+        .unwrap();
+    let pdf = w.finish().unwrap();
+    assert_eq!((report.words_written, report.added_written), (4, 2));
+
+    let doc = Document::load_mem(&pdf).unwrap();
+    let page_id = doc.get_pages()[&1];
+    // Positions and text as for any word.
+    let worst = check_page(&doc, 1, &lines, 72.0);
+    assert!(worst <= TOLERANCE_PT, "max error {worst} pt");
+    assert_eq!(doc.extract_text(&[1]).unwrap(), "Hello quill there\nfern\n");
+    // Each added word, and nothing else, is in a `/ScandAdded` marked
+    // content sequence with its id, opened and closed inside its line's
+    // text object.
+    let content = doc.get_and_decode_page_content(page_id).unwrap();
+    let (mut in_text, mut marked, mut ids, mut shown_marked) =
+        (false, false, Vec::new(), Vec::new());
+    let encoding = doc
+        .get_page_fonts(page_id)
+        .unwrap()
+        .get(b"F0".as_slice())
+        .unwrap()
+        .get_font_encoding(&doc)
+        .unwrap();
+    for op in &content.operations {
+        match op.operator.as_str() {
+            "BT" => in_text = true,
+            "ET" => {
+                assert!(!marked, "marked content closed before ET");
+                in_text = false;
+            }
+            "BDC" => {
+                assert!(in_text && !marked, "BDC inside a text object, not nested");
+                assert_eq!(op.operands[0], Object::Name(b"ScandAdded".to_vec()));
+                let props = op.operands[1].as_dict().unwrap();
+                ids.push(props.get(b"Id").unwrap().as_i64().unwrap());
+                shown_marked.push(String::new());
+                marked = true;
+            }
+            "EMC" => {
+                assert!(in_text && marked, "EMC closes the open BDC");
+                marked = false;
+            }
+            "Tj" if marked => {
+                let Object::String(bytes, _) = &op.operands[0] else {
+                    panic!("Tj operand is not a string");
+                };
+                let text = Document::decode_text(&encoding, bytes).unwrap();
+                shown_marked.last_mut().unwrap().push_str(&text);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(ids, [4, 7]);
+    // The space before an added word is in its mark.
+    assert_eq!(shown_marked, [" quill", "fern"]);
+}
+
+/// The page's text with every `/ScandAdded` marked content taken out of its
+/// content stream.
+fn text_without_added(pdf: &[u8]) -> String {
+    let mut doc = Document::load_mem(pdf).unwrap();
+    let page_id = doc.get_pages()[&1];
+    let mut content = doc.get_and_decode_page_content(page_id).unwrap();
+    let mut marked = false;
+    content.operations.retain(|op| match op.operator.as_str() {
+        "BDC" => {
+            marked = true;
+            false
+        }
+        "EMC" => {
+            marked = false;
+            false
+        }
+        _ => !marked,
+    });
+    doc.change_page_content(page_id, content.encode().unwrap())
+        .unwrap();
+    doc.extract_text(&[1]).unwrap()
+}
+
+fn pdf_of(lines: &[Line]) -> Vec<u8> {
+    let mut w = PdfWriter::new(Vec::new()).unwrap();
+    w.add_page(&Page {
+        jpeg: BASELINE,
+        dpi: 72.0,
+        lines,
+    })
+    .unwrap();
+    w.finish().unwrap()
+}
+
+#[test]
+fn with_the_added_words_taken_out_the_text_is_the_text_without_them() {
+    let word = |text: &str, x: f64, added: Option<u32>| {
+        let mut w = Word::new(text, x, 3.0, 8.0, 6.0);
+        w.added = added;
+        w
+    };
+    let base = [("Hello", 10.0), ("there", 30.0), ("world", 50.0)];
+    let without: Vec<Line> =
+        vec![Line::from_boxes(base.iter().map(|&(t, x)| word(t, x, None)).collect()).unwrap()];
+    // Added words first, between, last, two in a row, and a line of them.
+    let mut with_words: Vec<Word> = vec![word("lead", 0.5, Some(0)), word("two", 1.0, Some(1))];
+    with_words.push(word("Hello", 10.0, None));
+    with_words.push(word("mid", 20.0, Some(2)));
+    with_words.push(word("there", 30.0, None));
+    with_words.push(word("world", 50.0, None));
+    with_words.push(word("tail", 60.0, Some(3)));
+    let with = vec![
+        Line::new(with_words, without[0].baseline, without[0].height),
+        Line::from_boxes(vec![word("alone", 10.0, Some(4))]).unwrap(),
+    ];
+    let off = pdf_of(&without);
+    let on = pdf_of(&with);
+    let off_text = Document::load_mem(&off)
+        .unwrap()
+        .extract_text(&[1])
+        .unwrap();
+    assert_eq!(off_text, "Hello there world\n");
+    assert_eq!(
+        Document::load_mem(&on).unwrap().extract_text(&[1]).unwrap(),
+        "lead two Hello mid there world tail\nalone\n"
+    );
+    // The second line was only added words: its text object is empty.
+    assert_eq!(text_without_added(&on), format!("{off_text}\n"));
+}
+
+#[test]
 fn a_tagged_page_is_drawn_as_shown_with_its_text_layer_in_the_shown_frame() {
     use scand::orient::{Orientation, exif};
     // The untagged page's size in points (72 dpi: one point a pixel).

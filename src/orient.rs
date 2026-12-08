@@ -700,7 +700,11 @@ pub fn recognize_upright(
             for (page, o) in out.orientations.iter_mut().enumerate() {
                 o.detected = out.pages[page].as_ref().ok().map(detect);
                 o.action = Action::Forced;
-                if turn != Turn::None {
+                // A first read that Vision did not answer in time fails the
+                // page whatever a turned read would give (its reader may
+                // still be stuck, see `vision::watch`).
+                let timed_out = out.pages[page].as_ref().is_err_and(VisionError::is_timeout);
+                if turn != Turn::None && !timed_out {
                     wanted.push((page, turn));
                 }
             }
@@ -747,8 +751,15 @@ pub fn recognize_upright(
             // A detected turn stands only if the turned page reads upright;
             // otherwise the page keeps its first reading, as scanned. A
             // turned page that cannot be read (detected or forced) keeps its
-            // first reading too.
+            // first reading too; one that Vision did not answer for in time
+            // fails: its reader may still be stuck (see `vision::watch`).
             match &result {
+                Err(e) if e.is_timeout() => {
+                    o.action = Action::Failed;
+                    o.turn = Turn::None;
+                    out.pages[page] = Err(e.clone().as_read(vision::ReadKind::TurnedPage));
+                    continue;
+                }
                 Err(_) => {
                     o.action = Action::Failed;
                     o.turn = Turn::None;
@@ -802,6 +813,14 @@ fn probe_upside_down(
     for ((page, bytes), result) in asked.into_iter().zip(copies).zip(read) {
         let o = &mut out.orientations[page];
         o.probed = true;
+        // A probe that Vision did not answer in time fails the page: its
+        // reader may still be stuck (see `vision::watch`).
+        if let Err(e) = &result
+            && e.is_timeout()
+        {
+            out.pages[page] = Err(e.clone().as_read(vision::ReadKind::UpsideDownProbe));
+            continue;
+        }
         let Ok(flipped) = &result else { continue };
         let found = detect(flipped);
         // The probe's own turn, on top of the 180° it was read at.

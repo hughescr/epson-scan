@@ -210,6 +210,9 @@ pub enum Shutdown {
     JobInterrupted(PathBuf),
     /// The wait ran out with the job still running.
     WaitExpired,
+    /// No job was running and the restart check said yes
+    /// ([`Daemon::set_restart_when`]): the caller restarts the process.
+    Restart,
 }
 
 /// How the loop ended.
@@ -298,6 +301,11 @@ pub struct Daemon<'a> {
     pending: Option<Pending>,
     logged_tokens: HashSet<String>,
     logged_missing_adf: bool,
+    /// Whether the process should restart once no job runs (a Vision read
+    /// was abandoned, see [`Daemon::set_restart_when`]).
+    restart_when: Option<&'a dyn Fn() -> bool>,
+    /// The restart waits for the feeder to be emptied (said once).
+    logged_restart_wait: bool,
 }
 
 impl<'a> Daemon<'a> {
@@ -324,6 +332,46 @@ impl<'a> Daemon<'a> {
             pending: None,
             logged_tokens: HashSet::new(),
             logged_missing_adf: false,
+            restart_when: None,
+            logged_restart_wait: false,
+        }
+    }
+
+    /// Ask `check` after every pass of the loop: once it says yes, and no
+    /// job runs and the last job's end has been reported, the loop ends with
+    /// [`Shutdown::Restart`]. Not while the machine is `Blocked` (paper a
+    /// failed job left in the feeder): a new process would scan it, so the
+    /// restart waits until the feeder was emptied.
+    pub fn set_restart_when(&mut self, check: &'a dyn Fn() -> bool) {
+        self.restart_when = Some(check);
+    }
+
+    /// Whether the loop ends now for a restart.
+    fn restart_due(&mut self) -> bool {
+        let Some(check) = self.restart_when else {
+            return false;
+        };
+        if self.stop.load(Ordering::SeqCst)
+            || self.parts.jobs.is_busy()
+            || self.pending.is_some()
+            || !check()
+        {
+            return false;
+        }
+        match self.state {
+            State::Absent | State::Waiting | State::Settling => true,
+            State::Scanning => false,
+            State::Blocked => {
+                if !self.logged_restart_wait {
+                    self.logged_restart_wait = true;
+                    self.parts.log.line(
+                        "the daemon restarts once the feeder has been emptied: paper the failed \
+                         job left in the feeder is scanned only after the feeder was emptied and \
+                         loaded again",
+                    );
+                }
+                false
+            }
         }
     }
 
@@ -354,6 +402,13 @@ impl<'a> Daemon<'a> {
         ));
         while !self.stop.load(Ordering::SeqCst) {
             self.tick();
+            if self.restart_due() {
+                self.parts.log.line("stopping the loop to restart");
+                return Outcome {
+                    state: self.state,
+                    shutdown: Shutdown::Restart,
+                };
+            }
             self.parts.clock.sleep(TICK);
         }
         self.parts.log.line("stopping");
@@ -779,7 +834,9 @@ pub(crate) fn summarise(result: &JobResult) -> String {
             "kept in the spool by policy".to_owned()
         }
         Document::NotPublished(NoDocument::AllBlank) => "every side was blank".to_owned(),
-        Document::NotPublished(NoDocument::Failed(why)) => format!("not published: {why}"),
+        Document::NotPublished(NoDocument::Failed(why) | NoDocument::VisionTimeout(why)) => {
+            format!("not published: {why}")
+        }
         Document::NotPublished(NoDocument::Deferred) => {
             "processing left for the next start".to_owned()
         }

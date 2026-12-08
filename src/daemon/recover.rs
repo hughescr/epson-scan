@@ -457,7 +457,9 @@ fn recover_one(
             incomplete: *incomplete,
             model_named: *model_named,
         }),
-        Document::NotPublished(NoDocument::Failed(_)) => notifier.notify(&Notice::RecoveryFailed),
+        Document::NotPublished(NoDocument::Failed(_) | NoDocument::VisionTimeout(_)) => {
+            notifier.notify(&Notice::RecoveryFailed);
+        }
         Document::NotPublished(_) => {}
     }
     report.recovered.push(Recovered {

@@ -12,7 +12,9 @@
 //! that decodes a page and cuts the crops is in [`imageio`]. How each page is
 //! brought upright (its file's orientation tag, and a turn that the direction
 //! of its text calls for) is in [`orient`]. The end-to-end run from page JPEGs to a corrected
-//! searchable PDF, and the `scand process` command, are in [`pipeline`]. How
+//! searchable PDF, and the `scand process` command, are in [`pipeline`]; the
+//! optional stage that adds words Vision missed (`--recover-missed`) is in
+//! [`missed`]. How
 //! output files are staged and published without replacing anything is in
 //! [`publish`]. The step that asks a larger hosted model to settle the words
 //! the readers disputed is in [`tiebreak`]. The optional model-written document title
@@ -40,6 +42,7 @@ pub mod esci2;
 pub mod escl;
 pub mod imageio;
 pub mod layout;
+pub mod missed;
 pub mod namegen;
 pub mod notify;
 pub mod orient;

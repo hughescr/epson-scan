@@ -25,7 +25,10 @@
 //! For several pages, [`recognize_pages`] runs a small fixed number of worker
 //! threads (default [`DEFAULT_WORKERS`]); each worker owns its own recognizer
 //! and returns results in input order. Measured throughput is about 4 to 5
-//! pages per second at best, so nothing more elaborate is built.
+//! pages per second at best, so nothing more elaborate is built. Every read
+//! there has a time limit ([`watch`]): a read that hangs inside Vision is
+//! abandoned with its thread, made once more on a fresh recognizer, and
+//! after a second expiry is [`VisionError::TimedOut`].
 //!
 //! [`TextRecognizer::new`] first runs the process's Vision self-check
 //! ([`health`]): Apple compiles its model once per executable name, some
@@ -34,8 +37,10 @@
 //! call from an executable with a new name includes that compile (30 to 120
 //! seconds); later runs of the same executable are fast.
 //!
-//! Vision's confidence is not exposed: it was measured to be always 1.0 at the
-//! accurate level, which is the only level used.
+//! Vision's confidence is not exposed: at the accurate level, the only level
+//! used, the top candidate's confidence is 1.0 on most lines and 0.5 or 0.3
+//! on the rest (about 1.8 % of lines), and it was measured not to predict
+//! misreads.
 //!
 //! macOS only.
 //!
@@ -46,10 +51,11 @@ pub mod doctor;
 mod geometry;
 pub mod health;
 mod objc;
+pub mod watch;
 
 use std::fmt;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::thread;
+use std::sync::Arc;
+use std::time::Duration;
 
 use objc2::AnyThread;
 use objc2::rc::{Retained, autoreleasepool};
@@ -61,6 +67,7 @@ use objc2_vision::{
 
 use geometry::{NormPoint, NormRect, point_to_pixels, rect_to_pixels, word_spans};
 pub use geometry::{Point, Rect};
+pub use watch::{EXIT_VISION_TIMEOUT, ReadKind};
 
 /// Default number of candidate strings kept per line.
 pub const DEFAULT_CANDIDATES: usize = 3;
@@ -152,6 +159,10 @@ pub enum VisionError {
     /// ([`health`]) and the program refuses to read with it; holds the
     /// explanation (probe names and the cache path, never document text).
     ModelDamaged(String),
+    /// Vision did not answer within `limit`, on the first read and on the
+    /// retry with a fresh recognizer ([`watch`]); `read` says which read of
+    /// the page it was.
+    TimedOut { limit: Duration, read: ReadKind },
 }
 
 /// Safe to print anywhere: it never holds recognised text. Which word, in
@@ -165,6 +176,12 @@ impl fmt::Display for VisionError {
             Self::Request(_) => f.write_str("Vision request failed"),
             Self::MissingWordBox { .. } => f.write_str("Vision gave no box for a word"),
             Self::ModelDamaged(why) => f.write_str(why),
+            Self::TimedOut { limit, read } => write!(
+                f,
+                "Vision did not answer within {} s ({}; tried twice)",
+                limit.as_secs_f64().ceil(),
+                read.name()
+            ),
         }
     }
 }
@@ -192,6 +209,22 @@ impl VisionError {
     #[must_use]
     pub fn reveal(&self) -> Revealed<'_> {
         Revealed(self)
+    }
+
+    /// Whether Vision did not answer in time ([`VisionError::TimedOut`]).
+    #[must_use]
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::TimedOut { .. })
+    }
+
+    /// This error, a timeout named as the read `read` (other errors as they
+    /// are).
+    #[must_use]
+    pub fn as_read(self, read: ReadKind) -> Self {
+        match self {
+            Self::TimedOut { limit, .. } => Self::TimedOut { limit, read },
+            other => other,
+        }
     }
 }
 
@@ -329,6 +362,13 @@ fn convert(g: &(NormRect, [NormPoint; 4]), width: f64, height: f64) -> (Rect, [P
 /// when it is free. Results are in the order of `pages`; one page failing does
 /// not affect the others.
 ///
+/// Each read is limited to the process's [`watch::deadline`] for its image: a
+/// read past it abandons its worker (never joined, never used again) and is
+/// made once more on a fresh one; a second expiry is
+/// [`VisionError::TimedOut`] ([`ReadKind::Page`]; callers name other reads
+/// with [`VisionError::as_read`]). The self-check ([`health`]) runs before
+/// the first read, outside the limit (it has its own).
+///
 /// # Panics
 ///
 /// Only if a worker thread panics, which is a bug.
@@ -344,43 +384,20 @@ where
     if pages.is_empty() {
         return Vec::new();
     }
-    let worker_count = workers.clamp(1, pages.len());
-    let next = AtomicUsize::new(0);
-    let mut results: Vec<Option<Result<Page, VisionError>>> = pages.iter().map(|_| None).collect();
-    thread::scope(|scope| {
-        let handles: Vec<_> = (0..worker_count)
-            .map(|_| {
-                scope.spawn(|| {
-                    autoreleasepool(|_| {
-                        let mut recognizer = TextRecognizer::new(options);
-                        let mut done = Vec::new();
-                        loop {
-                            let index = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(page) = pages.get(index) else { break };
-                            let result = match &mut recognizer {
-                                Ok(r) => r.recognize(page.as_ref()),
-                                Err(e) => Err(e.clone()),
-                            };
-                            done.push((index, result));
-                        }
-                        done
-                    })
-                })
-            })
-            .collect();
-        for handle in handles {
-            match handle.join() {
-                Ok(done) => {
-                    for (index, result) in done {
-                        results[index] = Some(result);
-                    }
-                }
-                Err(panic) => std::panic::resume_unwind(panic),
-            }
-        }
+    if let Err(e) = health::gate() {
+        return pages.iter().map(|_| Err(e.clone())).collect();
+    }
+    let options = options.clone();
+    let make: Arc<watch::MakeReader> = Arc::new(move || {
+        TextRecognizer::new(&options).map(|r| Box::new(r) as Box<dyn watch::PageRead>)
     });
-    results
-        .into_iter()
-        .map(|r| r.expect("every page index is claimed by exactly one worker"))
-        .collect()
+    let deadline = watch::deadline();
+    watch::read_watched(
+        pages,
+        workers,
+        &|image| deadline.for_image(image),
+        &make,
+        &watch::count_abandoned,
+    )
+    .pages
 }

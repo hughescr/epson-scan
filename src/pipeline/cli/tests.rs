@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use super::{dump_readings, parse_args, run};
+use super::{dump_readings, parse_args, run, run_with};
 use crate::pipeline::{DEFAULT_WORKERS, PageSummary, PreparedPage, ReadOutcome};
 use crate::reader::{ReadError, Scope};
 use crate::tiebreak::Context;
@@ -145,6 +145,7 @@ fn dumped_block_readings_carry_their_block_index() {
         lines: Vec::new(),
         summary: PageSummary::default(),
         text: None,
+        missed: None,
         readings: vec![
             outcome(
                 "lmstudio:paddleocr-vl-1.8",
@@ -197,6 +198,7 @@ fn a16_dump_files_are_owner_only_in_an_owner_only_directory_and_never_collide() 
         lines: Vec::new(),
         summary: PageSummary::default(),
         text: None,
+        missed: None,
         readings: vec![
             outcome("lmstudio:a/b", "first"),
             outcome("lmstudio:a_b", "second"),
@@ -306,6 +308,17 @@ fn orientation_is_auto_by_default_and_takes_off_or_a_quarter_turn() {
         let message = error(&["--out", "o.pdf", "--orientation", bad, "a.jpg"]);
         assert!(message.contains("--orientation"), "{message}");
     }
+}
+
+#[test]
+fn recover_missed_is_off_unless_asked_for() {
+    assert!(
+        !parse_args(&args(&["--out", "o.pdf", "a.jpg"]))
+            .unwrap()
+            .recover_missed
+    );
+    let on = parse_args(&args(&["--out", "o.pdf", "--recover-missed", "a.jpg"])).unwrap();
+    assert!(on.recover_missed);
 }
 
 #[test]
@@ -480,18 +493,30 @@ fn run_reports_an_unreadable_page_with_status_1_before_doing_anything() {
     let _ = std::fs::remove_file(&out);
     let missing = dir.join("scand-cli-test-no-such-page.jpg");
     let mut err = Vec::new();
-    let status = run(
+    // Without the Vision self-check (which needs a working Vision), and with
+    // a recognizer that counts its calls: none is made.
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let recognize = |images: &[Vec<u8>]| {
+        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        images
+            .iter()
+            .map(|_| Err(crate::vision::VisionError::Request("never".into())))
+            .collect()
+    };
+    let status = run_with(
         &[
             OsString::from("--out"),
             out.clone().into_os_string(),
             missing.clone().into_os_string(),
         ],
         &mut err,
+        &recognize,
     );
     assert_eq!(status, 1);
     let text = String::from_utf8(err).unwrap();
     assert!(text.contains("scand-cli-test-no-such-page.jpg"), "{text}");
     assert!(!out.exists(), "no output file for a failed run");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
 #[test]

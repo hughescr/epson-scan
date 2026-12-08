@@ -117,6 +117,8 @@ pub(crate) enum Sees {
     Lines(Vec<String>),
     /// Vision fails on it.
     Fails,
+    /// Vision did not answer within its limit, twice.
+    TimesOut,
 }
 
 /// An image's bytes, its pixel size, and what the recogniser does with it.
@@ -207,6 +209,10 @@ impl FakeVision {
                     Some((_, _, _, Sees::Fails)) => {
                         Err(VisionError::Request("scripted failure".to_owned()))
                     }
+                    Some((_, _, _, Sees::TimesOut)) => Err(VisionError::TimedOut {
+                        limit: std::time::Duration::from_secs(162),
+                        read: vision::ReadKind::Page,
+                    }),
                     None => Ok(vision_page(1275, 2100, &[])),
                 }
             })

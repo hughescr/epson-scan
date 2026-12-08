@@ -81,6 +81,7 @@ impl Env {
             tiebreak_context: Context::Document,
             tiebreak_omissions: false,
             orientation: crate::orient::Setting::Auto,
+            recover_missed: false,
             name_model: None,
             limits: roomy(),
         };

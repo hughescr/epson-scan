@@ -38,6 +38,9 @@ pub const EXIT_SCAN_FAILED: u8 = 6;
 /// Vision's compiled model failed its self-check and the repairs: nothing
 /// was scanned (see [`crate::vision::health`]).
 pub const EXIT_MODEL_DAMAGED: u8 = crate::vision::health::EXIT_MODEL_DAMAGED;
+/// A Vision read did not answer within its limit, twice: nothing was
+/// published and the spool is kept (see [`crate::vision::watch`]).
+pub const EXIT_VISION_TIMEOUT: u8 = crate::vision::EXIT_VISION_TIMEOUT;
 
 /// Whether the connection to the scanner was alive when the job ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,6 +224,11 @@ pub enum NoDocument {
     /// Processing or publishing failed; the text is an error kind and a path,
     /// never document text.
     Failed(String),
+    /// Processing failed because a Vision read did not answer within its
+    /// limit, twice ([`crate::vision::watch`]); the text names the page (or
+    /// side) and the read. Handled as [`NoDocument::Failed`], except that the
+    /// processing attempt stays counted: the program ends after it.
+    VisionTimeout(String),
     /// A stop request arrived at a phase boundary: processing was left for
     /// the next start, and the spool is kept.
     Deferred,
@@ -327,6 +335,7 @@ impl JobResult {
     #[must_use]
     pub fn exit_code(&self) -> u8 {
         match (&self.scan, &self.document) {
+            (_, Document::NotPublished(NoDocument::VisionTimeout(_))) => EXIT_VISION_TIMEOUT,
             (ScanEnd::EmptyFeeder, _) => EXIT_EMPTY_FEEDER,
             (ScanEnd::Failed(Failure::Unreachable(_) | Failure::Busy), _) => EXIT_UNREACHABLE,
             (ScanEnd::Failed(_), Document::Published { .. }) => EXIT_PARTIAL,

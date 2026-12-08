@@ -766,6 +766,14 @@ pub fn restart(removals: u32) -> io::Error {
     error
 }
 
+/// [`restart`] keeping the count of removals made so far (a restart for
+/// another reason than a repair: a Vision read whose thread is stuck, see
+/// [`super::watch`]).
+#[must_use]
+pub fn restart_keeping_repairs() -> io::Error {
+    restart(env_count(ATTEMPT_VAR))
+}
+
 fn exec_again(removals: u32) -> io::Error {
     if stop_flag().get().is_some_and(|s| s.load(Ordering::SeqCst)) {
         return io::Error::other("the program is stopping");
@@ -779,6 +787,10 @@ fn exec_again(removals: u32) -> io::Error {
     let _ = crate::reader::engine::stop_servers();
     let _ = io::stdout().flush();
     let _ = io::stderr().flush();
+    // A stop asked for while the servers stopped is not lost in the exec.
+    if stop_flag().get().is_some_and(|s| s.load(Ordering::SeqCst)) {
+        return io::Error::other("the program is stopping");
+    }
     let mut args = std::env::args_os();
     let mut command = Command::new(exe);
     if let Some(arg0) = args.next() {

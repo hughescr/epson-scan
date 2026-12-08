@@ -72,6 +72,10 @@ ring = "0.17"
 # stores to an atomic and is async-signal-safe). rustix has no handler API
 # and the crate allows `unsafe` nowhere outside its wrapper files.
 signal-hook = { version = "0.4", default-features = false }
+# NFC, so that the two second-pass readings of a missed word compare equal
+# whatever composition Vision used (src/missed.rs); already in the tree
+# through the URL stack.
+unicode-normalization = "0.1.26"
 
 [dev-dependencies]
 # A self-signed certificate for the in-process TLS server of the eSCL client

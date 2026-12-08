@@ -10,13 +10,15 @@
 //!            [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]
 //!            [--tiebreak-omissions]
 //!            [--orientation auto|off|0|90|180|270] [--allow-damaged-vision]
+//!            [--recover-missed] [--vision-timeout SECS]
 //!            [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]
 //!            [--paddle-min-pixels N] [--paddle-strip-lines N]
 //!            [--ovis-glyph-px N] [--ovis-compact]
 //!            [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS]
 //! ```
 //!
-//! The reader, engine, tiebreak, orientation and privacy options are those of `scand process`
+//! The reader, engine, tiebreak, orientation, missed-words, Vision time limit
+//! and privacy options are those of `scand process`
 //! (see [`crate::pipeline::cli`]). `--name-model` (off by default) asks a
 //! model for the document's title; see [`crate::namegen`] for what it sends.
 //! The order of events, and why:
@@ -68,7 +70,7 @@ use crate::pipeline::DEFAULT_WORKERS;
 use crate::pipeline::cli::{
     Recognize, damaged_vision_summary, next_value, parse_ovis_glyph_px, parse_ovis_max_pixels,
     parse_paddle_max_dpi, parse_paddle_min_pixels, parse_paddle_strip_lines, parse_tiebreaks,
-    parse_timeout, parse_workers, vision_recognize, vision_startup,
+    parse_timeout, parse_vision_timeout, parse_workers, vision_recognize, vision_startup,
 };
 use crate::publish::{Staging, create_private_file};
 use crate::reader::engine::{
@@ -111,6 +113,7 @@ const USAGE: &str = "usage: scand scan <host> [--port 1865] [--dpi 300] [--out-d
 [--reader SPEC]... [--workers N] [--reader-timeout SECS] [--allow-remote-readers]\n  \
 [--show-text] [--strict] [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]\n  \
 [--tiebreak-omissions] [--orientation auto|off|0|90|180|270] [--allow-damaged-vision]\n  \
+[--recover-missed] [--vision-timeout SECS]\n  \
 [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]\n  \
 [--paddle-min-pixels N] [--paddle-strip-lines N] [--ovis-glyph-px N] [--ovis-compact]\n  \
 [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS]";
@@ -148,6 +151,11 @@ pub struct Args {
     pub tiebreak_omissions: bool,
     /// What to do about each page's orientation (`--orientation`).
     pub orientation: orient::Setting,
+    /// Add the words Vision missed (`--recover-missed`).
+    pub recover_missed: bool,
+    /// The configurable part of each Vision read's limit, in seconds
+    /// (`--vision-timeout`).
+    pub vision_timeout: u64,
     /// The model that writes the title: `--name-model`, unless
     /// `--name-context none`.
     pub name_model: Option<NameModel>,
@@ -193,6 +201,8 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
     let mut strict = false;
     let mut tiebreak_omissions = false;
     let mut allow_damaged_vision = false;
+    let mut recover_missed = false;
+    let mut vision_timeout = None;
 
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
@@ -257,6 +267,13 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
                 once(&mut reader_timeout, text, parse_timeout(&value(text)?)?)?;
             }
             "--workers" => once(&mut workers, text, parse_workers(&value(text)?)?)?,
+            "--vision-timeout" => {
+                once(
+                    &mut vision_timeout,
+                    text,
+                    parse_vision_timeout(&value(text)?)?,
+                )?;
+            }
             "--engine-dir" => once(&mut engine_dir, text, PathBuf::from(value(text)?))?,
             "--paddle-max-dpi" => {
                 once(
@@ -299,6 +316,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
             "--strict" => strict = true,
             "--tiebreak-omissions" => tiebreak_omissions = true,
             "--allow-damaged-vision" => allow_damaged_vision = true,
+            "--recover-missed" => recover_missed = true,
             other => return Err(format!("unknown option {other}")),
         }
     }
@@ -360,6 +378,8 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
         tiebreak_context: tiebreak_context.unwrap_or_default(),
         tiebreak_omissions,
         orientation: orientation.unwrap_or_default(),
+        recover_missed,
+        vision_timeout: vision_timeout.unwrap_or(crate::vision::watch::DEFAULT_TIMEOUT_SECONDS),
         name_model,
         name_context,
         name_timeout,
@@ -469,10 +489,11 @@ pub struct Hooks<'a, C> {
 pub fn run(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     // The Vision self-check comes before the scanner is contacted (a usage
     // error is reported by `run_with` as usual).
-    if let Ok(parsed) = parse_args(args)
-        && let Err(code) = vision_startup("scan", parsed.allow_damaged_vision, err)
-    {
-        return code;
+    if let Ok(parsed) = parse_args(args) {
+        if let Err(code) = vision_startup("scan", parsed.allow_damaged_vision, err) {
+            return code;
+        }
+        crate::vision::watch::set_timeout_seconds(parsed.vision_timeout);
     }
     let mut idle = sleep_idle;
     let code = run_with(
@@ -509,6 +530,7 @@ fn job_settings<'a>(parsed: &'a Args, out_dir: &'a Path) -> Settings<'a> {
         tiebreak_context: parsed.tiebreak_context,
         tiebreak_omissions: parsed.tiebreak_omissions,
         orientation: parsed.orientation,
+        recover_missed: parsed.recover_missed,
         strict: parsed.strict,
         show_text: parsed.show_text,
         name_model: parsed.name_model.as_ref(),

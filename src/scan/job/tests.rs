@@ -141,6 +141,7 @@ fn settings(out_dir: &Path) -> Settings<'_> {
         tiebreak_context: crate::tiebreak::Context::default(),
         tiebreak_omissions: false,
         orientation: crate::orient::Setting::Auto,
+        recover_missed: false,
         strict: false,
         show_text: false,
         name_model: None,
@@ -331,6 +332,49 @@ fn blank_sides_are_confirmed_by_vision_and_dropped_with_their_indices_reported()
 }
 
 #[test]
+fn blank_sides_are_dropped_before_missed_word_recovery_which_never_sees_them() {
+    // The blank check runs first and wins: with `--recover-missed` the same
+    // sides are dropped, Vision is asked about the same images, and only the
+    // kept sides get a missed-words report.
+    let d = dirs();
+    let sides: &[&[u8]] = &[TEXT_A, BLANK, TEXT_B, BLANK_GREY];
+    let off_vision = FakeVision::standard();
+    let off = run(
+        spool_with(&d.scratch, sides, false),
+        complete(),
+        &settings(&d.out),
+        &off_vision,
+    );
+    let on_dirs = dirs();
+    let on_vision = FakeVision::standard();
+    let mut s = settings(&on_dirs.out);
+    s.recover_missed = true;
+    let on = run(
+        spool_with(&on_dirs.scratch, sides, false),
+        complete(),
+        &s,
+        &on_vision,
+    );
+    assert_eq!(off.result.blank_dropped, [2, 4]);
+    assert_eq!(on.result.blank_dropped, off.result.blank_dropped);
+    assert_eq!(on_vision.images_asked(), off_vision.images_asked());
+    let Document::Published { pages, .. } = on.result.document else {
+        panic!("{:?}", on.result.document)
+    };
+    assert_eq!(pages, 2);
+    let reported: Vec<&str> = on
+        .stderr
+        .lines()
+        .filter(|l| l.trim_start().starts_with("missed words"))
+        .collect();
+    assert_eq!(reported.len(), 2, "{}", on.stderr);
+    assert!(!off.stderr.contains("missed words"), "{}", off.stderr);
+    for blank in ["side 2:", "side 4:"] {
+        assert!(!on.stderr.contains(blank), "{}", on.stderr);
+    }
+}
+
+#[test]
 fn a_single_dropped_side_reads_in_the_singular() {
     let d = dirs();
     let vision = FakeVision::standard();
@@ -430,6 +474,64 @@ fn a_vision_failure_on_a_candidate_keeps_it_and_says_so_without_failing_the_job_
         Document::NotPublished(NoDocument::Failed(_))
     ));
     assert!(matches!(ran.result.spool, SpoolFate::Kept(_)));
+    assert!(d.out_names().is_empty());
+}
+
+#[test]
+fn a_page_read_that_timed_out_fails_the_job_with_its_own_status_and_keeps_the_attempt() {
+    let d = dirs();
+    let vision = FakeVision::new();
+    vision.sees(
+        TEXT_A,
+        900,
+        360,
+        Sees::Lines(vec!["hello there".to_owned()]),
+    );
+    vision.sees(TEXT_B, 1275, 2100, Sees::TimesOut);
+    let spool = spool_with(&d.scratch, &[TEXT_A, TEXT_B], false);
+    let ran = run(spool, complete(), &settings(&d.out), &vision);
+    let Document::NotPublished(NoDocument::VisionTimeout(why)) = &ran.result.document else {
+        panic!("{:?}\n{}", ran.result.document, ran.stderr);
+    };
+    assert_eq!(
+        why,
+        "page 2: Vision did not answer within 162 s (first read of the page; tried twice)"
+    );
+    assert_eq!(
+        ran.result.exit_code(),
+        crate::scan::outcome::EXIT_VISION_TIMEOUT
+    );
+    assert!(!ran.result.is_finished(), "a failed job");
+    assert!(d.out_names().is_empty(), "nothing published");
+    let SpoolFate::Kept(dir) = &ran.result.spool else {
+        panic!("the spool is kept");
+    };
+    // The job stays open for start-up recovery, and its attempt stays
+    // counted: the program ends after a stuck read, as if it had died.
+    let manifest = manifest_in(dir);
+    assert_eq!(manifest.state, crate::spool::JobState::Open);
+    assert_eq!(manifest.attempts, 1);
+    assert!(
+        ran.stderr
+            .contains("could not publish: page 2: Vision did not answer")
+    );
+}
+
+#[test]
+fn a_blank_check_that_timed_out_fails_the_job_naming_the_side_and_the_read() {
+    let d = dirs();
+    let vision = FakeVision::new();
+    vision.sees(BLANK, 1275, 2100, Sees::TimesOut);
+    let spool = spool_with(&d.scratch, &[TEXT_A, BLANK], false);
+    let ran = run(spool, complete(), &settings(&d.out), &vision);
+    let Document::NotPublished(NoDocument::VisionTimeout(why)) = &ran.result.document else {
+        panic!("{:?}\n{}", ran.result.document, ran.stderr);
+    };
+    assert_eq!(
+        why,
+        "side 2: Vision did not answer within 162 s (blank-side check; tried twice)"
+    );
+    assert_eq!(vision.calls(), 1, "the pages were not read after it");
     assert!(d.out_names().is_empty());
 }
 

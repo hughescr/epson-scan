@@ -50,6 +50,7 @@ scand process --out FILE.pdf [--reader SPEC]... [--workers N] [--dpi N] \
     [--expected FILE.json] [--dump-readings DIR] [--reader-timeout SECS] \
     [--allow-remote-readers] [--show-text] [--strict] \
     [--orientation auto|off|0|90|180|270] [--allow-damaged-vision] \
+    [--recover-missed] [--vision-timeout SECS] \
     [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none] \
     [--tiebreak-omissions] PAGE.jpg...
 ```
@@ -331,6 +332,77 @@ so that page text can neither close the data section nor forge a gap, and an
 answer may only pick one of the dispute's own candidates. This reduces the risk
 that a page steers the model; it does not remove it.
 
+### Words Vision missed (`--recover-missed`)
+
+Off by default (config key `recover_missed`). Vision sometimes leaves printed
+words out entirely, and the readers only correct words that Vision found, so
+those words are missing from the PDF. With `--recover-missed`, each page's
+ink that no Vision word covers is cut into regions, and each region is read by
+Vision twice more: as cut, and enlarged two times. The two reads come from the
+same model at two scales, so their agreement shows that the reading does not
+depend on scale; it is not independent evidence. Every rule fails closed: when
+a check cannot tell, the word is not added. A word is added only if:
+
+- both reads give exactly the same text (after Unicode NFC normalization) at
+  overlapping places, matched one to one, inside the crop and clear of its
+  cut edges, and it overlaps no word that Vision found;
+- both reads' lines are level, and it is not near a rotated line of the page;
+- it does not repeat a word that Vision found: it shares at most 10 % of
+  either word's box, and it is not the same text on the same row within one
+  line height;
+- it has a letter, digit or sign such as `$` or `&`, is not a fill run of
+  dots or dashes, and holds no mask characters (`*`, `#`, `•`, `●`, `▪`, `×`,
+  `✱`, `XX` and kin; real codes that contain `XXX` are lost too);
+- it is not in a non-Latin script on a page whose words are all Latin;
+- it is not a piece of a neighbouring word on its row, and does not touch one;
+- its ink looks like text of its length (not a smear or bleed);
+- it is not much fainter than the page's text (show-through), and the page
+  does not have many such faint candidates;
+- a *risky* word (one with a digit, or of at most 2 characters; on a page
+  where Vision read nothing, every word) is confirmed by the `engine:paddle`
+  reading of its line: the same whole token, not next to a mask, with one
+  Paddle token for each word it confirms, in the same order. Without an
+  `engine:paddle` reader, risky words are not added;
+- the page has not reached its limit: at most half as many added words as
+  Vision's words, at least 24 (400 on a page where Vision read nothing).
+
+The stage runs after every reader call of the run has returned, so it cannot
+slow or change a correction. With `scand scan`, sides dropped as blank never
+reach it. Its memory is held to the run's 256 MiB crop budget, and its
+detection to fixed limits; a page or region over a limit is skipped and
+counted as `over budget`. Added words join the text layer after correction and
+tiebreaking. They never vote and are never corrected, so every correction is
+the same as without the flag. A word joins a line only where that line's
+baseline and neighbours at the word's own position fit it; otherwise it gets a
+line of its own. The words that Vision found keep their order and spacing. The
+PDF marks each added word, with the space before it, with its own
+marked-content tag, `/ScandAdded`; search and text extraction see it as any
+other word. The page summary gets a `missed words:` line of counts and the
+gate that dropped each candidate, with the added words only under
+`--show-text`. `--expected` marks each added word (`"added": true`); it holds
+the text of a dropped candidate only under `--show-text`. An added word that
+the PDF writer cannot place is reported; `--strict` does not count it.
+
+Measured on the 362-page synthetic set with both engine readers: 687 words
+added, 682 right (99.3 %), 126 of the 127 with a digit right (99.2 %), and
+19 % of the words that Vision missed recovered. A word counts as right only
+if it fills a word missing from the printed line under it, exactly as
+printed. Without the one page where Vision read nothing (311 of the added
+words), 371 of 376 were right (98.7 %) and 108 of 109 with a digit (99.1 %).
+The bag error (words missing or extra, in any order) fell from 5.12 % to
+4.27 % of the truth's words, and digit-string failures from 66.6 to 59.4 per
+1000. The stage made about 4 extra Vision crops and 0.4 witness bands per
+page. Limits:
+
+- a single word missing inside a line that Vision read is mostly not found,
+  because its ink sits inside the grown boxes of the line's other words;
+- dot-matrix print is rarely recovered (under 1 % of its missed words);
+- regions near rotated text (stamps, margin notes) are skipped;
+- a misreading that Vision and Paddle share (`I2` read as `12`) is added;
+- an added word is placed by position, so the word order around it can
+  differ from the printed order.
+Details are in DESIGN.md (Words Vision missed).
+
 ### Privacy
 
 The scans are private mail, so the program's own messages hold none of their
@@ -380,8 +452,41 @@ one that stays damaged stops the run with exit status 7 and nothing written,
 unless `--allow-damaged-vision`, which reads with it anyway and ends with a
 `WARNING:` line in the summary.
 
+### When Vision does not answer
+
+Every Vision read has a time limit: `--vision-timeout SECS` (config
+`vision_timeout_seconds`, 10 to 3600, default 120) plus 5 s per megapixel of
+the image read. A US-letter page scanned at 300 dpi (8.4 megapixels) gets
+about 162 s; a normal read takes a few seconds. A read that passes its limit
+is abandoned and tried once more on a fresh recogniser; its thread stays stuck
+inside Vision until the process ends, because nothing can stop it. The end of
+the run then says how many reads were abandoned, for example:
+
+```text
+scand process: warning: 1 Vision read did not answer within 120 s plus 5 s per megapixel and was abandoned (each was tried once more on a fresh recognizer)
+```
+
+If the second try also passes its limit, the page fails and nothing is
+written:
+
+```text
+scand process: page 3: Vision did not answer within 162 s (first read of the page; tried twice)
+scand process: nothing was written; the stuck Vision read ends with this process
+```
+
+The message names the page and which read hung (the first read of the page,
+the upside-down probe of the page, the re-read of the turned page, the
+blank-side check of `scand scan`). Exit status 8. Run the command again: the
+new process starts with no stuck thread.
+
+With `--recover-missed`, a crop re-read of that stage that does not answer
+twice skips the stage for that page only: the summary says `missed words:
+skipped: Vision timeout (...)`, and the page goes into the PDF without added
+words.
+
 Exit status: 0 on success, 1 on a failed run, 2 on a usage error, 7 when
-Vision's compiled model is damaged or could not be checked.
+Vision's compiled model is damaged or could not be checked, 8 when a Vision
+read did not answer within its limit twice (nothing written).
 
 Readers (`SPEC`):
 
@@ -676,6 +781,7 @@ scand scan HOST [--port 1865] [--dpi 300] [--out-dir DIR] [--spool-dir DIR] \
     [--reader SPEC]... [--workers N] [--reader-timeout SECS] [--allow-remote-readers] \
     [--show-text] [--strict] [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none] \
     [--tiebreak-omissions] [--orientation auto|off|0|90|180|270] [--allow-damaged-vision] \
+    [--recover-missed] [--vision-timeout SECS] \
     [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS]
 ```
 
@@ -758,7 +864,9 @@ locked by another client, nothing scanned; 5 the scan ended early and an
 incomplete PDF was published; 6 the scan ended early and nothing was published;
 7 Vision's compiled model is damaged or could not be checked (the self-check runs before the scanner is
 contacted, so nothing was scanned; `--allow-damaged-vision` as in `scand
-process`). The library type `scand::scan::JobResult` tells a caller (the trigger) whether
+process`); 8 a Vision read did not answer within its limit twice (see "When
+Vision does not answer" above; nothing was published, the spool is kept, and
+a daemon finishes it at its next start). The library type `scand::scan::JobResult` tells a caller (the trigger) whether
 the job finished or failed, whether the scanner is still reachable, and the
 feeder state if known.
 
@@ -884,7 +992,7 @@ scand daemon [--config FILE] [--print-config] [--observe-only] [--duration SECS]
     --reader-timeout,
     --allow-remote-readers, --name-model, --name-context, --name-timeout,
     --keep-spool, --on-failure, --blank-check, --blank-threshold, --strict,
-    --allow-damaged-vision]
+    --allow-damaged-vision, --recover-missed, --vision-timeout]
 ```
 
 The daemon is the whole job of "put paper in the scanner and turn it on". It
@@ -966,6 +1074,20 @@ runs until it gets `SIGTERM` or `SIGINT` (Ctrl-C) and does this:
    (up to `--shutdown-wait`, default and maximum 600 seconds); if it has not
    been processed yet, its spool stays on disk and the next start finishes
    it. A second signal ends the process at once.
+7. **Restarts after a Vision read that hung.** Each Vision read has the time
+   limit described in "When Vision does not answer" (`--vision-timeout`,
+   config `vision_timeout_seconds`). A job whose read did not answer twice
+   fails like any other failed job: its pages stay in the spool, the owner
+   is told "not published: page N: Vision did not answer within ... s (...;
+   tried twice)", and paper left in the feeder blocks further scans until
+   the feeder is emptied (see 5). Once that job has been reported, the daemon
+   logs that it is restarting and executes itself again (the same restart as
+   the Vision check in 2), so that the stuck thread and its memory do not
+   live on. If paper is still in the feeder, the restart waits until the
+   feeder has been emptied, and the log says so. The new process finishes
+   the job from the spool at start (see 3); a job that hangs Vision twice is
+   quarantined. If the restart itself fails, the daemon ends with exit status
+   8, and launchd starts it again.
 
 **The certificate.** The scanner's HTTPS certificate is self-signed. The status
 client does not check names, dates or a certificate authority. Instead it
@@ -1041,7 +1163,8 @@ The keys are `readers`, `tiebreaks`, `tiebreak_context`, `tiebreak_omissions`
 `spool_dir`, `dpi`, `settle_seconds`, `notify`, `workers`,
 `reader_timeout_seconds`, `allow_remote_readers`, `name_model`, `name_context`,
 `name_timeout_seconds`, `blank_check`, `blank_threshold`, `on_failure`, `keep_spool`, `strict`,
-`allow_damaged_vision`, `scanner_address`,
+`allow_damaged_vision`, `recover_missed` (default `false`), `vision_timeout_seconds`
+(10 to 3600, default 120: see "When Vision does not answer"), `scanner_address`,
 `escl_port`, `esci2_port`, `scanner_fingerprint`, `scanner_name`, `pin_file`,
 `shutdown_wait_seconds`, `max_side_mib`, `max_job_mib`, `max_sides`,
 `scan_deadline_seconds`, `min_free_mib`, `engine_dir`, `paddle_max_dpi`,

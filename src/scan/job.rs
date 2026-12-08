@@ -72,7 +72,11 @@
 //! Processing is counted in the manifest before it begins
 //! ([`Spool::begin_attempt`]) and uncounted when it ends without a crash, so
 //! a job whose processing crashed the program twice is quarantined by
-//! start-up recovery. Before the PDF becomes visible the manifest records
+//! start-up recovery. A job in which a Vision read did not answer in time
+//! (whether it failed with [`NoDocument::VisionTimeout`] or the retry
+//! answered) counts as such a crash: the program ends after it (the daemon
+//! restarts itself), so its attempt is not uncounted.
+//! Before the PDF becomes visible the manifest records
 //! the name about to be taken and the PDF's SHA-256 and length (the publish
 //! intent); after the rename the output directory is flushed, then the
 //! manifest says `published`, and only then is the spool deleted. Any
@@ -105,7 +109,7 @@ use crate::imageio::DecodedImage;
 use crate::namegen::NameModel;
 use crate::orient;
 use crate::pipeline::PreparedPage;
-use crate::pipeline::cli::{PageSettings, Recognize, prepare_pages, write_document};
+use crate::pipeline::cli::{PageSettings, Recognize, RunError, prepare_pages, write_document};
 use crate::publish::{PublishError, Staging};
 use crate::reader::Reader;
 use crate::spool::{
@@ -158,6 +162,8 @@ pub struct Settings<'a> {
     pub tiebreak_omissions: bool,
     /// What to do about each page's orientation (`--orientation`).
     pub orientation: orient::Setting,
+    /// Add the words Vision missed (`--recover-missed`).
+    pub recover_missed: bool,
     pub strict: bool,
     pub show_text: bool,
     /// The model that writes the document's title (`--name-model`), if any.
@@ -191,6 +197,7 @@ pub fn finish(
         err,
         warnings: Vec::new(),
         attempt_open: false,
+        abandoned_before: crate::vision::watch::abandoned(),
         cleanup_ok: false,
         hidden: None,
     };
@@ -255,6 +262,9 @@ struct Job<'a, 'e> {
     warnings: Vec<String>,
     /// A processing attempt is counted in the manifest and not yet ended.
     attempt_open: bool,
+    /// The process's count of abandoned Vision reads when the job began
+    /// ([`crate::vision::watch::abandoned`]).
+    abandoned_before: usize,
     /// The publication is durable and recorded: the spool may go.
     cleanup_ok: bool,
     /// The base name of a document named by the model (document text): kept
@@ -352,7 +362,13 @@ impl Job<'_, '_> {
             return (NoDocument::Failed(why).into(), Vec::new());
         }
         self.attempt_open = true;
-        let blank = self.drop_blank_sides(recognize);
+        let blank = match self.drop_blank_sides(recognize) {
+            Ok(blank) => blank,
+            Err(why) => {
+                self.say(&format!("could not publish: {why}"));
+                return (NoDocument::VisionTimeout(why).into(), Vec::new());
+            }
+        };
         if let Err(e) = self.spool.mark_blank(&blank) {
             self.warn(format!("the manifest could not be updated: {e}"));
         }
@@ -381,9 +397,16 @@ impl Job<'_, '_> {
         }
         let document = match self.publish(&kept, incomplete, recognize, suggester, started, clock) {
             Ok(document) => document,
-            Err(why) => {
-                self.say(&format!("could not publish: {why}"));
-                NoDocument::Failed(why).into()
+            Err(RunError {
+                message,
+                vision_timeout,
+            }) => {
+                self.say(&format!("could not publish: {message}"));
+                if vision_timeout {
+                    NoDocument::VisionTimeout(message).into()
+                } else {
+                    NoDocument::Failed(message).into()
+                }
             }
         };
         (document, blank)
@@ -392,9 +415,13 @@ impl Job<'_, '_> {
     /// The indices of the sides to drop: those the pixel rule calls blank and,
     /// with `--blank-check ocr`, that Vision finds no text on. A side that
     /// cannot be judged is kept.
-    fn drop_blank_sides(&mut self, recognize: Recognize<'_>) -> Vec<usize> {
+    ///
+    /// # Errors
+    /// The message of a side whose Vision read did not answer in time (its
+    /// reader may still be stuck: the job fails, see `vision::watch`).
+    fn drop_blank_sides(&mut self, recognize: Recognize<'_>) -> Result<Vec<usize>, String> {
         if self.settings.blank_threshold <= 0.0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let params = blank::Params {
             max_dark_fraction: self.settings.blank_threshold,
@@ -418,7 +445,7 @@ impl Job<'_, '_> {
             }
         }
         if self.settings.blank_check == BlankCheck::Pixels {
-            return candidates.into_iter().map(|side| side.index).collect();
+            return Ok(candidates.into_iter().map(|side| side.index).collect());
         }
         let mut dropped = Vec::new();
         for batch in candidates.chunks(CONFIRM_BATCH) {
@@ -441,13 +468,19 @@ impl Job<'_, '_> {
                 match page {
                     Ok(page) if page.lines.is_empty() => dropped.push(index),
                     Ok(_) => {}
+                    Err(e) if e.is_timeout() => {
+                        return Err(format!(
+                            "side {index}: {}",
+                            e.as_read(crate::vision::ReadKind::BlankCheck)
+                        ));
+                    }
                     Err(_) => self.warn(format!(
                         "side {index}: Vision could not confirm the blank side; the side is kept"
                     )),
                 }
             }
         }
-        dropped
+        Ok(dropped)
     }
 
     /// Publish the staged PDF under `dest` or the next free name, recording
@@ -561,7 +594,7 @@ impl Job<'_, '_> {
         suggester: &dyn NameSuggester,
         started: DateTime<FixedOffset>,
         clock: Instant,
-    ) -> Result<Document, String> {
+    ) -> Result<Document, RunError> {
         let mut images = kept
             .iter()
             .map(|side| {
@@ -585,6 +618,7 @@ impl Job<'_, '_> {
                 show_text: settings.show_text,
                 stop: settings.stop,
                 orientation: settings.orientation,
+                recover_missed: settings.recover_missed,
             },
             self.err,
         )?;
@@ -678,7 +712,16 @@ impl Job<'_, '_> {
         let dir = self.spool.dir().to_path_buf();
         let nothing_to_lose = sides_scanned == 0;
         let keep = self.settings.keep_spool;
-        if self.attempt_open {
+        // A Vision read that did not answer in time ends the program (a stuck
+        // thread cannot be ended otherwise; the daemon restarts itself), even
+        // when its retry answered: the attempt stays counted, as for any
+        // processing the program died in, so a job that does it twice is
+        // quarantined by start-up recovery.
+        let vision_hung = matches!(
+            document,
+            Document::NotPublished(NoDocument::VisionTimeout(_))
+        ) || crate::vision::watch::abandoned() > self.abandoned_before;
+        if self.attempt_open && !vision_hung {
             self.spool.end_attempt();
         }
         let remove = match document {
@@ -720,9 +763,9 @@ impl Job<'_, '_> {
                 Some(JobState::Held)
             }
             Document::NotPublished(NoDocument::AllBlank) => Some(JobState::AllBlank),
-            Document::NotPublished(NoDocument::Failed(_) | NoDocument::Deferred) => {
-                Some(JobState::Open)
-            }
+            Document::NotPublished(
+                NoDocument::Failed(_) | NoDocument::VisionTimeout(_) | NoDocument::Deferred,
+            ) => Some(JobState::Open),
         };
         if let Some(state) = state
             && let Err(e) = self.spool.set_state(state)
@@ -743,10 +786,12 @@ fn judge(bytes: &[u8], params: &blank::Params) -> Result<bool, String> {
     Ok(blank::assess(&thumb, params).is_blank())
 }
 
-/// The text of the first page, line by line.
+/// The text of the first page, line by line: Vision's words as corrected,
+/// without the words the missed-words stage added (a name rests on the
+/// first pass only).
 fn first_page_text(pages: &[PreparedPage]) -> String {
     pages.first().map_or_else(String::new, |page| {
-        page.lines
+        page.base_lines()
             .iter()
             .map(|line| {
                 line.words

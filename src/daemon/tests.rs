@@ -695,6 +695,62 @@ fn a_job_that_ended_by_itself_while_running_is_collected_before_a_stop() {
     assert_eq!(run.outcome.state, Waiting);
 }
 
+// ---- the restart after a Vision read was abandoned ------------------------------------------------------------
+
+#[test]
+fn a_restart_waits_for_the_job_and_its_report_then_ends_the_loop() {
+    let run = Scenario::until(60)
+        .restart_after_a_job()
+        .discover(0, appeared())
+        .status(0, LOADED)
+        .status(8, EMPTY)
+        .job(10, jammed_after_two_sides())
+        .run();
+    assert_eq!(run.outcome.shutdown, Shutdown::Restart);
+    assert_eq!(run.outcome.state, Waiting);
+    // The job ran to its end and was reported before the loop ended.
+    assert_eq!(run.start_times(), [s(5)]);
+    assert!(!run.notices.is_empty(), "the failure was notified");
+    assert!(run.end_time < s(20), "ended at {:?}", run.end_time);
+    assert_eq!(run.lines_with("stopping the loop to restart"), 1);
+}
+
+#[test]
+fn a_restart_waits_while_a_failed_job_left_paper_in_the_feeder() {
+    let run = Scenario::until(90)
+        .restart_after_a_job()
+        .discover(0, appeared())
+        .status(0, LOADED)
+        .status(30, EMPTY)
+        .job(6, jammed())
+        .run();
+    assert_eq!(run.outcome.shutdown, Shutdown::Restart);
+    // Blocked from the jam (11) until the feeder was emptied (seen at 31).
+    assert!(
+        run.end_time >= s(30) && run.end_time < s(35),
+        "ended at {:?}",
+        run.end_time
+    );
+    assert_eq!(run.outcome.state, Waiting);
+    assert_eq!(run.start_times(), [s(5)], "no second job");
+    assert_eq!(
+        run.lines_with("restarts once the feeder has been emptied"),
+        1
+    );
+}
+
+#[test]
+fn without_a_restart_check_the_loop_never_restarts() {
+    let run = Scenario::until(30)
+        .discover(0, appeared())
+        .status(0, LOADED)
+        .status(8, EMPTY)
+        .job(4, scanned_ok())
+        .run();
+    assert_eq!(run.outcome.shutdown, Shutdown::NoJob);
+    assert_eq!(run.lines_with("restart"), 0);
+}
+
 // ---- privacy ----------------------------------------------------------------------------------------------------
 
 #[test]

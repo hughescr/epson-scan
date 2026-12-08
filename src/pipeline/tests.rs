@@ -16,6 +16,7 @@ use crate::vision::{self, Point, Rect};
 mod batch;
 mod blocks;
 mod masks;
+mod missed;
 mod orient;
 mod strips;
 mod textlayer;
@@ -904,6 +905,7 @@ fn a8_words_the_text_layer_lacks_are_counted_per_page() {
         lines_skipped,
         words_written,
         words_skipped: 0,
+        added_written: 0,
     };
     // The writer saw only the kept line: 2 of 5 words are missing.
     let found = omissions(std::slice::from_ref(&prepared), &[report(3, 0)]);
@@ -912,6 +914,7 @@ fn a8_words_the_text_layer_lacks_are_counted_per_page() {
         [Omission {
             page: 0,
             words: 2,
+            added: 0,
             lines_skipped: 0
         }]
     );
@@ -1211,7 +1214,7 @@ fn expected_json_lists_pages_lines_and_words_for_the_pdf_checker() {
     let prepared = vec![prepare_one(&paragraph(), &[])];
     let images = vec![TINY_JPEG.to_vec()];
     let (_, reports) = write_pdf(Vec::new(), &images, &prepared, 72.0).unwrap();
-    let json = expected_json(&prepared, &reports, 72.0);
+    let json = expected_json(&prepared, &reports, 72.0, false);
     let page = &json["pages"][0];
     assert_eq!(page["dpi"], 72.0);
     assert_eq!(page["lines"].as_array().unwrap().len(), 3);
