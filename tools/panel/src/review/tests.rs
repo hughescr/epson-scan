@@ -186,43 +186,167 @@ fn every_item_is_placed_by_the_best_evidence_it_has() {
     assert!(m.x >= 60.0 - 1e-9 && m.right() <= 130.0 + 1e-9, "{m:?}");
     assert!(locate::overlaps(&m, &Rect { x: 70.0, y: 140.0, width: 50.0, height: 20.0 }));
     assert_eq!(line.anchors.iter().map(|a| a.0).collect::<Vec<_>>(), [3, 5]);
-    // Between located words: a band from the anchor before to the one after,
-    // both outlined, no mark, within the cap.
+    // Between located words: the Vision line between the anchor before and
+    // the one after (one column), outlined dashed; both anchors outlined; no
+    // word mark.
     let region = map.place(6, &all);
-    assert!(region.mark.is_none() && !region.capped);
+    assert!(region.mark.is_none());
+    assert_eq!(region.zone, [Rect { x: 10.0, y: 180.0, width: 50.0, height: 20.0 }]);
     assert_eq!(region.anchors.iter().map(|a| a.0).collect::<Vec<_>>(), [5, 7]);
-    assert!(locate::contains(&region.crop, &Rect { x: 10.0, y: 180.0, width: 50.0, height: 20.0 }));
-    assert!(region.crop.height <= locate::CAP * 1200.0);
+    assert!(locate::contains(&region.crop, &region.zone[0]));
+    let c = caption(&region, |i| locate::display(&toks[i]));
+    assert!(c.starts_with("3 ·") && c.contains("‹Zeta›") && c.contains("‹Omega›") && c.contains("dashed"), "{c}");
     // No anchor at all: the whole page.
     let bare = vec![tok("One", true, None, None), tok("Two", false, None, None)];
     let none = PageMap::new(&bare, Some(&page), None);
     assert_eq!(none.place(0, &all).class, L::Whole);
-    // Without Vision's words: anchors still place the line and the region.
+    // Without Vision's lines: anchors still place a token on their line, but
+    // nothing tells whether two anchors bracket a place.
     let blind = PageMap::new(&toks, None, Some((1000.0, 1200.0)));
     let classes: Vec<L> = (0..toks.len()).map(|k| blind.place(k, &all).class).collect();
-    assert_eq!(classes, [L::Exact, L::Line, L::Exact, L::Exact, L::Line, L::Exact, L::Region, L::Exact]);
+    assert_eq!(classes, [L::Exact, L::Line, L::Exact, L::Exact, L::Line, L::Exact, L::Unplaced, L::Exact]);
+    assert_eq!(blind.place(6, &all).doubt, Some(locate::Doubt::NoLines));
+}
+
+/// Places the second of three made-up tokens, each starting a reference
+/// line: an anchor (`a`, or none), the token, an anchor (`b`, or none), on a
+/// page of Vision `lines`.
+fn place_between(a: Option<[f64; 4]>, b: Option<[f64; 4]>, lines: Vec<vision::Line>, tabular: bool) -> locate::Placed {
+    let page = vision::Page { width: 1000, height: 1200, lines };
+    let mut toks = vec![tok("Before", true, a, None), tok("Lost", true, None, None), tok("After", true, b, None)];
+    if tabular {
+        toks[1]["rebuilt_support"] = json!(true);
+    }
+    let map = locate::PageMap::new(&toks, Some(&page), None);
+    map.place(1, &|_| true)
 }
 
 #[test]
-fn far_apart_anchors_cap_the_crop_next_to_the_better_one() {
-    use locate::{Class as L, PageMap};
-    // Anchors at the top and the bottom of a tall page, many lines between.
-    let mut toks = vec![tok("Top", true, wbox(10.0, 100.0), None)];
-    for i in 0..40 {
-        toks.push(tok(&format!("w{i}"), true, None, None));
-    }
-    toks.push(tok("Bottom", true, wbox(10.0, 3000.0), None));
-    let map = PageMap::new(&toks, None, Some((2000.0, 3300.0)));
-    let near_top = map.place(2, &|_| true);
-    assert_eq!(near_top.class, L::Region);
-    assert!(near_top.capped && near_top.crop.height <= locate::CAP * 3300.0 + 1e-9);
-    // Next to the anchor before it, below it.
-    assert!(locate::contains(&near_top.crop, &Rect { x: 10.0, y: 100.0, width: 50.0, height: 20.0 }));
-    assert!(!locate::contains(&near_top.crop, &Rect { x: 10.0, y: 3000.0, width: 50.0, height: 20.0 }));
-    let near_bottom = map.place(39, &|_| true);
-    assert!(locate::contains(&near_bottom.crop, &Rect { x: 10.0, y: 3000.0, width: 50.0, height: 20.0 }));
-    let c = caption(&near_top, |i| locate::display(&toks[i]));
-    assert!(c.starts_with("3 ·") && c.contains("‹Top›") && c.contains("‹Bottom›") && c.contains("far apart"), "{c}");
+fn between_anchors_only_where_the_page_supports_it() {
+    use locate::{Class as L, Doubt};
+    let unplaced = |p: &locate::Placed, why: Doubt| {
+        assert_eq!((p.class, p.doubt), (L::Unplaced, Some(why)), "{p:?}");
+        assert!(p.mark.is_none() && p.zone.is_empty() && p.anchors.is_empty(), "{p:?}");
+        assert_eq!(drawn(p, 1000.0, 1200.0), []);
+        let c = caption(p, |_| "‹w›".to_owned());
+        assert!(c.starts_with("4 · no reliable location") && c.contains("search it") && !c.contains("located now"), "{c}");
+    };
+    // In one column with a line between: that line, in the zone.
+    let ok = place_between(
+        wbox(10.0, 100.0),
+        wbox(10.0, 180.0),
+        vec![vline(&[("Before", 10.0)], 100.0), vline(&[("Lost", 10.0)], 140.0), vline(&[("After", 10.0)], 180.0)],
+        false,
+    );
+    assert_eq!(ok.class, L::Region);
+    assert!(ok.zone.iter().any(|z| locate::contains(z, &Rect { x: 10.0, y: 140.0, width: 50.0, height: 20.0 })));
+    // On one row: the text puts a line between them that the page does not.
+    unplaced(
+        &place_between(
+            wbox(10.0, 100.0),
+            wbox(400.0, 100.0),
+            vec![vline(&[("Before", 10.0)], 100.0), vline(&[("After", 400.0)], 100.0)],
+            false,
+        ),
+        Doubt::Row,
+    );
+    // The later above the earlier.
+    unplaced(
+        &place_between(
+            wbox(10.0, 300.0),
+            wbox(10.0, 100.0),
+            vec![vline(&[("After", 10.0)], 100.0), vline(&[("Before", 10.0)], 300.0)],
+            false,
+        ),
+        Doubt::Order,
+    );
+    // Below and to the right, no overlap side by side: another column.
+    unplaced(
+        &place_between(
+            wbox(10.0, 100.0),
+            wbox(600.0, 300.0),
+            vec![vline(&[("Before", 10.0)], 100.0), vline(&[("After", 600.0)], 300.0)],
+            false,
+        ),
+        Doubt::Column,
+    );
+    // Below and further left: a row read across into the next, unless the
+    // token is tabular (a table's cells are no prose to read across).
+    let across = || vec![vline(&[("Before", 600.0), ("rest", 660.0)], 100.0), vline(&[("After", 10.0)], 140.0)];
+    let wrap = place_between(wbox(600.0, 100.0), wbox(10.0, 140.0), across(), false);
+    assert_eq!(wrap.class, L::Region);
+    assert_eq!(wrap.zone, [Rect { x: 650.0, y: 100.0, width: 60.0, height: 20.0 }]);
+    unplaced(&place_between(wbox(600.0, 100.0), wbox(10.0, 140.0), across(), true), Doubt::Column);
+    // More rows between them than the text has lines (one), plus one.
+    let many: Vec<vision::Line> = (0..6).map(|i| vline(&[("w", 10.0)], 100.0 + 40.0 * f64::from(i))).collect();
+    unplaced(&place_between(wbox(10.0, 100.0), wbox(10.0, 300.0), many, false), Doubt::Far);
+    // As many rows as the text has lines, but more than a zone may hold.
+    let tall = |n: usize| {
+        let mut toks = vec![tok("Before", true, wbox(10.0, 100.0), None)];
+        toks.extend((0..n).map(|_| tok("Lost", true, None, None)));
+        toks.push(tok("After", true, wbox(10.0, 100.0 + 40.0 * (n + 1) as f64), None));
+        let lines = (0..n + 2).map(|i| vline(&[("w", 10.0)], 100.0 + 40.0 * i as f64)).collect();
+        let page = vision::Page { width: 1000, height: 1200, lines };
+        locate::PageMap::new(&toks, Some(&page), None).place(1, &|_| true)
+    };
+    assert_eq!(tall(locate::MAX_ROWS).class, L::Region);
+    unplaced(&tall(locate::MAX_ROWS + 1), Doubt::Far);
+    // Further apart than the cap (a quarter of the page's height).
+    unplaced(
+        &place_between(
+            wbox(10.0, 100.0),
+            wbox(10.0, 1000.0),
+            vec![vline(&[("Before", 10.0)], 100.0), vline(&[("After", 10.0)], 1000.0)],
+            false,
+        ),
+        Doubt::Far,
+    );
+    // An anchor on one side only.
+    unplaced(
+        &place_between(wbox(10.0, 100.0), None, vec![vline(&[("Before", 10.0)], 100.0), vline(&[("Lost", 10.0)], 140.0)], false),
+        Doubt::OneSide,
+    );
+    unplaced(
+        &place_between(None, wbox(10.0, 140.0), vec![vline(&[("Lost", 10.0)], 100.0), vline(&[("After", 10.0)], 140.0)], false),
+        Doubt::OneSide,
+    );
+}
+
+#[test]
+fn a_place_outside_the_image_is_shown_as_no_location() {
+    use locate::{Class as L, Doubt, PageMap};
+    // The last word of a line at the page's right edge; the token after it
+    // on its line is estimated past the edge.
+    let page = vision::Page { width: 300, height: 400, lines: vec![vline(&[("Edge", 250.0)], 100.0)] };
+    let toks = vec![tok("Edge", true, wbox(250.0, 100.0), Some("Edge")), tok("Beyond", false, None, None)];
+    let map = PageMap::new(&toks, Some(&page), None);
+    assert_eq!(map.place(1, &|_| true).class, L::Line);
+    let s = shown(&map, &fragment::groups(&toks), 1);
+    assert_eq!((s.placed.class, s.placed.doubt), (L::Unplaced, Some(Doubt::Outside)));
+    assert_eq!(s.drawn, []);
+    // A word inside the image: drawn.
+    let s = shown(&map, &fragment::groups(&toks), 0);
+    assert_eq!(s.placed.class, L::Exact);
+    assert_eq!(s.drawn, [Rect { x: 250.0, y: 100.0, width: 50.0, height: 20.0 }]);
+}
+
+#[test]
+fn wrong_place_rulings_are_asked_again_only_where_the_place_changed() {
+    // From this page's location rules on: never (the same rules).
+    assert!(!place_changed(LOCATE_SCHEME, false, true, true));
+    // Scheme 1 from a file: made on the first page (the reference's own
+    // location); the place must differ from that one, whatever the earlier
+    // rules gave.
+    assert!(place_changed(1, false, true, true));
+    assert!(place_changed(1, false, true, false));
+    assert!(!place_changed(1, false, false, true));
+    assert!(!place_changed(1, false, false, false));
+    // Scheme 2, or scheme 1 made in this browser on a later page: the rules
+    // of scheme 2.
+    assert!(place_changed(2, false, false, true));
+    assert!(!place_changed(2, false, true, false));
+    assert!(place_changed(1, true, false, true));
+    assert!(!place_changed(1, true, true, false));
 }
 
 #[test]
@@ -240,9 +364,9 @@ fn the_check_measures_each_method_on_the_anchors() {
         tok("now", false, wbox(190.0, 100.0), Some("now")),
     ];
     let c = locate::check(&PageMap::new(&toks, Some(&page), None));
-    let one = c.rows[&("one", L::Found)];
+    let one = c.rows[&("one", false, L::Found)];
     assert_eq!((one.n, one.crop_has, one.mark_exact), (4, 4, 4));
-    let line_only = c.rows[&("one-nf", L::Line)];
+    let line_only = c.rows[&("one-nf", false, L::Line)];
     assert_eq!((line_only.n, line_only.crop_has), (4, 4));
     assert_eq!(line_only.mark_overlaps, 4);
     assert!(c.table().contains("crop%"));
@@ -402,9 +526,30 @@ fn prior_rule(sig: char, page: &str, cands: &[&str], action: &str) -> Value {
     json!({"page": page, "sig": sig.to_string().repeat(32), "sig_n": 1, "cands": cands, "action": action})
 }
 
+/// Page "p" of [`placed_reference`]: a white image and Vision's lines.
+fn placed_page(dir: &Path) -> (PathBuf, vision::Page) {
+    let png = dir.join("p.png");
+    let blank = scand::imageio::RgbaImage::new(1000, 1200, vec![255; 1000 * 1200 * 4]).unwrap();
+    std::fs::write(&png, blank.into_png_scaled(1000, 1200).unwrap()).unwrap();
+    let page = vision::Page {
+        width: 1000,
+        height: 1200,
+        lines: vec![
+            vline(&[("Anchor", 10.0), ("Online", 70.0)], 100.0),
+            vline(&[("Between", 10.0)], 140.0),
+            vline(&[("Below", 10.0)], 180.0),
+        ],
+    };
+    (png, page)
+}
+
 #[test]
 fn prior_rulings_open_as_done_and_wrong_place_ones_come_first_when_located() {
     let dir = placed_reference("review-prior");
+    let (png, page) = placed_page(&dir);
+    let image_of = move |id: &str| (id == "p").then(|| (png.clone(), 100.0));
+    let geo_of = move |id: &str| (id == "p").then(|| page.clone());
+    let build = |dir: &Path, _: ImageOf<'_>, _: GeoOf<'_>, opts: &ReviewOptions| build(dir, &image_of, &geo_of, opts);
     let opts = ReviewOptions::default();
     let base = build(&dir, &|_| None, &|_| None, &opts).unwrap();
     let frame = base.frame.clone().unwrap();
@@ -415,6 +560,10 @@ fn prior_rulings_open_as_done_and_wrong_place_ones_come_first_when_located() {
     // Without rulings: the audit item first, the dispute items, the item that
     // cannot be located last.
     assert_eq!(ids(&base), ["c", "a", "b", "d", "e"]);
+    // The one item with no location and no answer is set aside by the page;
+    // the page's data holds no ruling for it.
+    assert_eq!(base.set_aside, 1);
+    assert!(data_of(&base.html)["items"].as_array().unwrap().iter().all(|i| i["prior"].is_null()));
     let cands = ["nothing", "t:Online"];
     let mut choose = prior_rule('a', "p", &["nothing", "t:Anchor"], "choose");
     choose["choice"] = json!("t:Anchor");
@@ -434,12 +583,20 @@ fn prior_rulings_open_as_done_and_wrong_place_ones_come_first_when_located() {
     assert_eq!(built.frame, base.frame, "rulings do not change the draw");
     assert_eq!(ids(&built), ["b", "c", "a", "d", "e"]);
     assert_eq!((built.prior_attached, built.prior_stale, built.prior_outside, built.requeued), (3, 1, 1, 1));
+    // Its ruling ("wrong place shown") keeps it out of the set-aside items.
+    assert_eq!(built.set_aside, 0);
     assert_eq!(built.prior_place.get(&locate::Class::Line), Some(&1));
     assert_eq!(built.prior_place.get(&locate::Class::Whole), Some(&1));
     let d = data_of(&built.html);
     let items = d["items"].as_array().unwrap();
     assert_eq!(items[0]["requeue"], true);
     assert_eq!(items[0]["prior"], json!({"action": "wrong_place"}));
+    // Re-queued at another place than the first page's, with its word drawn.
+    assert_eq!((items[0]["locatable"].clone(), items[0]["moved_first"].clone()), (json!(true), json!(true)));
+    assert!(items[0]["mark"].is_array(), "{}", items[0]);
+    // Between lines: a dashed zone drawn, both anchors.
+    assert_eq!(items[1]["rank"], 3);
+    assert!(!items[1]["zone"].as_array().unwrap().is_empty() && items[1]["anchors"].as_array().unwrap().len() == 2);
     assert_eq!(items[2]["prior"], json!({"action": "choose", "choice": "t:Anchor"}));
     assert_eq!((items[4]["requeue"].clone(), items[4]["rank"].clone()), (json!(false), json!(4)));
     // Every prior ruling is on the page: attached to its item or carried for
@@ -454,6 +611,27 @@ fn prior_rulings_open_as_done_and_wrong_place_ones_come_first_when_located() {
     let mut old = prior_file(&frame, &rulings);
     old.generation = "b".repeat(64);
     assert!(build(&dir, &|_| None, &|_| None, &ReviewOptions { prior: Some(old), ..ReviewOptions::default() }).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_outline_check_finds_every_claimed_place_drawn() {
+    use locate::Class as L;
+    let dir = placed_reference("review-outline");
+    let (_, page) = placed_page(&dir);
+    let c = shown_check(&dir, &move |id: &str| (id == "p").then(|| page.clone())).unwrap();
+    assert_eq!((c.pages, c.unsized_pages, c.violations()), (1, 1, 0));
+    let n = |k: L| c.classes.get(&k).copied().unwrap_or_default();
+    assert_eq!((n(L::Exact), n(L::Line), n(L::Region)), ([2, 2, 0], [1, 1, 0], [1, 1, 0]));
+    assert_eq!(c.apart.iter().sum::<usize>(), 1);
+    assert!(c.table().contains("violations in all: 0"));
+    // A page whose image is narrower than its words: the place found lies
+    // outside it, and the page says it has no reliable location.
+    let narrow = vision::Page { width: 5, height: 1200, lines: Vec::new() };
+    let c = shown_check(&dir, &move |id: &str| (id == "p").then(|| narrow.clone())).unwrap();
+    assert_eq!(c.violations(), 0);
+    assert!(c.classes.iter().all(|(k, v)| !k.located() || v[1] == v[0]), "{c:?}");
+    assert_eq!(c.doubts.get("outside the image"), Some(&3), "{c:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -698,6 +876,9 @@ fn estimates_count_unanswered_items_against_the_bucket() {
     let b = &e.buckets[&Bucket::AmountDigits];
     assert_eq!((b.population, b.drawn, b.right, b.skipped, b.untouched), (592, 200, 189, 11, 0));
     assert!(!b.eligible() && !b.acceptable());
+    // Items the review page set aside for lack of a location have no ruling:
+    // untouched, which the table says.
+    assert!(e.table().contains("sets aside") && e.table().contains("no reliable location"));
     assert!(b.rate_lower() < 0.95, "{}", b.rate_lower());
     assert!(accept(&dir, &f, "amount_digits").unwrap_err().contains("answered"));
     assert!(e.table().contains("not elig."));

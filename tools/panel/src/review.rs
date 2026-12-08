@@ -133,7 +133,7 @@ use scand::vision::Rect;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use self::locate::{Class as LocClass, PageMap, Placed};
+use self::locate::{Class as LocClass, Doubt, PageMap, Placed};
 use crate::consensus::{Class, Kind, Token, text_of};
 use crate::digits;
 use crate::manifest::Page;
@@ -146,20 +146,32 @@ const TEMPLATE: &str = include_str!("review.html");
 /// The rulings file format.
 pub const FORMAT: &str = "panel-rulings/3";
 
-/// The question scheme of this page build: presence items ask whether the
-/// text is on the page at about this place, fragment items ask about the
-/// whole value, table items ask only for the value at its place. A ruling
-/// records the scheme it was made on (`scheme`; absent: 1, the pages before).
-pub const SCHEME: u32 = 2;
+/// The page scheme of this page build: the questions it asks and the rules
+/// that locate its items. A ruling records the scheme it was made on
+/// (`scheme`; absent: 1, the pages before scheme 2). Scheme 2 asked its own
+/// questions of presence, fragment and table items ([`REASK_SCHEME`]);
+/// scheme 3 locates items by the rules of [`locate`] ([`LOCATE_SCHEME`]).
+pub const SCHEME: u32 = 3;
 
-/// The dispute buckets whose fragment items made before [`SCHEME`] are asked
-/// again on the whole value.
+/// Rulings made before this scheme on an item [`reopens`] names are asked
+/// again: presence items ask whether the text is on the page at about this
+/// place, fragment items ask about the whole value, table items ask only for
+/// the value at its place.
+pub const REASK_SCHEME: u32 = 2;
+
+/// The first scheme whose pages located items by the rules of [`locate`]: a
+/// "wrong place shown" ruling of this scheme or later saw the place the page
+/// shows now ([`place_changed`]).
+pub const LOCATE_SCHEME: u32 = 3;
+
+/// The dispute buckets whose fragment items ruled before [`REASK_SCHEME`]
+/// are asked again on the whole value.
 pub const REOPEN_FRAGMENTS: [Bucket; 5] =
     [Bucket::AmountDigits, Bucket::Amounts, Bucket::Dates, Bucket::Identifiers, Bucket::Numbers];
 
-/// Whether a ruling made before [`SCHEME`] on an item of bucket `b` must be
-/// answered again: every presence item, and fragment items (`fragment`) of
-/// [`REOPEN_FRAGMENTS`].
+/// Whether a ruling made before [`REASK_SCHEME`] on an item of bucket `b`
+/// must be answered again: every presence item, and fragment items
+/// (`fragment`) of [`REOPEN_FRAGMENTS`].
 pub fn reopens(b: Bucket, fragment: bool) -> bool {
     b == Bucket::Presence || (fragment && REOPEN_FRAGMENTS.contains(&b))
 }
@@ -621,43 +633,71 @@ pub fn caption(p: &Placed, name: impl Fn(usize) -> String) -> String {
         let short: String = n.chars().take(NAME_CHARS).collect();
         format!("‹{short}{}›", if n.chars().count() > NAME_CHARS { "…" } else { "" })
     };
-    let around = match (p.around[0], p.around[1]) {
-        (Some(a), Some(b)) => format!("between {} and {}", q(a), q(b)),
-        (Some(a), None) => format!("after {} (no located word after it on the page)", q(a)),
-        (None, Some(b)) => format!("before {} (no located word before it on the page)", q(b)),
-        (None, None) => String::new(),
-    };
+    let blue = |i: usize| p.anchors.iter().any(|(a, _)| *a == i);
+    let named = |i: Option<usize>, edge: &str| i.map_or_else(|| edge.to_owned(), q);
     match p.class {
         LocClass::Exact => {
             "1 · exact: the outlined word is this token (its own word on the page, confirmed by the words next to it).".into()
         }
         LocClass::Found => format!(
-            "1 · word found: the outlined word is Apple Vision's reading of this token, the only word with that text {around} \
-             (located words, outlined in blue where in view); not confirmed by its neighbours."
+            "1 · word found: the outlined word is Apple Vision's reading of this token, the only word with that text between {} \
+             and {} in the reading order{}; not confirmed by its neighbours.",
+            named(p.around[0], "the page's start"),
+            named(p.around[1], "the page's end"),
+            if p.anchors.is_empty() { "" } else { " (those on its row outlined in blue)" }
         ),
         LocClass::Line => {
-            let from = match (p.around[0], p.around[1]) {
-                (Some(a), Some(b)) => format!("the located words {} and {}", q(a), q(b)),
-                (Some(a), None) | (None, Some(a)) => format!("the located word {}", q(a)),
-                (None, None) => "its line".into(),
+            let from: Vec<String> = p.around.iter().flatten().filter(|&&a| blue(a)).map(|&a| q(a)).collect();
+            let from = if from.is_empty() {
+                "the located words of its line".to_owned()
+            } else {
+                from.join(" and ") + " (outlined in blue)"
+            };
+            if p.word.is_some() {
+                format!(
+                    "2 · on a located line: the dashed outline is the word at this token's place among Apple Vision's words on \
+                     the row of {from} (as many words there as the text has tokens); it can be off when Apple Vision \
+                     joins or splits words there."
+                )
+            } else {
+                format!(
+                    "2 · on a located line: the dashed outline is where this token should be, estimated from its place in the \
+                     line relative to {from}; it can be off by a word or so."
+                )
+            }
+        }
+        LocClass::Region => format!(
+            "3 · between located words: nothing on this token's line is located; it comes after {} and before {} (both outlined \
+             in blue, next to each other on the page), so it should be in the dashed area between them. If it is not, press l.",
+            named(p.around[0], "the page's start"),
+            named(p.around[1], "the page's end")
+        ),
+        LocClass::Unplaced => {
+            let pair = match p.around {
+                [Some(a), Some(b)] => {
+                    format!("the located words just before and after it in the reading order, {} and {},", q(a), q(b))
+                }
+                [Some(x), None] | [None, Some(x)] => {
+                    format!("the only located word on one side of it in the reading order, {},", q(x))
+                }
+                [None, None] => "the located words around it".to_owned(),
+            };
+            let why = match p.doubt {
+                Some(Doubt::Order) => format!(
+                    "{pair} are not in that order on the page (another column, or a table read in another order), so they \
+                     mark no place."
+                ),
+                Some(Doubt::Row) => format!("{pair} are on one row of the page, although the text puts a line between them."),
+                Some(Doubt::Column) => format!("{pair} are in different columns, so they mark no place."),
+                Some(Doubt::Far) => format!("{pair} are too far apart on the page to mark a place."),
+                Some(Doubt::OneSide) => format!("{pair} marks no place on its own."),
+                Some(Doubt::NoLines) => format!("{pair} cannot be checked against Apple Vision's lines (none for this page)."),
+                Some(Doubt::Outside) | None => "the place found lies outside the page's image.".to_owned(),
             };
             format!(
-                "2 · on a located line: the dashed outline is where this token should be, estimated from its place in the line \
-                 relative to {from} (outlined in blue); it can be off by a word or so."
+                "4 · no reliable location: {why} The whole page is shown with nothing outlined: search it for the token. If \
+                 you cannot find it, press d (dismissed as cannot be located: a location fault, like l)."
             )
-        }
-        LocClass::Region => {
-            let mut s = format!(
-                "3 · between located words: nothing on this token's line is located; the token is on a line {around} \
-                 (outlined in blue where in view)."
-            );
-            if p.capped {
-                s.push_str(
-                    " Those two are far apart, so only part of the page between them is shown: where Apple Vision read this \
-                     token's text, else its line's place between them, else next to the nearer one. If it is not in view, press l.",
-                );
-            }
-            s
         }
         LocClass::Whole => {
             "4 · cannot be located: nothing on this page is located, so the whole page is shown. If you cannot find \
@@ -667,12 +707,32 @@ pub fn caption(p: &Placed, name: impl Fn(usize) -> String) -> String {
     }
 }
 
+/// Whether a "wrong place shown" ruling made on page scheme `scheme` surely
+/// saw another place than the page shows now. `moved_first`: the place
+/// differs from the reference's own location, which the first page showed;
+/// `moved_earlier`: it differs from the place the earlier location rules
+/// gave, which the pages after the first and before [`LOCATE_SCHEME`]
+/// showed. A ruling of scheme 1 from a file was made on the first page (the
+/// later pages write scheme 2 or 3), so the place must differ from the
+/// first page's; one made in this browser (`in_browser`) on a page of scheme
+/// 1 after the first, and one of scheme 2, saw the earlier rules. A ruling
+/// of [`LOCATE_SCHEME`] or later saw the location rules of this page.
+pub fn place_changed(scheme: u32, in_browser: bool, moved_first: bool, moved_earlier: bool) -> bool {
+    if scheme >= LOCATE_SCHEME {
+        false
+    } else if scheme <= 1 && !in_browser {
+        moved_first
+    } else {
+        moved_earlier
+    }
+}
+
 /// The place of an item in the review queue: items marked "wrong place
-/// shown" before and located now (class 1 to 3) first, then the items to
-/// answer again on this scheme ([`reopens`]), then the audit strata, then
-/// the dispute buckets, and the items that cannot be located (class 4) last.
+/// shown" before and shown at another place now (class 1 to 3) first, then
+/// the items to answer again ([`reopens`]), then the audit strata, then the
+/// dispute buckets, and the items with no location (class 4) last.
 pub fn queue_group(class: LocClass, audit: bool, requeued: bool, reopened: bool) -> u8 {
-    if class == LocClass::Whole {
+    if !class.located() {
         4
     } else if requeued {
         0
@@ -805,13 +865,19 @@ struct Made {
     i: usize,
     item: Value,
     class: LocClass,
+    /// No reliable location: why.
+    doubt: Option<locate::Doubt>,
+    /// Class 3 between two anchors: how far apart they are (centres, in
+    /// line heights).
+    region_pair: Option<f64>,
     audit: bool,
     /// A prior ruling for this token: attached (`Some(true)`), or stale (its
     /// candidates differ, `Some(false)`).
     prior: Option<bool>,
     /// The attached prior ruling is "wrong place shown".
     prior_place: bool,
-    /// Re-queued first: marked "wrong place shown" and located now.
+    /// Re-queued first: marked "wrong place shown", and shown at another
+    /// place now ([`place_changed`]).
     requeued: bool,
     /// Its attached prior ruling was made before [`SCHEME`] on an item that
     /// is asked again ([`reopens`]).
@@ -954,6 +1020,11 @@ pub struct Built {
     pub buckets: Vec<(Bucket, usize, usize, usize)>,
     /// Items by how they were located ([`locate::Class`]).
     pub classes: BTreeMap<LocClass, usize>,
+    /// Items with no reliable location, by why ([`locate::Doubt`]).
+    pub doubts: BTreeMap<&'static str, usize>,
+    /// Class 3 items between two anchors, by how far apart the anchors are
+    /// (centres, in line heights): under 1, 2, 5, 10, 25, and more.
+    pub region_apart: [usize; 6],
     /// Prior rulings (`--rulings`): attached to their items, for an item
     /// whose candidates differ now (stale, kept as they were in the export),
     /// for no item of the page (kept as they were).
@@ -963,7 +1034,7 @@ pub struct Built {
     /// Items with an attached "wrong place shown" ruling, by how they are
     /// located now.
     pub prior_place: BTreeMap<LocClass, usize>,
-    /// Of those, re-queued first (located now, class 1 to 3).
+    /// Of those, re-queued first (shown at another place now, class 1 to 3).
     pub requeued: usize,
     /// Prior rulings asked again on this scheme ([`reopens`]).
     pub reopened: usize,
@@ -976,6 +1047,10 @@ pub struct Built {
     pub signals: [usize; 4],
     /// The items by queue group ([`queue_group`]).
     pub groups: [usize; 5],
+    /// Items with no reliable location (class 4) and no answer yet (open
+    /// as built): the page sets them aside, out of its queue and counts,
+    /// until asked to bring them back. No ruling is recorded for them.
+    pub set_aside: usize,
     /// The scaling the page was drawn at ([`SCALINGS`]).
     pub scaling: Option<Scaling>,
 }
@@ -999,6 +1074,74 @@ fn populations(pages: &[(String, Vec<Value>)]) -> Result<BTreeMap<Bucket, Vec<(u
         }
     }
     Ok(out)
+}
+
+/// An item's place as its page shows it ([`shown`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shown {
+    pub placed: Placed,
+    /// A fragment: the whole value is outlined, not the token alone.
+    pub whole_mark: bool,
+    /// The token's own word or span, before the whole value's.
+    pub own_mark: Option<Rect>,
+    /// The outlines drawn (mark, zone, anchors): each with some area inside
+    /// the crop on the page.
+    pub drawn: Vec<Rect>,
+}
+
+/// The outlines of `p` with some area (a pixel each way at least) inside
+/// its crop on a page of `w` x `h`.
+pub fn drawn(p: &Placed, w: f64, h: f64) -> Vec<Rect> {
+    let crop = locate::clip(&p.crop, w, h);
+    p.mark
+        .iter()
+        .chain(&p.zone)
+        .chain(p.anchors.iter().map(|(_, r)| r))
+        .filter(|r| {
+            let x0 = r.x.max(crop.x);
+            let y0 = r.y.max(crop.y);
+            r.right().min(crop.right()) - x0 >= 1.0 && r.bottom().min(crop.bottom()) - y0 >= 1.0
+        })
+        .copied()
+        .collect()
+}
+
+/// Token `k` as its page shows it: placed ([`PageMap::place`]); a fragment's
+/// whole value outlined (its located parts on the token's row joined to its
+/// own mark). A place with nothing to draw inside the page's image has no
+/// reliable location ([`locate::Doubt::Outside`]), so a located item always
+/// has an outline in view.
+pub fn shown(map: &PageMap, groups: &fragment::Groups, k: usize) -> Shown {
+    let mut placed = map.place(k, &|_| true);
+    let own_mark = placed.mark;
+    let mut whole_mark = false;
+    if let (Some(sp), Some(own)) = (groups.span(k), placed.mark) {
+        let whole = sp
+            .filter(|&j| j != k)
+            .filter_map(|j| {
+                let q = map.place(j, &|_| true);
+                matches!(q.class, LocClass::Exact | LocClass::Found | LocClass::Line).then_some(q.mark).flatten()
+            })
+            .filter(|m| locate::same_row(m, &own))
+            .fold(own, |a, m| locate::union(&a, &m));
+        if whole != own {
+            whole_mark = true;
+            placed.mark = Some(whole);
+            if !locate::contains(&locate::clip(&placed.crop, map.w, map.h), &whole) {
+                placed.crop = map.crop_around(&whole);
+            }
+        }
+    }
+    // The token's own outline (its word, span or zone) must be in view; the
+    // anchors alone place nothing. (A page of unknown size has no image to
+    // show: the page shows no place for any item of it.)
+    let own_outline = drawn(&Placed { anchors: Vec::new(), ..placed.clone() }, map.w, map.h);
+    if map.sized && placed.class.located() && own_outline.is_empty() {
+        placed = map.unplaced(&placed, locate::Doubt::Outside);
+        whole_mark = false;
+    }
+    let lines = drawn(&placed, map.w, map.h);
+    Shown { placed, whole_mark, own_mark, drawn: lines }
 }
 
 /// Where a page's image is and its resolution (dots per inch).
@@ -1037,47 +1180,21 @@ fn items_of(
             let p = &picks[i];
             let k = p.col;
             let t = &toks[k];
-            let mut placed = map.place(k, &|_| true);
+            let Shown { placed, whole_mark, own_mark, drawn: outlines } = shown(&map, &groups, k);
             let span = groups.span(k);
             let presence = p.bucket == Bucket::Presence && span.is_none();
-            let mut whole_mark = false;
-            // A fragment: the whole value outlined, its located parts on the
-            // item's row joined to its own mark.
-            if let (Some(sp), Some(own)) = (&span, placed.mark) {
-                let whole = sp
-                    .clone()
-                    .filter(|&j| j != k)
-                    .filter_map(|j| {
-                        let q = map.place(j, &|_| true);
-                        matches!(q.class, LocClass::Exact | LocClass::Found | LocClass::Line).then_some(q.mark).flatten()
-                    })
-                    .filter(|m| locate::same_row(m, &own))
-                    .fold(own, |a, m| locate::union(&a, &m));
-                if whole != own {
-                    whole_mark = true;
-                    placed.mark = Some(whole);
-                    if !locate::contains(&locate::clip(&placed.crop, map.w, map.h), &whole) {
-                        placed.crop = map.crop_around(&whole);
-                    }
-                }
-            }
-            // A presence item: the nearest located words before and after it
-            // outlined and named, in the crop when that keeps it short.
-            let near = if presence { map.near(k) } else { [None, None] };
-            if presence && placed.class != LocClass::Whole {
-                let grown = near.iter().flatten().filter_map(|&a| map.anchor(a)).fold(placed.crop, |c, b| locate::union(&c, &b));
-                if grown.height <= locate::CAP * map.h {
-                    placed.crop = grown;
-                }
-                let crop = locate::clip(&placed.crop, map.w, map.h);
-                for &a in near.iter().flatten() {
-                    if let Some(b) = map.anchor(a).filter(|b| locate::contains(&crop, b))
-                        && !placed.anchors.iter().any(|(x, _)| *x == a)
-                    {
-                        placed.anchors.push((a, b));
-                    }
-                }
-            }
+            // A presence item names the located words before and after it
+            // that are outlined (those its place was found from).
+            let near = if presence {
+                placed.around.map(|a| a.filter(|a| placed.anchors.iter().any(|(x, _)| x == a)))
+            } else {
+                [None, None]
+            };
+            // Whether the place differs from the one pages of earlier schemes
+            // showed: the reference's own location (scheme 1), the location
+            // rules of scheme 2.
+            let moved_first = placed.class != LocClass::Exact || whole_mark;
+            let moved_earlier = placed.earlier.is_none_or(|(c, m)| c != placed.class || Some(m) != own_mark);
             // Tabular content: the row as it lies on the page, never the
             // reference's order.
             let cell = map.cell_of(k, &placed);
@@ -1119,10 +1236,11 @@ fn items_of(
                     "header": header.map(text),
                 })
             });
-            let (mut img_id, mut mark, mut anchors, mut cell_box) = (Value::Null, Value::Null, json!([]), Value::Null);
+            let (mut img_id, mut mark, mut zone, mut anchors, mut cell_box) =
+                (Value::Null, Value::Null, json!([]), json!([]), Value::Null);
             let mut where_ = caption(&placed, |a| locate::display(&toks[a]));
             if let Some(img) = &img {
-                let whole = placed.class == LocClass::Whole;
+                let whole = !placed.class.located();
                 let rect = pixel_rect(&placed.crop, img.width(), img.height());
                 let key = (rect.x, rect.y, rect.width, rect.height);
                 let (iid, scale) = if let Some(hit) = seen.get(&key) {
@@ -1145,10 +1263,13 @@ fn items_of(
                     ]
                 };
                 img_id = json!(iid);
-                if let Some(m) = &placed.mark {
+                // Only outlines in view are drawn ([`shown`]).
+                let in_view = |r: &&Rect| outlines.contains(r);
+                if let Some(m) = placed.mark.as_ref().filter(in_view) {
                     mark = json!(at(m));
                 }
-                anchors = json!(placed.anchors.iter().map(|(_, r)| at(r)).collect::<Vec<_>>());
+                zone = json!(placed.zone.iter().filter(in_view).map(at).collect::<Vec<_>>());
+                anchors = json!(placed.anchors.iter().map(|(_, r)| r).filter(in_view).map(at).collect::<Vec<_>>());
                 if let Some((_, s, _)) = &row
                     && let Some(b) = vlines.get(*s)
                 {
@@ -1172,9 +1293,11 @@ fn items_of(
                 Some(_) => (Value::Null, Value::Null, Some(false), false, false, SCHEME),
                 None => (Value::Null, Value::Null, None, false, false, SCHEME),
             };
-            let requeued = prior_place && placed.class != LocClass::Whole;
+            // Located: an outline in view on a crop of the page's image.
+            let located = placed.class.located() && img.is_some();
+            let requeued = prior_place && located && place_changed(prior_scheme, false, moved_first, moved_earlier);
             let reopenable = reopens(p.bucket, span.is_some());
-            let reopened = prior_ok == Some(true) && prior_scheme < SCHEME && reopenable;
+            let reopened = prior_ok == Some(true) && prior_scheme < REASK_SCHEME && reopenable;
             let win = t.get("win_key").and_then(Value::as_str).unwrap_or("nothing");
             // A fragment: the whole value's readings, each with the answer it
             // gives this token.
@@ -1264,6 +1387,7 @@ fn items_of(
                 "rank": placed.class.rank(),
                 "mark": mark,
                 "mark_kind": if matches!(placed.class, LocClass::Exact | LocClass::Found) && !whole_mark { "word" } else { "span" },
+                "zone": zone,
                 "anchors": anchors,
                 "near": near.map(|a| a.map(|a| locate::display(&toks[a]))),
                 "where": where_,
@@ -1275,7 +1399,9 @@ fn items_of(
                 "prior": prior_json,
                 "prior_raw": prior_raw,
                 "requeue": requeued,
-                "locatable": placed.class != LocClass::Whole,
+                "locatable": located,
+                "moved_first": moved_first,
+                "moved_earlier": moved_earlier,
                 "reopen": reopened,
                 "reopenable": reopenable,
                 "q": q,
@@ -1289,6 +1415,13 @@ fn items_of(
                 i,
                 item,
                 class: placed.class,
+                doubt: placed.doubt,
+                region_pair: (placed.class == LocClass::Region)
+                    .then(|| {
+                        let (a, b) = (map.anchor(placed.around[0]?)?, map.anchor(placed.around[1]?)?);
+                        Some(((b.y + b.height / 2.0) - (a.y + a.height / 2.0)).abs() / a.height.max(b.height).max(1.0))
+                    })
+                    .flatten(),
                 audit: p.bucket.is_audit(),
                 prior: prior_ok,
                 prior_place,
@@ -1383,16 +1516,16 @@ pub fn build(refdir: &Path, image_of: ImageOf<'_>, geo_of: GeoOf<'_>, opts: &Rev
     ));
     notes.push("Single-reader tokens are not in the reference text unless you rule them in.".to_owned());
     notes.push(
-        "Each item says how it was located, best first. 1 exact: the outlined word is the token, its own word confirmed by the words next to it; or word found: the outlined word is Apple Vision's reading of it, the only one with that text between the located words around it. 2 on a located line: a dashed outline where it should be on its line, estimated from the located words on that line (outlined in blue). 3 between located words: nothing on its line is located; the crop is the part of the page between the nearest located words before and after it (outlined in blue, named in the caption), at most a quarter of the page. 4 cannot be located: the whole page; d dismisses it as such. If the crop shows another place than the reference text describes, press l (wrong place shown): a location fault, not an answer.".to_owned(),
+        "Each item says how it was located, best first. 1 exact: the outlined word is the token, its own word confirmed by the words next to it; or word found: the outlined word is Apple Vision's reading of it, the only one with that text between the located words around it. 2 on a located line: a dashed outline on its line, the word at its place among Apple Vision's words there or where it should be by its characters, from the located words on that row (outlined in blue). 3 between located words: nothing on its line is located; the located words just before and after it (outlined in blue, named in the caption) lie one above the other on the page, in one column or a row read across into the next, with no more rows between them than the text has lines (at most six), and the dashed area between them is where it should be. 4 no reliable location: the located words around it mark no place (a located word on one side only, in another order on the page, on one row, in another column, or far apart), or cannot be located: nothing on the page is located; the whole page, nothing outlined: search it; d dismisses it as such. If the crop shows another place than the reference text describes, press l (wrong place shown): a location fault, not an answer.".to_owned(),
     );
     notes.push(
         "Under the crop: the token's line as the reference orders it, the token marked, with at most one line above and below. Where a line joins parts that lie apart on the page, it is split: cells of one row are separated by │, and a part on another row is a line of its own. A token in a table shows instead the row as it lies on the page, cell by cell (Apple Vision's reading), with the column's header when one is found; there only the value at its place is asked, never the order of the reference's line.".to_owned(),
     );
     notes.push(
-        "Text present or absent: the question is whether the text is on the page at about this place (it may be a little beside the outline); the nearest located words before and after it are outlined in blue and named. Whole values: where readers cut a value (a date, an amount, an identifier) into tokens differently, the item asks about the whole value and lists each reading of it; your answer is kept for the item's own part.".to_owned(),
+        "Text present or absent: the question is whether the text is on the page at about this place (it may be a little beside the outline); the located words its place was found from are outlined in blue and named. Whole values: where readers cut a value (a date, an amount, an identifier) into tokens differently, the item asks about the whole value and lists each reading of it; your answer is kept for the item's own part.".to_owned(),
     );
     let reopen_why = format!(
-        "Asked again: every \"text present or absent\" item, and the whole values among dates, amounts, identifiers and other numbers, answered on an earlier page (scheme 1, before this one's scheme {SCHEME}). Your earlier answer stays in the export, marked superseded once you answer again; until then panel estimate counts it as to re-answer."
+        "Asked again: every \"text present or absent\" item, and the whole values among dates, amounts, identifiers and other numbers, answered on an earlier page (scheme 1, before these questions came in with scheme {REASK_SCHEME}). Your earlier answer stays in the export, marked superseded once you answer again; until then panel estimate counts it as to re-answer."
     );
     notes.push(reopen_why);
     // Crops, page by page on all cores, at the first scaling that fits.
@@ -1408,12 +1541,20 @@ pub fn build(refdir: &Path, image_of: ImageOf<'_>, geo_of: GeoOf<'_>, opts: &Rev
         let group = |m: &Made| queue_group(m.class, m.audit, m.requeued, m.reopened);
         flat.sort_by_key(|m| (group(m), m.i));
         out.classes = BTreeMap::new();
+        out.doubts = BTreeMap::new();
+        out.region_apart = [0; 6];
         out.prior_place = BTreeMap::new();
         out.items_by_bucket = BTreeMap::new();
         out.signals = [0; 4];
         out.groups = [0; 5];
         for m in &flat {
             *out.classes.entry(m.class).or_default() += 1;
+            if let Some(d) = m.doubt {
+                *out.doubts.entry(d.key()).or_default() += 1;
+            }
+            if let Some(d) = m.region_pair {
+                out.region_apart[[1.0, 2.0, 5.0, 10.0, 25.0].iter().take_while(|&&x| d >= x).count()] += 1;
+            }
             if m.prior_place {
                 *out.prior_place.entry(m.class).or_default() += 1;
             }
@@ -1433,6 +1574,7 @@ pub fn build(refdir: &Path, image_of: ImageOf<'_>, geo_of: GeoOf<'_>, opts: &Rev
             }
             out.groups[usize::from(group(m))] += 1;
         }
+        out.set_aside = flat.iter().filter(|m| !m.class.located() && m.open()).count();
         out.requeued = flat.iter().filter(|m| m.requeued).count();
         out.reopened = flat.iter().filter(|m| m.reopened).count();
         out.prior_attached = flat.iter().filter(|m| m.prior == Some(true)).count();
@@ -1458,7 +1600,7 @@ pub fn build(refdir: &Path, image_of: ImageOf<'_>, geo_of: GeoOf<'_>, opts: &Rev
         let g = out.groups;
         let mut notes = notes.clone();
         notes.push(format!(
-            "Order: first the {} items you marked \"wrong place shown\" that are located now; then the {} items asked again; then the {} audit items; then the {} dispute items; last the {} items that cannot be located. Items you have answered open as done (you can still change them); n goes to the next one not done.",
+            "Order: first the {} items you marked \"wrong place shown\" that are shown at another place now than the page you marked them on; then the {} items asked again; then the {} audit items; then the {} dispute items; last the {} items with no location. Items with no location and no answer are set aside: the page leaves them out of the queue and the counts, records no ruling for them (they stay unanswered in the export), and brings them back when you tick the box on this screen. Items you have answered open as done (you can still change them); n goes to the next one not done.",
             g[0], g[1], g[2], g[3], g[4]
         ));
         let items: Vec<Value> = flat.into_iter().map(|m| m.item).collect();
@@ -1467,6 +1609,8 @@ pub fn build(refdir: &Path, image_of: ImageOf<'_>, geo_of: GeoOf<'_>, opts: &Rev
             "review_id": review_id,
             "format": FORMAT,
             "scheme": SCHEME,
+            "reask_scheme": REASK_SCHEME,
+            "locate_scheme": LOCATE_SCHEME,
             "superseded": superseded,
             "frame": frame.to_json(),
             "workload": {
@@ -1570,6 +1714,113 @@ pub fn locate_check(refdir: &Path, geo_of: GeoOf<'_>) -> Result<locate::Check, S
     let mut out = locate::Check::default();
     for c in &checks {
         out.add(c);
+    }
+    Ok(out)
+}
+
+/// The outline check: every token a review page can draw (a token in a
+/// bucket) shown as its page shows it ([`shown`]), per class: how many, how
+/// many with their own outline (word, span or zone) in view on the page, and
+/// how many claim a place (classes 1 to 3) with none in view (violations; a
+/// page never shows one). Then why the items with no reliable location have
+/// none, and how far apart the two anchors of class 3 items are.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShownCheck {
+    pub classes: BTreeMap<LocClass, [usize; 3]>,
+    pub doubts: BTreeMap<&'static str, usize>,
+    /// As [`Built::region_apart`].
+    pub apart: [usize; 6],
+    /// Pages checked (those with Vision's geometry, which gives their size).
+    pub pages: usize,
+    /// Pages without geometry, not checked.
+    pub unsized_pages: usize,
+}
+
+impl ShownCheck {
+    pub fn add(&mut self, o: &Self) {
+        for (c, v) in &o.classes {
+            let e = self.classes.entry(*c).or_default();
+            for (a, b) in e.iter_mut().zip(v) {
+                *a += b;
+            }
+        }
+        for (d, n) in &o.doubts {
+            *self.doubts.entry(d).or_default() += n;
+        }
+        for (a, b) in self.apart.iter_mut().zip(o.apart) {
+            *a += b;
+        }
+        self.pages += o.pages;
+        self.unsized_pages += o.unsized_pages;
+    }
+
+    /// Items that claim a place with no outline in view.
+    pub fn violations(&self) -> usize {
+        self.classes.values().map(|v| v[2]).sum()
+    }
+
+    /// The table `panel locate-check` prints (counts only).
+    pub fn table(&self) -> String {
+        let mut s = format!(
+            "outline check: every token in a review bucket on {} pages ({} pages without geometry not checked), as the review \
+             page shows it; own outline = its word, span or zone in view;\nviolations = a place claimed (classes 1 to 3) with no \
+             outline in view\n  {:<10} {:>8} {:>13} {:>11}\n",
+            self.pages, self.unsized_pages, "class", "items", "own outline", "violations"
+        );
+        for (c, v) in &self.classes {
+            let _ = writeln!(s, "  {:<10} {:>8} {:>13} {:>11}", c.key(), v[0], v[1], v[2]);
+        }
+        let _ = writeln!(s, "  violations in all: {}", self.violations());
+        let doubts: Vec<String> = self.doubts.iter().map(|(d, n)| format!("{d} {n}")).collect();
+        let _ =
+            writeln!(s, "  no reliable location, why: {}", if doubts.is_empty() { "none".to_owned() } else { doubts.join(", ") });
+        let a = self.apart;
+        let _ = writeln!(
+            s,
+            "  class 3 between two anchors, how far apart (centres, line heights): <1 {}, <2 {}, <5 {}, <10 {}, <25 {}, more {}",
+            a[0], a[1], a[2], a[3], a[4], a[5]
+        );
+        s
+    }
+}
+
+/// [`ShownCheck`] over every page of the reference. Reads only.
+pub fn shown_check(refdir: &Path, geo_of: GeoOf<'_>) -> Result<ShownCheck, String> {
+    let pages = all_tokens(refdir)?;
+    let checks = par_map(&pages, |(id, toks), _| -> Result<ShownCheck, String> {
+        let Some(g) = geo_of(id) else {
+            // No size without the page's image: not checked here.
+            return Ok(ShownCheck { unsized_pages: 1, ..ShownCheck::default() });
+        };
+        let map = PageMap::new(toks, Some(&g), None);
+        let groups = fragment::groups(toks);
+        let mut c = ShownCheck { pages: 1, ..ShownCheck::default() };
+        for (k, t) in toks.iter().enumerate() {
+            if stored_bucket(t)?.is_none() {
+                continue;
+            }
+            let s = shown(&map, &groups, k);
+            let p = &s.placed;
+            let own = drawn(&Placed { anchors: Vec::new(), ..p.clone() }, map.w, map.h);
+            let e = c.classes.entry(p.class).or_default();
+            e[0] += 1;
+            e[1] += usize::from(!own.is_empty());
+            e[2] += usize::from(p.class.located() && own.is_empty());
+            if let Some(d) = p.doubt {
+                *c.doubts.entry(d.key()).or_default() += 1;
+            }
+            if p.class == LocClass::Region
+                && let (Some(a), Some(b)) = (p.around[0].and_then(|a| map.anchor(a)), p.around[1].and_then(|b| map.anchor(b)))
+            {
+                let d = ((b.y + b.height / 2.0) - (a.y + a.height / 2.0)).abs() / a.height.max(b.height).max(1.0);
+                c.apart[[1.0, 2.0, 5.0, 10.0, 25.0].iter().take_while(|&&x| d >= x).count()] += 1;
+            }
+        }
+        Ok(c)
+    });
+    let mut out = ShownCheck::default();
+    for c in checks {
+        out.add(&c?);
     }
     Ok(out)
 }
@@ -1697,7 +1948,7 @@ pub struct Ruling {
     /// Candidate keys, sorted.
     pub cands: Vec<String>,
     pub action: Action,
-    /// The question scheme it was made on ([`SCHEME`]; 1 when the file does
+    /// The page scheme it was made on ([`SCHEME`]; 1 when the file does
     /// not say).
     pub scheme: u32,
     /// On a fragment item: the whole value the owner gave (the action is its
@@ -2075,7 +2326,7 @@ pub struct BucketEstimate {
     pub skipped: usize,
     /// Marked "wrong place shown": not answered, not wrong.
     pub wrong_place: usize,
-    /// Ruled before [`SCHEME`] on an item asked again ([`reopens`]): not
+    /// Ruled before [`REASK_SCHEME`] on an item asked again ([`reopens`]): not
     /// answered.
     pub reanswer: usize,
     pub untouched: usize,
@@ -2196,7 +2447,7 @@ pub fn estimate(refdir: &Path, rulings: &Path) -> Result<Estimate, String> {
                 continue;
             }
             let g = groups.entry(p).or_insert_with(|| fragment::groups(toks));
-            if r.scheme < SCHEME && reopens(fb.bucket, g.span(col).is_some()) {
+            if r.scheme < REASK_SCHEME && reopens(fb.bucket, g.span(col).is_some()) {
                 e.reanswer += 1;
                 continue;
             }
@@ -2233,7 +2484,9 @@ impl Estimate {
              on the winner-was-right rate; unreadable counts against the winner; wrong = other characters than the winner;\n\
              cut = the winner's characters cut into tokens in other places (neither right nor wrong, counted against the\n\
              winner); place = marked \"wrong place shown\" (a location fault: not answered, not wrong); re-ans. = answered on\n\
-             an earlier page (scheme 1) for an item this page (scheme {SCHEME}) asks again: not answered; a bucket with an\n\
+             an earlier page (scheme 1) for an item asked again since scheme {REASK_SCHEME}: not answered; untch. = no ruling,\n\
+             which includes the items with no reliable location that the review page sets aside (it records no ruling for\n\
+             them); a bucket with an\n\
              unanswered drawn item is not eligible and its bound counts every unanswered item as wrong; a bucket reviewed in\n\
              full shows its exact rate.\n\
              accept = eligible and lower bound >= {:.0} % (panel accept --bucket KEY)",
@@ -2401,12 +2654,12 @@ impl AgreeTally {
 pub struct ReaderAgreement {
     pub buckets: BTreeMap<Bucket, AgreeTally>,
     /// Rulings left out: skipped, wrong place shown, audit items, stale,
-    /// made before [`SCHEME`] on an item asked again ([`reopens`]).
+    /// made before [`REASK_SCHEME`] on an item asked again ([`reopens`]).
     pub not_answers: usize,
     pub audit: usize,
     pub stale: usize,
     pub reanswer: usize,
-    /// Per dispute bucket, the answers made before [`SCHEME`]: those that do
+    /// Per dispute bucket, the answers made before [`REASK_SCHEME`]: those that do
     /// not give the winner (unreadable aside), and of those the ones that
     /// differ from it only in where the value is cut.
     pub earlier: BTreeMap<Bucket, (usize, usize)>,
@@ -2445,14 +2698,14 @@ pub fn rulings_report(refdir: &Path, rulings: &Path) -> Result<ReaderAgreement, 
         let win = t.get("win_key").and_then(Value::as_str).unwrap_or("");
         let (parts, at) = group_parts(toks, g, i);
         let verdict = answer(&r.action).map(|ans| fragment::verdict(&ans, win, &parts, at, r.whole.as_deref()));
-        if r.scheme < SCHEME
+        if r.scheme < REASK_SCHEME
             && let Some(v) = verdict
         {
             let x = out.earlier.entry(b).or_default();
             x.0 += usize::from(matches!(v, fragment::Verdict::Wrong | fragment::Verdict::Cut));
             x.1 += usize::from(v == fragment::Verdict::Cut);
         }
-        if r.scheme < SCHEME && reopens(b, g.span(i).is_some()) {
+        if r.scheme < REASK_SCHEME && reopens(b, g.span(i).is_some()) {
             out.reanswer += 1;
             continue;
         }

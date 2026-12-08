@@ -12,25 +12,40 @@
 //!    once among Vision's words between the nearest anchors before and after
 //!    it (in Vision's own order and in row order, [`crate::reference::row_order`];
 //!    a word that is another anchor's is passed over): that word's box.
-//! 2. *on a located line*: an anchor on the token's own reference line. The
-//!    token's span is estimated from its character offset: interpolated
-//!    between the anchors before and after it when they are on one row in
-//!    that order, else extrapolated from the nearer one at that anchor's
-//!    width per character. Only that span is outlined.
-//! 3. *between located words*: the nearest anchors before and after it in
-//!    reading order (any line); the crop is the band of the page from one to
-//!    the other with a margin of [`MARGIN_LINES`] line heights, the full
-//!    width of the Vision lines in it, at most [`CAP`] of the page's height.
-//!    When they are further apart than that, or the later is above the
-//!    earlier (another column), the crop is the capped band next to the
-//!    nearer one (in reference lines), below an anchor before the token or
-//!    above an anchor after it, and the page says so.
-//! 4. *cannot be located*: the page has no anchor: the whole page.
+//! 2. *on a located line*: an anchor on the token's own reference line. When
+//!    the Vision words on the anchor's row between it and the next anchor of
+//!    the line (or the row's end) are exactly as many as the reference's
+//!    tokens there, the token's word is the one at its place among them
+//!    ([`PageMap::on_row`]). Otherwise its span is estimated from its
+//!    character offset: interpolated between the anchors before and after it
+//!    when they are on one row in that order, else extrapolated from the
+//!    nearer one at that anchor's width per character. Only that word or span
+//!    is outlined, with the anchors on its row.
+//! 3. *between located words*: no anchor on its line, and the nearest
+//!    anchors before and after it in reading order bracket a place on the
+//!    page ([`PageMap::bracket`]): the earlier on a row above the later's;
+//!    in one column (their Vision lines overlap side by side), or, for a
+//!    token that is not tabular by its own flags, the later's line starting
+//!    further left (a row read across into the next); at most [`ROW_SLACK`]
+//!    more rows of Vision lines between them in their column than the
+//!    reference has lines between them, and at most [`MAX_ROWS`]; the two at
+//!    most [`CAP`] of the page's height apart. The *zone* outlined is the
+//!    rest of the earlier anchor's
+//!    row, the Vision lines between the two rows, and the start of the later
+//!    anchor's row.
+//! 4. *no reliable location* ([`Class::Unplaced`]): anchors on the page, but
+//!    none of the above holds (why: [`Doubt`]): an anchor on one side only;
+//!    two on one row although the text puts a line between them; the later
+//!    above the earlier; in different columns; too far apart; no Vision lines
+//!    to check them against. The whole page, nothing outlined. *Cannot be
+//!    located* ([`Class::Whole`]): the page has no anchor; the whole page.
 //!
-//! [`check`] measures the methods of classes 2 and 3 on the anchors
-//! themselves: each anchor placed as if its box were unknown (leave-one-out
-//! for class 2 and "word found", and with every anchor of its reference line
-//! left out for class 3), against its true box.
+//! [`check`] measures the methods on the anchors themselves: each anchor
+//! placed as if its box were unknown (leave-one-out for classes 1 and 2, and
+//! with every anchor of its reference line left out for class 3), against
+//! its true box. The rules of class 3 are those that check measures
+//! reliable: a zone from one anchor alone, or between two anchors on one row,
+//! held the true word too seldom to be shown.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
@@ -42,16 +57,15 @@ use crate::consensus;
 use crate::geometry;
 use crate::reference::{context_crop, row_order};
 
-/// The tallest crop of class 3, as a share of the page's height.
+/// The tallest stretch of the page two anchors may bracket (class 3), as a
+/// share of the page's height.
 pub const CAP: f64 = 0.25;
-/// The margin of a class 3 crop above and below its anchors, in line
-/// heights.
-pub const MARGIN_LINES: f64 = 2.0;
-/// A window of Vision's words between two anchors is used for a class 3
-/// crop when it holds at most this many times the reference's words between
-/// them, plus [`WINDOW_SLACK`].
-pub const WINDOW_FACTOR: usize = 3;
-pub const WINDOW_SLACK: usize = 10;
+/// Class 3: at most this many more rows of Vision lines between the two
+/// anchors than the reference has lines between them.
+pub const ROW_SLACK: usize = 1;
+/// Class 3: at most this many rows of Vision lines between the two anchors
+/// (a taller zone is no help to find the token in).
+pub const MAX_ROWS: usize = 6;
 
 /// How an item is located, best first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -60,16 +74,18 @@ pub enum Class {
     Exact,
     /// Vision's word for it, found between the anchors around it.
     Found,
-    /// On a reference line with an anchor: its span estimated.
+    /// On a reference line with an anchor: its word or span estimated.
     Line,
-    /// Between the nearest anchors before and after it.
+    /// In a zone bracketed by anchors.
     Region,
+    /// Anchors on the page, but none places it: the whole page.
+    Unplaced,
     /// No anchor on the page: the whole page.
     Whole,
 }
 
 impl Class {
-    pub const ALL: [Self; 5] = [Self::Exact, Self::Found, Self::Line, Self::Region, Self::Whole];
+    pub const ALL: [Self; 6] = [Self::Exact, Self::Found, Self::Line, Self::Region, Self::Unplaced, Self::Whole];
 
     pub fn key(self) -> &'static str {
         match self {
@@ -77,17 +93,58 @@ impl Class {
             Self::Found => "found",
             Self::Line => "line",
             Self::Region => "region",
+            Self::Unplaced => "unplaced",
             Self::Whole => "whole",
         }
     }
 
-    /// The class the page names, 1 (exact) to 4 (cannot be located).
+    /// The class the page names, 1 (exact) to 4 (no location).
     pub fn rank(self) -> u8 {
         match self {
             Self::Exact | Self::Found => 1,
             Self::Line => 2,
             Self::Region => 3,
-            Self::Whole => 4,
+            Self::Unplaced | Self::Whole => 4,
+        }
+    }
+
+    /// Whether the page outlines a place for it (classes 1 to 3).
+    pub fn located(self) -> bool {
+        self.rank() < 4
+    }
+}
+
+/// Why the anchors around a token place nothing ([`Class::Unplaced`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Doubt {
+    /// The later anchor is above the earlier.
+    Order,
+    /// The two on one row, although the reference has a line between them.
+    Row,
+    /// In different columns (for a tabular token, any two lines that do not
+    /// overlap side by side).
+    Column,
+    /// More rows between them than the reference has lines, or further
+    /// apart than [`CAP`].
+    Far,
+    /// An anchor on one side only.
+    OneSide,
+    /// No Vision lines on the page to check them against.
+    NoLines,
+    /// The place found lies outside the page's image.
+    Outside,
+}
+
+impl Doubt {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Order => "out of order",
+            Self::Row => "one row",
+            Self::Column => "other column",
+            Self::Far => "far apart",
+            Self::OneSide => "one side only",
+            Self::NoLines => "no Vision lines",
+            Self::Outside => "outside the image",
         }
     }
 }
@@ -98,25 +155,28 @@ pub struct Placed {
     pub class: Class,
     /// The part of the page shown (not yet clipped to the page).
     pub crop: Rect,
-    /// The token: its word (exact, found) or its estimated span (line).
+    /// The token: its word (exact, found, a word on its row) or its
+    /// estimated span (line).
     pub mark: Option<Rect>,
+    /// Class 3: the zone it lies in, in pieces.
+    pub zone: Vec<Rect>,
     /// The anchors outlined in the crop (token index, box).
     pub anchors: Vec<(usize, Rect)>,
     /// The anchors it was placed from, before and after it (named on the
     /// page).
     pub around: [Option<usize>; 2],
-    /// Two anchors further apart than [`CAP`]: the crop is next to the
-    /// first of `anchors`.
-    pub capped: bool,
-    /// The anchors are on one side only (the token is before the first or
-    /// after the last anchor of the page).
-    pub one_sided: bool,
+    /// [`Class::Unplaced`]: why.
+    pub doubt: Option<Doubt>,
     /// Exact or found: the Vision word.
     pub word: Option<usize>,
+    /// The class and outline the page's earlier location rules gave this
+    /// token when they outlined a word or a span (classes 1 and 2); `None`
+    /// when they outlined neither. Tells whether a "wrong place shown"
+    /// ruling made on such a page saw another place.
+    pub earlier: Option<(Class, Rect)>,
 }
 
 struct Tk {
-    text: String,
     chars: usize,
     /// The text Vision gave this token, if any.
     vision: Option<String>,
@@ -126,6 +186,9 @@ struct Tk {
     stored_crop: Option<Rect>,
     /// The anchor's Vision word.
     vw: Option<usize>,
+    /// Tabular by the token's own flags: rebuilt-row support, line order
+    /// uncertain, or another token of its line with rebuilt-row support.
+    tabular: bool,
 }
 
 /// Vision's words on the page.
@@ -145,6 +208,8 @@ struct Vis {
 pub struct PageMap {
     pub w: f64,
     pub h: f64,
+    /// Whether the page's size is known (from its image or its geometry).
+    pub sized: bool,
     toks: Vec<Tk>,
     vis: Option<Vis>,
     /// Per token: the nearest anchor before it and after it.
@@ -176,6 +241,15 @@ pub(crate) fn same_row(a: &Rect, b: &Rect) -> bool {
     consensus::same_row(&[a.x, a.y, a.width, a.height], &[b.x, b.y, b.width, b.height])
 }
 
+fn centre_y(r: &Rect) -> f64 {
+    r.y + r.height / 2.0
+}
+
+/// How far two rectangles overlap side by side (negative: the gap).
+fn overlap_x(a: &Rect, b: &Rect) -> f64 {
+    a.right().min(b.right()) - a.x.max(b.x)
+}
+
 /// Whether `inner` lies inside `outer` (within a pixel).
 pub fn contains(outer: &Rect, inner: &Rect) -> bool {
     inner.x >= outer.x - 1.0
@@ -187,6 +261,12 @@ pub fn contains(outer: &Rect, inner: &Rect) -> bool {
 /// Whether two rectangles share some area.
 pub fn overlaps(a: &Rect, b: &Rect) -> bool {
     a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
+}
+
+/// Whether `r` holds the centre of `of`.
+fn holds_centre(r: &Rect, of: &Rect) -> bool {
+    let (cx, cy) = (of.x + of.width / 2.0, centre_y(of));
+    cx >= r.x && cx <= r.right() && cy >= r.y && cy <= r.bottom()
 }
 
 /// `r` clipped to a page of `w` x `h`.
@@ -229,6 +309,20 @@ pub fn line_ranges(toks: &[Value]) -> Vec<Range<usize>> {
     out
 }
 
+/// Boxes grouped into rows (top to bottom; a box joins the row whose first
+/// box it shares a row with): each row's union.
+fn rows_of(mut boxes: Vec<Rect>) -> Vec<Rect> {
+    boxes.sort_by(|a, b| centre_y(a).total_cmp(&centre_y(b)));
+    let mut rows: Vec<(Rect, Rect)> = Vec::new();
+    for b in boxes {
+        match rows.last_mut() {
+            Some((first, all)) if same_row(first, &b) => *all = union(all, &b),
+            _ => rows.push((b, b)),
+        }
+    }
+    rows.into_iter().map(|(_, all)| all).collect()
+}
+
 impl PageMap {
     /// The map of a page's token lines `toks`; `page` its Vision geometry
     /// (bound to the image the tokens refer to), `size` the image's size.
@@ -268,6 +362,11 @@ impl PageMap {
                 line_of[i] = n;
             }
         }
+        let flag = |t: &Value, key: &str| t.get(key).and_then(Value::as_bool).unwrap_or(false);
+        let rebuilt_on_line: Vec<usize> = lines
+            .iter()
+            .map(|r| r.clone().filter(|&i| flag(&toks[i], "in_text") && flag(&toks[i], "rebuilt_support")).count())
+            .collect();
         let tks: Vec<Tk> = toks
             .iter()
             .enumerate()
@@ -280,15 +379,18 @@ impl PageMap {
                     let v = vis.as_ref()?;
                     list.iter().copied().find(|&j| v.text[j] == text).or_else(|| list.first().copied())
                 });
+                let own_rebuilt = usize::from(flag(t, "in_text") && flag(t, "rebuilt_support"));
                 Tk {
                     chars: text.chars().count().max(1),
-                    text,
                     vision: vision_text(t),
                     line: line_of[i],
-                    in_text: t.get("in_text").and_then(Value::as_bool).unwrap_or(false),
+                    in_text: flag(t, "in_text"),
                     anchor,
                     stored_crop: t.get("crop").and_then(rect_of),
                     vw,
+                    tabular: flag(t, "rebuilt_support")
+                        || flag(t, "order_uncertain")
+                        || rebuilt_on_line[line_of[i]] > own_rebuilt,
                 }
             })
             .collect();
@@ -315,7 +417,7 @@ impl PageMap {
                 owner[j] = Some(i);
             }
         }
-        Self { w, h, toks: tks, vis, prev, next, owner, lines }
+        Self { w, h, sized: size.is_some() || page.is_some(), toks: tks, vis, prev, next, owner, lines }
     }
 
     /// Whether the page has Vision's words.
@@ -380,11 +482,10 @@ impl PageMap {
             return None;
         }
         let m = p.mark?;
-        let (cx, cy) = (m.x + m.width / 2.0, m.y + m.height / 2.0);
         v.lines
             .iter()
             .enumerate()
-            .filter(|(_, l)| cx >= l.x && cx <= l.right() && cy >= l.y && cy <= l.bottom())
+            .filter(|(_, l)| holds_centre(l, &m))
             .min_by(|a, b| (a.1.width * a.1.height).total_cmp(&(b.1.width * b.1.height)))
             .map(|(s, _)| s)
     }
@@ -423,9 +524,41 @@ impl PageMap {
         Rect { x: 0.0, y: region.y - 3.0 * lh, width: self.w, height: region.height + 6.0 * lh }
     }
 
+    /// The whole page, nothing outlined: no anchor on the page (`doubt`
+    /// `None`), or anchors that place nothing.
+    fn whole(&self, around: [Option<usize>; 2], doubt: Option<Doubt>) -> Placed {
+        Placed {
+            class: if doubt.is_some() { Class::Unplaced } else { Class::Whole },
+            crop: Rect { x: 0.0, y: 0.0, width: self.w, height: self.h },
+            mark: None,
+            zone: Vec::new(),
+            anchors: Vec::new(),
+            around,
+            doubt,
+            word: None,
+            earlier: None,
+        }
+    }
+
+    /// The same item with no reliable location (the place found lies
+    /// outside the page's image).
+    pub fn unplaced(&self, p: &Placed, doubt: Doubt) -> Placed {
+        Placed { earlier: p.earlier, ..self.whole(p.around, Some(doubt)) }
+    }
+
     /// Place token `k` with the anchors `usable` says may be used.
     pub fn place(&self, k: usize, usable: &dyn Fn(usize) -> bool) -> Placed {
         self.place_by(k, usable, true)
+    }
+
+    /// The anchors of `xs` that lie on the row of `r` and inside `crop`.
+    fn on_row_of(&self, xs: &[Option<usize>], r: &Rect, crop: &Rect) -> Vec<(usize, Rect)> {
+        let crop = clip(crop, self.w, self.h);
+        xs.iter()
+            .flatten()
+            .filter_map(|&i| self.toks[i].anchor.map(|b| (i, b)))
+            .filter(|(_, b)| same_row(b, r) && contains(&crop, b))
+            .collect()
     }
 
     /// [`PageMap::place`], with or without looking for Vision's word
@@ -440,19 +573,16 @@ impl PageMap {
                 class: Class::Exact,
                 crop: t.stored_crop.unwrap_or_else(|| self.crop_of(&region)),
                 mark: Some(b),
+                zone: Vec::new(),
                 anchors: Vec::new(),
                 around: [None, None],
-                capped: false,
-                one_sided: false,
+                doubt: None,
                 word: t.vw,
+                earlier: Some((Class::Exact, b)),
             };
         }
         let before = self.nearest(k, true, usable);
         let after = self.nearest(k, false, usable);
-        let named = |xs: &[Option<usize>], crop: &Rect| -> Vec<(usize, Rect)> {
-            let crop = clip(crop, self.w, self.h);
-            xs.iter().flatten().filter_map(|&i| self.toks[i].anchor.map(|r| (i, r))).filter(|(_, r)| contains(&crop, r)).collect()
-        };
         if let Some(j) = self.found(k, before, after, usable).filter(|_| find) {
             let v = self.vis.as_ref().expect("a found word has geometry");
             let crop = self.crop_of(&v.src_box[j]);
@@ -460,41 +590,45 @@ impl PageMap {
                 class: Class::Found,
                 crop,
                 mark: Some(v.word[j]),
-                anchors: named(&[before, after], &crop),
+                zone: Vec::new(),
+                anchors: self.on_row_of(&[before, after], &v.word[j], &crop),
                 around: [before, after],
-                capped: false,
-                one_sided: false,
+                doubt: None,
                 word: Some(j),
+                earlier: Some((Class::Found, v.word[j])),
             };
         }
         let la = before.filter(|&a| self.toks[a].line == t.line);
         let rb = after.filter(|&b| self.toks[b].line == t.line);
         if la.is_some() || rb.is_some() {
             let span = self.on_line(k, la, rb);
-            let crop = self.crop_of(&span);
+            let (mark, word) = match self.on_row(k, la, rb, usable) {
+                Some(j) => {
+                    let v = self.vis.as_ref().expect("a word on the row has geometry");
+                    (v.word[j], Some(j))
+                }
+                None => (span, None),
+            };
+            let crop = self.crop_of(&mark);
             return Placed {
                 class: Class::Line,
                 crop,
-                mark: Some(span),
-                anchors: named(&[la, rb], &crop),
+                mark: Some(mark),
+                zone: Vec::new(),
+                anchors: self.on_row_of(&[la, rb], &mark, &crop),
                 around: [la, rb],
-                capped: false,
-                one_sided: false,
-                word: None,
+                doubt: None,
+                word,
+                earlier: Some((Class::Line, span)),
             };
         }
-        if before.is_some() || after.is_some() {
-            return self.region(k, before, after, usable);
-        }
-        Placed {
-            class: Class::Whole,
-            crop: Rect { x: 0.0, y: 0.0, width: self.w, height: self.h },
-            mark: None,
-            anchors: Vec::new(),
-            around: [None, None],
-            capped: false,
-            one_sided: false,
-            word: None,
+        match (before, after) {
+            (None, None) => self.whole([None, None], None),
+            (Some(a), Some(b)) => match self.bracket(k, a, b) {
+                Ok(zone) => self.region(zone, [Some(a), Some(b)], &[a, b]),
+                Err(doubt) => self.whole([Some(a), Some(b)], Some(doubt)),
+            },
+            (Some(_), None) | (None, Some(_)) => self.whole([before, after], Some(Doubt::OneSide)),
         }
     }
 
@@ -546,18 +680,56 @@ impl PageMap {
         out
     }
 
-    /// The box of the Vision lines between anchors `a` and `b` (both
-    /// given): the smaller of the two windows ([`PageMap::windows`]) when it
-    /// holds some words and no more than a few times the reference's words
-    /// between them; lines far taller than `lh` left out.
-    fn window_box(&self, a: usize, b: usize, lh: f64) -> Option<Rect> {
+    /// Token `k`'s Vision word on its anchor's row, by its place: the Vision
+    /// words on the row of anchor `la` after it (up to anchor `rb` when that
+    /// is on the same row after it, else to the row's end), or of `rb`
+    /// before it, are exactly as many as the reference's tokens there (on
+    /// the token's line); the one at the token's place, when no usable
+    /// anchor owns it.
+    fn on_row(&self, k: usize, la: Option<usize>, rb: Option<usize>, usable: &dyn Fn(usize) -> bool) -> Option<usize> {
         let v = self.vis.as_ref()?;
-        let between = (a + 1..b).filter(|&i| self.toks[i].in_text).count();
-        let w = self.windows(Some(a), Some(b)).into_iter().filter(|w| !w.is_empty()).min_by_key(Vec::len)?;
-        if w.len() > WINDOW_FACTOR * between + WINDOW_SLACK {
-            return None;
+        let counted = |i: usize| self.toks[i].in_text || i == k;
+        let line = self.lines[self.toks[k].line].clone();
+        let free = |j: usize| self.owner[j].is_none_or(|o| o == k || !usable(o));
+        // The row's words from anchor word `from` on, one way, up to `to`.
+        let walk = |from: usize, forward: bool, to: Option<usize>| -> Option<Vec<usize>> {
+            let at = v.row_pos[from];
+            let mut out = Vec::new();
+            let mut p = at;
+            loop {
+                let step = if forward { Some(p + 1).filter(|&p| p < v.row.len()) } else { p.checked_sub(1) };
+                let Some(q) = step else { return to.is_none().then_some(out) };
+                p = q;
+                let j = v.row[p];
+                if Some(j) == to {
+                    return Some(out);
+                }
+                if !same_row(&v.word[j], &v.word[from]) {
+                    return to.is_none().then_some(out);
+                }
+                out.push(j);
+            }
+        };
+        let pick = |words: Vec<usize>, toks: Vec<usize>| -> Option<usize> {
+            let at = toks.iter().position(|&i| i == k)?;
+            (words.len() == toks.len()).then(|| words[at]).filter(|&j| free(j))
+        };
+        let wa = la.and_then(|a| self.toks[a].vw);
+        let wb = rb.and_then(|b| self.toks[b].vw);
+        match (la, wa, rb, wb) {
+            (Some(a), Some(ja), Some(b), Some(jb)) if same_row(&v.word[ja], &v.word[jb]) && v.row_pos[ja] < v.row_pos[jb] => {
+                pick(walk(ja, true, Some(jb))?, (a + 1..b).filter(|&i| counted(i)).collect())
+            }
+            (Some(a), Some(ja), _, _) if rb.is_none() => {
+                pick(walk(ja, true, None)?, (a + 1..line.end).filter(|&i| counted(i)).collect())
+            }
+            (_, _, Some(b), Some(jb)) if la.is_none() => {
+                let mut words = walk(jb, false, None)?;
+                words.reverse();
+                pick(words, (line.start..b).filter(|&i| counted(i)).collect())
+            }
+            _ => None,
         }
-        w.iter().map(|&j| v.src_box[j]).filter(|l| l.height <= 4.0 * lh).reduce(|p, q| union(&p, &q))
     }
 
     /// The estimated span of token `k` on its reference line from the
@@ -625,150 +797,104 @@ impl PageMap {
         (x1 - cw * len(k), x1, r.y, r.bottom(), cw)
     }
 
-    /// Where token `k` most likely is when its anchors `a` and `b` are far
-    /// apart: among Vision's words between them (both orders) with its
-    /// Vision text or its own text, the one whose place in the window is
-    /// nearest the token's place among the reference's words between them;
-    /// that word's line box.
-    fn guess(&self, k: usize, a: Option<usize>, b: Option<usize>, usable: &dyn Fn(usize) -> bool) -> Option<Rect> {
-        let v = self.vis.as_ref()?;
-        let t = &self.toks[k];
-        let texts: Vec<&str> = t.vision.iter().map(String::as_str).chain([t.text.as_str()]).collect();
-        let (lo, hi) = (a.map_or(0, |a| a + 1), b.unwrap_or(self.toks.len()));
-        let counted: Vec<usize> = (lo..hi).filter(|&i| self.toks[i].in_text || i == k).collect();
-        let at = counted.iter().position(|&i| i == k)? as f64;
-        let rel = (at + 0.5) / counted.len() as f64;
-        let free = |j: usize| texts.contains(&v.text[j].as_str()) && self.owner[j].is_none_or(|o| o == k || !usable(o));
-        let mut best: Option<(f64, usize)> = None;
-        for w in self.windows(a, b) {
-            let n = w.len() as f64;
-            for (p, &j) in w.iter().enumerate() {
-                if free(j) {
-                    let d = ((p as f64 + 0.5) / n - rel).abs();
-                    if best.is_none_or(|(bd, _)| d < bd) {
-                        best = Some((d, j));
-                    }
-                }
-            }
-        }
-        // Not between them in either order: its text once on the page.
-        let j = best.map(|(_, j)| j).or_else(|| {
-            let all: Vec<usize> = (0..v.word.len()).filter(|&j| free(j)).collect();
-            if let [j] = all[..] { Some(j) } else { None }
-        })?;
-        Some(v.src_box[j])
+    /// Anchor `i`'s Vision line (its own box without geometry).
+    fn line_box(&self, i: usize) -> Rect {
+        let a = self.toks[i].anchor.expect("an anchor");
+        self.vis.as_ref().zip(self.toks[i].vw).map_or(a, |(v, j)| v.src_box[j])
     }
 
-    /// Class 3: the band between the anchors `a` (before) and `b` (after).
-    fn region(&self, k: usize, a: Option<usize>, b: Option<usize>, usable: &dyn Fn(usize) -> bool) -> Placed {
-        let anchor = |i: usize| self.toks[i].anchor.expect("an anchor");
-        let shown: Vec<usize> = [a, b].into_iter().flatten().collect();
-        let lh = shown.iter().map(|&i| anchor(i).height).fold(0.0, f64::max);
-        let lh = if lh > 0.0 { lh } else { 0.012 * self.h };
-        let margin = MARGIN_LINES * lh;
-        let cap = CAP * self.h;
-        let lines_to = |i: usize| self.toks[k].line.abs_diff(self.toks[i].line);
-        let fits = |r: &Rect| r.height + 2.0 * margin <= cap;
-        let win = match (a, b) {
-            (Some(a), Some(b)) => self.window_box(a, b, lh),
-            _ => None,
-        };
-        // The anchors in reading order (or Vision's words between them) and
-        // the band from one to the other.
-        let both = match (a, b) {
-            (Some(a), Some(b)) if anchor(a).y <= anchor(b).bottom() || win.is_some() => {
-                Some(win.iter().fold(union(&anchor(a), &anchor(b)), |p, q| union(&p, q)))
-            }
-            _ => None,
-        };
-        let inside = |band: &Rect| -> Vec<usize> {
-            shown
-                .iter()
-                .copied()
-                .filter(|&o| anchor(o).y >= band.y - margin && anchor(o).bottom() <= band.bottom() + margin)
-                .collect()
-        };
-        let (y0, y1, used, capped) = match (both, win) {
-            (Some(band), _) if fits(&band) => (band.y - margin, band.bottom() + margin, shown.clone(), false),
-            (_, Some(w)) if fits(&w) => (w.y - margin, w.bottom() + margin, inside(&w), false),
-            _ if let Some(g) = self.guess(k, a, b, usable) => {
-                let c = g.y + g.height / 2.0;
-                let band = Rect { y: c - cap / 2.0, height: cap, ..g };
-                (
-                    band.y,
-                    band.bottom(),
-                    inside(&Rect { y: band.y + margin, height: cap - 2.0 * margin, ..g }),
-                    a.is_some() && b.is_some(),
-                )
-            }
-            // One column from one anchor down to the other: the token's
-            // line interpolated between them by its reference line.
-            (_, _)
-                if let (Some(a), Some(b)) = (a, b)
-                    && anchor(a).bottom() <= anchor(b).y
-                    && self.toks[b].line > self.toks[a].line =>
-            {
-                let (ra, rb) = (anchor(a), anchor(b));
-                let f = (self.toks[k].line - self.toks[a].line) as f64 / (self.toks[b].line - self.toks[a].line) as f64;
-                let c = ra.y + ra.height / 2.0 + f * (rb.y + rb.height / 2.0 - ra.y - ra.height / 2.0);
-                let band = Rect { x: ra.x.min(rb.x), y: c - cap / 2.0, width: 1.0, height: cap };
-                (band.y, band.bottom(), inside(&Rect { y: band.y + margin, height: cap - 2.0 * margin, ..band }), true)
-            }
-            _ => {
-                let near = match (a, b) {
-                    (Some(a), Some(b)) => {
-                        if lines_to(a) <= lines_to(b) {
-                            a
-                        } else {
-                            b
-                        }
-                    }
-                    (Some(x), None) | (None, Some(x)) => x,
-                    (None, None) => unreachable!("region needs an anchor"),
-                };
-                let r = anchor(near);
-                let (y0, y1) = if Some(near) == a {
-                    (r.y - margin, r.y - margin + cap)
-                } else {
-                    (r.bottom() + margin - cap, r.bottom() + margin)
-                };
-                let mut used = vec![near];
-                // The other anchor too, when it lies in the band.
-                for o in shown.iter().copied().filter(|&o| o != near) {
-                    let ro = anchor(o);
-                    if ro.y >= y0 && ro.bottom() <= y1 {
-                        used.push(o);
-                    }
-                }
-                (y0, y1, used, a.is_some() && b.is_some())
-            }
-        };
-        let mut x = used
-            .iter()
-            .map(|&i| anchor(i))
-            .chain(win.filter(|w| w.y >= y0 && w.bottom() <= y1))
-            .reduce(|p, q| union(&p, &q))
-            .unwrap_or(Rect { x: 0.0, y: y0, width: self.w, height: y1 - y0 });
-        if let Some(v) = &self.vis {
-            for l in v.lines.iter().filter(|l| {
-                let c = l.y + l.height / 2.0;
-                c >= y0 && c <= y1 && l.height <= 4.0 * lh
-            }) {
-                x = union(&x, l);
-            }
-        } else {
-            x = Rect { x: 0.0, width: self.w, ..x };
+    /// The line height near anchors `xs`.
+    fn line_height(&self, xs: &[usize]) -> f64 {
+        let lh = xs.iter().filter_map(|&i| self.toks[i].anchor).map(|r| r.height).fold(0.0, f64::max);
+        if lh > 0.0 { lh } else { 0.012 * self.h }
+    }
+
+    /// Vision's lines no taller than four line heights, with `keep`.
+    fn lines_where(&self, lh: f64, keep: impl Fn(&Rect) -> bool) -> Vec<Rect> {
+        self.vis.as_ref().map_or_else(Vec::new, |v| v.lines.iter().filter(|l| l.height <= 4.0 * lh && keep(l)).copied().collect())
+    }
+
+    /// Class 3: the zone between anchor `a` (before token `k`) and `b`
+    /// (after it), when they bracket a place (see the module docs).
+    fn bracket(&self, k: usize, a: usize, b: usize) -> Result<Vec<Rect>, Doubt> {
+        let (ra, rb) = (self.toks[a].anchor.expect("an anchor"), self.toks[b].anchor.expect("an anchor"));
+        if self.vis.is_none() {
+            return Err(Doubt::NoLines);
         }
-        let crop = Rect { x: x.x - margin, y: y0, width: x.width + 2.0 * margin, height: y1 - y0 };
+        if same_row(&ra, &rb) {
+            return Err(Doubt::Row);
+        }
+        if centre_y(&rb) < centre_y(&ra) {
+            return Err(Doubt::Order);
+        }
+        if rb.bottom() - ra.y > CAP * self.h {
+            return Err(Doubt::Far);
+        }
+        let lh = self.line_height(&[a, b]);
+        let (la, lb) = (self.line_box(a), self.line_box(b));
+        // One column; or, outside tables, a row read across into the next
+        // (the later anchor's line starts further left); else another column.
+        let column = overlap_x(&la, &lb) > 0.0;
+        let (x0, x1) = if column {
+            (la.x.min(lb.x), la.right().max(lb.right()))
+        } else if lb.x < la.x && !self.toks[k].tabular {
+            (0.0, self.w)
+        } else {
+            return Err(Doubt::Column);
+        };
+        let between =
+            |l: &Rect| !same_row(l, &ra) && !same_row(l, &rb) && centre_y(l) > centre_y(&ra) && centre_y(l) < centre_y(&rb);
+        // Reference lines strictly between theirs (the token's among them),
+        // against the rows of Vision lines between them in their column.
+        let ref_lines = self.toks[b].line.saturating_sub(self.toks[a].line + 1).max(1);
+        let side = |l: &Rect| l.right() > x0 && l.x < x1;
+        let rows = rows_of(self.lines_where(lh, |l| side(l) && between(l))).len();
+        if rows > ref_lines + ROW_SLACK || rows > MAX_ROWS {
+            return Err(Doubt::Far);
+        }
+        // The rest of the earlier anchor's row, the rows between (the page's
+        // width), the start of the later anchor's row.
+        let tail = self
+            .lines_where(lh, |l| same_row(l, &ra) && l.right() > ra.right() + 1.0)
+            .into_iter()
+            .reduce(|p, q| union(&p, &q))
+            .map(|l| Rect {
+                x: ra.right(),
+                y: l.y.min(ra.y),
+                width: l.right() - ra.right(),
+                height: l.bottom().max(ra.bottom()) - l.y.min(ra.y),
+            });
+        let mid = self.lines_where(lh, between).into_iter().reduce(|p, q| union(&p, &q));
+        let head =
+            self.lines_where(lh, |l| same_row(l, &rb) && l.x < rb.x - 1.0).into_iter().reduce(|p, q| union(&p, &q)).map(|l| {
+                Rect { x: l.x, y: l.y.min(rb.y), width: rb.x - l.x, height: l.bottom().max(rb.bottom()) - l.y.min(rb.y) }
+            });
+        let zone: Vec<Rect> = tail.into_iter().chain(mid).chain(head).collect();
+        if zone.is_empty() {
+            // The end of one line and the start of the next, nothing between:
+            // a strip after the one and before the other.
+            return Ok(vec![
+                Rect { x: ra.right(), y: ra.y, width: lh, height: ra.height },
+                Rect { x: rb.x - lh, y: rb.y, width: lh, height: rb.height },
+            ]);
+        }
+        Ok(zone)
+    }
+
+    /// A class 3 placement: `zone` outlined, the anchors `xs` too.
+    fn region(&self, zone: Vec<Rect>, around: [Option<usize>; 2], xs: &[usize]) -> Placed {
+        let anchors: Vec<(usize, Rect)> = xs.iter().filter_map(|&i| self.toks[i].anchor.map(|r| (i, r))).collect();
+        let all = zone.iter().chain(anchors.iter().map(|(_, r)| r)).copied().reduce(|p, q| union(&p, &q)).expect("a zone");
         Placed {
             class: Class::Region,
-            crop,
+            crop: self.crop_of(&all),
             mark: None,
-            anchors: used.iter().map(|&i| (i, anchor(i))).collect(),
-            around: [a, b],
-            capped,
-            one_sided: a.is_none() || b.is_none(),
+            zone,
+            anchors,
+            around,
+            doubt: None,
             word: None,
+            earlier: None,
         }
     }
 }
@@ -787,18 +913,14 @@ pub struct CheckRow {
     pub mark_exact: usize,
     /// Sum of the mark's width over the true box's width.
     pub width_ratio: f64,
-    /// Crops taller than [`CAP`] of the page.
-    pub over_cap: usize,
-    /// Class 3 crops capped next to one anchor, and of those the true box
-    /// inside the crop.
-    pub capped: usize,
-    pub capped_has: usize,
+    /// Items with a zone (class 3), and of those the zone holds the true
+    /// box's centre.
+    pub zoned: usize,
+    pub zone_has: usize,
 }
 
 impl CheckRow {
     fn add(&mut self, o: &Self) {
-        self.capped += o.capped;
-        self.capped_has += o.capped_has;
         self.n += o.n;
         self.crop_has += o.crop_has;
         self.marked += o.marked;
@@ -806,15 +928,17 @@ impl CheckRow {
         self.mark_centre += o.mark_centre;
         self.mark_exact += o.mark_exact;
         self.width_ratio += o.width_ratio;
-        self.over_cap += o.over_cap;
+        self.zoned += o.zoned;
+        self.zone_has += o.zone_has;
     }
 }
 
 /// The location check: per scenario (`one`: the anchor alone left out;
-/// `line`: every anchor of its reference line left out) and class.
+/// `line`: every anchor of its reference line left out), class and whether
+/// the anchor is tabular (its own flags or a grid row, [`super::table`]).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Check {
-    pub rows: BTreeMap<(&'static str, Class), CheckRow>,
+    pub rows: BTreeMap<(&'static str, bool, Class), CheckRow>,
     pub pages: usize,
     pub pages_with_geometry: usize,
 }
@@ -838,39 +962,49 @@ impl Check {
             "location check: every anchor (a precise token with its Vision word) placed as if its box were unknown,\n\
              against its true box; {} pages, {} with Vision's words.\n\
              one = the anchor alone left out; line = every anchor of its reference line left out;\n\
-             -nf = the same without looking for Vision's word (classes 2 and 3 measured on their own).\n\
+             -nf = the same without looking for Vision's word (classes 2 and 3 measured on their own);\n\
+             table = anchors in tabular content, other = the rest.\n\
              crop% = true box inside the crop; mark: overlaps% / holds its centre% / is the true box% (found) /\n\
-             mean width over the true box's",
+             mean width over the true box's; zone% = the class 3 zone holds the true box's centre",
             self.pages, self.pages_with_geometry
         );
         let _ = writeln!(
             s,
-            "  {:<7} {:<7} {:>8} {:>7} {:>8} {:>9} {:>8} {:>8} {:>7} {:>8} {:>7} {:>8}",
-            "left", "class", "n", "crop%", "marked", "overlap%", "centre%", "exact%", "width", "over-cap", "capped", "capped%"
+            "  {:<7} {:<5} {:<8} {:>8} {:>7} {:>8} {:>9} {:>8} {:>8} {:>7} {:>7}",
+            "left", "", "class", "n", "crop%", "marked", "overlap%", "centre%", "exact%", "width", "zone%"
         );
         for scenario in ["one", "line", "one-nf", "line-nf"] {
-            let mut all = CheckRow::default();
-            for c in Class::ALL {
-                let Some(r) = self.rows.get(&(scenario, c)) else { continue };
-                all.add(r);
+            for tab in [false, true] {
+                let mut all = CheckRow::default();
+                for c in Class::ALL {
+                    let Some(r) = self.rows.get(&(scenario, tab, c)) else { continue };
+                    all.add(r);
+                    let _ = writeln!(
+                        s,
+                        "  {:<7} {:<5} {:<8} {:>8} {:>7} {:>8} {:>9} {:>8} {:>8} {:>7} {:>7}",
+                        scenario,
+                        if tab { "table" } else { "other" },
+                        c.key(),
+                        r.n,
+                        pct(r.crop_has, r.n),
+                        r.marked,
+                        pct(r.mark_overlaps, r.marked),
+                        pct(r.mark_centre, r.marked),
+                        if matches!(c, Class::Found | Class::Line) { pct(r.mark_exact, r.marked) } else { "-".to_owned() },
+                        if r.marked == 0 { "-".to_owned() } else { format!("{:.2}", r.width_ratio / r.marked as f64) },
+                        pct(r.zone_has, r.zoned)
+                    );
+                }
                 let _ = writeln!(
                     s,
-                    "  {:<7} {:<7} {:>8} {:>7} {:>8} {:>9} {:>8} {:>8} {:>7} {:>8} {:>7} {:>8}",
+                    "  {:<7} {:<5} {:<8} {:>8} {:>7}",
                     scenario,
-                    c.key(),
-                    r.n,
-                    pct(r.crop_has, r.n),
-                    r.marked,
-                    pct(r.mark_overlaps, r.marked),
-                    pct(r.mark_centre, r.marked),
-                    if c == Class::Found { pct(r.mark_exact, r.marked) } else { "-".to_owned() },
-                    if r.marked == 0 { "-".to_owned() } else { format!("{:.2}", r.width_ratio / r.marked as f64) },
-                    r.over_cap,
-                    r.capped,
-                    pct(r.capped_has, r.capped)
+                    if tab { "table" } else { "other" },
+                    "all",
+                    all.n,
+                    pct(all.crop_has, all.n)
                 );
             }
-            let _ = writeln!(s, "  {:<7} {:<7} {:>8} {:>7}", scenario, "all", all.n, pct(all.crop_has, all.n));
         }
         s
     }
@@ -879,9 +1013,12 @@ impl Check {
 /// The location check of one page (see the module docs).
 pub fn check(map: &PageMap) -> Check {
     let mut out = Check { pages: 1, pages_with_geometry: usize::from(map.has_geometry()), ..Check::default() };
+    let vlines: Vec<Rect> = map.vision_lines().map(<[Rect]>::to_vec).unwrap_or_default();
+    let words: Vec<usize> = map.line_texts().iter().map(Vec::len).collect();
     for k in map.anchored() {
         let truth = map.toks[k].anchor.expect("an anchor");
         let line = map.toks[k].line;
+        let tab = map.toks[k].tabular || map.src_of(k, None).is_some_and(|s| super::table::grid_row(&vlines, &words, s));
         let one = |i: usize| i != k;
         let off_line = |i: usize| map.toks[i].line != line;
         for (scenario, usable, find) in [
@@ -892,19 +1029,19 @@ pub fn check(map: &PageMap) -> Check {
         ] {
             let p = map.place_by(k, usable, find);
             let crop = clip(&p.crop, map.w, map.h);
-            let r = out.rows.entry((scenario, p.class)).or_default();
+            let r = out.rows.entry((scenario, tab, p.class)).or_default();
             r.n += 1;
             r.crop_has += usize::from(contains(&crop, &truth));
-            r.over_cap += usize::from(crop.height > CAP * map.h + 1.0);
-            r.capped += usize::from(p.capped);
-            r.capped_has += usize::from(p.capped && contains(&crop, &truth));
             if let Some(m) = p.mark {
                 r.marked += 1;
                 r.mark_overlaps += usize::from(overlaps(&m, &truth));
-                let (cx, cy) = (truth.x + truth.width / 2.0, truth.y + truth.height / 2.0);
-                r.mark_centre += usize::from(cx >= m.x && cx <= m.right() && cy >= m.y && cy <= m.bottom());
+                r.mark_centre += usize::from(holds_centre(&m, &truth));
                 r.mark_exact += usize::from(rounded(&m) == rounded(&truth));
                 r.width_ratio += m.width / truth.width.max(1.0);
+            }
+            if !p.zone.is_empty() {
+                r.zoned += 1;
+                r.zone_has += usize::from(p.zone.iter().any(|z| holds_centre(z, &truth)));
             }
         }
     }

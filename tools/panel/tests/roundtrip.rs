@@ -340,10 +340,48 @@ fn review_page_script_in_headless_chrome() {
     // twice, the earlier answer is superseded once, and survives an import.
     assert_eq!(
         v["supersede"],
-        json!({"openBefore": true, "openAfter": false, "superseded": ["absent"], "current": ["skip"], "scheme": [2],
+        json!({"openBefore": true, "openAfter": false, "superseded": ["absent"], "current": ["skip"], "scheme": [3],
                "reimported": 1, "reexported": 1}),
         "{v}"
     );
+    // Items with no reliable location are set aside by default, with the
+    // items' locations made so for the test (even ones located, odd ones
+    // class 4): out of the queue and the counts, never given a ruling; the
+    // box brings them back; a ruling made then stays when they are set
+    // aside again; the choice is stored with the progress.
+    let odd = n / 2;
+    let even = n - odd;
+    let a = &v["aside"];
+    assert_eq!((&a["off"]["aside"], &a["off"]["queued"], &a["off"]["counted"]), (&json!(odd), &json!(even), &json!(even)), "{v}");
+    assert_eq!((&a["off"]["done"], &a["off"]["rulings"], &a["off"]["first"]), (&json!(0), &json!(0), &json!(0)), "{v}");
+    assert_eq!(a["off"]["header"], format!("0 of {even} done · {odd} set aside"), "{v}");
+    assert!(a["off"]["summary"].as_str().unwrap().starts_with(&format!("{even} items on ")), "{v}");
+    assert_eq!(a["off"]["line"], format!("set aside: {odd} with no reliable location."), "{v}");
+    // Next and previous skip the set-aside items and stop at either end.
+    assert_eq!(
+        (&a["nextFromFirst"], &a["nextAgain"], &a["previous"], &a["previousFromFirst"]),
+        (&json!(2), &json!(4), &json!(2), &json!(0)),
+        "{v}"
+    );
+    assert_eq!(a["n"], 2, "{v}");
+    let last = if n % 2 == 1 { n - 1 } else { n - 2 };
+    assert_eq!(a["pastEnd"], json!([last, last]), "{v}");
+    assert_eq!(a["box"], json!({"present": true, "checked": false}), "{v}");
+    assert_eq!(
+        (&a["on"]["aside"], &a["on"]["queued"], &a["on"]["counted"], &a["on"]["rulings"]),
+        (&json!(0), &json!(n), &json!(n), &json!(0)),
+        "{v}"
+    );
+    assert_eq!(a["on"]["header"], format!("0 of {n} done"), "{v}");
+    assert_eq!(a["on"]["line"], format!("no reliable location: {odd} in the queue."), "{v}");
+    assert_eq!((&a["on"]["stored"], &a["nextFromFirstOn"]), (&json!(true), &json!(1)), "{v}");
+    assert_eq!(
+        (&a["ruled"]["aside"], &a["ruled"]["queued"], &a["ruled"]["done"], &a["ruled"]["rulings"], &a["ruled"]["ruling"]),
+        (&json!(odd - 1), &json!(even), &json!(1), &json!(1), &json!("wrong_place")),
+        "{v}"
+    );
+    assert_eq!(a["ruled"]["line"], format!("set aside: {} with no reliable location.", odd - 1), "{v}");
+    assert_eq!((&a["savedBefore"], &a["reload"], &a["legacy"]), (&json!(false), &json!(true), &json!(false)), "{v}");
     let rulings = &v["export"]["rulings"];
     let actions: Vec<&str> = rulings.as_array().unwrap().iter().map(|r| r["action"].as_str().unwrap()).collect();
     // Disputes: choose, unreadable, other, skip; the audit: correct (the
@@ -393,6 +431,13 @@ fn review_page_script_in_headless_chrome() {
     assert_eq!(
         (c["export_is_input"].clone(), c["exported"].as_u64(), c["done"].as_u64()),
         (json!(true), Some(8), Some(7)),
+        "{c}"
+    );
+    // Every item here has no location: the eight ruled ones are counted, the
+    // other items are set aside and none is in the queue.
+    assert_eq!(
+        (&c["aside"], &c["queued"], &c["counted"], &c["include_aside"]),
+        (&json!(n - 8), &json!(0), &json!(8), &json!(false)),
         "{c}"
     );
     assert_eq!(c["queue"].as_array().unwrap().iter().map(|r| r[1].as_u64().unwrap()).sum::<u64>(), n as u64);

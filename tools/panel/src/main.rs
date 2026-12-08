@@ -345,18 +345,34 @@ fn run() -> Result<(), String> {
             type L = panel::review::locate::Class;
             let n = |c: L| built.classes.get(&c).copied().unwrap_or(0);
             println!(
-                "  location: 1 exact {} + word found {}, 2 on a located line {}, 3 between located words {}, 4 cannot be located {}",
+                "  location: 1 exact {} + word found {}, 2 on a located line {}, 3 between located words {}, \
+                 4 no reliable location {} + cannot be located {}",
                 n(L::Exact),
                 n(L::Found),
                 n(L::Line),
                 n(L::Region),
+                n(L::Unplaced),
                 n(L::Whole)
+            );
+            let doubts: Vec<String> = built.doubts.iter().map(|(d, n)| format!("{d} {n}")).collect();
+            let a = built.region_apart;
+            println!(
+                "  no reliable location, why: {}; class 3 between two anchors, how far apart (centres, line heights): \
+                 <1 {}, <2 {}, <5 {}, <10 {}, <25 {}, more {}",
+                if doubts.is_empty() { "none".to_owned() } else { doubts.join(", ") },
+                a[0],
+                a[1],
+                a[2],
+                a[3],
+                a[4],
+                a[5]
             );
             if opts.prior.is_some() {
                 let p = |c: L| built.prior_place.get(&c).copied().unwrap_or(0);
                 println!(
                     "  prior rulings: {} attached, {} stale (candidates differ), {} for no item (kept in the export); \
-                     marked wrong place: {} now exact, {} found, {} line, {} region, {} cannot be located; {} re-queued first",
+                     marked wrong place: {} now exact, {} found, {} line, {} region, {} no reliable location, {} cannot be \
+                     located; {} shown at another place now, re-queued first",
                     built.prior_attached,
                     built.prior_stale,
                     built.prior_outside,
@@ -364,12 +380,13 @@ fn run() -> Result<(), String> {
                     p(L::Found),
                     p(L::Line),
                     p(L::Region),
+                    p(L::Unplaced),
                     p(L::Whole),
                     built.requeued
                 );
                 println!(
-                    "  asked again on scheme {}: {} earlier rulings reopened; {} superseded rulings of the file kept in the export",
-                    panel::review::SCHEME,
+                    "  asked again since scheme {}: {} earlier rulings reopened; {} superseded rulings of the file kept in the export",
+                    panel::review::REASK_SCHEME,
                     built.reopened,
                     built.superseded
                 );
@@ -381,7 +398,7 @@ fn run() -> Result<(), String> {
             );
             let g = built.groups;
             println!(
-                "  queue: re-queued {}, asked again {}, audit {}, dispute {}, cannot be located {}",
+                "  queue: re-queued {}, asked again {}, audit {}, dispute {}, no location (class 4) {}",
                 g[0], g[1], g[2], g[3], g[4]
             );
             println!(
@@ -417,6 +434,14 @@ fn run() -> Result<(), String> {
                 "  {:<28} {:>6} {:>6} {:>6} {:>6} {:>6} {:>8} {:>6} {:>6} {:>6}",
                 "all", sum.drawn, sum.fragments, sum.tabular, sum.rows, sum.headers, sum.reopened, sum.kept, sum.done, sum.open
             );
+            println!(
+                "  as the page opens: {} items counted, {} done, {} open in the queue; set aside: {} with no reliable location \
+                 and no answer (left out of the queue and the counts, no ruling recorded; a box on the page brings them back)",
+                built.items - built.set_aside,
+                sum.done,
+                sum.open - built.set_aside,
+                built.set_aside
+            );
             if let Some(s) = built.scaling {
                 println!(
                     "  crops at {:.0} dpi (whole pages {:.0} dpi, never below {:.0}), JPEG quality {:.2}",
@@ -447,13 +472,18 @@ fn run() -> Result<(), String> {
             let refdir = a.root.join("reference");
             let geo = panel::review::geometry_lookup(&refdir, &a.root, &pages)?;
             print!("{}", panel::review::locate_check(&refdir, &geo)?.table());
+            let outlines = panel::review::shown_check(&refdir, &geo)?;
+            print!("{}", outlines.table());
             print!("{}", panel::review::fragment_check(&refdir)?.table());
             // The readings, read only: the rows the consensus rebuilt.
             let store = Store::open_existing(&a.root)?;
             let up_root = a.root.join("upright");
             let upright = if up_root.join("runs.jsonl").is_file() { Some(Store::open_existing(&up_root)?) } else { None };
             print!("{}", panel::review::table_check(&a.root, &pages, &store, upright.as_ref())?.table());
-            Ok(())
+            match outlines.violations() {
+                0 => Ok(()),
+                n => Err(format!("{n} items claim a place with no outline in view (see the outline check)")),
+            }
         }
         "accept" => {
             let refdir = a.root.join("reference");

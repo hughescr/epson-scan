@@ -2285,24 +2285,52 @@ evidence it has, and says which, with a class number:
    (its Vision reading, else its text) between the token's nearest anchors
    (precise tokens: their Vision words are known), in the reference's order
    and in Vision's row order, outlined.
-2. *on a located line*: an anchor on the token's reference line shares its
-   Vision row; a dashed outline marks only the span where the token should
-   be, interpolated by character offset between the nearest anchors of that
-   line (extrapolated past the last one), and those anchors are outlined in
-   blue.
-3. *between located words*: no anchor on its line; the crop spans the
-   nearest anchors before and after it in reading order (outlined in blue
-   and named in the caption, "between ‹word› and ‹word›") with two text
-   lines of margin, at most a quarter of the page high. Anchors further
-   apart give a crop of that height around the Vision word that best fits
-   the token's place, else next to the nearer anchor, and the caption says
-   so.
-4. *cannot be located*: no anchor on the page; the whole page.
+2. *on a located line*: an anchor on the token's reference line. When
+   Vision's words on the anchor's row between it and the next anchor of the
+   line (or the row's end) are exactly as many as the reference's tokens
+   there, the token's word is the one at its place among them; otherwise a
+   dashed outline marks the span where it should be by character offset,
+   interpolated between the line's anchors on one row, else extrapolated
+   from the nearer one. Only the anchors on the outline's row are outlined
+   in blue.
+3. *between located words*: no anchor on its line, and the nearest anchors
+   before and after it in reading order (outlined in blue and named in the
+   caption, "between ‹word› and ‹word›") bracket a place on the page: the
+   later on a row below the earlier's; their Vision lines overlap side by
+   side (one column), or, for a token that is not tabular by its own
+   flags, the later's line starts further left (a row read across); at most
+   one more row of Vision lines between them in their column than the
+   reference has lines between them, and at most six (`MAX_ROWS`); at most a
+   quarter of the page's height apart. The dashed *zone* is the rest of the
+   earlier anchor's row, the Vision lines between the two rows, and the
+   start of the later anchor's row.
+4. *no reliable location*: anchors on the page, but none of the above holds
+   (an anchor on one side only, the later above the earlier, both on one
+   row although the text puts a line between them, in different columns,
+   too far apart, no Vision lines, or the place found lies outside the
+   image); or *cannot be located*: no anchor on the page. The whole page,
+   nothing outlined; the caption says why and asks to search the page.
 
-The queue: first the items ruled "wrong place shown" before that are
-located now (classes 1 to 3), then the items asked again (below), then the
-audit strata, then the dispute buckets, last the items that cannot be
-located; within each, the draw's order (bucket, then page in reading order).
+A located item (classes 1 to 3) always has its own outline (word, span or
+zone) inside its crop: a place with nothing to draw in the image is class 4
+("outside the image"). The class 3 rules are those that `locate-check`
+measures reliable; a zone from one anchor alone, or between two anchors on
+one row, held the true word too seldom to be shown.
+
+The queue: first the items ruled "wrong place shown" before that are shown
+at another place now (below), then the items asked again (below), then the
+audit strata, then the dispute buckets, last the items with no location
+(class 4); within each, the draw's order (bucket, then page in reading
+order). The page sets aside the class 4 items that have no ruling: they are
+left out of the queue (next, previous, the first open item) and of the open
+and progress counts, and the overview says "set aside: N with no reliable
+location" on a line of its own, with a box ("ask them too") that brings them
+into the queue and the counts. The box is kept with the page's progress in
+the browser, off by default. The page records no ruling for a set-aside item
+(no "skip"): the export holds only what was ruled, so `estimate`,
+`rulings-report` and `apply-rulings` see them as unanswered. A ruling on a
+class 4 item stays as it is, counted and exported whether or not the box is
+ticked.
 Under the crop the item shows its reference line with the token marked and
 at most one line above and below, each on its own line: where a reference
 line joins pieces that are on different Vision lines, it is split there,
@@ -2369,8 +2397,14 @@ item also says in one line what differs, run by run (`2 vs 3 × `*``).
 `locate-check` measures the location on every anchor (writes nothing): it
 places each as if its box were unknown (the anchor alone left out, or every
 anchor of its line), with and without looking for its Vision word, and
-prints per class how often the crop holds the true box and how often the
-outline overlaps it. It then checks the whole values on every page (groups
+prints per class, for tabular anchors and the rest apart, how often the
+crop holds the true box, how often the outline overlaps it or holds its
+centre, and how often the class 3 zone holds its centre. It then shows
+every token in a review bucket as the page shows it and counts, per class,
+the items with their own outline in view and the *violations* (a place
+claimed, classes 1 to 3, with no outline in view); it prints why the class 4
+items have no location and how far apart the anchors of class 3 items are,
+and exits with an error if there is any violation. It then checks the whole values on every page (groups
 where every reader has the same characters have them in the reference's
 parts too; a reading cut as the reference cuts it splits back to that
 reader's own votes; every split keeps the reading's characters) and the
@@ -2393,9 +2427,10 @@ value, 0 type it (Enter); on an audit item c correct (the reference's whole
 value), w type it. Text present or absent: the keys above. Everywhere: l
 "wrong place shown" (the crop does not show
 this token: a location fault, recorded in the export, never an answer); on
-an item that cannot be located, d dismisses it as such (recorded as "wrong
-place shown"); arrows or j/k move, n the next open item, Esc the overview,
-which gives per bucket and per location class the items done and open.
+an item with no location (class 4), d dismisses it as such (recorded as
+"wrong place shown"); arrows or j/k move (skipping set-aside items), n the next
+open item, Esc the overview, which gives per bucket and per location class the
+items done and open in the queue, and the set-aside line with its box.
 Progress (rulings so far and the position) is kept in the browser's
 `localStorage` under a key bound to the reference's generation id and the
 review id, so a page built from another reference or frame starts afresh,
@@ -2408,17 +2443,27 @@ its usual permissions (often readable by other local users), so move it to
 `review --rulings FILE` embeds the rulings of a file of the same generation
 and review id (the same seed and sample sizes; anything else is refused):
 their items open as done and can be changed, rulings in this browser take
-precedence, and "Clear progress" leaves the embedded ones. An item ruled
-"wrong place shown" that is located now is open again and queued first; a
-new ruling replaces the old one. The page's questions have a *scheme*
-(now 2): every presence item, and every whole-value item in the amount,
-date, identifier and other-number buckets, ruled under scheme 1 is asked
-again (open, queued after the re-queued items); a ruling on a whole value
-in another bucket stays done. The page applies these rules to every ruling
-it holds, embedded, imported or made in the browser: a scheme-1 answer on
-such an item is open, and a "wrong place shown" on an item located now is
-open unless it was made on this page. Answering such an item again keeps the
-earlier ruling in the export's `superseded` list, once. The export holds
+precedence, and "Clear progress" leaves the embedded ones. Each page has a
+*scheme* (now 3), and a ruling made on it carries it. Scheme 2 brought the
+current questions: every presence item, and every whole-value item in the
+amount, date, identifier and other-number buckets, ruled under scheme 1 is
+asked again (open, queued after the re-queued items); a ruling on a whole
+value in another bucket stays done. Answering such an item again keeps the
+earlier ruling in the export's `superseded` list, once. Scheme 3 brought the location rules
+above. A "wrong place shown" ruling is open again (re-queued, queued
+first) only when the item is located now (an outline drawn in its crop) at
+another place than the page it was made on showed: the first page showed
+the reference's stored location, the pages after it up to scheme 2 the
+earlier location rules (a word, a span, or a band between anchors), and a
+ruling of scheme 3 saw these rules. A scheme-1 ruling from a file was made
+on the first page (the later pages write scheme 2 or 3), so the place must
+differ from the reference's stored location. The item says which case holds:
+located now at another place; still no reliable location; or the same place
+as when it was marked. A new ruling replaces the
+old one. The page applies these rules to every ruling it holds, embedded,
+imported or made in the browser (Import does not keep whether a scheme-1
+ruling was made in this browser after the first page, so an imported one
+counts as from a file). The export holds
 every ruling: those on the page (an embedded one not changed exactly as the
 file has it), those of the file for no item of the page (or whose candidates
 differ now) as they were, and the file's superseded list as it is plus those
@@ -2455,8 +2500,9 @@ other places: the token's own text, the whole group's, or a whole value with
 the reference's characters cut otherwise; neither right nor wrong, counted
 against the winner), skipped, wrong place shown (neither right, wrong nor
 answered), re-answer (ruled under scheme 1 on an item asked again: not
-answered), untouched and stale, and the location faults and cut differences
-in all. A bucket is eligible when every drawn item is answered; otherwise its
+answered), untouched (no ruling; this holds the items with no reliable
+location that the review page sets aside, which it never rules on) and stale,
+and the location faults and cut differences in all. A bucket is eligible when every drawn item is answered; otherwise its
 bound counts every unanswered item as wrong. The bound is the exact
 one-sided 95 % lower bound on the right tokens in the bucket from the
 hypergeometric distribution (sampling without replacement from a finite
@@ -2508,7 +2554,11 @@ Run `cargo test`, `cargo clippy --all-targets -- -D warnings` and
 made-up text, fake CLI scripts, fake readers and blank page images only; no
 test sends a request. `cargo test -- --ignored` also runs the review page's
 script in headless Google Chrome (`PANEL_CHROME` names another binary): the
-dispute and audit keys, "wrong place shown" and d, export with the frame,
+dispute and audit keys, "wrong place shown" and d, the items with no
+reliable location set aside by default (out of the queue and the counts,
+skipped by next and previous, no ruling made) and the box that brings them
+back (stored with the progress; a state stored without it reads as off),
+export with the frame,
 clear progress, import, the estimate and the rulings applied, the page built
 again with those rulings embedded (they open as done and export unchanged),
 the page's counts-only check (`#selftest-counts`: done and open per bucket,
@@ -2522,7 +2572,9 @@ Content-Security-Policy. The location tests build synthetic pages with every
 word's box known (forms with repeated blanks and lines alike, tables of
 repeated values, two columns), let Vision drop or misread words at random,
 and check that no precise box is ever another occurrence's; the review's
-location classes, context splitting, prior rulings, queue order, whole
+location classes (each class 3 and class 4 rule, a place outside the
+image), the outline check, when a "wrong place shown" is re-queued, context
+splitting, prior rulings, queue order, whole
 values, presence and table items, schemes and superseded rulings are tested
 on made-up pages too.
 
