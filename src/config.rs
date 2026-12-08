@@ -24,6 +24,7 @@
 //! | `name_context` | `first-page` or `none` (`none` turns it off) | `first-page` |
 //! | `name_timeout_seconds` | the deadline of the one title request, 5 to 300 | 30 |
 //! | `blank_check`, `blank_threshold`, `on_failure`, `keep_spool`, `strict` | as the flags | `ocr`, 0.0001, `publish-partial`, false, false |
+//! | `allow_damaged_vision` | `--allow-damaged-vision`: process jobs with a Vision model that stays damaged after the repairs (with a warning) instead of refusing them (see [`crate::vision::health`]) | false |
 //! | `scanner_address` | bypass Bonjour: the scanner's numeric IP address | none |
 //! | `escl_port` | the eSCL status port with `scanner_address` | 443 |
 //! | `esci2_port` | the ESC/I-2 port (Bonjour's `_scanner` port is ignored) | 1865 |
@@ -180,6 +181,7 @@ pub struct Raw {
     pub on_failure: Option<String>,
     pub keep_spool: Option<bool>,
     pub strict: Option<bool>,
+    pub allow_damaged_vision: Option<bool>,
     pub scanner_address: Option<String>,
     pub escl_port: Option<u16>,
     pub esci2_port: Option<u16>,
@@ -202,7 +204,7 @@ pub struct Raw {
 }
 
 /// Every key the file knows, in the order the printed form lists them.
-const KNOWN_KEYS: [&str; 39] = [
+const KNOWN_KEYS: [&str; 40] = [
     "readers",
     "tiebreaks",
     "tiebreak_context",
@@ -223,6 +225,7 @@ const KNOWN_KEYS: [&str; 39] = [
     "on_failure",
     "keep_spool",
     "strict",
+    "allow_damaged_vision",
     "scanner_address",
     "escl_port",
     "esci2_port",
@@ -334,6 +337,7 @@ impl Raw {
                 "on_failure" => raw.on_failure = Some(as_string(key, v)?),
                 "keep_spool" => raw.keep_spool = Some(as_bool(key, v)?),
                 "strict" => raw.strict = Some(as_bool(key, v)?),
+                "allow_damaged_vision" => raw.allow_damaged_vision = Some(as_bool(key, v)?),
                 // The printed form writes "not set" as null.
                 "scanner_address" | "scanner_fingerprint" | "name_model" | "engine_dir"
                     if v.is_null() => {}
@@ -387,6 +391,7 @@ impl Raw {
             on_failure: over.on_failure.or(self.on_failure),
             keep_spool: over.keep_spool.or(self.keep_spool),
             strict: over.strict.or(self.strict),
+            allow_damaged_vision: over.allow_damaged_vision.or(self.allow_damaged_vision),
             scanner_address: over.scanner_address.or(self.scanner_address),
             escl_port: over.escl_port.or(self.escl_port),
             esci2_port: over.esci2_port.or(self.esci2_port),
@@ -528,6 +533,7 @@ pub fn parse_flags(args: &[OsString]) -> Result<DaemonArgs, ConfigError> {
             "--blank-check" => once(&mut f.blank_check, option, value()?)?,
             "--blank-threshold" => once(&mut f.blank_threshold, option, number(&value()?)?)?,
             "--strict" => f.strict = Some(true),
+            "--allow-damaged-vision" => f.allow_damaged_vision = Some(true),
             "--engine-dir" => once(&mut f.engine_dir, option, PathBuf::from(value()?))?,
             "--paddle-max-dpi" => once(&mut f.paddle_max_dpi, option, whole(&value()?)?)?,
             "--paddle-min-pixels" => once(&mut f.paddle_min_pixels, option, whole(&value()?)?)?,
@@ -594,6 +600,9 @@ pub struct Config {
     pub on_failure: OnFailure,
     pub keep_spool: bool,
     pub strict: bool,
+    /// Process jobs even when Vision's compiled model stays damaged after
+    /// the repairs (with a warning), instead of refusing them.
+    pub allow_damaged_vision: bool,
     /// The scanner's numeric address (skips Bonjour).
     pub scanner_address: Option<IpAddr>,
     /// The eSCL status port with `scanner_address` (443).
@@ -894,6 +903,7 @@ impl Config {
             on_failure,
             keep_spool: raw.keep_spool.unwrap_or(false),
             strict: raw.strict.unwrap_or(false),
+            allow_damaged_vision: raw.allow_damaged_vision.unwrap_or(false),
             scanner_address,
             escl_port,
             esci2_port,
@@ -1000,6 +1010,7 @@ impl Config {
             },
             "keep_spool": self.keep_spool,
             "strict": self.strict,
+            "allow_damaged_vision": self.allow_damaged_vision,
             "scanner_address": self.scanner_address.map(|ip| ip.to_string()),
             "escl_port": self.escl_port,
             "esci2_port": self.esci2_port,

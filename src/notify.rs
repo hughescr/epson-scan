@@ -47,6 +47,9 @@ pub enum Notice {
     /// An interrupted job from an earlier run could not be finished at
     /// start-up; its pages stay in the spool.
     RecoveryFailed,
+    /// Apple Vision's compiled model failed its self-check and the repairs:
+    /// jobs are refused (see [`crate::vision::health`]).
+    VisionDamaged,
 }
 
 /// The longest file name shown, in characters.
@@ -82,6 +85,7 @@ impl Notice {
             } => "Scan saved, incomplete",
             Self::Recovered { .. } => "Scan recovered",
             Self::RecoveryFailed => "Scan not recovered",
+            Self::VisionDamaged => "Scanning stopped",
         }
     }
 
@@ -159,6 +163,10 @@ impl Notice {
             }
             Self::RecoveryFailed => "A scan from an earlier run could not be finished. \
                  Its pages are kept in the spool folder."
+                .to_owned(),
+            Self::VisionDamaged => "Apple Vision's text model for scand is damaged and would \
+                 lose text, so scans are refused and the paper stays in the feeder. \
+                 Run `scand doctor --repair`."
                 .to_owned(),
         }
     }

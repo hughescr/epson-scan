@@ -29,6 +29,11 @@ fn decoder_available() -> bool {
     static SKIPPED: AtomicUsize = AtomicUsize::new(0);
     let available = probe_decoder();
     if !available {
+        assert!(
+            std::env::var("REQUIRE_VISION").as_deref() != Ok("1"),
+            "REQUIRE_VISION=1: {} needs ImageIO, which cannot run here",
+            std::thread::current().name().unwrap_or("(unnamed)")
+        );
         let n = SKIPPED.fetch_add(1, Ordering::SeqCst) + 1;
         eprintln!(
             "SKIPPED: {} did not run: ImageIO is unavailable in this sandbox ({n} skipped so far in this binary)",

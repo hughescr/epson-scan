@@ -1,19 +1,20 @@
 //! Real Apple Vision tests on small synthetic fixtures in
 //! `tests/fixtures/vision/` (generated text, not scans).
 //!
-//! Vision does not run inside the Claude command sandbox: the request fails
-//! with a generic Objective-C error. The tests that need Vision therefore run
-//! a trivial probe first and, if it fails with that error while the sandbox's
-//! `SANDBOX_RUNTIME` variable is set, print a message and return instead of
-//! failing. Outside the sandbox the probe passes and every test runs for real.
-//! The first Vision call from a new executable path can take about 30 seconds,
-//! so the probe may be slow on a fresh build.
+//! Vision does not run inside the Claude command sandbox: every request fails
+//! with a generic Objective-C error. The tests that need Vision start with
+//! [`vision_for_test`](scand::vision::health::vision_for_test): the process's
+//! model self-check, which skips such a test inside the sandbox (a distinct
+//! `SKIPPED:` line), fails it instead under `REQUIRE_VISION=1`, and, when the
+//! model compiled for this test binary is damaged, repairs it by running the
+//! binary again (failing with "Vision model cache damaged for this test
+//! binary" if the repairs do not help). The first Vision call from a new
+//! executable name compiles Vision's model (30 to 120 seconds).
 
 use std::fs;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use scand::imageio::{DecodedImage, PixelRect};
+use scand::vision::health::vision_for_test;
 use scand::vision::{Line, Options, Page, TextRecognizer, VisionError, recognize_pages};
 
 const EXPECTED_LINES: [&str; 3] = [
@@ -33,64 +34,21 @@ fn fixture(name: &str) -> Vec<u8> {
     fs::read(&path).unwrap_or_else(|e| panic!("cannot read {path}: {e}"))
 }
 
-/// The failure Vision gives inside the command sandbox: `performRequests`
-/// returns NO without filling in an `NSError`, which the objc2 bindings turn
-/// into `(__objc2.missingError error 0.)`. It is only treated as "Vision is
-/// unavailable here" when the sandbox's own `SANDBOX_RUNTIME` variable is also
-/// set, so the same failure outside the sandbox still fails the tests.
-fn is_sandbox_failure(error: &VisionError) -> bool {
-    matches!(error, VisionError::Request(desc) if desc.contains("__objc2.missingError"))
-        && std::env::var_os("SANDBOX_RUNTIME").is_some()
-}
-
-/// `true` if Vision works here. When it does not, every call prints a
-/// distinct `SKIPPED:` line naming the test (the thread is named after it)
-/// and how many tests have been skipped so far, so that a run that proved
-/// nothing cannot pass for one that did: `grep SKIPPED` finds them.
-fn vision_available() -> bool {
-    static SKIPPED: AtomicUsize = AtomicUsize::new(0);
-    let available = probe_vision();
-    if !available {
-        let n = SKIPPED.fetch_add(1, Ordering::SeqCst) + 1;
-        eprintln!(
-            "SKIPPED: {} did not run: Vision is unavailable in this sandbox ({n} skipped so far in this binary)",
-            std::thread::current().name().unwrap_or("(unnamed)")
-        );
-    }
-    available
-}
-
-/// Run the probe once for the whole test binary.
-fn probe_vision() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        let started = std::time::Instant::now();
-        let probe = TextRecognizer::new(&Options::default()).recognize(&fixture("upright.png"));
-        match probe {
-            Ok(_) => {
-                eprintln!("vision probe ok in {:.1?}", started.elapsed());
-                true
-            }
-            Err(e) if is_sandbox_failure(&e) => {
-                eprintln!("SKIPPING real Vision tests: Vision does not run in this sandbox ({e})");
-                false
-            }
-            Err(e) => panic!("Vision probe failed with an unexpected error: {e}"),
-        }
-    })
-}
-
 macro_rules! require_vision {
     () => {
-        if !vision_available() {
-            eprintln!("skipped: Vision unavailable (sandbox)");
+        if !vision_for_test() {
             return;
         }
     };
 }
 
+/// A recognizer for a test that has passed [`vision_for_test`].
+fn recognizer(options: &Options) -> TextRecognizer {
+    TextRecognizer::new(options).expect("the self-check passed")
+}
+
 fn recognize(name: &str) -> Page {
-    TextRecognizer::new(&Options::default())
+    recognizer(&Options::default())
         .recognize(&fixture(name))
         .unwrap_or_else(|e| panic!("{name}: {e}"))
 }
@@ -220,7 +178,7 @@ fn candidate_count_is_configurable_and_recognizer_is_reusable() {
         candidates: 1,
         ..Options::default()
     };
-    let mut recognizer = TextRecognizer::new(&options);
+    let mut recognizer = recognizer(&options);
     let first = recognizer.recognize(&bytes).expect("first call");
     let second = recognizer.recognize(&bytes).expect("second call");
     assert_eq!(first, second);
@@ -230,7 +188,7 @@ fn candidate_count_is_configurable_and_recognizer_is_reusable() {
 #[test]
 fn garbage_and_empty_bytes_are_errors_not_panics() {
     // These fail before Vision is involved, so they run in the sandbox too.
-    let mut recognizer = TextRecognizer::new(&Options::default());
+    let mut recognizer = recognizer(&Options::default());
     assert_eq!(recognizer.recognize(&[]), Err(VisionError::EmptyInput));
     let garbage: Vec<u8> = (0..4096_u32)
         .map(|i| u8::try_from((i.wrapping_mul(2_654_435_761) >> 13) & 0xff).unwrap())
@@ -249,7 +207,7 @@ fn garbage_and_empty_bytes_are_errors_not_panics() {
 fn truncated_image_does_not_panic() {
     require_vision!();
     let bytes = fixture("upright.jpg");
-    let mut recognizer = TextRecognizer::new(&Options::default());
+    let mut recognizer = recognizer(&Options::default());
     for cut in [1, 2, 100, bytes.len() / 2, bytes.len() - 1] {
         // Either outcome is fine; the point is that it returns.
         let _ = recognizer.recognize(&bytes[..cut]);
@@ -267,7 +225,7 @@ fn batch_matches_single_calls_in_input_order() {
         fixture("rotated.png"),
     ];
     let options = Options::default();
-    let mut recognizer = TextRecognizer::new(&options);
+    let mut recognizer = recognizer(&options);
     let single: Vec<_> = pages.iter().map(|p| recognizer.recognize(p)).collect();
     for workers in [1, 2, 3] {
         assert_eq!(
@@ -318,11 +276,9 @@ fn every_tagged_page_is_read_in_the_pixels_it_decodes_to() {
     // Vision applies the orientation tag of the bytes it is given, and so
     // does the decoder: the page's size, and every box, are in the pixels of
     // the page as shown, the ones its crops are cut from.
-    if !vision_available() {
-        return;
-    }
+    require_vision!();
     let jpeg = fixture("upright.jpg");
-    let mut recognizer = TextRecognizer::new(&Options::default());
+    let mut recognizer = recognizer(&Options::default());
     let plain = recognizer.recognize(&jpeg).unwrap();
     let up = recognizer.recognize(&with_orientation(&jpeg, 1)).unwrap();
     assert_eq!(up, plain, "tag 1 is the stored page");
@@ -369,9 +325,7 @@ fn every_tagged_page_is_read_in_the_pixels_it_decodes_to() {
 #[test]
 fn a_page_turned_by_any_quarter_is_found_turned_and_read_upright() {
     use scand::orient::{Action, Orientation, Setting, Turn, recognize_upright};
-    if !vision_available() {
-        return;
-    }
+    require_vision!();
     let jpeg = fixture("upright.jpg");
     let plain = recognize("upright.jpg");
     // The tag shows the stored (upright) text turned; the page needs the

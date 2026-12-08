@@ -186,7 +186,10 @@ pub trait Reader {
     fn read(&mut self, jpeg: &[u8]) -> Result<Vec<crate::ocr::OcrLine>, String>;
 }
 
-pub struct VisionReader(scand::vision::TextRecognizer);
+/// Vision with one candidate per line. A model that failed scand's Vision self-check
+/// ([`scand::vision::health`]) reads nothing: every page fails `vision_model_damaged`
+/// (`corpus triage` runs the check, and its repair, before it starts).
+pub struct VisionReader(Result<scand::vision::TextRecognizer, scand::vision::VisionError>);
 
 impl VisionReader {
     pub fn new() -> Self {
@@ -203,13 +206,18 @@ impl Default for VisionReader {
 impl Reader for VisionReader {
     fn read(&mut self, jpeg: &[u8]) -> Result<Vec<crate::ocr::OcrLine>, String> {
         use scand::vision::VisionError as E;
-        match self.0.recognize(jpeg) {
+        let read = match &mut self.0 {
+            Ok(recognizer) => recognizer.recognize(jpeg),
+            Err(e) => Err(e.clone()),
+        };
+        match read {
             Ok(p) => Ok(lines_from_vision(&p)),
             Err(e) => Err(match e {
                 E::EmptyInput => "vision_empty",
                 E::UndecodableImage => "vision_undecodable",
                 E::Request(_) => "vision_request",
                 E::MissingWordBox { .. } => "vision_word_box",
+                E::ModelDamaged(_) => "vision_model_damaged",
             }
             .into()),
         }

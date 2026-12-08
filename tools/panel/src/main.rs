@@ -167,6 +167,14 @@ fn collect(a: &Args, pages: &[Page], store: &Store) -> Result<(), String> {
     let local: Vec<&str> = [VISION, PADDLE, OVIS].into_iter().filter(|r| a.readers.iter().any(|x| x == r)).collect();
     let hosted: Vec<(&str, &str, bool)> = HOSTED.into_iter().filter(|h| a.readers.iter().any(|x| x == h.0)).collect();
     if !local.is_empty() {
+        // Every local reader starts from Vision's reading. scand's Vision self-check first: a
+        // damaged model for this executable is repaired by removing its model cache and
+        // restarting this command; one that stays damaged stops the run (exit status 7)
+        // before any reading is stored.
+        if let Err(damaged) = scand::vision::health::startup(&mut std::io::stderr()) {
+            eprintln!("panel: {damaged}");
+            std::process::exit(i32::from(scand::vision::health::EXIT_MODEL_DAMAGED));
+        }
         // scand takes only an absolute engine folder.
         let engine_dir = a.engine_dir.canonicalize().map_err(|e| format!("engine folder {}: {e}", a.engine_dir.display()))?;
         let opts = LocalOptions { retry_failed: a.retry_failed, engine_dir, timeout: a.timeout, chunk: 8 };

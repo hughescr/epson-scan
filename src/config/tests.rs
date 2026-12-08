@@ -632,6 +632,7 @@ fn the_printed_configuration_is_json_in_the_files_own_format_and_loads_back_the_
         "on_failure",
         "keep_spool",
         "strict",
+        "allow_damaged_vision",
         "scanner_address",
         "escl_port",
         "esci2_port",
@@ -654,7 +655,8 @@ fn the_printed_configuration_is_json_in_the_files_own_format_and_loads_back_the_
     ] {
         assert!(object.contains_key(key), "{key} missing from {text}");
     }
-    assert_eq!(object.len(), 39, "{text}");
+    assert_eq!(object.len(), 40, "{text}");
+    assert_eq!(object["allow_damaged_vision"], serde_json::json!(false));
     assert_eq!(object["orientation"], serde_json::json!("auto"));
     assert_eq!(object["paddle_min_pixels"], serde_json::json!(112_896));
     assert_eq!(object["paddle_strip_lines"], serde_json::json!(0));

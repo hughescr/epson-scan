@@ -49,7 +49,7 @@ slightly rotated line).
 scand process --out FILE.pdf [--reader SPEC]... [--workers N] [--dpi N] \
     [--expected FILE.json] [--dump-readings DIR] [--reader-timeout SECS] \
     [--allow-remote-readers] [--show-text] [--strict] \
-    [--orientation auto|off|0|90|180|270] \
+    [--orientation auto|off|0|90|180|270] [--allow-damaged-vision] \
     [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none] PAGE.jpg...
 ```
 
@@ -319,7 +319,14 @@ directory is writable.
   PDF is still published. `--strict` makes any such word an error: nothing is
   published and the exit status is 1.
 
-Exit status: 0 on success, 1 on a failed run, 2 on a usage error.
+Before it reads a page, the command runs the Vision self-check (see "Vision
+self-check: `scand doctor`" below). A damaged model is repaired by restarting;
+one that stays damaged stops the run with exit status 7 and nothing written,
+unless `--allow-damaged-vision`, which reads with it anyway and ends with a
+`WARNING:` line in the summary.
+
+Exit status: 0 on success, 1 on a failed run, 2 on a usage error, 7 when
+Vision's compiled model is damaged or could not be checked.
 
 Readers (`SPEC`):
 
@@ -613,7 +620,7 @@ scand scan HOST [--port 1865] [--dpi 300] [--out-dir DIR] [--spool-dir DIR] \
     [--blank-check ocr|pixels] [--blank-threshold X] \
     [--reader SPEC]... [--workers N] [--reader-timeout SECS] [--allow-remote-readers] \
     [--show-text] [--strict] [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none] \
-    [--orientation auto|off|0|90|180|270] \
+    [--orientation auto|off|0|90|180|270] [--allow-damaged-vision] \
     [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS]
 ```
 
@@ -693,8 +700,10 @@ scanner is released either way.
 document was made (OCR or publish failed, or every side was blank; spool
 kept); 2 usage error; 3 feeder empty, nothing scanned; 4 scanner unreachable or
 locked by another client, nothing scanned; 5 the scan ended early and an
-incomplete PDF was published; 6 the scan ended early and nothing was published.
-The library type `scand::scan::JobResult` tells a caller (the trigger) whether
+incomplete PDF was published; 6 the scan ended early and nothing was published;
+7 Vision's compiled model is damaged or could not be checked (the self-check runs before the scanner is
+contacted, so nothing was scanned; `--allow-damaged-vision` as in `scand
+process`). The library type `scand::scan::JobResult` tells a caller (the trigger) whether
 the job finished or failed, whether the scanner is still reachable, and the
 feeder state if known.
 
@@ -818,7 +827,8 @@ scand daemon [--config FILE] [--print-config] [--observe-only] [--duration SECS]
     [--shutdown-wait SECS] [the settings of scand scan: --dpi, --out-dir, --spool-dir,
     --reader, --tiebreak, --tiebreak-context, --orientation, --workers, --reader-timeout,
     --allow-remote-readers, --name-model, --name-context, --name-timeout,
-    --keep-spool, --on-failure, --blank-check, --blank-threshold, --strict]
+    --keep-spool, --on-failure, --blank-check, --blank-threshold, --strict,
+    --allow-damaged-vision]
 ```
 
 The daemon is the whole job of "put paper in the scanner and turn it on". It
@@ -833,7 +843,24 @@ runs until it gets `SIGTERM` or `SIGINT` (Ctrl-C) and does this:
    and discovery forces at most one status poll a second.
    `--scanner-address IP` (a numeric address) skips discovery: the scanner is
    then present while its status answers.
-2. **Recovers.** Before discovery starts, on a worker thread that a stop
+2. **Checks Vision** (see "Vision self-check: `scand doctor`" below), first
+   at start, before recovery: a damaged model is repaired by removing
+   `scand`'s model cache and restarting the daemon (at most 3 times). A model
+   that is still damaged does not stop the daemon (launchd would only start it
+   again): it logs the problem, posts a notice, skips recovery (an interrupted
+   job stays in the spool for the next start), and refuses every job before
+   it scans, so the paper stays in the feeder and the owner is told. Then,
+   before each job (never during one), a few `stat` calls check whether the
+   executable or its model cache changed since the last check; if so the
+   model is checked again, and a failed or stale model restarts the daemon,
+   which repairs (no restart once a stop was asked for). Running
+   `scand doctor --repair` therefore brings a refusing daemon back at its
+   next job; the refused job counts as failed, so paper it left in the
+   feeder is scanned only after the feeder is emptied and loaded again
+   (see 5). `--allow-damaged-vision` (config key
+   `allow_damaged_vision`) reads with a damaged model instead, with a warning
+   in the log.
+3. **Recovers.** Before discovery starts, on a worker thread that a stop
    request interrupts between jobs and between processing phases, it finishes
    the jobs that an earlier run of the daemon left in the spool. The rules:
    - Only jobs the daemon made (`origin` `daemon`) whose state is `open`
@@ -860,14 +887,14 @@ runs until it gets `SIGTERM` or `SIGINT` (Ctrl-C) and does this:
      program has open right now is left alone.
    The sides are published marked `(incomplete)` if the scan itself did not
    finish.
-3. **Watches the feeder** by asking the scanner's eSCL status page
+4. **Watches the feeder** by asking the scanner's eSCL status page
    (`GET /eSCL/ScannerStatus` over HTTPS) every 2 seconds, without taking the
    scanner's lock. Three failed polls in a row (with waits growing to 30
    seconds) mean the scanner went away. It reads `pwg:State` and
    `scan:AdfState`: `ScannerAdfEmpty` and `ScannerAdfLoaded` are known; any
    other value is logged once, as the literal protocol token, and counts as no
    reading.
-4. **Runs the state machine** in `src/trigger.rs`: paper that stays in the
+5. **Runs the state machine** in `src/trigger.rs`: paper that stays in the
    feeder for the settle delay (`--settle`, default 5 seconds) starts one scan
    job (the same job as `scand scan`, on its own thread). The job connects to
    the numeric address on which the pinned certificate was last verified, on
@@ -877,7 +904,7 @@ runs until it gets `SIGTERM` or `SIGINT` (Ctrl-C) and does this:
    time. After a job, a document that finished and left the feeder empty waits
    for the next paper; a failed job with paper still in the feeder blocks
    further scans until the feeder is emptied, and the owner is told.
-5. **Stops cleanly.** On `SIGTERM` or `SIGINT` it stops polling, and no new
+6. **Stops cleanly.** On `SIGTERM` or `SIGINT` it stops polling, and no new
    job starts (the stop flag is checked again just before a job is
    dispatched). A running scan is allowed to finish and release the scanner
    (up to `--shutdown-wait`, default and maximum 600 seconds); if it has not
@@ -956,7 +983,8 @@ specs name models, never keys).
 The keys are `readers`, `tiebreaks`, `tiebreak_context`, `orientation`, `out_dir`,
 `spool_dir`, `dpi`, `settle_seconds`, `notify`, `workers`,
 `reader_timeout_seconds`, `allow_remote_readers`, `name_model`, `name_context`,
-`name_timeout_seconds`, `blank_check`, `blank_threshold`, `on_failure`, `keep_spool`, `strict`, `scanner_address`,
+`name_timeout_seconds`, `blank_check`, `blank_threshold`, `on_failure`, `keep_spool`, `strict`,
+`allow_damaged_vision`, `scanner_address`,
 `escl_port`, `esci2_port`, `scanner_fingerprint`, `scanner_name`, `pin_file`,
 `shutdown_wait_seconds`, `max_side_mib`, `max_job_mib`, `max_sides`,
 `scan_deadline_seconds`, `min_free_mib`, `engine_dir`, `paddle_max_dpi`,
@@ -1041,6 +1069,65 @@ version):
 
 These grants attach to the program's code signature, so a binary that is
 rebuilt unsigned or with a different identity may be asked again.
+
+## Vision self-check: `scand doctor`
+
+```sh
+scand doctor [--repair]
+```
+
+macOS compiles Apple Vision's text model separately for each executable
+*name*, the first time a program of that name uses it, into
+`~/Library/Caches/<name>/com.apple.e5rt.e5bundlecache`, and reuses it until
+that directory is removed (a rebuild under the same name was seen to keep
+it; a different program copied under the name compiled a new one). Some
+compiles come out damaged, at random: such a
+model silently drops whole lines of some widths, on every run, with no error.
+Measured on this Mac: 35 of 84 fresh compiles were damaged (DESIGN.md,
+"Vision model self-check", has the numbers and the effects; a damaged model
+lost up to 78 % of a page's words).
+
+So every program here that reads with Vision checks it first. The first
+`TextRecognizer` in a process reads six built-in lines of text (each a few KB,
+compiled into the binary) and compares the readings with the known text,
+exactly; a sound model reads all six right, and every damaged compile seen in
+the measurements read at least three of them wrong. The check runs once per
+process, costs about half a second when the model is already compiled (plus
+the compile, 30 to 120 s, the first time a name is used), and never looks at
+Apple's cache
+file format to decide.
+
+When the check fails, `scand process`, `scand scan`, `scand daemon`, `corpus
+triage` and `panel collect` repair it: they remove that program's own model
+cache directory and start themselves again (the same arguments), which
+compiles a fresh model; at most 3 removals and 6 restarts in a row. Nothing
+else is deleted: only
+`~/Library/Caches/<this program's name>/com.apple.e5rt.e5bundlecache`, reached
+from the home folder without following symbolic links and without crossing
+into another file system, after a lock (`.scand-vision-check.lock` in the same
+folder) shows that no other process of the same name is using the model. If
+the model is still damaged after that, the command stops with exit status 7
+and a message that starts "Apple Vision's compiled text model for this
+program is damaged"; `--allow-damaged-vision` reads with it anyway and prints
+a `WARNING:` line (the PDF is written as usual, without a mark). A check that
+cannot run at all (Vision fails every request, as inside the Claude command
+sandbox, or the lock stays taken by another process for over 330 s) is
+refused the same way, with a message that says the model "could not be
+checked": nothing is read with a model that was not checked.
+
+`scand doctor` runs the check for the `scand` executable and prints the
+executable, its model cache, each line's reading and the verdict, a hint from
+the cache files (Apple's undocumented format: only a hint), and what a repair
+would remove. It also lists any directory that a removal renamed and could
+not finish removing (`com.apple.e5rt.e5bundlecache.scand-removing-…`): those
+are never removed automatically; delete them by hand. Exit status: 0 sound,
+7 damaged, 1 not checked (Vision cannot run here, such as inside the Claude
+command sandbox, or the lock could not be taken), 2 usage error. `scand doctor --repair`
+does the repair when the model is damaged, then prints the check of the fresh
+model.
+
+The cache belongs to the executable's name, so a copy or a symbolic link under
+another name has its own model: check the name you run.
 
 ## Synthetic OCR test set: `tools/synth`
 
@@ -1932,5 +2019,35 @@ cargo fmt --check
 RUSTDOCFLAGS='-D warnings' cargo doc --no-deps
 ```
 
-The Apple Vision tests skip themselves inside the Claude command sandbox and
-print `SKIPPED:` lines; run `cargo test` outside it and expect none.
+The tests that need Apple Vision or ImageIO skip themselves inside the
+Claude command sandbox and print `SKIPPED:` lines. A verification run is made
+outside the sandbox with `REQUIRE_VISION=1`, which turns every such skip into
+a failure, so a run that passes has run them all:
+
+```sh
+REQUIRE_VISION=1 cargo test
+```
+
+Every test that uses Vision starts with the Vision self-check of its own test
+binary (`scand::vision::health::vision_for_test`). Each test binary name
+(`vision_page-<hash>` and so on) compiles its own Vision model the first time
+it runs, with its own chance of damage. If the model is damaged, the test binary removes its own model cache and runs
+itself again with the same arguments (its output says so; at most 3 times);
+if that does not help, its Vision tests fail with "Vision model cache
+damaged for this test binary".
+
+### Measurement hygiene
+
+Each executable name has its own compiled Vision model, and a damaged one
+loses text without an error. Before a measurement campaign, check every
+binary that will read with Vision, under the name it will run as:
+
+```sh
+scand doctor                 # the scand binary
+scand doctor --repair        # if it says DAMAGED
+REQUIRE_VISION=1 cargo test  # the test binaries (each checks itself)
+```
+
+`corpus triage` and `panel collect` run the same check (and repair) when
+they start; their log shows the verdict. A binary copied or linked under a
+new name compiles a new model on first use, so check it again.

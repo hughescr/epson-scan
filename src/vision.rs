@@ -27,9 +27,12 @@
 //! and returns results in input order. Measured throughput is about 4 to 5
 //! pages per second at best, so nothing more elaborate is built.
 //!
-//! The first Vision call from an executable at a new path can take about 30
-//! seconds (Apple compiles and caches its model for that binary); later runs
-//! of the same executable are fast.
+//! [`TextRecognizer::new`] first runs the process's Vision self-check
+//! ([`health`]): Apple compiles its model once per executable name, some
+//! compiles come out damaged and silently drop lines, and a recognizer is
+//! refused ([`VisionError::ModelDamaged`]) while the check fails. The first
+//! call from an executable with a new name includes that compile (30 to 120
+//! seconds); later runs of the same executable are fast.
 //!
 //! Vision's confidence is not exposed: it was measured to be always 1.0 at the
 //! accurate level, which is the only level used.
@@ -38,7 +41,10 @@
 //!
 //! [`recognize`]: TextRecognizer::recognize
 
+pub mod cache;
+pub mod doctor;
 mod geometry;
+pub mod health;
 mod objc;
 
 use std::fmt;
@@ -142,6 +148,10 @@ pub enum VisionError {
     /// Vision gave no box for a word. DESIGN.md requires failing loudly
     /// rather than guessing a box.
     MissingWordBox { word: String, line: String },
+    /// The model compiled for this program failed the self-check
+    /// ([`health`]) and the program refuses to read with it; holds the
+    /// explanation (probe names and the cache path, never document text).
+    ModelDamaged(String),
 }
 
 /// Safe to print anywhere: it never holds recognised text. Which word, in
@@ -154,6 +164,7 @@ impl fmt::Display for VisionError {
             Self::UndecodableImage => f.write_str("bytes are not a decodable image"),
             Self::Request(_) => f.write_str("Vision request failed"),
             Self::MissingWordBox { .. } => f.write_str("Vision gave no box for a word"),
+            Self::ModelDamaged(why) => f.write_str(why),
         }
     }
 }
@@ -193,10 +204,23 @@ pub struct TextRecognizer {
 }
 
 impl TextRecognizer {
-    /// Build a recognizer. Cheap; the expensive part is Vision's first
-    /// recognition.
-    #[must_use]
-    pub fn new(options: &Options) -> Self {
+    /// Build a recognizer, after the process's self-check of Vision's
+    /// compiled model ([`health::check`], run once per process: about 0.5 s
+    /// warm, plus Vision's own compile on a new executable's first run).
+    ///
+    /// # Errors
+    ///
+    /// [`VisionError::ModelDamaged`] when the model failed the check, or the
+    /// check could not run (Vision cannot run here, as in the command
+    /// sandbox, or the check's lock could not be taken), and the program did
+    /// not choose [`health::OnDamage::Continue`].
+    pub fn new(options: &Options) -> Result<Self, VisionError> {
+        health::gate()?;
+        Ok(Self::unchecked(options))
+    }
+
+    /// Build a recognizer without the self-check (the check's own reader).
+    fn unchecked(options: &Options) -> Self {
         let request = VNRecognizeTextRequest::new();
         request.setRecognitionLevel(VNRequestTextRecognitionLevel::Accurate);
         request.setUsesLanguageCorrection(options.language_correction);
@@ -333,7 +357,11 @@ where
                         loop {
                             let index = next.fetch_add(1, Ordering::Relaxed);
                             let Some(page) = pages.get(index) else { break };
-                            done.push((index, recognizer.recognize(page.as_ref())));
+                            let result = match &mut recognizer {
+                                Ok(r) => r.recognize(page.as_ref()),
+                                Err(e) => Err(e.clone()),
+                            };
+                            done.push((index, result));
                         }
                         done
                     })

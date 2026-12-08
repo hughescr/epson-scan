@@ -8,7 +8,7 @@
 //!            [--reader SPEC]... [--workers N] [--reader-timeout SECS]
 //!            [--allow-remote-readers] [--show-text] [--strict]
 //!            [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]
-//!            [--orientation auto|off|0|90|180|270]
+//!            [--orientation auto|off|0|90|180|270] [--allow-damaged-vision]
 //!            [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]
 //!            [--paddle-min-pixels N] [--paddle-strip-lines N]
 //!            [--ovis-glyph-px N] [--ovis-compact]
@@ -21,7 +21,10 @@
 //! The order of events, and why:
 //!
 //! 1. Parse the command line (a usage error exits 2 before anything else).
-//! 2. **Checks that touch no scanner**: `--out-dir` is a directory this
+//! 2. **Checks that touch no scanner**: Vision's compiled model passes its
+//!    self-check (see `scand process`: a damaged model is repaired by a
+//!    restart, and if it stays damaged the command exits 7 with nothing
+//!    scanned, unless `--allow-damaged-vision`), `--out-dir` is a directory this
 //!    program can write in (so a Desktop permission prompt comes now, not
 //!    after a scan), `--record` is created (create-new, mode 0600; an
 //!    existing file is an error, and the file is deleted again if the
@@ -62,9 +65,9 @@ use crate::namegen::{self, NameContext, NameModel};
 use crate::orient;
 use crate::pipeline::DEFAULT_WORKERS;
 use crate::pipeline::cli::{
-    Recognize, next_value, parse_ovis_glyph_px, parse_ovis_max_pixels, parse_paddle_max_dpi,
-    parse_paddle_min_pixels, parse_paddle_strip_lines, parse_tiebreaks, parse_timeout,
-    parse_workers, vision_recognize,
+    Recognize, damaged_vision_summary, next_value, parse_ovis_glyph_px, parse_ovis_max_pixels,
+    parse_paddle_max_dpi, parse_paddle_min_pixels, parse_paddle_strip_lines, parse_tiebreaks,
+    parse_timeout, parse_workers, vision_recognize, vision_startup,
 };
 use crate::publish::{Staging, create_private_file};
 use crate::reader::engine::{
@@ -106,7 +109,7 @@ const USAGE: &str = "usage: scand scan <host> [--port 1865] [--dpi 300] [--out-d
 [--blank-threshold X] [--blank-check ocr|pixels]\n  \
 [--reader SPEC]... [--workers N] [--reader-timeout SECS] [--allow-remote-readers]\n  \
 [--show-text] [--strict] [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]\n  \
-[--orientation auto|off|0|90|180|270]\n  \
+[--orientation auto|off|0|90|180|270] [--allow-damaged-vision]\n  \
 [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]\n  \
 [--paddle-min-pixels N] [--paddle-strip-lines N] [--ovis-glyph-px N] [--ovis-compact]\n  \
 [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS]";
@@ -135,6 +138,9 @@ pub struct Args {
     pub workers: usize,
     pub show_text: bool,
     pub strict: bool,
+    /// Scan and read even when Vision's model stays damaged
+    /// (`--allow-damaged-vision`), with a warning.
+    pub allow_damaged_vision: bool,
     pub tiebreaks: Vec<Box<dyn Reader>>,
     pub tiebreak_context: Context,
     /// What to do about each page's orientation (`--orientation`).
@@ -182,6 +188,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
     let mut allow_remote_readers = false;
     let mut show_text = false;
     let mut strict = false;
+    let mut allow_damaged_vision = false;
 
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
@@ -286,6 +293,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
             "--allow-remote-readers" => allow_remote_readers = true,
             "--show-text" => show_text = true,
             "--strict" => strict = true,
+            "--allow-damaged-vision" => allow_damaged_vision = true,
             other => return Err(format!("unknown option {other}")),
         }
     }
@@ -342,6 +350,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
         workers: workers.unwrap_or(DEFAULT_WORKERS),
         show_text,
         strict,
+        allow_damaged_vision,
         tiebreaks: parse_tiebreaks(&tiebreak_specs, &options)?,
         tiebreak_context: tiebreak_context.unwrap_or_default(),
         orientation: orientation.unwrap_or_default(),
@@ -452,8 +461,15 @@ pub struct Hooks<'a, C> {
 /// Run `scand scan` with the arguments after `scan`; returns the exit status.
 /// Standard output gets the published path.
 pub fn run(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
+    // The Vision self-check comes before the scanner is contacted (a usage
+    // error is reported by `run_with` as usual).
+    if let Ok(parsed) = parse_args(args)
+        && let Err(code) = vision_startup("scan", parsed.allow_damaged_vision, err)
+    {
+        return code;
+    }
     let mut idle = sleep_idle;
-    run_with(
+    let code = run_with(
         args,
         out,
         err,
@@ -466,7 +482,9 @@ pub fn run(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
             home: std::env::var_os("HOME").map(PathBuf::from),
         },
     )
-    .0
+    .0;
+    damaged_vision_summary("scan", err);
+    code
 }
 
 /// What becomes of the scanned sides, as the options say.

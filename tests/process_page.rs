@@ -3,17 +3,17 @@
 //! read the text layer back.
 //!
 //! Vision does not run inside the Claude command sandbox, so this follows the
-//! same skip pattern as `tests/vision_page.rs`: a probe first, and if it fails
-//! with the sandbox's generic error while `SANDBOX_RUNTIME` is set, the test
-//! prints a message and returns.
+//! same skip pattern as `tests/vision_page.rs`: the Vision self-check first
+//! (`vision_for_test`), which skips inside the sandbox with a `SKIPPED:` line,
+//! fails under `REQUIRE_VISION=1`, and repairs a damaged model (or fails).
 
 use std::fs;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use scand::pipeline::{self, Options, crop};
 use scand::reader::{ReadError, Reader, Scope};
-use scand::vision::{self, TextRecognizer, VisionError};
+use scand::vision;
+use scand::vision::health::vision_for_test;
 
 fn fixture(name: &str) -> Vec<u8> {
     let path = format!(
@@ -23,40 +23,10 @@ fn fixture(name: &str) -> Vec<u8> {
     fs::read(&path).unwrap_or_else(|e| panic!("cannot read {path}: {e}"))
 }
 
-fn is_sandbox_failure(error: &VisionError) -> bool {
-    matches!(error, VisionError::Request(desc) if desc.contains("__objc2.missingError"))
-        && std::env::var_os("SANDBOX_RUNTIME").is_some()
-}
-
-/// `true` if Vision works here. When it does not, every call prints a
-/// distinct `SKIPPED:` line naming the test (the thread is named after it)
-/// and how many tests have been skipped so far, so that a run that proved
-/// nothing cannot pass for one that did: `grep SKIPPED` finds them.
+/// `true` if Vision works here (see `vision_for_test`: a skip prints a
+/// distinct `SKIPPED:` line, and fails under `REQUIRE_VISION=1`).
 fn vision_available() -> bool {
-    static SKIPPED: AtomicUsize = AtomicUsize::new(0);
-    let available = probe_vision();
-    if !available {
-        let n = SKIPPED.fetch_add(1, Ordering::SeqCst) + 1;
-        eprintln!(
-            "SKIPPED: {} did not run: Vision is unavailable in this sandbox ({n} skipped so far in this binary)",
-            std::thread::current().name().unwrap_or("(unnamed)")
-        );
-    }
-    available
-}
-
-fn probe_vision() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        match TextRecognizer::new(&vision::Options::default()).recognize(&fixture("upright.png")) {
-            Ok(_) => true,
-            Err(e) if is_sandbox_failure(&e) => {
-                eprintln!("SKIPPING real Vision test: Vision does not run in this sandbox ({e})");
-                false
-            }
-            Err(e) => panic!("Vision probe failed with an unexpected error: {e}"),
-        }
-    })
+    vision_for_test()
 }
 
 /// Answers every image with the same text.

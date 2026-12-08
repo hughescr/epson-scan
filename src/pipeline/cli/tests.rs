@@ -486,3 +486,23 @@ fn run_reports_an_unreadable_page_with_status_1_before_doing_anything() {
     assert!(text.contains("scand-cli-test-no-such-page.jpg"), "{text}");
     assert!(!out.exists(), "no output file for a failed run");
 }
+
+#[test]
+fn the_self_check_lines_go_out_prefixed_as_soon_as_each_is_complete() {
+    use std::io::Write;
+    let mut out = Vec::new();
+    {
+        let mut p = super::Prefixed {
+            prefix: "scand process: ".to_owned(),
+            out: &mut out,
+            partial: Vec::new(),
+        };
+        write!(p, "one\ntw").unwrap();
+        writeln!(p, "o").unwrap();
+        write!(p, "three").unwrap();
+    }
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "scand process: one\nscand process: two\nscand process: three\n"
+    );
+}

@@ -324,6 +324,17 @@ pub type JobFn = Arc<dyn Fn(&JobTarget) -> JobEnd + Send + Sync>;
 #[must_use]
 pub fn real_job(settings: Arc<JobSettings>, stop: Arc<AtomicBool>, log: Arc<dyn Log>) -> JobFn {
     Arc::new(move |target| {
+        // Before the scan, never during one: if the executable or Vision's
+        // model cache changed since the last check, check again (a failed
+        // check restarts the daemon, which repairs); a model that failed its
+        // check refuses the job, and the paper stays in the feeder.
+        let gate = {
+            let mut lines = LineLog::new(&*log);
+            crate::vision::health::before_job(&mut lines)
+        };
+        if let Err(damaged) = gate {
+            return JobEnd::Done(Box::new(not_started(damaged.to_string())));
+        }
         let mut idle = sleep_idle;
         run_job(
             &settings,

@@ -81,6 +81,16 @@ pub fn main(cmd: &str, args: &[String]) -> ExitCode {
         eprintln!("corpus {cmd}: --dir DIR is required\n{USAGE}");
         return ExitCode::from(2);
     };
+    // scand's Vision self-check before triage reads anything: a damaged model for this
+    // executable is repaired by removing its model cache and restarting this command; one
+    // that stays damaged stops the run with exit status 7.
+    if cmd == "triage" {
+        let mut err = std::io::stderr();
+        if let Err(damaged) = scand::vision::health::startup(&mut err) {
+            eprintln!("corpus {cmd}: {damaged}");
+            return ExitCode::from(scand::vision::health::EXIT_MODEL_DAMAGED);
+        }
+    }
     let r = match cmd {
         "triage" => triage(&dir, &o),
         "sample" => crate::sample::run_cli(

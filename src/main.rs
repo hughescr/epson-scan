@@ -105,6 +105,9 @@ fn main() -> ExitCode {
         println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
+    if args[0].as_os_str() == OsStr::new("doctor") {
+        return ExitCode::from(scand::vision::doctor::run(&args[1..], &mut io::stdout()));
+    }
     if args[0].as_os_str() == OsStr::new("process") {
         return ExitCode::from(cli::run(&args[1..], &mut io::stderr()));
     }

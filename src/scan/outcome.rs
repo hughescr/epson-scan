@@ -35,6 +35,9 @@ pub const EXIT_PARTIAL: u8 = 5;
 /// no complete side, or the partial document itself failed). The spool is
 /// kept if any side was scanned (always with `--keep-spool`).
 pub const EXIT_SCAN_FAILED: u8 = 6;
+/// Vision's compiled model failed its self-check and the repairs: nothing
+/// was scanned (see [`crate::vision::health`]).
+pub const EXIT_MODEL_DAMAGED: u8 = crate::vision::health::EXIT_MODEL_DAMAGED;
 
 /// Whether the connection to the scanner was alive when the job ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

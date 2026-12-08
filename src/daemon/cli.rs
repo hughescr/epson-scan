@@ -53,7 +53,7 @@ use chrono::SecondsFormat;
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::flag;
 
-use super::jobs::{JobSettings, ObserveJobs, ThreadJobs, real_job};
+use super::jobs::{JobSettings, LineLog, ObserveJobs, ThreadJobs, real_job};
 use super::recover::recover;
 use super::{Clock, Daemon, Log, Parts, Shutdown};
 use crate::agent;
@@ -61,10 +61,11 @@ use crate::config::{Config, ConfigError, DaemonArgs, Raw, load, parse_flags};
 use crate::discover::mdns::MdnsDiscovery;
 use crate::discover::{Discovery, Endpoint, StaticHost};
 use crate::escl::https::HttpsStatusClient;
-use crate::notify::{Fanout, LogNotifier, MacNotifier};
+use crate::notify::{Fanout, LogNotifier, MacNotifier, Notice, Notifier};
 use crate::pipeline::cli::vision_recognize;
 use crate::scan::cli::check_out_dir;
 use crate::scan::name::local_now;
+use crate::vision::health;
 
 /// Exit status of a wrong command line or configuration.
 const EXIT_USAGE: u8 = 2;
@@ -84,7 +85,8 @@ const DAEMON_USAGE: &str = "usage: scand daemon [--config FILE] [--print-config]
 [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]\n  \
 [--paddle-min-pixels N] [--paddle-strip-lines N] [--ovis-glyph-px N] [--ovis-compact]\n  \
 [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS] [--keep-spool]\n  \
-[--on-failure publish-partial|keep-spool] [--blank-check ocr|pixels] [--blank-threshold X] [--strict]";
+[--on-failure publish-partial|keep-spool] [--blank-check ocr|pixels] [--blank-threshold X] [--strict]\n  \
+[--allow-damaged-vision]";
 
 const INSTALL_USAGE: &str = "usage: scand install-agent [--dry-run] [--config FILE]";
 const UNINSTALL_USAGE: &str = "usage: scand uninstall-agent";
@@ -249,12 +251,24 @@ fn serve(args: &DaemonArgs, config: &Config, err: &mut dyn Write) -> u8 {
         std::process::id()
     ));
 
+    // Vision's compiled model is checked (and repaired by a restart) before
+    // anything is read with it. A restart is never made once a stop was
+    // asked for (it would be lost with the process image).
+    health::refuse_restart_when(Arc::clone(&stop));
+    let vision_refused = !observe_only
+        && !vision_check_at_start(config.allow_damaged_vision, config.notify, &dyn_log);
+
     // Pages an earlier run left in the spool are finished before anything
     // else, so that nothing scanned is ever lost: on a worker thread, before
     // discovery starts, under the same stop policy as a job (it stops between
     // jobs and at phase boundaries; a stop waits for it at most
-    // `shutdown_wait_seconds`).
-    if !observe_only && run_recovery(&settings, config, &stop, &dyn_log) == RecoveryEnd::Abandoned {
+    // `shutdown_wait_seconds`). Not with a damaged Vision model: the spool
+    // stays for the next start.
+    if vision_refused {
+        log.line("start-up recovery skipped: any interrupted job stays in the spool");
+    } else if !observe_only
+        && run_recovery(&settings, config, &stop, &dyn_log) == RecoveryEnd::Abandoned
+    {
         log.line("stopped with start-up recovery still running");
         return 0;
     }
@@ -311,6 +325,49 @@ fn serve(args: &DaemonArgs, config: &Config, err: &mut dyn Write) -> u8 {
         Shutdown::WaitExpired => log.line("stopped with a scan still running"),
     }
     0
+}
+
+/// The Vision self-check at start ([`health::startup`]: a damaged model is
+/// repaired by removing this program's model cache and restarting the
+/// daemon). A model that stays damaged does not stop the daemon (the agent
+/// would only be started again): it is logged and notified, and every job is
+/// refused before it scans (see [`super::jobs::real_job`]) until the model
+/// cache changes. Returns `false` in that case.
+fn vision_check_at_start(allow_damaged: bool, notify: bool, log: &Arc<dyn Log>) -> bool {
+    if allow_damaged {
+        health::set_on_damage(health::OnDamage::Continue);
+    }
+    let result = {
+        let mut lines = LineLog::new(&**log);
+        health::startup(&mut lines)
+    };
+    match result {
+        Ok(report) => {
+            let verdict = match &report.status {
+                health::Status::Sound => "sound".to_owned(),
+                health::Status::Unavailable(why) => {
+                    format!("could not run ({why}); reading anyway, as configured")
+                }
+                health::Status::Damaged | health::Status::Hung => {
+                    "FAILED; reading with it anyway, as configured".to_owned()
+                }
+            };
+            log.line(&format!(
+                "vision self-check: {verdict}, in {:.2} s",
+                report.elapsed.as_secs_f64()
+            ));
+            true
+        }
+        Err(damaged) => {
+            log.line(&format!(
+                "vision self-check: {damaged} Every job is refused, before it scans, until \
+                 the model cache changes (`scand doctor --repair`); paper left in the feeder by \
+                 a refused job is scanned only after the feeder was emptied and loaded again."
+            ));
+            make_notifier(notify, log).notify(&Notice::VisionDamaged);
+            false
+        }
+    }
 }
 
 /// The notifiers: the log, and the Notification Centre when enabled.

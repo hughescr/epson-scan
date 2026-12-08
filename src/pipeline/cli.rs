@@ -5,6 +5,7 @@
 //!               [--expected FILE.json] [--dump-readings DIR]
 //!               [--reader-timeout SECS] [--allow-remote-readers]
 //!               [--show-text] [--strict] [--orientation auto|off|0|90|180|270]
+//!               [--allow-damaged-vision]
 //!               [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]
 //!               [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]
 //!               [--paddle-min-pixels N] [--paddle-strip-lines N]
@@ -87,7 +88,15 @@
 //! `--expected` also writes the JSON that `tools/pdf-text-check.swift` takes
 //! as its second argument.
 //!
-//! Exit status: 0 on success, 1 if the run failed, 2 on a usage error.
+//! Before any page is read, Vision's compiled model is checked
+//! ([`vision::health`]); a damaged one is repaired by removing this program's
+//! model cache and restarting (the same command line runs again, at most
+//! three times). If it stays damaged the run refuses with exit status 7,
+//! unless `--allow-damaged-vision` is given: then it reads anyway and the
+//! summary ends with a warning.
+//!
+//! Exit status: 0 on success, 1 if the run failed, 2 on a usage error, 7 if
+//! Vision's model is damaged.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -120,7 +129,7 @@ use crate::vision;
 
 const USAGE: &str = "usage: scand process --out FILE.pdf [--reader SPEC]... [--workers N] [--dpi N] [--expected FILE.json] [--dump-readings DIR]\n  \
 [--reader-timeout SECS] [--allow-remote-readers] [--show-text] [--strict]\n  \
-[--orientation auto|off|0|90|180|270]\n  \
+[--orientation auto|off|0|90|180|270] [--allow-damaged-vision]\n  \
 [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]\n  \
 [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]\n  \
 [--paddle-min-pixels N] [--paddle-strip-lines N] [--ovis-glyph-px N] [--ovis-compact]\n  \
@@ -146,6 +155,7 @@ when the direction of its text is clear; off leaves pages as scanned (a file's\n
 orientation tag is still applied); a number turns every page that much clockwise";
 
 /// A parsed command line.
+#[allow(clippy::struct_excessive_bools)]
 pub struct Args {
     /// The PDF to write.
     pub out: PathBuf,
@@ -179,6 +189,91 @@ pub struct Args {
     pub tiebreak_context: Context,
     /// What to do about each page's orientation (`--orientation`).
     pub orientation: orient::Setting,
+    /// Read with a Vision model that failed its self-check (after the
+    /// repairs), with a warning, instead of refusing (`--allow-damaged-vision`).
+    pub allow_damaged_vision: bool,
+}
+
+/// The Vision self-check before a command's real work
+/// ([`vision::health::startup`]: a damaged model is repaired by removing this
+/// program's model cache and restarting the process). Returns the exit
+/// status to stop with when the model is still damaged and `allow_damaged`
+/// is off.
+pub(crate) fn vision_startup(
+    command: &str,
+    allow_damaged: bool,
+    err: &mut dyn Write,
+) -> Result<(), u8> {
+    if allow_damaged {
+        vision::health::set_on_damage(vision::health::OnDamage::Continue);
+    }
+    // Each line goes out as soon as it is complete: a repair replaces this
+    // process image, and anything still buffered would be lost.
+    let result = {
+        let mut prefixed = Prefixed {
+            prefix: format!("scand {command}: "),
+            out: &mut *err,
+            partial: Vec::new(),
+        };
+        vision::health::startup(&mut prefixed)
+    };
+    match result {
+        Ok(_) => Ok(()),
+        Err(damaged) => {
+            let _ = writeln!(err, "scand {command}: {damaged}");
+            Err(vision::health::EXIT_MODEL_DAMAGED)
+        }
+    }
+}
+
+/// Writes each complete line to `out` at once, after `prefix`; a last
+/// unfinished line when dropped.
+struct Prefixed<'a> {
+    prefix: String,
+    out: &'a mut dyn Write,
+    partial: Vec<u8>,
+}
+
+impl Prefixed<'_> {
+    fn emit(&mut self) {
+        let mut line = self.prefix.clone().into_bytes();
+        line.append(&mut self.partial);
+        line.push(b'\n');
+        let _ = self.out.write_all(&line);
+        let _ = self.out.flush();
+    }
+}
+
+impl Write for Prefixed<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        for &b in bytes {
+            if b == b'\n' {
+                self.emit();
+            } else {
+                self.partial.push(b);
+            }
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
+}
+
+impl Drop for Prefixed<'_> {
+    fn drop(&mut self) {
+        if !self.partial.is_empty() {
+            self.emit();
+        }
+    }
+}
+
+/// The loud warning at the end of a run that read with a damaged model.
+pub(crate) fn damaged_vision_summary(command: &str, err: &mut dyn Write) {
+    if let Some(warning) = vision::health::degraded_warning() {
+        let _ = writeln!(err, "scand {command}: {warning}");
+    }
 }
 
 /// The value after an option.
@@ -361,6 +456,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
     let mut allow_remote_readers = false;
     let mut show_text = false;
     let mut strict = false;
+    let mut allow_damaged_vision = false;
     let mut pages = Vec::new();
     let mut workers = DEFAULT_WORKERS;
     let mut dpi = DEFAULT_DPI;
@@ -412,6 +508,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
             "--allow-remote-readers" => allow_remote_readers = true,
             "--show-text" => show_text = true,
             "--strict" => strict = true,
+            "--allow-damaged-vision" => allow_damaged_vision = true,
             "--workers" => {
                 workers = parse_workers(&next_value(&mut rest, "--workers")?.to_string_lossy())?;
             }
@@ -462,6 +559,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
         tiebreaks,
         tiebreak_context,
         orientation,
+        allow_damaged_vision,
     })
 }
 
@@ -510,10 +608,22 @@ pub(crate) fn vision_recognize(
 /// Run `scand process` with the arguments after `process`, reporting on `err`.
 /// Returns the exit status.
 pub fn run(args: &[OsString], err: &mut dyn Write) -> u8 {
-    run_with(args, err, &vision_recognize)
+    let parsed = match parse_args(args) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            let _ = writeln!(err, "scand process: {message}\n{USAGE}");
+            return 2;
+        }
+    };
+    if let Err(code) = vision_startup("process", parsed.allow_damaged_vision, err) {
+        return code;
+    }
+    let code = run_parsed(&parsed, err, &vision_recognize);
+    damaged_vision_summary("process", err);
+    code
 }
 
-/// [`run`] with another recogniser.
+/// [`run`] with another recogniser, and no Vision self-check.
 pub fn run_with(args: &[OsString], err: &mut dyn Write, recognize: Recognize<'_>) -> u8 {
     let parsed = match parse_args(args) {
         Ok(parsed) => parsed,
@@ -522,7 +632,11 @@ pub fn run_with(args: &[OsString], err: &mut dyn Write, recognize: Recognize<'_>
             return 2;
         }
     };
-    match process(&parsed, err, recognize) {
+    run_parsed(&parsed, err, recognize)
+}
+
+fn run_parsed(parsed: &Args, err: &mut dyn Write, recognize: Recognize<'_>) -> u8 {
+    match process(parsed, err, recognize) {
         Ok(()) => 0,
         Err(message) => {
             let _ = writeln!(err, "scand process: {message}");

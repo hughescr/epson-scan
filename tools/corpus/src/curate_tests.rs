@@ -26,6 +26,12 @@ pub struct Fixture {
 fn vision_works() -> bool {
     static OK: OnceLock<bool> = OnceLock::new();
     *OK.get_or_init(|| {
+        // scand's Vision self-check: skips in the sandbox (a failure under REQUIRE_VISION=1),
+        // and repairs a damaged model by running this test binary again (failing with "Vision
+        // model cache damaged for this test binary" if that does not help).
+        if !scand::vision::health::vision_for_test() {
+            return false;
+        }
         let tmp = std::env::temp_dir().join(format!("corpus-probe-{}.pdf", std::process::id()));
         let r = render_all(&vector_pdf(&[docs::letter()[0].clone()]), &tmp, 150.0);
         let _ = fs::remove_file(&tmp);

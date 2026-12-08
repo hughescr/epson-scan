@@ -652,11 +652,180 @@ one. Coordinates are pixels, origin top-left.
 Vision's confidence is always 1.0 at the accurate level, so it carries no
 information and is not used. Vision is not fully deterministic on poor input.
 
-The first Vision call from an executable at a new path takes about 30 s: Apple
-compiles and caches its model for that binary. Later runs of the same
-executable are fast. Installation therefore runs one warm-up recognition.
+The first Vision call from an executable with a new name takes 30 to 120 s:
+Apple compiles its model for that name and caches it (next section). Later runs of the same executable are fast.
 
 With no readers the Vision text is the text layer.
+
+### Vision model self-check (built)
+
+**The fault.** macOS compiles Vision's text-recognition model into
+`~/Library/Caches/<executable name>/com.apple.e5rt.e5bundlecache/`. The key is
+the base name of the path the program was started by: a symbolic link or a
+hard link under another name gets its own cache; `argv[0]` does not matter.
+Two recognition-model bundles (ids starting `1D23F4B0` and `66F0912A`) each
+hold one Neural Engine function per input width (128 to 1024 in steps of 64,
+then 1280 to 2816 in steps of 256). Some compiles come out damaged: one
+function is named one character short (`main_ane_1280` stored as
+`main_ane_128`, or `main_ane_2560` as `main_ane_256`), so inputs that fall in
+that width are not read and their lines are silently missing. The damage is
+made at compile time only: in every case measured, a second process reading
+the same cache gave identical results, and a cache was reused unchanged until
+it was removed. A rebuilt test binary of the same name kept its cache; a
+different program copied under a name that had a cache compiled a new one
+(what exactly Apple keys the cache on beyond the name is not known). Removing
+the cache makes the next process compile again (30 to 120 s, depending on
+load); a process that already loaded the model
+does not recompile, and reads nothing (every line empty) once its cache is
+removed under it. A compile killed half-way leaves a `.tmp` bundle; the next
+process compiles cleanly. No request option avoids it: on a damaged cache,
+the CPU-only flag, each compute device (CPU, GPU, Neural Engine) and
+revisions 1 and 2 all lost the same words, so there is no fallback that reads
+correctly, and a damaged model is refused (or used with a warning, if asked).
+
+**Measured rate and effect** (2026-12-07, M3 Max, macOS 27.2, Vision text
+recognition revision 3). Of 66 fresh compiles, 27 (41 %) were damaged: 12 of
+36 whose first use was one small image, and 15 of 30 whose first use was two
+threads reading full pages at once (the two runs overlapped each other and
+other jobs on the machine, so the difference between them is not
+established). Per slot, of the 66: `1D23` at 2560 damaged 14 times, `66F0` at
+2560 12 times, `66F0` at 1280 4 times, `1D23` at 1280 3 times; 6 compiles had
+two slots damaged; no other width was ever damaged. The detector bundle
+(`B3F9`, one function) was never damaged. In a further 18 compiles made by
+`scand doctor --repair` itself (11 new names, plus 7 compiles after a
+removal), 8 were damaged; the check found every one (three probe lines wrong
+each time, matching the cache hint), and all 11 names ended sound: 5 after
+one removal, 1 after three (three damaged compiles in a row). The effects, on 103 synthetic lines and pages compared
+with a sound compile:
+
+- `1D23` at 1280: whole pages lose text (a 300 dpi legal page at 14 pt from
+  99 % of its words to 22 %; a colour letter page from 100 % to 88 %), and
+  single lines of about 64 to 96 characters (30 to 60 px text) are dropped.
+- `1D23` at 2560: dense pages lose some lines (6 pt letter at 300 dpi 100 % to
+  97 %, a grey letter page 99 % to 82 %), and single lines of about 200
+  characters at 30 px are dropped.
+- `66F0` at 1280: single lines of about 64 to 96 characters are dropped;
+  pages are unaffected.
+- `66F0` at 2560: only some single lines of about 190 characters at 30 px are
+  dropped.
+
+Which slot an input uses depends on its size in a way that is not one
+contiguous range of widths, so a damaged slot cannot be avoided by resizing
+the input.
+
+**The check** (`src/vision/health.rs`). The first `TextRecognizer` of a
+process, and every program's start-up, read six probe lines compiled into the
+binary (`src/vision/health/probes/`, about 51 KB of PNG): three that a
+damaged 1280 slot of either bundle drops and three that a damaged 2560 slot
+drops, chosen from 171 candidates as those that a sound model reads exactly
+and that every damaged compile in the measurements read wrong. The verdict
+compares the joined lines with the known text exactly; nothing from Apple's
+file format decides it (`scand doctor` prints a hint from the cache files,
+labelled as such). Results: sound (all six exact), damaged (any wrong), hung
+(no answer within 300 s; a damaged binary was once seen to hang 11 minutes in
+Vision's request queue), or unavailable (the check could not run: every
+request failed, as inside the Claude command sandbox, or the lock below could
+not be taken within 330 s). Only a sound model is used: an unavailable check
+is refused like a damaged one (no repair is tried; removing the cache would
+not help). The report is cached for the process. Cost, measured
+on a machine busy with other Vision compiles: 0.57 to 0.58 s for a process's
+first check of a compiled cache (loading the model included), 0.47 to 0.49 s
+for a recheck (55 to 130 ms a probe), plus the compile when the cache is new.
+
+**Repair.** A failed check in a program that can restart itself (`scand
+process`, `scan`, `daemon`, `doctor --repair`, `corpus triage`, `panel
+collect`):
+
+1. takes the lock exclusively (waiting at most 30 s for other processes of
+   the same name to finish with the model; if one still holds it, nothing is
+   removed and the process restarts to check the cache as it is),
+2. compares a fingerprint of the cache tree with the one taken at the check
+   (taken while the check still held the lock; if another process replaced
+   the cache meanwhile, nothing is removed and the restart loads the new
+   one),
+3. removes only `~/Library/Caches/<this executable's name>/com.apple.e5rt.e5bundlecache`
+   (`src/vision/cache.rs`): from the home directory down, `Library`,
+   `Caches`, the executable's directory and the cache are opened one
+   component at a time with `O_NOFOLLOW`, so a symbolic link on the way is
+   refused, never followed; the name must be one plain path component; the
+   directory is renamed aside (`…e5bundlecache.scand-removing-<pid>-<nanos>`,
+   never over an existing name), the renamed directory must have the device
+   and inode number of the one that was opened, and it is then removed
+   through directory handles, stopping at a directory on another file system.
+   A removal that stops part way leaves the renamed directory: it is never
+   removed automatically (`scand doctor` lists it), and it is no longer the
+   cache, so the next run compiles a whole new one,
+4. stops any engine server it started, flushes standard output, and executes
+   itself again with the same arguments, `SCAND_VISION_REPAIR_ATTEMPT` set to
+   the number of removals so far and `SCAND_VISION_RESTARTS` to the number of
+   restarts in a row. Only file descriptors without close-on-exec survive
+   (standard input, output and error; Rust opens files and sockets
+   close-on-exec). If the exec fails, the lock is let go before the refusal.
+
+After 3 removals, or 6 restarts in a row (restarts that removed nothing
+count too), the model is declared damaged: exit status 7 with the message
+"Apple Vision's compiled text model for this program is damaged: …", or,
+with `--allow-damaged-vision` (config `allow_damaged_vision`), a warning on
+stderr and in the summary, and the PDF as usual (no mark in its metadata).
+
+**Lock.** `~/Library/Caches/<name>/.scand-vision-check.lock` (mode 0600,
+opened by the same walk as the removal, the file itself with `O_NOFOLLOW`),
+an advisory `flock`. A check of an absent cache (which compiles it) holds it
+exclusively; a check of an existing cache holds it shared, and keeps that
+shared lock only if the cache still exists once the lock is held, so two
+first runs of the same name do not compile at once (measured: two first runs
+started together, one compiled in 118 s and the other then checked the same
+cache in 0.5 s). A process holds it shared for as long as it may use the
+model: a sound model, a hung check whose thread may still be in Vision, and a
+failed model that the user chose to read with anyway; a removal needs it
+exclusively. Only a process that refuses its failed model lets go, so that a
+repair by another process can proceed. A process that cannot take the lock
+within 330 s does not run Vision at all (its check is unavailable, and
+refused). Going from exclusive to shared after a compile is not atomic with
+`flock` (it lets go first); that wait is also bounded by 330 s, after which
+the check counts as unavailable. So a repair never removes a cache that
+another process is reading with, and two damaged processes cannot remove
+each other's fresh compile: the second either finds the fingerprint changed,
+or finds the lock held by the first one's new process while it compiles, and
+in both cases restarts to load the new cache instead.
+
+The boundary: the lock and the walk protect against other processes of this
+program, symbolic links and mount points. They do not protect against
+another program of the same user that renames entries inside the cache
+while it is removed (such a program can change the user's files anyway).
+
+**Daemon.** The check runs at start, before recovery. A model that stays
+damaged is logged and notified; recovery is skipped (the spool stays) and
+every job is refused before it contacts the scanner, so the paper stays in
+the feeder. Before each job (never during one) the daemon compares the
+fingerprint (the executable's `stat` and the names, inode numbers, lengths and
+modification times in the cache tree: a few dozen `stat` calls) with the one
+taken at its last check. If it changed, the loaded model is checked again; a
+failure, or a change after a failed check (such as `scand doctor --repair`
+run by the owner), restarts the daemon, which loads the cache as it is and
+repairs it if needed. If that restart fails, or would be the 7th in a row
+without a job let run, the job is refused with the newest check's report.
+No restart is made once a stop was asked for (`SIGTERM` or `SIGINT`). A
+refused job counts as a failed job: with paper still in the feeder the
+daemon waits for the feeder to be emptied, so after a repair the owner
+empties the feeder and loads it again.
+
+**Tests and tools.** Every Vision-backed test starts with
+`vision_for_test()`, the same check for the test binary's own name: inside
+the sandbox it skips with a `SKIPPED:` line, `REQUIRE_VISION=1` turns that
+skip into a failure, and a damaged model makes the test binary repair itself
+like a program (remove its cache, execute itself again with the same
+arguments; at most 3 times), after which its Vision tests fail with "Vision
+model cache damaged for this test binary".
+
+**Limits.** The probes see only the two slots that were seen damaged
+(1280 and 2560). Damage to another width, or another kind of damage, that
+does not change these six lines would pass; the cache hint in `scand doctor`
+looks at every width of both bundles, but it is a hint. A process that has
+passed the check is not checked again unless its cache changes (the damage is
+made only at compile time). The check does not protect a program that does
+not call it: any new executable that reads with Vision must go through
+`TextRecognizer::new` (which checks) or call `vision::health::startup`.
 
 ### Page orientation (built)
 

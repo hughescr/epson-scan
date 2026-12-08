@@ -103,6 +103,14 @@ fn a_failed_recovery_says_the_pages_are_kept() {
 }
 
 #[test]
+fn a_damaged_vision_model_notice_says_what_to_run() {
+    let n = Notice::VisionDamaged;
+    assert!(n.text().contains("scand doctor --repair"), "{}", n.text());
+    assert_eq!(n.text(), n.log_text());
+    assert_eq!(n.title(), "Scanning stopped");
+}
+
+#[test]
 fn control_characters_in_a_file_name_never_reach_the_text() {
     let notice = Notice::Published {
         name: "a\nb\u{1b}[31mc\0d.pdf".to_owned(),
