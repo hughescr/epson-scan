@@ -23,6 +23,7 @@ pub mod collect;
 pub mod consensus;
 pub mod geometry;
 pub mod hand;
+pub mod hash;
 pub mod hosted;
 pub mod local;
 pub mod manifest;

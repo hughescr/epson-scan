@@ -8,11 +8,23 @@
 //! lines, and one left open runs to the end. A token that holds `[?]` is
 //! *unreadable*: it keeps its place in the sequence (so it aligns where the
 //! word it stands for is) but votes "unreadable", never a text. Case,
-//! punctuation and digits are kept exactly.
+//! punctuation and digits are kept exactly; a token is put in Unicode NFC
+//! (canonical composition), so a composed and a decomposed spelling of the
+//! same text are one token (the reading files on disk stay as returned).
+//!
+//! A reading with no token (nothing, or only markers such as `<hw></hw>`) is
+//! empty: the consensus treats it as no reading, not as a vote that the page
+//! holds nothing.
 
 use std::ops::Range;
 
 use scand::reader::sanitise::sanitise;
+use unicode_normalization::UnicodeNormalization;
+
+/// `w` in Unicode NFC.
+pub fn nfc(w: &str) -> String {
+    w.nfc().collect()
+}
 
 use crate::prompt::{HW_CLOSE, HW_OPEN, UNREADABLE};
 
@@ -50,7 +62,7 @@ impl Reading {
                 match word {
                     "\u{1}open\u{1}" => hw = true,
                     "\u{1}close\u{1}" => hw = false,
-                    w => out.toks.push(Tok { text: w.to_owned(), hw, unreadable: w.contains(UNREADABLE) }),
+                    w => out.toks.push(Tok { text: nfc(w), hw, unreadable: w.contains(UNREADABLE) }),
                 }
             }
             if out.toks.len() > start {
@@ -67,7 +79,7 @@ impl Reading {
         for l in lines {
             let start = out.toks.len();
             out.toks.extend(l.as_ref().split_whitespace().map(|w| Tok {
-                text: w.to_owned(),
+                text: nfc(w),
                 hw: false,
                 unreadable: w.contains(UNREADABLE),
             }));
@@ -94,6 +106,37 @@ impl Reading {
     pub fn starts_line(&self, i: usize) -> bool {
         self.lines.binary_search_by(|l| l.start.cmp(&i)).is_ok()
     }
+
+    /// The line of each token.
+    pub fn line_of(&self) -> Vec<usize> {
+        let mut out = vec![0; self.toks.len()];
+        for (k, l) in self.lines.iter().enumerate() {
+            for i in l.clone() {
+                out[i] = k;
+            }
+        }
+        out
+    }
+
+    /// The tokens `keep` (indices, increasing) as a reading of their own,
+    /// lines as in this one (a line keeps the tokens of it that are kept).
+    #[must_use]
+    pub fn subset(&self, keep: &[usize]) -> Self {
+        let line = self.line_of();
+        let mut out = Self::default();
+        let mut last: Option<usize> = None;
+        for &i in keep {
+            if last != Some(line[i]) {
+                out.lines.push(out.toks.len()..out.toks.len());
+                last = Some(line[i]);
+            }
+            out.toks.push(self.toks[i].clone());
+            if let Some(l) = out.lines.last_mut() {
+                l.end = out.toks.len();
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -119,5 +162,24 @@ mod tests {
         assert_eq!(r.texts(), ["a", "b", "c", "d"]);
         assert_eq!(r.lines, [0..1, 1..3, 3..4]);
         assert!(r.toks[2].hw && r.toks[3].hw && !r.toks[1].hw);
+        // Markers only: an empty reading.
+        assert!(Reading::parse("<hw></hw>").unwrap().is_empty());
+    }
+
+    #[test]
+    fn tokens_are_compared_in_nfc() {
+        let composed = Reading::parse("caf\u{e9}").unwrap();
+        let decomposed = Reading::parse("cafe\u{301}").unwrap();
+        assert_eq!(composed.texts(), decomposed.texts());
+        // Full-width digits are not folded (NFC is not NFKC).
+        assert_eq!(Reading::parse("\u{ff11}").unwrap().texts(), ["\u{ff11}"]);
+    }
+
+    #[test]
+    fn a_subset_keeps_its_lines() {
+        let r = Reading::parse("a b\nc d\ne").unwrap();
+        let s = r.subset(&[1, 2, 4]);
+        assert_eq!(s.texts(), ["b", "c", "e"]);
+        assert_eq!(s.lines, [0..1, 1..2, 2..3]);
     }
 }

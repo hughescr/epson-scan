@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use scand::layout;
 use scand::vision::{self, Line, Point, Rect, Word};
 
-use crate::reading::{Reading, Tok};
+use crate::reading::{Reading, Tok, nfc};
 
 fn rect_json(r: &Rect) -> Value {
     json!([r.x, r.y, r.width, r.height])
@@ -23,6 +23,13 @@ fn rect_of(v: &Value) -> Option<Rect> {
     let a = v.as_array()?;
     let n = |i: usize| a.get(i).and_then(Value::as_f64);
     Some(Rect { x: n(0)?, y: n(1)?, width: n(2)?, height: n(3)? })
+}
+
+/// A page as JSON, with the SHA-256 of the image it was read from.
+pub fn to_json_bound(p: &vision::Page, image_sha256: &str) -> Value {
+    let mut v = to_json(p);
+    v["image_sha256"] = json!(image_sha256);
+    v
 }
 
 /// A page as JSON.
@@ -78,6 +85,21 @@ pub fn load(root: &Path, page: &str, upright: bool) -> Option<vision::Page> {
     from_json(&serde_json::from_str(&text).ok()?)
 }
 
+/// The geometry of a page if it was read from `image` (whose SHA-256 is
+/// `image_sha256`): its recorded fingerprint matches, or, for a file written
+/// before fingerprints were kept, it is not older than the image file.
+pub fn load_bound(root: &Path, page: &str, upright: bool, image: &Path, image_sha256: &str) -> Option<vision::Page> {
+    let p = path(root, page, upright);
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).ok()?).ok()?;
+    let bound = if let Some(h) = v.get("image_sha256").and_then(Value::as_str) {
+        h == image_sha256
+    } else {
+        let mtime = |q: &Path| std::fs::metadata(q).and_then(|m| m.modified()).ok();
+        matches!((mtime(&p), mtime(image)), (Some(g), Some(i)) if g >= i)
+    };
+    if bound { from_json(&v) } else { None }
+}
+
 /// Vision's words in its reading order (scand's layout step, as the `vision`
 /// reader writes them), each with its own box and its line's box.
 #[derive(Debug, Clone, Default)]
@@ -85,6 +107,20 @@ pub struct Boxed {
     pub reading: Reading,
     pub word: Vec<Rect>,
     pub line: Vec<Rect>,
+}
+
+impl Boxed {
+    /// Each reading line's box (x, y, width, height).
+    pub fn line_boxes(&self) -> Vec<crate::consensus::LineBox> {
+        self.reading
+            .lines
+            .iter()
+            .map(|l| {
+                let r = &self.line[l.start];
+                [r.x, r.y, r.width, r.height]
+            })
+            .collect()
+    }
 }
 
 pub fn boxed(page: &vision::Page) -> Boxed {
@@ -95,13 +131,13 @@ pub fn boxed(page: &vision::Page) -> Boxed {
             let start = out.reading.toks.len();
             if l.words.is_empty() {
                 for w in l.text.split_whitespace() {
-                    out.reading.toks.push(Tok { text: w.to_owned(), hw: false, unreadable: false });
+                    out.reading.toks.push(Tok { text: nfc(w), hw: false, unreadable: false });
                     out.word.push(l.bounds);
                     out.line.push(l.bounds);
                 }
             } else {
                 for w in &l.words {
-                    out.reading.toks.push(Tok { text: w.text.clone(), hw: false, unreadable: false });
+                    out.reading.toks.push(Tok { text: nfc(&w.text), hw: false, unreadable: false });
                     out.word.push(w.bounds);
                     out.line.push(l.bounds);
                 }
@@ -145,5 +181,17 @@ mod tests {
         assert_eq!(b.reading.texts(), ["Hello", "there", "Total", "5"]);
         assert_eq!(b.word[3].x, 70.0);
         assert_eq!(b.line[3].y, 50.0);
+    }
+
+    #[test]
+    fn geometry_is_bound_to_its_image() {
+        let root = crate::testutil::temp_root("geo-bound");
+        let page = vision::Page { width: 300, height: 400, lines: vec![line("Hello there", 10.0)] };
+        let image = root.join("img.png");
+        crate::store::write_private(&image, b"image bytes").unwrap();
+        crate::store::write_private(&path(&root, "p", false), to_json_bound(&page, "aa").to_string().as_bytes()).unwrap();
+        assert!(load_bound(&root, "p", false, &image, "aa").is_some());
+        assert!(load_bound(&root, "p", false, &image, "bb").is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

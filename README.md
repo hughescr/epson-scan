@@ -1676,17 +1676,25 @@ overlapped seam). The band readings are joined top to bottom; at an overlapped
 seam the last 8 lines so far and the first 8 of the next band are matched in
 order (lines at least 85% alike by character distance), and each repeated
 line is kept once. A US letter page at 300 dpi becomes two bands of about
-235 dpi. The run log records each page's preparation.
+235 dpi. The run log records each page's preparation. Every PNG sent to a
+hosted reader, and every upright copy, holds only the `IHDR`, `PLTE`/`tRNS`
+(when present), `IDAT` and `IEND` chunks: the encoder's `eXIf` and colour
+chunks (`sRGB`, `iCCP`, `gAMA`, `cHRM`, `pHYs`) are dropped, and readers take
+the pixels as sRGB.
 
 Storage, under `private/corpus/panel/` (git-ignored, folders `0700`, files
-`0600`):
+`0600`). Every file is written to a new temporary file with a random name,
+created exclusively and owner-only, then renamed over the old one; a symbolic
+link in its place is replaced, not followed, and the run log is not opened
+through a link.
 
 - `readings/<reader>/<page_id>.txt`: the reading as the reader returned it
   (band readings stitched).
 - `runs.jsonl`: one line per attempt: page id, reader, model id as reported,
   image preparation, request count, duration, output characters and words,
-  status (`ok`, `empty`, `refused`, `failed`, `timeout`), error class and, for
-  hosted readers, input, cache and output tokens. No text.
+  status (`ok`, `empty`, `refused`, `failed`, `timeout`), error class, the
+  SHA-256 of the image read and, for hosted readers, input, cache and output
+  tokens. No text.
 - `pilot.txt`, `agreement*.txt`, `agreement-pages*.tsv`: the pilot page list
   and the reports (counts and rates only).
 
@@ -1724,7 +1732,10 @@ direction, or a turn that did not read upright once made). A page detected as
 turned is turned pixel for pixel into `upright/images/<page_id>.png` and read
 again by Vision (`vision/<page_id>.upright.json`); it counts as turned only if
 the detector then finds it upright. `orientation.tsv` lists page id, class,
-detector action, turn, confidence and characters.
+detector action, turn, confidence, characters and the SHA-256 of the page
+image and of its upright copy; `orient --pages FILE` replaces the rows of the
+listed pages and keeps the others. Each geometry file records the SHA-256 of
+the image it was read from.
 
 `collect --upright` (also `status --upright`, `report --upright`) works on
 those upright copies in their own store, `upright/` (same layout, same
@@ -1735,108 +1746,179 @@ stay pending.
 ### Reference texts: `panel consensus`
 
 Builds a "best known" reference per page from the nine readings, for use as
-ground truth on real pages, and marks what stays uncertain. For a turned page,
-a reader's reading of the upright copy is used when there is one.
+ground truth on real pages, and marks what stays uncertain. The rule: a token
+is truth (`settled` or `probable`) only on evidence that does not depend on a
+choice the algorithm made in its favour; where the evidence is unclear the
+token goes to review, never silently into the truth and never silently out of
+the text. The method is in the module docs of `src/consensus.rs` and
+`src/reference.rs`; in short:
 
-- Tokens: as in `report`, except that `<hw>` and `</hw>` become a
-  handwriting mark on the tokens between them and a token holding `[?]` votes
-  "unreadable"; case, punctuation and digits are exact.
-- Backbone and order: per page, the hosted reading with the highest mean
-  order-tolerant agreement is the backbone. Every other reading is aligned to
-  it twice, in its own order and with its lines re-ordered (each line found in
-  the backbone with scand's `Aligner::anchor`, longest first, then the reading
-  aligned end to end in that order), and the placement that matches more words
-  wins. Words that no backbone word matches become extra columns in their gap.
-  A second pass aligns every reading, the backbone's included, to the pass-one
-  consensus text. Merges and splits of the same characters (`10,507` /
-  `10, 507`) and a word hyphenated at a line end on one side are alignment,
-  not disagreement.
-- Omissions: a reader's run of missing words that covers a whole line of two or
-  more words, or six or more consecutive words, is that reader's omission
-  and is set aside, not counted as dissent.
-- Weights: one unweighted run measures each reader's agreement with the other
-  voters where those are unanimous (four or more of two or more families), per
-  token kind (digits, word, punctuation); the final run weighs each vote by the
-  log-odds of that rate (prior 90 % worth ten observations, weight 0.05 to 6).
+- Inputs: the latest usable reading of each reader. For a turned page, a
+  reader's reading of the upright copy is used when its run record holds the
+  copy's SHA-256 (a record written before fingerprints were kept: when it is
+  not older than the copy) and it can be tokenised; otherwise its reading of
+  the page as scanned. A reading recorded against another image is not used.
+- Tokens: as in `report`, except that `<hw>` and `</hw>` become a handwriting
+  mark on the tokens between them and a token holding `[?]` votes
+  "unreadable"; tokens are compared in Unicode NFC; case, punctuation and
+  digits are exact. A reading with no token (`<hw></hw>` alone, say) is not a
+  voter.
+- Backbone and passes: per page, the usable hosted reading with the highest
+  mean pairwise agreement with the others. Every reading is placed on it; a
+  second pass places every reading, the backbone's included, on the pass-one
+  consensus; a word that pass one found contested between "a word" and
+  "nothing" stays contested in pass two.
+- Aligning: scand's word aligner, with an exact-equality fast path; a page too
+  large for one table is cut at words found exactly once in both readings and
+  aligned in segments (at most 2 × 10⁹ character pairs per page and reader). A
+  page whose readers cannot be placed is reported as unaligned and gets no
+  files; no vote is cast on a made-up pairing.
+- Order: a reading is placed in its own order and with its lines re-ordered,
+  and the placement that matches more backbone words holding a letter wins. A
+  line moves only on evidence other than the words it votes on: a word of two
+  or more letters found exactly once in the reading and once in the backbone,
+  or, for Apple Vision, its line boxes (a line goes next to an anchored line of
+  the same row). A line without evidence that sits out of the reader's own
+  order (repeated labels, repeated values) is ambiguous: its votes support
+  nothing, its columns cannot settle, and where they differ from the winner
+  the column is disputed. Crop location and `score` place readings the same
+  way.
+- Joins: a merge or split of the same characters (`10,507` / `10, 507`) and a
+  word hyphenated at the end of a line of the reading that has the hyphen only
+  say which columns correspond. Each vote keeps its own text (`10, 507`;
+  `infor-mation`), so a boundary difference is a disagreement; where the
+  readers agree on the characters and differ only in token boundaries the
+  token is `boundary`. A hyphen inside a line is no join.
+- Omissions: a reader's "nothing" is a vote, except on whole lines inside a
+  run of its "nothing" votes that readers of two or more other presence
+  families have, at least two lines and six words in all: those lines (and
+  only those) are its omission and are set aside.
+- Weights: an unweighted run measures each reader's agreement with the other
+  voters where those are unanimous (four or more, of two or more families),
+  per token kind (digits, word, punctuation), as log-odds (prior 90 % worth ten
+  observations, weight 0.05 to 6). Weights are cross-fitted: pages are split
+  into five folds by document, and a page is judged with weights measured on
+  the other four folds only.
 - Families: Apple Vision, PaddleOCR-VL, OvisOCR2, Claude (three readers),
-  OpenAI (three readers). A family's vote is its members' weighted plurality.
-  PaddleOCR-VL reads only the crops of Vision's layout blocks, so text that
-  Vision did not find is missing from both: Paddle's "nothing" vote counts in
-  the Apple Vision family.
-- Classes: `settled` (two or more families for the winner, none against, at
-  least 2/3 of the weighted vote, no `[?]`); `probable` (two or more families
-  for, at most one against, more than half the weight, at most one `[?]`);
-  `count` (the winner and another text differ only in how often a character
-  repeats, `scand::correct::count`, for digits or punctuation, or for a word
-  when the other text has readers of two families); `disputed` (any other
-  winner, an "unreadable" winner, or "nothing" winning against words of two or
-  more families holding 40 % of the weight); `single` (one reader's word
-  only); `minority` (other words outvoted by "nothing"). Settled and probable
-  are the reference's truth; count and disputed go to the user; single ones
-  are sampled for the user.
+  OpenAI (three readers). For characters each is a family; for presence (is a
+  word there at all) PaddleOCR-VL counts as Apple Vision, because it reads
+  only the crops of Vision's layout blocks, and its "nothing" where Vision has
+  nothing is not a vote. A family's weight in a column is capped at the other
+  families' total, so no family alone reaches the thresholds below.
+- Classes: `settled` (a text winner; two or more character families for it,
+  none against; two or more presence families with a word, none with
+  "nothing"; at least 2/3 of the capped weight; no `[?]`; no ambiguous vote;
+  no contested presence carried from pass one); `probable` (two or more
+  families for, at most one against, for characters and for presence; more
+  than half the weight; at most one `[?]`); `count` (the winner and another
+  text differ only in how often a character repeats, `scand::correct::count`,
+  for digits or punctuation, or for a word when the other text has readers of
+  two families); `boundary` (see Joins); `disputed` (every other text or
+  `[?]` winner, and "nothing" winning against two or more readers' words);
+  `single` ("nothing" winning against one reader's word). A token is digits
+  when any candidate holds a digit (full-width digits included). Settled and
+  probable are the reference's truth; count, boundary and disputed go to the
+  user; single ones are sampled for the user.
 
-Outputs under `reference/` (owner-only): `<page_id>.txt` (the reference text,
-backbone line order), `<page_id>.tokens.jsonl` (per token: text, class, kind,
-the candidates with their readers, omitted and missing readers, handwriting
-marks, Vision word and line box when found), `summary.tsv` (per page: tokens
-per class, readers used, backbone, orientation, image, handwriting label),
-`handwriting.tsv` (per page panel label `none`/`some`/`mostly`, handwritten
-tokens and their classes, the manifest grade; a token is handwritten when two
-or more hosted readers, and at least half of those voting, marked it) and
-`report.txt`: counts only, by token kind, handwriting, dpi band, orientation
-and kind; how many no-majority positions were order artefacts (the same engine
-with and without line re-ordering); omissions and re-ordering per reader; the
-reliability and weights; a leave-one-out score of each reader (against the
-consensus of the other eight); handwriting against the manifest grade and
-the user's rulings in `selection.json` (only `id`, `page`, `proposed` and
-`corrected` are read); turned pages before and after their upright copies;
-the review workload.
+Outputs under `reference/` (owner-only), written to a staging folder and
+swapped in whole (pages no longer built leave no files behind):
+`<page_id>.txt` (the reference text, backbone line order),
+`<page_id>.tokens.jsonl` (per token: text, winner, class, kind, presence flag,
+the candidates with their readers, omitted, joined, ambiguous and missing
+readers, handwriting marks, Vision word and line box when found, and an
+occurrence signature: a hash of the page, the sorted candidates, the four
+reference words before and after, and the box, with its ordinal and count on
+the page), `summary.tsv` (per page: tokens per class, readers used, backbone,
+orientation, image, handwriting label), `handwriting.tsv` (per page panel
+label `none`/`some`/`mostly`, handwritten tokens and their classes, the
+manifest grade; a token is handwritten when two or more hosted readers, and
+at least half of those voting, marked it), `generation.json` (the generation
+id: a hash of the method version, the fold count and every page's readings,
+image fingerprints and geometry) and `report.txt`: counts only, by token
+kind, handwriting, dpi band, orientation and kind (in-text tokens counted
+apart from review tokens whose winner is "nothing"); the no-majority totals of
+the agreement report's alignment and of this engine with and without line
+re-ordering (a difference of totals, not of positions); per reader empty
+readings, re-ordering, ambiguous tokens and omissions; the reliability and
+weights; each reader's agreement with the consensus of the other eight (the
+whole procedure rerun without it, cross-fitted; agreement, not accuracy);
+handwriting against the manifest grade and the user's rulings in
+`selection.json` (only `id`, `page`, `proposed` and `corrected` are read);
+turned pages before and after their upright copies, on the same pages and
+readers; the review workload per review bucket. `report.txt` and
+`handwriting.tsv` describe the consensus as built; `apply-rulings` updates the
+page files and `summary.tsv` only.
 
 ### Review: `panel review`, `panel apply-rulings`
 
-`review` writes `review/review.html`, one self-contained page (no network, no
-external resource; a Content-Security-Policy forbids them; owner-only) with
-only the tokens that need a ruling: every count and disputed token up to
-`--max-items` (default 1500), most urgent first (count differences in digits,
-disputed digits, then words, then punctuation; amounts before dates before
-identifiers), and a stable sample of `--singles` (default 150) single
-tokens. Items are grouped by page in reading order. Each shows a crop of the
-token's line (located with Vision's word boxes; from neighbouring words or
-the whole page when the token has no box, and it says so), its line of the
-reference, and the candidates with their readers by family.
+`review` writes `review/review.html`, one self-contained, owner-only page
+with the tokens that need a ruling, in buckets, in this order: digit tokens
+(amounts, dates, identifiers of four or more digits, other numbers) and count
+differences in words and punctuation, all of them; then random samples of
+`--sample` items (default 150) each of words, punctuation, word boundaries
+and presence (one text against "nothing" or `[?]`), and of `--singles`
+(default 150) single-reader tokens. The samples are seeded (`--seed`, default
+1). The first screen states the seed and, per bucket, how many items exist
+and how many are shown. Within a bucket items are grouped by page in reading
+order. Each shows a crop of the token's line (located with Vision's word
+boxes; from neighbouring words or the whole page when the token has no box,
+and it says so), its line of the reference, and the candidates with their
+readers by family.
+
+The page loads nothing: its Content-Security-Policy allows only its own
+script and style (by SHA-256), `data:` images, no `<base>` and no form
+submission, and the embedded items escape every `<`, `>`, `&`, U+2028 and
+U+2029, so no page text can become markup or script.
 
 Open it with `open private/corpus/panel/review/review.html`. Keys: 1 to 9
 choose a reading, 0 "none of these" (type the text, Enter), u unreadable, s
 skip, arrows or j/k move, n next item without a ruling, Esc the overview,
-which estimates the workload. Progress is kept in the browser's
-`localStorage`. Export writes `rulings.json` (also shown for copying); save it
-as `private/corpus/panel/review/rulings.json`; Import reads one back.
+which estimates the workload. Progress (rulings so far and the position) is
+kept in the browser's `localStorage` under a key bound to the reference's
+generation id and the review's items, so a page built from another reference
+starts afresh; "Clear progress" deletes it (and older review progress). Export
+offers `rulings.json` as a download and shows it for copying; the browser
+saves it with its usual permissions (often readable by other local users), so
+move it to `private/corpus/panel/review/rulings.json`. Import reads one back.
 
-`apply-rulings [--rulings FILE]` merges the rulings into `reference/`: a
-ruled token becomes `ruled` (with the chosen or typed text, or out of the text
-for "nothing") or `ruled_unreadable`, and keeps its candidates and its class
-before; the page's text and the summary are rewritten. A ruling whose token no
-longer has the same candidates (the reference was rebuilt since) is reported
-as stale and not applied. Rebuilding the reference drops rulings; apply them
-again after `consensus`.
+A ruling names the page, the token's occurrence signature and count, its
+candidates and the action (`panel-rulings/2`). `apply-rulings [--rulings FILE]`
+checks the whole file first (known keys and types, sizes, a choice among the
+token's candidates, "nothing" only when offered, no two different rulings for
+one token) and applies nothing if any check fails. A ruling applies to the
+token with its signature and the same candidates; after a rebuild (another
+generation id) only where the signature was unique on its page then and now.
+Others are reported as stale. A ruled token becomes `ruled` (with the chosen
+or typed text, or out of the text for "nothing") or `ruled_unreadable`, and
+keeps its candidates and its class before. The changed page files and
+`summary.tsv` are staged together and then renamed into place; applying the
+same file again changes nothing. Rebuilding the reference drops rulings;
+apply them again after `consensus`.
 
 ### Scoring: `panel score`
 
 `score --reading DIR` scores every `<page_id>.txt` in `DIR` (any reader's
-folder, or a pipeline's text per page) against the reference: the reading is
-placed on the reference as a panel reading is placed on a backbone (so order,
-merges, splits and hyphens do not cost), settled, probable and ruled tokens
-count as truth (correct, wrong, missed, per token kind), count and disputed
-tokens are reported apart (matches the winner, another reader, neither, or
-missing), and words on single or minority tokens or between tokens are extra.
-Tables by handwriting label, dpi band, orientation, kind and handwriting grade.
+folder, or a pipeline's text per page) against the reference. The reading is
+placed as a panel reading is placed on a backbone (lines re-ordered only on
+evidence; merges, splits and line-end hyphens count as correct, and are
+counted apart), first on the truth tokens alone and then, with its words left
+over, on the other tokens, so a word cannot be taken from a truth token by a
+neighbour that is not truth. A token whose text holds several words (a split,
+or a ruling such as `one two`) counts once per word. Settled, probable and
+ruled tokens are truth (correct, wrong, missed, per token kind); count,
+boundary and disputed tokens are reported apart against the panel's real
+winner (for a "nothing" winner, no word there matches it), another reader,
+neither, or missing; words on single or ruled-absent tokens or between tokens
+are extra. Tables by handwriting label, dpi band, orientation, kind and
+handwriting grade.
 
 Run `cargo test`, `cargo clippy --all-targets -- -D warnings` and
 `cargo fmt --check` inside `tools/panel` to check the crate. The tests use
 made-up text, fake CLI scripts, fake readers and blank page images only; no
 test sends a request. `cargo test -- --ignored` also runs the review page's
 script in headless Google Chrome (`PANEL_CHROME` names another binary): keys,
-export, import and the rulings applied.
+export, clear progress, import, the rulings applied, and hostile page text
+that must stay text under the page's Content-Security-Policy.
 
 ## Development gate
 

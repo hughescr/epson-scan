@@ -103,12 +103,19 @@ pub struct Record {
     pub error_class: Option<String>,
     /// Token counts, where the route reports them.
     pub usage: Option<Usage>,
+    /// The SHA-256 of the image file read (records written before it was
+    /// kept have none).
+    pub image_sha256: Option<String>,
+    /// Seconds since the epoch when the record was written (0: now, for a
+    /// record being written).
+    pub ts: u64,
 }
 
 impl Record {
     pub fn to_json(&self) -> Value {
+        let ts = if self.ts > 0 { self.ts } else { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) };
         let mut v = json!({
-            "ts": SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+            "ts": ts,
             "page_id": self.page,
             "reader": self.reader,
             "model": self.model,
@@ -125,6 +132,9 @@ impl Record {
             v["cache_creation_tokens"] = json!(u.cache_creation);
             v["cache_read_tokens"] = json!(u.cache_read);
             v["output_tokens"] = json!(u.output);
+        }
+        if let Some(h) = &self.image_sha256 {
+            v["image_sha256"] = json!(h);
         }
         v
     }
@@ -150,6 +160,8 @@ impl Record {
             status: Status::parse(&s("status")?)?,
             error_class: s("error_class"),
             usage,
+            image_sha256: s("image_sha256"),
+            ts: n("ts").unwrap_or(0),
         })
     }
 }
@@ -161,8 +173,12 @@ pub struct Store {
 }
 
 /// Make `path` (and its parents) as owner-only folders; an existing one is
-/// made owner-only too.
+/// made owner-only too. A symbolic link at `path` itself is refused (its
+/// target's permissions would change).
 pub fn private_dir(path: &Path) -> Result<(), String> {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!("{} is a symbolic link; refusing to use it", path.display()));
+    }
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -171,21 +187,57 @@ pub fn private_dir(path: &Path) -> Result<(), String> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|e| format!("cannot restrict {}: {e}", path.display()))
 }
 
-/// Write `bytes` to `path`, owner-only (0600), through a hidden file in the
-/// same folder renamed over any older one. The folder is made owner-only.
-pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+/// A name no one can predict: a per-process random hash of the process id,
+/// the time and a counter.
+pub fn random_suffix() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u32(std::process::id());
+    h.write_u128(SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+    h.write_u64(COUNT.fetch_add(1, Ordering::Relaxed));
+    format!("{:016x}", h.finish())
+}
+
+/// A new owner-only (0600 from creation) file in `dir` with a random name
+/// starting `.{stem}.`; created exclusively, so it never follows or reuses
+/// anything already there.
+pub fn create_temp(dir: &Path, stem: &str) -> std::io::Result<(PathBuf, File)> {
+    let mut last = None;
+    for _ in 0..16 {
+        let tmp = dir.join(format!(".{stem}.{}.part", random_suffix()));
+        match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp) {
+            Ok(f) => return Ok((tmp, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("no free temporary name")))
+}
+
+/// Write `bytes` to a new temporary file next to `path` (see
+/// [`create_temp`]), synced; returns its path.
+pub fn stage_private(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
     let dir = path.parent().ok_or("the path has no folder")?;
     private_dir(dir)?;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let tmp = dir.join(format!(".{name}.{}.part", std::process::id()));
-    let result = (|| {
-        let mut f = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-        f.set_permissions(fs::Permissions::from_mode(0o600))?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        fs::rename(&tmp, path)
-    })();
+    let (tmp, mut f) = create_temp(dir, &name).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    let result = f.write_all(bytes).and_then(|()| f.sync_all());
     result.map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("cannot write {}: {e}", path.display())
+    })?;
+    Ok(tmp)
+}
+
+/// Write `bytes` to `path`, owner-only (0600), through a new temporary file
+/// in the same folder ([`create_temp`]) renamed over any older one (a
+/// symbolic link at `path` is replaced, not followed). The folder is made
+/// owner-only.
+pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = stage_private(path, bytes)?;
+    fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("cannot write {}: {e}", path.display())
     })
@@ -203,6 +255,7 @@ impl Store {
             .create(true)
             .append(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&path)
             .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
         Ok(Self { root: root.to_owned(), log: Mutex::new(log) })
@@ -216,23 +269,10 @@ impl Store {
         self.root.join("readings").join(reader).join(format!("{page}.txt"))
     }
 
-    /// Put a reading in place: written to a hidden file in the same folder,
-    /// then renamed over any older one.
+    /// Put a reading in place ([`write_private`]).
     pub fn write_reading(&self, reader: &str, page: &str, text: &str) -> Result<(), String> {
-        let path = self.reading_path(reader, page);
-        let dir = path.parent().ok_or("reading path has no folder")?;
-        private_dir(dir)?;
-        let tmp = dir.join(format!(".{page}.{}.part", std::process::id()));
-        let result = (|| {
-            let mut f = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-            f.write_all(text.as_bytes())?;
-            f.sync_all()?;
-            fs::rename(&tmp, &path)
-        })();
-        result.map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            format!("cannot write the reading of {page} by {reader}: {e}")
-        })
+        write_private(&self.reading_path(reader, page), text.as_bytes())
+            .map_err(|e| format!("cannot write a reading by {reader}: {e}"))
     }
 
     pub fn read_reading(&self, reader: &str, page: &str) -> Option<String> {
@@ -302,7 +342,42 @@ mod tests {
             status,
             error_class: None,
             usage: Some(Usage { input: 10, cache_creation: 2, cache_read: 1, output: 4 }),
+            image_sha256: Some("ab".into()),
+            ts: 7,
         }
+    }
+
+    #[test]
+    fn private_writes_use_fresh_owner_only_files_and_replace_links() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root("private-write");
+        fs::create_dir_all(&root).unwrap();
+        // A link where the file goes: replaced, and its target untouched.
+        let target = root.join("target.txt");
+        fs::write(&target, "keep").unwrap();
+        let path = root.join("out.txt");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        // A file under the old predictable staging name is not reused.
+        let old_tmp = root.join(format!(".out.txt.{}.part", std::process::id()));
+        std::os::unix::fs::symlink(&target, &old_tmp).unwrap();
+        write_private(&path, b"new").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+        assert!(!fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        // Staging names differ from call to call.
+        assert_ne!(random_suffix(), random_suffix());
+        // A linked folder is refused.
+        let linked = root.join("linked");
+        std::os::unix::fs::symlink(&root, &linked).unwrap();
+        assert!(private_dir(&linked).is_err());
+        // The run log is not opened through a link.
+        let logroot = root.join("store");
+        fs::create_dir_all(logroot.join("readings")).unwrap();
+        std::os::unix::fs::symlink(&target, logroot.join("runs.jsonl")).unwrap();
+        assert!(Store::open(&logroot).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -22,7 +22,7 @@ const USAGE: &str = "usage: panel pilot   [--selected DIR] [--root DIR] [--count
        panel report  [--selected DIR] [--root DIR] [--pages FILE] [--upright]
        panel orient  [--selected DIR] [--root DIR] [--pages FILE]
        panel consensus [--selected DIR] [--root DIR] [--pages FILE] [--selection FILE]
-       panel review  [--selected DIR] [--root DIR] [--max-items N] [--singles N]
+       panel review  [--selected DIR] [--root DIR] [--sample N] [--singles N] [--seed N]
        panel apply-rulings [--root DIR] [--rulings FILE]
        panel score   --reading DIR [--root DIR]
 LIST: comma-separated reader names (vision,paddle,ovis,haiku,sonnet,opus,luna,terra,sol), or local, hosted, all
@@ -55,8 +55,7 @@ struct Args {
     count: usize,
     upright: bool,
     selection: PathBuf,
-    max_items: usize,
-    singles: usize,
+    review: panel::review::ReviewOptions,
     rulings: Option<PathBuf>,
     reading: Option<PathBuf>,
 }
@@ -79,8 +78,7 @@ fn parse() -> Result<Args, String> {
         count: 12,
         upright: false,
         selection: PathBuf::from("private/corpus/selection.json"),
-        max_items: panel::review::ReviewOptions::default().max_items,
-        singles: panel::review::ReviewOptions::default().singles,
+        review: panel::review::ReviewOptions::default(),
         rulings: None,
         reading: None,
     };
@@ -121,8 +119,9 @@ fn parse() -> Result<Args, String> {
             "--count" => a.count = val()?.parse().ok().filter(|n| *n >= 1).ok_or("--count needs a positive number")?,
             "--upright" => a.upright = true,
             "--selection" => a.selection = PathBuf::from(val()?),
-            "--max-items" => a.max_items = val()?.parse().ok().ok_or("--max-items needs a number")?,
-            "--singles" => a.singles = val()?.parse().ok().ok_or("--singles needs a number")?,
+            "--sample" => a.review.sample = val()?.parse().ok().ok_or("--sample needs a number")?,
+            "--singles" => a.review.singles = val()?.parse().ok().ok_or("--singles needs a number")?,
+            "--seed" => a.review.seed = val()?.parse().ok().ok_or("--seed needs a number")?,
             "--rulings" => a.rulings = Some(PathBuf::from(val()?)),
             "--reading" => a.reading = Some(PathBuf::from(val()?)),
             _ => return Err(format!("unknown option {flag}\n{USAGE}")),
@@ -211,11 +210,7 @@ fn collect(a: &Args, pages: &[Page], store: &Store) -> Result<(), String> {
 
 /// Write `text` to `path`, readable by the owner only.
 fn write_private(path: &std::path::Path, text: &str) -> Result<(), String> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let err = |e: std::io::Error| format!("cannot write {}: {e}", path.display());
-    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path).map_err(err)?;
-    f.set_permissions(std::fs::Permissions::from_mode(0o600)).map_err(err)?;
-    std::io::Write::write_all(&mut f, text.as_bytes()).map_err(err)
+    panel::store::write_private(path, text.as_bytes())
 }
 
 fn run() -> Result<(), String> {
@@ -281,8 +276,6 @@ fn run() -> Result<(), String> {
                 upright: upright.as_ref(),
                 selection,
             })?;
-            let path = a.root.join("reference").join("report.txt");
-            write_private(&path, &text)?;
             println!("{text}");
             eprintln!("panel: reference written under {}", a.root.join("reference").display());
             Ok(())
@@ -292,26 +285,23 @@ fn run() -> Result<(), String> {
             let refdir = a.root.join("reference");
             let lookup = panel::review::image_lookup(&refdir, &a.root, &pages)?;
             let t0 = Instant::now();
-            let opts = panel::review::ReviewOptions { max_items: a.max_items, singles: a.singles };
-            let built = panel::review::build(&refdir, &lookup, &opts)?;
+            let built = panel::review::build(&refdir, &lookup, &a.review)?;
             let path = a.root.join("review").join("review.html");
             panel::review::write(&path, &built.html)?;
             println!(
-                "review page: {} items on {} pages ({} of {} count/disputed tokens, {} of {} single tokens); crops exact {}, from neighbours {}, whole page {}; {:.1} MB, {:.0} s",
+                "review page: {} items on {} pages (sample seed {}); crops exact {}, from neighbours {}, whole page {}; {:.1} MB, {:.0} s",
                 built.items,
                 built.pages,
-                built.shown_needing,
-                built.needing,
-                built.singles_shown,
-                built.singles_total,
+                a.review.seed,
                 built.exact,
                 built.approx,
                 built.whole,
                 built.html.len() as f64 / 1e6,
                 t0.elapsed().as_secs_f64()
             );
-            for (label, n, p) in &built.groups {
-                println!("  {label:<34} {n:>6} items on {p:>4} pages");
+            println!("  {:<30} {:>7} {:>7} {:>6}", "bucket, in review order", "exist", "shown", "pages");
+            for (k, exist, shown, p) in &built.buckets {
+                println!("  {:<30} {exist:>7} {shown:>7} {p:>6}", k.label());
             }
             println!("open it with: open {}", path.display());
             Ok(())
@@ -320,7 +310,10 @@ fn run() -> Result<(), String> {
             let refdir = a.root.join("reference");
             let file = a.rulings.clone().unwrap_or_else(|| a.root.join("review").join("rulings.json"));
             let r = panel::review::apply_rulings(&refdir, &file)?;
-            println!("rulings applied {}, skipped {}, stale {}, pages changed {}", r.applied, r.skipped, r.stale, r.pages);
+            println!(
+                "rulings applied {} (of them from an earlier reference {}), already applied {}, skipped {}, stale {}, pages changed {}",
+                r.applied, r.rebound, r.unchanged, r.skipped, r.stale, r.pages
+            );
             Ok(())
         }
         "score" => {

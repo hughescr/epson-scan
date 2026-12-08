@@ -337,6 +337,8 @@ mod tests {
             status,
             error_class: (status == Status::Failed).then(|| "x".into()),
             usage: (reader == "haiku").then_some(Usage { input: 5, cache_creation: 0, cache_read: 0, output: 2 }),
+            image_sha256: None,
+            ts: 0,
         }
     }
 

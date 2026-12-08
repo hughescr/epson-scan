@@ -18,8 +18,12 @@
 //! selected pages are PNGs, which carry no orientation tag to rewrite, so the
 //! pixels are turned instead of the tag.
 //!
-//! `orientation.tsv` (page id, class, action, turn, confidence, characters)
-//! holds counts and ids only.
+//! `orientation.tsv` (page id, class, action, turn, confidence, characters,
+//! the SHA-256 of the page image and of its upright copy) holds counts, ids
+//! and fingerprints only. `orient --pages FILE` replaces the rows of the
+//! listed pages and keeps the others. The geometry files record the SHA-256
+//! of the image they were read from; the upright copy is a PNG with no
+//! metadata chunk ([`crate::tiles::strip_png`]).
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -44,6 +48,10 @@ pub struct PageTurn {
     pub turn: u16,
     pub confidence: f64,
     pub characters: usize,
+    /// The SHA-256 of the page image classified, and of the upright copy
+    /// written (`None` when unknown: an older file, or no copy).
+    pub sha256: Option<String>,
+    pub upright_sha256: Option<String>,
 }
 
 impl PageTurn {
@@ -84,7 +92,8 @@ pub fn turn_png(bytes: &[u8], turn: Turn) -> Result<Vec<u8>, String> {
     drop(px);
     let (sw, sh) = o.shown_size(w as u32, h as u32);
     let flat: Vec<u8> = shown.into_iter().flatten().collect();
-    RgbaImage::new(sw, sh, flat).ok_or("bad turned size")?.into_png_scaled(sw, sh).map_err(|e| e.to_string())
+    let png = RgbaImage::new(sw, sh, flat).ok_or("bad turned size")?.into_png_scaled(sw, sh).map_err(|e| e.to_string())?;
+    crate::tiles::strip_png(&png)
 }
 
 /// The upright copy of a page.
@@ -99,6 +108,7 @@ pub fn run(pages: &[Page], root: &Path, chunk: usize) -> Result<Vec<PageTurn>, S
     let opts = vision::Options::default();
     for (n, group) in pages.chunks(chunk.max(1)).enumerate() {
         let images: Vec<Vec<u8>> = group.iter().map(|p| std::fs::read(&p.png).unwrap_or_default()).collect();
+        let shas: Vec<String> = images.iter().map(|b| crate::hash::sha256_hex(b)).collect();
         let seen = vision::recognize_pages(&images, &opts, vision::DEFAULT_WORKERS);
         let mut wanted: Vec<(usize, Turn, Vec<u8>)> = Vec::new();
         let mut rows: Vec<PageTurn> = Vec::new();
@@ -110,10 +120,12 @@ pub fn run(pages: &[Page], root: &Path, chunk: usize) -> Result<Vec<PageTurn>, S
                     turn: 0,
                     confidence: 0.0,
                     characters: 0,
+                    sha256: Some(shas[i].clone()),
+                    upright_sha256: None,
                 });
                 continue;
             };
-            write_private(&geometry::path(root, &p.id, false), geometry::to_json(vp).to_string().as_bytes())?;
+            write_private(&geometry::path(root, &p.id, false), geometry::to_json_bound(vp, &shas[i]).to_string().as_bytes())?;
             let d: Detection = detect(vp);
             let action = d.action();
             rows.push(PageTurn {
@@ -122,6 +134,8 @@ pub fn run(pages: &[Page], root: &Path, chunk: usize) -> Result<Vec<PageTurn>, S
                 turn: 0,
                 confidence: d.confidence,
                 characters: d.characters,
+                sha256: Some(shas[i].clone()),
+                upright_sha256: None,
             });
             if action == Action::Turned {
                 match turn_png(&images[i], d.turn) {
@@ -137,9 +151,14 @@ pub fn run(pages: &[Page], root: &Path, chunk: usize) -> Result<Vec<PageTurn>, S
                 let row = &mut rows[i];
                 match result {
                     Ok(up) if detect(&up).action() == Action::Upright => {
+                        let sha = crate::hash::sha256_hex(&png);
                         write_private(&image_path(root, &row.page), &png)?;
-                        write_private(&geometry::path(root, &row.page, true), geometry::to_json(&up).to_string().as_bytes())?;
+                        write_private(
+                            &geometry::path(root, &row.page, true),
+                            geometry::to_json_bound(&up, &sha).to_string().as_bytes(),
+                        )?;
                         row.turn = turn.degrees();
+                        row.upright_sha256 = Some(sha);
                     }
                     Ok(_) => row.action = "unconfirmed".into(),
                     Err(_) => row.action = "failed".into(),
@@ -149,37 +168,67 @@ pub fn run(pages: &[Page], root: &Path, chunk: usize) -> Result<Vec<PageTurn>, S
         out.extend(rows);
         eprintln!("panel: orientation {}/{} pages", (n * chunk.max(1) + group.len()).min(pages.len()), pages.len());
     }
-    write_private(&root.join("orientation.tsv"), tsv(&out).as_bytes())?;
+    write_private(&root.join("orientation.tsv"), tsv(&merge(load_rows(root), &out)).as_bytes())?;
     Ok(out)
 }
 
+/// `old` rows with those of `new` pages replaced (and new pages added at the
+/// end), in `old`'s order.
+pub fn merge(old: Vec<PageTurn>, new: &[PageTurn]) -> Vec<PageTurn> {
+    let by_new: HashMap<&str, &PageTurn> = new.iter().map(|r| (r.page.as_str(), r)).collect();
+    let mut out: Vec<PageTurn> = old.into_iter().map(|r| by_new.get(r.page.as_str()).map_or(r, |n| (*n).clone())).collect();
+    for r in new {
+        if !out.iter().any(|o| o.page == r.page) {
+            out.push(r.clone());
+        }
+    }
+    out
+}
+
 pub fn tsv(rows: &[PageTurn]) -> String {
-    let mut s = String::from("page_id\tclass\taction\tturn\tconfidence\tcharacters\n");
+    let mut s = String::from("page_id\tclass\taction\tturn\tconfidence\tcharacters\tsha256\tupright_sha256\n");
     for r in rows {
-        let _ = writeln!(s, "{}\t{}\t{}\t{}\t{:.3}\t{}", r.page, r.class(), r.action, r.turn, r.confidence, r.characters);
+        let _ = writeln!(
+            s,
+            "{}\t{}\t{}\t{}\t{:.3}\t{}\t{}\t{}",
+            r.page,
+            r.class(),
+            r.action,
+            r.turn,
+            r.confidence,
+            r.characters,
+            r.sha256.as_deref().unwrap_or("-"),
+            r.upright_sha256.as_deref().unwrap_or("-")
+        );
     }
     s
 }
 
-/// `orientation.tsv` under `root`, by page id (empty if there is none).
-pub fn load(root: &Path) -> HashMap<String, PageTurn> {
-    let Ok(text) = std::fs::read_to_string(root.join("orientation.tsv")) else { return HashMap::new() };
+/// The rows of `orientation.tsv` under `root`, in file order (empty if there
+/// is none).
+pub fn load_rows(root: &Path) -> Vec<PageTurn> {
+    let Ok(text) = std::fs::read_to_string(root.join("orientation.tsv")) else { return Vec::new() };
+    let opt = |c: Option<&&str>| c.filter(|s| !s.is_empty() && **s != "-").map(|s| (*s).to_owned());
     text.lines()
         .skip(1)
         .filter_map(|l| {
             let c: Vec<&str> = l.split('\t').collect();
-            Some((
-                c.first()?.to_string(),
-                PageTurn {
-                    page: c.first()?.to_string(),
-                    action: c.get(2)?.to_string(),
-                    turn: c.get(3)?.parse().ok()?,
-                    confidence: c.get(4)?.parse().ok()?,
-                    characters: c.get(5)?.parse().ok()?,
-                },
-            ))
+            Some(PageTurn {
+                page: c.first()?.to_string(),
+                action: c.get(2)?.to_string(),
+                turn: c.get(3)?.parse().ok()?,
+                confidence: c.get(4)?.parse().ok()?,
+                characters: c.get(5)?.parse().ok()?,
+                sha256: opt(c.get(6)),
+                upright_sha256: opt(c.get(7)),
+            })
         })
         .collect()
+}
+
+/// `orientation.tsv` under `root`, by page id (empty if there is none).
+pub fn load(root: &Path) -> HashMap<String, PageTurn> {
+    load_rows(root).into_iter().map(|r| (r.page.clone(), r)).collect()
 }
 
 /// The upright pages of `pages` (those classified turned): the upright PNG,
@@ -208,13 +257,25 @@ mod tests {
     fn tsv_round_trip_and_classes() {
         let root = crate::testutil::temp_root("orient");
         std::fs::create_dir_all(&root).unwrap();
-        let rows = vec![
-            PageTurn { page: "a".into(), action: "upright".into(), turn: 0, confidence: 0.99, characters: 500 },
-            PageTurn { page: "b".into(), action: "turned".into(), turn: 90, confidence: 0.95, characters: 300 },
-            PageTurn { page: "c".into(), action: "little_text".into(), turn: 0, confidence: 0.0, characters: 3 },
-        ];
+        let row = |page: &str, action: &str, turn: u16| PageTurn {
+            page: page.into(),
+            action: action.into(),
+            turn,
+            confidence: 0.9,
+            characters: 300,
+            sha256: Some(format!("{page}-sha")),
+            upright_sha256: (turn > 0).then(|| format!("{page}-up")),
+        };
+        let rows = vec![row("a", "upright", 0), row("b", "turned", 90), row("c", "little_text", 0)];
         write_private(&root.join("orientation.tsv"), tsv(&rows).as_bytes()).unwrap();
+        // A run over a subset of pages replaces their rows and keeps the rest.
+        let subset = vec![row("b", "unconfirmed", 0), row("d", "upright", 0)];
+        let merged = merge(load_rows(&root), &subset);
+        assert_eq!(merged.iter().map(|r| r.page.as_str()).collect::<Vec<_>>(), ["a", "b", "c", "d"]);
+        assert_eq!(merged[1].action, "unconfirmed");
+        assert_eq!(merged[0], rows[0]);
         let back = load(&root);
+        assert_eq!(back["b"].upright_sha256.as_deref(), Some("b-up"));
         assert_eq!(back["b"].class(), "90");
         assert_eq!(back["c"].class(), "unclear");
         assert_eq!(back["a"].class(), "upright");
@@ -235,5 +296,15 @@ mod tests {
         assert_eq!((up[0].width, up[0].height, up[0].dpi_y), (200, 100, 150.0));
         assert_eq!(up[0].png, image_path(&root, "b"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn upright_copies_carry_no_metadata_chunks() {
+        let src = crate::tiles::tests::tagged_png(30, 50);
+        let png = turn_png(&src, Turn::Cw90).unwrap();
+        let kinds = crate::tiles::png_chunks(&png).unwrap();
+        assert!(kinds.iter().all(|k| crate::tiles::KEPT_CHUNKS.contains(&k)));
+        let d = DecodedImage::decode(&png).unwrap();
+        assert_eq!((d.width(), d.height()), (50, 30));
     }
 }

@@ -160,6 +160,8 @@ fn record(page: &Page, reader: &str, model: &str, prep: String, f: &Folded) -> R
         status: f.status,
         error_class: f.class.clone(),
         usage: None,
+        image_sha256: crate::hash::file_sha256(&page.png),
+        ts: 0,
     }
 }
 

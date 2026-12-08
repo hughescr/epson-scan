@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<meta http-equiv="Content-Security-Policy" content="/*CSP*/">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Reader panel review</title>
 <style>
@@ -49,12 +49,13 @@
   <button id="home">Overview (Esc)</button>
   <button id="export">Export rulings</button>
   <label><button id="importBtn">Import</button><input id="importFile" type="file" accept="application/json,.json" class="hidden"></label>
+  <button id="clear">Clear progress</button>
 </header>
 <main>
   <section id="intro"></section>
   <section id="item" class="hidden"></section>
   <section id="exportBox" class="hidden">
-    <p>Rulings (also offered as a download): save as <code>rulings.json</code> next to this page and run <code>panel apply-rulings</code>.</p>
+    <p>Rulings (also offered as a download): save as <code>rulings.json</code> next to this page and run <code>panel apply-rulings</code>. The browser saves downloads with its usual permissions (often readable by other users of this computer); move the file next to this page, which only you can read.</p>
     <textarea id="exportText" readonly></textarea>
   </section>
   <pre id="selftest" class="hidden"></pre>
@@ -63,18 +64,26 @@
 <script>
 "use strict";
 const D = JSON.parse(document.getElementById("data").textContent);
-const KEY = "panel-review-" + D.review_id;
+const PREFIX = "panel-review-";
+const KEY = PREFIX + D.generation + "-" + D.review_id;
 const FAMILY = {vision:"Apple Vision", paddle:"PaddleOCR-VL", ovis:"OvisOCR2", haiku:"Claude", sonnet:"Claude", opus:"Claude", luna:"OpenAI", terra:"OpenAI", sol:"OpenAI"};
-const items = [];
-D.pages.forEach((p, pi) => p.items.forEach(it => items.push(Object.assign({page: p.page, pageIndex: pi}, it))));
+const items = D.items;
 let state = load();
 let cur = Math.min(state.pos || 0, Math.max(items.length - 1, 0));
 let otherOpen = false;
 
+function fresh() { return {rulings: {}, pos: 0}; }
 function load() {
-  try { return JSON.parse(localStorage.getItem(KEY)) || {rulings: {}, pos: 0}; } catch (e) { return {rulings: {}, pos: 0}; }
+  try { const s = JSON.parse(localStorage.getItem(KEY)); return s && typeof s.rulings === "object" ? s : fresh(); } catch (e) { return fresh(); }
 }
 function save() { state.pos = cur; try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) {} updateHeader(); }
+function clearProgress() {
+  const old = [];
+  for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k && k.startsWith(PREFIX)) old.push(k); }
+  for (const k of old) localStorage.removeItem(k);
+  state = fresh(); cur = 0;
+  return old.length;
+}
 function el(tag, attrs, ...kids) {
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs || {})) { if (k === "class") e.className = v; else if (k === "style") e.style.cssText = v; else e.setAttribute(k, v); }
@@ -88,7 +97,7 @@ function updateHeader() {
   document.getElementById("progress").style.width = (items.length ? 100 * n / items.length : 0) + "%";
   const it = items[cur];
   document.getElementById("pos").textContent = it && !document.getElementById("item").classList.contains("hidden")
-    ? "item " + (cur + 1) + " of " + items.length + " · page " + (it.pageIndex + 1) + " of " + D.pages.length : "";
+    ? "item " + (cur + 1) + " of " + items.length + " · " + it.bucket : "";
 }
 function showIntro() {
   document.getElementById("item").classList.add("hidden");
@@ -97,12 +106,12 @@ function showIntro() {
   s.replaceChildren();
   const w = D.workload;
   s.append(el("h2", {}, "Workload"));
-  s.append(el("p", {}, items.length + " items on " + D.pages.length + " pages; about " + Math.ceil(items.length * w.seconds_per_item / 60) + " minutes at " + w.seconds_per_item + " s an item. " + ruledCount() + " ruled so far."));
-  const t = el("table", {class: "work"}, el("tr", {}, el("th", {}, "group"), el("th", {}, "items"), el("th", {}, "pages")));
-  for (const g of w.groups) t.append(el("tr", {}, el("td", {}, g.label), el("td", {}, String(g.items)), el("td", {}, String(g.pages))));
+  s.append(el("p", {}, items.length + " items on " + D.pages + " pages; about " + Math.ceil(items.length * w.seconds_per_item / 60) + " minutes at " + w.seconds_per_item + " s an item. " + ruledCount() + " ruled so far."));
+  const t = el("table", {class: "work"}, el("tr", {}, el("th", {}, "bucket, in review order"), el("th", {}, "exist"), el("th", {}, "shown"), el("th", {}, "pages")));
+  for (const b of w.buckets) t.append(el("tr", {}, el("td", {}, b.label), el("td", {}, String(b.exist)), el("td", {}, String(b.shown)), el("td", {}, String(b.pages))));
   s.append(t);
   for (const note of w.notes) s.append(el("p", {class: "muted"}, note));
-  s.append(el("p", {class: "help"}, "Keys: 1–9 choose a reading · 0 none of these (type the text, Enter) · u unreadable · s skip · → or j next · ← or k previous · n next unruled · Esc overview. Progress is saved in this browser; export rulings.json to keep it."));
+  s.append(el("p", {class: "help"}, "Keys: 1–9 choose a reading · 0 none of these (type the text, Enter) · u unreadable · s skip · → or j next · ← or k previous · n next unruled · Esc overview. Progress is saved in this browser (Clear progress deletes it); export rulings.json to keep it."));
   const go = el("button", {class: "primary", id: "start"}, ruledCount() ? "Resume (Enter)" : "Start (Enter)");
   go.onclick = () => showItem(cur);
   s.append(go);
@@ -118,7 +127,7 @@ function showItem(i) {
   s.replaceChildren();
   const it = items[cur];
   const r = state.rulings[it.id];
-  s.append(el("div", {}, el("span", {class: "badge " + it.class}, it.class), el("span", {class: "badge " + (it.kind === "digits" ? "digits" : "")}, it.kind), el("span", {class: "muted"}, it.why + " · page " + it.page)));
+  s.append(el("div", {}, el("span", {class: "badge " + it.class}, it.class), el("span", {class: "badge " + (it.kind === "digits" ? "digits" : "")}, it.kind), el("span", {class: "muted"}, it.bucket + " · page " + it.page)));
   const img = D.images[it.img];
   if (img) {
     const box = el("div", {class: "crop"});
@@ -136,7 +145,7 @@ function showItem(i) {
     for (const rd of c.readers) (fams[FAMILY[rd] || rd] = fams[FAMILY[rd] || rd] || []).push(rd);
     const who = Object.entries(fams).map(([f, rs]) => f + ": " + rs.join(", ")).join(" · ");
     const li = el("li", {}, el("span", {class: "key"}, String(k + 1)), el("span", {class: "cand"}, c.label), el("span", {class: "who"}, who));
-    if (r && r.action === "choose" && r.cand === k) li.classList.add("chosen");
+    if (r && r.action === "choose" && r.choice === c.key) li.classList.add("chosen");
     li.onclick = () => choose(k);
     ol.append(li);
   });
@@ -152,17 +161,18 @@ function showItem(i) {
   if (r && r.action === "other") input.value = r.text;
   other.append(input);
   s.append(other);
-  if (r) s.append(el("p", {class: "muted"}, "ruled: " + (r.action === "choose" ? "reading " + (r.cand + 1) : r.action + (r.text ? " “" + r.text + "”" : ""))));
+  if (r) {
+    const k = r.action === "choose" ? it.cands.findIndex(c => c.key === r.choice) : -1;
+    s.append(el("p", {class: "muted"}, "ruled: " + (r.action === "choose" ? "reading " + (k + 1) : r.action + (r.text ? " “" + r.text + "”" : ""))));
+  }
   save();
 }
 function openOther() {
   otherOpen = true;
-  const b = document.getElementById("otherBox");
-  b.classList.add("open");
-  const i = document.getElementById("otherText");
-  i.focus();
+  document.getElementById("otherBox").classList.add("open");
+  document.getElementById("otherText").focus();
 }
-function choose(k) { if (k < items[cur].cands.length) rule({action: "choose", cand: k}); }
+function choose(k) { const it = items[cur]; if (k < it.cands.length) rule({action: "choose", choice: it.cands[k].key}); }
 function rule(r) {
   state.rulings[items[cur].id] = r;
   save();
@@ -177,12 +187,12 @@ function exportJson() {
   for (const it of items) {
     const r = state.rulings[it.id];
     if (!r) continue;
-    const x = {item: it.id, page: it.page, col: it.col, action: r.action === "choose" ? "choose" : r.action, text: null, cands: it.cands.map(c => c.key)};
-    if (r.action === "choose") { const c = it.cands[r.cand]; x.text = c.text; x.choice = c.key; }
+    const x = {page: it.page, sig: it.sig, sig_n: it.sig_n, cands: it.cands.map(c => c.key), action: r.action};
+    if (r.action === "choose") x.choice = r.choice;
     if (r.action === "other") x.text = r.text;
     out.push(x);
   }
-  return JSON.stringify({format: "panel-rulings/1", review_id: D.review_id, rulings: out}, null, 1);
+  return JSON.stringify({format: D.format, generation: D.generation, review_id: D.review_id, rulings: out}, null, 1);
 }
 function doExport() {
   const json = exportJson();
@@ -192,29 +202,35 @@ function doExport() {
   const a = el("a", {href: "data:application/json;charset=utf-8," + encodeURIComponent(json), download: "rulings.json"});
   document.body.append(a); a.click(); a.remove();
 }
+function sameKeys(a, b) { return Array.isArray(b) && JSON.stringify(a.slice().sort()) === JSON.stringify(b.slice().sort()); }
 function importJson(text) {
   const v = JSON.parse(text);
-  if (v.format !== "panel-rulings/1") throw new Error("not a rulings file");
-  const byId = new Map(items.map(it => [it.id, it]));
-  let n = 0, stale = 0;
-  for (const x of v.rulings || []) {
-    const it = byId.get(x.item);
-    if (!it || JSON.stringify(it.cands.map(c => c.key)) !== JSON.stringify(x.cands)) { stale++; continue; }
-    if (x.action === "choose") { const k = it.cands.findIndex(c => c.key === x.choice); if (k < 0) { stale++; continue; } state.rulings[x.item] = {action: "choose", cand: k}; }
-    else if (x.action === "other") state.rulings[x.item] = {action: "other", text: x.text || ""};
-    else state.rulings[x.item] = {action: x.action};
+  if (!v || v.format !== D.format) throw new Error("not a rulings file of format " + D.format);
+  const bySig = new Map(items.map(it => [it.sig, it]));
+  const same = v.generation === D.generation;
+  let n = 0, stale = 0, rebound = 0;
+  for (const x of Array.isArray(v.rulings) ? v.rulings : []) {
+    const it = x && bySig.get(x.sig);
+    const keys = it ? it.cands.map(c => c.key) : [];
+    if (!it || it.page !== x.page || !sameKeys(keys, x.cands) || (!same && (x.sig_n !== 1 || it.sig_n !== 1))) { stale++; continue; }
+    if (x.action === "choose") { if (!keys.includes(x.choice)) { stale++; continue; } state.rulings[it.id] = {action: "choose", choice: x.choice}; }
+    else if (x.action === "other" && typeof x.text === "string" && x.text.trim()) state.rulings[it.id] = {action: "other", text: x.text.trim()};
+    else if (x.action === "unreadable" || x.action === "skip") state.rulings[it.id] = {action: x.action};
+    else { stale++; continue; }
     n++;
+    if (!same) rebound++;
   }
   save();
-  return {imported: n, stale: stale};
+  return {imported: n, stale: stale, rebound: rebound};
 }
 document.getElementById("home").onclick = showIntro;
 document.getElementById("export").onclick = doExport;
+document.getElementById("clear").onclick = () => { if (confirm("Delete the rulings saved in this browser for this and older reviews? Export them first to keep them.")) { clearProgress(); showIntro(); } };
 document.getElementById("importBtn").onclick = () => document.getElementById("importFile").click();
 document.getElementById("importFile").onchange = (e) => {
   const f = e.target.files[0]; if (!f) return;
   const rd = new FileReader();
-  rd.onload = () => { try { const r = importJson(rd.result); alert("Imported " + r.imported + " rulings" + (r.stale ? "; " + r.stale + " did not match this review" : "")); showIntro(); } catch (err) { alert("Import failed: " + err.message); } };
+  rd.onload = () => { try { const r = importJson(rd.result); alert("Imported " + r.imported + " rulings" + (r.rebound ? " (" + r.rebound + " from an earlier reference)" : "") + (r.stale ? "; " + r.stale + " did not match this review" : "")); showIntro(); } catch (err) { alert("Import failed: " + err.message); } };
   rd.readAsText(f);
 };
 document.addEventListener("keydown", (e) => {
@@ -237,7 +253,7 @@ document.addEventListener("keydown", (e) => {
 });
 function selftest() {
   const key = (k, target) => (target || document).dispatchEvent(new KeyboardEvent("keydown", {key: k, bubbles: true}));
-  localStorage.removeItem(KEY); state = {rulings: {}, pos: 0}; cur = 0;
+  clearProgress();
   key("Enter");
   key("1");
   key("u");
@@ -245,11 +261,19 @@ function selftest() {
   const input = document.getElementById("otherText"); input.value = "Typed text"; key("Enter", input);
   key("s");
   const first = exportJson();
-  localStorage.removeItem(KEY); state = {rulings: {}, pos: 0};
+  const saved = localStorage.getItem(KEY) !== null;
+  const cleared = clearProgress();
+  const afterClear = localStorage.getItem(KEY) === null && ruledCount() === 0;
   const r = importJson(first);
   const second = exportJson();
+  // The page's text is data: no item text became markup or script.
+  const shown = items.map(it => it.context_token).concat(items.flatMap(it => it.cands.map(c => c.label)));
   const out = document.getElementById("selftest");
-  out.textContent = JSON.stringify({export: JSON.parse(first), roundtrip: first === second, imported: r.imported, stale: r.stale, items: items.length, pages: D.pages.length});
+  out.textContent = JSON.stringify({
+    export: JSON.parse(first), roundtrip: first === second, imported: r.imported, stale: r.stale, items: items.length, pages: D.pages,
+    saved: saved, cleared: cleared, afterClear: afterClear, scripts: document.scripts.length, pwned: typeof window.PWNED !== "undefined",
+    hostile: shown.filter(t => typeof t === "string" && t.includes("<\/script>")).length,
+  });
   out.classList.remove("hidden");
 }
 if (location.hash === "#selftest") selftest(); else showIntro();

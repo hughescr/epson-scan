@@ -34,9 +34,71 @@
 //! [`Limits::overlap_in`] inches on each side of it, so that every line near
 //! the seam is whole in at least one band; the seam is *overlapped* and the
 //! duplicated lines are removed when the readings are joined ([`stitch`]).
+//!
+//! # No metadata
+//!
+//! The encoder (CoreGraphics) writes metadata chunks such as `eXIf` (image
+//! size) and colour information. Every PNG for a hosted reader holds only
+//! `IHDR`, `PLTE` and `tRNS` when present, `IDAT` and `IEND`
+//! ([`strip_png`]); `sRGB`, `iCCP`, `gAMA`, `cHRM` and `pHYs` are dropped too
+//! (the pixels are device RGB, which readers take as sRGB anyway).
 
 use scand::correct::char_distance;
 use scand::imageio::{DecodedImage, GrayImage};
+
+/// The PNG chunks kept in an image that leaves the machine.
+pub const KEPT_CHUNKS: [&[u8; 4]; 5] = [b"IHDR", b"PLTE", b"tRNS", b"IDAT", b"IEND"];
+
+const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+
+/// The chunk types of a PNG, in order (an error for a malformed file).
+pub fn png_chunks(png: &[u8]) -> Result<Vec<[u8; 4]>, String> {
+    let mut rest = png.strip_prefix(&PNG_SIGNATURE[..]).ok_or("not a PNG")?;
+    let mut out = Vec::new();
+    while !rest.is_empty() {
+        let (len, kind) = match rest {
+            [a, b, c, d, k0, k1, k2, k3, ..] => (u32::from_be_bytes([*a, *b, *c, *d]) as usize, [*k0, *k1, *k2, *k3]),
+            _ => return Err("truncated PNG chunk".into()),
+        };
+        let total = len.checked_add(12).ok_or("bad PNG chunk length")?;
+        if rest.len() < total {
+            return Err("truncated PNG chunk".into());
+        }
+        out.push(kind);
+        rest = &rest[total..];
+        if &kind == b"IEND" {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// `png` with only the [`KEPT_CHUNKS`] (copied byte for byte, CRCs
+/// included).
+pub fn strip_png(png: &[u8]) -> Result<Vec<u8>, String> {
+    let mut rest = png.strip_prefix(&PNG_SIGNATURE[..]).ok_or("not a PNG")?;
+    let mut out = Vec::with_capacity(png.len());
+    out.extend_from_slice(&PNG_SIGNATURE);
+    let mut ended = false;
+    while !rest.is_empty() && !ended {
+        let [a, b, c, d, k0, k1, k2, k3, ..] = rest else { return Err("truncated PNG chunk".into()) };
+        let len = u32::from_be_bytes([*a, *b, *c, *d]) as usize;
+        let kind = [*k0, *k1, *k2, *k3];
+        let total = len.checked_add(12).ok_or("bad PNG chunk length")?;
+        if rest.len() < total {
+            return Err("truncated PNG chunk".into());
+        }
+        if KEPT_CHUNKS.iter().any(|k| **k == kind) {
+            out.extend_from_slice(&rest[..total]);
+        }
+        ended = &kind == b"IEND";
+        rest = &rest[total..];
+    }
+    if !ended {
+        return Err("PNG without IEND".into());
+    }
+    Ok(out)
+}
 
 /// The size rules a prepared image must meet.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -273,6 +335,8 @@ pub struct Prepared {
     pub seams: Vec<Seam>,
     /// What was done, for the run log (sizes and counts only).
     pub description: String,
+    /// The SHA-256 of the page image the bands were cut from.
+    pub source_sha256: Option<String>,
 }
 
 /// Decode a page and make its images (see the module docs).
@@ -294,7 +358,7 @@ pub fn prepare(png: &[u8], dpi: f64, limits: &Limits) -> Result<Prepared, String
             let (rows, cols) = (band.top..band.bottom, 0..w);
             let part = rgba.gather(std::slice::from_ref(&rows), std::slice::from_ref(&cols)).ok_or("band outside the page")?;
             let (tw, th) = (scaled(w, scale), scaled(band.bottom - band.top, scale));
-            let png = part.into_png_scaled(tw, th).map_err(|e| format!("encode: {e}"))?;
+            let png = strip_png(&part.into_png_scaled(tw, th).map_err(|e| format!("encode: {e}"))?)?;
             if png.len() <= limits.max_bytes || shrunk >= 6 {
                 sizes.push(format!("{tw}x{th}"));
                 break png;
@@ -320,7 +384,7 @@ pub fn prepare(png: &[u8], dpi: f64, limits: &Limits) -> Result<Prepared, String
         sizes.join(","),
         seams.join(","),
     );
-    Ok(Prepared { tiles, seams: plan.seams, description })
+    Ok(Prepared { tiles, seams: plan.seams, description, source_sha256: Some(crate::hash::sha256_hex(png)) })
 }
 
 /// What [`stitch`] did at overlapped seams.
@@ -444,11 +508,52 @@ fn match_lines(a: &[String], b: &[String]) -> Vec<(usize, usize)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn lim() -> Limits {
         Limits::default()
+    }
+
+    fn crc32(b: &[u8]) -> u32 {
+        !b.iter().fold(!0_u32, |s, &b| (0..8).fold(s ^ u32::from(b), |s, _| (s >> 1) ^ ((s & 1).wrapping_neg() & 0xedb8_8320)))
+    }
+
+    /// A white PNG with made-up text and time chunks after its header.
+    pub(crate) fn tagged_png(w: u32, h: u32) -> Vec<u8> {
+        let blank = scand::imageio::RgbaImage::new(w, h, vec![255; (w * h * 4) as usize]).unwrap().into_png_scaled(w, h).unwrap();
+        let mut out = blank[..33].to_vec();
+        for (key, payload) in [(b"tEXt", &b"Comment\0SYNTHETIC-IDENTIFIER"[..]), (b"tIME", &[7, 230, 1, 2, 3, 4, 5][..])] {
+            out.extend((payload.len() as u32).to_be_bytes());
+            let start = out.len();
+            out.extend(key);
+            out.extend(payload);
+            let crc = crc32(&out[start..]);
+            out.extend(crc.to_be_bytes());
+        }
+        out.extend(&blank[33..]);
+        out
+    }
+
+    #[test]
+    fn hosted_images_carry_no_metadata_chunks() {
+        let src = tagged_png(40, 60);
+        let kinds = png_chunks(&src).unwrap();
+        assert!(kinds.iter().any(|k| k == b"tEXt"));
+        let p = prepare(&src, 300.0, &lim()).unwrap();
+        for tile in &p.tiles {
+            let kinds = png_chunks(tile).unwrap();
+            assert!(
+                kinds.iter().all(|k| KEPT_CHUNKS.contains(&k)),
+                "{:?}",
+                kinds.iter().map(|k| String::from_utf8_lossy(k).into_owned()).collect::<Vec<_>>()
+            );
+            assert!(!tile.windows(4).any(|w| w == b"eXIf"));
+            // Still a decodable image of the same size.
+            let d = DecodedImage::decode(tile).unwrap();
+            assert_eq!((d.width(), d.height()), (40, 60));
+        }
+        assert!(strip_png(b"not a png").is_err());
     }
 
     #[test]

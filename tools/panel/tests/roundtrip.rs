@@ -57,9 +57,15 @@ fn readings(page: &str) -> [String; 9] {
         r[3] = r[3].replace("closing", "c1osing");
         r[5] = r[5].replace("closing", "c1osing");
         r[8] = r[8].replace("ACCT-7731", "[?]");
+        // Hostile text from one reader: it must stay text on the review page.
+        r[6] = format!("{}\n{HOSTILE}", r[6]);
     }
     r
 }
+
+/// Text that would end the page's data block or start markup if it were not
+/// escaped.
+const HOSTILE: &str = "</script><script>window.PWNED=1</script><!--\u{2028}x\u{2029}&amp;";
 
 fn setup(tag: &str) -> (PathBuf, Vec<Page>, Store) {
     let dir = temp(tag);
@@ -95,6 +101,8 @@ fn setup(tag: &str) -> (PathBuf, Vec<Page>, Store) {
                     status: Status::Ok,
                     error_class: None,
                     usage: None,
+                    image_sha256: None,
+                    ts: 0,
                 })
                 .unwrap();
         }
@@ -132,16 +140,33 @@ fn consensus_review_rulings_and_score_round_trip() {
     assert_eq!(mode(&refdir), 0o700);
     assert_eq!(mode(&refdir.join("pa-p1.tokens.jsonl")), 0o600);
     assert_eq!(mode(&root.join("review").join("review.html")), 0o600);
-    // The page asks for nothing from the network.
+    // The page asks for nothing from the network, runs only its own script.
     assert!(built.html.contains("default-src 'none'"));
+    assert!(built.html.contains("script-src 'sha256-") && !built.html.contains("unsafe-inline"));
     assert!(!built.html.contains("http://") && !built.html.contains("https://") && !built.html.contains("src=\"//"));
+    // Hostile page text stays inside the data block, as data.
+    assert_eq!(built.html.matches("</script>").count(), 2);
+    assert!(!built.html.contains('\u{2028}'));
     let data = data_of(&built.html);
-    let items: Vec<&Value> = data["pages"].as_array().unwrap().iter().flat_map(|p| p["items"].as_array().unwrap()).collect();
+    assert!(data.to_string().contains("window.PWNED=1"));
+    let generation = reference::load_generation(&refdir).unwrap();
+    assert_eq!(data["generation"], generation.as_str());
+    let items: Vec<&Value> = data["items"].as_array().unwrap().iter().collect();
     assert!(items.len() >= 4, "items: {}", items.len());
-    // Digits first: the first page's first items are digit tokens.
+    // Digits first: an amount, then the other buckets in order.
     assert_eq!(items[0]["kind"], "digits");
     assert!(items.iter().any(|i| i["class"] == "count"));
     assert!(items.iter().any(|i| i["class"] == "single"));
+    let order: Vec<usize> = items
+        .iter()
+        .map(|i| review::Bucket::ALL.iter().position(|b| b.label() == i["bucket"].as_str().unwrap()).unwrap())
+        .collect();
+    assert!(order.windows(2).all(|w| w[0] <= w[1]));
+    // Every bucket says how many items exist and how many are shown.
+    let buckets = data["workload"]["buckets"].as_array().unwrap();
+    assert_eq!(buckets.len(), review::Bucket::ALL.len());
+    let shown: u64 = buckets.iter().map(|b| b["shown"].as_u64().unwrap()).sum();
+    assert_eq!(shown as usize, items.len());
     // No Vision geometry here, so every crop is the whole page and says so.
     assert!(items.iter().all(|i| i["where"].as_str().unwrap().contains("whole page")));
     assert_eq!(built.whole, items.len());
@@ -149,14 +174,16 @@ fn consensus_review_rulings_and_score_round_trip() {
     // Rulings as the page exports them: choose, other, unreadable, skip.
     let ruling = |it: &Value, action: &str, choice: Option<usize>, text: Option<&str>| {
         let cands: Vec<Value> = it["cands"].as_array().unwrap().iter().map(|c| c["key"].clone()).collect();
-        let mut r = json!({"item": it["id"], "page": it["id"].as_str().unwrap().split('#').next().unwrap(), "col": it["col"], "action": action, "text": text, "cands": cands});
+        let mut r = json!({"page": it["page"], "sig": it["sig"], "sig_n": it["sig_n"], "action": action, "cands": cands});
         if let Some(k) = choice {
             r["choice"] = it["cands"][k]["key"].clone();
-            r["text"] = it["cands"][k]["text"].clone();
+        }
+        if let Some(t) = text {
+            r["text"] = json!(t);
         }
         r
     };
-    let rulings = json!({"format": "panel-rulings/1", "review_id": data["review_id"], "rulings": [
+    let rulings = json!({"format": review::FORMAT, "generation": generation, "rulings": [
         ruling(items[0], "choose", Some(0), None),
         ruling(items[1], "other", None, Some("Typed")),
         ruling(items[2], "unreadable", None, None),
@@ -167,30 +194,46 @@ fn consensus_review_rulings_and_score_round_trip() {
     let before = reference::load_summary(&refdir).unwrap();
     let applied = review::apply_rulings(&refdir, &file).unwrap();
     assert_eq!((applied.applied, applied.skipped, applied.stale), (3, 1, 0));
-    // Again: the same result (idempotent).
-    assert_eq!(review::apply_rulings(&refdir, &file).unwrap(), applied);
-    let page1 = items[1]["id"].as_str().unwrap().split('#').next().unwrap();
+    // Again: nothing changes and nothing is written.
+    let summary_bytes = std::fs::read(refdir.join("summary.tsv")).unwrap();
+    let again = review::apply_rulings(&refdir, &file).unwrap();
+    assert_eq!((again.applied, again.unchanged, again.skipped, again.pages), (0, 3, 1, 0));
+    assert_eq!(std::fs::read(refdir.join("summary.tsv")).unwrap(), summary_bytes);
+    let page1 = items[1]["page"].as_str().unwrap();
     let toks = reference::load_tokens(&refdir, page1).unwrap();
-    let col1 = items[1]["col"].as_u64().unwrap() as usize;
-    assert_eq!((toks[col1]["class"].as_str(), toks[col1]["text"].as_str()), (Some("ruled"), Some("Typed")));
-    assert!(toks[col1]["class_before"].is_string());
+    let t1 = toks.iter().find(|t| t["sig"] == items[1]["sig"]).unwrap();
+    assert_eq!((t1["class"].as_str(), t1["text"].as_str()), (Some("ruled"), Some("Typed")));
+    assert!(t1["class_before"].is_string());
     assert!(std::fs::read_to_string(refdir.join(format!("{page1}.txt"))).unwrap().contains("Typed"));
     let after = reference::load_summary(&refdir).unwrap();
     let ruled: u64 = after.iter().map(|r| r["ruled"].parse::<u64>().unwrap()).sum();
     assert_eq!(ruled, 3);
     let needing = |rows: &[std::collections::HashMap<String, String>]| -> u64 {
         rows.iter()
-            .map(|r| {
-                r["count"].parse::<u64>().unwrap() + r["disputed"].parse::<u64>().unwrap() + r["single"].parse::<u64>().unwrap()
-            })
+            .map(|r| ["count", "disputed", "boundary", "single"].iter().map(|c| r[*c].parse::<u64>().unwrap()).sum::<u64>())
             .sum()
     };
     assert_eq!(needing(&before) - needing(&after), 3);
     // A ruling whose candidates no longer match is stale, not applied.
     let mut bad = rulings.clone();
     bad["rulings"][0]["cands"] = json!(["t:something else"]);
+    bad["rulings"][0]["choice"] = json!("t:something else");
     std::fs::write(&file, bad.to_string()).unwrap();
     assert_eq!(review::apply_rulings(&refdir, &file).unwrap().stale, 1);
+    // The old format is refused, whole.
+    std::fs::write(&file, json!({"format": "panel-rulings/1", "rulings": []}).to_string()).unwrap();
+    assert!(review::apply_rulings(&refdir, &file).is_err());
+
+    // A rebuild from other readings: a new generation, and the old rulings
+    // either bind to the same unique occurrence or are stale.
+    store.write_reading(READERS[2], "pb-p1", "Invoice 2041 dated 03/14/2024 extra").unwrap();
+    build(&root, &pages, &store);
+    let regenerated = reference::load_generation(&refdir).unwrap();
+    assert_ne!(regenerated, generation);
+    std::fs::write(&file, rulings.to_string()).unwrap();
+    let rebound = review::apply_rulings(&refdir, &file).unwrap();
+    assert_eq!(rebound.applied + rebound.stale + rebound.unchanged, 3);
+    assert_eq!(rebound.rebound, rebound.applied);
 
     // Scoring: a reader's own folder against the reference.
     let s = panel::score::score_dir(&refdir, &root.join("readings").join("haiku")).unwrap();
@@ -236,6 +279,12 @@ fn review_page_script_in_headless_chrome() {
     assert_eq!(v["roundtrip"], true, "{v}");
     assert_eq!(v["imported"], 4);
     assert_eq!(v["stale"], 0);
+    // Progress was saved, and "clear progress" removed it.
+    assert_eq!((&v["saved"], &v["afterClear"]), (&json!(true), &json!(true)), "{v}");
+    // The hostile text is on the page as text: no script was added or run.
+    assert_eq!(v["scripts"], 2, "{v}");
+    assert_eq!(v["pwned"], false, "{v}");
+    assert!(v["hostile"].as_u64().unwrap() >= 1, "{v}");
     let rulings = &v["export"]["rulings"];
     let actions: Vec<&str> = rulings.as_array().unwrap().iter().map(|r| r["action"].as_str().unwrap()).collect();
     assert_eq!(actions, ["choose", "unreadable", "other", "skip"]);

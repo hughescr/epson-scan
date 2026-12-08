@@ -153,6 +153,8 @@ fn read_page(reader: &dyn TileReader, job: &Job, store: &Store, opts: &HostedOpt
         status,
         error_class,
         usage: any_usage.then_some(usage),
+        image_sha256: job.prepared.source_sha256.clone(),
+        ts: 0,
     })?;
     Ok(status)
 }
@@ -234,6 +236,8 @@ pub fn run_hosted(
                             status: Status::Failed,
                             error_class: Some("prepare".into()),
                             usage: None,
+                            image_sha256: None,
+                            ts: 0,
                         };
                         if let Err(e) = store.append(&rec)
                             && let Ok(mut errs) = errors.lock()
@@ -355,9 +359,15 @@ mod tests {
                     tiles: vec![b"tb-top".to_vec(), b"tb-bottom".to_vec()],
                     seams: vec![Seam::Overlapped],
                     description: "2 bands".into(),
+                    source_sha256: None,
                 });
             }
-            Ok(Prepared { tiles: vec![page.id.as_bytes().to_vec()], seams: vec![], description: "1 image".into() })
+            Ok(Prepared {
+                tiles: vec![page.id.as_bytes().to_vec()],
+                seams: vec![],
+                description: "1 image".into(),
+                source_sha256: Some("fake".into()),
+            })
         }
     }
 
