@@ -373,6 +373,7 @@ mod tests {
             kind: "k".into(),
             handwriting: "none".into(),
             capture: "scanner".into(),
+            ..Page::default()
         }
     }
 

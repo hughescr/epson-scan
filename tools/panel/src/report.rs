@@ -320,6 +320,7 @@ mod tests {
             kind: kind.into(),
             handwriting: "none".into(),
             capture: "scanner".into(),
+            ..Page::default()
         }
     }
 

@@ -69,6 +69,7 @@ mod tests {
             kind: kind.into(),
             handwriting: hw.into(),
             capture: "scanner".into(),
+            ..Page::default()
         }
     }
 

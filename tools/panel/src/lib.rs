@@ -11,17 +11,31 @@
 //!   pipeline.
 //! - [`store`]: readings and the run log.
 //! - [`agree`], [`report`]: the agreement measures and reports.
+//! - [`upright`], [`geometry`]: the orientation of each page, upright copies
+//!   of turned pages, and Vision's word boxes.
+//! - [`reading`], [`consensus`], [`reference`]: the reference text per page
+//!   with a confidence class per token; [`hand`]: handwriting labels.
+//! - [`review`]: the local review page and the rulings it exports;
+//!   [`score`]: any reading scored against the reference.
 
 pub mod agree;
 pub mod collect;
+pub mod consensus;
+pub mod geometry;
+pub mod hand;
 pub mod hosted;
 pub mod local;
 pub mod manifest;
 pub mod pilot;
 pub mod prompt;
+pub mod reading;
+pub mod reference;
 pub mod report;
+pub mod review;
+pub mod score;
 pub mod store;
 pub mod tiles;
+pub mod upright;
 
 #[cfg(test)]
 pub(crate) mod testutil {

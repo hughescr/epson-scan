@@ -1,0 +1,123 @@
+//! A reading as the consensus sees it: tokens in lines, with the hosted
+//! prompt's markers kept as annotations rather than as tokens.
+//!
+//! The raw reading is cleaned by scand's [`sanitise`] (markup the OCR models
+//! emit; one line per non-empty line), then each line is split on whitespace.
+//! `<hw>` and `</hw>` are removed wherever they stand (also glued to a word)
+//! and mark the tokens between them as handwritten; a passage may run over
+//! lines, and one left open runs to the end. A token that holds `[?]` is
+//! *unreadable*: it keeps its place in the sequence (so it aligns where the
+//! word it stands for is) but votes "unreadable", never a text. Case,
+//! punctuation and digits are kept exactly.
+
+use std::ops::Range;
+
+use scand::reader::sanitise::sanitise;
+
+use crate::prompt::{HW_CLOSE, HW_OPEN, UNREADABLE};
+
+/// One token of a reading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tok {
+    pub text: String,
+    /// Inside a `<hw>` passage.
+    pub hw: bool,
+    /// Holds the `[?]` marker.
+    pub unreadable: bool,
+}
+
+/// A reading's tokens and its lines (ranges of tokens, in order, tiling them;
+/// no empty line).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reading {
+    pub toks: Vec<Tok>,
+    pub lines: Vec<Range<usize>>,
+}
+
+const OPEN: &str = " \u{1}open\u{1} ";
+const CLOSE: &str = " \u{1}close\u{1} ";
+
+impl Reading {
+    /// Parse a raw reading (see the module docs).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let clean = sanitise(raw).map_err(|e| e.to_string())?;
+        let mut out = Self::default();
+        let mut hw = false;
+        for line in clean.lines() {
+            let start = out.toks.len();
+            let marked = line.replace(HW_OPEN, OPEN).replace(HW_CLOSE, CLOSE);
+            for word in marked.split_whitespace() {
+                match word {
+                    "\u{1}open\u{1}" => hw = true,
+                    "\u{1}close\u{1}" => hw = false,
+                    w => out.toks.push(Tok { text: w.to_owned(), hw, unreadable: w.contains(UNREADABLE) }),
+                }
+            }
+            if out.toks.len() > start {
+                out.lines.push(start..out.toks.len());
+            }
+        }
+        Ok(out)
+    }
+
+    /// A reading from plain lines (no markers), for tests and for Vision's
+    /// words.
+    pub fn from_lines<S: AsRef<str>>(lines: &[S]) -> Self {
+        let mut out = Self::default();
+        for l in lines {
+            let start = out.toks.len();
+            out.toks.extend(l.as_ref().split_whitespace().map(|w| Tok {
+                text: w.to_owned(),
+                hw: false,
+                unreadable: w.contains(UNREADABLE),
+            }));
+            if out.toks.len() > start {
+                out.lines.push(start..out.toks.len());
+            }
+        }
+        out
+    }
+
+    pub fn texts(&self) -> Vec<&str> {
+        self.toks.iter().map(|t| t.text.as_str()).collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.toks.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.toks.is_empty()
+    }
+
+    /// Whether token `i` is the first of its line.
+    pub fn starts_line(&self, i: usize) -> bool {
+        self.lines.binary_search_by(|l| l.start.cmp(&i)).is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn markers_become_annotations() {
+        let r = Reading::parse("Total: <hw>$12.50\nPaid</hw> by [?] card\n\n**Note** x[?]y").unwrap();
+        let texts = r.texts();
+        assert_eq!(texts, ["Total:", "$12.50", "Paid", "by", "[?]", "card", "Note", "x[?]y"]);
+        let hw: Vec<bool> = r.toks.iter().map(|t| t.hw).collect();
+        assert_eq!(hw, [false, true, true, false, false, false, false, false]);
+        let unreadable: Vec<usize> = (0..r.len()).filter(|&i| r.toks[i].unreadable).collect();
+        assert_eq!(unreadable, [4, 7]);
+        assert_eq!(r.lines, [0..2, 2..6, 6..8]);
+        assert!(r.starts_line(2) && !r.starts_line(3));
+    }
+
+    #[test]
+    fn an_open_passage_runs_on_and_marker_only_lines_vanish() {
+        let r = Reading::parse("a <hw>\n</hw>\nb <hw>c\nd").unwrap();
+        assert_eq!(r.texts(), ["a", "b", "c", "d"]);
+        assert_eq!(r.lines, [0..1, 1..3, 3..4]);
+        assert!(r.toks[2].hw && r.toks[3].hw && !r.toks[1].hw);
+    }
+}

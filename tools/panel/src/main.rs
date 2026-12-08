@@ -16,11 +16,17 @@ use panel::store::Store;
 use panel::tiles::Limits;
 
 const USAGE: &str = "usage: panel pilot   [--selected DIR] [--root DIR] [--count N]
-       panel collect [--selected DIR] [--root DIR] [--pages FILE] [--readers LIST] [--retry-failed]
+       panel collect [--selected DIR] [--root DIR] [--pages FILE] [--readers LIST] [--retry-failed] [--upright]
                      [--workers N] [--attempts N] [--timeout SECS] [--engine-dir DIR] [--quota-stop PCT]
-       panel status  [--selected DIR] [--root DIR] [--pages FILE]
-       panel report  [--selected DIR] [--root DIR] [--pages FILE]
-LIST: comma-separated reader names (vision,paddle,ovis,haiku,sonnet,opus,luna,terra,sol), or local, hosted, all";
+       panel status  [--selected DIR] [--root DIR] [--pages FILE] [--upright]
+       panel report  [--selected DIR] [--root DIR] [--pages FILE] [--upright]
+       panel orient  [--selected DIR] [--root DIR] [--pages FILE]
+       panel consensus [--selected DIR] [--root DIR] [--pages FILE] [--selection FILE]
+       panel review  [--selected DIR] [--root DIR] [--max-items N] [--singles N]
+       panel apply-rulings [--root DIR] [--rulings FILE]
+       panel score   --reading DIR [--root DIR]
+LIST: comma-separated reader names (vision,paddle,ovis,haiku,sonnet,opus,luna,terra,sol), or local, hosted, all
+--upright: the upright copies of the pages `orient` found turned, in their own store (ROOT/upright)";
 
 /// Hosted readers: name, CLI model alias, goes to OpenAI.
 const HOSTED: [(&str, &str, bool); 6] = [
@@ -47,6 +53,12 @@ struct Args {
     engine_dir: PathBuf,
     quota_stop: f64,
     count: usize,
+    upright: bool,
+    selection: PathBuf,
+    max_items: usize,
+    singles: usize,
+    rulings: Option<PathBuf>,
+    reading: Option<PathBuf>,
 }
 
 fn parse() -> Result<Args, String> {
@@ -65,6 +77,12 @@ fn parse() -> Result<Args, String> {
         engine_dir: PathBuf::from("tools/panel/target/engines"),
         quota_stop: 95.0,
         count: 12,
+        upright: false,
+        selection: PathBuf::from("private/corpus/selection.json"),
+        max_items: panel::review::ReviewOptions::default().max_items,
+        singles: panel::review::ReviewOptions::default().singles,
+        rulings: None,
+        reading: None,
     };
     while let Some(flag) = it.next() {
         let mut val = || it.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -101,6 +119,12 @@ fn parse() -> Result<Args, String> {
                     val()?.parse().ok().filter(|v: &f64| (1.0..=100.0).contains(v)).ok_or("--quota-stop needs 1 to 100")?;
             }
             "--count" => a.count = val()?.parse().ok().filter(|n| *n >= 1).ok_or("--count needs a positive number")?,
+            "--upright" => a.upright = true,
+            "--selection" => a.selection = PathBuf::from(val()?),
+            "--max-items" => a.max_items = val()?.parse().ok().ok_or("--max-items needs a number")?,
+            "--singles" => a.singles = val()?.parse().ok().ok_or("--singles needs a number")?,
+            "--rulings" => a.rulings = Some(PathBuf::from(val()?)),
+            "--reading" => a.reading = Some(PathBuf::from(val()?)),
             _ => return Err(format!("unknown option {flag}\n{USAGE}")),
         }
     }
@@ -110,6 +134,24 @@ fn parse() -> Result<Args, String> {
 /// The manifest's pages, or those listed (one id per line) in `--pages`, in
 /// manifest order.
 fn pages(a: &Args) -> Result<Vec<Page>, String> {
+    let all = listed_pages(a)?;
+    if !a.upright {
+        return Ok(all);
+    }
+    let turns = panel::upright::load(&a.root);
+    if turns.is_empty() {
+        return Err("no orientation.tsv: run `panel orient` first".into());
+    }
+    Ok(panel::upright::upright_pages(&all, &turns, &a.root))
+}
+
+/// The store a command works on: the panel's, or with `--upright` the store of
+/// the upright copies.
+fn store_root(a: &Args) -> PathBuf {
+    if a.upright { a.root.join("upright") } else { a.root.clone() }
+}
+
+fn listed_pages(a: &Args) -> Result<Vec<Page>, String> {
     let all = manifest::load(&a.selected.join("manifest.tsv"))?;
     let Some(file) = &a.pages else { return Ok(all) };
     let text = std::fs::read_to_string(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
@@ -203,18 +245,92 @@ fn run() -> Result<(), String> {
         }
         "collect" => {
             let pages = pages(&a)?;
-            let store = Store::open(&a.root)?;
+            let store = Store::open(&store_root(&a))?;
             collect(&a, &pages, &store)
         }
         "status" => {
             let pages = pages(&a)?;
-            let store = Store::open(&a.root)?;
+            let store = Store::open(&store_root(&a))?;
             println!("{}", report::status_table(&store.records()?, &pages));
+            Ok(())
+        }
+        "orient" => {
+            let pages = listed_pages(&a)?;
+            let t0 = Instant::now();
+            let rows = panel::upright::run(&pages, &a.root, 8)?;
+            let mut classes: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+            for r in &rows {
+                *classes.entry(format!("{} ({})", r.class(), r.action)).or_default() += 1;
+            }
+            println!("orientation of {} pages in {:.0} s:", rows.len(), t0.elapsed().as_secs_f64());
+            for (k, v) in classes {
+                println!("  {k:<28} {v}");
+            }
+            Ok(())
+        }
+        "consensus" => {
+            let pages = listed_pages(&a)?;
+            let store = Store::open(&a.root)?;
+            let up_root = a.root.join("upright");
+            let upright = if up_root.join("runs.jsonl").is_file() { Some(Store::open(&up_root)?) } else { None };
+            let selection = a.selection.is_file().then_some(a.selection.as_path());
+            let text = panel::reference::build(&panel::reference::Run {
+                root: &a.root,
+                pages: &pages,
+                store: &store,
+                upright: upright.as_ref(),
+                selection,
+            })?;
+            let path = a.root.join("reference").join("report.txt");
+            write_private(&path, &text)?;
+            println!("{text}");
+            eprintln!("panel: reference written under {}", a.root.join("reference").display());
+            Ok(())
+        }
+        "review" => {
+            let pages = listed_pages(&a)?;
+            let refdir = a.root.join("reference");
+            let lookup = panel::review::image_lookup(&refdir, &a.root, &pages)?;
+            let t0 = Instant::now();
+            let opts = panel::review::ReviewOptions { max_items: a.max_items, singles: a.singles };
+            let built = panel::review::build(&refdir, &lookup, &opts)?;
+            let path = a.root.join("review").join("review.html");
+            panel::review::write(&path, &built.html)?;
+            println!(
+                "review page: {} items on {} pages ({} of {} count/disputed tokens, {} of {} single tokens); crops exact {}, from neighbours {}, whole page {}; {:.1} MB, {:.0} s",
+                built.items,
+                built.pages,
+                built.shown_needing,
+                built.needing,
+                built.singles_shown,
+                built.singles_total,
+                built.exact,
+                built.approx,
+                built.whole,
+                built.html.len() as f64 / 1e6,
+                t0.elapsed().as_secs_f64()
+            );
+            for (label, n, p) in &built.groups {
+                println!("  {label:<34} {n:>6} items on {p:>4} pages");
+            }
+            println!("open it with: open {}", path.display());
+            Ok(())
+        }
+        "apply-rulings" => {
+            let refdir = a.root.join("reference");
+            let file = a.rulings.clone().unwrap_or_else(|| a.root.join("review").join("rulings.json"));
+            let r = panel::review::apply_rulings(&refdir, &file)?;
+            println!("rulings applied {}, skipped {}, stale {}, pages changed {}", r.applied, r.skipped, r.stale, r.pages);
+            Ok(())
+        }
+        "score" => {
+            let dir = a.reading.clone().ok_or("score needs --reading DIR")?;
+            println!("{}", panel::score::score_dir(&a.root.join("reference"), &dir)?);
             Ok(())
         }
         "report" => {
             let pages = pages(&a)?;
-            let store = Store::open(&a.root)?;
+            let store = Store::open(&store_root(&a))?;
             let t0 = Instant::now();
             let computed = report::compute(&store, &pages)?;
             let mut text = report::status_table(&store.records()?, &pages);

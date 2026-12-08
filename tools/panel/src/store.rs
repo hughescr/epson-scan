@@ -160,8 +160,35 @@ pub struct Store {
     log: Mutex<File>,
 }
 
-fn private_dir(path: &Path) -> Result<(), String> {
-    fs::DirBuilder::new().recursive(true).mode(0o700).create(path).map_err(|e| format!("cannot create {}: {e}", path.display()))
+/// Make `path` (and its parents) as owner-only folders; an existing one is
+/// made owner-only too.
+pub fn private_dir(path: &Path) -> Result<(), String> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|e| format!("cannot restrict {}: {e}", path.display()))
+}
+
+/// Write `bytes` to `path`, owner-only (0600), through a hidden file in the
+/// same folder renamed over any older one. The folder is made owner-only.
+pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let dir = path.parent().ok_or("the path has no folder")?;
+    private_dir(dir)?;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.{}.part", std::process::id()));
+    let result = (|| {
+        let mut f = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        fs::rename(&tmp, path)
+    })();
+    result.map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("cannot write {}: {e}", path.display())
+    })
 }
 
 impl Store {

@@ -8,9 +8,14 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// One page of the selection.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Page {
     pub id: String,
+    /// The document's id and the page's number in it (empty and 0 when the
+    /// manifest lacks the columns); used only to match the handwriting
+    /// rulings, never printed.
+    pub doc_id: String,
+    pub page_no: u32,
     /// The PNG, as an absolute path (the manifest's `png` joined to its folder).
     pub png: PathBuf,
     pub width: u32,
@@ -76,6 +81,7 @@ pub fn parse(text: &str, dir: &Path) -> Result<Vec<Page>, String> {
     let col = |name: &str| index.get(name).copied().ok_or_else(|| format!("the manifest has no {name} column"));
     let (id, png, w, h, dx, dy) = (col("page_id")?, col("png")?, col("px_w")?, col("px_h")?, col("dpi_x")?, col("dpi_y")?);
     let (colour, kind, hw, capture) = (col("colour")?, col("kind")?, col("handwriting")?, col("capture")?);
+    let (doc, page_no) = (index.get("doc_id").copied(), index.get("page").copied());
     let mut pages = Vec::new();
     for (n, line) in lines.enumerate().filter(|(_, l)| !l.trim().is_empty()) {
         let cells: Vec<&str> = line.split('\t').collect();
@@ -92,6 +98,8 @@ pub fn parse(text: &str, dir: &Path) -> Result<Vec<Page>, String> {
         }
         pages.push(Page {
             id: id.to_owned(),
+            doc_id: doc.and_then(|i| cells.get(i)).map(|c| c.trim().to_owned()).unwrap_or_default(),
+            page_no: page_no.and_then(|i| cells.get(i)).and_then(|c| c.trim().parse().ok()).unwrap_or(0),
             png: dir.join(cell(png)?),
             width: pixels(w)?,
             height: pixels(h)?,

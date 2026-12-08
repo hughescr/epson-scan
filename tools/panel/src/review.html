@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reader panel review</title>
+<style>
+  :root { --fg:#1d1d1f; --muted:#6e6e73; --line:#d2d2d7; --accent:#0a66c2; --bg:#fbfbfd; --mark:#e8590c; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.45 -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif; color:var(--fg); background:var(--bg); }
+  header { position:sticky; top:0; background:#fff; border-bottom:1px solid var(--line); padding:8px 16px; display:flex; gap:16px; align-items:center; z-index:2; }
+  header .grow { flex:1; }
+  .bar { height:6px; background:#eee; border-radius:3px; overflow:hidden; width:240px; }
+  .bar > div { height:100%; background:var(--accent); width:0; }
+  main { max-width:1500px; margin:0 auto; padding:16px; }
+  button { font:inherit; padding:6px 12px; border:1px solid var(--line); background:#fff; border-radius:6px; cursor:pointer; }
+  button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+  .muted { color:var(--muted); }
+  .badge { display:inline-block; padding:1px 8px; border-radius:10px; background:#eef; font-size:12px; margin-right:6px; }
+  .badge.count { background:#fde2e1; } .badge.digits { background:#fff3bf; } .badge.single { background:#e6fcf5; }
+  .crop { position:relative; display:inline-block; border:1px solid var(--line); background:#fff; max-width:100%; overflow:auto; }
+  .crop img { display:block; image-rendering:auto; }
+  .crop .mark { position:absolute; border:2px solid var(--mark); border-radius:2px; pointer-events:none; }
+  .where { font-size:13px; color:var(--mark); margin:4px 0 8px; }
+  .context { font-family: ui-monospace, Menlo, monospace; background:#fff; border:1px solid var(--line); padding:6px 10px; margin:8px 0; white-space:pre-wrap; }
+  .context b { background:#ffe8cc; }
+  ol.cands { list-style:none; padding:0; margin:8px 0; }
+  ol.cands li { display:flex; gap:12px; align-items:baseline; padding:6px 10px; border:1px solid var(--line); border-radius:6px; margin:4px 0; background:#fff; cursor:pointer; }
+  ol.cands li.chosen { border-color:var(--accent); box-shadow:0 0 0 2px #cfe2ff; }
+  .key { font-family: ui-monospace, Menlo, monospace; font-weight:600; min-width:1.6em; text-align:center; background:#f2f2f7; border-radius:4px; }
+  .cand { font-family: ui-monospace, Menlo, monospace; font-size:17px; white-space:pre; }
+  .who { font-size:12px; color:var(--muted); }
+  .other { display:none; margin:6px 0; } .other.open { display:block; }
+  .other input { font: 17px ui-monospace, Menlo, monospace; padding:4px 8px; width:420px; }
+  table.work { border-collapse:collapse; margin:8px 0 16px; } table.work td, table.work th { padding:3px 12px; border-bottom:1px solid var(--line); text-align:right; } table.work th:first-child, table.work td:first-child { text-align:left; }
+  .help { font-size:13px; color:var(--muted); }
+  textarea { width:100%; height:120px; font: 12px ui-monospace, Menlo, monospace; }
+  .hidden { display:none; }
+</style>
+</head>
+<body>
+<header>
+  <strong>Reader panel review</strong>
+  <span id="pos" class="muted"></span>
+  <span class="grow"></span>
+  <span id="done" class="muted"></span>
+  <div class="bar"><div id="progress"></div></div>
+  <button id="home">Overview (Esc)</button>
+  <button id="export">Export rulings</button>
+  <label><button id="importBtn">Import</button><input id="importFile" type="file" accept="application/json,.json" class="hidden"></label>
+</header>
+<main>
+  <section id="intro"></section>
+  <section id="item" class="hidden"></section>
+  <section id="exportBox" class="hidden">
+    <p>Rulings (also offered as a download): save as <code>rulings.json</code> next to this page and run <code>panel apply-rulings</code>.</p>
+    <textarea id="exportText" readonly></textarea>
+  </section>
+  <pre id="selftest" class="hidden"></pre>
+</main>
+<script id="data" type="application/json">/*DATA*/</script>
+<script>
+"use strict";
+const D = JSON.parse(document.getElementById("data").textContent);
+const KEY = "panel-review-" + D.review_id;
+const FAMILY = {vision:"Apple Vision", paddle:"PaddleOCR-VL", ovis:"OvisOCR2", haiku:"Claude", sonnet:"Claude", opus:"Claude", luna:"OpenAI", terra:"OpenAI", sol:"OpenAI"};
+const items = [];
+D.pages.forEach((p, pi) => p.items.forEach(it => items.push(Object.assign({page: p.page, pageIndex: pi}, it))));
+let state = load();
+let cur = Math.min(state.pos || 0, Math.max(items.length - 1, 0));
+let otherOpen = false;
+
+function load() {
+  try { return JSON.parse(localStorage.getItem(KEY)) || {rulings: {}, pos: 0}; } catch (e) { return {rulings: {}, pos: 0}; }
+}
+function save() { state.pos = cur; try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) {} updateHeader(); }
+function el(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) { if (k === "class") e.className = v; else if (k === "style") e.style.cssText = v; else e.setAttribute(k, v); }
+  for (const k of kids) e.append(k);
+  return e;
+}
+function ruledCount() { return items.filter(it => state.rulings[it.id] && state.rulings[it.id].action !== "skip").length; }
+function updateHeader() {
+  const n = ruledCount();
+  document.getElementById("done").textContent = n + " of " + items.length + " ruled";
+  document.getElementById("progress").style.width = (items.length ? 100 * n / items.length : 0) + "%";
+  const it = items[cur];
+  document.getElementById("pos").textContent = it && !document.getElementById("item").classList.contains("hidden")
+    ? "item " + (cur + 1) + " of " + items.length + " · page " + (it.pageIndex + 1) + " of " + D.pages.length : "";
+}
+function showIntro() {
+  document.getElementById("item").classList.add("hidden");
+  const s = document.getElementById("intro");
+  s.classList.remove("hidden");
+  s.replaceChildren();
+  const w = D.workload;
+  s.append(el("h2", {}, "Workload"));
+  s.append(el("p", {}, items.length + " items on " + D.pages.length + " pages; about " + Math.ceil(items.length * w.seconds_per_item / 60) + " minutes at " + w.seconds_per_item + " s an item. " + ruledCount() + " ruled so far."));
+  const t = el("table", {class: "work"}, el("tr", {}, el("th", {}, "group"), el("th", {}, "items"), el("th", {}, "pages")));
+  for (const g of w.groups) t.append(el("tr", {}, el("td", {}, g.label), el("td", {}, String(g.items)), el("td", {}, String(g.pages))));
+  s.append(t);
+  for (const note of w.notes) s.append(el("p", {class: "muted"}, note));
+  s.append(el("p", {class: "help"}, "Keys: 1–9 choose a reading · 0 none of these (type the text, Enter) · u unreadable · s skip · → or j next · ← or k previous · n next unruled · Esc overview. Progress is saved in this browser; export rulings.json to keep it."));
+  const go = el("button", {class: "primary", id: "start"}, ruledCount() ? "Resume (Enter)" : "Start (Enter)");
+  go.onclick = () => showItem(cur);
+  s.append(go);
+  updateHeader();
+}
+function showItem(i) {
+  if (!items.length) return;
+  cur = Math.max(0, Math.min(i, items.length - 1));
+  otherOpen = false;
+  document.getElementById("intro").classList.add("hidden");
+  const s = document.getElementById("item");
+  s.classList.remove("hidden");
+  s.replaceChildren();
+  const it = items[cur];
+  const r = state.rulings[it.id];
+  s.append(el("div", {}, el("span", {class: "badge " + it.class}, it.class), el("span", {class: "badge " + (it.kind === "digits" ? "digits" : "")}, it.kind), el("span", {class: "muted"}, it.why + " · page " + it.page)));
+  const img = D.images[it.img];
+  if (img) {
+    const box = el("div", {class: "crop"});
+    box.append(el("img", {src: img.src, width: String(img.w), height: String(img.h), alt: "page crop"}));
+    if (it.mark) box.append(el("div", {class: "mark", style: "left:" + (it.mark[0] - 3) + "px;top:" + (it.mark[1] - 3) + "px;width:" + (it.mark[2] + 6) + "px;height:" + (it.mark[3] + 6) + "px"}));
+    s.append(box);
+  }
+  if (it.where) s.append(el("div", {class: "where"}, it.where));
+  const ctx = el("div", {class: "context"});
+  ctx.append(it.context_before || "", el("b", {}, it.context_token || "⟨here⟩"), it.context_after || "");
+  s.append(ctx);
+  const ol = el("ol", {class: "cands"});
+  it.cands.forEach((c, k) => {
+    const fams = {};
+    for (const rd of c.readers) (fams[FAMILY[rd] || rd] = fams[FAMILY[rd] || rd] || []).push(rd);
+    const who = Object.entries(fams).map(([f, rs]) => f + ": " + rs.join(", ")).join(" · ");
+    const li = el("li", {}, el("span", {class: "key"}, String(k + 1)), el("span", {class: "cand"}, c.label), el("span", {class: "who"}, who));
+    if (r && r.action === "choose" && r.cand === k) li.classList.add("chosen");
+    li.onclick = () => choose(k);
+    ol.append(li);
+  });
+  ol.append(el("li", {id: "none"}, el("span", {class: "key"}, "0"), el("span", {}, "none of these")));
+  ol.append(el("li", {id: "unr"}, el("span", {class: "key"}, "u"), el("span", {}, "unreadable")));
+  ol.append(el("li", {id: "skip"}, el("span", {class: "key"}, "s"), el("span", {}, "skip")));
+  s.append(ol);
+  ol.querySelector("#none").onclick = openOther;
+  ol.querySelector("#unr").onclick = () => rule({action: "unreadable"});
+  ol.querySelector("#skip").onclick = () => rule({action: "skip"});
+  const other = el("div", {class: "other", id: "otherBox"});
+  const input = el("input", {id: "otherText", type: "text", placeholder: "the text as printed, Enter to save"});
+  if (r && r.action === "other") input.value = r.text;
+  other.append(input);
+  s.append(other);
+  if (r) s.append(el("p", {class: "muted"}, "ruled: " + (r.action === "choose" ? "reading " + (r.cand + 1) : r.action + (r.text ? " “" + r.text + "”" : ""))));
+  save();
+}
+function openOther() {
+  otherOpen = true;
+  const b = document.getElementById("otherBox");
+  b.classList.add("open");
+  const i = document.getElementById("otherText");
+  i.focus();
+}
+function choose(k) { if (k < items[cur].cands.length) rule({action: "choose", cand: k}); }
+function rule(r) {
+  state.rulings[items[cur].id] = r;
+  save();
+  if (cur < items.length - 1) showItem(cur + 1); else showIntro();
+}
+function nextUnruled() {
+  for (let k = 1; k <= items.length; k++) { const j = (cur + k) % items.length; if (!state.rulings[items[j].id]) return showItem(j); }
+  showIntro();
+}
+function exportJson() {
+  const out = [];
+  for (const it of items) {
+    const r = state.rulings[it.id];
+    if (!r) continue;
+    const x = {item: it.id, page: it.page, col: it.col, action: r.action === "choose" ? "choose" : r.action, text: null, cands: it.cands.map(c => c.key)};
+    if (r.action === "choose") { const c = it.cands[r.cand]; x.text = c.text; x.choice = c.key; }
+    if (r.action === "other") x.text = r.text;
+    out.push(x);
+  }
+  return JSON.stringify({format: "panel-rulings/1", review_id: D.review_id, rulings: out}, null, 1);
+}
+function doExport() {
+  const json = exportJson();
+  const box = document.getElementById("exportBox");
+  box.classList.remove("hidden");
+  document.getElementById("exportText").value = json;
+  const a = el("a", {href: "data:application/json;charset=utf-8," + encodeURIComponent(json), download: "rulings.json"});
+  document.body.append(a); a.click(); a.remove();
+}
+function importJson(text) {
+  const v = JSON.parse(text);
+  if (v.format !== "panel-rulings/1") throw new Error("not a rulings file");
+  const byId = new Map(items.map(it => [it.id, it]));
+  let n = 0, stale = 0;
+  for (const x of v.rulings || []) {
+    const it = byId.get(x.item);
+    if (!it || JSON.stringify(it.cands.map(c => c.key)) !== JSON.stringify(x.cands)) { stale++; continue; }
+    if (x.action === "choose") { const k = it.cands.findIndex(c => c.key === x.choice); if (k < 0) { stale++; continue; } state.rulings[x.item] = {action: "choose", cand: k}; }
+    else if (x.action === "other") state.rulings[x.item] = {action: "other", text: x.text || ""};
+    else state.rulings[x.item] = {action: x.action};
+    n++;
+  }
+  save();
+  return {imported: n, stale: stale};
+}
+document.getElementById("home").onclick = showIntro;
+document.getElementById("export").onclick = doExport;
+document.getElementById("importBtn").onclick = () => document.getElementById("importFile").click();
+document.getElementById("importFile").onchange = (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  const rd = new FileReader();
+  rd.onload = () => { try { const r = importJson(rd.result); alert("Imported " + r.imported + " rulings" + (r.stale ? "; " + r.stale + " did not match this review" : "")); showIntro(); } catch (err) { alert("Import failed: " + err.message); } };
+  rd.readAsText(f);
+};
+document.addEventListener("keydown", (e) => {
+  const inItem = !document.getElementById("item").classList.contains("hidden");
+  if (otherOpen && e.target && e.target.id === "otherText") {
+    if (e.key === "Enter") { const t = e.target.value.trim(); if (t) rule({action: "other", text: t}); e.preventDefault(); }
+    if (e.key === "Escape") { otherOpen = false; document.getElementById("otherBox").classList.remove("open"); e.preventDefault(); }
+    return;
+  }
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (!inItem) { if (e.key === "Enter") { showItem(cur); e.preventDefault(); } return; }
+  if (/^[1-9]$/.test(e.key)) { choose(Number(e.key) - 1); e.preventDefault(); }
+  else if (e.key === "0") { openOther(); e.preventDefault(); }
+  else if (e.key === "u") rule({action: "unreadable"});
+  else if (e.key === "s") rule({action: "skip"});
+  else if (e.key === "ArrowRight" || e.key === "j") showItem(cur + 1);
+  else if (e.key === "ArrowLeft" || e.key === "k") showItem(cur - 1);
+  else if (e.key === "n") nextUnruled();
+  else if (e.key === "Escape") showIntro();
+});
+function selftest() {
+  const key = (k, target) => (target || document).dispatchEvent(new KeyboardEvent("keydown", {key: k, bubbles: true}));
+  localStorage.removeItem(KEY); state = {rulings: {}, pos: 0}; cur = 0;
+  key("Enter");
+  key("1");
+  key("u");
+  key("0");
+  const input = document.getElementById("otherText"); input.value = "Typed text"; key("Enter", input);
+  key("s");
+  const first = exportJson();
+  localStorage.removeItem(KEY); state = {rulings: {}, pos: 0};
+  const r = importJson(first);
+  const second = exportJson();
+  const out = document.getElementById("selftest");
+  out.textContent = JSON.stringify({export: JSON.parse(first), roundtrip: first === second, imported: r.imported, stale: r.stale, items: items.length, pages: D.pages.length});
+  out.classList.remove("hidden");
+}
+if (location.hash === "#selftest") selftest(); else showIntro();
+</script>
+</body>
+</html>

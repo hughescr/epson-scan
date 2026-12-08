@@ -312,7 +312,10 @@ fn the_gallery_is_self_contained_and_its_selection_round_trips() {
     assert!(tsv.contains("\tmail_envelope_or_flyer\tletter_correspondence\t"), "corrected kind kept");
     let manifest = fs::read_to_string(f.dir.join("selected").join("manifest.tsv")).unwrap();
     assert_eq!(manifest.lines().count(), 1 + picks);
-    assert!(manifest.lines().skip(1).all(|l| l.split('\t').nth(9) == Some("embedded")), "{manifest}");
+    let mut lines = manifest.lines();
+    assert_eq!(lines.next(), Some(crate::apply::MANIFEST_HEADER.trim_end()));
+    let method = crate::apply::MANIFEST_HEADER.trim_end().split('\t').position(|c| c == "method").unwrap();
+    assert!(lines.all(|l| l.split('\t').nth(method) == Some("embedded")), "{manifest}");
 }
 
 /// Words Vision reads from a page of a PDF rendered at the gallery's zoom width, in gray or colour,
