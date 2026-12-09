@@ -2658,8 +2658,15 @@ where
         }
         // Every block is cut and every page payload made: the painted pages
         // go now, while the readers work, unless the missed-words stage or
-        // the caller still reads them.
-        let recovering = options.recover_missed.is_some() && recognized.len() == images.len();
+        // the caller still reads them. The stage does not run when a read of
+        // Vision's first pass did not answer in time: the run fails on it
+        // (`assemble`), and a stuck reader may still hold Vision.
+        let pass1_timed_out = recognized
+            .iter()
+            .any(|r| r.as_ref().err().is_some_and(VisionError::is_timeout));
+        let recovering = options.recover_missed.is_some()
+            && recognized.len() == images.len()
+            && !pass1_timed_out;
         if !(recovering || keep_painted) {
             drop(upright.take_painted());
         }
@@ -2691,7 +2698,7 @@ where
         // or time out a correction's, and the readers' batches are the same
         // as in a run without it.
         let plans = match options.recover_missed {
-            Some(reread) if recognized.len() == images.len() => recover_missed(
+            Some(reread) if recovering => recover_missed(
                 &upright.all(),
                 &recognition,
                 &Recovery {
@@ -2821,7 +2828,11 @@ fn recover_missed(
         };
         let plan = missed::plan_page(vision, gray.as_ref(), action, run.reread, &limits);
         drop(gray);
+        let timed_out = plan.report.skipped == Some(missed::Skip::VisionTimeout);
         plans.push(Some(plan));
+        if timed_out {
+            return abandon(plans, pages);
+        }
         if let Some((reader, limit)) = witness
             && waiting(&plans).0 >= limit
         {
@@ -2829,6 +2840,30 @@ fn recover_missed(
         }
     }
     missed::witness(&mut plans, witness, run.dpi, run.stop, false);
+    plans
+}
+
+/// The stage after a crop read of the second pass did not answer in time
+/// (its Vision reader was abandoned, see `vision::watch`): no more Vision
+/// call and no witness call for the document, and no page gets an added
+/// word. The page that timed out says so; every other page Vision read is
+/// skipped as [`missed::Skip::Abandoned`], its bands unread.
+fn abandon(
+    mut plans: Vec<Option<missed::Plan>>,
+    pages: &[Result<vision::Page, VisionError>],
+) -> Vec<Option<missed::Plan>> {
+    // A plan replaced drops its candidates and its waiting bands.
+    for plan in plans.iter_mut().flatten() {
+        if plan.report.skipped != Some(missed::Skip::VisionTimeout) {
+            *plan = missed::Plan::skipped(missed::Skip::Abandoned);
+        }
+    }
+    let done = plans.len();
+    plans.extend(pages[done..].iter().map(|p| {
+        p.as_ref()
+            .ok()
+            .map(|_| missed::Plan::skipped(missed::Skip::Abandoned))
+    }));
     plans
 }
 
@@ -3042,12 +3077,10 @@ fn assemble(
                     // The added words join the lines after the correction,
                     // which never saw them.
                     if let Some(plan) = plans.get_mut(page).and_then(Option::take) {
-                        let mut outcome = missed::finish(plan);
                         // Nothing comes back where bleed-through was removed.
-                        if let Some(boxes) = removed.get(page) {
-                            missed::exclude(&mut outcome, boxes);
-                        }
-                        missed::settle(&mut outcome, &prepared.lines);
+                        let evidence = missed_evidence(&prepared, &outcomes, options)
+                            .removed(removed.get(page).map_or(&[], Vec::as_slice));
+                        let outcome = missed::finish_with(plan, &evidence);
                         prepared.summary.missed = Some(outcome.report.clone());
                         prepared.lines =
                             missed::compose(std::mem::take(&mut prepared.lines), &outcome);
@@ -3059,6 +3092,68 @@ fn assemble(
             }
         })
         .collect()
+}
+
+/// What the page holds for the missed-words stage's last gates
+/// ([`missed::Evidence`]): the page's lines after the correction, the
+/// whole-page calls of the `engine:ovis` reader and every block call of the
+/// `engine:paddle` reader, each with the crop of its layout block (from the
+/// layout, whatever became of the call). Every call counts as the reader
+/// gave it: a reading that the correction discarded (the 30 % rule) or kept
+/// only re-ordered is used too, since neither the count of a word nor its
+/// neighbours on a line depend on the order of the lines; a call that failed
+/// or was cut off gives nothing.
+fn missed_evidence(
+    prepared: &PreparedPage,
+    outcomes: &[ReadOutcome],
+    options: &Options,
+) -> missed::Evidence {
+    let ovis: Vec<&Result<String, ReadError>> = outcomes
+        .iter()
+        .filter(|o| o.block.is_none() && o.reader.starts_with("engine:ovis"))
+        .map(|o| &o.result)
+        .collect();
+    let blocks: Vec<&ReadOutcome> = outcomes
+        .iter()
+        .filter(|o| o.block.is_some() && o.reader.starts_with("engine:paddle"))
+        .collect();
+    let rects = match &prepared.text {
+        Some(text) if !blocks.is_empty() => {
+            crop::block_rects(text.vision(), text.layout(), options.crop_margin)
+        }
+        _ => Vec::new(),
+    };
+    let area = |r: PixelRect| {
+        missed::detect::Area::of(
+            f64::from(r.x),
+            f64::from(r.y),
+            f64::from(r.width),
+            f64::from(r.height),
+        )
+    };
+    // Every layout block, with its Paddle calls (none: a block Paddle did
+    // not read, which still holds its candidates), then any call of a block
+    // the layout does not have.
+    let mut paddle: Vec<missed::BlockCall<'_>> = Vec::with_capacity(rects.len());
+    for (b, rect) in rects.iter().enumerate() {
+        let start = paddle.len();
+        paddle.extend(
+            blocks
+                .iter()
+                .filter(|o| o.block == Some(b))
+                .map(|o| (rect.map(area), Some(&o.result))),
+        );
+        if paddle.len() == start {
+            paddle.push((rect.map(area), None));
+        }
+    }
+    paddle.extend(
+        blocks
+            .iter()
+            .filter(|o| o.block.is_some_and(|b| b >= rects.len()))
+            .map(|o| (None, Some(&o.result))),
+    );
+    missed::Evidence::new(&prepared.lines, &ovis, &paddle)
 }
 
 /// Stream the pages into a PDF on `out`: `images[i]` is page `i`'s JPEG,
@@ -3223,6 +3318,13 @@ fn missed_json(m: &missed::Outcome, show_text: bool) -> Value {
         "candidates": r.candidates,
         "added": r.added,
         "dropped": dropped,
+        "admitted": {
+            "paddle_band": r.admitted[0],
+            "ovis_copy": r.admitted[1],
+            "paddle_copy": r.admitted[2],
+        },
+        "cap_exempt": r.cap_exempt,
+        "cap_saved": r.cap_saved,
         "bands": r.bands,
         "over_budget": r.over_budget,
         "seconds": r.elapsed.as_secs_f64(),

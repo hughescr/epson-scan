@@ -83,8 +83,8 @@ Built, with tests:
   (`engine:paddle`, `engine:ovis`; `src/reader/engine.rs`, the batch lane in
   `src/pipeline/lane.rs`; see Local model engines);
 - model-written file names (`src/namegen/`; see Filename);
-- the opt-in second pass for words Vision missed (`src/missed.rs`; see Words
-  Vision missed).
+- the second pass for words Vision missed, on by default (`src/missed.rs`;
+  see Words Vision missed).
 
 Remaining:
 
@@ -551,7 +551,8 @@ failure before a publish.
   is refused, falls back to the default name.
 - **Vision read that hangs.** A read past its time limit is abandoned and
   tried once more on a fresh recogniser; a second expiry fails the page and
-  the job (the missed-words stage only skips that page), and the daemon
+  the job (in the missed-words stage it stops that stage for the document,
+  and the job goes on without added words), and the daemon
   restarts itself once the failure is reported (see Vision read time limit).
 - **Jam mid-document.** Keep the pages scanned so far. A side whose transfer
   did not finish (no `pen` page end) is left out. The same rule covers a
@@ -742,10 +743,14 @@ is counted as abandoned.
   is quarantined by the existing rule. A restart is never made once a stop
   was asked for; if the restart fails, the daemon exits with status 8 and
   launchd starts it again.
-- The missed-words stage (`--recover-missed`) does not fail the page: a crop
-  re-read that expires twice skips the stage for that page
-  (`skipped: Vision timeout` in the summary), and the page is published
-  without added words.
+- The missed-words stage does not fail the run. It does not start when a
+  read of Vision's first pass expired twice (the run fails on that read).
+  A crop re-read that expires twice stops the stage for the whole document:
+  no further Vision or witness call is made, that page's summary says
+  `skipped: Vision timeout`, every other page's says `skipped: stopped for
+  the document after a Vision timeout`, and every page is published with
+  its text layer without added words (`pipeline::abandon`). The abandoned
+  reader counts as any other, so the daemon restarts after the job.
 
 A run that abandoned a read but finished (the retry answered) ends with a
 warning line giving the count. Log lines and messages name the page or side
@@ -1624,24 +1629,30 @@ the old code): most are a candidate from the wrong place on the page (a
 reader that read a table in another order), picked as if the model looked
 at another picture.
 
-### Words Vision missed (stage 1 built, opt-in)
+### Words Vision missed (built, on by default)
 
 Vision's first pass leaves some printed words out entirely: no box, so no
-reader can correct them and the text layer lacks them. `--recover-missed`
-(config key `recover_missed`, off by default; `src/missed.rs`,
-`src/missed/`) looks for them with a second Vision pass and adds only words
-that pass every gate below. Its rule is that it may add words, never change
-one: the readers, the correction and the tiebreaker see exactly the words
-they see without it. Every rule fails closed: when a step cannot tell, the
-word is not added.
+reader can correct them and the text layer lacks them. The missed-words
+stage (`src/missed.rs`, `src/missed/`) looks for them with a second Vision
+pass and adds only words that pass every gate below. It is on by default in
+`scand process`, `scand scan` and the daemon (`missed::ON_BY_DEFAULT`, the
+one place the default is chosen; config key `recover_missed`, default
+`true`); `--no-recover-missed` (or `"recover_missed": false`) turns it off,
+and `--recover-missed` is accepted. Its rule is that it may add words, never
+change one: the readers, the correction and the tiebreaker see exactly the
+words they see without it. A word that a gate cannot judge (no reading, no
+row neighbour, no pixels) is not added.
 
 **When it runs.** Blank-side suppression (`scand scan`, `src/scan/job.rs`)
 runs before the pipeline, so a side dropped as blank never reaches this
 stage; a test (`src/scan/job/tests.rs`) pins that the same sides are dropped
-with and without the flag. In the pipeline the stage runs after the batch
+with and without the stage. In the pipeline the stage runs after the batch
 lane has drained, when every reader call of the run has returned: its
 Vision and Paddle calls cannot delay a correction's, and the readers'
-batches are the same as without the flag.
+batches are the same as without the stage. Its own time comes on top of the
+run's (measured below). It does not run when a read of Vision's first pass
+did not answer in time, and the first crop read of its own that does not
+answer stops it for the document (see Vision read time limit).
 
 **Steps, per page** (the page as Vision read it last, upright):
 
@@ -1682,13 +1693,17 @@ batches are the same as without the flag.
    - `duplicate`: it shares more than 10 % of its own box or of a pass-1
      word's box with that word, or it has the text of a pass-1 word (equal,
      or equal in lower-case letters and digits) that shares rows with it and
-     is at most `h` away across. The gate is applied again after the
-     correction against the corrected words, so a word that the correction
-     replaced counts in both forms.
+     is at most `h` away across. The gate is applied again against the
+     corrected words before any witness is counted (`missed::finish_with`),
+     so a word that the correction replaced counts in both forms, and once
+     more after the tiebreaker's edits (`missed::settle`).
    - `noise`: no letter, digit or currency/`&`/`%`/`§` sign, or a fill run.
    - `mask`: a mask character (`* # _ • ● ○ ▪ ■ □ ◆ ∗ ✱ ✲ ✳ × ✕ ✖ ⨯` and
      kin) or two `x` in a row, either case. Real codes that contain `XX` or
-     `XXX` (a bank code `…2XXX`) are lost.
+     `XXX` (a bank code `…2XXX`) are lost. Decided with the witness: a
+     risky word whose text the band's reading holds next to a mask token
+     (`•••• 1234`, on any line of that reading) is dropped here, and no
+     extra copy can admit it.
    - `script`: a non-Latin letter on a page whose pass-1 words have none
      (mirrored show-through reads as Cyrillic).
    - `fragment`: on the row of an adjacent pass-1 word (within `h`), and
@@ -1700,11 +1715,15 @@ batches are the same as without the flag.
    - `ghost`: contrast (90th percentile around the box minus 5th percentile
      inside it) below 0.60 of the page's pass-1 word contrast. Page rule: if
      at least 3 candidates, and at least 30 % of them, are below 0.75, every
-     candidate of the page is dropped (show-through).
+     candidate of the page is dropped (show-through). Applied again before
+     any witness is counted: a candidate whose centre, or half of whose box,
+     lies in the box of a word removed as bleed-through of the other side
+     (grown by 0.2 of its height) is dropped (`missed::Evidence::removed`).
    - `witness`: a risky token (it holds a digit, or has at most 2
-     characters; on a page where Vision read nothing, or one with little
-     text, every word) must be confirmed by the `engine:paddle` reading of
-     its line band. A band is the candidate's row of its piece (the piece's
+     characters; every word on a page where Vision read nothing, or on one
+     whose orientation found too little text, `LittleText`) must be confirmed
+     by the `engine:paddle` reading of its line band, or have an extra copy
+     (below). A band is the candidate's row of its piece (the piece's
      width plus `0.5h`, the row plus `0.3h`); risky candidates of one row
      share it. Its known words are the pass-1 words and candidates whose
      centre lies in the band, in x order. The confirmation (`missed::confirm`)
@@ -1715,13 +1734,62 @@ batches are the same as without the flag.
      of a text than the reading has occurrences, none of that text is
      confirmed, since which one Paddle saw cannot be told. The confirmed
      words must appear in the reading in their x order, or none is. A text
-     next to a mask token in the reading is not confirmed. If the reading
-     has several lines, only the one line that holds the most known words is
-     used, and only if it holds at least 2 and no other line holds as many.
-     Without an `engine:paddle` reader no band is made and risky tokens are
-     dropped; a risky token without a reading is dropped too.
-   - `cap`: at most `max(24, 0.5 × pass-1 words)` added words a page (400 on
-     a page where Vision read nothing); the faintest go first.
+     next to a mask token in the reading is not confirmed (and goes to
+     `mask`). If the reading has several lines, only the one line that holds
+     the most known words is used, and only if it holds at least 2 and no
+     other line holds as many. Without an `engine:paddle` reader no band is
+     made; a risky token without a reading is dropped too, unless an extra
+     copy admits it.
+     **Extra copy** (`missed::Evidence`, applied in `missed::finish_with`
+     to every risky candidate that the band did not confirm, including one
+     the band's reading rejected, but not one it found masked). Tokens are
+     those of the NFC reading split at white space, after the pipeline's
+     markup clean-up (`reader::sanitise`), equal exactly as in the band
+     confirmation; a token next to a mask token on its line is no copy. A
+     reading has an *extra copy* when it holds strictly more copies of the
+     candidate's text than the page's text layer (after the correction,
+     without added words) plus the candidates accepted before it in the
+     page's candidate order with the same text (one spare copy admits one
+     word). Which readings may witness, by where the candidate is:
+     - the `engine:paddle` reading of a layout block whose crop (the
+       block's bounds plus the crop margin) holds the candidate's centre:
+       an extra copy is enough. Which block holds the candidate comes from
+       the layout's crops, whatever became of the calls: if the holding
+       block's call failed, was cut off or was not made, Paddle witnesses
+       nothing for it;
+     - an `engine:ovis` page reading, and, only for a candidate that no
+       block's crop holds, any Paddle block reading: an extra copy, and the
+       reading must hold the token right next to one of the candidate's row
+       neighbours, on one line of the reading. The row neighbours are the
+       nearest text-layer word to its left and to its right among those
+       that share at least half the lower box's rows with it (same
+       normalisation; a candidate at a row end has one, a candidate with
+       none gets no such witness). Each place (reading, line, token) serves
+       one candidate: every accepted candidate, by any witness or none,
+       takes its first free place beside a neighbour in every Ovis reading,
+       and in the first Paddle block reading that has one if no block holds
+       it.
+     A call that failed, was cut off (the engine's token limit, or the
+     runaway guard of `engine/ovis/src/repeat.rs`; both answer `truncated`,
+     with no text), or gave no text counts for nothing. The correction's
+     guardrail is not consulted: a reading discarded by the 30 % rule, or
+     kept only in its own order of the lines, counts as long as its call was
+     healthy, since neither a token's count nor its neighbours on a line
+     depend on the order of the lines. `missed::finish_with` takes the
+     evidence from the run's readings of the page
+     (`pipeline::missed_evidence`); the plain `missed::finish` has none and
+     witnesses nothing. The bleed-through and duplicate checks above run
+     first, so a candidate they drop takes no copy and no place from a later
+     one.
+   - `cap`: at most `max(24, ceil(0.5 × pass-1 words))` added words without
+     a witness a page; the faintest go first. A candidate that passed a
+     witness, the band's or an extra copy, is not counted against the cap
+     and is never dropped by it. On a page where Vision read nothing the
+     limit is 400; on such a page, and on a `LittleText` page, every word is
+     risky, so every added word has a witness and the cap cannot bind (the
+     ceiling bounds the page).
+   - `ceiling`: at most `max(400, 2 × pass-1 words)` added words with a
+     witness a page; the faintest go first.
 4. **Adding.** The words that pass join the page's lines after the
    correction and the tiebreaker (`missed::compose`). A word joins a line
    only if exactly one line fits it: the line's baseline at the word's own
@@ -1741,29 +1809,36 @@ batches are the same as without the flag.
 | components after the speck filter | 100,000 | no region on the page |
 | grid entries of the block grouping | 4,000,000 | no region on the page |
 | pixels of one crop | 2,000,000 | the block is cut into pieces |
-| memory of the stage | the run's crop budget (256 MiB), held whole while the stage runs | every page is skipped (`over budget`) if it is not free |
+| crops and bands of the stage | the run's crop budget (256 MiB by default), held whole while the stage runs | every page is skipped (`over budget`) if it is not free |
 | crops of one Vision call | half the budget, at 24 bytes a pixel of the enlarged crop | a piece that does not fit alone is not read (`over budget`) |
 | witness bands waiting | the other half, at 6 bytes a pixel | a band that does not fit is not made; its words drop at `witness` (`over budget`) |
 
-The page's grey copy and detection's per-pixel maps are proportional to the
-page and outside the crop budget. The summary line reports `skipped: N over
-budget`. The stop signal is checked before each page and before each Vision
-call; a stopped page is skipped (`stopped`) and its waiting bands are not
-read.
+The crop budget bounds the crops and bands only, not the stage's memory: the
+page's grey copy and detection's per-pixel maps are proportional to the page
+and outside it, and so are Vision's own working memory and the readings the
+witness uses. The summary line reports `skipped: N over budget`. The stop
+signal is checked before each page and before each Vision call; a stopped
+page is skipped (`stopped`) and its waiting bands are not read.
 
 **Output.** The PDF wraps each added word in its own marked-content sequence,
 `/ScandAdded <</Id n>> BDC … EMC`, inside its line's text object, so a tool
 can tell them apart; `/ActualText` is not used, so text extraction and
 search see the word as any other. The PDF has no document information
 dictionary or XMP metadata, so the counts are not recorded there. The page
-summary gets a `missed words:` line (regions, crops, candidates, added, and
-the count each gate dropped, with timings), with the added words' text only
-under `--show-text`. The marked-content sequence also holds the space
+summary gets a `missed words:` line (regions, crops, candidates, added, the
+count each gate dropped, `ceiling` included, how many added words each
+witness admitted, how many added words have a witness and so are exempt from
+the cap, and how many of those the cap would drop if it counted them with the
+other added words, with timings; the exemption counts are of the words
+written, after every gate), with the added words' text only under
+`--show-text`. The marked-content sequence also holds the space
 before the added word (after it, for a word that starts a line), so a tool
 that drops every `/ScandAdded` sequence gets the text without the flag
 (`tests/pdf_roundtrip.rs`). `--expected` marks each added word (`"added":
 true`, its two reads and its witness) and adds a per-page `missed` object
-with every candidate and the gate that dropped it; the text of a dropped
+with every candidate and the gate that dropped it, the counts of added
+words by witness (`admitted`) and of cap-exempt words (`cap_exempt`,
+`cap_saved`); the text of a dropped
 candidate is written only under `--show-text` (its counts and gate always
 are). An added word that the PDF writer cannot place is reported and does
 not count for `--strict`.
@@ -1774,100 +1849,52 @@ batch lane has finished. A pipeline test (`src/pipeline/tests/missed.rs`)
 runs two batching readers that correct one word and dispute three others,
 and checks that the replacements, disputes, held words, the lines without
 the added words and every reader batch are identical with and without the
-pass, and that the witness bands come after every page batch.
+stage, and that the witness bands come after every page batch.
 
-**Measured** (the synthetic degradation set, 362 pages, readers
-`engine:paddle` and `engine:ovis`, no tiebreaker; one run without the flag
-and one with it, same code). Vision's first pass is not fully repeatable:
-on 359 of the 362 pages the two runs had the same Vision words and
-corrections, and on the other 3 Vision itself read differently before the
-stage runs. So the additions are scored within the run that made them. An
-added word is right only if its text, exactly as printed (digits and
-punctuation included), fills a truth word that the run's own pass-1 words
-lack on the truth line whose box holds the added word's centre (the
-synthetic set's line boxes, turned with the page). It is neutral on a line
-that the set excludes from scoring and wrong anywhere else, including off
-every line. "Missing" counts the truth words that the pass-1 words lack,
-line by line.
+**Measured** (readers `engine:paddle` and `engine:ovis`, no tiebreaker, one
+M3 Max). The scores are order-free proxies, not placement accuracy: a
+reference token counts as present when an equal unused token of the reading
+is anywhere on the page (`panel orderfree`), so an added word that lands in
+the wrong place, or matches an equal token elsewhere on the page, still
+counts; *unmatched* counts reading tokens that match no reference token.
+*Gained* and *unmatched added* compare each run with its own text without
+the added words, so Vision's run-to-run differences do not enter them.
+Digits are tokens with a digit and no letter; other is every other token.
 
-| group | pages | missing | added | right | wrong | precision | with a digit: added, right | recall |
-|---|---|---|---|---|---|---|---|---|
-| clean | 66 | 323 | 60 | 60 | 0 | 100 % | 21, 21 | 18.6 % |
-| mix | 25 | 146 | 30 | 30 | 0 | 100 % | 7, 7 | 20.5 % |
-| orientation | 26 | 111 | 12 | 12 | 0 | 100 % | 3, 3 | 10.8 % |
-| single, mild | 76 | 671 | 368 | 368 | 0 | 100 % | 33, 33 | 54.8 % |
-| single, typical | 80 | 602 | 69 | 69 | 0 | 100 % | 31, 31 | 11.5 % |
-| single, harsh | 89 | 1776 | 148 | 143 | 5 | 96.6 % | 32, 31 | 8.1 % |
-| all | 362 | 3629 | 687 | 682 | 5 | 99.3 % | 127, 126 (99.2 %) | 18.8 % |
-| all but the page Vision read nothing on | 361 | 3316 | 376 | 371 | 5 | 98.7 % | 109, 108 (99.1 %) | 11.2 % |
-
-311 of the 682 right words are on 1 page (salt-and-pepper noise, mild)
-where Vision read nothing; every word there was confirmed by Paddle. Scored
-the looser way (a word is right when it fills a truth word that the run
-without the flag lacks anywhere on the page), the run gives the same 682
-right of 687 and 126 of 127 with a digit. The one wrong word with a digit
-is `12` where the form prints `I2`: Vision at both scales and Paddle all
-read `12`, so no exact-match witness can catch it.
-
-| stage | added | right | recall |
+| | real, 400 pages | real, 394 regular pages | synthetic, 362 pages |
 |---|---|---|---|
-| show_through | 3 | 3 | 3.7 % |
-| dot_matrix | 7 | 7 | 0.8 % |
-| halftone_bg | 51 | 50 | 21.3 % |
-| ink_bleed | 56 | 54 | 9.6 % |
-| salt_pepper | 311 | 311 | 91.7 % |
+| words added (digit) | 2,562 (466) | 841 (166) | 694 (128) |
+| reference tokens gained, digit / other | 362 / 1,644 | 108 / 365 | 127 / 552 |
+| unmatched tokens added, digit / other | 10 / 62 | 8 / 40 | 4 / 18 |
+| admitted by the Paddle band | 1,264 | 252 | 469 |
+| admitted by an extra copy in an Ovis page reading | 17 | 15 | 7 |
+| admitted by an extra copy in a Paddle block reading | 21 | 5 | 0 |
+| no witness (not risky) | 1,260 | 569 | 218 |
+| cap-exempt (with a witness) / of them past the cap | 1,302 / 919 | 272 / 0 | 476 / 0 |
+| dropped by `cap` / `ceiling` | 4,719 / 0 | 0 / 0 | 0 / 0 |
+| dropped by `witness` / `mask` | 792 / 27 | 92 / 4 | 14 / 5 |
+| stage time: second Vision pass + witness bands | 331 s + 107 s | 225 s + 28 s | 70 s + 18 s |
+| stage time per page | 1.10 s | 0.64 s | 0.24 s |
 
-Text scores (`synth score`, word-weighted; the page Vision read nothing on
-moves them little):
-
-| | without, all pages | with, all pages | without, 361 pages | with, 361 pages |
-|---|---|---|---|---|
-| word error | 31.34 % | 30.90 % | 31.05 % | 31.03 % |
-| bag error | 5.12 % | 4.27 % | 4.73 % | 4.29 % |
-| digit-string failures per 1000 | 66.6 | 59.4 | 65.4 | 59.4 |
-| star-run failures | 12 of 236 | 12 of 236 | 12 of 236 | 12 of 236 |
-
-Order: per truth line, the words in output order are compared with the
-line's words (the words they have in common, as a bag, minus their longest
-common subsequence). The added words raise that count by 42 over the run's
-own words without them, on 8 pages; 30 of the 42 are on 2 pages (a rubber
-stamp and motion blur, both on dense forms).
-
-What each gate dropped, scored the strict way (right: the word would have
-been a right addition):
-
-| gate | dropped | right | wrong | with a digit: dropped, right |
-|---|---|---|---|---|
-| turned | 9 | 4 | 5 | 1, 0 |
-| duplicate | 19 | 19 | 0 | 3, 3 |
-| noise | 4 | 0 | 4 | 0, 0 |
-| mask | 4 | 3 | 1 | 3, 3 |
-| script | 0 | 0 | 0 | 0, 0 |
-| fragment | 3 | 3 | 0 | 0, 0 |
-| ink | 120 | 100 | 20 | 13, 12 |
-| ghost | 36 | 6 | 30 | 8, 4 |
-| witness | 22 | 11 | 11 | 15, 9 |
-| cap | 0 | 0 | 0 | 0, 0 |
-
-No page or region was over a limit, and no page was skipped except one whose
-orientation was uncertain. The thresholds of the ink, ghost and turned
-gates were set on this same set, so its precision is an optimistic
-estimate. The ink gate's upper fill bound is 0.45 because the heavier
-boxes (bled print) held most wrong additions. The duplicate gate dropped
-19 words on 7 pages that would all have been right on this set, and no
-wrong one; it stays as the guard against a word read twice (the review's
-case: `ACCOUNT` read again 20 pixels below itself). The mask gate drops real codes that contain `XX`
-(a bank code `…2XXX`); the fragment gate stays as a guard against splitting
-a word that Vision read.
-
-Calls: 3.94 extra Vision crops a page (1428 in all) and 0.41 witness bands
-a page (148, sent to Paddle in batches).
+The six other real pages are images 12,000 pixels on their long side; they
+hold 1,721 of the 2,562 added words, every word the cap drops, and every
+cap-exempt word past the cap (a cap proportional to Vision's word count
+binds there, because Vision reads a small share of such a page's words).
+The synthetic set's thresholds of the ink, ghost and turned gates were set
+on that set, so its figures are optimistic. Against the run without the
+stage (a separate run, whose Vision text differs on 1 of the 400 real
+pages), the 400 real pages gain 362 / 1,642 tokens and add 10 / 91 unmatched
+ones; the difference from the table is that one page.
 
 **Known limits.** A single word missing inside a line that Vision read is
 mostly not found, because its ink lies inside the grown boxes of the line's
 other words. Dot-matrix print is rarely recovered (0.8 % of its missed
 words). Regions near rotated blocks are skipped. A misreading that Vision
-and Paddle share (`I2` read as `12`) passes the witness. Added words are
+and Paddle share (`I2` read as `12`) passes the witness. A risky word with
+no text-layer word on its row (a line Vision missed whole) can be admitted
+only by its band or by the Paddle reading of its block, and an Ovis reading
+that lays a table out as `| a | b |` separates a value from its neighbour,
+so it witnesses nothing there. Added words are
 placed by geometry, so the reading order around them can differ from the
 printed one.
 

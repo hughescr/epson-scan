@@ -38,6 +38,35 @@ fn write_config(home: &Path, text: &str) {
 }
 
 #[test]
+fn the_missed_words_stage_is_on_unless_the_file_or_a_flag_turns_it_off() {
+    let dir = Scratch::new("cfg-recover");
+    let home = home(&dir);
+    let recover = |args: &[&str]| {
+        load(&flags(args), Some(&home))
+            .unwrap()
+            .job_settings()
+            .unwrap()
+            .recover_missed
+    };
+    // No file: on.
+    assert!(recover(&[]));
+    assert!(!recover(&["--no-recover-missed"]));
+    write_config(&home, r#"{"recover_missed": false}"#);
+    assert!(!recover(&[]));
+    // A flag overrides the file.
+    assert!(recover(&["--recover-missed"]));
+    write_config(&home, r#"{"recover_missed": true}"#);
+    assert!(!recover(&["--no-recover-missed"]));
+    assert_eq!(
+        flags(&["--no-recover-missed"]).flags.recover_missed,
+        Some(false)
+    );
+    assert!(
+        flag_error(&["--recover-missed", "--no-recover-missed"]).contains("--no-recover-missed")
+    );
+}
+
+#[test]
 fn a_config_file_that_is_not_trusted_is_refused_not_read() {
     use std::os::unix::fs::PermissionsExt;
     let dir = Scratch::new("cfg-trust");
@@ -131,8 +160,9 @@ fn with_no_file_and_no_flags_the_defaults_are_the_scan_defaults_below_home() {
     assert_eq!(c.workers, 8);
     assert_eq!(c.reader_timeout, Duration::from_secs(120));
     assert!(!c.allow_remote_readers && !c.keep_spool && !c.strict);
-    // The second pass for missed words is off.
-    assert!(!c.recover_missed);
+    // The second pass for missed words is on.
+    assert!(c.recover_missed);
+    assert_eq!(c.recover_missed, crate::missed::ON_BY_DEFAULT);
     // Bleed-through of a sheet's other side is removed unless turned off.
     assert_eq!(c.bleed_through, crate::bleed::DEFAULT_SETTING);
     assert_eq!(c.bleed_through, crate::bleed::Setting::Remove);
@@ -721,7 +751,7 @@ fn the_printed_configuration_is_json_in_the_files_own_format_and_loads_back_the_
     assert_eq!(object["bleed_through"], serde_json::json!("remove"));
     assert_eq!(object["tiebreak_omissions"], serde_json::json!(false));
     assert_eq!(object["allow_damaged_vision"], serde_json::json!(false));
-    assert_eq!(object["recover_missed"], serde_json::json!(false));
+    assert_eq!(object["recover_missed"], serde_json::json!(true));
     assert_eq!(object["orientation"], serde_json::json!("auto"));
     assert_eq!(object["paddle_min_pixels"], serde_json::json!(112_896));
     assert_eq!(object["paddle_strip_lines"], serde_json::json!(0));

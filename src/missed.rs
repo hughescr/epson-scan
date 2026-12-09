@@ -1,7 +1,8 @@
-//! Words Vision missed (`--recover-missed`, off by default): a second Vision
-//! pass over the ink that no pass-1 word covers, and the gates a word of that
-//! pass must clear before it joins the page's text layer. Every rule fails
-//! closed: when a step cannot tell, the word is not added.
+//! Words Vision missed (on by default in the command-line entry points,
+//! `--no-recover-missed` turns it off): a second Vision pass over the ink
+//! that no pass-1 word covers, and the gates a word of that pass must clear
+//! before it joins the page's text layer. A word that a gate cannot judge
+//! (no reading, no neighbour, no pixels) is not added.
 //!
 //! The steps, page by page (see DESIGN.md, "Words Vision missed"):
 //!
@@ -29,7 +30,9 @@
 //!      whose rows it shares within one line height across.
 //!    - `noise`: no letter, digit or sign such as `$`, or a fill run
 //!      ([`crate::correct::fill::is_fill`]).
-//!    - `mask`: a mask character (`* # _ • × ●` and kin) or two `x` in a row.
+//!    - `mask`: a mask character (`* # _ • × ●` and kin) or two `x` in a row;
+//!      or (decided with the witness) the witness band's reading holds its
+//!      text next to a mask token: no other witness can admit it then.
 //!    - `script`: a letter of a script other than Latin on a page whose
 //!      pass-1 words have none (mirrored show-through reads as Cyrillic).
 //!    - `fragment`: a piece of an adjacent pass-1 word on its row (its letters
@@ -39,11 +42,26 @@
 //!      length makes.
 //!    - `ghost`: the print is much lighter than the page's pass-1 text
 //!      ([`pixels::contrast`]); a page with many such candidates loses all.
+//!      Applied again in [`finish_with`]: a candidate where bleed-through of
+//!      the other side was removed is dropped.
+//!    - `duplicate` again, in [`finish_with`], against the page's words after
+//!      the correction. These two run before any witness is counted, so a
+//!      candidate they drop takes no copy from a later one.
 //!    - `witness`: a risky token (a digit, at most 2 characters, or any word
-//!      of a page where Vision read nothing) must be confirmed by the local
-//!      `engine:paddle` reader's reading of its line band ([`confirm`]);
-//!      without one, or without a reading, it is dropped ([`finish`]).
-//!    - `cap`: at most [`page_cap`] words a page; the faintest go first.
+//!      of a page where Vision read nothing or that has little text) must be
+//!      confirmed by the local `engine:paddle` reader's reading of its line
+//!      band ([`confirm`]), or be an extra copy ([`Evidence`]): the Paddle
+//!      reading of the block that holds it has more copies of it than the
+//!      page's text layer and the candidates accepted before it together, or
+//!      a healthy page reading of `engine:ovis` (or, for a word in no block,
+//!      a Paddle block reading) has that many and holds it next to one of its
+//!      row neighbours on the page, at a place no other candidate took.
+//!      Without either it is dropped ([`finish_with`]).
+//!    - `cap`: at most [`page_cap`] words without a witness a page (a word
+//!      that passed `witness` is not counted and never dropped); the faintest
+//!      go first.
+//!    - `ceiling`: at most [`page_ceiling`] words with a witness a page; the
+//!      faintest go first.
 //!
 //! The words that remain are **added**: they join the page's lines after the
 //! correction step ([`settle`], [`compose`]), never vote and are never
@@ -54,7 +72,7 @@ pub mod pixels;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -65,10 +83,34 @@ use crate::correct::fill;
 use crate::imageio::GrayImage;
 use crate::orient::Action;
 use crate::pdf;
-use crate::reader::{BatchItem, Reader, media_type};
+use crate::reader::sanitise::sanitise;
+use crate::reader::{BatchItem, ReadError, Reader, media_type};
 use crate::vision::{self, VisionError};
 use detect::{Area, InkMask};
 use pixels::{Cut, Gray};
+
+/// Whether the stage runs when nothing says otherwise: the one place the
+/// default of `scand process`, `scand scan` and the daemon (config key
+/// `recover_missed`) is chosen. `--no-recover-missed` turns it off.
+pub const ON_BY_DEFAULT: bool = true;
+
+/// The two flags of the stage, `--recover-missed` and `--no-recover-missed`:
+/// the setting they ask for (`None` if `flag` is neither), or an error if
+/// `current` (what earlier flags asked for) says the other.
+///
+/// # Errors
+/// The two flags together.
+pub fn flag(flag: &str, current: Option<bool>) -> Result<Option<bool>, String> {
+    let wanted = match flag {
+        "--recover-missed" => true,
+        "--no-recover-missed" => false,
+        _ => return Ok(None),
+    };
+    if current == Some(!wanted) {
+        return Err("--recover-missed and --no-recover-missed cannot be used together".to_owned());
+    }
+    Ok(Some(wanted))
+}
 
 /// The second Vision pass: one result per image, in order.
 pub type Reread = fn(&[Vec<u8>]) -> Vec<Result<vision::Page, VisionError>>;
@@ -130,15 +172,30 @@ pub const GHOST_PAGE_COUNT: usize = 3;
 pub const GHOST_PAGE_SHARE: f64 = 0.30;
 
 /// The `cap` gate on a page with pass-1 words: at most this many added words
-/// per pass-1 word, and never fewer than [`CAP_FLOOR`].
+/// without a witness per pass-1 word, and never fewer than [`CAP_FLOOR`].
 pub const CAP_RATIO: f64 = 0.50;
 /// See [`CAP_RATIO`].
 pub const CAP_FLOOR: usize = 24;
-/// The `cap` gate on a page where Vision read nothing (every word of it has
-/// a witness).
+/// The `cap` gate on a page where Vision read nothing. Every word there is
+/// risky, so one is kept only with a witness and is not counted: this limit
+/// cannot bind there; [`page_ceiling`] bounds the page.
 pub const CAP_EMPTY: usize = 400;
 
-/// The most added words on a page with `pass1` pass-1 words.
+/// The `ceiling` gate: at most this many words with a witness a page, or
+/// [`CEILING_RATIO`] per pass-1 word if that is more.
+pub const CEILING_FLOOR: usize = 400;
+/// See [`CEILING_FLOOR`].
+pub const CEILING_RATIO: usize = 2;
+
+/// The most added words with a witness on a page with `pass1` pass-1 words:
+/// `max(400, 2 × pass1)`.
+#[must_use]
+pub fn page_ceiling(pass1: usize) -> usize {
+    pass1.saturating_mul(CEILING_RATIO).max(CEILING_FLOOR)
+}
+
+/// The most added words without a witness on a page with `pass1` pass-1
+/// words.
 #[must_use]
 pub fn page_cap(pass1: usize) -> usize {
     if pass1 == 0 {
@@ -166,11 +223,12 @@ pub enum Gate {
     Ghost,
     Witness,
     Cap,
+    Ceiling,
 }
 
 impl Gate {
     /// Every gate, in the order they run.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Turned,
         Self::Duplicate,
         Self::Noise,
@@ -181,6 +239,7 @@ impl Gate {
         Self::Ghost,
         Self::Witness,
         Self::Cap,
+        Self::Ceiling,
     ];
 
     /// The gate's name in summaries and the `--expected` file.
@@ -197,6 +256,7 @@ impl Gate {
             Self::Ghost => "ghost",
             Self::Witness => "witness",
             Self::Cap => "cap",
+            Self::Ceiling => "ceiling",
         }
     }
 
@@ -225,6 +285,10 @@ pub enum Skip {
     /// A crop's read did not answer within its limit, twice
     /// ([`VisionError::TimedOut`]): the page gets no added word.
     VisionTimeout,
+    /// A crop's read on another page of the document did not answer within
+    /// its limit: the stage stopped for the whole document, and no page
+    /// gets an added word.
+    Abandoned,
 }
 
 impl Skip {
@@ -237,6 +301,7 @@ impl Skip {
             Self::Stopped => "stopped",
             Self::Vision => "second Vision pass failed",
             Self::VisionTimeout => "Vision timeout",
+            Self::Abandoned => "stopped for the document after a Vision timeout",
         }
     }
 }
@@ -259,7 +324,18 @@ pub struct Report {
     pub added: usize,
     /// Candidates dropped, by the gate that dropped them ([`Gate::ALL`]
     /// order).
-    pub dropped: [usize; 10],
+    pub dropped: [usize; 11],
+    /// Added words by what admitted them ([`Admitted::ALL`] order: the
+    /// Paddle band, an extra copy in Ovis's page reading, an extra copy in a
+    /// Paddle block reading); the others are words without a witness.
+    pub admitted: [usize; 3],
+    /// Added words with a witness, which the `cap` gate does not count (as
+    /// the page is written: after every gate, the later `duplicate` included).
+    pub cap_exempt: usize,
+    /// Of those, the words that the cap would drop if it counted them with
+    /// the other added words (the faintest over [`page_cap`] of all the
+    /// page's added words).
+    pub cap_saved: usize,
     /// Line bands sent to the witness reader.
     pub bands: usize,
     /// Regions and pieces not read, and risky words whose band was not
@@ -292,6 +368,15 @@ impl Report {
                 self.images
             );
         }
+        if self.skipped == Some(Skip::Abandoned) {
+            return write!(
+                f,
+                "missed words: skipped: {} (a {} of this document did not answer within its \
+                 limit, twice; no word added on any page)",
+                Skip::Abandoned.name(),
+                vision::ReadKind::MissedCrop.name(),
+            );
+        }
         if let Some(skip) = self.skipped {
             return write!(f, "missed words: not tried ({})", skip.name());
         }
@@ -308,6 +393,21 @@ impl Report {
             .collect();
         if !dropped.is_empty() {
             write!(f, "; dropped: {}", dropped.join(", "))?;
+        }
+        if self.admitted.iter().any(|&n| n > 0) || self.cap_exempt > 0 {
+            let kinds: Vec<String> = Admitted::ALL
+                .iter()
+                .zip(self.admitted)
+                .filter(|(_, n)| *n > 0)
+                .map(|(a, n)| format!("{} {n}", a.name()))
+                .collect();
+            write!(
+                f,
+                "; witnessed: {}; cap-exempt {} ({} past the cap)",
+                kinds.join(", "),
+                self.cap_exempt,
+                self.cap_saved
+            )?;
         }
         if self.over_budget > 0 {
             write!(f, "; skipped: {} over budget", self.over_budget)?;
@@ -337,7 +437,11 @@ pub struct Candidate {
     pub gate: Option<Gate>,
     /// Whether it needed a witness.
     pub risky: bool,
-    /// The witness reader that confirmed it, if one did.
+    /// What admitted it, if a witness did: the Paddle band's reading
+    /// ([`confirm`]) or an extra copy in a reading ([`Evidence`]).
+    pub admitted: Option<Admitted>,
+    /// The witness that admitted it, by name: the reader that confirmed its
+    /// band, or the reading that held an extra copy.
     pub witness: Option<String>,
     /// Its contrast over the page's pass-1 word contrast (`None` without
     /// pass-1 words to compare with).
@@ -442,6 +546,8 @@ pub struct Outcome {
     pub candidates: Vec<Candidate>,
     /// The page's line height, for [`settle`].
     pub line_height: f64,
+    /// The page's pass-1 word count, for the counts of the cap.
+    pub pass1: usize,
 }
 
 impl Outcome {
@@ -699,7 +805,25 @@ pub fn is_risky(text: &str) -> bool {
 }
 
 /// The witness rule for one band: the members ([`Known::member`]) that the
-/// witness's `reading` of the band confirms. Every rule fails closed:
+/// witness's `reading` of the band confirms ([`confirm_band`]).
+#[must_use]
+pub fn confirm(words: &[Known], reading: &str) -> Vec<usize> {
+    confirm_band(words, reading).confirmed
+}
+
+/// What the witness's reading of a band says of its members.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Verdict {
+    /// The members it confirms.
+    pub confirmed: Vec<usize>,
+    /// The members whose text it holds next to a mask token: they are
+    /// masked values (`•••• 1234`), and no other witness may admit them.
+    pub masked: Vec<usize>,
+}
+
+/// The witness rule for one band: what the witness's `reading` of the band
+/// says of each member ([`Known::member`]). A member is confirmed only when
+/// every rule below holds:
 ///
 /// - The reading's lines are its non-empty lines. With more than one, only
 ///   the line that holds the most of the band's known words is used, and
@@ -707,23 +831,43 @@ pub fn is_risky(text: &str) -> bool {
 ///   otherwise nothing is confirmed.
 /// - A member's text must equal a whole token of that line (NFC, split at
 ///   white space), exactly: `-12` is not `+12`, `$12` not `€12`, `1234` not
-///   `••••1234`. An occurrence next to a mask token ([`is_mask`]) confirms
-///   nothing of that text.
+///   `••••1234`.
+/// - A member whose text stands next to a mask token ([`is_mask`]) in any
+///   line of the reading is not confirmed, and is marked masked
+///   ([`Verdict::masked`]).
 /// - Each occurrence stands for one known word: when the line holds a text
 ///   fewer times than the band has known words of it (members, pass-1
 ///   words and other candidates), no member of that text is confirmed.
 /// - The known words of the confirmed texts must be found in the line in
 ///   their order left to right; if they are not, nothing is confirmed.
 #[must_use]
-pub fn confirm(words: &[Known], reading: &str) -> Vec<usize> {
+pub fn confirm_band(words: &[Known], reading: &str) -> Verdict {
     let reading = nfc(reading);
     let lines: Vec<Vec<&str>> = reading
         .lines()
         .map(|l| l.split_whitespace().collect::<Vec<_>>())
         .filter(|l| !l.is_empty())
         .collect();
+    let beside_mask = |text: &str| {
+        lines
+            .iter()
+            .any(|tokens| (0..tokens.len()).any(|i| tokens[i] == text && mask_adjacent(tokens, i)))
+    };
+    let masked: BTreeSet<&str> = words
+        .iter()
+        .filter(|k| k.member.is_some() && beside_mask(&k.text))
+        .map(|k| k.text.as_str())
+        .collect();
+    let verdict = |confirmed: Vec<usize>| Verdict {
+        confirmed,
+        masked: words
+            .iter()
+            .filter(|k| masked.contains(k.text.as_str()))
+            .filter_map(|k| k.member)
+            .collect(),
+    };
     let tokens: &[&str] = match lines.as_slice() {
-        [] => return Vec::new(),
+        [] => return verdict(Vec::new()),
         [only] => only,
         _ => {
             let hits = |line: &[&str]| {
@@ -741,7 +885,7 @@ pub fn confirm(words: &[Known], reading: &str) -> Vec<usize> {
             let scores: Vec<usize> = lines.iter().map(|l| hits(l)).collect();
             let best = scores.iter().copied().max().unwrap_or(0);
             if best < 2 || scores.iter().filter(|&&s| s == best).count() > 1 {
-                return Vec::new();
+                return verdict(Vec::new());
             }
             let at = scores.iter().position(|&s| s == best).unwrap_or(0);
             &lines[at]
@@ -755,26 +899,31 @@ pub fn confirm(words: &[Known], reading: &str) -> Vec<usize> {
     let confirmed: BTreeSet<&str> = texts
         .into_iter()
         .filter(|text| {
-            let at: Vec<usize> = (0..tokens.len()).filter(|&i| tokens[i] == *text).collect();
-            let masked = at.iter().any(|&i| {
-                (i > 0 && is_mask(tokens[i - 1])) || tokens.get(i + 1).is_some_and(|t| is_mask(t))
-            });
+            let at = tokens.iter().filter(|t| *t == text).count();
             let known = words.iter().filter(|k| k.text == *text).count();
-            !masked && at.len() >= known
+            !masked.contains(text) && at >= known
         })
         .collect();
     let mut from = 0;
     for k in words.iter().filter(|k| confirmed.contains(k.text.as_str())) {
         match tokens[from..].iter().position(|t| *t == k.text) {
             Some(i) => from += i + 1,
-            None => return Vec::new(),
+            None => return verdict(Vec::new()),
         }
     }
-    words
-        .iter()
-        .filter(|k| confirmed.contains(k.text.as_str()))
-        .filter_map(|k| k.member)
-        .collect()
+    verdict(
+        words
+            .iter()
+            .filter(|k| confirmed.contains(k.text.as_str()))
+            .filter_map(|k| k.member)
+            .collect(),
+    )
+}
+
+/// Whether the token at `i` of `tokens` stands next to a mask token
+/// ([`is_mask`]).
+fn mask_adjacent(tokens: &[&str], i: usize) -> bool {
+    (i > 0 && is_mask(tokens[i - 1])) || tokens.get(i + 1).is_some_and(|t| is_mask(t))
 }
 
 /// The median of `values` (`None` if empty).
@@ -1104,6 +1253,7 @@ pub fn plan_page(
                 area: r.area,
                 gate,
                 risky: everyone_risky || is_risky(&r.text),
+                admitted: None,
                 witness: None,
                 contrast,
                 ink,
@@ -1340,14 +1490,18 @@ pub fn witness(
             plan.report.witness_elapsed += share;
             let band = &mut plan.bands[b];
             band.png = None;
-            let yes = match results.get(j) {
-                Some(Ok(text)) if results.len() == chunk.len() => confirm(&band.words, text),
-                _ => Vec::new(),
+            let verdict = match results.get(j) {
+                Some(Ok(text)) if results.len() == chunk.len() => confirm_band(&band.words, text),
+                _ => Verdict::default(),
             };
             for i in band.words.iter().filter_map(|k| k.member) {
                 let c = &mut plan.candidates[i];
-                if yes.contains(&i) {
+                if verdict.confirmed.contains(&i) {
+                    c.admitted = Some(Admitted::Band);
                     c.witness = Some(label.clone());
+                } else if verdict.masked.contains(&i) {
+                    // A masked value: final, no extra copy reopens it.
+                    c.gate = Some(Gate::Mask);
                 } else {
                     c.gate = Some(Gate::Witness);
                 }
@@ -1365,14 +1519,39 @@ fn give_up(plans: &mut [Option<Plan>], jobs: &[(usize, usize)]) {
     }
 }
 
-/// The counts of `report` from `candidates`: dropped by gate, added, and the
-/// added words' text.
-fn recount(report: &mut Report, candidates: &[Candidate]) {
-    report.dropped = [0; 10];
+/// Sort `kept` (positions in `candidates`) strongest first; a word without
+/// a contrast counts as strongest, and ties keep the page's order.
+fn strongest_first(kept: &mut [usize], candidates: &[Candidate]) {
+    kept.sort_by(|&a, &b| {
+        let c = |i: usize| candidates[i].contrast.unwrap_or(f64::INFINITY);
+        c(b).total_cmp(&c(a)).then(a.cmp(&b))
+    });
+}
+
+/// The counts of `report` from `candidates` as they stand: dropped by gate,
+/// added, added by what admitted them, the cap-exempt words and those of
+/// them the cap would drop if it counted them (on a page of `pass1` pass-1
+/// words), and the added words' text.
+fn recount(report: &mut Report, candidates: &[Candidate], pass1: usize) {
+    report.dropped = [0; 11];
+    report.admitted = [0; 3];
     for c in candidates {
         if let Some(g) = c.gate {
             report.dropped[g.index()] += 1;
+        } else if let Some(a) = c.admitted {
+            report.admitted[a.index()] += 1;
         }
+    }
+    let mut kept: Vec<usize> = (0..candidates.len())
+        .filter(|&i| candidates[i].gate.is_none())
+        .collect();
+    let witnessed = |i: &usize| candidates[*i].witness.is_some();
+    report.cap_exempt = kept.iter().filter(|i| witnessed(i)).count();
+    let cap = page_cap(pass1);
+    report.cap_saved = 0;
+    if report.cap_exempt > 0 && kept.len() > cap {
+        strongest_first(&mut kept, candidates);
+        report.cap_saved = kept[cap..].iter().filter(|i| witnessed(i)).count();
     }
     report.added_text = candidates
         .iter()
@@ -1382,12 +1561,398 @@ fn recount(report: &mut Report, candidates: &[Candidate]) {
     report.added = report.added_text.len();
 }
 
-/// The page's result: a risky word that the witness did not confirm is
-/// dropped (whether its band was read or not), then the `cap` gate (the
-/// faintest added words over [`page_cap`] go), the counts; the bands'
-/// images are dropped.
+/// What admitted a risky candidate past the `witness` gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admitted {
+    /// The `engine:paddle` reading of its line band ([`confirm`]).
+    Band,
+    /// An extra copy of its text in a healthy whole-page reading of
+    /// `engine:ovis` ([`Evidence`]).
+    OvisCopy,
+    /// An extra copy of its text in a healthy block reading of
+    /// `engine:paddle` ([`Evidence`]).
+    PaddleCopy,
+}
+
+impl Admitted {
+    /// Every kind, in the order of [`Report::admitted`].
+    pub const ALL: [Self; 3] = [Self::Band, Self::OvisCopy, Self::PaddleCopy];
+
+    /// The kind's name in summaries.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Band => "paddle band",
+            Self::OvisCopy => "ovis extra copy",
+            Self::PaddleCopy => "paddle extra copy",
+        }
+    }
+
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|&a| a == self).unwrap_or(0)
+    }
+}
+
+/// The copies of each token in a text (NFC, split at white space: the
+/// normalisation of [`confirm`]).
+type Copies = HashMap<String, usize>;
+
+fn copies_in<'a>(texts: impl IntoIterator<Item = &'a str>) -> Copies {
+    let mut copies = Copies::new();
+    for text in texts {
+        for token in nfc(text).split_whitespace() {
+            *copies.entry(token.to_owned()).or_default() += 1;
+        }
+    }
+    copies
+}
+
+/// A healthy reading, for the extra-copy witness: the copies of each token
+/// that does not stand next to a mask token ([`is_mask`]; `1234` of
+/// `•••• 1234` is no copy), and, for each such token and each token beside
+/// it on its line, where it stands.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Reading {
+    copies: Copies,
+    /// `(token, its neighbour, whether the neighbour is on its left)` to the
+    /// token's places `(line, position)`, in reading order.
+    beside: HashMap<(String, String, bool), Vec<(usize, usize)>>,
+}
+
+impl Reading {
+    /// The reading of a reader's call, if it is a healthy one: it gave text,
+    /// the text is sanitised ([`sanitise`], as the correction does) and has
+    /// a token clear of masks. A call that failed, was cut off at the
+    /// engine's token limit or by its repetition guard
+    /// ([`ReadError::Truncated`]), or gave nothing usable has none. Whether
+    /// the correction kept the reading (the 30 % rule, [`crate::correct`])
+    /// does not matter: neither the count nor a token's neighbours depend on
+    /// the order of the reading's lines.
+    fn of(result: &Result<String, ReadError>) -> Option<Self> {
+        let clean = nfc(&sanitise(result.as_ref().ok()?).ok()?);
+        let mut reading = Self::default();
+        for (l, line) in clean.lines().enumerate() {
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            for (i, token) in tokens.iter().enumerate() {
+                if mask_adjacent(&tokens, i) {
+                    continue;
+                }
+                *reading.copies.entry((*token).to_owned()).or_default() += 1;
+                let sides = [
+                    (i.checked_sub(1).map(|j| tokens[j]), true),
+                    (tokens.get(i + 1).copied(), false),
+                ];
+                for (neighbour, left) in sides {
+                    if let Some(n) = neighbour {
+                        reading
+                            .beside
+                            .entry(((*token).to_owned(), n.to_owned(), left))
+                            .or_default()
+                            .push((l, i));
+                    }
+                }
+            }
+        }
+        (!reading.copies.is_empty()).then_some(reading)
+    }
+
+    fn more_than(&self, text: &str, held: usize) -> bool {
+        self.copies.get(text).is_some_and(|&n| n > held)
+    }
+
+    /// The first place, not in `taken`, where the reading has `text` beside
+    /// one of `sides` (the left neighbour, then the right one).
+    fn place(
+        &self,
+        source: usize,
+        text: &str,
+        sides: &Sides<'_>,
+        taken: &HashSet<Place>,
+    ) -> Option<Place> {
+        let [left, right] = sides;
+        [(left, true), (right, false)]
+            .into_iter()
+            .filter_map(|(n, is_left)| Some(((*n)?, is_left)))
+            .find_map(|(n, is_left)| {
+                self.beside
+                    .get(&(text.to_owned(), n.to_owned(), is_left))?
+                    .iter()
+                    .map(|&(l, i)| (source, l, i))
+                    .find(|p| !taken.contains(p))
+            })
+    }
+}
+
+/// One of Paddle's layout blocks on a page, for [`Evidence::new`]: the page
+/// area of the block's crop (`None` if not known), and the result of
+/// Paddle's call on it (`None` if it was not read). The crop decides which
+/// block holds a candidate whatever became of the call.
+pub type BlockCall<'a> = (Option<Area>, Option<&'a Result<String, ReadError>>);
+
+/// A token's place in one of the page's readings: `(source, line,
+/// position)`, the source counted over the Ovis readings, then the Paddle
+/// blocks.
+type Place = (usize, usize, usize);
+
+/// A candidate's row neighbours in the text layer: the nearest word to its
+/// left and to its right (`None` at a row end).
+type Sides<'a> = [Option<&'a str>; 2];
+
+/// What a page's other readings and its text layer hold, for the last gates
+/// ([`finish_with`]):
+///
+/// - the text layer's words after the correction (without added words), for
+///   the `duplicate` gate again and for a candidate's row neighbours;
+/// - the boxes of the words removed as bleed-through, where nothing may be
+///   added (`ghost`);
+/// - the extra-copy witness. A risky candidate passes the `witness` gate when
+///   a reading holds strictly more copies of its text (a whole token, not
+///   next to a mask token) than the text layer holds plus the candidates
+///   accepted before it (one spare copy witnesses one candidate), and:
+///   - for the `engine:paddle` reading of a block whose crop holds the
+///     candidate's centre: nothing more. When such a block exists but its
+///     call was not healthy, Paddle witnesses nothing;
+///   - for a page reading of `engine:ovis`, and, only for a candidate that
+///     no block's crop holds, a Paddle block reading: the reading must also
+///     hold the text right next to one of the candidate's row neighbours
+///     (the nearest text-layer word on its row to the left or the right), on
+///     one line, at a place no candidate before it took (each accepted
+///     candidate takes its place in every such reading). A candidate with no
+///     row neighbour gets no such witness.
+///
+/// With no evidence ([`Evidence::default`]) nothing is witnessed and nothing
+/// is excluded.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Evidence {
+    /// The copies in the page's text layer, as the stage found it (without
+    /// added words).
+    layer: Copies,
+    /// The text layer's words (NFC) and boxes, by top edge, and the tallest
+    /// box's height.
+    words: Vec<(String, Area)>,
+    tallest: f64,
+    /// Where bleed-through was removed: each removed word's box grown by
+    /// [`REMOVED_HALO`].
+    zones: Vec<Area>,
+    /// The healthy page readings of Ovis.
+    ovis: Vec<Reading>,
+    /// Every block call of Paddle: its block's crop where known, and its
+    /// reading if the call was healthy.
+    paddle: Vec<(Option<Area>, Option<Reading>)>,
+}
+
+impl Evidence {
+    /// The evidence of a page: its text layer's `lines` (after the
+    /// correction), the results of the calls of Ovis's page readings, and
+    /// Paddle's layout blocks ([`BlockCall`]).
+    #[must_use]
+    pub fn new(
+        lines: &[pdf::Line],
+        ovis: &[&Result<String, ReadError>],
+        paddle: &[BlockCall<'_>],
+    ) -> Self {
+        let base = || {
+            lines
+                .iter()
+                .flat_map(|l| &l.words)
+                .filter(|w| w.added.is_none())
+        };
+        let mut words: Vec<(String, Area)> = base()
+            .map(|w| (nfc(&w.text), Area::of(w.x, w.y, w.width, w.height)))
+            .filter(|(_, a)| a.is_valid())
+            .collect();
+        words.sort_by(|a, b| a.1.y0.total_cmp(&b.1.y0));
+        let tallest = words.iter().map(|(_, a)| a.height()).fold(0.0, f64::max);
+        Self {
+            layer: copies_in(base().map(|w| w.text.as_str())),
+            words,
+            tallest,
+            zones: Vec::new(),
+            ovis: ovis.iter().filter_map(|r| Reading::of(r)).collect(),
+            paddle: paddle
+                .iter()
+                .map(|(area, r)| (*area, r.and_then(Reading::of)))
+                .collect(),
+        }
+    }
+
+    /// The same evidence with the boxes of the words removed as
+    /// bleed-through of the other side ([`crate::bleed`]): an added word
+    /// whose centre lies in such a box (grown by [`REMOVED_HALO`] × its
+    /// height), or half of whose box does, is dropped (`ghost`).
+    #[must_use]
+    pub fn removed(mut self, removed: &[vision::Rect]) -> Self {
+        self.zones = removed
+            .iter()
+            .map(|r| {
+                let d = REMOVED_HALO * r.height.abs();
+                Area::of(r.x - d, r.y - d, r.width + 2.0 * d, r.height + 2.0 * d)
+            })
+            .filter(Area::is_valid)
+            .collect();
+        self
+    }
+
+    /// Whether `a` lies where bleed-through was removed.
+    fn in_removed(&self, a: &Area) -> bool {
+        let (cx, cy) = a.centre();
+        self.zones.iter().any(|z| {
+            let centre = cx >= z.x0 && cx < z.x1 && cy >= z.y0 && cy < z.y1;
+            centre || (a.area() > 0.0 && 2.0 * a.intersection(z) >= a.area())
+        })
+    }
+
+    /// The text-layer words that may share rows with `a`: every word whose
+    /// box overlaps `a`'s rows is among them (the words are by top edge, and
+    /// none is taller than [`Evidence::tallest`]).
+    fn near_rows(&self, a: &Area) -> &[(String, Area)] {
+        let from = self
+            .words
+            .partition_point(|(_, w)| w.y0 <= a.y0 - self.tallest);
+        let to = self.words.partition_point(|(_, w)| w.y0 < a.y1);
+        self.words.get(from..to).unwrap_or_default()
+    }
+
+    /// Whether a candidate `text` at `a` repeats a text-layer word
+    /// (`is_duplicate`, which only a word sharing rows with it can meet).
+    fn repeats(&self, text: &str, a: &Area, h: f64) -> bool {
+        is_duplicate(text, a, self.near_rows(a), h)
+    }
+
+    /// The row neighbours of a candidate at `a`: of the text-layer words
+    /// that share at least half the lower box's rows with it, the nearest
+    /// across whose centre is to its left, and to its right.
+    fn sides(&self, a: &Area) -> Sides<'_> {
+        let (cx, _) = a.centre();
+        let mut best: [Option<(f64, &str)>; 2] = [None, None];
+        for (text, w) in self.near_rows(a) {
+            if row_overlap(a, w) < 0.5 {
+                continue;
+            }
+            let wx = w.centre().0;
+            let side = if wx < cx {
+                0
+            } else if wx > cx {
+                1
+            } else {
+                continue;
+            };
+            let gap = gap_across(a, w);
+            if best[side].is_none_or(|(g, _)| gap < g) {
+                best[side] = Some((gap, text.as_str()));
+            }
+        }
+        best.map(|b| b.map(|(_, t)| t))
+    }
+
+    /// The Paddle blocks whose crop holds `at`.
+    fn holding(&self, at: (f64, f64)) -> Vec<usize> {
+        (0..self.paddle.len())
+            .filter(|&j| self.paddle[j].0.is_some_and(|a| a.holds(at)))
+            .collect()
+    }
+
+    /// The page-wide readings a candidate at `at` may use with a neighbour:
+    /// every Ovis reading, and the Paddle block readings when no block holds
+    /// it; each with its source number ([`Place`]).
+    fn wide<'a>(&'a self, held: &[usize]) -> impl Iterator<Item = (usize, &'a Reading)> + 'a {
+        let blocks = held.is_empty();
+        let n = self.ovis.len();
+        let ovis = self.ovis.iter().enumerate();
+        let paddle = self
+            .paddle
+            .iter()
+            .enumerate()
+            .filter(move |_| blocks)
+            .filter_map(move |(j, (_, r))| Some((n + j, r.as_ref()?)));
+        ovis.chain(paddle)
+    }
+
+    /// What, if anything, witnesses a risky candidate `text` at `a` with
+    /// row neighbours `sides`, when `claimed` copies of the text are
+    /// accepted already and the places `taken` are taken; with the place it
+    /// takes for that.
+    fn extra_copy(
+        &self,
+        text: &str,
+        a: &Area,
+        sides: &Sides<'_>,
+        claimed: usize,
+        taken: &HashSet<Place>,
+    ) -> Option<Admitted> {
+        let held = self.layer.get(text).copied().unwrap_or(0) + claimed;
+        let blocks = self.holding(a.centre());
+        let local = blocks.iter().any(|&j| {
+            self.paddle[j]
+                .1
+                .as_ref()
+                .is_some_and(|r| r.more_than(text, held))
+        });
+        let wide = |paddle: bool| {
+            self.wide(&blocks).any(|(source, r)| {
+                (source >= self.ovis.len()) == paddle
+                    && r.more_than(text, held)
+                    && r.place(source, text, sides, taken).is_some()
+            })
+        };
+        if wide(false) {
+            Some(Admitted::OvisCopy)
+        } else if local || wide(true) {
+            Some(Admitted::PaddleCopy)
+        } else {
+            None
+        }
+    }
+
+    /// The places an accepted candidate `text` at `a` with row neighbours
+    /// `sides` takes: its first free place in each Ovis reading, and in the
+    /// first Paddle block reading that has one when no block holds it.
+    fn take(&self, text: &str, a: &Area, sides: &Sides<'_>, taken: &mut HashSet<Place>) {
+        let blocks = self.holding(a.centre());
+        let mut paddle_taken = false;
+        let found: Vec<Place> = self
+            .wide(&blocks)
+            .filter_map(|(source, r)| {
+                let paddle = source >= self.ovis.len();
+                if paddle && paddle_taken {
+                    return None;
+                }
+                let place = r.place(source, text, sides, taken)?;
+                paddle_taken |= paddle;
+                Some(place)
+            })
+            .collect();
+        taken.extend(found);
+    }
+}
+
+/// [`finish_with`] without readings to witness: a risky word that the band's
+/// reading did not confirm is dropped.
 #[must_use]
 pub fn finish(plan: Plan) -> Outcome {
+    finish_with(plan, &Evidence::default())
+}
+
+/// The page's result, in this order:
+///
+/// 1. **Eligibility**: a candidate still in (or held only by `witness`) that
+///    lies where bleed-through was removed is dropped (`ghost`), and one that
+///    repeats a word of the corrected text layer, or has no valid box
+///    (`duplicate`). These go first, so a candidate they drop takes no copy
+///    and no place from a later one; the candidates keep their positions.
+/// 2. **Witness**: a risky word that the band's reading did not confirm
+///    (whether the band was read or not) is dropped unless `evidence` holds
+///    an extra copy of it ([`Evidence`]). The words are taken in order: each
+///    is tried against the copies and places that the words accepted before
+///    it took.
+/// 3. **Cap**: the faintest added words without a witness over
+///    [`page_cap`] go.
+/// 4. **Ceiling**: the faintest added words with a witness over
+///    [`page_ceiling`] go.
+///
+/// Then the counts ([`recount`]).
+#[must_use]
+pub fn finish_with(plan: Plan, evidence: &Evidence) -> Outcome {
     let Plan {
         mut report,
         mut candidates,
@@ -1395,80 +1960,78 @@ pub fn finish(plan: Plan) -> Outcome {
         line_height,
         ..
     } = plan;
+    let open = |c: &Candidate| c.gate.is_none() || c.gate == Some(Gate::Witness);
+    for c in candidates.iter_mut().filter(|c| open(c)) {
+        if evidence.in_removed(&c.area) {
+            c.gate = Some(Gate::Ghost);
+        } else if !c.area.is_valid() || evidence.repeats(&c.text, &c.area, line_height) {
+            c.gate = Some(Gate::Duplicate);
+        }
+    }
+    let mut claimed: HashMap<String, usize> = HashMap::new();
+    let mut taken: HashSet<Place> = HashSet::new();
     for c in &mut candidates {
-        if c.gate.is_none() && c.risky && c.witness.is_none() {
-            c.gate = Some(Gate::Witness);
+        if !open(c) {
+            continue;
+        }
+        let sides = evidence.sides(&c.area);
+        if c.risky && c.witness.is_none() {
+            let held = claimed.get(&c.text).copied().unwrap_or(0);
+            match evidence.extra_copy(&c.text, &c.area, &sides, held, &taken) {
+                Some(kind) => {
+                    c.gate = None;
+                    c.admitted = Some(kind);
+                    c.witness = Some(
+                        match kind {
+                            Admitted::PaddleCopy => "engine:paddle (extra copy)",
+                            _ => "engine:ovis (extra copy)",
+                        }
+                        .to_owned(),
+                    );
+                }
+                None => c.gate = Some(Gate::Witness),
+            }
+        }
+        if c.gate.is_none() {
+            *claimed.entry(c.text.clone()).or_default() += 1;
+            evidence.take(&c.text, &c.area, &sides, &mut taken);
         }
     }
-    let cap = page_cap(pass1);
-    let mut kept: Vec<usize> = (0..candidates.len())
+    let (mut exempt, mut counted): (Vec<usize>, Vec<usize>) = (0..candidates.len())
         .filter(|&i| candidates[i].gate.is_none())
-        .collect();
-    if kept.len() > cap {
-        // Strongest first; a word without a contrast counts as strongest.
-        kept.sort_by(|&a, &b| {
-            let c = |i: usize| candidates[i].contrast.unwrap_or(f64::INFINITY);
-            c(b).total_cmp(&c(a)).then(a.cmp(&b))
-        });
-        for &i in &kept[cap..] {
-            candidates[i].gate = Some(Gate::Cap);
+        .partition(|&i| candidates[i].witness.is_some());
+    for (kept, most, gate) in [
+        (&mut counted, page_cap(pass1), Gate::Cap),
+        (&mut exempt, page_ceiling(pass1), Gate::Ceiling),
+    ] {
+        if kept.len() > most {
+            strongest_first(kept, &candidates);
+            for &i in &kept[most..] {
+                candidates[i].gate = Some(gate);
+            }
         }
     }
-    recount(&mut report, &candidates);
+    recount(&mut report, &candidates, pass1);
     Outcome {
         report,
         candidates,
         line_height,
+        pass1,
     }
 }
 
-/// How far a removed word's box ([`exclude`]) is grown on every side, as a
-/// fraction of its height: the neighbour mask's halo of a painted word
-/// ([`crate::pipeline::crop::mask::NEIGHBOUR_HALO`]).
+/// How far a removed word's box ([`Evidence::removed`]) is grown on every
+/// side, as a fraction of its height: the neighbour mask's halo of a painted
+/// word ([`crate::pipeline::crop::mask::NEIGHBOUR_HALO`]). The page those
+/// words were painted out of is the one the stage read, so this only holds
+/// what the paint did not.
 pub const REMOVED_HALO: f64 = 0.2;
-
-/// The `ghost` gate for the places where bleed-through of the other side
-/// was removed ([`crate::bleed`], `removed`: the removed words' boxes): an
-/// added word whose centre lies in such a box (grown by [`REMOVED_HALO`] x
-/// its height), or half of whose box does, is dropped, and the counts
-/// follow. The page those words were painted out of is the one the stage
-/// read, so this only holds what the paint did not.
-pub fn exclude(outcome: &mut Outcome, removed: &[crate::vision::Rect]) {
-    if removed.is_empty() {
-        return;
-    }
-    let zones: Vec<Area> = removed
-        .iter()
-        .map(|r| {
-            let d = REMOVED_HALO * r.height.abs();
-            Area::of(r.x - d, r.y - d, r.width + 2.0 * d, r.height + 2.0 * d)
-        })
-        .filter(Area::is_valid)
-        .collect();
-    let mut changed = false;
-    for c in outcome.candidates.iter_mut().filter(|c| c.gate.is_none()) {
-        let a = c.area;
-        let (cx, cy) = (f64::midpoint(a.x0, a.x1), f64::midpoint(a.y0, a.y1));
-        let inside = zones.iter().any(|z| {
-            let centre = cx >= z.x0 && cx < z.x1 && cy >= z.y0 && cy < z.y1;
-            let overlap = (a.x1.min(z.x1) - a.x0.max(z.x0)).max(0.0)
-                * (a.y1.min(z.y1) - a.y0.max(z.y0)).max(0.0);
-            centre || (a.area() > 0.0 && 2.0 * overlap >= a.area())
-        });
-        if inside {
-            c.gate = Some(Gate::Ghost);
-            changed = true;
-        }
-    }
-    if changed {
-        recount(&mut outcome.report, &outcome.candidates);
-    }
-}
 
 /// The `duplicate` gate again, against the page's words as they will be
 /// written (`lines`, after the correction, without added words): an added
 /// word that repeats one of them (`is_duplicate`) is dropped, and the
-/// counts follow.
+/// counts follow. [`finish_with`] applies it before any witness is counted;
+/// this is for a text layer that changed later (the tiebreaker's edits).
 pub fn settle(outcome: &mut Outcome, lines: &[pdf::Line]) {
     let words: Vec<(String, Area)> = lines
         .iter()
@@ -1486,7 +2049,7 @@ pub fn settle(outcome: &mut Outcome, lines: &[pdf::Line]) {
         }
     }
     if changed {
-        recount(&mut outcome.report, &outcome.candidates);
+        recount(&mut outcome.report, &outcome.candidates, outcome.pass1);
     }
 }
 

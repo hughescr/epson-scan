@@ -32,6 +32,7 @@ const USAGE: &str = "usage: panel pilot   [--selected DIR] [--root DIR] [--count
        panel score   --reading DIR [--geometry] [--selected DIR] [--root DIR]
        panel orderfree --reader NAME=DIR [--reader NAME=DIR ...] [--union NAME,NAME ...] [--root DIR] [--out FILE]
        panel diag|diag-design|diag-orderfree --run DIR [--dpi N] [--root DIR] [--out FILE]
+       panel diag-missed --run DIR [--extra NAME ...] [--txt NAME ...] [--cands NAME] [--dpi N] [--root DIR] [--out FILE] [--per-page FILE]
 LIST: comma-separated reader names (vision,paddle,ovis,haiku,sonnet,opus,luna,terra,sol), or local, hosted, all
 --upright: the upright copies of the pages `orient` found turned, in their own store (ROOT/upright)";
 
@@ -74,6 +75,10 @@ struct Args {
     dpi: Option<String>,
     named: Vec<(String, PathBuf)>,
     unions: Vec<Vec<String>>,
+    extra: Vec<String>,
+    txt: Vec<String>,
+    cands: Option<String>,
+    per_page: Option<PathBuf>,
 }
 
 fn parse() -> Result<Args, String> {
@@ -105,6 +110,10 @@ fn parse() -> Result<Args, String> {
         dpi: None,
         named: Vec::new(),
         unions: Vec::new(),
+        extra: Vec::new(),
+        txt: Vec::new(),
+        cands: None,
+        per_page: None,
     };
     while let Some(flag) = it.next() {
         let mut val = || it.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -168,6 +177,22 @@ fn parse() -> Result<Args, String> {
                 a.named.push((name.to_owned(), PathBuf::from(dir)));
             }
             "--union" => a.unions.push(val()?.split(',').map(str::to_owned).collect()),
+            "--extra" => {
+                let name = val()?;
+                if name.is_empty() || name.contains(['/', '|', '+', ',', '.']) {
+                    return Err("an --extra name is a folder name under RUN/missed (none of / | + , .)".into());
+                }
+                a.extra.push(name);
+            }
+            "--txt" => {
+                let name = val()?;
+                if name.is_empty() || name.contains(['/', '|', '+', ',', '.']) {
+                    return Err("a --txt name is a folder name under RUN/missed (none of / | + , .)".into());
+                }
+                a.txt.push(name);
+            }
+            "--cands" => a.cands = Some(val()?),
+            "--per-page" => a.per_page = Some(PathBuf::from(val()?)),
             _ => return Err(format!("unknown option {flag}\n{USAGE}")),
         }
     }
@@ -584,6 +609,22 @@ fn run() -> Result<(), String> {
                 _ => panel::diag::run,
             };
             let table = replay(&a.root, &run, a.dpi.as_deref())?;
+            match &a.out {
+                Some(path) => write_private(path, &table)?,
+                None => print!("{table}"),
+            }
+            Ok(())
+        }
+        "diag-missed" => {
+            let run = a
+                .run
+                .clone()
+                .ok_or("diag-missed needs --run DIR (a folder with dpi.tsv, jpg/, diag/dump and the recorded runs)")?;
+            let recorded = panel::diag::Recorded { extra: a.extra.clone(), txt: a.txt.clone(), cands: a.cands.clone() };
+            let (table, per_page) = panel::diag::run_missed(&a.root, &run, a.dpi.as_deref(), &recorded)?;
+            if let Some(path) = &a.per_page {
+                write_private(path, &per_page)?;
+            }
             match &a.out {
                 Some(path) => write_private(path, &table)?,
                 None => print!("{table}"),

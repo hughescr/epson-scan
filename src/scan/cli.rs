@@ -10,7 +10,7 @@
 //!            [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]
 //!            [--tiebreak-omissions]
 //!            [--orientation auto|off|0|90|180|270] [--allow-damaged-vision]
-//!            [--recover-missed] [--bleed-through remove|keep]
+//!            [--recover-missed|--no-recover-missed] [--bleed-through remove|keep]
 //!            [--vision-timeout SECS]
 //!            [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]
 //!            [--paddle-min-pixels N] [--paddle-strip-lines N]
@@ -117,7 +117,7 @@ const USAGE: &str = "usage: scand scan <host> [--port 1865] [--dpi 300] [--out-d
 [--reader SPEC]... [--workers N] [--reader-timeout SECS] [--allow-remote-readers]\n  \
 [--show-text] [--strict] [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]\n  \
 [--tiebreak-omissions] [--orientation auto|off|0|90|180|270] [--allow-damaged-vision]\n  \
-[--recover-missed] [--bleed-through remove|keep] [--vision-timeout SECS]\n  \
+[--recover-missed|--no-recover-missed] [--bleed-through remove|keep] [--vision-timeout SECS]\n  \
 [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]\n  \
 [--paddle-min-pixels N] [--paddle-strip-lines N] [--ovis-glyph-px N] [--ovis-compact]\n  \
 [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS]";
@@ -155,7 +155,8 @@ pub struct Args {
     pub tiebreak_omissions: bool,
     /// What to do about each page's orientation (`--orientation`).
     pub orientation: orient::Setting,
-    /// Add the words Vision missed (`--recover-missed`).
+    /// Add the words Vision missed: on unless `--no-recover-missed`
+    /// ([`crate::missed::ON_BY_DEFAULT`]).
     pub recover_missed: bool,
     /// Remove the bleed-through of a sheet's other side (`--bleed-through`).
     pub bleed_through: bleed::Setting,
@@ -207,7 +208,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
     let mut strict = false;
     let mut tiebreak_omissions = false;
     let mut allow_damaged_vision = false;
-    let mut recover_missed = false;
+    let mut recover_missed: Option<bool> = None;
     let mut bleed_through = None;
     let mut vision_timeout = None;
 
@@ -323,7 +324,9 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
             "--strict" => strict = true,
             "--tiebreak-omissions" => tiebreak_omissions = true,
             "--allow-damaged-vision" => allow_damaged_vision = true,
-            "--recover-missed" => recover_missed = true,
+            "--recover-missed" | "--no-recover-missed" => {
+                recover_missed = crate::missed::flag(text, recover_missed)?;
+            }
             "--bleed-through" => {
                 let setting = bleed::Setting::parse(&value(text)?)
                     .map_err(|e| format!("--bleed-through: {e}"))?;
@@ -390,7 +393,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
         tiebreak_context: tiebreak_context.unwrap_or_default(),
         tiebreak_omissions,
         orientation: orientation.unwrap_or_default(),
-        recover_missed,
+        recover_missed: recover_missed.unwrap_or(crate::missed::ON_BY_DEFAULT),
         bleed_through: bleed_through.unwrap_or_default(),
         vision_timeout: vision_timeout.unwrap_or(crate::vision::watch::DEFAULT_TIMEOUT_SECONDS),
         name_model,

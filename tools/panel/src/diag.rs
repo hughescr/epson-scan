@@ -41,6 +41,7 @@ use serde_json::Value;
 
 mod design;
 mod free;
+mod missed;
 
 use crate::consensus::Kind;
 use crate::reading::{Reading, Tok, nfc, split_fill};
@@ -743,6 +744,10 @@ fn holds(v: &[Option<Verdict>], i: usize) -> bool {
 
 // ---- one page ----------------------------------------------------------------------------------
 
+/// A recorded run's words on one page: per line, each word and whether the
+/// stage added it.
+pub type RecordedLines = Vec<Vec<(String, bool)>>;
+
 /// What a page needs.
 pub struct PageJob {
     pub id: String,
@@ -757,6 +762,28 @@ pub struct PageJob {
     pub rec_b: Option<Vec<Vec<(String, bool)>>>,
     /// The recorded replay-run's final words (to check the replay against).
     pub rec_check: Option<Vec<String>>,
+    /// The page's effective dpi (its group in `dpi.tsv`).
+    pub dpi: u64,
+    /// Further recorded runs asked for by name (`missed/NAME/json/DPI.json`
+    /// under the run folder): their lines, as `rec_b`.
+    pub extra: Vec<(String, Option<RecordedLines>)>,
+    /// The missed-words stage's candidates on this page, from the recorded run
+    /// asked for as the candidate run (its gate, text and box measures).
+    pub cands: Option<Vec<Cand>>,
+}
+
+/// One candidate of the missed-words stage, from a run's `--expected` JSON
+/// (`pages[].missed.words[]`; the text is there only for a run made with
+/// `--show-text`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cand {
+    pub text: String,
+    /// The gate that dropped it (`None`: added).
+    pub gate: Option<String>,
+    pub risky: bool,
+    /// A witness reader confirmed it.
+    pub witnessed: bool,
+    pub contrast: Option<f64>,
 }
 
 fn score_words(al: &mut Aligner, refs: &[RefTok], words: &[String], lines: &[Range<usize>]) -> Score {
@@ -1252,7 +1279,7 @@ fn load_dumps(dir: &Path) -> HashMap<usize, Dump> {
 /// `diag/json/<dpi>.json`, `cfgA/json`, `cfgB/json`) and the reference under
 /// `root/reference`; the counts as a table.
 pub fn run(root: &Path, run_dir: &Path, only_dpi: Option<&str>) -> Result<String, String> {
-    run_with(root, run_dir, only_dpi, analyse).map(|t| t.table())
+    run_with(root, run_dir, only_dpi, &Recorded::default(), analyse).map(|t| t.table())
 }
 
 /// The ordered score and the order-free recall of every reading the run
@@ -1261,7 +1288,27 @@ pub fn run_orderfree(root: &Path, run_dir: &Path, only_dpi: Option<&str>) -> Res
     if !vision::health::check().usable() {
         return Err("order-free replay needs a healthy Vision model; no pages scored".into());
     }
-    run_with(root, run_dir, only_dpi, free::analyse).map(|t| free::render_run(&t))
+    run_with(root, run_dir, only_dpi, &Recorded::default(), free::analyse).map(|t| free::render_run(&t))
+}
+
+/// Where the pages' missing words are, and what the missed-words stage's gates
+/// and cap hold, as counts ([`missed`]): the tables, and the per-page counts
+/// (no page text or id) as a TSV.
+pub fn run_missed(root: &Path, run_dir: &Path, only_dpi: Option<&str>, recorded: &Recorded) -> Result<(String, String), String> {
+    // scand's own start-up check, as `collect` makes it: a model that a new executable
+    // finds damaged is repaired (its model cache removed, this command restarted).
+    if let Err(damaged) = vision::health::startup(&mut std::io::stderr()) {
+        return Err(format!("the missed-words replay needs a healthy Vision model; no pages scored: {damaged}"));
+    }
+    let total = run_with(root, run_dir, only_dpi, recorded, missed::analyse)?;
+    let summary = match crate::reference::load_summary(&root.join("reference")) {
+        Ok(s) => s,
+        // A reference without a summary (the synthetic pages'): the run's pages,
+        // classed by the page family and degradation in their ids.
+        Err(_) => summary_of_ids(&std::fs::read_to_string(run_dir.join("dpi.tsv")).map_err(|e| format!("dpi.tsv: {e}"))?),
+    };
+    let names: Vec<String> = recorded.extra.iter().chain(&recorded.txt).cloned().collect();
+    Ok(missed::render_run(&total, &summary, &names))
 }
 
 /// Replay the experimental row-local rules, without changing scand's decisions.
@@ -1269,13 +1316,73 @@ pub fn run_design(root: &Path, run_dir: &Path, only_dpi: Option<&str>) -> Result
     if !vision::health::check().usable() {
         return Err("design replay needs a healthy Vision model; no pages scored".into());
     }
-    run_with(root, run_dir, only_dpi, design::analyse).map(|t| t.table())
+    run_with(root, run_dir, only_dpi, &Recorded::default(), design::analyse).map(|t| t.table())
+}
+
+/// More recorded runs for [`run_with`]: names of runs under `RUN/missed/`, and
+/// the one whose candidates (with text) the analysis reads.
+#[derive(Debug, Default, Clone)]
+pub struct Recorded {
+    pub extra: Vec<String>,
+    /// Runs read by page id from `RUN/missed/NAME/txt/<page_id>.txt` (one
+    /// line of words per line), whatever page groups they were made in.
+    pub txt: Vec<String>,
+    pub cands: Option<String>,
+}
+
+/// Summary rows for page ids of the form `family__degradation-severity` (the
+/// first column of a `dpi.tsv`): the family as `kind`, the degradation without
+/// its severity as `variant`.
+fn summary_of_ids(dpi_tsv: &str) -> Vec<HashMap<String, String>> {
+    dpi_tsv
+        .lines()
+        .filter_map(|l| l.split('\t').next().filter(|id| !id.is_empty()))
+        .map(|id| {
+            let (family, rest) = id.split_once("__").unwrap_or((id, ""));
+            let variant = rest.split('-').next().unwrap_or("");
+            [("page_id", id), ("kind", family), ("variant", variant)]
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect()
+        })
+        .collect()
+}
+
+/// The lines of `RUN/missed/NAME/txt/<id>.txt` as a recorded run's words
+/// (none added); `None` if the page has no such file.
+fn txt_lines(run_dir: &Path, name: &str, id: &str) -> Option<RecordedLines> {
+    let text = std::fs::read_to_string(run_dir.join("missed").join(name).join("txt").join(format!("{id}.txt"))).ok()?;
+    Some(text.lines().map(|l| l.split_whitespace().map(|w| (w.to_owned(), false)).collect()).collect())
+}
+
+/// The candidates of every page of a `--expected` JSON of a run made with the
+/// missed-words stage: per page, in the JSON's order.
+fn expected_cands(v: &Value) -> Vec<Vec<Cand>> {
+    let words = |p: &Value| -> Vec<Cand> {
+        p.get("missed")
+            .and_then(|m| m.get("words"))
+            .and_then(Value::as_array)
+            .map(|ws| {
+                ws.iter()
+                    .map(|w| Cand {
+                        text: w.get("text").and_then(Value::as_str).unwrap_or("").to_owned(),
+                        gate: w.get("gate").and_then(Value::as_str).map(str::to_owned),
+                        risky: w.get("risky").and_then(Value::as_bool).unwrap_or(false),
+                        witnessed: w.get("witness").is_some_and(|x| !x.is_null()),
+                        contrast: w.get("contrast").and_then(Value::as_f64),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    v.get("pages").and_then(Value::as_array).map(|pages| pages.iter().map(words).collect()).unwrap_or_default()
 }
 
 fn run_with(
     root: &Path,
     run_dir: &Path,
     only_dpi: Option<&str>,
+    recorded: &Recorded,
     analyse: fn(&mut Aligner, &PageJob) -> Tally,
 ) -> Result<Tally, String> {
     let refdir = root.join("reference");
@@ -1302,6 +1409,11 @@ fn run_with(
             read_json(&run_dir.join(sub).join("json").join(format!("{dpi}.json"))).map(|v| expected_words(&v)).unwrap_or_default()
         };
         let (rec_a, rec_b, rec_c) = (rec("cfgA"), rec("cfgB"), rec("diag"));
+        let missed_json = |name: &str| read_json(&run_dir.join("missed").join(name).join("json").join(format!("{dpi}.json")));
+        let extras: Vec<(String, Vec<RecordedLines>)> =
+            recorded.extra.iter().map(|n| (n.clone(), missed_json(n).map(|v| expected_words(&v)).unwrap_or_default())).collect();
+        let cands: Vec<Vec<Cand>> =
+            recorded.cands.as_deref().and_then(missed_json).map(|v| expected_cands(&v)).unwrap_or_default();
         let flat = |p: &Vec<Vec<(String, bool)>>| -> Vec<String> { p.iter().flatten().map(|(w, _)| w.clone()).collect() };
         let mut jobs: Vec<PageJob> = Vec::new();
         for (n, id) in ids.iter().enumerate() {
@@ -1316,6 +1428,13 @@ fn run_with(
                     .map(|p| p.iter().map(|l| l.iter().map(|(w, _)| w.as_str()).collect::<Vec<_>>().join(" ")).collect()),
                 rec_b: rec_b.get(n).cloned(),
                 rec_check: rec_c.get(n).map(flat),
+                dpi: *dpi,
+                extra: extras
+                    .iter()
+                    .map(|(name, pages)| (name.clone(), pages.get(n).cloned()))
+                    .chain(recorded.txt.iter().map(|name| (name.clone(), txt_lines(run_dir, name, id))))
+                    .collect(),
+                cands: recorded.cands.as_ref().and_then(|_| cands.get(n).cloned()),
             });
         }
         let tallies = crate::reference::par_map(&jobs, |j, al| analyse(al, j));
@@ -1403,6 +1522,31 @@ mod tests {
             "no quorum: paddle alone voted the reference text; ovis: call failed or cut off"
         );
         assert_eq!(coarse_cause(ovis, RState::Ref, RState::Ref, How::Count), "ref voted: count rule");
+    }
+
+    #[test]
+    fn pages_without_a_summary_are_classed_by_their_ids() {
+        let rows = summary_of_ids("rd_w2__defocus-harsh\t101\nrd_w2__clean\t101\nplain\t102\n");
+        assert_eq!(rows.len(), 3);
+        assert_eq!((rows[0]["kind"].as_str(), rows[0]["variant"].as_str()), ("rd_w2", "defocus"));
+        assert_eq!(rows[1]["variant"], "clean");
+        assert_eq!((rows[2]["kind"].as_str(), rows[2]["variant"].as_str()), ("plain", ""));
+        assert_eq!(rows[2]["page_id"], "plain");
+    }
+
+    #[test]
+    fn a_txt_run_is_read_by_page_id_as_lines_of_words() {
+        let root = crate::testutil::temp_root("diag-txt-run");
+        let dir = root.join("missed").join("half").join("txt");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("p1.txt"), "Pay 10\n\nDue  20\n").unwrap();
+        let lines = txt_lines(&root, "half", "p1").unwrap();
+        assert_eq!(lines.len(), 3, "an empty line stays a line without words");
+        assert_eq!(lines[0], [("Pay".to_owned(), false), ("10".to_owned(), false)]);
+        assert_eq!(lines[2], [("Due".to_owned(), false), ("20".to_owned(), false)]);
+        assert!(txt_lines(&root, "half", "p2").is_none());
+        assert!(txt_lines(&root, "other", "p1").is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -311,14 +311,28 @@ fn orientation_is_auto_by_default_and_takes_off_or_a_quarter_turn() {
 }
 
 #[test]
-fn recover_missed_is_off_unless_asked_for() {
-    assert!(
-        !parse_args(&args(&["--out", "o.pdf", "a.jpg"]))
-            .unwrap()
-            .recover_missed
+fn recover_missed_is_on_unless_turned_off() {
+    let parsed = |flags: &[&str]| {
+        let mut all = vec!["--out", "o.pdf"];
+        all.extend_from_slice(flags);
+        all.push("a.jpg");
+        parse_args(&args(&all)).map(|a| a.recover_missed)
+    };
+    assert_eq!(parsed(&[]), Ok(crate::missed::ON_BY_DEFAULT));
+    assert_eq!(parsed(&[]), Ok(true));
+    assert_eq!(parsed(&["--recover-missed"]), Ok(true));
+    assert_eq!(parsed(&["--no-recover-missed"]), Ok(false));
+    assert_eq!(
+        parsed(&["--no-recover-missed", "--no-recover-missed"]),
+        Ok(false)
     );
-    let on = parse_args(&args(&["--out", "o.pdf", "--recover-missed", "a.jpg"])).unwrap();
-    assert!(on.recover_missed);
+    for both in [
+        ["--recover-missed", "--no-recover-missed"],
+        ["--no-recover-missed", "--recover-missed"],
+    ] {
+        let message = parsed(&both).err().unwrap();
+        assert!(message.contains("cannot be used together"), "{message}");
+    }
 }
 
 #[test]

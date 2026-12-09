@@ -1,3 +1,4 @@
+mod copies;
 mod probes;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -575,6 +576,7 @@ fn finish_drops_the_faintest_over_the_cap_and_counts_every_gate() {
         area: Area::of(0.0, 0.0, 10.0, 10.0),
         gate,
         risky: false,
+        admitted: None,
         witness: None,
         contrast: Some(contrast),
         ink: pixels::InkShare::default(),
@@ -880,6 +882,7 @@ fn outcome_of(words: &[(&str, Area)]) -> Outcome {
                 area,
                 gate: None,
                 risky: false,
+                admitted: None,
                 witness: None,
                 contrast: None,
                 ink: pixels::InkShare::default(),
@@ -887,6 +890,7 @@ fn outcome_of(words: &[(&str, Area)]) -> Outcome {
             })
             .collect(),
         line_height: 40.0,
+        pass1: 0,
     }
 }
 
@@ -900,7 +904,13 @@ fn nothing_is_added_where_bleed_through_was_removed() {
         width: 200.0,
         height: 40.0,
     }];
-    let mut outcome = outcome_of(&[
+    let page = |words: &[(&str, Area)]| Plan {
+        candidates: outcome_of(words).candidates,
+        pass1: 10,
+        line_height: 40.0,
+        ..Plan::default()
+    };
+    let words = [
         // Inside it.
         ("ghost", Area::of(150.0, 105.0, 60.0, 30.0)),
         // Its centre in the grown zone, just past the box.
@@ -909,14 +919,15 @@ fn nothing_is_added_where_bleed_through_was_removed() {
         ("near", Area::of(290.0, 100.0, 54.0, 40.0)),
         // Elsewhere.
         ("kept", Area::of(400.0, 100.0, 60.0, 40.0)),
-    ]);
-    exclude(&mut outcome, &removed);
+    ];
+    let evidence = Evidence::default().removed(&removed);
+    let outcome = finish_with(page(&words), &evidence);
     let gates: Vec<Option<Gate>> = outcome.candidates.iter().map(|c| c.gate).collect();
     assert_eq!(gates, [Some(Gate::Ghost), Some(Gate::Ghost), None, None]);
     assert_eq!(outcome.added().count(), 2);
+    assert_eq!(outcome.report.dropped[Gate::Ghost.index()], 2);
     // No removed words: nothing changes.
-    let mut untouched = outcome_of(&[("ghost", Area::of(150.0, 105.0, 60.0, 30.0))]);
-    exclude(&mut untouched, &[]);
+    let untouched = finish_with(page(&words[..1]), &Evidence::default().removed(&[]));
     assert_eq!(untouched.candidates[0].gate, None);
 }
 

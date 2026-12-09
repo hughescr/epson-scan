@@ -26,7 +26,7 @@
 //! | `name_timeout_seconds` | the deadline of the one title request, 5 to 300 | 30 |
 //! | `blank_check`, `blank_threshold`, `on_failure`, `keep_spool`, `strict` | as the flags | `ocr`, 0.0001, `publish-partial`, false, false |
 //! | `allow_damaged_vision` | `--allow-damaged-vision`: process jobs with a Vision model that stays damaged after the repairs (with a warning) instead of refusing them (see [`crate::vision::health`]) | false |
-//! | `recover_missed` | `--recover-missed`: add the words Vision missed, read twice by a second Vision pass and gated (see [`crate::missed`]) | false |
+//! | `recover_missed` | `--recover-missed` / `--no-recover-missed`: add the words Vision missed, read twice by a second Vision pass and gated (see [`crate::missed`]) | true ([`crate::missed::ON_BY_DEFAULT`]) |
 //! | `bleed_through` | `--bleed-through`: `remove` takes out the words that are the other side of the sheet showing through the paper, faint and mirrored; `keep` leaves every word (see [`crate::bleed`]) | `remove` ([`crate::bleed::DEFAULT_SETTING`]) |
 //! | `vision_timeout_seconds` | `--vision-timeout`: each Vision read may take this many seconds plus 5 s per megapixel of its image, 10 to 3600 (see [`crate::vision::watch`]) | 120 |
 //! | `scanner_address` | bypass Bonjour: the scanner's numeric IP address | none |
@@ -557,7 +557,9 @@ pub fn parse_flags(args: &[OsString]) -> Result<DaemonArgs, ConfigError> {
             "--blank-threshold" => once(&mut f.blank_threshold, option, number(&value()?)?)?,
             "--strict" => f.strict = Some(true),
             "--allow-damaged-vision" => f.allow_damaged_vision = Some(true),
-            "--recover-missed" => f.recover_missed = Some(true),
+            "--recover-missed" | "--no-recover-missed" => {
+                f.recover_missed = crate::missed::flag(option, f.recover_missed).map_err(flag)?;
+            }
             "--bleed-through" => once(&mut f.bleed_through, option, value()?)?,
             "--vision-timeout" => once(&mut f.vision_timeout_seconds, option, whole(&value()?)?)?,
             "--engine-dir" => once(&mut f.engine_dir, option, PathBuf::from(value()?))?,
@@ -959,7 +961,7 @@ impl Config {
             keep_spool: raw.keep_spool.unwrap_or(false),
             strict: raw.strict.unwrap_or(false),
             allow_damaged_vision: raw.allow_damaged_vision.unwrap_or(false),
-            recover_missed: raw.recover_missed.unwrap_or(false),
+            recover_missed: raw.recover_missed.unwrap_or(crate::missed::ON_BY_DEFAULT),
             bleed_through,
             vision_timeout: Duration::from_secs(vision_timeout_seconds),
             scanner_address,

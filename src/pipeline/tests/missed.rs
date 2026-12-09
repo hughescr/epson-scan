@@ -375,3 +375,189 @@ fn the_expected_file_holds_a_dropped_candidates_text_only_with_show_text() {
     assert!(hidden.get("text").is_none(), "{hidden}");
     assert_eq!(word(true)["text"], "12");
 }
+
+/// The paragraph and a `Total` at the start of the row of the unread ink
+/// (330 to 360, from x 300), its row neighbour.
+fn paragraph_with_total() -> vision::Page {
+    let mut page = small_paragraph();
+    page.lines.push(text_line("Total", 100.0, 325.0));
+    page
+}
+
+/// The paragraph with `Total` through the run with `engine:paddle` (whose
+/// bands read as nothing, so it confirms no word) and `engine:ovis` reading
+/// the page as `ovis`; the second pass finds `12` beside `Total`.
+fn run_with_ovis_reading(ovis: String) -> Vec<PreparedPage> {
+    let page = paragraph_with_total();
+    let cutter = GrayCutter(sheet(&page));
+    let paddle = Arc::new(Batching::new(
+        "engine:paddle",
+        format!("{READING_PARAGRAPH}\nTotal"),
+        "nothing",
+    ));
+    let ovis = Arc::new(Batching::new("engine:ovis", ovis, "nothing"));
+    let readers: Vec<Box<dyn Reader>> = vec![Box::new(Shared(paddle)), Box::new(Shared(ovis))];
+    let options = Options {
+        recover_missed: Some(reread_twelve),
+        ..Options::default()
+    };
+    let images = [vec![1u8], vec![2u8]];
+    prepare_with(
+        &images,
+        || vec![Ok(page.clone()), Ok(page)],
+        &readers,
+        &options,
+        &cutter,
+    )
+    .unwrap()
+}
+
+#[test]
+fn an_extra_copy_in_ovis_s_page_reading_admits_a_word_the_band_did_not_confirm() {
+    // Ovis's reading holds a `12` that the page's text layer lacks, right
+    // after its row neighbour `Total`.
+    let pages = run_with_ovis_reading(format!("{READING_PARAGRAPH}\nTotal 12"));
+    for page in &pages {
+        let report = page.summary.missed.as_ref().unwrap();
+        assert_eq!(report.added, 1, "{report:?}");
+        assert_eq!(report.admitted, [0, 1, 0]);
+        assert_eq!(report.cap_exempt, 1);
+        let added: Vec<&str> = page
+            .lines
+            .iter()
+            .flat_map(|l| &l.words)
+            .filter(|w| w.added.is_some())
+            .map(|w| w.text.as_str())
+            .collect();
+        assert_eq!(added, ["12"]);
+    }
+    // A reading with no extra `12` witnesses nothing, and neither does one
+    // whose `12` is not beside `Total`.
+    for ovis in [
+        format!("{READING_PARAGRAPH}\nTotal"),
+        format!("{READING_PARAGRAPH}\nTotal\n12"),
+    ] {
+        for page in &run_with_ovis_reading(ovis) {
+            let report = page.summary.missed.as_ref().unwrap();
+            assert_eq!(report.added, 0, "{report:?}");
+            assert_eq!(report.admitted, [0, 0, 0]);
+        }
+    }
+}
+
+static TIMEOUT_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// A second pass whose second call (the second page's crops) does not
+/// answer in time, twice; every other call reads `12`, a risky word whose
+/// band waits for the witness.
+fn reread_second_times_out(images: &[Vec<u8>]) -> Vec<Result<vision::Page, VisionError>> {
+    let call = TIMEOUT_CALLS.fetch_add(1, Ordering::SeqCst);
+    let mut read = reread_twelve(images);
+    if call == 1 {
+        read[0] = Err(VisionError::TimedOut {
+            limit: std::time::Duration::from_secs(130),
+            read: vision::ReadKind::MissedCrop,
+        });
+    }
+    read
+}
+
+#[test]
+fn a_crop_timeout_stops_the_stage_for_the_document_and_every_page_keeps_its_text() {
+    let page = small_paragraph();
+    let cutter = GrayCutter(sheet(&page));
+    let (paddle, ovis) = disputing_readers();
+    let readers: Vec<Box<dyn Reader>> = vec![
+        Box::new(Shared(Arc::clone(&paddle))),
+        Box::new(Shared(Arc::clone(&ovis))),
+    ];
+    let run = |recover_missed: Option<Reread>| {
+        let options = Options {
+            recover_missed,
+            ..Options::default()
+        };
+        let images = [vec![1u8], vec![2u8], vec![3u8], vec![4u8]];
+        prepare_with(
+            &images,
+            || vec![Ok(page.clone()); 4],
+            &readers,
+            &options,
+            &cutter,
+        )
+        .expect("the scan still publishes")
+    };
+    let off = run(None);
+    let batches = paddle.trace().len();
+    let on = run(Some(reread_second_times_out));
+    // The first page's call, then the second page's, which timed out; no
+    // call for the third and fourth pages.
+    assert_eq!(TIMEOUT_CALLS.load(Ordering::SeqCst), 2);
+    let skipped: Vec<Option<Skip>> = on
+        .iter()
+        .map(|p| p.summary.missed.as_ref().unwrap().skipped)
+        .collect();
+    assert_eq!(
+        skipped,
+        [
+            Some(Skip::Abandoned),
+            Some(Skip::VisionTimeout),
+            Some(Skip::Abandoned),
+            Some(Skip::Abandoned)
+        ]
+    );
+    // Every page has its text without the stage, the first one too though
+    // its crops were read.
+    for (off, on) in off.iter().zip(&on) {
+        assert_eq!(on.summary.missed.as_ref().unwrap().added, 0);
+        assert_eq!(format!("{:?}", on.lines), format!("{:?}", off.lines));
+    }
+    // No witness band was read: the witness's batches are its page batches.
+    assert_eq!(paddle.trace().len(), 2 * batches);
+    assert!(paddle.trace().iter().flatten().all(|&k| k == "page"));
+    let line = on[2].summary.missed.as_ref().unwrap();
+    let shown = format!("{}", Shown(line));
+    assert!(shown.contains("no word added on any page"), "{shown}");
+}
+
+static AFTER_PASS1_TIMEOUT: AtomicUsize = AtomicUsize::new(0);
+
+fn reread_counting(images: &[Vec<u8>]) -> Vec<Result<vision::Page, VisionError>> {
+    AFTER_PASS1_TIMEOUT.fetch_add(1, Ordering::SeqCst);
+    reread_quillwort(images)
+}
+
+#[test]
+fn a_pass1_vision_timeout_skips_the_stage() {
+    let page = small_paragraph();
+    let cutter = GrayCutter(sheet(&page));
+    let options = Options {
+        recover_missed: Some(reread_counting),
+        ..Options::default()
+    };
+    let images = [vec![1u8], vec![2u8], vec![3u8]];
+    let timed_out = Err(VisionError::TimedOut {
+        limit: std::time::Duration::from_secs(130),
+        read: vision::ReadKind::Page,
+    });
+    let result = prepare_with(
+        &images,
+        || vec![Ok(page.clone()), timed_out.clone(), Ok(page.clone())],
+        &[],
+        &options,
+        &cutter,
+    );
+    assert!(
+        matches!(result, Err(PipelineError::Vision { page: 1, .. })),
+        "{result:?}"
+    );
+    assert_eq!(AFTER_PASS1_TIMEOUT.load(Ordering::SeqCst), 0);
+}
+
+/// A report as its summary line prints it.
+struct Shown<'a>(&'a crate::missed::Report);
+
+impl std::fmt::Display for Shown<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.write(f, false)
+    }
+}

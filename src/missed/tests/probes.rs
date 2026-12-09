@@ -219,7 +219,8 @@ fn risky_tokens_need_an_exact_whole_word_witness_on_their_own_line() {
         ("••••1234", Some("••••1234"), Some(Gate::Mask)),
         ("××××1234", Some("××××1234"), Some(Gate::Mask)),
         ("1234", Some("••••1234"), Some(Gate::Witness)),
-        ("1234", Some("•••• 1234"), Some(Gate::Witness)),
+        // The band reads it beside a mask: a masked value, final.
+        ("1234", Some("•••• 1234"), Some(Gate::Mask)),
     ];
     for (token, reading, gate) in cases {
         let (page, image, _) = setup(
@@ -412,12 +413,20 @@ fn on_a_page_vision_read_nothing_one_reading_a_band_cannot_confirm_many_words() 
     assert_eq!(once.report.candidates, 405);
     assert_eq!(once.report.bands, 15);
     assert_eq!(once.report.added, 0, "{:?}", once.report);
-    // The control: a witness that reads a row's 27 words confirms them (400
-    // of the 405 stay under the cap of a page without pass-1 words).
+    // The control: a witness that reads a row's 27 words confirms them, all
+    // 405. A word with a witness is not counted against the cap of a page
+    // without pass-1 words; the ceiling (400 there) drops the 5 faintest.
     let (page, image, _) = setup(dots, (width, height), &[], &outputs);
     let row = Paddle(Box::leak(vec!["Wit"; 27].join(" ").into_boxed_str()));
     let all = outcome(&page, &image, Some(&row));
-    assert_eq!(all.report.added, CAP_EMPTY);
+    assert_eq!(all.report.added, CEILING_FLOOR);
+    assert_eq!(all.report.cap_exempt, CEILING_FLOOR);
+    assert_eq!(all.report.admitted, [CEILING_FLOOR, 0, 0]);
+    assert_eq!(all.report.dropped[Gate::Cap.index()], 0);
+    assert_eq!(
+        all.report.dropped[Gate::Ceiling.index()],
+        405 - CEILING_FLOOR
+    );
 }
 
 #[test]
@@ -442,12 +451,14 @@ fn an_added_word_joins_a_line_only_at_its_own_place_across() {
             area: Area::of(120.0, 110.0, 80.0, 20.0),
             gate: None,
             risky: false,
+            admitted: None,
             witness: None,
             contrast: None,
             ink: pixels::InkShare::default(),
             aspect: 0.0,
         }],
         line_height: 20.0,
+        pass1: 1,
     };
     let lines = compose(vec![sloped.clone()], &addition);
     assert_eq!(lines.len(), 2, "a line of its own");
@@ -469,6 +480,7 @@ fn added_lines_keep_their_order_down_the_page() {
         area: Area::of(x, y, w, 32.0),
         gate: None,
         risky: false,
+        admitted: None,
         witness: None,
         contrast: None,
         ink: pixels::InkShare::default(),
@@ -488,6 +500,7 @@ fn added_lines_keep_their_order_down_the_page() {
             report: Report::default(),
             candidates,
             line_height: 32.0,
+            pass1: 2,
         };
         let lines = compose(vec![first.clone(), last.clone()], &addition);
         let texts: Vec<String> = lines

@@ -51,12 +51,21 @@ fn the_host_alone_gets_every_default() {
     assert_eq!(a.tiebreak_context, Context::default());
     assert!(!a.tiebreak_omissions, "lone omissions are off by default");
     assert_eq!(a.orientation, crate::orient::Setting::Auto);
-    assert!(!a.recover_missed);
+    assert!(a.recover_missed, "the missed-words stage is on by default");
 }
 
 #[test]
-fn recover_missed_is_off_unless_asked_for() {
+fn recover_missed_is_on_unless_turned_off() {
+    assert_eq!(
+        parse(&["h"]).unwrap().recover_missed,
+        crate::missed::ON_BY_DEFAULT
+    );
     assert!(parse(&["h", "--recover-missed"]).unwrap().recover_missed);
+    assert!(!parse(&["h", "--no-recover-missed"]).unwrap().recover_missed);
+    assert!(
+        error(&["h", "--recover-missed", "--no-recover-missed"])
+            .contains("cannot be used together")
+    );
 }
 
 #[test]

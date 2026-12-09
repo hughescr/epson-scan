@@ -50,7 +50,7 @@ scand process --out FILE.pdf [--reader SPEC]... [--workers N] [--dpi N] \
     [--expected FILE.json] [--dump-readings DIR] [--reader-timeout SECS] \
     [--allow-remote-readers] [--show-text] [--strict] \
     [--orientation auto|off|0|90|180|270] [--allow-damaged-vision] \
-    [--recover-missed] [--vision-timeout SECS] \
+    [--recover-missed | --no-recover-missed] [--vision-timeout SECS] \
     [--duplex] [--bleed-through remove|keep] \
     [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none] \
     [--tiebreak-omissions] PAGE.jpg...
@@ -333,47 +333,69 @@ so that page text can neither close the data section nor forge a gap, and an
 answer may only pick one of the dispute's own candidates. This reduces the risk
 that a page steers the model; it does not remove it.
 
-### Words Vision missed (`--recover-missed`)
+### Words Vision missed (on by default; `--no-recover-missed`)
 
-Off by default (config key `recover_missed`). Vision sometimes leaves printed
-words out entirely, and the readers only correct words that Vision found, so
-those words are missing from the PDF. With `--recover-missed`, each page's
-ink that no Vision word covers is cut into regions, and each region is read by
-Vision twice more: as cut, and enlarged two times. The two reads come from the
-same model at two scales, so their agreement shows that the reading does not
-depend on scale; it is not independent evidence. Every rule fails closed: when
-a check cannot tell, the word is not added. A word is added only if:
+On by default in `scand process`, `scand scan` and the daemon (config key
+`recover_missed`, default `true`). `--no-recover-missed`, or
+`"recover_missed": false` in the config file, turns it off;
+`--recover-missed` is accepted (for the daemon it overrides a config file's
+`false`). Vision sometimes leaves
+printed words out entirely, and the readers only correct words that Vision
+found, so those words are missing from the PDF. The stage cuts each page's ink
+that no Vision word covers into regions, and Vision reads each region twice
+more: as cut, and enlarged two times. The two reads come from the same model
+at two scales, so their agreement shows that the reading does not depend on
+scale; it is not independent evidence. A word that a check cannot judge (no
+reading, no neighbour, no pixels) is not added. A word is added only if:
 
 - both reads give exactly the same text (after Unicode NFC normalization) at
   overlapping places, matched one to one, inside the crop and clear of its
   cut edges, and it overlaps no word that Vision found;
 - both reads' lines are level, and it is not near a rotated line of the page;
-- it does not repeat a word that Vision found: it shares at most 10 % of
-  either word's box, and it is not the same text on the same row within one
-  line height;
+- it does not repeat a word of the corrected text layer: it shares at most
+  10 % of either word's box, and it is not the same text on the same row
+  within one line height;
 - it has a letter, digit or sign such as `$` or `&`, is not a fill run of
   dots or dashes, and holds no mask characters (`*`, `#`, `•`, `●`, `▪`, `×`,
   `✱`, `XX` and kin; real codes that contain `XXX` are lost too);
 - it is not in a non-Latin script on a page whose words are all Latin;
 - it is not a piece of a neighbouring word on its row, and does not touch one;
 - its ink looks like text of its length (not a smear or bleed);
-- it is not much fainter than the page's text (show-through), and the page
-  does not have many such faint candidates;
-- a *risky* word (one with a digit, or of at most 2 characters; on a page
-  where Vision read nothing, every word) is confirmed by the `engine:paddle`
-  reading of its line: the same whole token, not next to a mask, with one
-  Paddle token for each word it confirms, in the same order. Without an
-  `engine:paddle` reader, risky words are not added;
-- the page has not reached its limit: at most half as many added words as
-  Vision's words, at least 24 (400 on a page where Vision read nothing).
+- it is not much fainter than the page's text (show-through), the page does
+  not have many such faint candidates, and it is not where a word was
+  removed as bleed-through of the sheet's other side;
+- a *risky* word (one with a digit, or of at most 2 characters; every word on
+  a page where Vision read nothing or found too little text to tell the
+  orientation) has a witness. Either the `engine:paddle` reading of its line
+  has the same whole token, not next to a mask, with one Paddle token for
+  each word it confirms, in the same order (a token next to a mask there
+  drops the word for good); or a reading has one more copy of the same whole
+  token (not next to a mask) than the page's text layer, counting the copies
+  that earlier added words of the same text take, so one spare copy admits
+  one word. That reading is the `engine:paddle` reading of the layout block
+  that holds the word; or, with the token right next to the word's nearest
+  text-layer neighbour on its row (left or right, on one line of the
+  reading, each such place serving one word), the `engine:ovis` page
+  reading, or for a word that no block holds any `engine:paddle` block
+  reading. A word with no neighbour on its row has only the band witness,
+  and a word whose block's Paddle call failed gets no Paddle extra copy. A
+  reading that failed, was cut off by the model's token limit or its
+  repetition guard, or gave no text admits nothing;
+- the page has not reached its limits: at most `max(24, ceil(half of
+  Vision's words))` added words without a witness, and at most `max(400,
+  twice Vision's words)` with one; the faintest go first. On a page where
+  every word is risky, every added word has a witness, so only the second
+  limit applies.
 
 The stage runs after every reader call of the run has returned, so it cannot
-slow or change a correction. With `scand scan`, sides dropped as blank never
-reach it. Its memory is held to the run's 256 MiB crop budget, and its
-detection to fixed limits; a page or region over a limit is skipped and
-counted as `over budget`. Added words join the text layer after correction and
-tiebreaking. They never vote and are never corrected, so every correction is
-the same as without the flag. A word joins a line only where that line's
+change a correction or delay a reader's call; its own time is added to the
+run's (measured below). With `scand scan`, sides dropped as blank never reach
+it. Its crops and witness bands are held to the run's crop budget (256 MiB
+by default) and its detection to fixed limits; a page or region over a limit
+is skipped and counted as `over budget`. The page's grey copy and the
+detection's maps are outside that budget. Added words join the text layer
+after correction and tiebreaking. They never vote and are never corrected,
+so every correction is the same as without the stage. A word joins a line only where that line's
 baseline and neighbours at the word's own position fit it; otherwise it gets a
 line of its own. The words that Vision found keep their order and spacing. The
 PDF marks each added word, with the space before it, with its own
@@ -384,25 +406,27 @@ gate that dropped each candidate, with the added words only under
 the text of a dropped candidate only under `--show-text`. An added word that
 the PDF writer cannot place is reported; `--strict` does not count it.
 
-Measured on the 362-page synthetic set with both engine readers: 687 words
-added, 682 right (99.3 %), 126 of the 127 with a digit right (99.2 %), and
-19 % of the words that Vision missed recovered. A word counts as right only
-if it fills a word missing from the printed line under it, exactly as
-printed. Without the one page where Vision read nothing (311 of the added
-words), 371 of 376 were right (98.7 %) and 108 of 109 with a digit (99.1 %).
-The bag error (words missing or extra, in any order) fell from 5.12 % to
-4.27 % of the truth's words, and digit-string failures from 66.6 to 59.4 per
-1000. The stage made about 4 extra Vision crops and 0.4 witness bands per
-page. Limits:
+Measured with both engine readers, counting a reference token as found if
+an equal unused word is anywhere on the page (a proxy: it does not check
+that the word landed in the right place). On 394 real pages of ordinary size
+the stage added 841 words (166 with a digit), which found 473 more reference
+tokens (108 digit tokens) and added 48 tokens that match no reference token
+(8 digit tokens), at 0.64 s a page. On the 362-page synthetic set it added
+694 words, found 679 more reference tokens and added 22 that match none, at
+0.24 s a page. Six more real pages, images 12,000 pixels long, took 1,721
+more words. Limits:
 
 - a single word missing inside a line that Vision read is mostly not found,
   because its ink sits inside the grown boxes of the line's other words;
 - dot-matrix print is rarely recovered (under 1 % of its missed words);
 - regions near rotated text (stamps, margin notes) are skipped;
 - a misreading that Vision and Paddle share (`I2` read as `12`) is added;
+- a digit or short word on a row where Vision read no other word has only
+  the Paddle witnesses (its line, its block);
 - an added word is placed by position, so the word order around it can
   differ from the printed order.
-Details are in DESIGN.md (Words Vision missed).
+
+Details, and the counts by witness, are in DESIGN.md (Words Vision missed).
 
 ### Bleed-through of the other side (`--duplex`, `--bleed-through`)
 
@@ -557,10 +581,12 @@ the upside-down probe of the page, the re-read of the turned page, the
 blank-side check of `scand scan`). Exit status 8. Run the command again: the
 new process starts with no stuck thread.
 
-With `--recover-missed`, a crop re-read of that stage that does not answer
-twice skips the stage for that page only: the summary says `missed words:
-skipped: Vision timeout (...)`, and the page goes into the PDF without added
-words.
+The missed-words stage does not run when a read of Vision's first pass did
+not answer. A crop re-read of that stage that does not answer twice stops
+the stage for the whole document: that page's summary says `missed words:
+skipped: Vision timeout (...)`, every other page's says `missed words:
+skipped: stopped for the document after a Vision timeout (...)`, and every
+page goes into the PDF without added words. The run still succeeds.
 
 Exit status: 0 on success, 1 on a failed run, 2 on a usage error, 7 when
 Vision's compiled model is damaged or could not be checked, 8 when a Vision
@@ -859,7 +885,8 @@ scand scan HOST [--port 1865] [--dpi 300] [--out-dir DIR] [--spool-dir DIR] \
     [--reader SPEC]... [--workers N] [--reader-timeout SECS] [--allow-remote-readers] \
     [--show-text] [--strict] [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none] \
     [--tiebreak-omissions] [--orientation auto|off|0|90|180|270] [--allow-damaged-vision] \
-    [--recover-missed] [--bleed-through remove|keep] [--vision-timeout SECS] \
+    [--recover-missed | --no-recover-missed] [--bleed-through remove|keep] \
+    [--vision-timeout SECS] \
     [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS]
 ```
 
@@ -1086,7 +1113,8 @@ scand daemon [--config FILE] [--print-config] [--observe-only] [--duration SECS]
     --reader-timeout,
     --allow-remote-readers, --name-model, --name-context, --name-timeout,
     --keep-spool, --on-failure, --blank-check, --blank-threshold, --strict,
-    --allow-damaged-vision, --recover-missed, --bleed-through, --vision-timeout]
+    --allow-damaged-vision, --recover-missed | --no-recover-missed, --bleed-through,
+    --vision-timeout]
 ```
 
 The daemon is the whole job of "put paper in the scanner and turn it on". It
@@ -1257,7 +1285,8 @@ The keys are `readers`, `tiebreaks`, `tiebreak_context`, `tiebreak_omissions`
 `spool_dir`, `dpi`, `settle_seconds`, `notify`, `workers`,
 `reader_timeout_seconds`, `allow_remote_readers`, `name_model`, `name_context`,
 `name_timeout_seconds`, `blank_check`, `blank_threshold`, `on_failure`, `keep_spool`, `strict`,
-`allow_damaged_vision`, `recover_missed` (default `false`), `bleed_through`
+`allow_damaged_vision`, `recover_missed` (default `true`; `false` is
+`--no-recover-missed`), `bleed_through`
 (`remove`, the default, or `keep`: see **Bleed-through of the other side**),
 `vision_timeout_seconds`
 (10 to 3600, default 120: see "When Vision does not answer"), `scanner_address`,
@@ -2044,6 +2073,7 @@ tools/panel/target/release/panel score --reading DIR      # score any <page_id>.
 tools/panel/target/release/panel orderfree --reader NAME=DIR ...   # ordered score and order-free recall side by side
 tools/panel/target/release/panel diag --run DIR           # where scand's correction loses what its readers hold (counts only)
 tools/panel/target/release/panel diag-orderfree --run DIR # the same two scores for every reading a diag run holds
+tools/panel/target/release/panel diag-missed --run DIR    # where Vision's missing words are, and what the missed-words stage holds
 ```
 
 Run it from the repository root (the default folders are relative to it).
@@ -2704,6 +2734,34 @@ recall is an upper estimate of the right word at the right place.
 the readings `diag` holds (Vision in layout order, the replayed pipeline, Ovis
 and Paddle from the dump, the recorded runs), also by the state of the page's
 Ovis reading; Vision does not run inside Claude Code's command sandbox.
+
+### Missing words: `panel diag-missed`
+
+`diag-missed --run DIR [--extra NAME ...] [--txt NAME ...] [--cands NAME] [--dpi N]
+[--out FILE] [--per-page FILE]` counts, order-free with the ordered score beside it and split
+into digit tokens and other tokens, which truth tokens Apple Vision lacks and
+who else has them. It reads the same run folder as `diag-orderfree`; each
+`--extra NAME` adds a run made with `scand process --expected` under
+`DIR/missed/NAME/json/<dpi>.json` as a reading of its own (a
+`--recover-missed` run with another cap, say); each `--txt NAME` adds a reading
+from `DIR/missed/NAME/txt/<page_id>.txt` (lines of words, found by page id, so
+a run made on other copies of the pages and in other groups can be scored); and `--cands NAME` names such a
+run made with `--show-text` and no cap, whose `missed.words` hold every
+candidate of the missed-words stage with its text and gate. The output has
+every reading's totals; how many pages hold 50, 80 and 95 % of Vision's absent
+tokens; by page class (recorded and effective dpi band, handwriting grade and
+label, orientation, kind, state of the page's Ovis reading) Vision's recall,
+its absent tokens, and how many of them Ovis has, Paddle has, and none of the
+three has; each extra run's gain and unmatched added reading tokens (the false
+addition proxy) over the default run by class; and, with `--cands`, sets of
+candidates appended to the default run's reading, one word to a line (a gate's
+rejections, the words the cap drops at its limit and at twice it, the words
+the witness gate rejected that an equal Ovis or Paddle word on the page could
+confirm), each with its gain and unmatched count, and how many absent tokens
+no candidate holds. A set's order-free count is meaningful, its ordered one is
+not (its words are not in page order). `--per-page FILE` writes one row of
+counts per page without the page id. Nothing printed holds page text.
+Vision does not run inside Claude Code's command sandbox.
 
 ### Diagnosis: `panel diag`
 

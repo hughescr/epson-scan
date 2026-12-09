@@ -5,7 +5,7 @@
 //!               [--expected FILE.json] [--dump-readings DIR]
 //!               [--reader-timeout SECS] [--allow-remote-readers]
 //!               [--show-text] [--strict] [--orientation auto|off|0|90|180|270]
-//!               [--allow-damaged-vision] [--recover-missed]
+//!               [--allow-damaged-vision] [--recover-missed|--no-recover-missed]
 //!               [--duplex] [--bleed-through remove|keep]
 //!               [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]
 //!               [--tiebreak-omissions] [--vision-timeout SECS]
@@ -48,10 +48,12 @@
 //! (counts, sizes, context level, time, error kind) goes to stderr. With no
 //! `--tiebreak` nothing is sent anywhere.
 //!
-//! `--recover-missed` (off by default) adds words that Vision's first pass
+//! The missed-words stage (on by default; `--no-recover-missed` turns it
+//! off, `--recover-missed` is accepted) adds words that Vision's first pass
 //! missed: a second Vision pass over the ink no word covers, each word read
 //! twice and passed through gates, risky ones (digits, short tokens) only
-//! with an `engine:paddle` reader's confirmation ([`crate::missed`]). The
+//! with a witness from the `engine:paddle` or `engine:ovis` reader
+//! ([`crate::missed`]). The
 //! added words join the text layer after the correction, which never sees
 //! them; each page's summary gets a `missed words:` line of counts (the
 //! added words' text only with `--show-text`), and `--expected` marks them
@@ -158,8 +160,8 @@ use crate::vision;
 
 const USAGE: &str = "usage: scand process --out FILE.pdf [--reader SPEC]... [--workers N] [--dpi N] [--expected FILE.json] [--dump-readings DIR]\n  \
 [--reader-timeout SECS] [--allow-remote-readers] [--show-text] [--strict]\n  \
-[--orientation auto|off|0|90|180|270] [--allow-damaged-vision] [--recover-missed]\n  \
-[--duplex] [--bleed-through remove|keep]\n  \
+[--orientation auto|off|0|90|180|270] [--allow-damaged-vision]\n  \
+[--recover-missed|--no-recover-missed] [--duplex] [--bleed-through remove|keep]\n  \
 [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none] [--tiebreak-omissions]\n  \
 [--vision-timeout SECS]\n  \
 [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]\n  \
@@ -185,9 +187,9 @@ left out (off by default; a word with a digit is never removed that way).\n  \
 --orientation auto|off|0|90|180|270: auto (the default) turns each page upright\n  \
 when the direction of its text is clear; off leaves pages as scanned (a file's\n  \
 orientation tag is still applied); a number turns every page that much clockwise\n  \
---recover-missed adds words Vision missed: a second Vision pass over unread ink,\n  \
-each word read twice and gated; digits and short tokens also need engine:paddle\n  \
-(off by default)\n  \
+--recover-missed (the default) adds words Vision missed: a second Vision pass over\n  \
+unread ink, each word read twice and gated; digits and short tokens also need a\n  \
+witness from engine:paddle or engine:ovis; --no-recover-missed turns it off\n  \
 --duplex: the images are the sides of duplex sheets, front then back; the words\n  \
 that are the other side's print showing through, faint and mirrored, are removed\n  \
 (--bleed-through remove, the default; keep leaves every word)\n  \
@@ -236,7 +238,8 @@ pub struct Args {
     /// Read with a Vision model that failed its self-check (after the
     /// repairs), with a warning, instead of refusing (`--allow-damaged-vision`).
     pub allow_damaged_vision: bool,
-    /// Add the words Vision missed (`--recover-missed`, [`crate::missed`]).
+    /// Add the words Vision missed ([`crate::missed`]): on unless
+    /// `--no-recover-missed` ([`missed::ON_BY_DEFAULT`]).
     pub recover_missed: bool,
     /// The images are the sides of duplex sheets, front then back
     /// (`--duplex`).
@@ -559,7 +562,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
     let mut show_text = false;
     let mut strict = false;
     let mut allow_damaged_vision = false;
-    let mut recover_missed = false;
+    let mut recover_missed: Option<bool> = None;
     let mut duplex = false;
     let mut bleed_through = bleed::Setting::default();
     let mut pages = Vec::new();
@@ -622,7 +625,9 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
             "--strict" => strict = true,
             "--tiebreak-omissions" => tiebreak_omissions = true,
             "--allow-damaged-vision" => allow_damaged_vision = true,
-            "--recover-missed" => recover_missed = true,
+            flag @ ("--recover-missed" | "--no-recover-missed") => {
+                recover_missed = missed::flag(flag, recover_missed)?;
+            }
             "--duplex" => duplex = true,
             "--bleed-through" => {
                 bleed_through = bleed::Setting::parse(
@@ -682,7 +687,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
         tiebreak_omissions,
         orientation,
         allow_damaged_vision,
-        recover_missed,
+        recover_missed: recover_missed.unwrap_or(missed::ON_BY_DEFAULT),
         duplex,
         bleed_through,
         vision_timeout,

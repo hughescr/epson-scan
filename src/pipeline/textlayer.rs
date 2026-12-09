@@ -118,6 +118,12 @@ impl TextLayer {
         self.layout.blocks.len()
     }
 
+    /// The page's layout, whose blocks the block readings are numbered by.
+    #[must_use]
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
     /// Where word `word` sits; `None` if there is no such word.
     #[must_use]
     pub fn locate(&self, word: usize) -> Option<WordPos> {
