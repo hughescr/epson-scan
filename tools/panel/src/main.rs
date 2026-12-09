@@ -37,6 +37,8 @@ const USAGE: &str = "usage: panel pilot   [--selected DIR] [--root DIR] [--count
        panel glyph   --pages FILE --run JPGDIR [--out FILE]
        panel periodic --run TOKENSDIR [--out FILE] [--per-page FILE]
        panel detect  --run TOKENSDIR --tokenizer TOKENIZER_JSON [--out FILE] [--per-page FILE]
+       panel draft   --pages FILE --run SCANDRUN --tokenizer TOKENIZER_JSON [--tokens TOKENSDIR] [--exclude FILE]
+                     [--by-family] [--out FILE] [--per-page FILE]
 LIST: comma-separated reader names (vision,paddle,ovis,haiku,sonnet,opus,luna,terra,sol), or local, hosted, all
 --upright: the upright copies of the pages `orient` found turned, in their own store (ROOT/upright)";
 
@@ -84,6 +86,9 @@ struct Args {
     cands: Option<String>,
     per_page: Option<PathBuf>,
     tokenizer: Option<PathBuf>,
+    tokens: Option<PathBuf>,
+    exclude: Option<PathBuf>,
+    by_family: bool,
 }
 
 fn parse() -> Result<Args, String> {
@@ -120,6 +125,9 @@ fn parse() -> Result<Args, String> {
         cands: None,
         per_page: None,
         tokenizer: None,
+        tokens: None,
+        exclude: None,
+        by_family: false,
     };
     while let Some(flag) = it.next() {
         let mut val = || it.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -200,6 +208,9 @@ fn parse() -> Result<Args, String> {
             "--cands" => a.cands = Some(val()?),
             "--per-page" => a.per_page = Some(PathBuf::from(val()?)),
             "--tokenizer" => a.tokenizer = Some(PathBuf::from(val()?)),
+            "--tokens" => a.tokens = Some(PathBuf::from(val()?)),
+            "--exclude" => a.exclude = Some(PathBuf::from(val()?)),
+            "--by-family" => a.by_family = true,
             _ => return Err(format!("unknown option {flag}\n{USAGE}")),
         }
     }
@@ -663,6 +674,25 @@ fn run() -> Result<(), String> {
             let dir = a.run.clone().ok_or("detect needs --run DIR (ovis-read --out's folder)")?;
             let tokenizer = a.tokenizer.clone().ok_or("detect needs --tokenizer FILE (the model's tokenizer.json)")?;
             let (table, rows) = panel::detect::run(&dir, &tokenizer)?;
+            if let Some(path) = &a.per_page {
+                write_private(path, &rows)?;
+            }
+            match &a.out {
+                Some(path) => write_private(path, &table)?,
+                None => print!("{table}"),
+            }
+            Ok(())
+        }
+        "draft" => {
+            let o = panel::draft::Options {
+                pages: a.pages.clone().ok_or("draft needs --pages FILE (page_id<TAB>group, as the run read them)")?,
+                run: a.run.clone().ok_or("draft needs --run DIR (a scand run folder with json/, logs/ and rd/)")?,
+                tokens: a.tokens.clone(),
+                tokenizer: a.tokenizer.clone().ok_or("draft needs --tokenizer FILE (the model's tokenizer.json)")?,
+                exclude: a.exclude.clone(),
+                by_family: a.by_family,
+            };
+            let (table, rows) = panel::draft::run(&o)?;
             if let Some(path) = &a.per_page {
                 write_private(path, &rows)?;
             }

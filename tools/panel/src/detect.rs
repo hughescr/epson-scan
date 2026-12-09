@@ -139,29 +139,35 @@ impl Vocab {
             }
             ends.push(text.len());
         }
-        // Events in text order: a table opens at the `<`, closes after the `>`.
-        let mut opens = Vec::new();
-        let mut closes = Vec::new();
-        for i in 0..text.len() {
-            if text[i..].starts_with(b"<table") {
-                opens.push(i);
-            } else if text[i..].starts_with(b"</table>") {
-                closes.push(i + b"</table>".len());
-            }
-        }
-        let (mut o, mut c) = (0, 0);
-        ends.iter()
-            .map(|&end| {
-                while o < opens.len() && opens[o] < end {
-                    o += 1;
-                }
-                while c < closes.len() && closes[c] < end {
-                    c += 1;
-                }
-                o > c
-            })
-            .collect()
+        table_flags(&text, &ends)
     }
+}
+
+/// Per token of `text` (each ending at its `ends` byte): does it end inside
+/// an HTML table (after a `<table` and before the end of its `</table>`)?
+pub fn table_flags(text: &[u8], ends: &[usize]) -> Vec<bool> {
+    // Events in text order: a table opens at the `<`, closes after the `>`.
+    let mut opens = Vec::new();
+    let mut closes = Vec::new();
+    for i in 0..text.len() {
+        if text[i..].starts_with(b"<table") {
+            opens.push(i);
+        } else if text[i..].starts_with(b"</table>") {
+            closes.push(i + b"</table>".len());
+        }
+    }
+    let (mut o, mut c) = (0, 0);
+    ends.iter()
+        .map(|&end| {
+            while o < opens.len() && opens[o] < end {
+                o += 1;
+            }
+            while c < closes.len() && closes[c] < end {
+                c += 1;
+            }
+            o > c
+        })
+        .collect()
 }
 
 /// GPT-2's byte-level alphabet, inverted: the byte each visible character stands for.

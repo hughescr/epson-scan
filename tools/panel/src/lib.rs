@@ -27,7 +27,9 @@
 //!   as `--ovis-glyph-px` measures it; [`periodic`]: where `engine:ovis`'s
 //!   runaway guard would end each reading at other spans; [`detect`]: other
 //!   runaway rules (tail repeat, hybrid) replayed on the same token ids, with
-//!   their false positives and the safety margin of the healthy readings.
+//!   their false positives and the safety margin of the healthy readings;
+//!   [`draft`]: lookup-drafted speculative decoding (Vision's words, Ovis's
+//!   own output) simulated on the same token ids, with its projected speed-up.
 
 pub mod agree;
 pub mod collect;
@@ -35,6 +37,7 @@ pub mod consensus;
 pub mod detect;
 pub mod diag;
 pub mod digits;
+pub mod draft;
 pub mod geometry;
 pub mod glyph;
 pub mod hand;
