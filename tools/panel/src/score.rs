@@ -253,8 +253,59 @@ fn said_at<'a>(c: &'a Reading, p: &'a Placed, slot: Slot, map: &[usize]) -> Said
     }
 }
 
+/// What the candidate has at one reference token, with the candidate's own
+/// token numbers (positions in the reading as given, not in the order the
+/// placement took it in).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Seen {
+    /// No word of the candidate.
+    Nothing,
+    /// The candidate's token `cand`.
+    Word { cand: usize, unreadable: bool },
+    /// A join (merge, split, line-end hyphen) of these tokens, in order.
+    Join { cands: Vec<usize>, unreadable: bool },
+}
+
+/// What a truth token came to (the cases of [`page_detail`]'s counts).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Correct,
+    /// Correct through a join.
+    Joined,
+    Wrong,
+    Missed,
+}
+
+impl Verdict {
+    pub fn is_correct(self) -> bool {
+        matches!(self, Self::Correct | Self::Joined)
+    }
+}
+
+/// How a truth token `t` scored given what the candidate `c` has there; the
+/// rule of [`page_detail`]'s counts.
+pub fn verdict(t: &RefTok, seen: &Seen, c: &Reading) -> Verdict {
+    match seen {
+        Seen::Nothing => Verdict::Missed,
+        Seen::Word { cand, unreadable: false } if Some(c.toks[*cand].text.as_str()) == t.text.as_deref() => Verdict::Correct,
+        Seen::Join { unreadable: false, .. } => Verdict::Joined,
+        _ => Verdict::Wrong,
+    }
+}
+
+fn seen_at(c: &Reading, p: &Placed, slot: Slot, map: &[usize], order: &[usize]) -> Seen {
+    match slot {
+        Slot::Gap => Seen::Nothing,
+        Slot::Tok(i) => Seen::Word { cand: order[map[i]], unreadable: c.toks[map[i]].unreadable },
+        Slot::Join(j) | Slot::Cont(j) => Seen::Join {
+            cands: p.joins[j].words.iter().map(|&w| order[map[w]]).collect(),
+            unreadable: p.joins[j].words.iter().any(|&i| c.toks[map[i]].unreadable),
+        },
+    }
+}
+
 /// Each reference token's line: a new line where a token starts one.
-fn line_ids(refs: &[RefTok]) -> Vec<usize> {
+pub(crate) fn line_ids(refs: &[RefTok]) -> Vec<usize> {
     let mut k = 0;
     refs.iter()
         .enumerate()
@@ -307,7 +358,19 @@ pub fn page(al: &mut Aligner, refs: &[RefTok], cand: Option<&Reading>) -> Score 
 /// [`page`] with the candidate's line boxes (one per line), which place its
 /// lines as Vision's boxes place Vision's.
 pub fn page_geo(al: &mut Aligner, refs: &[RefTok], cand: Option<&Reading>, geo: Option<&[consensus::LineBox]>) -> Score {
+    page_detail(al, refs, cand, geo).0
+}
+
+/// [`page_geo`] and, per reference token, what the candidate has there
+/// ([`Seen`]); the same placement, so the counts are the same.
+pub fn page_detail(
+    al: &mut Aligner,
+    refs: &[RefTok],
+    cand: Option<&Reading>,
+    geo: Option<&[consensus::LineBox]>,
+) -> (Score, Vec<Seen>) {
     let mut s = Score { pages: 1, ..Score::default() };
+    let mut seen = vec![Seen::Nothing; refs.len()];
     let Some(c0) = cand else {
         s.no_reading = 1;
         for t in refs.iter().filter(|t| t.role == Role::Truth) {
@@ -317,7 +380,7 @@ pub fn page_geo(al: &mut Aligner, refs: &[RefTok], cand: Option<&Reading>, geo: 
         s.review = refs.iter().filter(|t| t.role == Role::Review).count() as u64;
         s.review_missing = refs.iter().filter(|t| t.role == Role::Review && t.winner.is_some()).count() as u64;
         s.review_winner = s.review - s.review_missing;
-        return s;
+        return (s, seen);
     };
     s.words = c0.len() as u64;
     let line = line_ids(refs);
@@ -346,11 +409,13 @@ pub fn page_geo(al: &mut Aligner, refs: &[RefTok], cand: Option<&Reading>, geo: 
     if let Some(p) = &p1 {
         for (k, &i) in truth.iter().enumerate() {
             said[i] = said_at(c, p, slots1[k], &all);
+            seen[i] = seen_at(c, p, slots1[k], &all, &order);
         }
     }
     if let Some(p) = &p2 {
         for (k, &i) in rest.iter().enumerate() {
             said[i] = said_at(c, p, slots2[k], &left);
+            seen[i] = seen_at(c, p, slots2[k], &left, &order);
         }
     }
     for (t, said) in refs.iter().zip(said) {
@@ -400,7 +465,7 @@ pub fn page_geo(al: &mut Aligner, refs: &[RefTok], cand: Option<&Reading>, geo: 
             Role::Unreadable | Role::Filler => {}
         }
     }
-    s
+    (s, seen)
 }
 
 /// A candidate page in Apple Vision's form (`<page_id>.json`), rebuilt into
@@ -583,6 +648,41 @@ mod tests {
         assert_eq!((s.review, s.review_other, s.review_winner), (1, 1, 0));
         let none = page(&mut Aligner::new(), &refs, None);
         assert_eq!((none.no_reading, none.missed, none.review_missing), (1, [1, 3, 0], 1));
+    }
+
+    #[test]
+    fn the_detail_names_the_candidate_word_at_each_token() {
+        // "100" is read as "1OO" (wrong), and "to" is not read at all.
+        let refs = vec![rt("Pay", Role::Truth), rt("100", Role::Truth), rt("to", Role::Truth)];
+        let cand = Reading::parse("Pay 1OO").unwrap();
+        let (s, seen) = page_detail(&mut Aligner::new(), &refs, Some(&cand), None);
+        assert_eq!(s, page(&mut Aligner::new(), &refs, Some(&cand)));
+        let verdicts: Vec<Verdict> = refs.iter().zip(&seen).map(|(t, x)| verdict(t, x, &cand)).collect();
+        assert_eq!(verdicts, [Verdict::Correct, Verdict::Wrong, Verdict::Missed]);
+        assert_eq!(seen[0], Seen::Word { cand: 0, unreadable: false });
+        assert_eq!(seen[1], Seen::Word { cand: 1, unreadable: false });
+        assert_eq!(seen[2], Seen::Nothing);
+        assert!(!verdicts[1].is_correct() && !verdicts[2].is_correct());
+        // A split word is a join of the candidate's tokens.
+        let refs = vec![rt("Jan", Role::Truth), rt("10,507", Role::Truth)];
+        let cand = Reading::parse("Jan 10, 507").unwrap();
+        let (_, seen) = page_detail(&mut Aligner::new(), &refs, Some(&cand), None);
+        assert_eq!(seen[1], Seen::Join { cands: vec![1, 2], unreadable: false });
+        assert_eq!(verdict(&refs[1], &seen[1], &cand), Verdict::Joined);
+        assert!(Verdict::Joined.is_correct());
+        // Candidate words keep their own numbers when their lines are placed
+        // in another order.
+        let refs: Vec<RefTok> = ["Date", "Amount", "Jan"].iter().map(|t| rt(t, Role::Truth)).collect();
+        let cand = Reading::parse("Jan\nDate\nAmount").unwrap();
+        let (_, seen) = page_detail(&mut Aligner::new(), &refs, Some(&cand), None);
+        let numbers: Vec<usize> = seen
+            .iter()
+            .map(|x| match x {
+                Seen::Word { cand, .. } => *cand,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(numbers, [1, 2, 0]);
     }
 
     #[test]

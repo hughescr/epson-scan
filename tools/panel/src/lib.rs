@@ -18,11 +18,15 @@
 //!   PaddleOCR-VL's readings rebuilt into geometric rows; [`hand`]:
 //!   handwriting labels.
 //! - [`review`]: the local review page and the rulings it exports;
-//!   [`score`]: any reading scored against the reference.
+//!   [`score`]: any reading scored against the reference; [`orderfree`]: the
+//!   same readings counted as a multiset per page, whatever their order;
+//!   [`diag`]: where scand's correction loses the gain its readers hold, as
+//!   counts.
 
 pub mod agree;
 pub mod collect;
 pub mod consensus;
+pub mod diag;
 pub mod digits;
 pub mod geometry;
 pub mod hand;
@@ -30,6 +34,7 @@ pub mod hash;
 pub mod hosted;
 pub mod local;
 pub mod manifest;
+pub mod orderfree;
 pub mod pilot;
 pub mod prompt;
 pub mod reading;

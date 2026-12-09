@@ -2041,6 +2041,9 @@ tools/panel/target/release/panel rulings-report           # per reader, how ofte
 tools/panel/target/release/panel locate-check             # how well the review page locates tokens (writes nothing)
 tools/panel/target/release/panel accept --bucket KEY      # accept a dispute bucket that its sample proves
 tools/panel/target/release/panel score --reading DIR      # score any <page_id>.txt folder ([--geometry]: Vision-form .json)
+tools/panel/target/release/panel orderfree --reader NAME=DIR ...   # ordered score and order-free recall side by side
+tools/panel/target/release/panel diag --run DIR           # where scand's correction loses what its readers hold (counts only)
+tools/panel/target/release/panel diag-orderfree --run DIR # the same two scores for every reading a diag run holds
 ```
 
 Run it from the repository root (the default folders are relative to it).
@@ -2670,6 +2673,61 @@ With `--geometry`, the files are `<page_id>.json` in Apple Vision's form;
 each is rebuilt into geometric rows on the panel readers' evidence for that
 page (as Vision is in `consensus`) and placed with its line boxes. Tables by
 handwriting label, dpi band, orientation, kind and handwriting grade.
+
+### Order-free scoring: `panel orderfree`
+
+`score` places a reading on the reference in line order, so a table read by
+rows by one reader and by columns by another costs the second its words.
+`orderfree --reader NAME=DIR [--reader NAME=DIR ...] [--union NAME,NAME ...]
+[--out FILE]` scores each reader's `<page_id>.txt` folder both ways with the
+same reference tokens, roles, tokeniser and joins, and prints the two side by
+side. Per page, as a multiset: a truth token is *present* if an unused
+readable token of the reading has its text, or a join of the same characters
+(a merge, a split, a line-end hyphen; two or three tokens next to each other,
+across line breaks, as the aligner joins), each reading token used once;
+recall is present over truth, per token kind (digit, word, punct) and summed
+over pages. A readable reading token that matched no reference token (truth,
+or review, absent, ruled-unreadable or filler, which take their words after
+the truth tokens) is *unmatched*, counted by its own kind; a `[?]` token is
+counted apart. Review tokens are not scored: the reading has the panel's
+winner, another reader's text, or neither (a "nothing" winner is counted
+apart); absent, ruled-unreadable and filler tokens are only counted.
+The output has the readers side by side (ordered accuracy, recall,
+unmatched tokens), per reader and kind the truth tokens right in order
+(ordered correct), present but out of order (present minus correct) and
+absent, the union ceilings for each `--union` (a truth token present in any of
+the readers), and by page class (dpi band, handwriting grade and label,
+orientation, kind) the ordered and order-free rates. A multiset match can pair
+a reference token with an equal token from another place on the page, so
+recall is an upper estimate of the right word at the right place.
+`diag-orderfree --run DIR [--dpi N] [--out FILE]` gives the same tables for
+the readings `diag` holds (Vision in layout order, the replayed pipeline, Ovis
+and Paddle from the dump, the recorded runs), also by the state of the page's
+Ovis reading; Vision does not run inside Claude Code's command sandbox.
+
+### Diagnosis: `panel diag`
+
+`diag --run DIR` explains, in counts only, why `scand process` with the two
+local readers does not beat Apple Vision alone on a set of real pages, and
+where what the readers hold is lost. `DIR` holds `dpi.tsv` (page id and
+effective dpi per line), `jpg/<page_id>.jpg`, and under `diag/` the readings
+that `scand process --dump-readings` wrote for each dpi group
+(`diag/dump/<dpi>/`) and its `--expected` file (`diag/json/<dpi>.json`); the
+recorded default run (`cfgA/json/<dpi>.json`) and `--recover-missed` run
+(`cfgB/json/<dpi>.json`) are optional. Vision reads the pages again, upright,
+as `scand process` does, and scand's own `prepare_page`, `correct_with_layout`
+and `decide_word` replay each page's correction on the dumped readings; no
+decision is made by `panel`, and the replay is checked against the recorded
+words and scand's summary. Vision's words, each reader's reading and the
+pipeline's text are placed on the reference as `score` places them, and the
+output is one line per key (`key`, then counts of digit, word and punct
+reference tokens): the disputed and the replaced words against the
+reference, Vision's wrong and missed tokens with the readers that held the
+reference's text and the rule that stopped the correction, upper bounds by
+simulation, the form of Vision's errors, and the words `--recover-missed`
+added. `--dpi N` runs one group, `--out FILE` writes the lines to a file
+(created owner-only). Vision does not run inside Claude Code's command
+sandbox.
 
 Run `cargo test`, `cargo clippy --all-targets -- -D warnings` and
 `cargo fmt --check` inside `tools/panel` to check the crate. The tests use

@@ -30,6 +30,8 @@ const USAGE: &str = "usage: panel pilot   [--selected DIR] [--root DIR] [--count
        panel rulings-report [--root DIR] [--rulings FILE]
        panel accept  --bucket KEY [--root DIR] [--rulings FILE]
        panel score   --reading DIR [--geometry] [--selected DIR] [--root DIR]
+       panel orderfree --reader NAME=DIR [--reader NAME=DIR ...] [--union NAME,NAME ...] [--root DIR] [--out FILE]
+       panel diag|diag-design|diag-orderfree --run DIR [--dpi N] [--root DIR] [--out FILE]
 LIST: comma-separated reader names (vision,paddle,ovis,haiku,sonnet,opus,luna,terra,sol), or local, hosted, all
 --upright: the upright copies of the pages `orient` found turned, in their own store (ROOT/upright)";
 
@@ -68,6 +70,10 @@ struct Args {
     explain: bool,
     bucket: Option<String>,
     geometry: bool,
+    run: Option<PathBuf>,
+    dpi: Option<String>,
+    named: Vec<(String, PathBuf)>,
+    unions: Vec<Vec<String>>,
 }
 
 fn parse() -> Result<Args, String> {
@@ -95,6 +101,10 @@ fn parse() -> Result<Args, String> {
         explain: false,
         bucket: None,
         geometry: false,
+        run: None,
+        dpi: None,
+        named: Vec::new(),
+        unions: Vec::new(),
     };
     while let Some(flag) = it.next() {
         let mut val = || it.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -146,6 +156,18 @@ fn parse() -> Result<Args, String> {
             "--rulings" => a.rulings = Some(PathBuf::from(val()?)),
             "--out" => a.out = Some(PathBuf::from(val()?)),
             "--reading" => a.reading = Some(PathBuf::from(val()?)),
+            "--run" => a.run = Some(PathBuf::from(val()?)),
+            "--dpi" => a.dpi = Some(val()?),
+            "--reader" => {
+                let v = val()?;
+                let (name, dir) =
+                    v.split_once('=').filter(|(n, d)| !n.is_empty() && !d.is_empty()).ok_or("--reader needs NAME=DIR")?;
+                if name.contains(['/', '|', '+', ',']) {
+                    return Err("a --reader name holds none of / | + ,".into());
+                }
+                a.named.push((name.to_owned(), PathBuf::from(dir)));
+            }
+            "--union" => a.unions.push(val()?.split(',').map(str::to_owned).collect()),
             _ => return Err(format!("unknown option {flag}\n{USAGE}")),
         }
     }
@@ -540,6 +562,32 @@ fn run() -> Result<(), String> {
                 None
             };
             println!("{}", panel::score::score_dir(&a.root.join("reference"), &dir, evidence.as_ref())?);
+            Ok(())
+        }
+        "orderfree" => {
+            if a.named.is_empty() {
+                return Err("orderfree needs at least one --reader NAME=DIR".into());
+            }
+            let table = panel::orderfree::run_dirs(&a.root.join("reference"), &a.named, &a.unions)?;
+            match &a.out {
+                Some(path) => write_private(path, &table)?,
+                None => print!("{table}"),
+            }
+            Ok(())
+        }
+        "diag" | "diag-design" | "diag-orderfree" => {
+            let run =
+                a.run.clone().ok_or("diag needs --run DIR (a folder with dpi.tsv, jpg/, diag/dump and the recorded runs)")?;
+            let replay = match a.command.as_str() {
+                "diag-design" => panel::diag::run_design,
+                "diag-orderfree" => panel::diag::run_orderfree,
+                _ => panel::diag::run,
+            };
+            let table = replay(&a.root, &run, a.dpi.as_deref())?;
+            match &a.out {
+                Some(path) => write_private(path, &table)?,
+                None => print!("{table}"),
+            }
             Ok(())
         }
         "report" => {
