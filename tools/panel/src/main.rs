@@ -33,6 +33,10 @@ const USAGE: &str = "usage: panel pilot   [--selected DIR] [--root DIR] [--count
        panel orderfree --reader NAME=DIR [--reader NAME=DIR ...] [--union NAME,NAME ...] [--root DIR] [--out FILE]
        panel diag|diag-design|diag-orderfree --run DIR [--dpi N] [--root DIR] [--out FILE]
        panel diag-missed --run DIR [--extra NAME ...] [--txt NAME ...] [--cands NAME] [--dpi N] [--root DIR] [--out FILE] [--per-page FILE]
+       panel paired  --pages FILE --reader BASE=DIR --reader NAME=DIR [--reader NAME=DIR ...] [--root DIR] [--out FILE] [--per-page FILE]
+       panel glyph   --pages FILE --run JPGDIR [--out FILE]
+       panel periodic --run TOKENSDIR [--out FILE] [--per-page FILE]
+       panel detect  --run TOKENSDIR --tokenizer TOKENIZER_JSON [--out FILE] [--per-page FILE]
 LIST: comma-separated reader names (vision,paddle,ovis,haiku,sonnet,opus,luna,terra,sol), or local, hosted, all
 --upright: the upright copies of the pages `orient` found turned, in their own store (ROOT/upright)";
 
@@ -79,6 +83,7 @@ struct Args {
     txt: Vec<String>,
     cands: Option<String>,
     per_page: Option<PathBuf>,
+    tokenizer: Option<PathBuf>,
 }
 
 fn parse() -> Result<Args, String> {
@@ -114,6 +119,7 @@ fn parse() -> Result<Args, String> {
         txt: Vec::new(),
         cands: None,
         per_page: None,
+        tokenizer: None,
     };
     while let Some(flag) = it.next() {
         let mut val = || it.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -193,6 +199,7 @@ fn parse() -> Result<Args, String> {
             }
             "--cands" => a.cands = Some(val()?),
             "--per-page" => a.per_page = Some(PathBuf::from(val()?)),
+            "--tokenizer" => a.tokenizer = Some(PathBuf::from(val()?)),
             _ => return Err(format!("unknown option {flag}\n{USAGE}")),
         }
     }
@@ -609,6 +616,56 @@ fn run() -> Result<(), String> {
                 _ => panel::diag::run,
             };
             let table = replay(&a.root, &run, a.dpi.as_deref())?;
+            match &a.out {
+                Some(path) => write_private(path, &table)?,
+                None => print!("{table}"),
+            }
+            Ok(())
+        }
+        "paired" => {
+            let pages = a.pages.clone().ok_or("paired needs --pages FILE (page_id<TAB>group)")?;
+            let (table, rows) = panel::paired::run(&a.root.join("reference"), &pages, &a.named, a.per_page.is_some())?;
+            if let Some(path) = &a.per_page {
+                write_private(path, &rows)?;
+            }
+            match &a.out {
+                Some(path) => write_private(path, &table)?,
+                None => print!("{table}"),
+            }
+            Ok(())
+        }
+        "glyph" => {
+            let pages = a.pages.clone().ok_or("glyph needs --pages FILE (page_id<TAB>group)")?;
+            let jpg = a.run.clone().ok_or("glyph needs --run JPGDIR")?;
+            if !scand::vision::health::check().usable() {
+                return Err("glyph needs a healthy Vision model".into());
+            }
+            let table = panel::glyph::run(&pages, &jpg)?;
+            match &a.out {
+                Some(path) => write_private(path, &table)?,
+                None => print!("{table}"),
+            }
+            Ok(())
+        }
+        "periodic" => {
+            let dir = a.run.clone().ok_or("periodic needs --run DIR (ovis-read --out's folder)")?;
+            let (table, rows) = panel::periodic::run(&dir, a.per_page.is_some())?;
+            if let Some(path) = &a.per_page {
+                write_private(path, &rows)?;
+            }
+            match &a.out {
+                Some(path) => write_private(path, &table)?,
+                None => print!("{table}"),
+            }
+            Ok(())
+        }
+        "detect" => {
+            let dir = a.run.clone().ok_or("detect needs --run DIR (ovis-read --out's folder)")?;
+            let tokenizer = a.tokenizer.clone().ok_or("detect needs --tokenizer FILE (the model's tokenizer.json)")?;
+            let (table, rows) = panel::detect::run(&dir, &tokenizer)?;
+            if let Some(path) = &a.per_page {
+                write_private(path, &rows)?;
+            }
             match &a.out {
                 Some(path) => write_private(path, &table)?,
                 None => print!("{table}"),

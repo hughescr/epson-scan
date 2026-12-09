@@ -22,19 +22,29 @@
 //!   same readings counted as a multiset per page, whatever their order;
 //!   [`diag`]: where scand's correction loses the gain its readers hold, as
 //!   counts.
+//! - [`paired`]: token-by-token changes between a base run and other runs of
+//!   the same pages, replacements included; [`glyph`]: each page's print size
+//!   as `--ovis-glyph-px` measures it; [`periodic`]: where `engine:ovis`'s
+//!   runaway guard would end each reading at other spans; [`detect`]: other
+//!   runaway rules (tail repeat, hybrid) replayed on the same token ids, with
+//!   their false positives and the safety margin of the healthy readings.
 
 pub mod agree;
 pub mod collect;
 pub mod consensus;
+pub mod detect;
 pub mod diag;
 pub mod digits;
 pub mod geometry;
+pub mod glyph;
 pub mod hand;
 pub mod hash;
 pub mod hosted;
 pub mod local;
 pub mod manifest;
 pub mod orderfree;
+pub mod paired;
+pub mod periodic;
 pub mod pilot;
 pub mod prompt;
 pub mod reading;
