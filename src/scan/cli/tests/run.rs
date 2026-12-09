@@ -26,6 +26,7 @@ use crate::scan::outcome::{
     Document, EXIT_EMPTY_FEEDER, EXIT_FAILED, EXIT_OK, EXIT_PARTIAL, EXIT_SCAN_FAILED,
     EXIT_UNREACHABLE, EXIT_USAGE, Failure, JobResult, Link, NoDocument, ScanEnd, SpoolFate,
 };
+use crate::scan::scanner_name::Named;
 use crate::scan::testkit::{
     BLANK, BLANK_GREY, FakeVision, PENCIL, Sees, TEXT_A, TEXT_B, pdf_page_count, pdf_page_text,
 };
@@ -34,7 +35,7 @@ use crate::testdir::{Scratch, mode};
 use crate::trigger::{Event, Feeder, ScannerAfterJob};
 
 const HOST: &str = "192.0.2.220";
-const DEFAULT_NAME: &str = "Scan 2026-12-06 14.30.12";
+const DEFAULT_NAME: &str = "2026-12-06 Scan";
 
 fn started() -> DateTime<FixedOffset> {
     FixedOffset::west_opt(8 * 3600)
@@ -87,6 +88,8 @@ struct Ran {
     stderr: String,
     handle: Option<Handle>,
     connects: Vec<(String, u16)>,
+    /// What the scanner-name lookup was asked for.
+    named: Vec<(String, u16)>,
     idles: usize,
 }
 
@@ -119,8 +122,34 @@ fn args(env: &Env, extra: &[&str]) -> Vec<OsString> {
 }
 
 fn go_with(list: &[OsString], scanner: Scanner, vision: &FakeVision, home: Option<PathBuf>) -> Ran {
+    go_named(list, scanner, vision, home, &Named::unknown())
+}
+
+/// A run in which the scanner-name lookup answers `answer`.
+fn go_named(
+    list: &[OsString],
+    scanner: Scanner,
+    vision: &FakeVision,
+    home: Option<PathBuf>,
+    answer: &Named,
+) -> Ran {
+    // The default name model is Apple's: these tests must not ask the real
+    // one (or depend on whether this Mac has it). A test that installed a
+    // fake Apple bridge keeps the default, which then reaches the fake.
+    let mut list = list.to_vec();
+    if !list.iter().any(|a| a == "--name-model")
+        && crate::namegen::testkit::installed_bridge().is_none()
+    {
+        list.extend(["--name-model".into(), "none".into()]);
+    }
+    let list = list.as_slice();
     let handle = RefCell::new(None);
     let connects = RefCell::new(Vec::new());
+    let named = RefCell::new(Vec::new());
+    let ask_name = |host: &str, port: u16| {
+        named.borrow_mut().push((host.to_owned(), port));
+        answer.clone()
+    };
     let idles = Cell::new(0);
     let mut out = Vec::new();
     let mut err = Vec::new();
@@ -143,6 +172,7 @@ fn go_with(list: &[OsString], scanner: Scanner, vision: &FakeVision, home: Optio
                     Scanner::Refuses => Err(io::Error::from(io::ErrorKind::ConnectionRefused)),
                 }
             },
+            scanner_name: &ask_name,
             recognize: &recognize,
             now: &now,
             suggester: &NoSuggestion,
@@ -157,6 +187,7 @@ fn go_with(list: &[OsString], scanner: Scanner, vision: &FakeVision, home: Optio
         stderr: String::from_utf8(err).unwrap(),
         handle: handle.into_inner(),
         connects: connects.into_inner(),
+        named: named.into_inner(),
         idles: idles.get(),
     }
 }
@@ -431,7 +462,7 @@ fn a_name_collision_is_numbered_and_the_existing_file_is_untouched() {
     let ran = go(&env, &[], complete(&[TEXT_A]), &vision);
     assert_eq!(ran.code, EXIT_OK, "{}", ran.stderr);
     assert_eq!(fs::read(&taken).unwrap(), b"keep me");
-    let numbered = env.out.join(format!("{DEFAULT_NAME} (2).pdf"));
+    let numbered = env.out.join(format!("{DEFAULT_NAME}-1.pdf"));
     assert_eq!(published_path(&ran), numbered);
     assert_eq!(pdf_page_count(&fs::read(&numbered).unwrap()), 1);
     assert_eq!(env.out_names().len(), 2);
@@ -439,7 +470,7 @@ fn a_name_collision_is_numbered_and_the_existing_file_is_untouched() {
     let again = go(&env, &[], complete(&[TEXT_A]), &vision);
     assert_eq!(
         published_path(&again),
-        env.out.join(format!("{DEFAULT_NAME} (3).pdf"))
+        env.out.join(format!("{DEFAULT_NAME}-2.pdf"))
     );
 }
 
@@ -562,6 +593,7 @@ fn an_empty_feeder_has_its_own_exit_code_and_scans_nothing() {
         &vision,
     );
     assert_eq!(ran.code, EXIT_EMPTY_FEEDER);
+    assert!(ran.named.is_empty(), "nothing to publish, nothing asked");
     let result = ran.result();
     assert_eq!(result.scan, ScanEnd::EmptyFeeder);
     assert_eq!(result.sides_scanned, 0);
@@ -926,7 +958,199 @@ fn idle_polls_use_the_idle_hook() {
     assert_eq!(ran.idles, 2);
 }
 
+// ---- the scanner's name ---------------------------------------------------------------------------------
+
+/// The published file's `kMDItemWhereFroms` attribute, if it has one.
+fn where_from(path: &Path) -> Option<Vec<u8>> {
+    let mut buf = vec![0_u8; 1024];
+    rustix::fs::getxattr(path, crate::filemeta::WHERE_FROMS, &mut buf)
+        .ok()
+        .map(|n| {
+            buf.truncate(n);
+            buf
+        })
+}
+
+#[test]
+fn the_scanner_is_named_after_the_scan_and_the_scan_session_sends_no_info() {
+    let env = Env::new();
+    let vision = FakeVision::standard();
+    let ran = go_named(
+        &args(&env, &[]),
+        complete(&[TEXT_A, BLANK]),
+        &vision,
+        None,
+        &Named::known("EPSON ES-C320W"),
+    );
+    assert_eq!(ran.code, EXIT_OK, "{}", ran.stderr);
+    // Asked once, for the host and port the scan used.
+    assert_eq!(ran.named, [(HOST.to_owned(), 1865)]);
+    assert_eq!(ran.connects, [(HOST.to_owned(), 1865)]);
+    // The scripted scanner saw exactly one session, and no INFO in it.
+    let wire = sent(ran.handle());
+    assert_eq!(&wire[..3], ["LOCK", "FS X", "STAT"]);
+    assert!(!wire.iter().any(|c| c == "INFO"), "{wire:?}");
+    assert!(
+        !ran.handle().written().windows(4).any(|w| w == b"INFO"),
+        "the scan session sent INFO"
+    );
+    assert_released(ran.handle());
+    assert_eq!(
+        where_from(&published_path(&ran)),
+        Some(crate::filemeta::where_froms_plist("EPSON ES-C320W"))
+    );
+    assert!(!ran.stderr.contains("Where from"), "{}", ran.stderr);
+}
+
+#[test]
+fn a_lookup_that_fails_leaves_the_attribute_out_and_the_job_unchanged() {
+    let vision = FakeVision::standard();
+    let named_env = Env::new();
+    let good = go_named(
+        &args(&named_env, &[]),
+        complete(&[TEXT_A, BLANK]),
+        &vision,
+        None,
+        &Named::known("EPSON ES-C320W"),
+    );
+    let env = Env::new();
+    let why = "no connection (timed out)";
+    let bad = go_named(
+        &args(&env, &[]),
+        complete(&[TEXT_A, BLANK]),
+        &vision,
+        None,
+        &Named {
+            label: None,
+            failure: Some(why.to_owned()),
+        },
+    );
+    assert_eq!(bad.code, EXIT_OK, "{}", bad.stderr);
+    assert_eq!(bad.code, good.code);
+    let (g, b) = (good.result(), bad.result());
+    assert_eq!(b.scan, g.scan);
+    assert_eq!(b.scanner, g.scanner);
+    assert_eq!(b.sides_scanned, g.sides_scanned);
+    assert_eq!(b.blank_dropped, g.blank_dropped);
+    assert_eq!(b.spool, g.spool);
+    assert_eq!(b.warnings, g.warnings);
+    assert_eq!(b.is_finished(), g.is_finished());
+    assert_eq!(env.out_names(), named_env.out_names());
+    assert_eq!(
+        where_from(&published_path(&bad)),
+        None,
+        "no attribute without a name"
+    );
+    // Said once, with no path and nothing of a reply.
+    let lines: Vec<&str> = bad
+        .stderr
+        .lines()
+        .filter(|l| l.contains("Where from"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{}", bad.stderr);
+    assert!(lines[0].contains(why), "{}", lines[0]);
+    assert!(!lines[0].contains('/'), "{}", lines[0]);
+    assert!(b.warnings.is_empty(), "{:?}", b.warnings);
+}
+
+#[test]
+fn nothing_to_publish_asks_the_scanner_nothing() {
+    let vision = FakeVision::standard();
+    // No connection at all.
+    let env = Env::new();
+    let ran = go(&env, &[], Scanner::Refuses, &vision);
+    assert_eq!(ran.code, EXIT_UNREACHABLE);
+    assert!(ran.named.is_empty(), "{:?}", ran.named);
+    // A jam before the first page.
+    let env = Env::new();
+    let ran = go(
+        &env,
+        &[],
+        Scanner::Script(
+            ScanScript::new()
+                .reply(b"#errADF PJ  ", &[])
+                .then(fin_steps())
+                .raw(),
+        ),
+        &vision,
+    );
+    assert_eq!(ran.code, EXIT_SCAN_FAILED);
+    assert!(ran.named.is_empty(), "{:?}", ran.named);
+    // A jam after a page with --on-failure keep-spool: nothing is published.
+    let env = Env::new();
+    let ran = go(
+        &env,
+        &["--on-failure", "keep-spool"],
+        Scanner::Script(
+            ScanScript::new()
+                .side(Side::A, TEXT_A, 16 * 1024)
+                .reply(b"#typIMGB#errADF PJ  ", &[])
+                .then(fin_steps())
+                .raw(),
+        ),
+        &vision,
+    );
+    assert!(env.out_names().is_empty());
+    assert!(ran.named.is_empty(), "{:?}", ran.named);
+    // The same jam with the default policy publishes the page: asked.
+    let env = Env::new();
+    let ran = go(
+        &env,
+        &[],
+        Scanner::Script(
+            ScanScript::new()
+                .side(Side::A, TEXT_A, 16 * 1024)
+                .reply(b"#typIMGB#errADF PJ  ", &[])
+                .then(fin_steps())
+                .raw(),
+        ),
+        &vision,
+    );
+    assert_eq!(ran.code, EXIT_PARTIAL);
+    assert_eq!(ran.named.len(), 1);
+}
+
 // ---- --record ---------------------------------------------------------------------------------------------
+
+#[test]
+fn the_lookup_is_not_part_of_the_transcript() {
+    let env = Env::new();
+    let record = env.scratch.path("t.transcript");
+    let vision = FakeVision::standard();
+    let list = args(&env, &["--record", record.to_str().unwrap()]);
+    let ran = go_named(
+        &list,
+        complete(&[TEXT_A]),
+        &vision,
+        None,
+        &Named::known("EPSON ES-C320W"),
+    );
+    assert_eq!(ran.code, EXIT_OK, "{}", ran.stderr);
+    assert_eq!(ran.named.len(), 1);
+    // The transcript replays through the scan code and every recorded byte
+    // is consumed: it holds the scan session and nothing else.
+    let text = fs::read_to_string(&record).unwrap();
+    let scratch = Scratch::new("scan-replay-named");
+    let mut spool = Spool::create(
+        &scratch.path("spool"),
+        "replayed",
+        started(),
+        JobParams::from_para(&scan_params(300)),
+        crate::spool::test_info(&scratch.path("out")),
+        crate::spool::test_limits(),
+    )
+    .unwrap();
+    let mut replay = Replay::parse(&text).unwrap();
+    let done = acquire(
+        &mut replay,
+        &mut spool,
+        &scan_params(300),
+        crate::esci2::session::ScanLimits::default(),
+        || {},
+    );
+    assert_eq!(done.end, ScanEnd::Complete);
+    replay.finish().expect("every recorded byte was consumed");
+}
 
 #[test]
 fn record_writes_an_owner_only_transcript_that_replays_the_session() {
@@ -1086,4 +1310,64 @@ fn the_name_suggestion_extension_point_gets_the_first_page_text_and_nothing_prin
     let ran = go(&env, &[], complete(&[TEXT_A]), &vision);
     assert_eq!(env.out_names(), [format!("{DEFAULT_NAME}.pdf")]);
     assert!(!ran.stderr.contains("Roma"));
+}
+
+// ---- the default name model, through the command line --------------------------------------------------------
+
+#[test]
+fn without_a_name_model_flag_the_apple_model_names_the_document() {
+    use crate::namegen::testkit::{FakeBridge, install_bridge};
+    let bridge = FakeBridge::titling("Statement from Acme Bank");
+    let _installed = install_bridge(&bridge);
+    let env = Env::new();
+    let vision = FakeVision::standard();
+    // No --name-model at all: the default wiring.
+    let ran = go(&env, &[], complete(&[TEXT_A]), &vision);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(bridge.calls(), 1);
+    assert_eq!(
+        env.out_names(),
+        [format!("{DEFAULT_NAME} of Statement from Acme Bank.pdf")]
+    );
+    assert!(ran.stderr.contains("name: model"), "{}", ran.stderr);
+    assert!(!ran.stderr.contains("Acme"), "{}", ran.stderr);
+}
+
+#[test]
+fn name_model_none_asks_nothing() {
+    use crate::namegen::testkit::{FakeBridge, install_bridge};
+    let bridge = FakeBridge::titling("Statement from Acme Bank");
+    let _installed = install_bridge(&bridge);
+    let env = Env::new();
+    let vision = FakeVision::standard();
+    let ran = go(
+        &env,
+        &["--name-model", "none"],
+        complete(&[TEXT_A]),
+        &vision,
+    );
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(bridge.calls(), 0);
+    assert_eq!(env.out_names(), [format!("{DEFAULT_NAME}.pdf")]);
+    assert!(!ran.stderr.contains("name:"), "{}", ran.stderr);
+}
+
+#[test]
+fn an_unavailable_default_model_still_publishes_under_the_default_name() {
+    use crate::namegen::apple::Unavailable;
+    use crate::namegen::testkit::{FakeBridge, install_bridge};
+    let bridge = FakeBridge::unavailable(&Unavailable::AppleIntelligenceNotEnabled);
+    let _installed = install_bridge(&bridge);
+    let env = Env::new();
+    let vision = FakeVision::standard();
+    let ran = go(&env, &[], complete(&[TEXT_A]), &vision);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(bridge.calls(), 1);
+    assert_eq!(env.out_names(), [format!("{DEFAULT_NAME}.pdf")]);
+    assert!(
+        ran.stderr
+            .contains("name: default (model unavailable: Apple Intelligence is turned off"),
+        "{}",
+        ran.stderr
+    );
 }

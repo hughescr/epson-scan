@@ -166,10 +166,10 @@ fn with_no_file_and_no_flags_the_defaults_are_the_scan_defaults_below_home() {
     // Bleed-through of a sheet's other side is removed unless turned off.
     assert_eq!(c.bleed_through, crate::bleed::DEFAULT_SETTING);
     assert_eq!(c.bleed_through, crate::bleed::Setting::Remove);
-    // Model-written names are off.
-    assert_eq!(c.name_model, None);
+    // Names come from Apple's on-device model.
+    assert_eq!(c.name_model.as_deref(), Some("apple"));
     assert_eq!(c.name_context, NameContext::FirstPage);
-    assert_eq!(c.name_timeout, Duration::from_secs(30));
+    assert_eq!(c.name_timeout, Duration::from_secs(15));
     assert_eq!(c.vision_timeout, Duration::from_secs(120));
     assert_eq!(c.blank_check, BlankCheck::Ocr);
     assert_eq!(c.orientation, crate::orient::Setting::Auto);
@@ -757,9 +757,9 @@ fn the_printed_configuration_is_json_in_the_files_own_format_and_loads_back_the_
     assert_eq!(object["paddle_strip_lines"], serde_json::json!(0));
     assert_eq!(object["ovis_glyph_px"], serde_json::json!(0));
     assert_eq!(object["ovis_compact"], serde_json::json!(false));
-    assert_eq!(object["name_model"], serde_json::Value::Null);
+    assert_eq!(object["name_model"], serde_json::json!("apple"));
     assert_eq!(object["name_context"], serde_json::json!("first-page"));
-    assert_eq!(object["name_timeout_seconds"], serde_json::json!(30));
+    assert_eq!(object["name_timeout_seconds"], serde_json::json!(15));
     assert_eq!(object["settle_seconds"], serde_json::json!(3.5));
     assert_eq!(
         object["out_dir"],
@@ -818,7 +818,113 @@ fn job_settings_build_the_readers_from_their_specs() {
     assert_eq!(s.out_dir, home.join("Desktop"));
     assert_eq!(s.on_failure, OnFailure::PublishPartial);
     assert_eq!(s.tiebreak_context, Context::Document);
-    assert!(s.name_model.is_none(), "titles are off unless asked for");
+    assert_eq!(
+        s.name_model.as_ref().map(crate::namegen::NameModel::label),
+        Some("apple"),
+        "Apple's model names documents unless told otherwise"
+    );
+}
+
+#[test]
+fn the_name_model_none_turns_naming_off_and_prints_back() {
+    let dir = Scratch::new("cfg-namenone");
+    let home = home(&dir);
+    for c in [
+        load(&flags(&["--name-model", "none"]), Some(&home)).unwrap(),
+        Config::resolve(
+            Raw::from_json(r#"{"name_model": "none"}"#).unwrap(),
+            Some(&home),
+        )
+        .unwrap(),
+    ] {
+        assert_eq!(c.name_model.as_deref(), Some("none"));
+        assert!(c.job_settings().unwrap().name_model.is_none());
+        let again = Config::resolve(Raw::from_json(&c.to_json()).unwrap(), Some(&home)).unwrap();
+        assert_eq!(again, c);
+    }
+    // `apple` by name is the same as the default.
+    let c = Config::resolve(
+        Raw::from_json(r#"{"name_model": "apple"}"#).unwrap(),
+        Some(&home),
+    )
+    .unwrap();
+    assert_eq!(
+        c,
+        Config::resolve(Raw::from_json("{}").unwrap(), Some(&home)).unwrap()
+    );
+}
+
+#[test]
+fn an_explicit_null_name_model_still_means_none_and_only_a_missing_key_is_apple() {
+    let dir = Scratch::new("cfg-namenull");
+    let home = home(&dir);
+    // What `--print-config` wrote before `apple` was the default: "no model".
+    let old = Config::resolve(
+        Raw::from_json(r#"{"name_model": null}"#).unwrap(),
+        Some(&home),
+    )
+    .unwrap();
+    assert_eq!(old.name_model.as_deref(), Some("none"));
+    assert!(old.job_settings().unwrap().name_model.is_none());
+    // A missing key takes the default.
+    let fresh = Config::resolve(Raw::from_json("{}").unwrap(), Some(&home)).unwrap();
+    assert_eq!(fresh.name_model.as_deref(), Some("apple"));
+    assert!(fresh.job_settings().unwrap().name_model.is_some());
+    // The file's null against the flags: a flag wins either way.
+    write_config(&home, r#"{"name_model": null}"#);
+    let from_file = load(&flags(&[]), Some(&home)).unwrap();
+    assert_eq!(from_file.name_model.as_deref(), Some("none"));
+    let flagged = load(&flags(&["--name-model", "apple"]), Some(&home)).unwrap();
+    assert_eq!(flagged.name_model.as_deref(), Some("apple"));
+    write_config(&home, r#"{"name_model": "apple"}"#);
+    let off = load(&flags(&["--name-model", "none"]), Some(&home)).unwrap();
+    assert_eq!(off.name_model.as_deref(), Some("none"));
+}
+
+#[test]
+fn an_old_printed_config_round_trips_with_naming_off() {
+    let dir = Scratch::new("cfg-oldprint");
+    let home = home(&dir);
+    // The printed form of the defaults before `apple` became the default:
+    // `name_model` null, the deadline 30.
+    let mut old: serde_json::Value = serde_json::from_str(
+        &Config::resolve(Raw::default(), Some(&home))
+            .unwrap()
+            .to_json(),
+    )
+    .unwrap();
+    old["name_model"] = serde_json::Value::Null;
+    old["name_timeout_seconds"] = serde_json::json!(30);
+    let read = Config::resolve(Raw::from_json(&old.to_string()).unwrap(), Some(&home)).unwrap();
+    assert_eq!(read.name_model.as_deref(), Some("none"));
+    assert_eq!(read.name_timeout, Duration::from_secs(30));
+    assert!(read.job_settings().unwrap().name_model.is_none());
+    // Printed again, it says "none" and reads back the same.
+    let printed: serde_json::Value = serde_json::from_str(&read.to_json()).unwrap();
+    assert_eq!(printed["name_model"], serde_json::json!("none"));
+    let again = Config::resolve(Raw::from_json(&read.to_json()).unwrap(), Some(&home)).unwrap();
+    assert_eq!(again, read);
+}
+
+#[test]
+fn the_default_name_deadline_follows_the_model_unless_one_is_given() {
+    let dir = Scratch::new("cfg-namedeadline");
+    let home = home(&dir);
+    let at = |json: &str| {
+        Config::resolve(Raw::from_json(json).unwrap(), Some(&home))
+            .unwrap()
+            .name_timeout
+    };
+    assert_eq!(at("{}"), Duration::from_secs(15));
+    assert_eq!(at(r#"{"name_model": "apple"}"#), Duration::from_secs(15));
+    assert_eq!(
+        at(r#"{"name_model": "claude:haiku"}"#),
+        Duration::from_secs(30)
+    );
+    assert_eq!(
+        at(r#"{"name_model": "apple", "name_timeout_seconds": 40}"#),
+        Duration::from_secs(40)
+    );
 }
 
 #[test]
@@ -883,7 +989,8 @@ fn the_name_model_obeys_the_remote_endpoint_rule() {
 }
 
 #[test]
-fn a_printed_null_name_model_reads_back_as_not_set() {
+fn a_printed_null_name_model_reads_back_as_none() {
     let raw = Raw::from_json(r#"{"name_model": null}"#).unwrap();
-    assert_eq!(raw.name_model, None);
+    assert_eq!(raw.name_model.as_deref(), Some("none"));
+    assert_eq!(Raw::from_json("{}").unwrap().name_model, None);
 }

@@ -121,7 +121,7 @@ fn power_on_with_paper_waits_the_settle_delay_then_runs_one_job() {
     assert_eq!(
         run.notices,
         [Notice::Published {
-            name: "Scan 2026-12-06 14.30.12.pdf".to_owned(),
+            name: "2026-12-06 Scan.pdf".to_owned(),
             pages: 3,
             incomplete: false,
             model_named: false,
@@ -379,7 +379,7 @@ fn an_incomplete_document_from_a_failed_job_is_announced_as_such() {
         run.notices,
         [
             Notice::Published {
-                name: "Scan 2026-12-06 14.30.12 (incomplete).pdf".to_owned(),
+                name: "2026-12-06 Scan (incomplete).pdf".to_owned(),
                 pages: 1,
                 incomplete: true,
                 model_named: false,

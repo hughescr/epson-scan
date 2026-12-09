@@ -14,6 +14,9 @@
 //!   the scanner is still reachable, and the feeder state if known.
 //! * [`name`]: the document's name, with the extension point for a
 //!   model-generated one.
+//! * [`scanner_name`]: the scanner's make and model for the file's metadata,
+//!   asked after the scan, in a session of its own, and never at the scan's
+//!   cost.
 //! * [`cli`]: the command line.
 //!
 //! [`Spool`]: crate::spool::Spool
@@ -23,6 +26,7 @@ pub mod cli;
 pub mod job;
 pub mod name;
 pub mod outcome;
+pub mod scanner_name;
 #[cfg(test)]
 pub(crate) mod testkit;
 

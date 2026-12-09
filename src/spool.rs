@@ -25,7 +25,8 @@
 //!   processing attempts have not ended, the chosen base name and its source
 //!   (`base_name`, `name_source`: `explicit`, `model` or `default`; recorded
 //!   before anything is staged, optional so that a version 2 manifest written
-//!   before these fields existed still reads), the publish intent (the name
+//!   before these fields existed still reads), the scanner's make and model
+//!   as it reported them (`scanner`, optional), the publish intent (the name
 //!   about to be taken and the PDF's SHA-256 and length), the published path,
 //!   and per side its index, sheet, face (`front` or `back`), byte length,
 //!   `complete` and `blank`. Apart from a base name and paths that a model
@@ -200,7 +201,7 @@ pub enum NameSource {
     Explicit,
     /// A model's title (`--name-model`): document text, never logged.
     Model,
-    /// `Scan YYYY-MM-DD HH.MM.SS`.
+    /// No description: `YYYY-MM-DD Scan`.
     Default,
 }
 
@@ -225,9 +226,13 @@ impl NameSource {
     }
 }
 
-/// The document's base name (no extension, no incomplete suffix, no
-/// number), recorded before anything is staged so that a recovered job
-/// publishes under exactly this name and never asks a model again.
+/// The document's name as chosen, recorded before anything is staged so that
+/// a recovered job publishes under exactly this name and never asks a model
+/// again. `base` is the text the source gives: the `--name` for
+/// [`NameSource::Explicit`], the description (a model's title) for
+/// [`NameSource::Model`], `Scan` for [`NameSource::Default`];
+/// [`crate::scan::name::base_name`] makes the file name from it and the
+/// job's start, which the manifest also keeps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedName {
     pub base: String,
@@ -505,6 +510,11 @@ pub struct Manifest {
     /// (`base_name` and `name_source`; optional, so a version 2 manifest
     /// written before they existed still reads, as `None`).
     pub name: Option<RecordedName>,
+    /// The scanner's make and model as the scanner reported them
+    /// (`scanner`; optional): the file's `kMDItemWhereFroms`. Learned after
+    /// the scan, in a session of its own ([`crate::scan::scanner_name`]), so
+    /// a recovered job still has it unless that never ran or failed.
+    pub scanner: Option<String>,
     pub intent: Option<PublishIntent>,
     /// The published document's path, once there is one.
     pub published: Option<String>,
@@ -582,6 +592,7 @@ impl Manifest {
             "attempts": self.attempts,
             "base_name": self.name.as_ref().map(|n| n.base.as_str()),
             "name_source": self.name.as_ref().map(|n| n.source.name()),
+            "scanner": self.scanner,
             "intent": self.intent.as_ref().map(|i| json!({
                 "path": i.path.to_string_lossy(),
                 "sha256": hex(&i.sha256),
@@ -699,6 +710,7 @@ impl Manifest {
             state: JobState::from_name(&string(&doc, "state")?)?,
             attempts: number(&doc, "attempts")?,
             name: recorded,
+            scanner: optional_string(&doc, "scanner")?,
             intent,
             published: optional_string(&doc, "published")?,
             sides,
@@ -1122,6 +1134,7 @@ impl Spool {
                 state: JobState::Open,
                 attempts: 0,
                 name: None,
+                scanner: None,
                 intent: None,
                 published: None,
                 sides: Vec::new(),
@@ -1385,6 +1398,20 @@ impl Spool {
         let before = self.manifest.name.replace(name);
         if let Err(e) = self.write_manifest() {
             self.manifest.name = before;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Record the scanner's make and model (as [`crate::filemeta`] labels it)
+    /// and write the manifest.
+    ///
+    /// # Errors
+    /// The manifest write's error.
+    pub fn set_scanner(&mut self, label: &str) -> Result<(), SpoolError> {
+        let before = self.manifest.scanner.replace(label.to_owned());
+        if let Err(e) = self.write_manifest() {
+            self.manifest.scanner = before;
             return Err(e);
         }
         Ok(())

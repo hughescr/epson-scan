@@ -21,14 +21,14 @@ use crate::scan::outcome::{
     Document, Failure, JobResult, Link, NoDocument, ScanEnd, ScannerStatus, SpoolFate,
 };
 use crate::scan::testkit::{
-    BLANK, BLANK_GREY, FakeReader, FakeVision, PENCIL, Sees, TEXT_A, TEXT_B, pdf_page_count,
-    pdf_page_text,
+    BLANK, BLANK_GREY, FakeReader, FakeVision, PENCIL, Sees, TEXT_A, TEXT_B, pdf_info,
+    pdf_page_count, pdf_page_text,
 };
 use crate::spool::{JobParams, MANIFEST_NAME, Manifest, NameSource, Phase, RecordedName, Spool};
 use crate::testdir::Scratch;
 use crate::trigger::Feeder;
 
-const STEM: &str = "Scan 2026-12-06 14.30.12";
+const STEM: &str = "2026-12-06 Scan";
 
 fn started() -> DateTime<FixedOffset> {
     FixedOffset::west_opt(8 * 3600)
@@ -167,16 +167,22 @@ fn run_named(
     vision: &FakeVision,
     suggester: &dyn NameSuggester,
 ) -> Ran {
+    run_at(spool, acquired, settings, vision, suggester, started())
+}
+
+/// [`run_named`] for a job that was scanned at `scan_time`.
+fn run_at(
+    spool: Spool,
+    acquired: Acquired,
+    settings: &Settings<'_>,
+    vision: &FakeVision,
+    suggester: &dyn NameSuggester,
+    scan_time: DateTime<FixedOffset>,
+) -> Ran {
     let mut err = Vec::new();
     let recognize = |images: &[Vec<u8>]| vision.recognize(images);
     let result = finish(
-        spool,
-        acquired,
-        settings,
-        &recognize,
-        suggester,
-        started(),
-        &mut err,
+        spool, acquired, settings, &recognize, suggester, scan_time, &mut err,
     );
     Ran {
         result,
@@ -843,7 +849,10 @@ fn the_incomplete_suffix_follows_a_given_or_suggested_name() {
         &vision,
         &Fixed,
     );
-    assert_eq!(d.out_names(), ["Electric bill (incomplete).pdf"]);
+    assert_eq!(
+        d.out_names(),
+        ["2026-12-06 Scan of Electric bill (incomplete).pdf"]
+    );
 }
 
 #[test]
@@ -984,7 +993,7 @@ fn an_existing_name_is_numbered_not_replaced() {
     let Document::Published { path, .. } = ran.result.document else {
         panic!()
     };
-    assert_eq!(path, d.out.join(format!("{STEM} (2).pdf")));
+    assert_eq!(path, d.out.join(format!("{STEM}-1.pdf")));
 }
 
 // ---- readers and options reaching the pipeline ------------------------------------------------------------------------
@@ -1065,7 +1074,7 @@ fn the_suggester_gets_the_first_kept_pages_text_and_its_name_is_used() {
     // The blank first side is dropped; the first kept page is TEXT_A.
     let spool = spool_with(&d.scratch, &[BLANK, TEXT_A], false);
     let ran = run_named(spool, complete(), &settings(&d.out), &vision, &suggester);
-    assert_eq!(d.out_names(), ["Electric bill.pdf"]);
+    assert_eq!(d.out_names(), ["2026-12-06 Scan of Electric bill.pdf"]);
     let seen = suggester.seen.borrow();
     assert_eq!(seen.len(), 1);
     assert!(seen[0].contains("Total amount due"), "{:?}", seen[0]);
@@ -1194,7 +1203,7 @@ fn a_model_title_names_the_file_with_the_scan_date() {
     let namer = model.namer();
     let ran = run_titled(&d, &namer, &[TEXT_A], complete());
     // The scan date is 2026-12-06 14:30 local, whatever the UTC date.
-    assert_eq!(d.out_names(), ["2026-12-06 Acme Electric Bill.pdf"]);
+    assert_eq!(d.out_names(), ["2026-12-06 Scan of Acme Electric Bill.pdf"]);
     assert!(matches!(
         ran.result.document,
         Document::Published {
@@ -1237,7 +1246,7 @@ fn the_model_gets_the_first_kept_pages_text_only() {
     // The account number is masked, the date and the word kept.
     assert!(seen[0].text.contains("#### #### ####"), "{}", seen[0].text);
     assert!(seen[0].text.contains("12/31/2026"), "{}", seen[0].text);
-    assert_eq!(d.out_names(), ["2026-12-06 Bank Statement.pdf"]);
+    assert_eq!(d.out_names(), ["2026-12-06 Scan of Bank Statement.pdf"]);
 }
 
 #[test]
@@ -1272,6 +1281,77 @@ fn every_failure_falls_back_to_the_default_name_and_logs_only_its_category() {
         );
         assert!(!ran.stderr.contains("ZEBRAFISH"), "{}", ran.stderr);
         assert_eq!(model.calls(), 1, "one attempt, no retry");
+    }
+}
+
+#[test]
+fn the_apple_model_names_the_file() {
+    use crate::namegen::testkit::FakeBridge;
+    let d = dirs();
+    let bridge = FakeBridge::titling("Acme Electric Bill");
+    let namer = bridge.namer();
+    let ran = run_titled(&d, &namer, &[TEXT_A], complete());
+    assert_eq!(d.out_names(), ["2026-12-06 Scan of Acme Electric Bill.pdf"]);
+    assert_eq!(bridge.calls(), 1);
+    assert!(ran.stderr.contains("name: model"), "{}", ran.stderr);
+}
+
+#[test]
+fn an_unavailable_apple_model_still_publishes_under_the_default_name() {
+    use crate::namegen::apple::{BridgeError, Unavailable};
+    use crate::namegen::testkit::FakeBridge;
+    let cases = [
+        (
+            FakeBridge::unavailable(&Unavailable::AppleIntelligenceNotEnabled),
+            "name: default (model unavailable: Apple Intelligence is turned off",
+        ),
+        (
+            FakeBridge::unavailable(&Unavailable::NotBuilt(
+                crate::namegen::apple::NotBuilt::Failed,
+            )),
+            "name: default (model unavailable: this scand was built without",
+        ),
+        (
+            FakeBridge::unavailable(&Unavailable::Missing(std::path::PathBuf::from(
+                "/opt/scand/scand-apple-name",
+            ))),
+            "name: default (model unavailable: the Apple model helper is not installed beside scand",
+        ),
+        (
+            FakeBridge::failing(BridgeError::Refused),
+            "name: default (model refused)",
+        ),
+        (
+            FakeBridge::failing(BridgeError::Timeout(std::time::Duration::from_secs(30))),
+            "name: default (timeout: timed out after 30 s; the model is not asked again for 10 minutes)",
+        ),
+        (
+            FakeBridge::failing(BridgeError::Failed),
+            "name: default (model error)",
+        ),
+        (
+            FakeBridge::failing(BridgeError::Protocol(crate::namegen::apple::Fault::NotJson)),
+            "name: default (model error: the Apple model helper failed: its answer is not a JSON object; the model is not asked again for 10 minutes)",
+        ),
+    ];
+    for (bridge, logged) in cases {
+        let d = dirs();
+        let namer = bridge.namer();
+        let ran = run_titled(&d, &namer, &[TEXT_A], complete());
+        assert_eq!(d.out_names(), [format!("{STEM}.pdf")], "{logged}");
+        assert!(
+            matches!(
+                ran.result.document,
+                Document::Published {
+                    incomplete: false,
+                    ..
+                }
+            ),
+            "{logged}"
+        );
+        assert!(ran.stderr.contains(logged), "{logged}: {}", ran.stderr);
+        assert!(!ran.stderr.contains("ZEBRAFISH"), "{}", ran.stderr);
+        assert_eq!(bridge.calls(), 1, "one attempt, no retry");
     }
 }
 
@@ -1338,7 +1418,7 @@ fn the_incomplete_suffix_follows_a_model_title() {
     let ran = run(spool, failed(Failure::Stalled), &s, &vision);
     assert_eq!(
         d.out_names(),
-        ["2026-12-06 Acme Electric Bill (incomplete).pdf"]
+        ["2026-12-06 Scan of Acme Electric Bill (incomplete).pdf"]
     );
     assert!(matches!(
         ran.result.document,
@@ -1352,7 +1432,7 @@ fn the_incomplete_suffix_follows_a_model_title() {
 #[test]
 fn a_taken_model_name_is_numbered_and_the_other_file_is_untouched() {
     let d = dirs();
-    let taken = d.out.join("2026-12-06 Acme Electric Bill.pdf");
+    let taken = d.out.join("2026-12-06 Scan of Acme Electric Bill.pdf");
     fs::write(&taken, b"mine").unwrap();
     let model = Scripted::titling("Acme Electric Bill");
     let namer = model.namer();
@@ -1361,19 +1441,18 @@ fn a_taken_model_name_is_numbered_and_the_other_file_is_untouched() {
     let Document::Published { path, .. } = ran.result.document else {
         panic!()
     };
-    assert_eq!(path, d.out.join("2026-12-06 Acme Electric Bill (2).pdf"));
+    assert_eq!(
+        path,
+        d.out.join("2026-12-06 Scan of Acme Electric Bill-1.pdf")
+    );
 }
 
 #[test]
 fn a_job_with_a_recorded_name_publishes_under_exactly_that_name_and_never_asks_the_model() {
-    // Titles that end the way a numbered or incomplete file name does are
-    // kept whole: the recorded base name is used exactly, not re-derived
-    // from a path.
-    for base in [
-        "2026-12-06 Recorded Title",
-        "2026-12-06 Minutes (2)",
-        "2026-12-06 Draft (incomplete)",
-    ] {
+    // Descriptions that end the way a numbered or incomplete file name does
+    // are kept whole: the recorded description is used exactly, not
+    // re-derived from a path.
+    for base in ["Recorded Title", "Minutes-1", "Draft (incomplete)"] {
         let d = dirs();
         let vision = FakeVision::standard();
         let model = Scripted::titling("A Different Title");
@@ -1389,7 +1468,11 @@ fn a_job_with_a_recorded_name_publishes_under_exactly_that_name_and_never_asks_t
         s.name_model = Some(&namer);
         let ran = run(spool, complete(), &s, &vision);
         assert_eq!(model.calls(), 0, "{base}");
-        assert_eq!(d.out_names(), [format!("{base}.pdf")], "{base}");
+        assert_eq!(
+            d.out_names(),
+            [format!("2026-12-06 Scan of {base}.pdf")],
+            "{base}"
+        );
         assert!(ran.stderr.contains("name: recorded"), "{}", ran.stderr);
         assert!(!ran.stderr.contains(base), "{base}: {}", ran.stderr);
         assert!(matches!(
@@ -1411,7 +1494,7 @@ fn a_recorded_name_of_an_incomplete_job_gets_one_suffix() {
     let mut spool = spool_with(&d.scratch, &[TEXT_A], true);
     spool
         .set_name(RecordedName {
-            base: "2026-12-06 Recorded Title".to_owned(),
+            base: "Recorded Title".to_owned(),
             source: NameSource::Model,
         })
         .unwrap();
@@ -1421,7 +1504,7 @@ fn a_recorded_name_of_an_incomplete_job_gets_one_suffix() {
     assert_eq!(model.calls(), 0);
     assert_eq!(
         d.out_names(),
-        ["2026-12-06 Recorded Title (incomplete).pdf"]
+        ["2026-12-06 Scan of Recorded Title (incomplete).pdf"]
     );
 }
 
@@ -1448,7 +1531,7 @@ fn the_chosen_name_and_its_source_are_recorded_before_anything_is_staged() {
     fault::reset();
     assert!(crashed);
     let recorded = manifest_in(&dir).name.expect("the name is recorded");
-    assert_eq!(recorded.base, format!("2026-12-06 {TITLE}"));
+    assert_eq!(recorded.base, TITLE);
     assert_eq!(recorded.source, NameSource::Model);
     // The staging file is there, named after the job, never the title.
     let staged = d.out_names();
@@ -1483,9 +1566,57 @@ fn a_stop_that_arrives_during_naming_stages_nothing() {
     let m = manifest_in(&dir);
     assert_eq!(
         m.name.map(|n| n.base),
-        Some("2026-12-06 Acme Electric Bill".to_owned())
+        Some("Acme Electric Bill".to_owned())
     );
     assert!(m.intent.is_none());
+}
+
+#[test]
+fn a_stop_that_abandons_the_apple_request_records_no_name_and_stages_nothing() {
+    use crate::namegen::NameModel;
+    use crate::namegen::apple::{Answer, Availability, Bridge, BridgeError, Request};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    /// The daemon is told to stop while the model is asked; the bridge
+    /// gives up at once, as the process bridge does.
+    struct StoppedWhileAsked(Arc<AtomicBool>, Arc<AtomicUsize>);
+    impl Bridge for StoppedWhileAsked {
+        fn check(&self) -> Availability {
+            Availability::Available {
+                context_tokens: 8192,
+            }
+        }
+        fn name(&self, _: &Request<'_>, stop: Option<&AtomicBool>) -> Result<Answer, BridgeError> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            self.0.store(true, Ordering::SeqCst);
+            assert!(stop.is_some_and(|s| s.load(Ordering::SeqCst)));
+            Err(BridgeError::Stopped)
+        }
+    }
+    let d = dirs();
+    let stop = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let namer = NameModel::apple(Box::new(StoppedWhileAsked(
+        Arc::clone(&stop),
+        Arc::clone(&calls),
+    )));
+    let vision = FakeVision::standard();
+    let spool = spool_with(&d.scratch, &[TEXT_A], false);
+    let dir = spool.dir().to_path_buf();
+    let mut s = settings(&d.out);
+    s.name_model = Some(&namer);
+    s.stop = Some(&stop);
+    let ran = run(spool, complete(), &s, &vision);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        ran.result.document,
+        Document::NotPublished(NoDocument::Deferred)
+    );
+    assert!(d.out_names().is_empty(), "{:?}", d.out_names());
+    let m = manifest_in(&dir);
+    assert!(m.name.is_none(), "no name is recorded");
+    assert!(m.intent.is_none());
+    assert!(!ran.stderr.contains("name: default"), "{}", ran.stderr);
 }
 
 #[test]
@@ -1500,7 +1631,11 @@ fn the_title_is_in_the_file_name_but_in_no_log_line() {
         let spool = spool_with(&d.scratch, &[TEXT_A], false);
         match scenario {
             "taken" => {
-                fs::write(d.out.join(format!("2026-12-06 {TITLE}.pdf")), b"mine").unwrap();
+                fs::write(
+                    d.out.join(format!("2026-12-06 Scan of {TITLE}.pdf")),
+                    b"mine",
+                )
+                .unwrap();
             }
             "unwritable" => {
                 fs::set_permissions(&d.out, fs::Permissions::from_mode(0o500)).unwrap();
@@ -1574,10 +1709,304 @@ fn a_job_that_did_not_publish_keeps_its_model_name_for_the_next_start() {
     assert_eq!(
         m.name,
         Some(RecordedName {
-            base: "2026-12-06 ZEBRAFISHTITLE Statement".to_owned(),
+            base: "ZEBRAFISHTITLE Statement".to_owned(),
             source: NameSource::Model,
         })
     );
     assert!(m.intent.is_none());
     assert!(!ran.stderr.contains("ZEBRAFISH"), "{}", ran.stderr);
+}
+
+// ---- the file name's date, the number after a clash, and the metadata --------------------------------
+
+fn published_path(ran: &Ran) -> PathBuf {
+    match &ran.result.document {
+        Document::Published { path, .. } => path.clone(),
+        other @ Document::NotPublished(_) => panic!("not published: {other:?}"),
+    }
+}
+
+/// The where-from attribute of the file at `path`, if it has one.
+fn where_from(path: &Path) -> Option<Vec<u8>> {
+    let mut buf = vec![0_u8; 1024];
+    rustix::fs::getxattr(path, crate::filemeta::WHERE_FROMS, &mut buf)
+        .ok()
+        .map(|n| {
+            buf.truncate(n);
+            buf
+        })
+}
+
+/// A job at `scan_time` whose first page [`TEXT_A`] a model titles
+/// `title` (or, with `None`, no model).
+fn run_scanned_at(
+    d: &Dirs,
+    scan_time: DateTime<FixedOffset>,
+    title: Option<&str>,
+    scanner: Option<&str>,
+    given: Option<&str>,
+    acquired: Acquired,
+) -> Ran {
+    let vision = FakeVision::standard();
+    let mut spool = spool_with(&d.scratch, &[TEXT_A], false);
+    if let Some(scanner) = scanner {
+        spool.set_scanner(scanner).unwrap();
+    }
+    let model = title.map(Scripted::titling);
+    let namer = model.as_ref().map(Scripted::namer);
+    let mut s = settings(&d.out);
+    s.name_model = namer.as_ref();
+    s.name = given;
+    run_at(spool, acquired, &s, &vision, &NoSuggestion, scan_time)
+}
+
+#[test]
+fn the_name_is_dated_with_the_scan_time_whenever_the_job_is_finished() {
+    // Scanned at 23:59:58 on the 6th, finished after midnight: the 6th, the
+    // day of the scan. (The job is given the scan time, not the clock.)
+    let late = FixedOffset::west_opt(8 * 3600)
+        .unwrap()
+        .with_ymd_and_hms(2026, 12, 6, 23, 59, 58)
+        .unwrap();
+    let d = dirs();
+    let ran = run_scanned_at(&d, late, Some("Letter"), None, None, complete());
+    assert_eq!(d.out_names(), ["2026-12-06 Scan of Letter.pdf"]);
+    drop(ran);
+    // Three seconds later is the next day.
+    let early = late + chrono::TimeDelta::seconds(5);
+    let d = dirs();
+    let _ = run_scanned_at(&d, early, Some("Letter"), None, None, complete());
+    assert_eq!(d.out_names(), ["2026-12-07 Scan of Letter.pdf"]);
+    // And the same without a description.
+    let d = dirs();
+    let _ = run_scanned_at(&d, late, None, None, None, complete());
+    assert_eq!(d.out_names(), ["2026-12-06 Scan.pdf"]);
+}
+
+#[test]
+fn a_clash_takes_the_next_free_number_after_the_name() {
+    let d = dirs();
+    fs::write(d.out.join("2026-12-06 Scan.pdf"), b"zero").unwrap();
+    fs::write(d.out.join("2026-12-06 Scan-1.pdf"), b"one").unwrap();
+    let ran = run_scanned_at(&d, started(), None, None, None, complete());
+    assert_eq!(
+        published_path(&ran),
+        d.out.join("2026-12-06 Scan-2.pdf"),
+        "an existing -1 is skipped"
+    );
+    assert_eq!(
+        fs::read(d.out.join("2026-12-06 Scan.pdf")).unwrap(),
+        b"zero"
+    );
+    assert_eq!(
+        fs::read(d.out.join("2026-12-06 Scan-1.pdf")).unwrap(),
+        b"one"
+    );
+    // The next one is -3, and the manifest's intent named each name taken.
+    let again = run_scanned_at(&dirs_reusing(&d), started(), None, None, None, complete());
+    assert_eq!(published_path(&again), d.out.join("2026-12-06 Scan-3.pdf"));
+}
+
+/// A second job into the same output folder (its own spool).
+fn dirs_reusing(d: &Dirs) -> Dirs {
+    Dirs {
+        scratch: Scratch::new("job-again"),
+        out: d.out.clone(),
+    }
+}
+
+#[test]
+fn the_number_of_an_incomplete_document_follows_its_suffix() {
+    let d = dirs();
+    fs::write(
+        d.out.join("2026-12-06 Scan of Letter (incomplete).pdf"),
+        b"x",
+    )
+    .unwrap();
+    let ran = run_scanned_at(
+        &d,
+        started(),
+        Some("Letter"),
+        None,
+        None,
+        failed(Failure::Stalled),
+    );
+    assert_eq!(
+        published_path(&ran),
+        d.out.join("2026-12-06 Scan of Letter (incomplete)-1.pdf")
+    );
+}
+
+#[test]
+fn a_given_name_is_numbered_but_never_dated() {
+    let d = dirs();
+    fs::write(d.out.join("Tax 2026.pdf"), b"x").unwrap();
+    let ran = run_scanned_at(
+        &d,
+        started(),
+        Some("Ignored"),
+        None,
+        Some("Tax 2026"),
+        complete(),
+    );
+    assert_eq!(published_path(&ran), d.out.join("Tax 2026-1.pdf"));
+    let pdf = fs::read(published_path(&ran)).unwrap();
+    assert_eq!(pdf_info(&pdf, "Title").as_deref(), Some("Tax 2026"));
+}
+
+#[test]
+fn the_longest_description_and_every_suffix_fit_a_file_name() {
+    // 50 four-byte characters, the longest title a name allows (200 bytes).
+    let title = "\u{1f4c4}".repeat(50);
+    assert_eq!(title.len(), 200);
+    let d = dirs();
+    let vision = FakeVision::standard();
+    let mut spool = spool_with(&d.scratch, &[TEXT_A], true);
+    spool
+        .set_name(RecordedName {
+            base: title.clone(),
+            source: NameSource::Model,
+        })
+        .unwrap();
+    let ran = run(spool, failed(Failure::Stalled), &settings(&d.out), &vision);
+    let first = published_path(&ran);
+    let name = first.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(name.len() <= 255, "{}", name.len());
+    assert!(name.starts_with("2026-12-06 Scan of "), "{name}");
+    assert!(
+        name.ends_with(&format!("{title} (incomplete).pdf")),
+        "{name}"
+    );
+}
+
+#[test]
+fn a_scanned_document_carries_its_title_dates_and_the_scanners_name() {
+    let d = dirs();
+    let ran = run_scanned_at(
+        &d,
+        started(),
+        Some("Acme Electric Bill"),
+        Some("EPSON ES-C320W"),
+        None,
+        complete(),
+    );
+    let path = published_path(&ran);
+    let pdf = fs::read(&path).unwrap();
+    // The title is the description alone: no date, no "Scan of".
+    assert_eq!(
+        pdf_info(&pdf, "Title").as_deref(),
+        Some("Acme Electric Bill")
+    );
+    assert_eq!(
+        pdf_info(&pdf, "CreationDate").as_deref(),
+        Some("D:20261206143012-08'00'")
+    );
+    assert_eq!(
+        pdf_info(&pdf, "ModDate").as_deref(),
+        Some("D:20261206143012-08'00'")
+    );
+    // No `/Creator`: Spotlight would show it as the author.
+    assert_eq!(pdf_info(&pdf, "Creator"), None);
+    assert_eq!(pdf_info(&pdf, "Keywords").as_deref(), Some("scan"));
+    assert!(pdf_info(&pdf, "Producer").unwrap().starts_with("scand "));
+    assert_eq!(pdf_info(&pdf, "Author"), None);
+    assert_eq!(pdf_info(&pdf, "Subject"), None);
+    // The file: where it came from, and when it was made.
+    assert_eq!(
+        where_from(&path).unwrap(),
+        crate::filemeta::where_froms_plist("EPSON ES-C320W")
+    );
+    let meta = fs::metadata(&path).unwrap();
+    let when = std::time::SystemTime::from(started());
+    assert_eq!(meta.modified().unwrap(), when);
+    assert_eq!(meta.created().unwrap(), when);
+    assert!(ran.result.warnings.is_empty(), "{:?}", ran.result.warnings);
+}
+
+#[test]
+fn without_a_description_the_title_is_scan_and_with_a_name_it_is_the_name() {
+    let d = dirs();
+    let ran = run_scanned_at(&d, started(), None, None, None, complete());
+    let pdf = fs::read(published_path(&ran)).unwrap();
+    assert_eq!(pdf_info(&pdf, "Title").as_deref(), Some("Scan"));
+    let d = dirs();
+    let ran = run_scanned_at(&d, started(), None, None, Some("Tax 2026"), complete());
+    let pdf = fs::read(published_path(&ran)).unwrap();
+    assert_eq!(pdf_info(&pdf, "Title").as_deref(), Some("Tax 2026"));
+}
+
+#[test]
+fn an_unknown_scanner_leaves_out_the_where_from_but_not_the_times() {
+    let d = dirs();
+    let ran = run_scanned_at(&d, started(), None, None, None, complete());
+    let path = published_path(&ran);
+    assert_eq!(where_from(&path), None);
+    assert_eq!(
+        fs::metadata(&path).unwrap().modified().unwrap(),
+        std::time::SystemTime::from(started())
+    );
+}
+
+#[test]
+fn a_failure_to_set_the_attribute_is_logged_once_without_text_and_the_publish_succeeds() {
+    use crate::publish::fault::{self, Point};
+    let d = dirs();
+    fault::reset();
+    fault::fail_at(Point::FileMetadata, 0);
+    let ran = run_scanned_at(
+        &d,
+        started(),
+        Some("ZEBRAFISHTITLE Statement"),
+        Some("EPSON ES-C320W"),
+        None,
+        complete(),
+    );
+    fault::reset();
+    let path = published_path(&ran);
+    assert_eq!(pdf_page_count(&fs::read(&path).unwrap()), 1);
+    assert_eq!(where_from(&path), None, "the attribute failed");
+    let about: Vec<&String> = ran
+        .result
+        .warnings
+        .iter()
+        .filter(|w| w.contains("metadata"))
+        .collect();
+    assert_eq!(about.len(), 1, "{:?}", ran.result.warnings);
+    assert_eq!(
+        ran.stderr.matches("metadata could not be set").count(),
+        1,
+        "{}",
+        ran.stderr
+    );
+    for text in [about[0].as_str(), ran.stderr.as_str()] {
+        assert!(!text.contains("ZEBRAFISH"), "{text}");
+        assert!(
+            !text.contains("Invoice") && !text.contains("Roma"),
+            "{text}"
+        );
+    }
+    // The spool is gone as for any publish: the failure was not one.
+    assert_eq!(ran.result.spool, SpoolFate::Removed);
+    assert!(ran.result.is_finished());
+}
+
+#[test]
+fn the_scanners_serial_number_is_nowhere_in_the_document() {
+    let d = dirs();
+    let ran = run_scanned_at(
+        &d,
+        started(),
+        None,
+        Some("EPSON ES-C320W"),
+        None,
+        complete(),
+    );
+    let path = published_path(&ran);
+    let pdf = fs::read(&path).unwrap();
+    let text = String::from_utf8_lossy(&pdf);
+    assert!(
+        !text.contains("ZZZZ") && !text.contains("ES-C320W"),
+        "the PDF"
+    );
+    assert!(!ran.stderr.contains("ZZZZ"));
 }

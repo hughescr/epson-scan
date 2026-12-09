@@ -22,8 +22,8 @@
 //! Vision time limit and privacy options are those of `scand process`
 //! (see [`crate::pipeline::cli`]); the scan knows which sides are the two
 //! faces of one sheet ([`crate::spool::sheet_pairs`]), so
-//! `--bleed-through remove` (the default) needs no `--duplex`. `--name-model` (off by default) asks a
-//! model for the document's title; see [`crate::namegen`] for what it sends.
+//! `--bleed-through remove` (the default) needs no `--duplex`. `--name-model` (Apple's on-device model
+//! by default; `none` turns it off) asks a model for the document's title; see [`crate::namegen`] for what it sends.
 //! The order of events, and why:
 //!
 //! 1. Parse the command line (a usage error exits 2 before anything else).
@@ -41,7 +41,12 @@
 //! 4. [`acquire`]: lock, status, scan, release. With
 //!    `--record` the connection is wrapped so the transcript holds every
 //!    byte of the session, **the page images included**.
-//! 5. [`finish`]: blank sides, pipeline, publish.
+//! 5. If there are sides to publish, the scanner's make and model for the
+//!    file's "Where from" ([`scanner_name`]): a separate, short session
+//!    after the scanner was released, best effort, asked once per process;
+//!    never part of the `--record` transcript, and its failure changes
+//!    nothing about the job.
+//! 6. [`finish`]: blank sides, pipeline, publish.
 //!
 //! Standard output gets the published document's path and nothing else;
 //! standard error gets counts, indices, timings and paths, never document
@@ -64,6 +69,7 @@ use super::name::{self, NameSuggester, NoSuggestion};
 use super::outcome::{
     Document, EXIT_FAILED, EXIT_USAGE, Failure, JobResult, Link, ScanEnd, ScannerStatus,
 };
+use super::scanner_name::{self, Named};
 use crate::blank::{MAX_DARK_FRACTION, MAX_THRESHOLD};
 use crate::bleed;
 use crate::esci2::session::{ScanLimits, sleep_idle};
@@ -163,8 +169,8 @@ pub struct Args {
     /// The configurable part of each Vision read's limit, in seconds
     /// (`--vision-timeout`).
     pub vision_timeout: u64,
-    /// The model that writes the title: `--name-model`, unless
-    /// `--name-context none`.
+    /// The model that writes the title: `--name-model` (`apple` by default),
+    /// unless it is `none` or `--name-context` is `none`.
     pub name_model: Option<NameModel>,
     pub name_context: NameContext,
     pub name_timeout: Duration,
@@ -362,7 +368,8 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
         .collect::<Result<Vec<_>, _>>()?;
     distinct(&reader_specs).map_err(|e| format!("--reader: {e}"))?;
     let name_context = name_context.unwrap_or_default();
-    let name_timeout = name_timeout.unwrap_or(namegen::DEFAULT_TIMEOUT);
+    let name_timeout =
+        name_timeout.unwrap_or_else(|| namegen::default_timeout(name_spec.as_deref()));
     let name_model = namegen::build(
         name_spec.as_deref(),
         name_context,
@@ -493,6 +500,9 @@ pub fn connect_addr(address: std::net::SocketAddr) -> io::Result<TcpStream> {
 /// directory for the default directories.
 pub struct Hooks<'a, C> {
     pub connect: C,
+    /// The scanner's make and model for the file's `kMDItemWhereFroms`, asked
+    /// after the scan (see [`scanner_name`]); production: [`scanner_name::lookup`].
+    pub scanner_name: &'a dyn Fn(&str, u16) -> Named,
     pub recognize: Recognize<'a>,
     pub now: &'a dyn Fn() -> DateTime<FixedOffset>,
     pub suggester: &'a dyn NameSuggester,
@@ -518,6 +528,7 @@ pub fn run(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         err,
         Hooks {
             connect: |host: &str, port: u16| connect_scanner(host, port),
+            scanner_name: &scanner_name::lookup,
             recognize: &vision_recognize,
             now: &name::local_now,
             suggester: &NoSuggestion,
@@ -577,6 +588,7 @@ where
     let started = (hooks.now)();
     let Hooks {
         connect,
+        scanner_name: ask_name,
         recognize,
         suggester,
         idle,
@@ -650,6 +662,19 @@ where
         }
         Ok(io) => scan_session(io, record, &mut spool, &para, idle),
     };
+
+    // The scan is over and the scanner released. Only now, and only for a job
+    // with something to publish, the scanner is asked what it is, in a
+    // session of its own (never part of the `--record` transcript).
+    scanner_name::learn(
+        &mut spool,
+        &acquired.end,
+        parsed.on_failure,
+        || ask_name(&parsed.host, parsed.port),
+        &mut |line| {
+            let _ = writeln!(err, "scand scan: {line}");
+        },
+    );
 
     let settings = job_settings(&parsed, &out_dir);
     let result = finish(

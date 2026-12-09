@@ -10,6 +10,13 @@
 //! JPEG at [`JPEG_QUALITY`]; the given resolution for both axes; 1 MiB
 //! blocks; an 8.5 x 14 in acquisition area.
 //!
+//! # The scanner's name
+//!
+//! The scan session never sends `INFO`: nothing in it can fail or wait for
+//! the sake of the file's `kMDItemWhereFroms`. The make and model are asked
+//! for only after this module has returned and the scanner is released, in a
+//! separate short session ([`super::scanner_name`]).
+//!
 //! # Status
 //!
 //! The design asks for a status check before the scan. The session's `scan`

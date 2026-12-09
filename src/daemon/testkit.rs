@@ -84,7 +84,7 @@ pub(crate) fn scanned_ok() -> JobResult {
             feeder: Some(Feeder::Empty),
         },
         Document::Published {
-            path: PathBuf::from("/Users/Shared/Desktop/Scan 2026-12-06 14.30.12.pdf"),
+            path: PathBuf::from("/Users/Shared/Desktop/2026-12-06 Scan.pdf"),
             pages: 3,
             incomplete: false,
             model_named: false,
@@ -114,7 +114,7 @@ pub(crate) fn jammed_after_two_sides() -> JobResult {
     let mut r = jammed();
     r.sides_scanned = 2;
     r.document = Document::Published {
-        path: PathBuf::from("/Users/Shared/Desktop/Scan 2026-12-06 14.30.12 (incomplete).pdf"),
+        path: PathBuf::from("/Users/Shared/Desktop/2026-12-06 Scan (incomplete).pdf"),
         pages: 1,
         incomplete: true,
         model_named: false,

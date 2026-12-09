@@ -24,7 +24,9 @@
 //! ([`Group::spawn_registered`]), and [`stop_all`] (the program's shutdown,
 //! on every exit path) kills and reaps every registered group and refuses
 //! every later spawn, so a job thread that is still running cannot start a
-//! new server after it.
+//! new server after it. The Apple name model's helper
+//! ([`crate::namegen::apple`]) is registered the same way for the second or
+//! so it runs, so a shutdown kills it too and starts no new one.
 
 use std::io;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus};
@@ -191,7 +193,7 @@ impl Group {
         if registry.closed {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
-                "the program is shutting down; no engine server is started",
+                "the program is shutting down; no helper process is started",
             ));
         }
         let mut child = command.spawn()?;
@@ -224,6 +226,21 @@ impl Group {
     pub(crate) fn kill_and_reap(&mut self) {
         lock(&self.shared).kill_and_reap();
     }
+
+    /// Kill the whole group and reap the leader within `budget`; a leader
+    /// still there after it is handed to a background reaper (and never
+    /// signalled again), so this is the only wait: dropping the guard
+    /// afterwards waits for nothing. Idempotent.
+    pub(crate) fn kill_reap_within(&mut self, budget: Duration) {
+        let mut leader = lock(&self.shared);
+        if leader.reaped {
+            return;
+        }
+        leader.signal();
+        if !leader.reap(Some(budget)) {
+            leader.abandon();
+        }
+    }
 }
 
 impl Drop for Group {
@@ -253,6 +270,14 @@ static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
     closed: false,
     groups: Vec::new(),
 });
+
+/// Whether [`stop_all`] has run: the program is shutting down.
+pub(crate) fn shutting_down() -> bool {
+    REGISTRY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .closed
+}
 
 /// Kill and reap every registered group, and refuse every later
 /// [`Group::spawn_registered`]. The program's shutdown calls it on every exit

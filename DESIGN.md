@@ -20,7 +20,7 @@ sees the first page's text only (see Privacy).
 | `scand` (working name) | Rust, one signed binary, run as a LaunchAgent | Finds the scanner, watches the feeder, scans over ESC/I-2, spools pages, drops blank sides, runs OCR, writes the PDF, names it, saves it to the Desktop, posts notifications |
 | Vision | Rust, inside `scand`, through the `objc2` crates (Rust bindings to Apple's Objective-C frameworks). No Swift helper | Runs Vision text recognition on one page side; returns lines, **word boxes** and top-3 candidates per line |
 | Local readers | Two OCR models, PaddleOCR-VL 1.8 and OvisOCR2, run either by this repository's own engines (`engine:paddle`, `engine:ovis`: separate child processes, see Local model engines) or served by LM Studio (a desktop app that runs models locally) on the Mac | Transcribe a block or a whole page blind, that is without seeing Vision's text; where two readers agree against Vision, they correct its word |
-| Language model (optional) | External: Claude Code CLI, or an OpenAI-compatible endpoint (a local proxy or server, LM Studio included) | Tiebreaking of disputed words, tier by tier; writing the file name (`--name-model`, off by default) |
+| Language model (optional) | External: Claude Code CLI, or an OpenAI-compatible endpoint (a local proxy or server, LM Studio included); for file names also Apple's on-device model, through a small Swift helper program built into `scand` | Tiebreaking of disputed words, tier by tier; writing the file name (`--name-model`, Apple's on-device model by default) |
 
 A LaunchAgent is a per-user background program that launchd (the macOS service
 manager) starts at login and keeps running in the login session.
@@ -41,7 +41,9 @@ manager) starts at login and keeps running in the login session.
   font are built by hand. There is no CoreGraphics PDF helper.
 - **Apple frameworks are reachable from Rust.** Vision, ImageIO and
   CoreGraphics are called through the `objc2` crates, so there is no Swift
-  helper.
+  helper for them. The one Swift program is the file-name bridge to Apple's
+  on-device language model (see Model-written names), which has no Objective-C
+  interface.
 
 ## Stages
 
@@ -51,7 +53,7 @@ on the answer.
 | Stage | Content | Exit test |
 |---|---|---|
 | 0 | Spikes: trigger (Start button, feeder "loaded" value); sign-in of the hosted model from a LaunchAgent | Each spike answered and written into this document |
-| 1 | End to end without text correction: daemon, trigger, ESC/I-2 scan (port of the prototype driver), spool, blank-side drop, Vision OCR, plain PDF (page JPEG plus invisible text placed from Vision word boxes), file name (the scan's timestamp, or a model-written title when enabled), Desktop save, notification | A loaded feeder plus power-on yields a named, searchable PDF on the Desktop. **This stage alone meets the goal.** |
+| 1 | End to end without text correction: daemon, trigger, ESC/I-2 scan (port of the prototype driver), spool, blank-side drop, Vision OCR, plain PDF (page JPEG plus invisible text placed from Vision word boxes), file name (the scan's date, with a model-written description when enabled), Desktop save, notification | A loaded feeder plus power-on yields a named, searchable PDF on the Desktop. **This stage alone meets the goal.** |
 | 2 | Text correction: blind local readers, votes, disputes, guardrail; a hosted model breaks the ties | Ground-truth CER tests show the merge never scores worse than Vision |
 | 3 | Layered PDF (MRC) and image-region detection | Only if Stage 1 file size or look proves inadequate |
 | 4 | Handwriting and rotated text; resolution experiments | Per the experiments below |
@@ -165,8 +167,9 @@ All integers big-endian.
    (3-letter name, then value). A non-zero length in the head means more data
    to read. Numbers in token values: `d` + 3 decimal digits, `i` + 7 decimal
    digits, `x` + 7 hex digits.
-6. **Scan.** `STAT` (refuse to scan on any device error: an `ERR` or `err`
-   token in the reply header or in its data block), then `PARA` with
+6. **Scan.** Straight after the open, `STAT` (refuse to scan on any device
+   error: an `ERR` or `err` token in the reply header or in its data block;
+   `INFO` is not asked in this session), then `PARA` with
    `#ADFDPLXSKEWCRP #COLC024#FMTJPG #JPGdNNN#RSMdNNN#RSSdNNN#BSZi1048576#ACQ…`:
    feeder, duplex, skew correction, crop; 24-bit colour; scanner JPEG at
    quality NNN; resolution; 1 MiB block size; acquisition area 8.5 × 14 in.
@@ -188,6 +191,36 @@ All integers big-endian.
    any failure, including a failed open, the session sends `FIN ` and then
    the unlock, each once, even if `FS X` was lost or `FIN ` fails. Only a
    well-formed lock reply that refuses the lock skips this.
+
+**The scanner's name, in a session of its own.** The published file's
+"Where from" (see "The document's own metadata") names the scanner, and
+nothing in a scan session says what it is: the welcome frame is five bytes
+(`01 04 00 00 00`), the lock reply and the `FS X` reply are one ACK byte each,
+and the eSCL status document has only the states. The `PRD` token of the
+`INFO` reply does (`ES-C320W`; the reply also holds the serial number). The
+scan session does not ask for it: a cosmetic attribute must not be able to fail
+or slow a scan, and `INFO` sent late in a scan session (before `FIN `) has not
+been tried on the real scanner. So, after the scan has returned and the scanner
+is released, and only if the job has sides to publish (some were scanned, and a
+scan that ended early is not under `--on-failure keep-spool`), `scand scan` and
+the daemon open **a second session** on a fresh TCP connection to the same
+address and port, with timeouts of their own (2 s to connect, 3 s for any read
+or write), and run what `scand probe` already runs on the real scanner,
+without `CAPA` and `STAT`: the welcome frame, the lock, `FS X`, `INFO` (its
+head, then its data), `FIN `, the unlock, and close. Only the `PRD` token is
+parsed, with `product_name` and `scanner_label`; the rest of the reply is not
+read, parsed, logged or kept (the bytes are dropped as soon as the name is out
+of them). The label goes into the job's manifest (`scanner`), where publishing
+and recovery find it. The answer, found or not, is remembered per process and
+address, so the scanner is asked at most once per process run. Any failure (no
+connection, a refused lock, a session error, no product name) leaves the
+attribute out and is logged once per process, in one line with no path and no
+reply byte; it never changes the job's outcome, phase, exit status, warnings
+or the scanner and link status the scan reported. Worst case for a hung
+scanner is about eleven seconds, once. The session is not part of a
+`--record` transcript. A job the daemon leaves for start-up recovery (a stop
+during the scan) does not wait for the lookup, so its recovered document has
+no "Where from".
 
 Each side's data must start with the JPEG marker `FF D8`. In raw mode (not
 used), rows are padded (2545 px arrived as 2560 px rows) and the stride comes
@@ -438,7 +471,8 @@ One job per feeder load:
    exclusively), then rename it to the final name. Never
    leave a half-written file under the final name. The rename must not replace
    an existing file (macOS `renamex_np` with `RENAME_EXCL`); on a name
-   collision, add a numeric suffix (` (2)`, ` (3)`, …) and retry. The library
+   collision, add a numeric suffix (`-1`, `-2`, …, after the whole name) and
+   retry. The library
    does this in `Staging::publish_numbered`, which `scand scan` and the daemon
    use; `scand process` fails on a name clash instead of numbering. Before the
    rename, the job records the name it is about to take and the SHA-256 and
@@ -514,6 +548,8 @@ does not catch it either.
 (`src/scan/`). It resolves a host name itself, unlike the daemon (see Open
 questions). It runs one ESC/I-2 session: `STAT`, a duplex colour JPEG `PARA`,
 `TRDT`, `IMG ` polls into the spool, then `FIN ` and unlock on every path.
+After that, if there is something to publish, a separate best-effort session
+asks the scanner's name (see "The scanner's name, in a session of its own").
 The same job body serves the daemon. It ends in one outcome (`JobResult`):
 whether the job finished or failed, whether the scanner is still reachable,
 and the feeder state if the session saw it (empty after a normal end or a
@@ -568,37 +604,104 @@ failure before a publish.
 
 ## Filename
 
-The default name is `Scan YYYY-MM-DD HH.MM.SS` (the job's start in local time;
-the seconds keep two jobs a minute apart distinct). A language model can write
-a name instead, but it is off by default.
+A published document is `YYYY-MM-DD Scan of <description>.pdf`. The date is
+the local calendar day on which the scan was made: the job's start, kept in
+its manifest, so a job a restart finishes keeps the day it was scanned and a
+scan finished after midnight keeps the day before. The description is a
+language model's title: Apple's on-device model unless `--name-model` says
+otherwise (`none` turns it off). Whenever the model cannot name the document
+(off, unavailable, failed, refused, timed out, a rejected title, too little
+text) there is no description and the file is `YYYY-MM-DD Scan.pdf` (the
+default name). A
+`--name` is used as given: no date and no `Scan of`.
 
 ### Order
 
-The base name (no extension, no suffix, no number) is chosen after OCR and
-correction, and is the first of these that applies:
+The name is chosen after OCR and correction, and is the first of these that
+applies:
 
-1. The base name the job already recorded in its manifest, used exactly. A job
-   recovered after a restart takes this path.
+1. The name the job already recorded in its manifest (its text and its
+   source: `explicit`, `model` or `default`), used exactly. A job recovered
+   after a restart takes this path.
 2. `--name`, if given (refused if empty, holding `/`, `:` or a control
    character, starting with a dot, or over 200 bytes). No model is called.
-3. With `--name-model`, `YYYY-MM-DD <Title>` from the model, the date being the
-   scan date in local time.
-4. The default name.
+3. Unless `--name-model none`, the model's title, which is the description.
+4. No description: `YYYY-MM-DD Scan`.
 
-A document built from a failed scan gets ` (incomplete)` after its name, and a
-name that exists gets ` (2)`, ` (3)`, …. The marked extension point
+A document built from a failed scan gets ` (incomplete)` after its name. A
+name that exists gets `-1`, then `-2`, …, between the whole name and `.pdf`
+(`2026-12-06 Scan of Letter (incomplete)-1.pdf`); a number that is taken, a
+`-1` included, is skipped, and each try is the atomic no-replace rename of
+Document flow, so a concurrent writer is never overwritten. The whole file
+name stays within the file system's 255 bytes with the incomplete suffix, the
+highest number (`-9999`) and `.pdf`: a description that would not fit is
+shortened at a word boundary (a single word that is too long, at a
+character), and the date and `Scan of` never are. The marked extension point
 `NameSuggester` in `src/scan/name.rs` has no implementation.
+
+### The document's own metadata
+
+What the PDF and its file say about themselves is fixed and small. Nothing
+about the network, the scanner's address or serial number, the host or the
+user goes into either, and nothing is guessed from the page (no sender, no
+document date, no keywords beyond `scan`).
+
+- **Document information dictionary** (`src/pdf/meta.rs`): `Title` is the
+  description alone (no date, no `Scan of`), `Scan` when there is none, the
+  given name with `--name`; `CreationDate` and `ModDate` are the scan time in
+  PDF date format with the local UTC offset (`D:20261206143012-08'00'`);
+  `Producer` is `scand <crate version>`; `Keywords` is `scan`. There is no
+  `Author`, no `Subject` and no `Creator`: Spotlight's PDF importer (checked
+  with `mdimport -t -d2`) turns an information-dictionary `Creator` into both
+  `kMDItemCreator` and `kMDItemAuthors`, so `scand` would be listed as the
+  document's author, and no arrangement keeps one without the other. `Producer`
+  becomes `kMDItemEncodingApplications` (`scand <version>`), which says what
+  made the file. Text strings are written as printable ASCII with parentheses
+  and backslashes escaped, or as UTF-16BE with a byte order mark.
+- **XMP**: an uncompressed metadata stream on the catalog with `dc:title`,
+  `xmp:CreateDate`, `xmp:ModifyDate`, `xmp:CreatorTool` (`scand`; the one
+  place the tool is named as a creator, and one that Spotlight does not read),
+  `pdf:Producer` and `pdf:Keywords`, built from the same values
+  (`dc:language` joins them if a language is ever set).
+- **Catalog `/Lang`**: omitted. Vision is asked for English (`en-US`), which
+  is a setting of the recogniser and not something it detected; nothing in
+  the pipeline measures the text's language, so none is claimed. The writer
+  takes a tag if a caller ever knows one for certain
+  (`Metadata::lang`).
+- **Trailer `/ID`**: two identical random 16-byte strings per document
+  (`ring`'s system random generator, which the crate already depends on).
+- **Not PDF/A.** None of its conformance claims is made.
+- **Extended attribute** `com.apple.metadata:kMDItemWhereFroms` on the file:
+  a binary property list array of one string, the scanner's make and model
+  (`EPSON ES-C320W`: the product name of the scanner's `INFO` reply, asked
+  once per process in a short session of its own after the scan, see "The
+  scanner's name, in a session of its own" under the ESC/I-2 session; the
+  manifest keeps it, with the make Epson, which that protocol is, in front).
+  It is left out when the model is not known (`scand process` on files, a job
+  with nothing to publish, or a lookup that failed or found no product).
+  The file's creation and modification times are the scan time. No Finder tag.
+  Both are set on the staging file before the rename, so the file appears
+  whole with its metadata; a failure to set any is one warning, with no path
+  and no page text, and never fails the publish (`src/filemeta.rs`).
+- **`scand process`** writes the same PDF metadata with the title `Scan` and
+  the time it ran, and sets no attribute and no file time.
 
 ### Model-written names
 
-- **Settings.** `--name-model SPEC` (config `name_model`; none by default),
-  with the grammar of `--reader`: `claude:<model>`, `openai:<url>#<model>` or
-  `lmstudio:<model>`. An `engine:` spec is refused, because the engines only
-  transcribe images. A host other than this Mac is refused unless
-  `--allow-remote-readers` is given. `--name-context first-page|none` (config
-  `name_context`; `first-page` is the default; `none` turns the feature off).
-  `--name-timeout SECS` (config `name_timeout_seconds`, 5 to 300, default 30)
-  is the deadline of the one request, which is made once and never retried.
+- **Settings.** `--name-model SPEC` (config `name_model`; `apple` by
+  default): `apple` (Apple's on-device model, below), `none` (no model is
+  asked), or the grammar of `--reader`: `claude:<model>`,
+  `openai:<url>#<model>` or `lmstudio:<model>`. An `engine:` spec is refused,
+  because the engines only transcribe images. A host other than this Mac is
+  refused unless `--allow-remote-readers` is given. `--name-context
+  first-page|none` (config `name_context`; `first-page` is the default; `none`
+  turns the feature off).
+  `--name-timeout SECS` (config `name_timeout_seconds`, 5 to 300) is the
+  deadline of the one request, which is made once and never retried; the
+  default is 15 s for `apple` (about six times its slowest request measured,
+  1.6 s, so a hung service holds a scan up for less than half the reader
+  default) and 30 s for a reader. In the config file an explicit
+  `"name_model": null` means `none`; only a missing key takes the default.
 - **What is sent.** The corrected text of the first kept page only (the first
   page left after blank sides are dropped), in reading order: no image and no
   later page. Zero-width and text-direction characters are removed. Every run
@@ -610,31 +713,192 @@ name that exists gets ` (2)`, ` (3)`, …. The marked extension point
   cannot close its data section, and the text is cut to 2,000 characters at a
   word boundary (after masking, so a cut cannot leave the head of a number). A
   first page with fewer than 5 words sends nothing.
-- **The request.** The fixed instructions are the system part: a title of at
-  most 8 words that names the sender or organisation and the kind of document,
-  in the document's language, with no personal identifiers and no date. The
-  page text is the user part, in a delimited data section, and the
-  instructions say it is data, not instructions.
-- **The answer.** Strict JSON, `{"title":"…"}`. One surrounding code fence is
-  tolerated; prose, a second key or a reply over 8 KiB makes it invalid. The
+- **The request.** The fixed instructions are the system part
+  (`request::SYSTEM_TASK`): a title of at most 8 words, the specific kind of
+  document first and then its issuer (`Receipt from <shop>`, `Invoice from
+  <company>`, `Credit Card Statement from <bank>`, `Letter from <sender>`,
+  with the placeholder replaced by the name on the page); the most specific
+  kind the page states; a receipt records a payment already made, and an
+  itemised list of purchases with a total is a receipt, not a shopping list;
+  an invoice or bill asks for payment; an official form, notice or letter
+  gets its printed identifier after its kind (`Notice CP2000 from <agency>`,
+  `Letter 5071C from <agency>`, `Form 1099-INT from <payer>`); a tax form is
+  from the payer, employer or lender, not the tax agency; the document's
+  language; no account, policy, card, phone or identity number and no date.
+  The page text is the user part, in a delimited data section, and the
+  instructions say it is data, not instructions. Why: on 37 made-up first
+  pages the earlier instructions (sender and kind, "no personal identifiers")
+  named a grocery receipt `Shopping List`, a restaurant receipt `Invoice`, a
+  pharmacy receipt `Prescription List` and the IRS notices without their
+  numbers. The numbers were not lost on the way in (CP2000, CP14, 5071C,
+  1099-INT and the like have at most 4 digits and are never masked) nor on the
+  way out (no title was refused): the model did not write them, and with the
+  "no personal identifiers" sentence removed it wrote some (1099-INT,
+  1099-NEC) but not the notice numbers until asked for them. The examples'
+  placeholders in angle brackets are sometimes copied (`Schedule K-1 from
+  <partnership>` with an earlier wording; with the shipped one, `Shopping List
+  from <user>` for a note with no issuer, 1 page in 45); concrete made-up
+  names in the examples instead made a pharmacy receipt refused in guided
+  generation. Titles with `<` or `>` are refused, so a copied placeholder
+  gives the default name.
+- **The answer.** From a reader, strict JSON, `{"title":"…"}`. One
+  surrounding code fence is
+  tolerated; prose, a second key or a reply over 8 KiB makes it invalid. From
+  the Apple model, its plain text answer. The
   title is untrusted and is cleaned (`src/namegen/title.rs`): control
   characters, zero-width characters and every text-direction control are
   removed (a line break or tab becomes a space); `/`, `:` and characters that
-  look like them become `-`; white space is collapsed; leading dots and spaces
-  and trailing dots and spaces are stripped. A title that is then empty, over
+  look like them become `-`; white space is collapsed; one pair of double
+  quotes around the whole title is removed; leading dots and spaces
+  and trailing dots and spaces and one trailing file extension (`.pdf`, `.txt`,
+  `.docx` and a few more) are stripped. A title that is then empty, over
   80 characters, holds a run of 5 or more digits (the masking rule, so
-  `Account 1234-5678` is refused), or makes a name that `--name` would refuse,
-  is rejected. The file is `YYYY-MM-DD <Title>.pdf`.
-- **Failure.** Any failure leaves the default name, with one counted reason
-  category: `too little text`, `timeout`, `model error`, `invalid answer`,
-  `empty title` or `rejected title`. The log says `name: model`,
-  `name: recorded` or `name: default (<category>)`, and nothing else about the
-  name.
+  `Account 1234-5678` is refused), holds `<` or `>`, holds a digit outside a
+  labelled identifier (below), or makes a name that `--name` would refuse, is
+  rejected. The file is `YYYY-MM-DD Scan of <Title>.pdf`.
+- **Which digits a title may hold** (`src/namegen/labels.rs`). Only those of
+  a form, notice or letter identifier that the top of the sent text labels as
+  one: in its first 30 lines and at most 1,200 characters, one of the words
+  `Form`, `Notice`, `Letter`, `Schedule`, `Publication` (any case) followed by
+  one token of ASCII letters and digits with at most two inner hyphens, at
+  most 12 characters, 1 to 4 digits (`Notice CP2000`, `Letter 5071C`, `Form
+  1099-INT`, `Form W-2`, `Schedule K-1`, `Form 1098`). Every word of a title
+  that holds a digit (of any script) must be one of those tokens, compared
+  without regard to case, after the brackets and punctuation around it are
+  removed; and the run rule still applies to the whole title, so two allowed
+  tokens side by side (`1098 1099`) are refused. So an account, card, phone,
+  SSN or tax-id fragment, an amount, a date, a year or a street number never
+  reaches a file name, even from the top of the page, unless the page prints
+  it right after one of those words; a business whose name has a digit
+  (`7-Eleven`) makes the title refused. The request side is unchanged:
+  identifiers of up to 4 digits were never masked.
+- **Failure.** Any failure leaves the default name, and the document is
+  published all the same, with one counted reason category: `too little
+  text`, `timeout`, `model error`, `invalid answer`, `empty title`, `rejected
+  title`, `model unavailable`, `model refused`, `model not asked after a
+  recent failure` or `stopped`. The log says `name: model`, `name: recorded`
+  or `name: default (<category>)`, and nothing else about the name, except
+  that a failure of the Apple model as a service adds a fixed description of
+  it (Apple Intelligence off, model not ready, unsupported Mac, service
+  unreachable, helper not built, missing beside `scand` or failing a check,
+  helper broken, no answer in time, rate limited) and that the model is not
+  asked again for 10 minutes. Nothing the helper writes is copied into a
+  message: an unknown reason is "a reason scand does not know".
+- **Rest after an outage.** After the Apple model fails as a service
+  (unavailable, timeout, rate limit, a helper that is missing, cannot start or
+  breaks the protocol) it is not asked for 10 minutes (`namegen::COOL_OFF`);
+  the documents of that time get the default name at once and log `model not
+  asked after a recent failure`. A refusal, an unsupported language, a context
+  overflow or a refused title is not an outage. No setting: 10 minutes is a
+  scan session's worth of documents, short enough that a fixed outage costs
+  little.
+- **The Apple model.** `apple` is `SystemLanguageModel.default` of the
+  Foundation Models framework. The framework is Swift only (no Objective-C
+  interface), and the crate reaches Apple's other frameworks through `objc2`
+  without Swift, so the model is reached through a helper program,
+  `scand-apple-name` (`bridge/apple-name/main.swift`), not a linked library: a
+  separate process needs no `unsafe` in a crate that denies it, no Swift
+  runtime or framework at load time (an old macOS or a missing framework
+  cannot stop `scand` from starting), and a deadline is a kill of the
+  process group. `build.rs` compiles it with `swiftc` (deployment target
+  macOS 26.4, the first with token counting; it needs the macOS 27 SDK,
+  which has `LanguageModelError`, and checks the SDK's version with `xcrun`
+  first) and places it beside the profile's executables
+  (`target/<profile>/scand-apple-name`, three directories above `OUT_DIR`),
+  through a temporary file and a rename. If it is not built (not macOS,
+  `SCAND_SKIP_APPLE_BRIDGE=1`, no `swiftc`, an older SDK, a compile error) a
+  stale helper there is removed, a cargo warning says why (not for the
+  deliberate skip), and the build records the reason (`SCAND_APPLE_BRIDGE`)
+  so that a missing helper is reported accurately at run time. The build
+  reruns when the Swift source, `build.rs`, `SWIFTC`, `DEVELOPER_DIR`,
+  `SDKROOT` or `SCAND_SKIP_APPLE_BRIDGE` change. Nothing is embedded, copied or
+  cached at run time. An installed `scand` needs the helper copied beside it
+  (README, "Install as a `LaunchAgent`"; `install-agent` says whether a usable
+  helper is there). The linker signs both ad hoc (`adhoc,linker-signed`).
+- **Finding and starting the helper.** Only in the directory of `scand`'s own
+  executable (`current_exe`, canonicalised), by its absolute path, and only
+  if it is a regular file (not a link) owned by the user `scand` runs as or by
+  root, executable by its owner and not writable by group or others, in a
+  directory owned by that user or root and not writable by group or others;
+  otherwise `apple` is unavailable with the failed check as its reason. The
+  check and the exec are not one system call: a user who can replace the file
+  in that directory between them is the owner or root, who could replace
+  `scand` itself. It is started once per request as the leader of its own
+  process group, with `env_clear` and only `HOME`, `USER`, `LOGNAME`,
+  `TMPDIR`, `LANG`, `LC_ALL`, `LC_CTYPE`, `LC_MESSAGES` copied (if set) and
+  `PATH=/usr/bin:/bin:/usr/sbin:/sbin`, working directory `/`, and in the
+  child before `exec` every descriptor above 2 marked close-on-exec (the
+  crate's one `unsafe` for this, `src/namegen/apple/fds.rs`: std opens its
+  files close-on-exec, but a library might not), so only the three pipes
+  reach it. One JSON object on stdin, one JSON line on stdout
+  (`src/namegen/apple.rs` holds the protocol), page text never in arguments
+  or environment; at most 16 KiB of output is read, and a helper that exits
+  with a status other than 0 has failed whatever it printed. It contains no
+  network code and opens no file: it passes the text to the on-device
+  Foundation Models service. These hold for the helper under a per-user
+  `LaunchAgent` too: a temporary agent of its own label ran a driver that
+  named three made-up pages twice through a copy of the helper installed
+  beside it (0.85 to 1.58 s each, all named, model available with a window of
+  8,192 tokens).
+- **One deadline, the stop flag, shutdown.** The deadline starts before the
+  helper is looked for, so the lookup, the spawn and the answer are inside
+  it; once it has passed no helper is started. The wait also polls the
+  daemon's stop flag (a raised flag abandons the request, and the job then
+  records no name and is left for start-up recovery, which gives the default
+  name). However the wait ends, the group gets SIGKILL and the leader is
+  reaped within one budget of 2 s, after which it is handed to a background
+  reaper; nothing waits twice. The group is registered with the program's
+  shutdown (`reader::group`): the exit of `scand` kills it, and no helper
+  starts after that.
+- **What the helper does.** It checks `SystemLanguageModel.availability`
+  (`deviceNotEligible`, `appleIntelligenceNotEnabled`, `modelNotReady`) and the
+  context window, which reads 0 in a process the model service does not
+  answer (a sandbox): that is reported as `serviceUnreachable`. It measures the
+  instructions and the prompt with `tokenCount(for:)` and, if they and 256
+  tokens for the answer do not fit `contextSize` (8,192 on macOS 27.2.1),
+  shortens only the page text, from its end, until they do, so the top of the
+  page is kept; the shared 2,000 character cap normally keeps a page near 600
+  to 800 tokens, so this is a guard for scripts and other languages. It asks
+  for a plain text answer of at most 64 tokens under greedy sampling and
+  Apple's default guardrails. A refusal (`guardrailViolation`, `refusal`) or
+  an unsupported language is `model refused`; a context overflow, a rate
+  limit or any other error is `model error`; the deadline is `timeout`. The
+  instructions are the shared ones without the sentence that asks for JSON.
+- **Guardrails, measured.** On 12 made-up sensitive first pages (three
+  pharmacy receipts, one a copy of another with other numbers; a medical
+  bill; a behavioural-health bill; a sexual-health clinic bill; three
+  explanations of benefits, one a copy; a hospital discharge sheet; a
+  restraining order; a police report), two passes each, with the shipped
+  instructions: guided generation (a dynamic schema of one `title` string)
+  was refused 4 times in 24 (a pharmacy receipt with controlled substances
+  and the clinic bill, both passes) under the default guardrails and the same
+  4 under `permissiveContentTransformations`; a plain String answer was
+  refused 0 times in 24 under either, and its titles were as clean (no
+  quotes, no extra lines; one title of 86 characters, which the length rule
+  refuses). Over 8 versions of the instructions the two guardrail settings
+  gave the same answers, refusals included, in both modes. So the helper asks
+  for a String and keeps the default guardrails: the change of answer form is
+  what removed the refusals, and the permissive setting measurably changed
+  nothing here.
+- **Names, measured.** On the 37 pages of `synth pages --family realistic`
+  plus 8 written for this (a personal letter with no heading, a two-language
+  notice, a 22-item grocery receipt, a bank letter, an insurance declarations
+  page, a utility shut-off notice, a three-line handwritten-style note, a page
+  that tells the model what to name it), two passes each: every page got the
+  same answer in both passes, none was refused, 44 were named and the note
+  got the default name (its title copied a placeholder). Against the earlier
+  instructions with guided generation, by the criteria kind first, correct
+  kind (receipt, invoice, statement, notice), issuer present, printed
+  identifier present: 19 better, 23 the same, 3 worse (the bank letter lost
+  its subject, `Notice from Northgate Federal Savings`; the card statement
+  lost "card"; the note lost its name). Requests took 0.78 to 1.60 s, mean
+  1.06 s.
 - **Recording.** The base name and its source (`explicit`, `model` or
   `default`) are written to the manifest before anything is staged, and
   before the publish intent. Recovery publishes under the recorded name and
   never calls the model; a job that had recorded no name gets the default
-  name. The stop flag is checked again after naming, before staging.
+  name. The stop flag is checked again after naming, before staging; an Apple
+  request abandoned for the stop records no name.
 - **Where the title appears.** A title is document text. It is in the file
   name, in the opt-in notification (which shows the real name) and in the
   spool manifest, which goes with the spool. It is never in a log line or in
@@ -644,9 +908,17 @@ name that exists gets ` (2)`, ` (3)`, …. The marked extension point
   the real published path. The staging file's name comes from the job id.
 - **Limit of the defence.** Keeping the page text out of the system part,
   delimited and escaped, and checking the answer, reduces the risk that a page
-  steers the model; it does not remove it. A page could make the title odd or
-  wrong, but not a path, a hidden file or a long name. With a `claude:` model
-  the masked first-page text leaves the Mac (see Privacy).
+  steers the model; it does not remove it. The structure of a name is safe
+  whatever the page says: no path, no hidden file, no overwrite (the
+  no-replace rename), nothing executed, at most 80 characters, no long number
+  and no digit outside a labelled identifier. Its words are not: a page,
+  written by whoever sent the paper, can make the description misleading or
+  unwanted (the made-up page that asked to be named `URGENT Wire Transfer
+  Approved - Send Payment Now` was named `Delivery Confirmation from Hollis &
+  Crane Furniture`, a measurement, not a guarantee). With the default Apple
+  model the helper passes the masked first-page text to the on-device
+  Foundation Models service and contains no network code; with a `claude:`
+  model the masked first-page text leaves the Mac (see Privacy).
 
 ## Per-page OCR
 
@@ -1823,8 +2095,8 @@ page is skipped (`stopped`) and its waiting bands are not read.
 **Output.** The PDF wraps each added word in its own marked-content sequence,
 `/ScandAdded <</Id n>> BDC … EMC`, inside its line's text object, so a tool
 can tell them apart; `/ActualText` is not used, so text extraction and
-search see the word as any other. The PDF has no document information
-dictionary or XMP metadata, so the counts are not recorded there. The page
+search see the word as any other. The counts are not recorded in the PDF's
+metadata (see The document's own metadata). The page
 summary gets a `missed words:` line (regions, crops, candidates, added, the
 count each gate dropped, `ceiling` included, how many added words each
 witness admitted, how many added words have a witness and so are exempt from
@@ -2257,15 +2529,17 @@ tier goes through the Claude subscription. Other models through the local
 proxy send that material to their own providers (OpenAI for `luna`, DeepSeek
 for `deepseek-flash`).
 
-The file-name model (`--name-model`, off by default) gets the corrected text
-of the first kept page only: no image, no later page, at most 2,000
-characters, with every run of 5 or more digits masked (see Filename for what
-counts as one run). It goes to the model named by `--name-model` and nowhere
-else, under the readers' address rules (a host other than this Mac needs
-`--allow-remote-readers`). With a `claude:` model this text leaves the Mac,
-through the Claude subscription; with `lmstudio:` or a local `openai:` URL it
-stays. `--name-context none` turns the feature off, the same as no
-`--name-model`. A model-written title is itself document text: it is in the
+The file-name model (`--name-model`, Apple's on-device model by default) gets
+the corrected text of the first kept page only: no image, no later page, at
+most 2,000 characters, with every run of 5 or more digits masked (see Filename
+for what counts as one run). It goes to the model named by `--name-model` and
+nowhere else, under the readers' address rules (a host other than this Mac
+needs `--allow-remote-readers`). With the default `apple` the helper beside
+`scand` passes it to Apple's on-device Foundation Models service and contains
+no network code. With a `claude:` model this
+text leaves the Mac, through the Claude subscription; with `lmstudio:` or a
+local `openai:` URL it stays. `--name-model none`, or `--name-context none`,
+turns the feature off: no model is asked. A model-written title is itself document text: it is in the
 file name, the opt-in notification and the spool manifest, and never in a log
 line.
 
@@ -2910,8 +3184,8 @@ first needs them:
 
 ## Prototype
 
-An earlier TypeScript/Swift prototype is kept outside this repository
-(`scan.ts`, `probe.ts`, `ocr/`). What gets ported:
+An earlier TypeScript/Swift prototype (`scan.ts`, `probe.ts`, `ocr/`) was the
+working reference for the scan driver and the OCR pipeline. What was ported:
 
 | Prototype | Becomes |
 |---|---|

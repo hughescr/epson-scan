@@ -222,7 +222,7 @@ fn recovery_publishes_a_scanned_job_with_real_vision_and_removes_its_spool() {
 
     let (report, notices, log) = recover_all(&spool, &settings(&out, &spool));
     assert_eq!(report.recovered.len(), 1, "{log:?}");
-    let expected = out.join("Scan 2026-12-06 14.30.12.pdf");
+    let expected = out.join("2026-12-06 Scan.pdf");
     assert_eq!(
         report.recovered[0].result.document,
         Document::Published {
@@ -240,7 +240,7 @@ fn recovery_publishes_a_scanned_job_with_real_vision_and_removes_its_spool() {
     assert_eq!(
         notices.0,
         [Notice::Recovered {
-            name: "Scan 2026-12-06 14.30.12.pdf".to_owned(),
+            name: "2026-12-06 Scan.pdf".to_owned(),
             pages: 1,
             incomplete: false,
             model_named: false,
@@ -266,7 +266,7 @@ fn recovery_marks_a_job_cut_off_in_its_scan_as_incomplete() {
     let job = leave_job(&spool, &out, "job-b", Phase::Scanning);
 
     let (report, notices, log) = recover_all(&spool, &settings(&out, &spool));
-    let expected = out.join("Scan 2026-12-06 14.30.12 (incomplete).pdf");
+    let expected = out.join("2026-12-06 Scan (incomplete).pdf");
     assert_eq!(
         report.recovered[0].result.document,
         Document::Published {

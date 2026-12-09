@@ -49,13 +49,13 @@ fn every_trigger_reason_has_its_own_fixed_text() {
 #[test]
 fn a_published_notice_names_the_file_and_says_when_it_is_incomplete() {
     let whole = Notice::Published {
-        name: "Scan 2026-12-06 14.30.12.pdf".to_owned(),
+        name: "2026-12-06 Scan.pdf".to_owned(),
         pages: 3,
         incomplete: false,
         model_named: false,
     };
     assert!(
-        whole.text().contains("Scan 2026-12-06 14.30.12.pdf"),
+        whole.text().contains("2026-12-06 Scan.pdf"),
         "{}",
         whole.text()
     );

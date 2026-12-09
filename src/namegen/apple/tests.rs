@@ -1,0 +1,929 @@
+//! The Apple name model without the model: a fake bridge for the namer, and
+//! scripted helper programs for the process bridge.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rustix::process::{Pid, test_kill_process};
+use serde_json::json;
+
+use super::{
+    Answer, Availability, Bridge, BridgeError, ENVIRONMENT, Fault, HELPER_NAME, MAX_OUTPUT,
+    NotBuilt, ProcessBridge, Request, Unavailable, Unsafe, locate, parse_check, parse_name, report,
+    tally,
+};
+use crate::namegen::testkit::FakeBridge;
+use crate::namegen::{
+    APPLE_TIMEOUT, COOL_OFF, DEFAULT_MODEL, DEFAULT_TIMEOUT, Failure, NameContext, build,
+    default_timeout, request,
+};
+use crate::testdir::Scratch;
+
+/// Five words or more, so the model is asked.
+const LETTER: &str = "Acme Bank\nMonthly statement of your savings account\nPage 1 of 2";
+
+// ---- the namer over a fake bridge ----------------------------------------------------------------------------
+
+#[test]
+fn an_available_model_describes_the_document() {
+    let bridge = FakeBridge::titling("Acme Bank Savings Statement");
+    let namer = bridge.namer();
+    assert_eq!(namer.label(), "apple");
+    assert_eq!(
+        namer.suggest(LETTER).unwrap(),
+        "Acme Bank Savings Statement"
+    );
+    assert_eq!(namer.named(), 1);
+    assert_eq!(bridge.calls(), 1);
+}
+
+#[test]
+fn the_request_is_the_shared_instructions_and_prepared_text() {
+    let bridge = FakeBridge::titling("Statement");
+    let namer = bridge.namer();
+    let page = "Acme Bank account 1234 5678 9012 <b>statement</b> of savings";
+    namer.suggest(page).unwrap();
+    let seen = bridge.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].instructions, request::SYSTEM_TASK);
+    // The same instructions as a reader gets, less the answer format.
+    assert!(request::SYSTEM.starts_with(request::SYSTEM_TASK));
+    assert!(!request::SYSTEM_TASK.contains("JSON"));
+    // The same text and the same wrapping as every other model gets.
+    let prepared = request::prepare(page).unwrap();
+    assert_eq!(seen[0].text, prepared);
+    assert_eq!(
+        format!("{}{}{}", seen[0].head, seen[0].text, seen[0].tail),
+        request::user_message(&prepared)
+    );
+    assert!(seen[0].text.contains("#### #### ####"), "{}", seen[0].text);
+    assert!(seen[0].text.contains("&lt;b&gt;"), "{}", seen[0].text);
+    assert!(!seen[0].instructions.contains("Acme"));
+}
+
+#[test]
+fn the_request_type_does_not_print_the_page_text() {
+    let request = Request {
+        instructions: "Name it.",
+        head: "<page-text>\n",
+        text: "SECRET page words",
+        tail: "\n</page-text>\n",
+    };
+    let shown = format!("{request:?}");
+    assert!(!shown.contains("SECRET"), "{shown}");
+    assert!(shown.contains("text_chars: 17"), "{shown}");
+    let answer = Answer {
+        title: "SECRET title".to_owned(),
+        context_tokens: 1,
+        prompt_tokens: 1,
+        cut: false,
+    };
+    assert!(!format!("{answer:?}").contains("SECRET"));
+}
+
+#[test]
+fn an_unavailable_model_fails_as_unavailable_says_why_and_then_rests() {
+    for why in [
+        Unavailable::NotBuilt(NotBuilt::Failed),
+        Unavailable::Missing(PathBuf::from("/opt/scand/scand-apple-name")),
+        Unavailable::AppleIntelligenceNotEnabled,
+        Unavailable::DeviceNotEligible,
+        Unavailable::ModelNotReady,
+        Unavailable::ServiceUnreachable,
+        Unavailable::Unknown,
+    ] {
+        let bridge = FakeBridge::unavailable(&why);
+        let namer = bridge.namer();
+        assert_eq!(namer.suggest(LETTER), Err(Failure::Unavailable), "{why}");
+        let said = namer.explain(Failure::Unavailable);
+        assert_eq!(
+            said,
+            format!("model unavailable: {why}; the model is not asked again for 10 minutes")
+        );
+        assert!(!said.contains("Acme"));
+        // Said once: the next document does not ask, and says only that.
+        assert_eq!(namer.suggest(LETTER), Err(Failure::Resting));
+        assert_eq!(
+            namer.explain(Failure::Resting),
+            "model not asked after a recent failure"
+        );
+        assert_eq!(bridge.calls(), 1, "{why}");
+        assert_eq!(namer.failures(Failure::Unavailable), 1);
+        assert_eq!(namer.failures(Failure::Resting), 1);
+        assert_eq!(namer.named(), 0);
+    }
+}
+
+#[test]
+fn the_other_failures_have_their_categories_and_only_outages_rest() {
+    let cases = [
+        (BridgeError::Failed, Failure::ModelError, false),
+        (BridgeError::Context, Failure::ModelError, false),
+        (BridgeError::Refused, Failure::Refused, false),
+        (BridgeError::Language, Failure::Refused, false),
+        (BridgeError::Stopped, Failure::Stopped, false),
+        (BridgeError::RateLimited, Failure::ModelError, true),
+        (
+            BridgeError::Protocol(Fault::NotJson),
+            Failure::ModelError,
+            true,
+        ),
+        (
+            BridgeError::Timeout(Duration::from_secs(15)),
+            Failure::Timeout,
+            true,
+        ),
+    ];
+    for (error, expected, outage) in cases {
+        assert_eq!(error.is_outage(), outage, "{error:?}");
+        let bridge = FakeBridge::new(
+            Availability::Available {
+                context_tokens: 8192,
+            },
+            vec![
+                Err(error.clone()),
+                Ok(crate::namegen::testkit::answer("Next")),
+            ],
+        );
+        let namer = bridge.namer();
+        assert_eq!(namer.suggest(LETTER), Err(expected), "{error:?}");
+        assert_eq!(bridge.calls(), 1, "one attempt, no retry");
+        assert_eq!(namer.failures(expected), 1);
+        if outage {
+            let said = namer.explain(expected);
+            assert!(said.starts_with(expected.label()), "{said}");
+            assert!(said.ends_with("not asked again for 10 minutes"), "{said}");
+            assert_eq!(namer.suggest(LETTER), Err(Failure::Resting));
+            assert_eq!(bridge.calls(), 1);
+        } else {
+            assert_eq!(namer.explain(expected), expected.label());
+            // Not an outage: the next document asks again.
+            assert_eq!(namer.suggest(LETTER).as_deref(), Ok("Next"));
+            assert_eq!(bridge.calls(), 2);
+        }
+    }
+}
+
+#[test]
+fn a_rejected_title_is_not_an_outage() {
+    let bridge = FakeBridge::new(
+        Availability::Available {
+            context_tokens: 8192,
+        },
+        vec![
+            Ok(crate::namegen::testkit::answer("Account 1234 5678 9012")),
+            Ok(crate::namegen::testkit::answer("Statement from Acme Bank")),
+        ],
+    );
+    let namer = bridge.namer();
+    assert_eq!(namer.suggest(LETTER), Err(Failure::RejectedTitle));
+    assert_eq!(namer.explain(Failure::RejectedTitle), "rejected title");
+    assert_eq!(
+        namer.suggest(LETTER).as_deref(),
+        Ok("Statement from Acme Bank")
+    );
+}
+
+#[test]
+fn after_the_rest_the_model_is_asked_again() {
+    assert_eq!(COOL_OFF, Duration::from_secs(600));
+    let bridge = FakeBridge::new(
+        Availability::Available {
+            context_tokens: 8192,
+        },
+        vec![
+            Err(BridgeError::Timeout(Duration::from_secs(15))),
+            Ok(crate::namegen::testkit::answer("Statement from Acme Bank")),
+        ],
+    );
+    let namer = bridge.namer().with_cool_off(Duration::from_millis(300));
+    assert_eq!(namer.suggest(LETTER), Err(Failure::Timeout));
+    assert_eq!(namer.suggest(LETTER), Err(Failure::Resting));
+    assert_eq!(bridge.calls(), 1);
+    thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        namer.suggest(LETTER).as_deref(),
+        Ok("Statement from Acme Bank")
+    );
+    assert_eq!(bridge.calls(), 2);
+}
+
+#[test]
+fn too_little_text_makes_no_request() {
+    let bridge = FakeBridge::titling("Never");
+    let namer = bridge.namer();
+    assert_eq!(
+        namer.suggest("one two three four"),
+        Err(Failure::TooLittleText)
+    );
+    assert_eq!(bridge.calls(), 0);
+}
+
+#[test]
+fn garbage_titles_are_cleaned_or_refused() {
+    let clean = [
+        ("Acme/Bank: Statement", "Acme-Bank- Statement"),
+        ("Acme Bank Statement.pdf", "Acme Bank Statement"),
+        ("Acme Bank Statement.PDF.", "Acme Bank Statement"),
+        ("Invoice.docx", "Invoice"),
+        ("  Acme\u{0}\u{7}Bank\n\tLetter  ", "AcmeBank Letter"),
+        ("Acme \u{202e}Bank\u{200b}", "Acme Bank"),
+        ("../../etc/passwd", "-..-etc-passwd"),
+        ("Dr. Smith Co. Ltd.", "Dr. Smith Co. Ltd"),
+    ];
+    for (raw, expected) in clean {
+        let bridge = FakeBridge::titling(raw);
+        let title = bridge.namer().suggest(LETTER).unwrap();
+        assert_eq!(title, expected, "{raw:?}");
+        let name = &title;
+        assert!(!title.contains(['/', ':']), "{name}");
+        assert!(!title.chars().any(char::is_control), "{name}");
+        assert!(!title.to_lowercase().ends_with(".pdf"), "{name}");
+    }
+    let refused = [
+        ("", Failure::EmptyTitle),
+        (" \n\t ", Failure::EmptyTitle),
+        ("...", Failure::EmptyTitle),
+        ("Account 1234 5678 9012", Failure::RejectedTitle),
+        ("Invoice 123456", Failure::RejectedTitle),
+        (&"Long title ".repeat(20), Failure::RejectedTitle),
+        // The letter has no form label: no digit may appear.
+        ("Form 1099-INT 2025", Failure::RejectedTitle),
+        ("Statement Page 1 of 2", Failure::RejectedTitle),
+        // A placeholder of the instructions, copied.
+        ("Schedule K-1 from <partnership>", Failure::RejectedTitle),
+    ];
+    for (raw, expected) in refused {
+        let bridge = FakeBridge::titling(raw);
+        assert_eq!(bridge.namer().suggest(LETTER), Err(expected), "{raw:?}");
+    }
+}
+
+#[test]
+fn an_over_long_page_sends_the_top_of_the_page_within_the_shared_limit() {
+    // 40,000 characters of numbered-free filler words after a distinctive top.
+    let page = format!(
+        "TOPMARK Acme Bank statement of account {}",
+        "filler words follow here ".repeat(1600)
+    );
+    let bridge = FakeBridge::titling("Acme Bank Statement");
+    bridge.namer().suggest(&page).unwrap();
+    let seen = bridge.seen();
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].text.chars().count() <= request::MAX_CHARS);
+    assert!(
+        seen[0].text.starts_with("TOPMARK Acme Bank"),
+        "{}",
+        seen[0].text
+    );
+    // Cut from the end: what is sent is the start of the page.
+    assert!(page.starts_with(&seen[0].text));
+}
+
+// ---- the default -------------------------------------------------------------------------------------------------
+
+#[test]
+fn apple_is_the_default_name_model_and_none_turns_it_off() {
+    assert_eq!(DEFAULT_MODEL, "apple");
+    let t = DEFAULT_TIMEOUT;
+    let by_default = build(None, NameContext::FirstPage, t, false)
+        .unwrap()
+        .expect("a namer by default");
+    assert_eq!(by_default.label(), "apple");
+    let named = build(Some("apple"), NameContext::FirstPage, t, false)
+        .unwrap()
+        .expect("a namer");
+    assert_eq!(named.label(), "apple");
+    assert!(
+        build(Some("none"), NameContext::FirstPage, t, false)
+            .unwrap()
+            .is_none()
+    );
+    assert!(build(None, NameContext::None, t, false).unwrap().is_none());
+    assert!(
+        build(Some("apple"), NameContext::None, t, false)
+            .unwrap()
+            .is_none()
+    );
+    // Other specs still work, and `none` is not a reader spec.
+    assert_eq!(
+        build(Some("claude:haiku"), NameContext::FirstPage, t, false)
+            .unwrap()
+            .unwrap()
+            .label(),
+        "claude:haiku"
+    );
+    assert!(build(Some("None"), NameContext::FirstPage, t, false).is_err());
+    assert!(build(Some("apple:x"), NameContext::FirstPage, t, false).is_err());
+}
+
+#[test]
+fn the_apple_model_has_a_shorter_default_deadline() {
+    assert_eq!(APPLE_TIMEOUT, Duration::from_secs(15));
+    assert_eq!(default_timeout(None), APPLE_TIMEOUT);
+    assert_eq!(default_timeout(Some("apple")), APPLE_TIMEOUT);
+    assert_eq!(default_timeout(Some("claude:haiku")), DEFAULT_TIMEOUT);
+    assert_eq!(default_timeout(Some("none")), DEFAULT_TIMEOUT);
+}
+
+#[test]
+fn building_the_apple_namer_touches_nothing() {
+    // The counters are this thread's: the helper is neither looked for nor
+    // started by building, only by asking.
+    let lookups = tally::get(&tally::LOOKUPS);
+    let spawns = tally::get(&tally::SPAWNS);
+    let namer = build(None, NameContext::FirstPage, DEFAULT_TIMEOUT, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(namer.label(), "apple");
+    assert_eq!(tally::get(&tally::LOOKUPS), lookups);
+    assert_eq!(tally::get(&tally::SPAWNS), spawns);
+    // Asking does both (the counters do count).
+    let dir = Scratch::new("apple-touch");
+    let path = script(
+        &dir,
+        "helper",
+        r#"cat >/dev/null
+printf '{"title":"Fine","context":1,"tokens":1,"cut":false}\n'"#,
+    );
+    let asked =
+        crate::namegen::NameModel::apple(Box::new(bridge_over(path, Duration::from_secs(20))));
+    assert_eq!(asked.suggest(LETTER).as_deref(), Ok("Fine"));
+    assert_eq!(tally::get(&tally::LOOKUPS), lookups + 1);
+    assert_eq!(tally::get(&tally::SPAWNS), spawns + 1);
+}
+
+// ---- doctor ------------------------------------------------------------------------------------------------------
+
+fn doctor_text(bridge: &dyn Bridge) -> String {
+    let mut out = Vec::new();
+    report(bridge, &mut out);
+    String::from_utf8(out).unwrap()
+}
+
+#[test]
+fn doctor_says_whether_the_model_is_available_and_why_not() {
+    struct Fixed(Availability);
+    impl Bridge for Fixed {
+        fn check(&self) -> Availability {
+            self.0.clone()
+        }
+        fn name(&self, _: &Request<'_>, _: Option<&AtomicBool>) -> Result<Answer, BridgeError> {
+            Err(BridgeError::Failed)
+        }
+    }
+    let up = doctor_text(&Fixed(Availability::Available {
+        context_tokens: 8192,
+    }));
+    assert!(
+        up.contains("status: available (context window 8192 tokens)"),
+        "{up}"
+    );
+    assert!(!up.contains("unavailable"), "{up}");
+    let down = doctor_text(&Fixed(Availability::Unavailable(
+        Unavailable::AppleIntelligenceNotEnabled,
+    )));
+    assert!(
+        down.contains("status: unavailable: Apple Intelligence is turned off"),
+        "{down}"
+    );
+    assert!(down.contains("default name"), "{down}");
+    assert!(down.contains("--name-model none"), "{down}");
+    let missing = doctor_text(&Fixed(Availability::Unavailable(Unavailable::Missing(
+        PathBuf::from("/opt/scand/scand-apple-name"),
+    ))));
+    assert!(
+        missing.contains("not installed beside scand (/opt/scand/scand-apple-name is missing)"),
+        "{missing}"
+    );
+}
+
+// ---- the helper's answers --------------------------------------------------------------------------------------
+
+#[test]
+fn the_check_answer_is_read() {
+    assert_eq!(
+        parse_check(&json!({"status": "available", "context": 8192})),
+        Availability::Available {
+            context_tokens: 8192
+        }
+    );
+    // Available but no window: the service is out of reach.
+    for answer in [
+        json!({"status": "available", "context": 0}),
+        json!({"status": "available"}),
+    ] {
+        assert_eq!(
+            parse_check(&answer),
+            Availability::Unavailable(Unavailable::ServiceUnreachable)
+        );
+    }
+    for (code, expected) in [
+        ("deviceNotEligible", Unavailable::DeviceNotEligible),
+        (
+            "appleIntelligenceNotEnabled",
+            Unavailable::AppleIntelligenceNotEnabled,
+        ),
+        ("modelNotReady", Unavailable::ModelNotReady),
+        ("serviceUnreachable", Unavailable::ServiceUnreachable),
+        ("brandNew", Unavailable::Unknown),
+    ] {
+        assert_eq!(
+            parse_check(&json!({"status": "unavailable", "reason": code})),
+            Availability::Unavailable(expected)
+        );
+    }
+    // Whatever the helper sends as a reason, none of it is kept or shown.
+    let odd = parse_check(&json!({"status": "unavailable", "reason": "a b/c\nSECRET words"}));
+    assert_eq!(odd, Availability::Unavailable(Unavailable::Unknown));
+    let Availability::Unavailable(why) = odd else {
+        unreachable!()
+    };
+    assert!(!why.to_string().contains("SECRET"), "{why}");
+    assert!(!format!("{why:?}").contains("SECRET"));
+    assert_eq!(
+        parse_check(&json!({"status": 5})),
+        Availability::Unavailable(Unavailable::Unknown)
+    );
+}
+
+#[test]
+fn the_name_answer_is_read() {
+    let t = Duration::from_secs(15);
+    assert_eq!(
+        parse_name(
+            &json!({"title": "Acme", "context": 8192, "tokens": 700, "cut": true}),
+            t
+        ),
+        Ok(Answer {
+            title: "Acme".to_owned(),
+            context_tokens: 8192,
+            prompt_tokens: 700,
+            cut: true
+        })
+    );
+    for (kind, expected) in [
+        ("refused", BridgeError::Refused),
+        ("language", BridgeError::Language),
+        ("context", BridgeError::Context),
+        ("rate_limited", BridgeError::RateLimited),
+        ("timeout", BridgeError::Timeout(t)),
+        ("failed", BridgeError::Failed),
+    ] {
+        assert_eq!(parse_name(&json!({ "error": kind }), t), Err(expected));
+    }
+    assert_eq!(
+        parse_name(
+            &json!({"error": "unavailable", "reason": "modelNotReady"}),
+            t
+        ),
+        Err(BridgeError::Unavailable(Unavailable::ModelNotReady))
+    );
+    for odd in [
+        json!({"error": "SECRET something new"}),
+        json!({"title": 5}),
+        json!({}),
+    ] {
+        let outcome = parse_name(&odd, t);
+        assert_eq!(outcome, Err(BridgeError::Protocol(Fault::NoTitle)), "{odd}");
+        assert!(!outcome.unwrap_err().to_string().contains("SECRET"));
+    }
+}
+
+#[test]
+fn what_users_see_holds_no_page_text() {
+    let errors = [
+        BridgeError::Refused,
+        BridgeError::Language,
+        BridgeError::Context,
+        BridgeError::RateLimited,
+        BridgeError::Timeout(Duration::from_secs(30)),
+        BridgeError::Stopped,
+        BridgeError::Failed,
+        BridgeError::Protocol(Fault::TooLarge),
+        BridgeError::Unavailable(Unavailable::NotBuilt(NotBuilt::Skipped)),
+        BridgeError::Unavailable(Unavailable::CannotStart(std::io::ErrorKind::NotFound)),
+    ];
+    for error in errors {
+        assert!(!error.to_string().is_empty());
+    }
+    assert_eq!(
+        BridgeError::Timeout(Duration::from_secs(30)).to_string(),
+        "timed out after 30 s"
+    );
+}
+
+// ---- the process bridge over scripted helpers ------------------------------------------------------------------
+
+/// An executable shell script in `dir`.
+fn script(dir: &Scratch, name: &str, body: &str) -> PathBuf {
+    let path = dir.path(name);
+    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn bridge_over(path: PathBuf, timeout: Duration) -> ProcessBridge {
+    ProcessBridge::with_program(path, timeout)
+}
+
+const REQUEST: Request<'static> = Request {
+    instructions: "Name it.",
+    head: "<page-text>\n",
+    text: "Acme Bank monthly statement of your savings account",
+    tail: "\n</page-text>\n",
+};
+
+#[test]
+fn the_process_bridge_sends_one_json_object_and_reads_one_json_line() {
+    let dir = Scratch::new("apple-ok");
+    // The helper echoes the text field back as the title, so the request's
+    // JSON is seen to have arrived intact.
+    let path = script(
+        &dir,
+        "helper",
+        r#"
+case "$1" in
+  check) printf '{"status":"available","context":8192}\n' ;;
+  name)
+    body=$(cat)
+    case "$body" in
+      *'"text":"Acme Bank monthly statement of your savings account"'*) printf '{"title":"Seen it","context":8192,"tokens":12,"cut":false}\n' ;;
+      *) printf '{"error":"failed"}\n' ;;
+    esac ;;
+esac"#,
+    );
+    let bridge = bridge_over(path, Duration::from_secs(20));
+    assert_eq!(
+        bridge.check(),
+        Availability::Available {
+            context_tokens: 8192
+        }
+    );
+    let got = bridge.name(&REQUEST, None).unwrap();
+    assert_eq!(got.title, "Seen it");
+    assert_eq!(got.prompt_tokens, 12);
+    assert!(!got.cut);
+}
+
+#[test]
+fn the_process_bridge_maps_the_helpers_errors() {
+    let dir = Scratch::new("apple-errors");
+    for (kind, expected) in [
+        (r#"{"error":"refused"}"#, BridgeError::Refused),
+        (r#"{"error":"language"}"#, BridgeError::Language),
+        (r#"{"error":"context"}"#, BridgeError::Context),
+        (
+            r#"{"error":"unavailable","reason":"appleIntelligenceNotEnabled"}"#,
+            BridgeError::Unavailable(Unavailable::AppleIntelligenceNotEnabled),
+        ),
+    ] {
+        let path = script(
+            &dir,
+            "helper",
+            &format!("cat >/dev/null\nprintf '%s\\n' '{kind}'"),
+        );
+        let bridge = bridge_over(path, Duration::from_secs(20));
+        assert_eq!(bridge.name(&REQUEST, None), Err(expected));
+    }
+}
+
+#[test]
+fn a_helper_that_gives_garbage_or_nothing_is_a_failure_not_a_title() {
+    let dir = Scratch::new("apple-garbage");
+    for (body, fault) in [
+        ("cat >/dev/null\necho 'not json at all'", Fault::NotJson),
+        ("cat >/dev/null", Fault::NotJson),
+        ("cat >/dev/null\necho '[1,2]'", Fault::NotJson),
+        ("cat >/dev/null\nexit 3", Fault::ExitStatus),
+    ] {
+        let path = script(&dir, "helper", body);
+        let bridge = bridge_over(path, Duration::from_secs(20));
+        assert_eq!(
+            bridge.name(&REQUEST, None),
+            Err(BridgeError::Protocol(fault)),
+            "{body}"
+        );
+        assert_eq!(
+            bridge.check(),
+            Availability::Unavailable(Unavailable::Helper(fault)),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn an_answer_over_the_cap_is_refused_as_too_large_even_when_it_is_valid_json() {
+    let dir = Scratch::new("apple-large");
+    // A valid answer whose title alone is twice the cap.
+    let size = MAX_OUTPUT * 2;
+    let path = script(
+        &dir,
+        "helper",
+        &format!(
+            "cat >/dev/null\nprintf '{{\"title\":\"'\nhead -c {size} /dev/zero | tr '\\000' x\nprintf '\",\"context\":1,\"tokens\":1,\"cut\":false}}\\n'"
+        ),
+    );
+    // The same script under the cap is a title: the JSON is valid.
+    let small = script(
+        &dir,
+        "small",
+        "cat >/dev/null\nprintf '{\"title\":\"'\nhead -c 100 /dev/zero | tr '\\000' x\nprintf '\",\"context\":1,\"tokens\":1,\"cut\":false}\\n'",
+    );
+    assert_eq!(
+        bridge_over(small, Duration::from_secs(20))
+            .name(&REQUEST, None)
+            .map(|a| a.title.len()),
+        Ok(100)
+    );
+    assert_eq!(
+        bridge_over(path, Duration::from_secs(20)).name(&REQUEST, None),
+        Err(BridgeError::Protocol(Fault::TooLarge))
+    );
+}
+
+#[test]
+fn a_helper_that_exits_non_zero_has_failed_even_with_a_valid_answer() {
+    let dir = Scratch::new("apple-status");
+    let path = script(
+        &dir,
+        "helper",
+        "cat >/dev/null\nprintf '{\"title\":\"Looks fine\",\"context\":1,\"tokens\":1,\"cut\":false}\\n'\nexit 1",
+    );
+    assert_eq!(
+        bridge_over(path, Duration::from_secs(20)).name(&REQUEST, None),
+        Err(BridgeError::Protocol(Fault::ExitStatus))
+    );
+}
+
+/// Whether the process `pid` is gone, within 5 s (a killed descendant is
+/// reaped by launchd once its parent is gone).
+fn gone(pid: i32) -> bool {
+    let until = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < until {
+        if test_kill_process(Pid::from_raw(pid).unwrap()).is_err() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+/// A helper that writes its own pid and a sleeping child's to `pids`, then
+/// hangs.
+fn hanging(dir: &Scratch) -> (PathBuf, PathBuf) {
+    let pids = dir.path("pids");
+    let path = script(
+        dir,
+        "helper",
+        &format!(
+            "cat >/dev/null\nsleep 30 &\necho \"$$ $!\" > '{}.tmp'\nmv '{0}.tmp' '{0}'\nsleep 30",
+            pids.display()
+        ),
+    );
+    (path, pids)
+}
+
+/// The two pids the hanging helper wrote, once it has written them.
+fn read_pids(pids: &Path) -> (i32, i32) {
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(text) = fs::read_to_string(pids) {
+            let mut numbers = text.split_whitespace().map(|n| n.parse::<i32>().unwrap());
+            return (numbers.next().unwrap(), numbers.next().unwrap());
+        }
+        assert!(Instant::now() < until, "the helper never started");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_helper_that_does_not_answer_in_time_is_killed_with_its_descendants() {
+    let dir = Scratch::new("apple-hang");
+    let (path, pids) = hanging(&dir);
+    let bridge = bridge_over(path, Duration::from_millis(1500));
+    let began = Instant::now();
+    assert_eq!(
+        bridge.name(&REQUEST, None),
+        Err(BridgeError::Timeout(Duration::from_millis(1500)))
+    );
+    // The deadline, and at most the one reap budget after it.
+    assert!(
+        began.elapsed() < Duration::from_millis(1500) + super::REAP_BUDGET + Duration::from_secs(1),
+        "{:?}",
+        began.elapsed()
+    );
+    let (helper, child) = read_pids(&pids);
+    assert!(gone(helper), "the helper {helper} is still running");
+    assert!(gone(child), "its child {child} is still running");
+}
+
+#[test]
+fn a_raised_stop_flag_ends_the_wait_and_kills_the_helper() {
+    let dir = Scratch::new("apple-stop");
+    let (path, pids) = hanging(&dir);
+    let bridge = bridge_over(path, Duration::from_secs(60));
+    let stop = Arc::new(AtomicBool::new(false));
+    let raiser = {
+        let stop = Arc::clone(&stop);
+        let pids = pids.clone();
+        thread::spawn(move || {
+            read_pids(&pids);
+            stop.store(true, Ordering::SeqCst);
+        })
+    };
+    let began = Instant::now();
+    assert_eq!(
+        bridge.name(&REQUEST, Some(&stop)),
+        Err(BridgeError::Stopped)
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        began.elapsed()
+    );
+    raiser.join().unwrap();
+    let (helper, child) = read_pids(&pids);
+    assert!(gone(helper), "the helper {helper} is still running");
+    assert!(gone(child), "its child {child} is still running");
+    // A namer turns the stop into its own category, which is no outage.
+    let namer = crate::namegen::NameModel::apple(Box::new(bridge));
+    assert_eq!(
+        namer.suggest_until(LETTER, Some(&stop)),
+        Err(Failure::Stopped)
+    );
+}
+
+#[test]
+fn a_late_start_starts_nothing() {
+    let dir = Scratch::new("apple-late");
+    let marker = dir.path("ran");
+    let path = script(&dir, "helper", &format!("touch '{}'", marker.display()));
+    let spawns = tally::get(&tally::SPAWNS);
+    assert_eq!(
+        bridge_over(path, Duration::ZERO).name(&REQUEST, None),
+        Err(BridgeError::Timeout(Duration::ZERO))
+    );
+    assert_eq!(tally::get(&tally::SPAWNS), spawns);
+    thread::sleep(Duration::from_millis(200));
+    assert!(!marker.exists());
+}
+
+#[test]
+fn a_helper_that_cannot_be_started_is_unavailable() {
+    let dir = Scratch::new("apple-missing");
+    let bridge = bridge_over(dir.path("no-such-helper"), Duration::from_secs(5));
+    assert_eq!(
+        bridge.name(&REQUEST, None),
+        Err(BridgeError::Unavailable(Unavailable::CannotStart(
+            std::io::ErrorKind::NotFound
+        )))
+    );
+    assert_eq!(
+        bridge.check(),
+        Availability::Unavailable(Unavailable::CannotStart(std::io::ErrorKind::NotFound))
+    );
+}
+
+#[test]
+fn the_helper_gets_its_text_on_stdin_a_minimal_environment_and_the_root_directory() {
+    let dir = Scratch::new("apple-env");
+    let seen = dir.path("seen");
+    // The helper fails if the text is among its arguments or environment,
+    // and writes down its environment's names and its directory.
+    let path = script(
+        &dir,
+        "helper",
+        &format!(
+            r#"cat >/dev/null
+env | sed 's/=.*//' | sort > '{seen}.env'
+pwd > '{seen}.pwd'
+printf '%s' "$PATH" > '{seen}.path'
+case "$*$(env)" in
+  *Acme*) printf '{{"error":"failed"}}\n' ;;
+  *) printf '{{"title":"Fine","context":1,"tokens":1,"cut":false}}\n' ;;
+esac"#,
+            seen = seen.display()
+        ),
+    );
+    let bridge = bridge_over(path, Duration::from_secs(20));
+    assert_eq!(bridge.name(&REQUEST, None).unwrap().title, "Fine");
+    let names = fs::read_to_string(dir.path("seen.env")).unwrap();
+    for name in names.lines() {
+        // The shell adds PWD, SHLVL and `_` of its own.
+        assert!(
+            name == "PATH"
+                || ENVIRONMENT.contains(&name)
+                || ["PWD", "SHLVL", "_", "OLDPWD"].contains(&name),
+            "{name} reached the helper"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(dir.path("seen.pwd")).unwrap().trim(),
+        "/"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path("seen.path")).unwrap(),
+        super::PATH
+    );
+}
+
+#[test]
+fn no_descriptor_but_the_three_pipes_reaches_the_helper() {
+    let dir = Scratch::new("apple-fds");
+    // A descriptor of this process that is not close-on-exec, as a library
+    // might leave one.
+    let file = fs::File::open(dir.path(".")).unwrap();
+    let leaked = rustix::io::dup(&file).unwrap();
+    let number = std::os::fd::AsRawFd::as_raw_fd(&leaked);
+    assert!(
+        !rustix::io::fcntl_getfd(&leaked)
+            .unwrap()
+            .contains(rustix::io::FdFlags::CLOEXEC)
+    );
+    let path = script(
+        &dir,
+        "helper",
+        &format!(
+            r#"cat >/dev/null
+if ( : <&{number} ) 2>/dev/null; then t=inherited; else t=closed; fi
+printf '{{"title":"%s","context":1,"tokens":1,"cut":false}}\n' "$t""#
+        ),
+    );
+    let bridge = bridge_over(path.clone(), Duration::from_secs(20));
+    assert_eq!(bridge.name(&REQUEST, None).unwrap().title, "closed");
+    // The script does see such a descriptor when it is inherited.
+    let plain = std::process::Command::new(&path)
+        .arg("name")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&plain.stdout).contains("inherited"),
+        "{}",
+        String::from_utf8_lossy(&plain.stdout)
+    );
+    drop(leaked);
+}
+
+// ---- the lookup beside the executable ----------------------------------------------------------------------------
+
+#[test]
+fn the_helper_is_used_only_from_a_safe_file_in_a_safe_directory() {
+    let scratch = Scratch::new("apple-lookup");
+    let dir = scratch.path("bin");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let helper = dir.join(HELPER_NAME);
+    // Missing: the reason says where it was looked for, or how this scand
+    // was built without one.
+    match locate(&dir) {
+        Err(Unavailable::Missing(path)) => assert_eq!(path, helper),
+        Err(Unavailable::NotBuilt(_)) => assert_ne!(super::BUILD, "built"),
+        other => panic!("{other:?}"),
+    }
+    fs::write(
+        &helper,
+        "#!/bin/sh\ncat >/dev/null\nprintf '{\"title\":\"From beside\",\"context\":1,\"tokens\":1,\"cut\":false}\\n'\n",
+    )
+    .unwrap();
+    let unsafe_ = |why| Err(Unavailable::Unsafe(helper.clone(), why));
+    for (mode, expected) in [
+        (0o644, unsafe_(Unsafe::NotExecutable)),
+        (0o775, unsafe_(Unsafe::FileWritable)),
+        (0o757, unsafe_(Unsafe::FileWritable)),
+        (0o755, Ok(helper.clone())),
+        (0o700, Ok(helper.clone())),
+    ] {
+        fs::set_permissions(&helper, fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(locate(&dir), expected, "{mode:o}");
+    }
+    // A directory that others may write is refused.
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+    assert_eq!(locate(&dir), unsafe_(Unsafe::DirWritable));
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    // A link is not a file, wherever it points.
+    let real = scratch.path("real-helper");
+    fs::rename(&helper, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &helper).unwrap();
+    assert_eq!(locate(&dir), unsafe_(Unsafe::NotAFile));
+    fs::remove_file(&helper).unwrap();
+    fs::rename(&real, &helper).unwrap();
+    // A directory in its place is not a file either.
+    // The good one runs by its absolute path, through the same bridge
+    // `scand` uses for the directory of its executable.
+    let bridge = ProcessBridge::in_dir(dir.clone(), Duration::from_secs(20));
+    assert_eq!(bridge.name(&REQUEST, None).unwrap().title, "From beside");
+    let refused = ProcessBridge::in_dir(scratch.path("nowhere"), Duration::from_secs(20));
+    assert!(matches!(
+        refused.name(&REQUEST, None),
+        Err(BridgeError::Unavailable(
+            Unavailable::Missing(_) | Unavailable::NotBuilt(_)
+        ))
+    ));
+}

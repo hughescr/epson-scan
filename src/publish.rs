@@ -21,10 +21,12 @@
 //!    `unsafe` here. On a filesystem that does not support the flag the same
 //!    guarantee comes from a hard link (which also fails if the destination
 //!    exists) followed by removing the staging name.
-//! 3. **Collisions, for the daemon.** [`Staging::publish_numbered`] is the
-//!    same publish but, when the destination exists, tries `name (2).pdf`,
-//!    `name (3).pdf`, and so on, each attempt atomic, and returns the path it
-//!    took. The command line never does this; it fails instead.
+//! 3. **Collisions.** [`Staging::publish_numbered`] is the same publish but,
+//!    when the destination exists, tries `name-1.pdf`, `name-2.pdf`, and so
+//!    on, each attempt atomic, and returns the path it took. The number goes
+//!    before the extension, after the whole name (an ` (incomplete)` suffix
+//!    included). Documents published by `scand scan` and the daemon take
+//!    this path; `scand process` fails instead of numbering.
 //!
 //! [`create_fresh_private_dir`] and [`create_private_file`] are the same
 //! idea for the diagnostic dump directory: a new owner-only directory, and
@@ -93,6 +95,9 @@ pub mod fault {
         MarkedPublished,
         /// The pin directory is flushed after the pin was linked into place.
         SyncPinDir,
+        /// The extended attribute is about to be set on the staged file
+        /// ([`crate::filemeta`]).
+        FileMetadata,
     }
 
     #[cfg(test)]
@@ -579,6 +584,12 @@ impl Staging {
         &mut self.file
     }
 
+    /// The open staging file, for setting its attributes and times.
+    #[must_use]
+    pub fn file_ref(&self) -> &File {
+        &self.file
+    }
+
     /// Where the staging file is.
     #[must_use]
     pub fn path(&self) -> &Path {
@@ -613,10 +624,10 @@ impl Staging {
         sync_published(dest)
     }
 
-    /// [`publish`](Self::publish), but where `dest` exists use `name (2).ext`,
-    /// then `name (3).ext`, and so on; returns the path that was taken. Each
-    /// attempt is atomic, so two programs racing for a name get different
-    /// ones.
+    /// [`publish`](Self::publish), but where `dest` exists use `name-1.ext`,
+    /// then `name-2.ext`, and so on (a name that exists, a `-1` included, is
+    /// skipped); returns the path that was taken. Each attempt is atomic, so
+    /// two programs racing for a name get different ones.
     ///
     /// # Errors
     /// [`PublishError::NoFreeName`] after [`MAX_NUMBERED`] names,
@@ -642,8 +653,8 @@ impl Staging {
         before: &mut dyn FnMut(&Path) -> io::Result<()>,
     ) -> Result<PathBuf, PublishError> {
         self.sync(dest)?;
-        for n in 1..=MAX_NUMBERED {
-            let candidate = if n == 1 {
+        for n in 0..MAX_NUMBERED {
+            let candidate = if n == 0 {
                 dest.to_path_buf()
             } else {
                 numbered(dest, n)
@@ -721,10 +732,10 @@ fn sync_published(path: &Path) -> Result<(), PublishError> {
         })
 }
 
-/// `name (n).ext` for `name.ext`, inserting before the last extension.
+/// `name-n.ext` for `name.ext`, inserting before the last extension.
 fn numbered(dest: &Path, n: u32) -> PathBuf {
     let mut name = dest.file_stem().map(OsString::from).unwrap_or_default();
-    name.push(format!(" ({n})"));
+    name.push(format!("-{n}"));
     if let Some(extension) = dest.extension() {
         name.push(".");
         name.push(extension);

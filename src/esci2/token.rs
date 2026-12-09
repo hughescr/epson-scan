@@ -915,6 +915,26 @@ pub fn first_stat_error(data: &[u8]) -> Result<Option<DeviceError>, TokenError> 
     stat_errors(data).next().transpose()
 }
 
+/// The product name in the data of an `INFO` reply (the `PRD` token's blob,
+/// `ES-C320W` on the real scanner), if it has one: printable ASCII only, at
+/// most 64 bytes, white space collapsed. Tokens after a tokenizing error are
+/// not looked at.
+#[must_use]
+pub fn product_name(info: &[u8]) -> Option<String> {
+    let token = Tokens::new(info)
+        .map_while(Result::ok)
+        .find(|t| &t.name == b"PRD")?;
+    let Some(Ok(Item::Blob(blob))) = token.value.items().next() else {
+        return None;
+    };
+    if blob.len() > 64 || !blob.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
+        return None;
+    }
+    let text = String::from_utf8_lossy(blob);
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!text.is_empty()).then_some(text)
+}
+
 // ---------------------------------------------------------------------------
 // PARA builder
 // ---------------------------------------------------------------------------

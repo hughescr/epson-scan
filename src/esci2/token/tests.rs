@@ -17,6 +17,31 @@ fn fixture_byte_counts_match_the_recorded_lengths() {
     assert_eq!(CAPA_DATA.len(), 364);
 }
 
+#[test]
+fn the_product_name_is_the_prd_blob_of_the_info_reply() {
+    assert_eq!(product_name(INFO_DATA).as_deref(), Some("ES-C320W"));
+    // Nothing else of the reply is taken: not the serial number.
+    assert!(!product_name(INFO_DATA).unwrap().contains("ZZZZ"));
+    assert_eq!(product_name(b"#IMXi0065535i0065535#EXI"), None);
+    assert_eq!(product_name(b""), None);
+    // Printable ASCII only, and not an empty or very long name.
+    assert_eq!(product_name(b"#PRDh003\x01AB"), None);
+    assert_eq!(product_name(b"#PRDh003\xc3\xa9B"), None);
+    assert_eq!(product_name(b"#PRDh004    "), None);
+    assert_eq!(
+        product_name(b"#PRDh009ES  C320W").as_deref(),
+        Some("ES C320W"),
+        "white space collapsed"
+    );
+    let long = format!("#PRDh041{}", "A".repeat(65));
+    assert_eq!(product_name(long.as_bytes()), None);
+    // A damaged reply after the product does not undo it.
+    assert_eq!(
+        product_name(b"#PRDh008ES-C320W#???").as_deref(),
+        Some("ES-C320W")
+    );
+}
+
 fn names(buf: &[u8]) -> Vec<String> {
     Tokens::new(buf)
         .map(|t| String::from_utf8(t.unwrap().name.to_vec()).unwrap())

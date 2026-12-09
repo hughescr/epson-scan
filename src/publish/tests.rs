@@ -133,17 +133,16 @@ fn rename_no_replace_moves_when_free_and_refuses_when_taken() {
 #[test]
 fn numbered_names_go_before_the_extension() {
     assert_eq!(
-        numbered(Path::new("/d/scan.pdf"), 2),
-        Path::new("/d/scan (2).pdf")
+        numbered(Path::new("/d/scan.pdf"), 1),
+        Path::new("/d/scan-1.pdf")
     );
+    assert_eq!(numbered(Path::new("scan.pdf"), 3), Path::new("scan-3.pdf"));
+    assert_eq!(numbered(Path::new("scan"), 2), Path::new("scan-2"));
+    assert_eq!(numbered(Path::new("a.b.pdf"), 10), Path::new("a.b-10.pdf"));
+    // After a whole name, an incomplete suffix included.
     assert_eq!(
-        numbered(Path::new("scan.pdf"), 3),
-        Path::new("scan (3).pdf")
-    );
-    assert_eq!(numbered(Path::new("scan"), 2), Path::new("scan (2)"));
-    assert_eq!(
-        numbered(Path::new("a.b.pdf"), 10),
-        Path::new("a.b (10).pdf")
+        numbered(Path::new("2026-12-06 Scan (incomplete).pdf"), 1),
+        Path::new("2026-12-06 Scan (incomplete)-1.pdf")
     );
 }
 
@@ -161,12 +160,65 @@ fn a_numbered_publish_takes_the_next_free_name() {
         .publish_numbered(&dest)
         .unwrap();
     assert_eq!(first, dest);
-    assert_eq!(second, dir.path("scan (2).pdf"));
-    assert_eq!(third, dir.path("scan (3).pdf"));
+    assert_eq!(second, dir.path("scan-1.pdf"));
+    assert_eq!(third, dir.path("scan-2.pdf"));
     assert_eq!(fs::read_to_string(&first).unwrap(), "one");
     assert_eq!(fs::read_to_string(&second).unwrap(), "two");
     assert_eq!(fs::read_to_string(&third).unwrap(), "three");
-    assert_eq!(dir.names(), ["scan (2).pdf", "scan (3).pdf", "scan.pdf"]);
+    assert_eq!(dir.names(), ["scan-1.pdf", "scan-2.pdf", "scan.pdf"]);
+}
+
+#[test]
+fn an_existing_dash_one_is_skipped_and_nothing_is_replaced() {
+    let dir = Scratch::new("dashone");
+    let dest = dir.path("scan.pdf");
+    // The name and its `-1` are taken, `-2` is free: the new file is `-2`,
+    // and neither existing file changes.
+    fs::write(&dest, "zero").unwrap();
+    fs::write(dir.path("scan-1.pdf"), "one").unwrap();
+    let taken = staged(&dir, "scan.pdf", "new")
+        .publish_numbered(&dest)
+        .unwrap();
+    assert_eq!(taken, dir.path("scan-2.pdf"));
+    assert_eq!(fs::read_to_string(&dest).unwrap(), "zero");
+    assert_eq!(fs::read_to_string(dir.path("scan-1.pdf")).unwrap(), "one");
+    assert_eq!(fs::read_to_string(&taken).unwrap(), "new");
+}
+
+#[test]
+fn a_gap_in_the_numbers_is_not_filled_before_the_lowest_free_one() {
+    // `-1` is free although `-2` is taken: the lowest free number is used.
+    let dir = Scratch::new("gap");
+    let dest = dir.path("scan.pdf");
+    fs::write(&dest, "zero").unwrap();
+    fs::write(dir.path("scan-2.pdf"), "two").unwrap();
+    let taken = staged(&dir, "scan.pdf", "new")
+        .publish_numbered(&dest)
+        .unwrap();
+    assert_eq!(taken, dir.path("scan-1.pdf"));
+}
+
+#[test]
+fn an_incomplete_name_is_numbered_after_the_suffix() {
+    let dir = Scratch::new("incomplete");
+    let dest = dir.path("2026-12-06 Scan (incomplete).pdf");
+    fs::write(&dest, "zero").unwrap();
+    let taken = staged(&dir, "x.pdf", "new")
+        .publish_numbered(&dest)
+        .unwrap();
+    assert_eq!(taken, dir.path("2026-12-06 Scan (incomplete)-1.pdf"));
+}
+
+#[test]
+fn a_dangling_symlink_counts_as_taken_and_is_not_followed() {
+    let dir = Scratch::new("dangling-numbered");
+    let dest = dir.path("scan.pdf");
+    std::os::unix::fs::symlink(dir.path("nowhere"), &dest).unwrap();
+    let taken = staged(&dir, "scan.pdf", "new")
+        .publish_numbered(&dest)
+        .unwrap();
+    assert_eq!(taken, dir.path("scan-1.pdf"));
+    assert!(!dir.path("nowhere").exists());
 }
 
 #[test]
@@ -291,8 +343,8 @@ fn the_intent_is_recorded_for_the_free_name_just_before_the_rename() {
             Ok(())
         })
         .unwrap();
-    assert_eq!(path, dir.path("out (2).pdf"));
-    assert_eq!(seen, [dir.path("out (2).pdf")], "a taken name is skipped");
+    assert_eq!(path, dir.path("out-1.pdf"));
+    assert_eq!(seen, [dir.path("out-1.pdf")], "a taken name is skipped");
     assert_eq!(fs::read_to_string(&path).unwrap(), "new");
 }
 

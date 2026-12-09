@@ -286,7 +286,10 @@ fn the_readme_says_exactly_what_each_tiebreak_context_level_sends() {
 fn the_readme_says_exactly_what_name_model_sends_and_to_whom() {
     let readme = readme();
     for needed in [
-        "Off by default.",
+        "On by default, with Apple's on-device language model",
+        "passes the first page's text to Apple's on-device Foundation Models service and contains no network code",
+        "It is a capability probe",
+        "`--name-model none` turns the feature off: no model is asked and nothing is sent",
         "The corrected text of the first page only",
         "no image and no later page",
         "every run of 5 or more digits is masked",
@@ -298,8 +301,16 @@ fn the_readme_says_exactly_what_name_model_sends_and_to_whom() {
         "a host that is not this machine is refused unless `--allow-remote-readers` is given",
         "`--name-context none` (config key `name_context`; `first-page` is the default) turns the feature off",
         "and never in a log line",
+        "a page can make the description misleading or unwanted",
     ] {
         assert!(readme.contains(needed), "the README lacks: {needed}");
+    }
+    // Only what the helper does is claimed, not what Apple's service does.
+    for overclaim in ["nothing leaves the Mac", "so the text stays on this Mac"] {
+        assert!(
+            !readme.contains(overclaim),
+            "the README claims more than the helper can: {overclaim}"
+        );
     }
 }
 

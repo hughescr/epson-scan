@@ -30,22 +30,36 @@
 //!
 //! # Names
 //!
-//! The base name is chosen after OCR and correction and recorded in the
-//! manifest with its source (`explicit`, `model`, `default`;
-//! [`Spool::set_name`]) before anything is staged, so before the publish
-//! intent is recorded. In order: the base name the job already recorded (used
-//! exactly; no model is called again, so recovery of a job whose name was
-//! chosen keeps it); `--name` (no model is called); with `--name-model`,
-//! `YYYY-MM-DD <Title>` from the model ([`crate::namegen`]); else the
-//! default `Scan YYYY-MM-DD HH.MM.SS`. The log says `name: model`,
+//! The name is chosen after OCR and correction and recorded in the manifest
+//! with its source (`explicit`, `model`, `default`; [`Spool::set_name`])
+//! before anything is staged, so before the publish intent is recorded. In
+//! order: the name the job already recorded (used exactly; no model is called
+//! again, so recovery of a job whose name was chosen keeps it); `--name` (no
+//! model is called); unless `--name-model none`, the model's title as the
+//! description ([`crate::namegen`]); else no description. The file is
+//! `YYYY-MM-DD Scan of <description>.pdf`, or `YYYY-MM-DD Scan.pdf` without
+//! one, or the given name as it is ([`crate::scan::name`]); the date is the
+//! day of the job's scan time (`started`, which a recovered job takes from
+//! its manifest), never the day it is processed. The log says `name: model`,
 //! `name: recorded` or `name: default (<category>)`, and nothing else about
 //! it. A title is document text: it is in the file name (and so in the
-//! opt-in notification), in the manifest (base name and publish intent), and
-//! nowhere else. The staging file in the output folder is named after the
-//! job id, not the document. Every message of this job that would show the
-//! title (a path in a progress line, a warning or an error) shows the
-//! directory and `<named by model>` in its place, and the result says
-//! `model_named` so the daemon's log lines do the same.
+//! opt-in notification), in the PDF's title, in the manifest (name and
+//! publish intent), and nowhere else. The staging file in the output folder
+//! is named after the job id, not the document. Every message of this job
+//! that would show the title (a path in a progress line, a warning or an
+//! error) shows the directory and `<named by model>` in its place, and the
+//! result says `model_named` so the daemon's log lines do the same.
+//!
+//! # What the document says about itself
+//!
+//! The PDF carries a document information dictionary and an XMP packet
+//! ([`crate::pdf::meta`]): the title (the description alone, `Scan` without
+//! one, the given name), the scan time and its offset, `scand`, the version
+//! and the keyword `scan`. The published file carries the scanner's make and
+//! model as `kMDItemWhereFroms` (if the session learned it) and the scan time
+//! as its creation and modification times ([`crate::filemeta`]), set on the
+//! staging file before it is published; a failure to set them is one warning
+//! (no path, no text) and the document is published anyway.
 //!
 //! # Blank sides
 //!
@@ -109,15 +123,19 @@ use std::time::Instant;
 use chrono::{DateTime, FixedOffset};
 
 use super::acquire::Acquired;
-use super::name::{NameSuggester, choose_name, default_name, pdf_file_name};
+use super::name::{
+    NameSuggester, PLAIN, base_name, pdf_file_name, suggested_description, title_of,
+};
 use super::outcome::{
     Document, Failure, HIDDEN_NAME, JobResult, NoDocument, ScanEnd, SpoolFate, log_path,
 };
 use crate::blank::{self, THUMB_SIDE};
 use crate::bleed;
+use crate::filemeta::{self, FileMeta};
 use crate::imageio::DecodedImage;
-use crate::namegen::NameModel;
+use crate::namegen::{Failure as NameFailure, NameModel};
 use crate::orient;
+use crate::pdf::meta::Metadata;
 use crate::pipeline::PreparedPage;
 use crate::pipeline::cli::{PageSettings, Recognize, RunError, prepare_pages, write_document};
 use crate::publish::{PublishError, Staging};
@@ -571,67 +589,110 @@ impl Job<'_, '_> {
         }
     }
 
-    /// The document's base name (no extension, no incomplete suffix) and
-    /// where it came from. In order:
-    ///
-    /// 1. the base name the job recorded in its manifest
-    ///    ([`Spool::set_name`], written before anything was staged), used
-    ///    exactly: no model is called again;
-    /// 2. `--name`, if given: no model is called;
-    /// 3. with a name model, `YYYY-MM-DD <Title>`; the log line says only
-    ///    `name: model`, or `name: default (<category>)` when the model gave
-    ///    nothing usable (the category never holds text);
-    /// 4. the suggester, if it has one, else the default name.
-    ///
-    /// A name a model wrote (now or in the run that recorded it) is kept out
-    /// of every message this job prints (see [`Job::scrub`]).
-    fn document_name(
+    /// Choose the document's name ([`Job::document_name`]), record it in the
+    /// manifest if it is not there yet, and return the file's base name and
+    /// the PDF's title. A name a model wrote (now or in the run that recorded
+    /// it) is kept out of every message this job prints (see
+    /// [`Job::scrub`]).
+    fn record_name(
         &mut self,
         pages: &[PreparedPage],
         suggester: &dyn NameSuggester,
         started: DateTime<FixedOffset>,
-    ) -> RecordedName {
+    ) -> Result<Option<(String, String)>, String> {
+        let Some(recorded) = self.document_name(pages, suggester) else {
+            return Ok(None);
+        };
+        let name = base_name(recorded.source, &recorded.base, started);
+        let title = title_of(recorded.source, &recorded.base);
+        if recorded.source == NameSource::Model {
+            self.hidden = Some(name.clone());
+        }
+        if self.spool.manifest().name.as_ref() != Some(&recorded) {
+            self.spool
+                .set_name(recorded)
+                .map_err(|e| format!("the manifest cannot record the name: {e}"))?;
+        }
+        Ok(Some((name, title)))
+    }
+
+    /// Set the file's attribute and times ([`crate::filemeta`]) on the staged
+    /// file, so that it appears complete under its name. A failure is said
+    /// once (no path, no text) and does not stop the publish.
+    fn set_file_metadata(&mut self, staged: &Staging, scan_time: DateTime<FixedOffset>) {
+        let scanner = self.spool.manifest().scanner.clone();
+        if let Some(why) = filemeta::apply(
+            staged.file_ref(),
+            &FileMeta {
+                scan_time,
+                scanner: scanner.as_deref(),
+            },
+        ) {
+            self.warn(format!("the file's metadata could not be set ({why})"));
+        }
+    }
+
+    /// The document's name as chosen, and where it came from
+    /// ([`RecordedName`]: the text and the source; the file name follows from
+    /// them and the scan time, see [`base_name`]). In order:
+    ///
+    /// 1. the name the job recorded in its manifest
+    ///    ([`Spool::set_name`], written before anything was staged), used
+    ///    exactly: no model is called again;
+    /// 2. `--name`, if given: no model is called;
+    /// 3. with a name model, its title as the description; the log line says
+    ///    only `name: model`, or `name: default (<category>)` when the model
+    ///    gave nothing usable (the category never holds text);
+    /// 4. the suggester's description, if it has one, else no description
+    ///    (`YYYY-MM-DD Scan`).
+    ///
+    /// `None`: the stop flag was raised while the model was asked, and no
+    /// name is chosen (start-up recovery gives the document the default
+    /// name).
+    fn document_name(
+        &mut self,
+        pages: &[PreparedPage],
+        suggester: &dyn NameSuggester,
+    ) -> Option<RecordedName> {
         let settings = self.settings;
         if let Some(recorded) = self.spool.manifest().name.clone() {
             self.say("name: recorded");
-            if recorded.source == NameSource::Model {
-                self.hidden = Some(recorded.base.clone());
-            }
-            return recorded;
+            return Some(recorded);
         }
         if let Some(explicit) = settings.name {
-            return RecordedName {
+            return Some(RecordedName {
                 base: explicit.to_owned(),
                 source: NameSource::Explicit,
-            };
+            });
         }
         if let Some(model) = settings.name_model {
-            match model.suggest(&first_page_text(pages), started) {
-                Ok(name) => {
+            match model.suggest_until(&first_page_text(pages), settings.stop) {
+                Ok(title) => {
                     self.say("name: model");
-                    self.hidden = Some(name.clone());
-                    return RecordedName {
-                        base: name,
+                    return Some(RecordedName {
+                        base: title,
                         source: NameSource::Model,
-                    };
+                    });
                 }
-                Err(why) => self.say(&format!("name: default ({why})")),
+                // Stopped while the model was asked: nothing is recorded.
+                Err(NameFailure::Stopped) => return None,
+                Err(why) => self.say(&format!("name: default ({})", model.explain(why))),
             }
         }
-        let base = choose_name(None, suggester, &|| first_page_text(pages), started);
-        if base == default_name(started) {
-            return RecordedName {
-                base,
-                source: NameSource::Default,
-            };
-        }
-        // A suggester names from the page's text: document text, like a
+        // A suggester describes from the page's text: document text, like a
         // model's title.
-        self.hidden = Some(base.clone());
-        RecordedName {
-            base,
-            source: NameSource::Model,
-        }
+        Some(
+            match suggested_description(suggester, &|| first_page_text(pages)) {
+                Some(description) => RecordedName {
+                    base: description,
+                    source: NameSource::Model,
+                },
+                None => RecordedName {
+                    base: PLAIN.to_owned(),
+                    source: NameSource::Default,
+                },
+            },
+        )
     }
 
     /// Run the page pipeline on the kept sides and publish the PDF.
@@ -689,19 +750,14 @@ impl Job<'_, '_> {
         // The name is chosen after OCR and correction, and recorded in the
         // manifest before anything is staged or the publish intent is
         // recorded: a recovered job publishes under exactly this name.
-        let recorded = self.document_name(&pages, suggester, started);
-        let name = recorded.base.clone();
-        if self.spool.manifest().name.as_ref() != Some(&recorded) {
-            self.spool
-                .set_name(recorded)
-                .map_err(|e| format!("the manifest cannot record the name: {e}"))?;
-        }
+        let named = self.record_name(&pages, suggester, started)?;
         // Naming can take a while (a model call): a stop that arrived during
-        // it is honoured before anything is staged.
-        if self.stopping() {
+        // it is honoured before anything is staged (the Apple model's request
+        // is abandoned at once, and then no name is recorded).
+        let Some((name, title)) = named.filter(|_| !self.stopping()) else {
             self.say("stopping: processing is left for the next start");
             return Ok(NoDocument::Deferred.into());
-        }
+        };
         let dest = settings.out_dir.join(pdf_file_name(&name, incomplete));
         // The staging file is named after the job, never after the document:
         // a title must not reach the output folder before it is published.
@@ -719,9 +775,11 @@ impl Job<'_, '_> {
             settings.dpi,
             settings.strict,
             &label,
+            Metadata::new(title, started),
             self.err,
         )
         .map_err(|why| self.scrub(&why))?;
+        self.set_file_metadata(&staged, started);
         let (path, durable) = self.make_visible(staged, &dest)?;
         self.say(&format!(
             "published {}: {} {}{} in {:.1} s",

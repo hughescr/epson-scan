@@ -367,3 +367,36 @@ fn directories_others_can_write_to_and_a_symlinked_log_file_are_refused() {
     fs::remove_file(logs.join(LOG_FILE)).unwrap();
     assert!(try_install(&home, Path::new(EXE), None).is_ok());
 }
+
+#[test]
+fn install_says_whether_the_name_model_helper_is_beside_the_program() {
+    let dir = Scratch::new("agent-helper");
+    let home = dir.path("home");
+    fs::create_dir(&home).unwrap();
+    let bin = dir.path("bin");
+    fs::create_dir(&bin).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let exe = bin.join("scand");
+    let said = || {
+        let mut out = Vec::new();
+        install(Some(&home), &exe, None, 501, 600, true, &mut out).unwrap();
+        text(out)
+    };
+    let missing = said();
+    assert!(
+        missing.contains("Copy scand-apple-name from the build's target/release/ next to"),
+        "{missing}"
+    );
+    let helper = bin.join(crate::namegen::apple::HELPER_NAME);
+    fs::write(&helper, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+    let found = said();
+    assert!(
+        found.contains(&format!("Name model helper: {}", helper.display())),
+        "{found}"
+    );
+    // One that others may write is not used, and the owner is told so.
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o777)).unwrap();
+    let open = said();
+    assert!(open.contains("group or others may write it"), "{open}");
+}

@@ -1,0 +1,188 @@
+// scand-apple-name: the bridge from scand to Apple's on-device language model
+// (the Foundation Models framework, `SystemLanguageModel`).
+//
+// A helper program, not a library: scand starts it once per request, from the
+// directory of its own executable, writes one JSON object to its stdin and
+// reads one JSON line from its stdout (see src/namegen/apple.rs for the other
+// side). It contains no network code and opens no file: it passes the text to
+// the on-device Foundation Models service of this Mac.
+//
+//   scand-apple-name check
+//       stdout: {"status":"available","context":N}
+//            or {"status":"unavailable","reason":"..."} (deviceNotEligible,
+//               appleIntelligenceNotEnabled, modelNotReady, serviceUnreachable,
+//               unknown)
+//
+//   scand-apple-name name      (stdin: {"instructions","head","text","tail"})
+//       The prompt is head + text + tail. Only `text` (the page's text) is
+//       ever shortened, and only from its end, so the top of the page stays.
+//       The title is the model's plain text answer (greedy, at most 64
+//       tokens); scand cleans and checks it.
+//       stdout: {"title":"...","context":N,"tokens":N,"cut":false}
+//            or {"error":"<kind>"} with kind one of unavailable, context,
+//               refused, language, rate_limited, timeout, failed.
+//
+// Failures name a kind only, never document text. The exit status is 0 for
+// every answer above and 2 for a malformed request.
+//
+// Needs the macOS 27 SDK to compile (`LanguageModelError`); runs on macOS
+// 26.4 and later.
+
+import Foundation
+import FoundationModels
+
+/// Room kept for the answer and for what the framework adds to the prompt
+/// that token counting does not see (a title is a few tokens).
+let reserveTokens = 256
+
+func emit(_ object: [String: Any]) {
+    guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else {
+        return
+    }
+    FileHandle.standardOutput.write(data)
+    FileHandle.standardOutput.write(Data("\n".utf8))
+}
+
+func reasonName(_ reason: SystemLanguageModel.Availability.UnavailableReason) -> String {
+    switch reason {
+    case .deviceNotEligible: return "deviceNotEligible"
+    case .appleIntelligenceNotEnabled: return "appleIntelligenceNotEnabled"
+    case .modelNotReady: return "modelNotReady"
+    @unknown default: return "unknown"
+    }
+}
+
+/// `nil` when the model can be used, else the answer to print.
+func unavailability(_ model: SystemLanguageModel) -> [String: Any]? {
+    switch model.availability {
+    case .available:
+        // Available, but a process the model service does not answer (a
+        // sandbox, a session without a user) sees a window of 0 tokens and
+        // every request fails.
+        if model.contextSize <= 0 {
+            return ["status": "unavailable", "reason": "serviceUnreachable"]
+        }
+        return nil
+    case .unavailable(let reason):
+        return ["status": "unavailable", "reason": reasonName(reason)]
+    @unknown default:
+        return ["status": "unavailable", "reason": "unknown"]
+    }
+}
+
+/// The kind of a failed request. Never the error's description: it can
+/// quote the prompt.
+func kind(of error: Error) -> String {
+    if #available(macOS 27.0, *), let e = error as? LanguageModelError {
+        switch e {
+        case .contextSizeExceeded: return "context"
+        case .guardrailViolation, .refusal: return "refused"
+        case .unsupportedLanguageOrLocale: return "language"
+        case .rateLimited: return "rate_limited"
+        case .timeout: return "timeout"
+        default: return "failed"
+        }
+    }
+    if let e = error as? LanguageModelSession.GenerationError {
+        switch e {
+        case .exceededContextWindowSize: return "context"
+        case .guardrailViolation, .refusal: return "refused"
+        case .unsupportedLanguageOrLocale: return "language"
+        case .rateLimited: return "rate_limited"
+        case .assetsUnavailable: return "unavailable"
+        default: return "failed"
+        }
+    }
+    return "failed"
+}
+
+/// `text` cut to `keep` characters at a word boundary (the top is kept).
+func shortened(_ text: String, keep: Int) -> String {
+    if text.count <= keep { return text }
+    let head = String(text.prefix(keep))
+    if let space = head.lastIndex(where: { $0.isWhitespace }) {
+        return String(head[..<space]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    return ""
+}
+
+func name(_ request: [String: Any]) async -> Int32 {
+    guard let instructions = request["instructions"] as? String,
+        let head = request["head"] as? String,
+        var text = request["text"] as? String,
+        let tail = request["tail"] as? String
+    else {
+        emit(["error": "failed"])
+        return 2
+    }
+    // The default guardrails and a plain String answer. Measured on 12
+    // made-up sensitive first pages (pharmacy receipts, medical and clinic
+    // bills, explanations of benefits, a discharge summary, a court order, a
+    // police report) with the shipped instructions, two passes each: guided
+    // generation (a schema with one `title` string) refused 4 of 24 requests
+    // under the default guardrails and the same 4 under
+    // `permissiveContentTransformations`; a plain String answer refused none
+    // under either, and its titles were as clean. So the answer is a String,
+    // and the guardrails stay the default (DESIGN.md, "Model-written names").
+    let model = SystemLanguageModel.default
+    if let down = unavailability(model) {
+        emit(["error": "unavailable", "reason": down["reason"] ?? "unknown"])
+        return 0
+    }
+    do {
+        let context = model.contextSize
+        let fixed = try await model.tokenCount(for: Instructions(instructions))
+        var tokens = try await model.tokenCount(for: Prompt(head + text + tail)) + fixed
+        var cut = false
+        // Measured, not guessed: shorten the text by a tenth more than the
+        // excess each round, from its end, until it fits.
+        var rounds = 0
+        while tokens + reserveTokens > context && rounds < 8 {
+            let over = Double(tokens + reserveTokens - context)
+            let share = max(0.1, 1.0 - (over / Double(max(tokens, 1))) * 1.1)
+            let keep = Int(Double(text.count) * min(share, 0.9))
+            text = shortened(text, keep: keep)
+            cut = true
+            if text.isEmpty { break }
+            tokens = try await model.tokenCount(for: Prompt(head + text + tail)) + fixed
+            rounds += 1
+        }
+        if text.isEmpty || tokens + reserveTokens > context {
+            emit(["error": "context"])
+            return 0
+        }
+        let session = LanguageModelSession(model: model, instructions: Instructions(instructions))
+        let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 64)
+        let response = try await session.respond(
+            to: Prompt(head + text + tail), options: options)
+        emit(["title": response.content, "context": context, "tokens": tokens, "cut": cut])
+    } catch {
+        emit(["error": kind(of: error)])
+    }
+    return 0
+}
+
+func run() async -> Int32 {
+    guard CommandLine.arguments.count == 2 else {
+        emit(["error": "failed"])
+        return 2
+    }
+    switch CommandLine.arguments[1] {
+    case "check":
+        let model = SystemLanguageModel.default
+        emit(unavailability(model) ?? ["status": "available", "context": model.contextSize])
+        return 0
+    case "name":
+        let input = FileHandle.standardInput.readDataToEndOfFile()
+        guard let request = (try? JSONSerialization.jsonObject(with: input)) as? [String: Any] else {
+            emit(["error": "failed"])
+            return 2
+        }
+        return await name(request)
+    default:
+        emit(["error": "failed"])
+        return 2
+    }
+}
+
+exit(await run())

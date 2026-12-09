@@ -1,11 +1,13 @@
-//! `scand doctor`: run the Vision self-check verbosely and, with `--repair`,
-//! repair a damaged model (see [`super::health`]).
+//! `scand doctor`: report whether Apple's on-device name model is available
+//! (see [`crate::namegen::apple`]), run the Vision self-check verbosely and,
+//! with `--repair`, repair a damaged model (see [`super::health`]).
 
 use std::ffi::OsString;
 use std::io::Write;
 
 use super::cache::{MODEL_CACHE_DIR, aside_leftovers};
 use super::health::{self, LOCK_FILE, MAX_ATTEMPTS, PROBES, Status};
+use crate::namegen::{self, apple};
 
 pub const USAGE: &str = "usage: scand doctor [--repair]";
 
@@ -31,6 +33,14 @@ pub fn run(args: &[OsString], out: &mut dyn Write) -> u8 {
             return EXIT_USAGE;
         }
     }
+    // The name model's availability is information, not part of the verdict:
+    // an unavailable model leaves the exit status alone (documents get the
+    // default name). It is a capability probe: the helper is asked `check`,
+    // and no page text is sent.
+    apple::report(
+        &apple::ProcessBridge::beside_exe(namegen::APPLE_TIMEOUT),
+        out,
+    );
     let cache_dir = describe_paths(out);
     let report = health::check();
     describe_probes(&report, out);

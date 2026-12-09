@@ -13,7 +13,9 @@
 //! pages are on disk. If it is set and there are pages, the job ends with
 //! [`JobEnd::Interrupted`] and leaves the spool for start-up recovery
 //! ([`super::recover`]): that is quick, and the next start finishes the
-//! document. Processing itself checks the flag again at each phase boundary
+//! document (a job left this way does not first ask the scanner its name for
+//! the file's "Where from", see [`crate::scan::scanner_name`]; the recovered
+//! document goes without). Processing itself checks the flag again at each phase boundary
 //! (before the blank check, before recognition, before publishing) and
 //! leaves the spool for the next start when it is set.
 //!
@@ -51,6 +53,7 @@ use crate::scan::name::{NoSuggestion, local_now};
 use crate::scan::outcome::{
     Document, Failure, JobResult, Link, NoDocument, ScanEnd, ScannerStatus, SpoolFate,
 };
+use crate::scan::scanner_name::{self, Named};
 use crate::spool::{FreeSpace, JobInfo, JobParams, Origin, Phase, SpoolLimits};
 use crate::tiebreak::Context;
 use crate::trigger::Feeder;
@@ -146,6 +149,10 @@ impl JobSettings {
 /// How a job reaches the outside world: tests supply fakes.
 pub struct JobHooks<'a, C> {
     pub connect: C,
+    /// The scanner's make and model for the file's `kMDItemWhereFroms`, asked
+    /// after the scan, in a session of its own (see [`scanner_name`]);
+    /// production: [`scanner_name::lookup_addr`].
+    pub scanner_name: &'a dyn Fn(SocketAddr) -> Named,
     pub recognize: Recognize<'a>,
     pub now: &'a dyn Fn() -> DateTime<FixedOffset>,
     pub idle: &'a mut dyn FnMut(),
@@ -260,6 +267,7 @@ where
     };
     let JobHooks {
         connect,
+        scanner_name: ask_name,
         recognize,
         idle,
         free_space,
@@ -310,6 +318,19 @@ where
         return JobEnd::Interrupted { spool: dir };
     }
 
+    // The scanner is released. Only now, and only for a job with something to
+    // publish, it is asked what it is, in a session of its own: best effort,
+    // once per process, and nothing about the job changes if it fails. (A job
+    // left for start-up recovery does not wait for it: its file has no
+    // "Where from".)
+    scanner_name::learn(
+        &mut spool,
+        &acquired.end,
+        settings.on_failure,
+        || ask_name(target.addr),
+        &mut |line| log.line(line),
+    );
+
     let mut lines = LineLog::new(log);
     let job_settings = Settings {
         stop: Some(stop),
@@ -354,6 +375,7 @@ pub fn real_job(settings: Arc<JobSettings>, stop: Arc<AtomicBool>, log: Arc<dyn 
             target,
             JobHooks {
                 connect: connect_addr,
+                scanner_name: &scanner_name::lookup_addr,
                 recognize: &vision_recognize,
                 now: &local_now,
                 idle: &mut idle,

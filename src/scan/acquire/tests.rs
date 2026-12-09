@@ -195,6 +195,9 @@ fn a_complete_two_sheet_duplex_job_is_spooled_in_order_and_the_scanner_released(
     assert_eq!(r.manifest_phase(), (Phase::Scanned, None));
 
     // The exchange: lock, FS X, one STAT, PARA, TRDT, IMG polls, FIN, unlock.
+    // The scan session never asks `INFO`: the scanner's name is asked in a
+    // separate session after this one (`scanner_name`), so the manifest
+    // learns nothing here.
     let wire = sent(&r.handle);
     let para_len = build_para(&scan_params(300)).unwrap().len();
     assert_eq!(
@@ -209,6 +212,12 @@ fn a_complete_two_sheet_duplex_job_is_spooled_in_order_and_the_scanner_released(
         ]
     );
     assert_eq!(wire.iter().filter(|c| *c == "STAT").count(), 1, "{wire:?}");
+    assert!(!wire.iter().any(|c| c == "INFO"), "{wire:?}");
+    assert!(
+        !r.handle.written().windows(4).any(|w| w == b"INFO"),
+        "no INFO command was sent"
+    );
+    assert_eq!(manifest.scanner, None);
     assert_released(&r.handle);
     assert_eq!(r.handle.steps_left(), 0);
 }

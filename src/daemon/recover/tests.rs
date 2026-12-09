@@ -33,15 +33,20 @@ use crate::spool::{
 use crate::testdir::Scratch;
 use crate::tiebreak::Context;
 
-fn at(second: u32) -> DateTime<FixedOffset> {
+/// The scan time of job `n`: 14:30:12 local, `n` days after 2026-01-01. A
+/// file name carries the day, so the jobs of one test get different names.
+fn at(n: u32) -> DateTime<FixedOffset> {
     FixedOffset::west_opt(8 * 3600)
         .unwrap()
-        .with_ymd_and_hms(2026, 12, 6, 14, 30, second)
+        .with_ymd_and_hms(2026, 1, 1, 14, 30, 12)
         .unwrap()
+        + chrono::TimeDelta::days(i64::from(n))
 }
 
-fn name_of(second: u32) -> String {
-    format!("Scan 2026-12-06 14.30.{second:02}")
+/// The file name (without extension) of job `n` published with no
+/// description.
+fn name_of(n: u32) -> String {
+    format!("{} Scan", at(n).format("%Y-%m-%d"))
 }
 
 fn pdf_of(second: u32) -> String {
@@ -948,11 +953,18 @@ fn a_recovered_job_publishes_under_its_recorded_name_exactly() {
     env.settings.name_model = Some(model.namer());
     let dir = build(&env, "job-r", 12, &[TEXT_A], Phase::Scanned);
     rewrite(&dir, |m| {
-        m.name = Some(model_name("2026-12-06 Minutes (2)"));
+        m.name = Some(model_name("Minutes-1"));
     });
     let (report, notices, _) = env.run();
     assert_eq!(model.calls(), 0);
-    assert_eq!(env.out_names(), ["2026-12-06 Minutes (2).pdf"]);
+    // The date is the original scan time's, not today's.
+    assert_eq!(
+        env.out_names(),
+        [format!(
+            "{} Scan of Minutes-1.pdf",
+            at(12).format("%Y-%m-%d")
+        )]
+    );
     assert!(matches!(
         report.recovered[0].result.document,
         Document::Published {
@@ -986,12 +998,12 @@ fn a_model_written_name_reaches_no_recovery_log_line() {
     // published.
     let dir = build(&env, "job-1", 11, &[TEXT_A], Phase::Scanned);
     rewrite(&dir, |m| {
-        m.name = Some(model_name(&format!("2026-12-06 {SENTINEL} Letter")));
+        m.name = Some(model_name(&format!("{SENTINEL} Letter")));
     });
     assert!(env.run_crashing_at(Point::PdfPublished, 0));
     let dir = build(&env, "job-3", 13, &[TEXT_A], Phase::Scanned);
     rewrite(&dir, |m| {
-        m.name = Some(model_name(&format!("2026-12-06 {SENTINEL} Statement")));
+        m.name = Some(model_name(&format!("{SENTINEL} Statement")));
     });
 
     let log = Arc::new(WriterLog::new(Vec::<u8>::new()));

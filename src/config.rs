@@ -21,9 +21,9 @@
 //! | `settle_seconds` | wait after paper is seen, before scanning | 5 |
 //! | `notify` | macOS notifications | false |
 //! | `workers`, `reader_timeout_seconds`, `allow_remote_readers` | as the flags | 8, 120, false |
-//! | `name_model` | `--name-model`: a reader spec for the model that writes document titles (see [`crate::namegen`]) | none (off) |
+//! | `name_model` | `--name-model`: `apple` (Apple's on-device model), `none` (off) or a reader spec for the model that writes document titles (see [`crate::namegen`]); an explicit `null` means `none` | `apple` |
 //! | `name_context` | `first-page` or `none` (`none` turns it off) | `first-page` |
-//! | `name_timeout_seconds` | the deadline of the one title request, 5 to 300 | 30 |
+//! | `name_timeout_seconds` | the deadline of the one title request, 5 to 300 | 15 for `apple`, 30 for a reader model |
 //! | `blank_check`, `blank_threshold`, `on_failure`, `keep_spool`, `strict` | as the flags | `ocr`, 0.0001, `publish-partial`, false, false |
 //! | `allow_damaged_vision` | `--allow-damaged-vision`: process jobs with a Vision model that stays damaged after the repairs (with a warning) instead of refusing them (see [`crate::vision::health`]) | false |
 //! | `recover_missed` | `--recover-missed` / `--no-recover-missed`: add the words Vision missed, read twice by a second Vision pass and gated (see [`crate::missed`]) | true ([`crate::missed::ON_BY_DEFAULT`]) |
@@ -357,8 +357,10 @@ impl Raw {
                 "recover_missed" => raw.recover_missed = Some(as_bool(key, v)?),
                 "bleed_through" => raw.bleed_through = Some(as_string(key, v)?),
                 // The printed form writes "not set" as null.
-                "scanner_address" | "scanner_fingerprint" | "name_model" | "engine_dir"
-                    if v.is_null() => {}
+                "scanner_address" | "scanner_fingerprint" | "engine_dir" if v.is_null() => {}
+                // An explicit null means "no model"; only a missing key takes
+                // the default.
+                "name_model" if v.is_null() => raw.name_model = Some(namegen::NO_MODEL.to_owned()),
                 "name_model" => raw.name_model = Some(as_string(key, v)?),
                 "scanner_address" => raw.scanner_address = Some(as_string(key, v)?),
                 "scanner_fingerprint" => raw.scanner_fingerprint = Some(as_string(key, v)?),
@@ -752,7 +754,7 @@ impl Config {
         }
         let name_timeout_seconds = raw
             .name_timeout_seconds
-            .unwrap_or(namegen::DEFAULT_TIMEOUT.as_secs());
+            .unwrap_or_else(|| namegen::default_timeout(raw.name_model.as_deref()).as_secs());
         if !(namegen::MIN_TIMEOUT_SECS..=namegen::MAX_TIMEOUT_SECS).contains(&name_timeout_seconds)
         {
             return Err(bad(
@@ -952,7 +954,9 @@ impl Config {
             workers,
             reader_timeout: Duration::from_secs(timeout_seconds),
             allow_remote_readers: raw.allow_remote_readers.unwrap_or(false),
-            name_model: raw.name_model,
+            name_model: raw
+                .name_model
+                .or_else(|| Some(namegen::DEFAULT_MODEL.to_owned())),
             name_context,
             name_timeout: Duration::from_secs(name_timeout_seconds),
             blank_check,
@@ -992,8 +996,10 @@ impl Config {
     }
 
     /// The model that writes titles, built from its spec: `None` when
-    /// `name_model` is not set or `name_context` is `none`. The spec has the
-    /// readers' grammar and remote-host rule.
+    /// `name_model` is `none` (an explicit `null` in the file reads as
+    /// `none`; a missing key is `apple`) or `name_context` is `none`. The
+    /// spec is `apple`, `none` or has the readers' grammar and remote-host
+    /// rule.
     fn build_name_model(&self) -> Result<Option<NameModel>, ConfigError> {
         namegen::build(
             self.name_model.as_deref(),

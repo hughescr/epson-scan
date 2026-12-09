@@ -34,8 +34,9 @@
 //! The writer is a stream: [`PdfWriter::add_page`] writes the page's objects to
 //! the output immediately and keeps only a few integers per page, so a long
 //! document never holds more than one page image in memory at a time.
-//! [`PdfWriter::finish`] writes the font, the page tree, the cross-reference
-//! table and the trailer.
+//! [`PdfWriter::finish`] writes the font, the page tree, the catalog, the
+//! document information dictionary and XMP packet ([`meta`]), the
+//! cross-reference table and the trailer.
 //!
 //! # Fonts and text
 //!
@@ -54,6 +55,7 @@ pub mod baseline;
 pub mod font;
 pub mod jpeg;
 pub mod layout;
+pub mod meta;
 pub mod text;
 
 use std::error::Error;
@@ -61,9 +63,10 @@ use std::fmt::{self, Write as _};
 use std::io::{self, Write};
 
 use pdf_writer::types::{CidFontType, FontFlags, SystemInfo};
-use pdf_writer::{Chunk, Name, Rect, Ref, Str};
+use pdf_writer::{Chunk, Name, Rect, Ref, Str, TextStr};
 
 use jpeg::{JpegError, Process};
+use meta::Metadata;
 use text::Codec;
 
 use crate::orient::{self, Orientation};
@@ -298,6 +301,8 @@ pub struct PdfWriter<W: Write> {
     content: Vec<u8>,
     /// Reused per-word encoded-text buffer.
     glyphs: Vec<u8>,
+    /// What the document says about itself (see [`meta`]).
+    metadata: Metadata,
 }
 
 // Object numbers of the parts that do not depend on the page count. Pages
@@ -328,10 +333,20 @@ impl<W: Write> PdfWriter<W> {
             codec: Codec::new(),
             content: Vec::new(),
             glyphs: Vec::new(),
+            metadata: Metadata::untitled_now(),
         };
         // The comment line of high-bit bytes marks the file as binary.
         writer.put(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n")?;
         Ok(writer)
+    }
+
+    /// Set what the document says about itself, written by
+    /// [`finish`](Self::finish). Without it the document is titled `Scan` and
+    /// dated now.
+    #[must_use]
+    pub fn with_metadata(mut self, metadata: Metadata) -> Self {
+        self.metadata = metadata;
+        self
     }
 
     fn put(&mut self, bytes: &[u8]) -> io::Result<()> {
@@ -553,13 +568,40 @@ impl<W: Write> PdfWriter<W> {
             .count(count);
         self.put_object(PAGE_TREE, &chunk)?;
 
+        // The information dictionary and the XMP packet follow the pages.
+        let info_ref = Ref::new(self.next_id);
+        let xmp_ref = Ref::new(self.next_id.checked_add(1).ok_or(PdfError::TooManyPages)?);
         let mut chunk = Chunk::new();
-        chunk
-            .indirect(CATALOG)
-            .dict()
-            .pair(Name(b"Type"), Name(b"Catalog"))
-            .pair(Name(b"Pages"), PAGE_TREE);
+        {
+            let mut catalog = chunk.indirect(CATALOG).dict();
+            catalog
+                .pair(Name(b"Type"), Name(b"Catalog"))
+                .pair(Name(b"Pages"), PAGE_TREE)
+                .pair(Name(b"Metadata"), xmp_ref);
+            if let Some(lang) = &self.metadata.lang {
+                catalog.pair(Name(b"Lang"), TextStr(lang));
+            }
+        }
         self.put_object(CATALOG, &chunk)?;
+        let mut chunk = Chunk::new();
+        {
+            let metadata = &self.metadata;
+            let mut info = chunk.indirect(info_ref).dict();
+            // No `/Creator` here: Spotlight's PDF importer reads it as both
+            // `kMDItemCreator` and `kMDItemAuthors`, which would show `scand`
+            // as the author (see `meta`). The tool is `xmp:CreatorTool`, and
+            // `/Producer` is the encoding application.
+            info.pair(Name(b"Title"), TextStr(&metadata.title))
+                .pair(Name(b"Producer"), TextStr(&meta::producer()))
+                .pair(Name(b"Keywords"), TextStr(meta::KEYWORDS))
+                .pair(Name(b"CreationDate"), TextStr(&metadata.pdf_date()))
+                .pair(Name(b"ModDate"), TextStr(&metadata.pdf_date()));
+        }
+        self.put_object(info_ref, &chunk)?;
+        let xmp = self.metadata.xmp();
+        let mut chunk = Chunk::new();
+        chunk.metadata(xmp_ref, &xmp);
+        self.put_object(xmp_ref, &chunk)?;
 
         let xref_start = self.written;
         let size = self.offsets.len() + 1;
@@ -569,10 +611,15 @@ impl<W: Write> PdfWriter<W> {
         for offset in &self.offsets {
             let _ = writeln!(table, "{offset:010} 00000 n ");
         }
+        // Two identical random identifiers: the document was created, not
+        // revised.
+        let id = meta::hex(&meta::document_id());
         let _ = write!(
             table,
-            "trailer\n<< /Size {size} /Root {} 0 R >>\nstartxref\n{xref_start}\n%%EOF\n",
-            CATALOG.get()
+            "trailer\n<< /Size {size} /Root {} 0 R /Info {} 0 R /ID [<{id}> <{id}>] >>\n\
+             startxref\n{xref_start}\n%%EOF\n",
+            CATALOG.get(),
+            info_ref.get()
         );
         self.put(table.as_bytes())?;
         self.out.flush()?;
@@ -871,15 +918,17 @@ mod tests {
         assert!(pdf.starts_with(b"%PDF-1.4\n%"), "header");
         assert!(pdf.ends_with(b"%%EOF\n"), "trailer");
         let offsets = xref_offsets(&pdf);
-        // 8 fixed objects (catalog, pages, 6 font) + 3 per page.
-        assert_eq!(offsets.len(), 8 + 2 * 3);
+        // 8 fixed objects (catalog, pages, 6 font) + 3 per page + the
+        // information dictionary and the XMP packet.
+        assert_eq!(offsets.len(), 8 + 2 * 3 + 2);
         for (i, &off) in offsets.iter().enumerate() {
             let want = format!("{} 0 obj", i + 1);
             assert!(pdf[off..].starts_with(want.as_bytes()), "object {}", i + 1);
         }
         let text = String::from_utf8_lossy(&pdf);
-        assert!(text.contains("/Size 15"), "{text}");
+        assert!(text.contains("/Size 17"), "{text}");
         assert!(text.contains("/Root 1 0 R"));
+        assert!(text.contains("/Info 15 0 R"));
         assert!(text.contains("/Count 2"));
     }
 

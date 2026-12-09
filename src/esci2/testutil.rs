@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::rc::Rc;
 
-use super::fixtures::{FIN_HEAD, STAT_DATA, STAT_HEAD};
+use super::fixtures::{FIN_HEAD, INFO_DATA, INFO_HEAD, STAT_DATA, STAT_HEAD};
 use super::frame::{
     ACK, Decoded, TYPE_LOCK_REPLY, TYPE_PASSTHROUGH_REPLY, TYPE_WELCOME, decode_frame,
     encode_header,
@@ -305,6 +305,12 @@ pub(crate) fn cmd_steps(head: &[u8], data: &[u8], frame: usize) -> Vec<Step> {
         ));
     }
     steps
+}
+
+/// The `INFO` reply recorded from the real scanner (product `ES-C320W`, and
+/// a serial number that must never leave the session).
+pub(crate) fn info_steps() -> Vec<Step> {
+    cmd_steps(INFO_HEAD, INFO_DATA, 100)
 }
 
 /// A `STAT` reply that reports no error.

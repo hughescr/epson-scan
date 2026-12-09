@@ -1950,7 +1950,7 @@ pub fn finish(plan: Plan) -> Outcome {
 /// 4. **Ceiling**: the faintest added words with a witness over
 ///    [`page_ceiling`] go.
 ///
-/// Then the counts ([`recount`]).
+/// Then the counts (`recount`).
 #[must_use]
 pub fn finish_with(plan: Plan, evidence: &Evidence) -> Outcome {
     let Plan {

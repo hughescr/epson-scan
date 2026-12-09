@@ -32,9 +32,10 @@
 //!   to the job's own recorded output directory and under its own failure
 //!   and keep-spool policies; the document is marked incomplete when the
 //!   scan phase did not complete (`scanning`: the program died during it;
-//!   `failed`). Its name is the base name the job recorded before staging,
-//!   used exactly; a job that recorded none gets the default
-//!   `Scan YYYY-MM-DD HH.MM.SS` name. Recovery never asks a name model.
+//!   `failed`). Its name is the name the job recorded before staging, used
+//!   exactly; a job that recorded none gets the default `YYYY-MM-DD Scan`
+//!   name. The date is the day of the job's own scan time (`started` in its
+//!   manifest), not of the restart. Recovery never asks a name model.
 //!
 //! Log lines show a file name that a model wrote (or one whose source the
 //! manifest does not record) as its folder and `<named by model>`.

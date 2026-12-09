@@ -232,7 +232,20 @@ pub fn install(
         say(writeln!(out, "The agent runs {} daemon.", exe.display()))?;
     }
     say(writeln!(out, "Agent file: {}", plan.plist_path.display()))?;
-    say(writeln!(out, "Log file:   {}\n", spec.log_file.display()))?;
+    say(writeln!(out, "Log file:   {}", spec.log_file.display()))?;
+    // The Apple name model's helper must sit beside the program the agent
+    // runs; say whether it does, and what to copy if not.
+    match exe.parent().map(crate::namegen::apple::locate) {
+        Some(Ok(helper)) => say(writeln!(out, "Name model helper: {}\n", helper.display()))?,
+        Some(Err(why)) => say(writeln!(
+            out,
+            "Name model helper: {why}\n  Copy {} from the build's target/release/ next to {} \
+             (without it, documents get the default name).\n",
+            crate::namegen::apple::HELPER_NAME,
+            exe.display()
+        ))?,
+        None => say(writeln!(out))?,
+    }
     if dry_run {
         say(writeln!(out, "{xml}"))?;
     }

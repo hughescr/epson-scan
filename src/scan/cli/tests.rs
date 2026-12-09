@@ -351,11 +351,15 @@ fn a_repeated_single_value_option_is_refused() {
 }
 
 #[test]
-fn the_name_model_is_off_by_default() {
+fn the_name_model_is_apple_by_default_and_none_turns_it_off() {
     let a = parse(&["h"]).unwrap();
-    assert!(a.name_model.is_none());
+    assert_eq!(a.name_model.as_ref().map(NameModel::label), Some("apple"));
+    let off = parse(&["h", "--name-model", "none"]).unwrap();
+    assert!(off.name_model.is_none());
     assert_eq!(a.name_context, NameContext::FirstPage);
-    assert_eq!(a.name_timeout, Duration::from_secs(30));
+    assert_eq!(a.name_timeout, Duration::from_secs(15));
+    let reader = parse(&["h", "--name-model", "claude:haiku"]).unwrap();
+    assert_eq!(reader.name_timeout, Duration::from_secs(30));
 }
 
 #[test]

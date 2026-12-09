@@ -134,6 +134,7 @@ use crate::layout::{self, Layout};
 use crate::missed;
 use crate::orient::{self, PageOrientation, Recognition};
 use crate::pdf::baseline::Fit;
+use crate::pdf::meta::Metadata;
 use crate::pdf::{self, Baseline, PageReport, PdfError, PdfWriter};
 use crate::reader::engine::pixel_scale;
 use crate::reader::sanitise::sanitise;
@@ -3174,6 +3175,25 @@ where
     W: Write,
     B: AsRef<[u8]>,
 {
+    write_pdf_with_metadata(out, images, pages, dpi, Metadata::untitled_now())
+}
+
+/// [`write_pdf`] with the document's metadata given ([`pdf::meta`]): a
+/// document that was scanned says when, and what it is called.
+///
+/// # Errors
+/// As [`write_pdf`].
+pub fn write_pdf_with_metadata<W, B>(
+    out: W,
+    images: &[B],
+    pages: &[PreparedPage],
+    dpi: f64,
+    metadata: Metadata,
+) -> Result<(W, Vec<PageReport>), PipelineError>
+where
+    W: Write,
+    B: AsRef<[u8]>,
+{
     if images.len() != pages.len() {
         return Err(PipelineError::PageCount {
             expected: images.len(),
@@ -3181,7 +3201,7 @@ where
         });
     }
     let whole = |error| PipelineError::Pdf { page: None, error };
-    let mut writer = PdfWriter::new(out).map_err(whole)?;
+    let mut writer = PdfWriter::new(out).map_err(whole)?.with_metadata(metadata);
     let mut reports = Vec::with_capacity(pages.len());
     for (page, (image, prepared)) in images.iter().zip(pages).enumerate() {
         let report = writer

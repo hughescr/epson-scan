@@ -492,6 +492,7 @@ fn the_manifest_holds_no_page_content_only_counts_and_kinds() {
                 "attempts",
                 "base_name",
                 "name_source",
+                "scanner",
                 "intent",
                 "published",
                 "sides"
@@ -511,7 +512,7 @@ fn the_recorded_name_round_trips_and_an_older_manifest_without_it_still_reads() 
     assert_eq!(read_manifest(&scratch).name, None);
     for source in [NameSource::Explicit, NameSource::Model, NameSource::Default] {
         let name = RecordedName {
-            base: "2026-12-06 Minutes (2)".to_owned(),
+            base: "Minutes (2)".to_owned(),
             source,
         };
         spool.set_name(name.clone()).unwrap();
@@ -544,6 +545,23 @@ fn the_recorded_name_round_trips_and_an_older_manifest_without_it_still_reads() 
             "{bad}"
         );
     }
+}
+
+#[test]
+fn the_scanners_label_round_trips_and_an_older_manifest_without_it_still_reads() {
+    let scratch = Scratch::new("spool-scanner");
+    let mut spool = new_spool(&scratch);
+    write_side(&mut spool, Side::A, &jpeg(5), 100);
+    assert_eq!(read_manifest(&scratch).scanner, None);
+    spool.set_scanner("EPSON ES-C320W").unwrap();
+    assert_eq!(
+        read_manifest(&scratch).scanner.as_deref(),
+        Some("EPSON ES-C320W")
+    );
+    let text = fs::read_to_string(job_dir(&scratch).join(MANIFEST_NAME)).unwrap();
+    let mut doc: Value = serde_json::from_str(&text).unwrap();
+    doc.as_object_mut().unwrap().remove("scanner");
+    assert_eq!(Manifest::from_json(&doc.to_string()).unwrap().scanner, None);
 }
 
 // ---- failures ---------------------------------------------------------------------------

@@ -140,11 +140,12 @@ use std::time::{Duration, Instant};
 use super::crop::ImageIoCutter;
 use super::{
     DEFAULT_DPI, DEFAULT_WORKERS, MAX_DPI, MIN_DPI, Options, PreparedPage, expected_json,
-    jpeg_is_complete, omissions, prepare_painted, write_pdf,
+    jpeg_is_complete, omissions, prepare_painted, write_pdf_with_metadata,
 };
 use crate::bleed;
 use crate::missed;
 use crate::orient;
+use crate::pdf::meta::Metadata;
 use crate::publish::{self, Staging};
 use crate::reader::engine::{
     EngineOptions, MAX_OVIS_GLYPH_PX, MAX_OVIS_MAX_PIXELS, MAX_PADDLE_MAX_DPI,
@@ -989,6 +990,8 @@ fn run_checked(
         args.dpi,
         args.strict,
         &args.out,
+        // Not a scan made by a job: titled `Scan`, dated now.
+        Metadata::untitled_now(),
         err,
     )?;
 
@@ -1216,11 +1219,13 @@ pub(crate) fn prepare_pages(
 
 /// Write the PDF into `staged`, report on `err` the words Vision found that
 /// the text layer lacks (as `label`'s pages), and with `strict` refuse a
-/// document that lacks any. Nothing is published here: dropping `staged`
+/// document that lacks any. The document carries `metadata`
+/// ([`crate::pdf::meta`]). Nothing is published here: dropping `staged`
 /// removes the file.
 ///
 /// # Errors
 /// The writer's error, or the `--strict` refusal, as text.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn write_document(
     staged: &mut Staging,
     images: &[Vec<u8>],
@@ -1228,9 +1233,10 @@ pub(crate) fn write_document(
     dpi: f64,
     strict: bool,
     label: &Path,
+    metadata: Metadata,
     err: &mut dyn Write,
 ) -> Result<Vec<crate::pdf::PageReport>, String> {
-    let reports = write_file(staged, images, pages, dpi)?;
+    let reports = write_file(staged, images, pages, dpi, metadata)?;
 
     // Words Vision found that the text layer lacks are said so, never
     // silently dropped. `--strict` makes them an error, before anything is
@@ -1290,10 +1296,12 @@ fn write_file(
     images: &[Vec<u8>],
     pages: &[PreparedPage],
     dpi: f64,
+    metadata: Metadata,
 ) -> Result<Vec<crate::pdf::PageReport>, String> {
     let shown = staged.path().display().to_string();
     let (mut sink, reports) =
-        write_pdf(BufWriter::new(staged.file()), images, pages, dpi).map_err(|e| e.to_string())?;
+        write_pdf_with_metadata(BufWriter::new(staged.file()), images, pages, dpi, metadata)
+            .map_err(|e| e.to_string())?;
     sink.flush().map_err(|e| format!("{shown}: {e}"))?;
     Ok(reports)
 }

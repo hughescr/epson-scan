@@ -21,6 +21,7 @@ use crate::esci2::testutil::{
 use crate::esci2::token::Side;
 use crate::scan::job::{BlankCheck, OnFailure};
 use crate::scan::outcome::{Document, Failure, JobResult, ScanEnd, SpoolFate};
+use crate::scan::scanner_name::Named;
 use crate::scan::testkit::{BLANK, FakeVision, TEXT_A, pdf_page_count, pdf_page_text};
 use crate::spool::{FreeSpace, MANIFEST_NAME, Manifest, Phase, SpoolLimits};
 use crate::testdir::Scratch;
@@ -204,6 +205,8 @@ struct Ran {
     log: Vec<String>,
     handle: Option<Handle>,
     connects: Vec<SocketAddr>,
+    /// The addresses the scanner-name lookup was asked for.
+    named: Vec<SocketAddr>,
 }
 
 fn run(env: &Env, stop: &AtomicBool, steps: Option<Vec<crate::esci2::testutil::Step>>) -> Ran {
@@ -216,7 +219,23 @@ fn run_with_free(
     steps: Option<Vec<crate::esci2::testutil::Step>>,
     free_space: Option<FreeSpace>,
 ) -> Ran {
+    run_named(env, stop, steps, free_space, &Named::unknown())
+}
+
+/// A run in which the scanner-name lookup answers `answer`.
+fn run_named(
+    env: &Env,
+    stop: &AtomicBool,
+    steps: Option<Vec<crate::esci2::testutil::Step>>,
+    free_space: Option<FreeSpace>,
+    answer: &Named,
+) -> Ran {
     let mut free_space = free_space;
+    let named = RefCell::new(Vec::new());
+    let ask_name = |addr: SocketAddr| {
+        named.borrow_mut().push(addr);
+        answer.clone()
+    };
     let vision = FakeVision::standard();
     let handle = RefCell::new(None);
     let connects = RefCell::new(Vec::new());
@@ -240,6 +259,7 @@ fn run_with_free(
                     None => Err(io::Error::from(io::ErrorKind::ConnectionRefused)),
                 }
             },
+            scanner_name: &ask_name,
             recognize: &recognize,
             now: &now,
             idle: &mut idle,
@@ -252,6 +272,7 @@ fn run_with_free(
         log: log.0.into_inner().unwrap(),
         handle: handle.into_inner(),
         connects: connects.into_inner(),
+        named: named.into_inner(),
     }
 }
 
@@ -270,7 +291,7 @@ fn a_job_scans_the_feeder_and_publishes_one_pdf() {
     assert_eq!(ran.connects, ["192.0.2.220:1865".parse().unwrap()]);
     let result = done(ran.end);
     assert!(result.is_finished(), "{result:?}");
-    let name = "Scan 2026-12-06 14.30.12.pdf";
+    let name = "2026-12-06 Scan.pdf";
     assert_eq!(
         result.document,
         Document::Published {
@@ -301,6 +322,157 @@ fn a_job_scans_the_feeder_and_publishes_one_pdf() {
             "{line}"
         );
     }
+}
+
+/// The published file's `kMDItemWhereFroms` attribute, if it has one.
+fn where_from(path: &std::path::Path) -> Option<Vec<u8>> {
+    let mut buf = vec![0_u8; 1024];
+    rustix::fs::getxattr(path, crate::filemeta::WHERE_FROMS, &mut buf)
+        .ok()
+        .map(|n| {
+            buf.truncate(n);
+            buf
+        })
+}
+
+/// The scan session's bytes carry no `INFO` command, whatever the lookup does.
+fn assert_no_info_on_the_scan_session(handle: &Handle) {
+    assert!(
+        !handle.written().windows(4).any(|w| w == b"INFO"),
+        "the scan session sent INFO"
+    );
+}
+
+#[test]
+fn the_scanner_is_named_after_the_scan_in_a_lookup_of_its_own() {
+    let env = Env::new();
+    let stop = AtomicBool::new(false);
+    let answer = Named::known("EPSON ES-C320W");
+    let ran = run_named(&env, &stop, Some(two_sides()), None, &answer);
+    // Asked once, for the address the scan used; the scan session itself
+    // (the only connection the scripted scanner saw) never sent INFO.
+    assert_eq!(ran.named, [target().addr]);
+    assert_eq!(ran.connects, [target().addr]);
+    assert_no_info_on_the_scan_session(ran.handle.as_ref().unwrap());
+    assert_released(ran.handle.as_ref().unwrap());
+    let result = done(ran.end);
+    assert!(result.is_finished(), "{result:?}");
+    assert_eq!(
+        where_from(&env.settings.out_dir.join("2026-12-06 Scan.pdf")),
+        Some(crate::filemeta::where_froms_plist("EPSON ES-C320W"))
+    );
+}
+
+#[test]
+fn a_lookup_that_fails_leaves_the_attribute_out_and_changes_nothing_else() {
+    let stop = AtomicBool::new(false);
+    let named = Env::new();
+    let good = run_named(
+        &named,
+        &stop,
+        Some(two_sides()),
+        None,
+        &Named::known("EPSON ES-C320W"),
+    );
+    let failed = Env::new();
+    let why = "no connection (timed out)";
+    let bad = run_named(
+        &failed,
+        &stop,
+        Some(two_sides()),
+        None,
+        &Named {
+            label: None,
+            failure: Some(why.to_owned()),
+        },
+    );
+    assert_eq!(bad.named.len(), 1);
+    assert_no_info_on_the_scan_session(bad.handle.as_ref().unwrap());
+    assert_released(bad.handle.as_ref().unwrap());
+    let (good, bad_result) = (done(good.end), done(bad.end));
+    // The same job, outcome for outcome: only the attribute differs.
+    assert_eq!(bad_result.scan, good.scan);
+    assert_eq!(bad_result.scanner, good.scanner);
+    assert_eq!(bad_result.sides_scanned, good.sides_scanned);
+    assert_eq!(bad_result.blank_dropped, good.blank_dropped);
+    assert_eq!(bad_result.spool, good.spool);
+    assert_eq!(bad_result.warnings, good.warnings);
+    assert_eq!(bad_result.exit_code(), good.exit_code());
+    assert_eq!(bad_result.document, {
+        let mut same = good.document.clone();
+        if let Document::Published { path, .. } = &mut same {
+            *path = failed.settings.out_dir.join("2026-12-06 Scan.pdf");
+        }
+        same
+    });
+    assert!(bad_result.is_finished(), "{bad_result:?}");
+    assert_eq!(
+        where_from(&failed.settings.out_dir.join("2026-12-06 Scan.pdf")),
+        None
+    );
+}
+
+#[test]
+fn a_failed_lookup_is_one_log_line_without_a_path() {
+    let env = Env::new();
+    let stop = AtomicBool::new(false);
+    let why = "the scanner refused the lock";
+    let ran = run_named(
+        &env,
+        &stop,
+        Some(two_sides()),
+        None,
+        &Named {
+            label: None,
+            failure: Some(why.to_owned()),
+        },
+    );
+    let lines: Vec<&String> = ran
+        .log
+        .iter()
+        .filter(|l| l.contains("Where from"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{:?}", ran.log);
+    assert!(lines[0].contains(why), "{}", lines[0]);
+    assert!(!lines[0].contains('/'), "no path in {}", lines[0]);
+}
+
+#[test]
+fn nothing_to_publish_asks_the_scanner_nothing() {
+    let stop = AtomicBool::new(false);
+    // An empty feeder: nothing scanned.
+    let env = Env::new();
+    let steps = [open_steps(), stat_paper_empty(), fin_steps()].concat();
+    let ran = run(&env, &stop, Some(steps));
+    assert!(ran.named.is_empty(), "{:?}", ran.named);
+    // No connection at all.
+    let env = Env::new();
+    let ran = run(&env, &stop, None);
+    assert!(ran.named.is_empty(), "{:?}", ran.named);
+    // A jam before the first page.
+    let env = Env::new();
+    let jam = ScanScript::new()
+        .reply(b"#errADF PJ  ", &[])
+        .then(fin_steps())
+        .raw();
+    let ran = run(&env, &stop, Some(jam));
+    assert!(ran.named.is_empty(), "{:?}", ran.named);
+    // A jam after a page, with --on-failure keep-spool: the pages stay in the
+    // spool, nothing is published.
+    let mut env = Env::new();
+    env.settings.on_failure = OnFailure::KeepSpool;
+    let jam = ScanScript::new()
+        .side(Side::A, TEXT_A, 16 * 1024)
+        .reply(b"#typIMGB#errADF PJ  ", &[])
+        .then(fin_steps())
+        .raw();
+    let ran = run(&env, &stop, Some(jam));
+    assert!(ran.named.is_empty(), "{:?}", ran.named);
+    // A stop after the scan: the job is left for recovery without waiting.
+    let env = Env::new();
+    let stopped = AtomicBool::new(true);
+    let ran = run(&env, &stopped, Some(two_sides()));
+    assert!(ran.named.is_empty(), "{:?}", ran.named);
 }
 
 #[test]
@@ -335,6 +507,7 @@ fn a_stop_before_any_page_arrived_has_nothing_to_leave() {
     let stop = AtomicBool::new(true);
     let steps = [open_steps(), stat_paper_empty(), fin_steps()].concat();
     let ran = run(&env, &stop, Some(steps));
+    assert!(ran.named.is_empty(), "nothing to publish, nothing asked");
     let result = done(ran.end);
     assert_eq!(result.scan, ScanEnd::EmptyFeeder);
     assert_eq!(

@@ -256,6 +256,31 @@ pub(crate) fn pdf_page_text(pdf: &[u8], page: u32) -> String {
     doc.extract_text(&[page]).expect("the page's text")
 }
 
+/// An entry of a PDF's information dictionary as text (a text string in
+/// `PDFDocEncoding`, taken as Latin-1, or UTF-16BE with a byte order mark).
+pub(crate) fn pdf_info(pdf: &[u8], key: &str) -> Option<String> {
+    let doc = lopdf::Document::load_mem(pdf).expect("a PDF lopdf can read");
+    let id = doc.trailer.get(b"Info").ok()?.as_reference().ok()?;
+    let bytes = doc
+        .get_dictionary(id)
+        .ok()?
+        .get(key.as_bytes())
+        .ok()?
+        .as_str()
+        .ok()?
+        .to_vec();
+    Some(match bytes.strip_prefix(&[0xFE, 0xFF]) {
+        Some(rest) => String::from_utf16(
+            &rest
+                .chunks(2)
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .collect::<Vec<_>>(),
+        )
+        .expect("UTF-16"),
+        None => bytes.iter().map(|&b| char::from(b)).collect(),
+    })
+}
+
 /// The number of pages of a PDF.
 pub(crate) fn pdf_page_count(pdf: &[u8]) -> usize {
     lopdf::Document::load_mem(pdf)
