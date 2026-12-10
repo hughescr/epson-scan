@@ -19,13 +19,17 @@
 //! across all of them and overlaps them. The joined call runs before the
 //! other readers' batches queued between its parts (the lane is then not
 //! first in, first out), and fails or succeeds as one: a request that fails
-//! as a whole fails every item of every joined batch. Once the run's stop
+//! as a whole fails every item of every joined batch. A call that waits
+//! inside (an `engine:ovis` batch waiting for its pages' hints, with the
+//! GPU lock given up) holds the lane meanwhile: the GPU it gives up serves
+//! other runs, not the batches queued behind it here. Once the run's stop
 //! flag is set, the lane starts no new batch: every batch still queued or
 //! sent later fails ([`ReadError::Stopped`]) without a call, and the call in
 //! flight is given the flag ([`Reader::read_batch_until`]).
 
 use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
@@ -33,7 +37,7 @@ use std::time::{Duration, Instant};
 use super::ReadOutcome;
 use super::pool::{Done, Payload, safe_name};
 use crate::reader::sanitise::MAX_READING;
-use crate::reader::{BatchItem, ReadError, Reader, media_type};
+use crate::reader::{BatchItem, PageHint, ReadError, Reader, media_type};
 
 /// Which strip of a block an item is: the reading of the block is its strips'
 /// readings in order, joined with newlines ([`stitch`]).
@@ -45,7 +49,9 @@ pub(super) struct Part {
     pub count: usize,
 }
 
-/// One item of a batch: where its result goes, and its image.
+/// One item of a batch: where its result goes, its image, and for a whole
+/// page to a reader that wants hints, the page's hint cell (filled when
+/// Vision has read the page; the reader reads it when it sends the page).
 pub(super) struct Item<'a> {
     pub page: usize,
     pub block: Option<usize>,
@@ -53,6 +59,7 @@ pub(super) struct Item<'a> {
     /// `Some` for one strip of a block: the item's result is a part of the
     /// block's, which is one outcome once all its strips are read.
     pub part: Option<Part>,
+    pub hint: Option<Arc<PageHint>>,
 }
 
 /// One batch call to make.
@@ -114,6 +121,10 @@ pub(super) fn run(
             let stopped = batch.items.iter().map(|_| Err(ReadError::Stopped));
             (stopped.collect(), Duration::ZERO)
         } else {
+            // The call may wait inside (an `engine:ovis` batch for its pages'
+            // hints) with the process-wide GPU lock given up: that frees the
+            // GPU for other runs' calls only. The batches queued here behind
+            // it wait for this call to return, as for any other.
             let read = read_batch(reader.as_ref(), &batch.items, dpi, stop);
             calls.push(Call {
                 reader: batch.reader,
@@ -291,6 +302,7 @@ fn read_batch(
                 image,
                 media_type: media_type(image),
                 dpi,
+                hint: item.hint.as_deref(),
             }
         })
         .collect();

@@ -741,13 +741,18 @@ fn the_printed_configuration_is_json_in_the_files_own_format_and_loads_back_the_
         "ovis_max_pixels",
         "ovis_glyph_px",
         "ovis_compact",
+        "ovis_spec",
         "tiebreak_omissions",
         "vision_timeout_seconds",
         "bleed_through",
     ] {
         assert!(object.contains_key(key), "{key} missing from {text}");
     }
-    assert_eq!(object.len(), 45, "{text}");
+    assert_eq!(object.len(), 46, "{text}");
+    assert_eq!(
+        object["ovis_spec"],
+        serde_json::json!(crate::reader::engine::DEFAULT_OVIS_SPEC)
+    );
     assert_eq!(object["paddle_request_items"], serde_json::json!(48));
     assert_eq!(object["vision_timeout_seconds"], serde_json::json!(120));
     assert_eq!(object["bleed_through"], serde_json::json!("remove"));

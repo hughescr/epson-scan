@@ -2,14 +2,19 @@
 //! stdin on stdout until stdin closes. Protocol: ARCHITECTURE.md, "Server
 //! protocol" (frames, limits, hello, request and reply JSON, exit statuses).
 //!
-//! Usage: ovis-serve [--model-dir DIR] [--kv-budget-mib N]
+//! Usage: ovis-serve [--model-dir DIR] [--kv-budget-mib N] [--no-spec]
 //! `--kv-budget-mib` caps the KV cache of a request's decode rows
-//! (`ReadOptions::kv_budget`; default 5 GiB = 5120 MiB).
+//! (`ReadOptions::kv_budget`; default 5 GiB = 5120 MiB). A request whose
+//! options ask for `spec` decodes in speculative verify rounds with live
+//! proposals from its items' `hint_text` (`ReadOptions::live`, same text);
+//! `--no-spec` leaves `spec` out of the hello (so a client sends neither it
+//! nor hints) and decodes every request plain, one that carries them too.
 //! stderr carries the load time and one line per request (counts and seconds);
-//! never recognised text or image data. No files are read except the model
-//! and none are written.
+//! never recognised text, hint text or image data. No files are read except
+//! the model and none are written.
 
 use ovis_engine::serve::{self, Exit, Hello, ItemResult, Request, USAGE};
+use ovis_engine::spec::Live;
 use ovis_engine::{Engine, ReadOptions, Timings, default_model_dir, profile};
 use std::io::Write;
 use std::process::ExitCode;
@@ -41,6 +46,28 @@ fn timings_line(tm: &Timings) -> String {
     )
 }
 
+/// After a request decoded in live verify rounds, the line logged after its
+/// timings: counts only. `rounds`: verify rounds; `page-rounds`: a page's
+/// strip in a round; `accepted`: proposed tokens that were the model's own
+/// (a page-round emits its accepted tokens plus one).
+fn spec_line(tm: &Timings) -> String {
+    let d = &tm.decode;
+    let page_rounds: usize = d.round_tokens.iter().sum();
+    let round_steps: usize = d.round_rows.iter().sum();
+    // A drafter that panicked: its page decoded on without proposals.
+    let dropped = if d.dropped > 0 { format!("; {} drafters dropped", d.dropped) } else { String::new() };
+    format!(
+        "spec: {} pages, {} with a hint; {} rounds, {} plain steps; {page_rounds} page-rounds, {} proposed, {} accepted, {:.3} tokens per page-round{dropped}",
+        tm.pages,
+        tm.hinted,
+        round_steps,
+        d.steps - round_steps,
+        d.drafted,
+        d.accepted,
+        (d.accepted + page_rounds) as f64 / page_rounds.max(1) as f64
+    )
+}
+
 /// With `OVIS_PROFILE` set, the line logged after a request's timings: the
 /// request's `total` less the summed phase walls (each wall a run of
 /// consecutive command buffers of one phase, first creation to last wait
@@ -64,8 +91,8 @@ fn emit(header: &[u8]) {
 }
 
 fn main() -> ExitCode {
-    let (model_dir, kv_budget) = match serve::parse_args(std::env::args_os().skip(1)) {
-        Ok(a) => (a.model_dir.unwrap_or_else(default_model_dir), a.kv_budget.unwrap_or(ReadOptions::default().kv_budget)),
+    let (model_dir, kv_budget, no_spec) = match serve::parse_args(std::env::args_os().skip(1)) {
+        Ok(a) => (a.model_dir.unwrap_or_else(default_model_dir), a.kv_budget.unwrap_or(ReadOptions::default().kv_budget), a.no_spec),
         Err(msg) => {
             log(&msg);
             let _ = writeln!(std::io::stderr(), "{USAGE}");
@@ -79,10 +106,12 @@ fn main() -> ExitCode {
     }));
 
     let t = Instant::now();
-    let loaded = Engine::load(&model_dir).map_err(|e| e.to_string()).and_then(|engine| {
+    // With `spec` on, the tokenizer of live proposals loads beside the model.
+    let engine = if no_spec { Engine::load(&model_dir) } else { Engine::load_with_tokenizer(&model_dir) };
+    let loaded = engine.map_err(|e| e.to_string()).and_then(|engine| {
         let hash = serve::model_hash(&model_dir).map_err(|e| e.to_string())?;
         let dir = std::fs::canonicalize(&model_dir).unwrap_or_else(|_| model_dir.clone());
-        Ok((engine, Hello { dir: dir.to_string_lossy().into_owned(), hash }))
+        Ok((engine, Hello { dir: dir.to_string_lossy().into_owned(), hash, spec: !no_spec }))
     });
     let (engine, hello) = match loaded {
         Ok(x) => x,
@@ -101,12 +130,18 @@ fn main() -> ExitCode {
     // catches a panic, answers the request with `"exiting": true` and ends
     // the loop (status 3): a panicked engine is not trusted with another
     // request.
-    let handler = |req: Request| -> Vec<ItemResult> {
+    // A request that asks for `spec` (and a server not started with
+    // `--no-spec`) decodes in live verify rounds with its items' hints.
+    let handler = |mut req: Request| -> Vec<ItemResult> {
+        let live = (req.options.spec && !no_spec).then(|| Live { hints: req.items.iter_mut().map(|i| i.hint.take()).collect(), ..Live::default() });
         let pages: Vec<&[u8]> = req.items.iter().map(|i| i.data.as_slice()).collect();
         let defaults = ReadOptions::default();
-        let opts = ReadOptions { max_pixels: req.options.max_pixels.unwrap_or(defaults.max_pixels), kv_budget, ..defaults };
+        let opts = ReadOptions { max_pixels: req.options.max_pixels.unwrap_or(defaults.max_pixels), kv_budget, live, ..defaults };
         let (results, tm) = engine.read_pages_timed(&pages, &opts);
         log(&timings_line(&tm));
+        if tm.live {
+            log(&spec_line(&tm));
+        }
         if let Some(rec) = engine.model.gpu.take_profile() {
             log(&profile_line(&rec.summarize(), tm.total));
         }

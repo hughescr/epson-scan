@@ -38,7 +38,7 @@ const USAGE: &str = "usage: panel pilot   [--selected DIR] [--root DIR] [--count
        panel periodic --run TOKENSDIR [--out FILE] [--per-page FILE]
        panel detect  --run TOKENSDIR --tokenizer TOKENIZER_JSON [--out FILE] [--per-page FILE]
        panel draft   --pages FILE --run SCANDRUN --tokenizer TOKENIZER_JSON [--tokens TOKENSDIR] [--exclude FILE]
-                     [--by-family] [--out FILE] [--per-page FILE]
+                     [--by-family] [--costs FILE] [--out FILE] [--per-page FILE] [--dump-drafts DIR [--dump-hints DIR]]
 LIST: comma-separated reader names (vision,paddle,ovis,haiku,sonnet,opus,luna,terra,sol), or local, hosted, all
 --upright: the upright copies of the pages `orient` found turned, in their own store (ROOT/upright)";
 
@@ -89,6 +89,9 @@ struct Args {
     tokens: Option<PathBuf>,
     exclude: Option<PathBuf>,
     by_family: bool,
+    costs: Option<PathBuf>,
+    dump_drafts: Option<PathBuf>,
+    dump_hints: Option<PathBuf>,
 }
 
 fn parse() -> Result<Args, String> {
@@ -128,6 +131,9 @@ fn parse() -> Result<Args, String> {
         tokens: None,
         exclude: None,
         by_family: false,
+        costs: None,
+        dump_drafts: None,
+        dump_hints: None,
     };
     while let Some(flag) = it.next() {
         let mut val = || it.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -211,6 +217,9 @@ fn parse() -> Result<Args, String> {
             "--tokens" => a.tokens = Some(PathBuf::from(val()?)),
             "--exclude" => a.exclude = Some(PathBuf::from(val()?)),
             "--by-family" => a.by_family = true,
+            "--costs" => a.costs = Some(PathBuf::from(val()?)),
+            "--dump-drafts" => a.dump_drafts = Some(PathBuf::from(val()?)),
+            "--dump-hints" => a.dump_hints = Some(PathBuf::from(val()?)),
             _ => return Err(format!("unknown option {flag}\n{USAGE}")),
         }
     }
@@ -691,7 +700,15 @@ fn run() -> Result<(), String> {
                 tokenizer: a.tokenizer.clone().ok_or("draft needs --tokenizer FILE (the model's tokenizer.json)")?,
                 exclude: a.exclude.clone(),
                 by_family: a.by_family,
+                costs: a.costs.clone(),
             };
+            if let Some(dir) = &a.dump_drafts {
+                print!("{}", panel::draft::dump_drafts(&o, dir, a.dump_hints.as_deref())?);
+                return Ok(());
+            }
+            if a.dump_hints.is_some() {
+                return Err("--dump-hints goes with --dump-drafts".into());
+            }
             let (table, rows) = panel::draft::run(&o)?;
             if let Some(path) = &a.per_page {
                 write_private(path, &rows)?;

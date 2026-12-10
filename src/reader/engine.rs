@@ -124,7 +124,7 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::sync::{Arc, LockResult, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread;
@@ -137,7 +137,8 @@ use serde_json::{Map, Value, json};
 use super::group::{self, Group};
 use super::sanitise::MAX_READING;
 use super::{
-    BatchItem, DEFAULT_TIMEOUT, PagePolicy, ReadError, Reader, Scope, SpecError, StripPolicy,
+    BatchItem, DEFAULT_TIMEOUT, HintWait, PageHint, PagePolicy, ReadError, Reader, Scope,
+    SpecError, StripPolicy,
 };
 
 /// The protocol version this client speaks.
@@ -205,6 +206,39 @@ pub const MAX_OVIS_GLYPH_PX: u32 = 32;
 /// The default of `ovis_compact`: off.
 pub const DEFAULT_OVIS_COMPACT: bool = false;
 
+/// The default of `ovis_spec`: on (`engine:ovis` asks its server for
+/// speculative decoding with each page's Vision text as a hint, unless
+/// `--no-ovis-spec` or `ovis_spec: false` turns it off). The readings are
+/// the same either way; on the synthetic pages, documents of 1 to 10 pages
+/// ran 1.06 to 1.28 times faster (`engine/ovis/ARCHITECTURE.md`, 3.7).
+pub const DEFAULT_OVIS_SPEC: bool = true;
+
+/// `--ovis-spec` (on) or `--no-ovis-spec` (off) given as `flag` when the
+/// command line so far set `current`: the new setting (`None` for another
+/// flag), or the usage error when both are given.
+///
+/// # Errors
+/// Both flags on one command line.
+pub fn spec_flag(flag: &str, current: Option<bool>) -> Result<Option<bool>, String> {
+    let wanted = match flag {
+        "--ovis-spec" => true,
+        "--no-ovis-spec" => false,
+        _ => return Ok(None),
+    };
+    if current == Some(!wanted) {
+        return Err("--ovis-spec and --no-ovis-spec cannot be used together".to_owned());
+    }
+    Ok(Some(wanted))
+}
+
+/// The longest hint sent with a page, in bytes of UTF-8: a longer one is
+/// cut at the last character boundary within it (the server's limit).
+pub const MAX_HINT_BYTES: usize = 32 << 10;
+
+/// The largest request header a server takes (the protocol's limit): hints
+/// that would make a header larger are left out, from the last item back.
+pub const MAX_HEADER_BYTES: usize = 1 << 20;
+
 /// The most items sent in one request (the protocol's limit; a server's
 /// hello may set a lower one).
 pub const MAX_ITEMS: usize = 256;
@@ -242,6 +276,19 @@ pub const MAX_REPLY_BYTES: usize = 64 << 20;
 
 /// How long a new server may take to load its model and say hello.
 pub const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The longest an `ovis` request with speculative decoding waits for its
+/// pages' hints ([`PageHint::wait`]), counted from the start of the batch
+/// call (before it waits for the reader's state or the GPU): the last
+/// resort only. The pipeline settles every cell once Vision's recognition
+/// call returns (or the run unwinds), and that call has a deadline of its
+/// own per read. Past it the cells still waiting are closed, their pages go
+/// without a hint, and the run's log says how many hints did not come
+/// ([`Reader::take_timings`]).
+pub const HINT_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// The longest hint wait [`EngineReader::with_hint_timeout`] accepts.
+const MAX_HINT_TIMEOUT: Duration = Duration::from_hours(24);
 
 /// How many times a server is started again in one document after it failed.
 pub const MAX_RESTARTS: usize = 1;
@@ -464,6 +511,9 @@ pub struct EngineOptions {
     /// Whether `engine:ovis` reads pages cropped to their ink with blank
     /// bands shrunk (off by default).
     pub ovis_compact: bool,
+    /// Whether `engine:ovis` asks its server for speculative decoding, with
+    /// each page's text from Vision as a hint ([`DEFAULT_OVIS_SPEC`]).
+    pub ovis_spec: bool,
 }
 
 impl Default for EngineOptions {
@@ -477,6 +527,7 @@ impl Default for EngineOptions {
             ovis_max_pixels: DEFAULT_OVIS_MAX_PIXELS,
             ovis_glyph_px: DEFAULT_OVIS_GLYPH_PX,
             ovis_compact: DEFAULT_OVIS_COMPACT,
+            ovis_spec: DEFAULT_OVIS_SPEC,
         }
     }
 }
@@ -534,6 +585,8 @@ pub struct EngineSpec {
     pub ovis_glyph_px: u32,
     /// Whether `engine:ovis` pages are compacted.
     pub ovis_compact: bool,
+    /// Whether `engine:ovis` asks for speculative decoding with hints.
+    pub ovis_spec: bool,
 }
 
 impl EngineSpec {
@@ -570,7 +623,8 @@ impl EngineSpec {
         .with_paddle_strip_lines(self.paddle_strip_lines)
         .with_ovis_max_pixels(self.ovis_max_pixels)
         .with_ovis_glyph_px(self.ovis_glyph_px)
-        .with_ovis_compact(self.ovis_compact);
+        .with_ovis_compact(self.ovis_compact)
+        .with_ovis_spec(self.ovis_spec);
         match self.kind {
             EngineKind::Paddle => reader.with_request_limit(self.paddle_request_items as usize),
             EngineKind::Ovis => reader,
@@ -631,6 +685,7 @@ pub(super) fn parse(
         ovis_max_pixels: options.ovis_max_pixels,
         ovis_glyph_px: options.ovis_glyph_px,
         ovis_compact: options.ovis_compact,
+        ovis_spec: options.ovis_spec,
     })
 }
 
@@ -933,16 +988,56 @@ pub(crate) fn read_frame(input: &mut impl Read, limit: usize) -> Frame {
 /// The header frame of a request (length included): request `id`, items as
 /// `(id, len)`, and the engine options.
 pub(crate) fn request_header(id: u64, items: &[(u64, u64)], options: &Value) -> Vec<u8> {
-    let items: Vec<Value> = items
-        .iter()
-        .map(|(id, len)| json!({"id": id, "len": len}))
-        .collect();
-    let body = json!({"type": "read", "id": id, "items": items, "options": options}).to_string();
+    request_header_hinted(id, items, &[], options)
+}
+
+/// [`request_header`] with each item's hint as its `hint_text` (`hints[i]`
+/// for item `i`; missing or `None`: none): each cut to [`MAX_HINT_BYTES`]
+/// at a character boundary, and in item order only while the header stays
+/// within [`MAX_HEADER_BYTES`] (a hint that does not fit is left out, and
+/// so is every later one). The items and images are the same either way.
+pub(crate) fn request_header_hinted(
+    id: u64,
+    items: &[(u64, u64)],
+    hints: &[Option<&str>],
+    options: &Value,
+) -> Vec<u8> {
+    let plain = |id: &u64, len: &u64| json!({"id": id, "len": len});
+    let mut list: Vec<Value> = items.iter().map(|(id, len)| plain(id, len)).collect();
+    let body = |list: &[Value]| {
+        json!({"type": "read", "id": id, "items": list, "options": options}).to_string()
+    };
+    let mut size = body(&list).len();
+    for (n, hint) in hints.iter().enumerate().take(list.len()) {
+        let Some(hint) = hint.map(|h| cut_hint(h, MAX_HINT_BYTES)) else {
+            continue;
+        };
+        // `,"hint_text":` and the string as JSON.
+        let added = 13 + Value::from(hint).to_string().len();
+        if size + added > MAX_HEADER_BYTES {
+            break;
+        }
+        list[n]["hint_text"] = Value::from(hint);
+        size += added;
+    }
+    let body = body(&list);
     let length = u32::try_from(body.len()).unwrap_or(u32::MAX);
     let mut frame = Vec::with_capacity(4 + body.len());
     frame.extend_from_slice(&length.to_be_bytes());
     frame.extend_from_slice(body.as_bytes());
     frame
+}
+
+/// `text` cut to at most `max` bytes at a character boundary.
+pub(crate) fn cut_hint(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// What a server takes, as this client uses it: the lower of the server's
@@ -1372,9 +1467,11 @@ fn write_request(
     }
 }
 
-/// Items that share their engine options: the options, and each item's
-/// position in the batch and image.
-type OptionGroup<'a> = (Value, Vec<(usize, &'a [u8])>);
+/// One item to send: its position in the batch, its image, its hint cell.
+type Slotted<'a> = (usize, &'a [u8], Option<&'a PageHint>);
+
+/// Items that share their engine options: the options, and the items.
+type OptionGroup<'a> = (Value, Vec<Slotted<'a>>);
 
 /// The server and the document's failure count.
 pub(crate) struct State {
@@ -1428,10 +1525,33 @@ pub struct EngineReader {
     ovis_max_pixels: u64,
     ovis_glyph_px: u32,
     ovis_compact: bool,
+    ovis_spec: bool,
+    /// Whether the last server started lists `spec` in its hello
+    /// ([`SPEC_UNKNOWN`] before the first): read without the state's lock,
+    /// which a request holds.
+    spec_offered: AtomicU8,
+    /// How long a request waits for its pages' hints ([`HINT_TIMEOUT`]).
+    hint_timeout: Duration,
     state: Mutex<State>,
     /// The requests sent and their servers' timings ([`timings`]).
     ledger: Arc<timings::Ledger>,
+    /// Warnings for the run's log since the last [`Reader::take_timings`]:
+    /// counts only.
+    warnings: Mutex<Vec<String>>,
 }
+
+/// What a batch call holds while its requests run: the GPU (given up while
+/// it waits for its pages' hints) and the end of that wait.
+struct Turn {
+    gpu: Option<MutexGuard<'static, ()>>,
+    hints_until: Instant,
+}
+
+/// [`EngineReader`]'s `spec_offered`: no server started yet, its hello lists
+/// `spec`, or it does not.
+const SPEC_UNKNOWN: u8 = 0;
+const SPEC_OFFERED: u8 = 1;
+const SPEC_NOT_OFFERED: u8 = 2;
 
 impl EngineReader {
     /// A reader that runs `program` (exactly this path; [`EngineSpec::reader`]
@@ -1458,6 +1578,9 @@ impl EngineReader {
             ovis_max_pixels: DEFAULT_OVIS_MAX_PIXELS,
             ovis_glyph_px: DEFAULT_OVIS_GLYPH_PX,
             ovis_compact: DEFAULT_OVIS_COMPACT,
+            ovis_spec: DEFAULT_OVIS_SPEC,
+            spec_offered: AtomicU8::new(SPEC_UNKNOWN),
+            hint_timeout: HINT_TIMEOUT,
             state: Mutex::new(State {
                 server: None,
                 failures: 0,
@@ -1465,6 +1588,7 @@ impl EngineReader {
                 next_id: 0,
             }),
             ledger: Arc::default(),
+            warnings: Mutex::default(),
         }
     }
 
@@ -1586,6 +1710,42 @@ impl EngineReader {
     pub fn with_ovis_compact(mut self, compact: bool) -> Self {
         self.ovis_compact = compact;
         self
+    }
+
+    /// Whether an `ovis` reader asks its server for speculative decoding
+    /// (the request's `spec` option) and sends each page's hint
+    /// ([`BatchItem::hint`]) as its `hint_text`, if the server's hello lists
+    /// `spec`; a server that does not gets the plain request.
+    #[must_use]
+    pub fn with_ovis_spec(mut self, spec: bool) -> Self {
+        self.ovis_spec = spec;
+        self
+    }
+
+    /// How long a request with speculative decoding waits for its pages'
+    /// hints, counted from the start of the batch call ([`HINT_TIMEOUT`] by
+    /// default; at most a day).
+    #[must_use]
+    pub fn with_hint_timeout(mut self, timeout: Duration) -> Self {
+        self.hint_timeout = timeout.min(MAX_HINT_TIMEOUT);
+        self
+    }
+
+    /// Whether this reader takes the hint cells of its items: an `ovis`
+    /// reader of `page` scope with `ovis_spec`. Each is spent when its
+    /// page's request is built, whether the server is sent the hint or not;
+    /// the request waits for them only if the server takes hints
+    /// ([`sends_spec`](Self::sends_spec)).
+    fn takes_hints(&self) -> bool {
+        self.kind == EngineKind::Ovis && self.scope == Scope::Page && self.ovis_spec
+    }
+
+    /// Whether this reader's requests ask for speculative decoding: an
+    /// `ovis` reader with `ovis_spec`, to a server that lists `spec`.
+    fn sends_spec(&self, server: &Server) -> bool {
+        self.kind == EngineKind::Ovis
+            && self.ovis_spec
+            && server.options.iter().any(|o| o == "spec")
     }
 
     /// The deadline of a batch of `items` items: the reader timeout plus the
@@ -1751,6 +1911,12 @@ impl EngineReader {
         )
         .map_err(spawn_error)?;
         server.options = hello_options(&hello);
+        let offered = if server.options.iter().any(|o| o == "spec") {
+            SPEC_OFFERED
+        } else {
+            SPEC_NOT_OFFERED
+        };
+        self.spec_offered.store(offered, Ordering::Relaxed);
         Ok(server)
     }
 
@@ -1767,7 +1933,7 @@ impl EngineReader {
         &self,
         server: &mut Server,
         id: u64,
-        items: &[(u64, &[u8])],
+        items: &[(u64, &[u8], Option<&PageHint>)],
         options: &Value,
         stop: Option<&AtomicBool>,
     ) -> Result<Reply, ReadError> {
@@ -1789,17 +1955,31 @@ impl EngineReader {
             Err(TryRecvError::Disconnected) => return Err(stopped(server)),
             Err(TryRecvError::Empty) => {}
         }
-        let header = request_header(
-            id,
-            &items
-                .iter()
-                .map(|(id, image)| (*id, image.len() as u64))
-                .collect::<Vec<_>>(),
-            options,
-        );
+        let sizes: Vec<(u64, u64)> = items
+            .iter()
+            .map(|(id, image, _)| (*id, image.len() as u64))
+            .collect();
+        // Each page's hint (its cell settled before the request, unless the
+        // wait for it ended early: `read_group`) leaves its cell here, sent
+        // or not: the request is the cell's last use ([`PageHint::take`]).
+        let hints: Vec<Option<String>> = items
+            .iter()
+            .map(|(_, _, hint)| hint.and_then(PageHint::take).filter(|h| !h.is_empty()))
+            .collect();
+        // Speculative decoding: the `spec` option and the hints.
+        let header = if self.sends_spec(server) {
+            let mut options = options.clone();
+            if let Value::Object(map) = &mut options {
+                map.insert("spec".to_owned(), Value::Bool(true));
+            }
+            let hints: Vec<Option<&str>> = hints.iter().map(Option::as_deref).collect();
+            request_header_hinted(id, &sizes, &hints, &options)
+        } else {
+            request_header(id, &sizes, options)
+        };
         let mut parts: Vec<&[u8]> = Vec::with_capacity(items.len() + 1);
         parts.push(&header);
-        parts.extend(items.iter().map(|(_, image)| *image));
+        parts.extend(items.iter().map(|(_, image, _)| *image));
         match write_request(&mut server.stdin, &parts, &server.frames, until, stop) {
             Ok(()) => {}
             Err(WriteError::Timeout) => return Err(ReadError::Timeout(deadline)),
@@ -1817,7 +1997,7 @@ impl EngineReader {
                 )));
             }
         }
-        let ids: Vec<u64> = items.iter().map(|(id, _)| *id).collect();
+        let ids: Vec<u64> = items.iter().map(|(id, _, _)| *id).collect();
         match recv_until(&server.frames, until, stop) {
             Ok(Frame::Json(reply)) => parse_reply(&reply, id, &ids),
             Ok(Frame::Eof) | Err(Wait::Disconnected) => Err(stopped(server)),
@@ -1885,18 +2065,28 @@ impl EngineReader {
     /// if the document's restarts allow. Once `stop` is set no request
     /// starts, and the one in flight is given up (its server killed): the
     /// items left fail with [`ReadError::Stopped`].
+    ///
+    /// A request to a server that takes hints ([`sends_spec`](Self::sends_spec))
+    /// is built only once its pages' hint cells are settled: the server is
+    /// started (and its model loaded) first, then the call waits for the
+    /// cells with the GPU free for other callers ([`await_hints`](Self::await_hints);
+    /// the pipeline's batches queued behind this call wait for it). Each
+    /// request is the one [`next_request`] makes of the items left and the
+    /// server's limits, so a batch split into several requests waits, before
+    /// each, only for that request's own pages.
     fn read_group(
         &self,
         state: &mut State,
-        items: &[(usize, &[u8])],
+        items: &[Slotted<'_>],
         options: &Value,
         results: &mut [Option<Result<String, ReadError>>],
         stop: Option<&AtomicBool>,
+        turn: &mut Turn,
     ) {
         let mut rest = items;
         while !rest.is_empty() {
             if stopping(stop) {
-                for (slot, _) in rest {
+                for (slot, _, _) in rest {
                     results[*slot] = Some(Err(ReadError::Stopped));
                 }
                 return;
@@ -1904,23 +2094,40 @@ impl EngineReader {
             let limits = match self.ensure_server(state, stop) {
                 Ok(limits) => limits,
                 Err(error) => {
-                    for (slot, _) in rest {
+                    for (slot, _, _) in rest {
                         results[*slot] = Some(Err(error.clone()));
                     }
                     return;
                 }
             };
-            let sizes: Vec<usize> = rest.iter().map(|(_, image)| image.len()).collect();
+            let sizes: Vec<usize> = rest.iter().map(|(_, image, _)| image.len()).collect();
             let next = next_request(&sizes, limits);
+            let waiting: Vec<&PageHint> = next
+                .send
+                .iter()
+                .filter_map(|&n| rest[n].2)
+                .filter(|hint| !hint.is_settled())
+                .collect();
+            if !waiting.is_empty() && state.server.as_ref().is_some_and(|s| self.sends_spec(s)) {
+                if !self.await_hints(&waiting, turn, stop) {
+                    for (slot, _, _) in rest {
+                        results[*slot] = Some(Err(ReadError::Stopped));
+                    }
+                    return;
+                }
+                // The server is looked at again: it may have gone while the
+                // call waited.
+                continue;
+            }
             for &n in &next.too_large {
-                let (slot, image) = rest[n];
+                let (slot, image, _) = rest[n];
                 results[slot] = Some(Err(ReadError::Image(format!(
                     "an image of {} bytes (the engine server takes at most {})",
                     image.len(),
                     limits.item_bytes
                 ))));
             }
-            let send: Vec<(usize, &[u8])> = next.send.iter().map(|&n| rest[n]).collect();
+            let send: Vec<Slotted<'_>> = next.send.iter().map(|&n| rest[n]).collect();
             rest = &rest[next.taken..];
             if !send.is_empty() {
                 self.request(state, &send, options, results, stop);
@@ -1928,21 +2135,71 @@ impl EngineReader {
         }
     }
 
+    /// Waits, with the GPU given up, until every cell of `waiting` is
+    /// settled (Vision has read its page, or no hint will come), the
+    /// batch's hint deadline passes, or `stop` is set; then takes the GPU
+    /// again. Past the deadline the cells still waiting are closed (their
+    /// pages go without a hint) and the run's log gets a warning of counts.
+    /// Returns `false` once stopped (the GPU is then not held).
+    fn await_hints(
+        &self,
+        waiting: &[&PageHint],
+        turn: &mut Turn,
+        stop: Option<&AtomicBool>,
+    ) -> bool {
+        drop(turn.gpu.take());
+        let mut outcome = HintWait::Settled;
+        for hint in waiting {
+            outcome = hint.wait(turn.hints_until, stop);
+            if outcome != HintWait::Settled {
+                break;
+            }
+        }
+        match outcome {
+            HintWait::Stopped => return false,
+            HintWait::TimedOut => {
+                // Counted as closed under each cell's lock: a cell that
+                // Vision's text reached after the deadline keeps it and is
+                // not counted.
+                let late = waiting.iter().filter(|hint| hint.close()).count();
+                if late > 0 {
+                    self.warnings
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(format!(
+                            "{}: warning: {late} {} did not come within {} s",
+                            self.name,
+                            if late == 1 { "hint" } else { "hints" },
+                            self.hint_timeout.as_secs_f64()
+                        ));
+                }
+            }
+            HintWait::Settled => {}
+        }
+        match lock_until(&GPU, stop) {
+            Some(gpu) => {
+                turn.gpu = Some(gpu.unwrap_or_else(PoisonError::into_inner));
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Run one request of `items`, filling `results` at their slots.
     fn request(
         &self,
         state: &mut State,
-        items: &[(usize, &[u8])],
+        items: &[Slotted<'_>],
         options: &Value,
         results: &mut [Option<Result<String, ReadError>>],
         stop: Option<&AtomicBool>,
     ) {
         let id = state.next_id;
         state.next_id += 1;
-        let numbered: Vec<(u64, &[u8])> = items
+        let numbered: Vec<(u64, &[u8], Option<&PageHint>)> = items
             .iter()
             .enumerate()
-            .map(|(n, (_, image))| (n as u64, *image))
+            .map(|(n, (_, image, hint))| (n as u64, *image, *hint))
             .collect();
         self.ledger.open(id);
         let started = Instant::now();
@@ -1979,7 +2236,7 @@ impl EngineReader {
                 vec![Err(error); items.len()]
             }
         };
-        for ((slot, _), text) in items.iter().zip(texts) {
+        for ((slot, _, _), text) in items.iter().zip(texts) {
             results[*slot] = Some(text);
         }
     }
@@ -2008,6 +2265,7 @@ impl Reader for EngineReader {
             image,
             media_type,
             dpi: 0.0,
+            hint: None,
         }])
         .pop()
         .unwrap_or_else(|| Err(ReadError::Protocol("no result".to_owned())))
@@ -2053,6 +2311,14 @@ impl Reader for EngineReader {
             })
     }
 
+    /// An `ovis` reader of `page` scope with `ovis_spec`: its server drafts
+    /// from each page's text from Vision. Not once its server's hello has
+    /// left `spec` out (an older server, or one started with `--no-spec`):
+    /// no hint would be sent.
+    fn wants_hints(&self) -> bool {
+        self.takes_hints() && self.spec_offered.load(Ordering::Relaxed) != SPEC_NOT_OFFERED
+    }
+
     fn begin_document(&self) {
         self.lock_state().failures = 0;
     }
@@ -2063,9 +2329,13 @@ impl Reader for EngineReader {
     /// and rows for `ovis`) and the time this client saw. Only numbers that
     /// the server wrote in its exact timings format are used
     /// (the private `timings` module); a request without them says so.
+    /// Before them, a warning line for each request whose wait for hints
+    /// ran out ([`HINT_TIMEOUT`]), with the count of hints that did not come.
     fn take_timings(&self) -> Vec<String> {
         let (taken, dropped) = self.ledger.take(TIMINGS_WAIT);
-        let mut lines: Vec<String> = Vec::with_capacity(taken.len() + 1);
+        let mut lines: Vec<String> =
+            std::mem::take(&mut *self.warnings.lock().unwrap_or_else(PoisonError::into_inner));
+        lines.reserve(taken.len() + 1);
         if dropped > 0 {
             lines.push(timings::render_dropped(&self.name, dropped));
         }
@@ -2084,14 +2354,21 @@ impl Reader for EngineReader {
     /// The batch as requests of at most the server's item limit (this
     /// reader's [`request_limit`](Reader::request_limit) or lower), one at a
     /// time. Each request has its own deadline ([`Self::batch_deadline`] for
-    /// its items), so a larger request gets a proportionally longer one. A
-    /// stop gives up the request in flight within [`STOP_SLICE`] (its server
-    /// is killed) and starts no other.
+    /// its items), so a larger request gets a proportionally longer one;
+    /// the deadline starts once the request's pages have their hints (an
+    /// `ovis` reader with `ovis_spec` to a server that offers `spec` waits
+    /// for them, at most [`HINT_TIMEOUT`] from the start of the call, with
+    /// its server already started). A stop gives up the request in flight,
+    /// or the wait for hints, within [`STOP_SLICE`] (a request's server is
+    /// killed) and starts no other.
     fn read_batch_until(
         &self,
         items: &[BatchItem<'_>],
         stop: Option<&AtomicBool>,
     ) -> Vec<Result<String, ReadError>> {
+        // The end of the wait for hints counts from the call's start, before
+        // the waits for this reader's state and for the GPU.
+        let hints_until = Instant::now() + self.hint_timeout;
         let mut results: Vec<Option<Result<String, ReadError>>> = vec![None; items.len()];
         // Items with the same options, in order of first appearance.
         let mut groups: Vec<OptionGroup<'_>> = Vec::new();
@@ -2104,9 +2381,10 @@ impl Reader for EngineReader {
                 continue;
             }
             let options = self.options_for(item.dpi);
+            let hint = item.hint.filter(|_| self.takes_hints());
             match groups.iter_mut().find(|(o, _)| *o == options) {
-                Some((_, group)) => group.push((slot, item.image)),
-                None => groups.push((options, vec![(slot, item.image)])),
+                Some((_, group)) => group.push((slot, item.image, hint)),
+                None => groups.push((options, vec![(slot, item.image, hint)])),
             }
         }
         if !groups.is_empty() {
@@ -2116,14 +2394,22 @@ impl Reader for EngineReader {
             if let Some(locked) = lock_until(&self.state, stop) {
                 let mut state = self.recovered(locked);
                 if let Some(gpu) = lock_until(&GPU, stop) {
-                    let _gpu = gpu.unwrap_or_else(PoisonError::into_inner);
+                    let mut turn = Turn {
+                        gpu: Some(gpu.unwrap_or_else(PoisonError::into_inner)),
+                        hints_until,
+                    };
                     for (options, group) in &groups {
-                        self.read_group(&mut state, group, options, &mut results, stop);
+                        // A stop while the GPU was taken again after a wait
+                        // for hints: the items left fail as stopped (below).
+                        if turn.gpu.is_none() {
+                            break;
+                        }
+                        self.read_group(&mut state, group, options, &mut results, stop, &mut turn);
                     }
                 }
             }
             for (_, group) in &groups {
-                for (slot, _) in group {
+                for (slot, _, _) in group {
                     results[*slot].get_or_insert(Err(ReadError::Stopped));
                 }
             }

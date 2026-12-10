@@ -296,15 +296,18 @@ loses or garbles. These are synthetic, clean renders; real scans may differ.
 | `src/preprocess.rs` | JPEG decode, `smart_resize`, Pillow-exact bicubic resize (fixed point), normalise, patchify in merge-block order, position-table interpolation, 2D RoPE angles. CPU, one thread per page. |
 | `src/prompt.rs` | Fixed prompt ids and MRoPE positions for a grid. |
 | `src/vision.rs` + `src/kernels/vision.metal` | ViT + merger + token embedding on Metal for a batch of pages sharing one grid. |
-| `src/text.rs` + `src/kernels/text.metal` | Text decoder: batched prefill (int8 GEMM, DeltaNet scan, causal flash attention) writing per-page decode slots (KV cache, DeltaNet and conv state), and the batched greedy decode loop. |
+| `src/text.rs` + `src/kernels/text.metal` | Text decoder: batched prefill (int8 GEMM, DeltaNet scan, causal flash attention) writing per-page decode slots (KV cache, DeltaNet and conv state), and the batched greedy decode loop; speculative verify rounds with groups of state banks (section 3.7). |
+| `src/spec.rs`, `tests/spec_rounds.rs` | Where verify rounds' proposals come from: live (`ReadOptions::live`, drafted while pages decode) or replayed (file format, `ReadOptions::spec`); the verify-round exactness tests (section 3.7). |
+| `src/fault.rs` | Faults the crate's own tests inject into live proposals (tokenizer, allocation, hint indexing, drafter panics) on their own thread; a constant "none" in any other build (section 3.7). |
+| `../lookup-draft` (crate `lookup-draft`, Apache-2.0) | The drafter and the model's tokenizer (encode): `live::Page`, the drafter "combined c=4 m=2 no-markup" over one page's hint and its own output; the same code `tools/panel`'s simulator runs (section 3.7). |
 | `src/tokenizer.rs` | Byte-level BPE detokeniser from `tokenizer.json`, and the model card's post-processing (strip, image-tag filter, truncated-repeat clean-up; ported from the card, Apache-2.0). |
 | `src/pipeline.rs` | `Engine::read_pages`: pages ordered by grid, continuous batching over `decode_rows` rows cut to the KV budget, rows of any grids (vision and prefill in chunks of one grid as rows free up), CPU preprocessing overlapped with GPU work, per-page errors, per-phase timings. `src/repeat.rs`: the runaway guard. |
 | `src/score.rs` | Word errors against ground truth (`ref/fixtures/*.txt`) after removing Markdown/HTML layout. |
 | `src/refdump.rs`, `tests/parity.rs`, `tests/text_parity.rs`, `tests/detok.rs` | Reference-dump reader and the parity tests (vision, text, detokeniser). |
-| `src/bin/ovis-read.rs` | Images to text with per-phase timings (min / median / max over runs), a digest of all output tokens per run, the repeat-page determinism check, optional reference and ground-truth comparison, and the profile report when `OVIS_PROFILE` is set. |
+| `src/bin/ovis-read.rs` | Images to text with per-phase timings (min / median / max over runs), a digest of all output tokens per run, the repeat-page determinism check, optional reference and ground-truth comparison, and the profile report when `OVIS_PROFILE` is set; `--spec-live [--hints DIR]` decodes in verify rounds with live proposals, `--spec-drafts FILE` with replayed ones (section 3.7). |
 | `src/serve.rs`, `src/bin/ovis-serve.rs`, `tests/serve_protocol.rs`, `tests/serve_gpu.rs` | The server protocol (frames, limits, request validation, reply builders, model hash, GPU-free request loop), the long-lived server binary that wires the loop to a loaded `Engine`, and its tests: the protocol over in-memory frames with a fake handler, and one end-to-end test that spawns the binary (section 3.5). |
 | `src/bin/ovis-wer.rs` | Word errors of any text file (for example mlx-vlm output) against ground truth. |
-| `src/bin/bench.rs` | Per-phase vision timings, per-op profiles of the vision block (`--profile`), text prefill layers and decode steps and ops at 1-16 rows (`--profile-text`), decode attention configurations at 1..=16 rows (`--attn-sweep`, `--context`), decode slots sized for a token limit (`--max-tokens`), optional dump of visual tokens. |
+| `src/bin/bench.rs` | Per-phase vision timings, per-op profiles of the vision block (`--profile`), text prefill layers and decode steps and ops at 1-16 rows (`--profile-text`), decode attention configurations at 1..=16 rows (`--attn-sweep`, `--context`), decode slots sized for a token limit (`--max-tokens`), optional dump of visual tokens, verify-round shaped decode steps (`--spec-a0`) and the cost of exact verify rounds' per-position DeltaNet dispatches (`--spec-a1`, section 3.7). |
 
 Kernels: tiled GEMM with bias, residual and GELU epilogues (f32, and an
 f16-operand variant with f32 accumulation reading bf16 weights directly:
@@ -723,13 +726,18 @@ changes nothing (6599 steps): each request already decodes as one row set.
 
 ### 3.5 Server protocol (`src/serve.rs`, `src/bin/ovis-serve.rs`)
 
-`ovis-serve [--model-dir DIR] [--kv-budget-mib N]` (defaults
+`ovis-serve [--model-dir DIR] [--kv-budget-mib N] [--no-spec]` (defaults
 `default_model_dir()` and 5120 MiB, the engine's `kv_budget`) loads the
 engine once and then answers batch requests from its parent on stdin/stdout
-until stdin closes. Anything else on the command line (an unknown or
-repeated flag, a missing value, a budget that is not a whole number from 1)
-prints the usage to stderr and exits 2. The parent never links the engine (licence boundary):
-this protocol is the whole contract. Version 1.
+until stdin closes. Without `--no-spec` the tokenizer of live proposals
+loads beside the model (`Engine::load_with_tokenizer`). `--no-spec` leaves
+`spec` out of the hello (so a client sends neither it nor hints) and
+decodes every request plain, also one that asks for speculative decoding
+anyway (its `spec` and `hint_text` are accepted). Anything else on the command line (an
+unknown or repeated flag, a missing value, a budget that is not a whole
+number from 1) prints the usage to stderr and exits 2. The parent never
+links the engine (licence boundary): this protocol is the whole contract.
+Version 1.
 
 - **Frame.** 4 bytes unsigned big-endian `length`, then a UTF-8 JSON object
   of `length` bytes. A request frame is followed by a payload: the page
@@ -739,7 +747,9 @@ this protocol is the whole contract. Version 1.
   framing error), 256 items per request, 64 MiB per item, 1 GiB payload per
   request. An item buffer is allocated only after its length passed the limits.
 - **Hello** (first frame, once, after the model loaded):
-  `{"type":"hello","protocol":1,"engine":"ovis","model":{"dir":"<canonical dir>","hash":"fnv1a64:<16 hex>"},"limits":{"max_items":256,"max_item_bytes":67108864,"max_request_bytes":1073741824}}`.
+  `{"type":"hello","protocol":1,"engine":"ovis","model":{"dir":"<canonical dir>","hash":"fnv1a64:<16 hex>"},"limits":{"max_items":256,"max_item_bytes":67108864,"max_request_bytes":1073741824},"options":["spec"]}`.
+  `options` lists the optional request options the server offers: `spec`
+  (and with it the items' `hint_text`); `[]` with `--no-spec`.
   If the model cannot be loaded the server writes
   `{"type":"error","id":null,"kind":"load","message":"..."}` instead and exits 1.
 - **Model hash.** FNV-1a 64 (basis `0xcbf29ce484222325`, prime
@@ -748,13 +758,19 @@ this protocol is the whole contract. Version 1.
   first 8 bytes; N > 100 MiB is an error), written `fnv1a64:` + 16 lowercase
   hex digits. Computed from the files, not the loaded structures, so the
   parent can compute the same value without loading the model.
-- **Request.** `{"type":"read","id":17,"items":[{"id":0,"len":912345},{"id":1,"len":899999}],"options":{"max_pixels":4194304}}`.
+- **Request.** `{"type":"read","id":17,"items":[{"id":0,"len":912345,"hint_text":"..."},{"id":1,"len":899999}],"options":{"max_pixels":4194304,"spec":true}}`.
   `id`: u64 chosen by the parent. `items`: 1..=256 entries, each `id` a u64
-  unique within the request and each `len` a u64 in 1..=64 MiB. `options` is
-  optional (`null` is not accepted); the only key is `max_pixels`, an integer
-  in 200704..=16777216, which becomes `ReadOptions::max_pixels` (absent: the
-  engine default, 2880^2); an unknown key is a bad request. Items are
-  JPEG or PNG bytes.
+  unique within the request and each `len` a u64 in 1..=64 MiB; an item
+  may carry `hint_text`, a string of at most 32 KiB of UTF-8
+  (`serve::MAX_HINT_BYTES`): the page's text from another reader, which
+  speculative decoding drafts from (absent: the page's own output only).
+  `options` is optional (`null` is not accepted); its keys are `max_pixels`,
+  an integer in 200704..=16777216, which becomes `ReadOptions::max_pixels`
+  (absent: the engine default, 2880^2), and `spec`, a boolean (absent:
+  false): true decodes the request in verify rounds with live proposals
+  (`ReadOptions::live`, section 3.7; same text). An unknown key is a bad
+  request. Items are JPEG or PNG bytes. A request without `spec` and
+  `hint_text` is read exactly as before them.
 - **Per-item image limits.** Checked from each item's header before its
   pixels are decoded and before the prompt or any GPU buffer is sized from
   it (section 1.1): no side above 40,000 px, at most 250,000,000 pixels,
@@ -764,11 +780,16 @@ this protocol is the whole contract. Version 1.
 - **One library call per request.** The handler owns the request and reads
   the pages in place from it (no copy). The server calls
   `Engine::read_pages_timed` once with all the pages of the request and
-  `ReadOptions { max_pixels, kv_budget, ..ReadOptions::default() }` (16
-  decode rows, the runaway guard on), never per page, so the engine keeps
+  `ReadOptions { max_pixels, kv_budget, live, ..ReadOptions::default() }` (16
+  decode rows, the runaway guard on; `live`, with the items' hints, only
+  for a request that asks for `spec` to a server without `--no-spec`),
+  never per page, so the engine keeps
   its decode rows full across the whole request, whatever the pages' grids
   (section 3.1, "Job"). `scand` sends up to 64 pages a request.
-- **Engine panic.** `serve::serve` catches a panic of the handler call. It
+- **Engine panic.** A panic in live proposals' drafting never gets here:
+  the engine catches it where a hint is indexed and where a drafter
+  proposes or commits, and that page decodes on without it (section 3.7).
+  `serve::serve` catches a panic of the handler call. It
   still writes that request's reply, with every item
   `{"id":..,"error":"engine","detail":"engine panicked"}` and the top-level
   field `"exiting": true`, reads nothing more and exits with status 3: a
@@ -790,8 +811,9 @@ this protocol is the whole contract. Version 1.
   payload is not read) mean the stream is out of step: the server replies and
   exits 2. `bad-request` (well framed; the payload is read and discarded;
   `type` not `"read"`, `id` missing or not a u64, no items, duplicate item
-  ids, an item `len` of 0, bad or unknown `options`) is answered and the
-  server continues with the next frame.
+  ids, an item `len` of 0, bad or unknown `options`, a `hint_text` that is
+  not a string or is longer than 32 KiB) is answered and the server
+  continues with the next frame.
 - **Exit status.** 0: end of input exactly at a frame boundary. 1: model load
   failed (or stdout can no longer be written, the parent being gone). 2:
   command line, `framing` or `too-large`. 3: the engine panicked (after the
@@ -810,14 +832,21 @@ this protocol is the whole contract. Version 1.
   return, summed over its runs), and per phase its wall, GPU busy time and
   GPU idle after commit (idle time before a buffer that started on an idle
   GPU, counted from its commit; the request's first buffer and buffers
-  queued behind another add none), and then the request's line
+  queued behind another add none), after a request decoded in live verify
+  rounds a line of their counts (`ovis-serve: spec: 2 pages, 2 with a
+  hint; 428 rounds, 0 plain steps; 519 page-rounds, 1384 proposed, 893
+  accepted, 2.721 tokens per page-round`: a page-round is one page's
+  strip in a round and emits its accepted tokens plus one; `; 1 drafters
+  dropped` follows when a drafter panicked), and then the request's line
   (`ovis-serve: request 17: 32 items, 31 ok, 1 failed, 88.10 s`, with
   `, engine panicked, exiting` appended after a panic) and one per error
   (`ovis-serve: error framing`). A panic hook prints only
   `ovis-serve: internal error at FILE:LINE`, never the payload.
-- **Privacy.** No files are created; images exist only in memory, in the
-  frames and the engine. Neither recognised text nor image bytes ever reach
-  stderr or the logs.
+- **Privacy.** No files are created; images and hints exist only in
+  memory, in the frames and the engine. Neither recognised text, hint text
+  nor image bytes ever reach stderr or the logs (an item's, the live
+  options' and every `lookup_draft` type's `Debug` forms show only lengths
+  and counts).
 - **What the parent holds the server to** (`scand`'s `src/reader/engine.rs`).
   It starts the canonical path of the program (a regular executable owned by
   the user or root, not writable by group or others, in a directory with the
@@ -836,19 +865,33 @@ this protocol is the whole contract. Version 1.
   reply; on any failure the parent kills the process group and reaps the
   leader (never signalling the group after the leader is reaped), and a
   reply with `"exiting": true` makes it discard the server, as after a
-  crash. All servers are killed and reaped when `scand` ends.
+  crash. All servers are killed and reaped when `scand` ends. Only an
+  `engine:ovis` reader with `ovis_spec` sends `spec` and `hint_text`, and
+  only to a server whose hello lists `spec` (an older server, or one
+  started with `--no-spec`, gets the plain request, and once the reader has
+  seen such a hello `scand` makes no more hints for it); each hint is cut
+  to 32 KiB at a character boundary when it is made, taken out of its page's
+  cell (released) when the request is built, and hints that would make the
+  header longer than 1 MiB are left out, from the last item back.
 
 Tests: `tests/serve_protocol.rs` runs the loop with an in-memory reader and
 writer and a fake handler (framing, limits, bad requests followed by a valid
-one, id mapping, one handler call per request with the item bytes moved in,
-a panicking handler: reply with `exiting`, nothing more read, status 3,
-model hash); `tests/serve_gpu.rs` spawns the binary with only `HOME`,
-`TMPDIR` and `USER` in its environment (`env_clear`; Metal needs nothing
-more), sends two batches (`max_pixels` 2048^2), the first with an item
-declaring 50000 x 50000 and a 201:1 strip that must fail alone as `image`
-errors, and checks each text against the in-process library call for the
-same pages and options. It fails without the model unless
-`ENGINE_SKIP_GPU_TESTS=1`, which prints `SKIPPED:` and passes.
+one, malformed `spec` and `hint_text` among them, id mapping, one handler
+call per request with the item bytes moved in, hints of any UTF-8 up to the
+bound reaching the handler as sent beside an older client's request, no
+hint text in the log lines, a panicking handler: reply with `exiting`,
+nothing more read, status 3, model hash); `tests/serve_gpu.rs` spawns the
+binary with only `HOME`, `TMPDIR` and `USER` in its environment
+(`env_clear`; Metal needs nothing more), sends two batches (`max_pixels`
+2048^2), the first with an item declaring 50000 x 50000 and a 201:1 strip
+that must fail alone as `image` errors, and checks each text against the
+in-process library call for the same pages and options; then the first
+batch again with `spec` and hints (its own text, another, empty, control
+characters) must get the same reply, with one `spec:` line and no hint text
+on stderr; a server started with `--no-spec` lists no options in its hello
+and reads a `spec` request plain.
+It fails without the model unless `ENGINE_SKIP_GPU_TESTS=1`, which prints
+`SKIPPED:` and passes.
 
 ### 3.6 Per-kernel profile
 
@@ -1035,6 +1078,350 @@ phase walls, 0.09 s is the first page's CPU preparation (not overlapped)
 and 0.020-0.022 s the rest of the request's setup; GPU idle after commit
 is 0.015-0.024 s for vision and 0.065-0.071 s for prefill.
 
+### 3.7 Speculative-decoding verify rounds
+
+In a verify round of lookup-drafted speculative decoding, each page feeds
+its last token plus up to `k` proposed next tokens as extra rows ("a
+strip") that share the page's KV slot at positions `len .. len + k`; the
+outputs that agree with the proposals are kept, so one GPU step can emit
+several tokens per page. The engine's verify rounds give exactly the
+tokens of plain decode, whatever is proposed. They are off unless a job
+asks for them: with proposals drafted live from a hint
+(`ReadOptions::live`; an `ovis-serve` request with `options.spec`, which
+`scand`'s `engine:ovis` sends by default, with each page's Vision text as
+its hint), or replayed from a file (`ReadOptions::spec`, `ovis-read
+--spec-drafts`).
+With them off, decode issues the plain loop's dispatches. Two things exist
+whether they are on or not: the three pipeline states they add
+(`gdn_conv_bank`, `gdn_step_bank`, `slot_copy`) are compiled at start-up
+with every other kernel, and the timing switch `OVIS_DECODE_ONE_DEEP=1`
+below changes the plain loop's host scheduling on its own, with verify
+rounds off.
+
+**Step-shape costs** (timing only, built from the plain decode kernels).
+Developer switches:
+
+- `OVIS_DECODE_ONE_DEEP=1` (read when the model loads): the plain
+  `Decoder` loop waits for each step's tokens before it commits the next
+  (a verify loop must read every round back), whether verify rounds are on
+  or off; it is separate from them and only for timing. The tokens are
+  the same.
+- `bench --spec-a0` (`Text::profile_step`): unprofiled single steps from
+  explicit row tables. It runs independent rows (R = 1..16), strips
+  (P = 1..4 pages, up to 16 rows, each page's rows on its own KV slot,
+  the DeltaNet dispatches bound through a second row table to a scratch
+  slot per row), and strips plus `k` one-row DeltaNet dispatch pairs per
+  DeltaNet layer. The extra pairs stand in for the per-position dispatches
+  of an exact strip built from the existing kernels.
+
+Method: synthetic letter page, slots of prompt + 16385 positions (the
+default token limit), 20 interleaved repetitions per configuration, 3
+repeats, 15 s idle between runs, runs more than 15 % slower than the best
+of their kind dropped. Values are the median GPU ms per step, measured
+with the decode attention dispatched over the slot capacity with the plain
+kernel (what `attn_cap_width` and `AttnKernel::Plain` give); they have
+not been re-measured with the live width and the per-step kernel.
+
+| | context 4142 (2048^2) | context 8083 (2880^2) |
+|---|---|---|
+| independent rows R = 1 / 2 / 4 / 8 / 9 / 16 | 5.71 / 6.20 / 7.29 / 9.65 / 10.72 / 14.72 | 5.75 / 6.30 / 7.53 / 10.91 / 12.07 / 17.75 |
+| strip, 1 page, rows 1 / 2 / 4 / 5 / 9 | 5.69 / 5.95 / 6.87 / 7.63 / 9.95 | 5.79 / 6.31 / 7.32 / 7.92 / 11.01 |
+| strip, 2 pages, rows 4 / 8 / 16 | 7.03 / 9.19 / 13.69 | 7.30 / 10.13 / 15.72 |
+| one-row DeltaNet dispatch pairs, per draft token (fit) | 0.15 ms at 1 page, 0.21 at 2 | 0.19 at 1 page, 0.25 at 2 |
+
+- **Strips and independent rows.** A strip costs 3-11 % less than the
+  same number of independent rows. The saving grows with context and
+  rows (8083, 2 pages x 8 rows: 15.72 against 17.75 ms), because the
+  strip's rows read one page's K/V prefix and not R of them. The weight
+  reads are the same, and the step to a ninth row costs a weight re-read
+  in both (about +1.1 ms against 0.55-0.75 ms per row below it).
+- **One-deep host gap.** Wall minus GPU time per step in the plain decode
+  loop (`ovis-read`, 2048^2, 1 / 2 / 4 copies of one page) is 0.34-0.36 ms
+  one deep against 0.002 ms two deep, whatever the page count.
+- **Dispatches.** Each extra one-row dispatch costs about 4 us (36 per
+  draft token at one page).
+- **Heat.** The step times followed the GPU clock, not the temperature.
+  The first four runs held 1350-1380 MHz under load (up to 99 C); after
+  about four minutes of back-to-back runs, the clock settled at
+  1145-1245 MHz on cooler runs, and the same configurations ran up to
+  13 % slower. Configurations were interleaved within each run, so the
+  ratios hold.
+
+**Exact verify rounds.** Proposals come from one of two places
+(`src/spec.rs`):
+
+- **Live** (`ReadOptions::live`, `spec::Live`): each page's drafter
+  (`lookup_draft::live::Page`, crate `engine/lookup-draft`) proposes up to
+  k = 3 (`spec::LIVE_K`) tokens per round from the page's hint and its own
+  output; rounds run while at most 4 pages (`spec::LIVE_MAX_PAGES`) decode
+  together, plain steps while more do (below). The drafter is "combined
+  c=4 m=2 no-markup": the last 4 normalised bytes of the output (HTML tags
+  read as a space, whitespace runs as one space) looked up in the hint's
+  index, the occurrence nearest after the cursor (two binary searches over
+  the 4-byte gram's sorted positions, whatever the number of occurrences),
+  its continuation (up to 128 bytes, cut back to a space) re-tokenized after
+  the last 8 output tokens and taken from where the output's bytes end
+  (none if no token boundary falls there); against that, the last 2 or more
+  output tokens matched in the page's earlier output (the 256 most recent
+  occurrences of the last token, matches up to 32 tokens), the tokens that
+  followed; the longer match in bytes wins. After a round the hint cursor
+  moves past the accepted tokens' bytes. Both indexes take in only the
+  tokens added since the last round, in one pass over them, linear in their
+  number (the first round after a long run of plain steps takes them all
+  at once). A page without a hint drafts from its own output only. Bounds:
+  a hint is cut to 32 KiB (`lookup_draft::live::MAX_HINT_BYTES`) at a
+  character boundary and indexed once on the CPU preparation thread, in
+  O(n log n) for n bytes: its normalised text (never longer than the hint)
+  and one array of every 4-byte gram's end position sorted by gram
+  (`lookup_draft::CharSource`; 4 bytes per byte of text), two allocations,
+  at most 5 x 32 KiB = 160 KiB per page whatever the text; a page's
+  own-output index and normalised text grow with its output (at most its
+  token limit); the tokenizer's cache of pre-tokens is cleared past 16384
+  entries. The tokenizer (`tokenizer.json`, encode) is loaded once per
+  engine (`ovis-serve` loads it beside the model), at the latest before the
+  first job that asks for live proposals is sized. The
+  proposals are those of `panel draft`'s simulation of the same drafter for
+  the same tokens and hint: both run `lookup_draft::State`, and `panel draft
+  --dump-drafts` checks the engine's drafter round by round against its
+  dump (0 of 111,701 round starts differ at k = 3 on the 362 synthetic
+  pages with Vision's text as hints).
+- **Replayed** (`ReadOptions::spec`, developer option): `panel draft
+  --dump-drafts DIR` writes, for the same drafter at k = 2, 3, 4, the draft
+  for every output position of every page (format in `src/spec.rs`), and
+  `ovis-read --spec-drafts FILE --rows P` replays them while at most 16
+  pages decode. A file's page token counts stop at the card's 16384-token
+  limit, so no file can size a page's proposal table.
+
+k is 1 to 4 (`spec::MAX_K`): the drafts file parser, both options,
+`Slots::with_bank_groups` and the decoder each refuse more.
+
+- **Round** (`Text::verify_round`, one synchronous command buffer): each
+  page feeds its last token plus up to k proposals at positions
+  `len .. len + w` of its own slot. Rows are position-major, widest strip
+  first (`round_layout`): position j of every strip at least j + 1 wide is
+  one contiguous block. Every kernel except the DeltaNet conv and state
+  step runs unchanged once over all R rows. R is at most 16
+  (`MAX_ROUND_ROWS`; `verify_round` refuses more): the decoder cuts the
+  widest strips until a round fits min(16, decode rows).
+- **Policy** (`Decoder::set_live`, `Decoder::set_spec`): while more pages
+  are live than rounds take (4 live, 16 replayed), the decoder
+  canonicalises them and runs plain two-deep steps until enough finish,
+  then verify rounds; a decoder run that starts with more (pages join
+  between runs as rows free up) goes back to plain steps. So a job's mode
+  follows the pages decoding at each moment: a 16-row job runs plain
+  steps until its last 4 pages, a job of 1 to 4 pages runs rounds
+  throughout. The decode buffers hold max(rows, min(16, groups (k + 1)))
+  rows. The DeltaNet conv and
+  state step run once per position block on
+  `gdn_conv_bank` / `gdn_step_bank`, line-for-line copies of the decode
+  kernels that load the state from one index and store it to another.
+  Attention runs unchanged: `attn_prep_dec` writes every row's K/V before
+  the split attention reads keys `0 ..= len + j`. Its dispatch width and
+  kernel come from every row of the round, each strip position counted at
+  its own length `len + j` (`Text::round_keys`): the width is the live
+  width of the longest row, `ceil((max(len + j) + 1) / 256)`, and the
+  working splits `S` that pick the kernel sum `ceil((len + j + 1) / 256)`
+  over all rows. Each row's threadgroups past its own splits return at
+  once, as in a plain step. Taken from the strips' first rows instead, a
+  strip whose later rows cross a multiple of 256 keys would leave their
+  last split unwritten.
+- **State banks** (`Slots::with_bank_groups`): groups of k pseudo-slots
+  after the real ones (20.2 MB each, counted with the KV cache against
+  `kv_budget`: rows are cut until both fit, and a live job whose banks do
+  not fit at one row decodes plain), one group per page that can be in rounds at once:
+  min(rows, 4) live, min(rows, 16) replayed, so a 16-row live job holds
+  4 x 3 banks (242 MB). A page takes a free group when it enters rounds and
+  gives it back when it is canonicalised (plain steps, or its slot handed
+  back). Position 0 reads the row's selected bank and writes bank 0 (the
+  slot's own state, whatever the group); position j reads bank j - 1 of
+  the page's group and writes bank j. Two strips of one round on one
+  group, or a group past the slots', are refused. A row's selector is 0
+  when it is added (prefill writes bank 0); after a round that consumed m
+  inputs it is m - 1. Selected banks are copied back to the slot
+  (`slot_copy`, raw words) before any plain step and before a finished
+  row's slot is handed back.
+- **Fold** (`Decoder::set_spec`): each row's verified ids, in the original
+  row order, one at a time through the token check, the stop and limit
+  test and `Guard::push`, exactly as `step_until`; output j counts only if
+  proposal j equals output j - 1. A proposal is cut to the tokens the row
+  may still emit, so its KV writes stay inside `add`'s capacity check.
+  Tokens, stop index and guard index are those of plain decode; a command
+  error or invalid token fails the pages decoding in that round, as a
+  plain step fails those in its step.
+- **Failures of live proposals** (`Engine::run`, `Decoder::rounds`). They
+  are an optimisation, so nothing that goes wrong in them fails or changes
+  a page. The tokenizer loads before the job is sized; a tokenizer that
+  does not load, state banks that do not fit `kv_budget` even at one row,
+  or slots and decode buffers for them that cannot be allocated (freed
+  before the retry) leave the job exactly plain: plain rows and buffers, no
+  hint indexed, no round. A panic while a page's hint is indexed drops that
+  hint (`catch_unwind` per page on the preparation thread). A panic in a
+  drafter's `propose` or `commit` (`catch_unwind` in the decoder) drops
+  that page's drafter and the tokenizer cache the drafters share, either of
+  which may be half-updated; the page decodes on without proposals (rounds
+  of one row for it, its plain tokens) and the others draft on with a new
+  cache (`DecodeStats::dropped`, the `spec:` line's `drafters dropped`).
+  Replayed proposals (developer option) keep their old sizing: one row at
+  least, banks over budget or not, and an allocation error fails the job.
+
+Tests (`tests/spec_rounds.rs`, GPU): per strip position, byte comparison
+of argmax, residual stream, written DeltaNet state and conv window, and
+reachable KV prefix against the same inputs fed one at a time by the
+production decode step to a scratch copy of the page, for two pages
+decoding together: full, partial and zero acceptance, two rejections in a
+row, strips of 1 to 5 positions (up to 10 rows), KV past the logical
+length and every attention split filled with NaN before every round, the
+selected bank (checked to differ from bank 0) read by the next round,
+canonicalisation then plain steps, and a slot reused by a new page while
+its banks hold the old page's state. Strips of 5 cross positions
+255/256/257 and 511/512/513 with the crossing page the longest of its
+round (alone, or beside a shorter page), so attention sized from the
+strips' first rows fails the comparison (a later row reads a NaN split);
+every round's dispatch width and working splits are also checked against
+all strip rows (`Text::round_attn`). Whole jobs (five
+crops at 1024^2, 1 and 2 rows, finished pages' slots reused) with perfect,
+wrong, mixed and no proposals at k = 2, 3, 4 give each page its plain
+tokens, including stops inside a strip, per-page token limits inside a
+strip and the runaway guard firing inside a strip. With perfect
+proposals the test predicts each page's rounds from its length and
+checks the round count (1 row) and the proposals computed past each
+page's end (1 and 2 rows); it requires a page that stops on its stop
+token strictly before its strip's last position, and in the guard case
+a page that the guard ends short of its token limit. A job of 17 pages
+at 17 rows gives plain tokens with plain steps first and then rounds of
+at most 16 rows; a round of 17 rows, k above 4, more than 4 banks, two
+strips on one group of banks, a group past the slots' groups and more
+groups than slots are refused (the byte comparisons run each strip on a
+group other than its slot's number). Whole jobs with live proposals
+(five crops at 1024^2) give each page its plain tokens whatever the hints
+hold: the page's own text, none, empty, another page's text, its own text
+with every 7th character changed, another language, 37 KB of one character
+(cut to the 32 KiB bound), control characters and tag soup; at 1, 2 and 4
+rows (every step a round) and 5 (plain steps, then rounds), with stops,
+token limits and the runaway guard inside strips. Jobs of 7 pages at 5
+rows and 9 at 6 switch from plain steps to rounds and back as pages finish
+and queued pages join. A GPU unit test (`pipeline::tests`, faults
+injected on the test's thread by `src/fault.rs`, compiled only for tests)
+gives three pages their plain tokens with no fault and with each failure:
+the tokenizer, the allocation and a budget that holds one row but not its
+banks (each then exactly plain: plain rows and steps, no round, no hint
+indexed), a hint whose indexing panics (that hint dropped), and a drafter
+that panics in `propose` or in `commit` (dropped; the other pages still
+accept proposals). Unit tests cover the bounds and refuse a decode or teacher row
+table with two rows of one slot, recurrent copies that write a state
+twice or write one another pair reads, and profiling tables that write a
+KV position or a recurrent state twice.
+
+Corpus: the 362 synthetic pages at 2048^2 (`ovis-read --max-pixels
+4194304`) with replayed proposals give token files identical to the plain
+goldens on 362 of 362 pages (12 runaways included, the guard firing at the
+same token), token digest `1154b073ea554b32` as plain, at k = 3 with 1
+row and with 2 rows.
+
+With live proposals (`ovis-read --spec-live --hints DIR --rows 4`, each
+page's hint Vision's text as `panel draft --dump-hints` writes it) the
+same pages give token files identical to the plain goldens on 362 of 362
+pages, token digest `1154b073ea554b32`, with exactly the replayed run's
+page-rounds and accepted tokens: the live drafter makes the dumped
+proposals at every round start.
+
+| corpus run (362 pages) | rounds | page-rounds | tokens per page-round | proposed / accepted | decode GPU / wall s |
+|---|---|---|---|---|---|
+| replayed, k = 3, P = 1 | 111,339 | 111,339 | 2.42 | 277,630 / 158,106 | 735.6 / 777.2 |
+| replayed, k = 3, P = 2 | 55,760 | 111,339 | 2.42 | 277,630 / 158,106 | 483.3 / 505.0 |
+| live, k = 3, 4 rows | 27,884 | 111,339 | 2.42 | 277,630 / 158,106 | 379.1 / 391.7 |
+
+While every page's strip fits a round uncut (P (k + 1) <= 16, as here),
+acceptance is a property of the proposals alone: the page-rounds and
+accepted tokens do not depend on the row count. Past that the widest
+strips are cut to fit 16 rows (k = 4 at P = 4: 20 rows cut to 16, width
+4), so fewer tokens are accepted per page-round, and above 16 live pages
+the decoder runs plain steps. The per-page-round rate matches the offline
+simulation (2.38 on the headline pages).
+
+Timing (25 pages: every 15th of the synthetic list, 2048^2, 15,474
+output tokens; one job per run, unprofiled; per repeat and P the four
+configurations back to back, order reversed on the second repeat, each
+run started below 60 C GPU; 3 repeats). Decode speed-up is plain decode
+time over verify-round decode time in the same repeat, median of 3
+(range in brackets); ms are per output token after the first, median.
+
+| P | plain wall ms/token | k = 2 wall | k = 3 wall | k = 4 wall | k = 2 / 3 / 4 GPU |
+|---|---|---|---|---|---|
+| 1 | 5.05 | 1.60x (1.60-1.63) | 1.73x (1.72-1.74) | 1.73x (1.73-1.76) | 1.70 / 1.83 / 1.82x |
+| 2 | 2.87 | 1.46x (1.45-1.46) | 1.55x (1.55-1.55) | 1.47x (1.45-1.47) | 1.53 / 1.62 / 1.53x |
+| 4 | 1.76 | 1.27x (1.26-1.27) | 1.28x (1.28-1.29) | 1.26x (1.25-1.27) | 1.31 / 1.32 / 1.30x |
+
+- Tokens per page-round on these pages: 2.05 / 2.37 / 2.58 at k = 2 / 3
+  / 4 (k = 4 at P = 4: 2.45, as 4 x 5 rows are cut to 16).
+- Rows per round, k = 3: P = 1 mostly 4 (5,491 of 6,526 rounds; 1,014
+  rounds of 1, no proposal); P = 2 mostly 8 (2,283) and 5 (856); P = 4
+  mostly 16 (775), 13 (581) and 10 (165).
+- Host time per round (wall minus GPU, one round in flight) is
+  0.36-0.40 ms, about 5 % of wall at P = 1; plain decode keeps two steps
+  in flight and shows none.
+- The GPU clock while decoding was 1357-1379 MHz in every run (macmon,
+  1 Hz; GPU 79-88 C under load).
+- Target for the option: decode at least 1.3x at P = 1 and 1.1x at
+  P = 2. Measured 1.60-1.76x and 1.45-1.55x.
+
+Live, through `scand` (`scand process --reader engine:ovis`, its default
+`--ovis-spec` against `--no-ovis-spec`; the same 25 pages as documents of
+1 page (25) without `--duplex`, and of 2 (12), 4 (6) and 10 (2) with
+`--duplex`, 2048^2; a run is every document of one size in one arm, the
+two arms back to back, order reversed on the second repeat, each run
+started below 60 C GPU, 3 repeats). Whole-run wall and the page requests'
+decode wall (from the `timings` lines) are medians of 3; speed-ups are per
+repeat (range).
+
+| document | wall off / on s | speed-up | decode off / on s | decode speed-up | pages with a hint | tokens per page-round |
+|---|---|---|---|---|---|---|
+| 1 page | 171.7 / 136.2 | 1.20-1.28x | 78.2 / 45.4 | 1.68-1.74x | 25 of 25 | 2.36 |
+| 2 pages | 123.3 / 103.2 | 1.19-1.20x | 53.9 / 33.4 | 1.61-1.62x | 24 of 24 | 2.37 |
+| 4 pages | 94.9 / 83.9 | 1.13-1.14x | 36.7 / 25.0 | 1.47x | 24 of 24 | 2.37 |
+| 10 pages | 63.0 / 59.2 | 1.05-1.07x | 19.4 / 16.1 | 1.19-1.21x | 20 of 20 | 2.62 |
+
+- GPU clock: 1229-1292 MHz in every run of the 1-page row (a later
+  session), 1368-1379 MHz in every run of the other rows. A single page
+  has no other side, so a `--duplex` document of one page (the one side
+  left of a sheet whose other side was dropped as blank) takes the 1-page
+  row's path.
+- A page handed to the engine before Vision answers (a file stored
+  upright in a run without `--duplex`, or the one side left of a
+  `--duplex` sheet) waits for its hint: `scand`
+  starts the server while Vision reads, and builds each request once
+  Vision has read its pages (or failed them). A side of a `--duplex` sheet
+  is sent after Vision anyway (it waits for the bleed-through step) and
+  does not wait at all. A page goes without a hint only when Vision did
+  not read it or found no text on it, when the hints would push the
+  request header past 1 MiB (left out from the last page back), when the
+  wait reaches its last-resort timeout, or when the server does not offer
+  `spec`.
+- Where pages wait (same 25 pages and method, `--ovis-spec`, GPU clock
+  1103-1351 MHz, medians of 3): from the job's start to its first request
+  1.02 s for a single page, with or without `--duplex` (Vision's first
+  pass over a synthetic page takes about 0.2 s and runs while the server
+  starts), and 1.59 s for a document of 4 pages without `--duplex`, about
+  0.5 s more; every page had its hint (75 of 75 single pages, 72 of 72
+  pages in documents of 4), 2.36-2.37 tokens per page-round. Each 4-page
+  document was read in one request of 4 pages.
+- A 10-page document decodes 10 pages together in plain steps until 4 are
+  left, then in rounds (892 page-rounds of its 12,477 tokens).
+- Readings, `scand process` against `--no-ovis-spec`: identical on all
+  362 synthetic pages in documents of 2 (`--duplex`, 361 of 362 pages with
+  a hint, 2.43 tokens per page-round), and on every 5th page (73) in
+  documents of 4 (`--duplex`, 72 with a hint, 2.44); the pages read as
+  truncated (runaways) fail alike in both. On the 38 hard synthetic pages
+  as documents of 1 (without `--duplex`) and of 2 (`--duplex`), every page
+  read went with its hint (38 of 38 in both).
+
+Per-position DeltaNet dispatches (`bench --spec-a1`, context 4142, median
+of 20, against the same round with them merged into one dispatch per
+layer by the bench-only `Text::profile_round_merged`, whose values are
+wrong and which returns none): 0.14-0.31 ms, 2.5-4.1 % of a round at P = 1 (widths 2-5);
+0.0-1.8 % at P = 2 and 4. Below 5 % of a round, so fused verify kernels
+are not needed.
+
 ## 4. Ranked opportunities
 
 Seconds are per 2545x3328 page on the M3 Max unless stated. "Measured" means
@@ -1071,7 +1458,7 @@ it with f16 operands and f32 accumulation (parity below).
 - Tokeniser encode and chat templating: the prompt is fixed ids (`src/prompt.rs`); only a detokeniser is needed.
 - Variable image counts and sizes inside one sequence: one page per sequence; pages of one vision and prefill batch share a grid, so a request with mixed page shapes is encoded in chunks of one grid each and decoded together (`src/pipeline.rs`, `read_pages_timed`).
 - Video and the temporal axis of the ViT: folded into the patch weights.
-- Paged KV cache, prompt cache, speculative decoding, MTP heads (absent in this file anyway), MoE.
+- Paged KV cache, prompt cache, MTP heads (absent in this file anyway), MoE. Speculative decoding is lookup-drafted only (no draft model), opt-in per request (section 3.7).
 - Streaming output, stop strings: stop on token ids 248044 and 248046 only.
 - Thinking mode: the empty think block is part of the fixed prompt.
 
@@ -1115,6 +1502,21 @@ cargo clippy --release --all-targets && cargo fmt --check
 for c in 1100 2500 4142 6000 8083 10000 12000; do
   ./target/release/bench --attn-sweep --context $c --runs 5 --max-tokens 16384 ref/fixtures/page_letter.jpg
 done
+# Verify-round shaped steps (section 3.7); 15 s idle between runs, 3 repeats each
+for mp in 4194304 8294400; do
+  ./target/release/bench --spec-a0 --max-pixels $mp --max-tokens 16384 --settle 10 --a0-out $S/a0-$mp.tsv $F/page_letter.jpg
+done
+for d in 0 1; do OVIS_DECODE_ONE_DEEP=$d ./target/release/ovis-read --raw --max-pixels 4194304 --pages 2 --warmup 1 --runs 2 $F/page_letter.jpg; done
+# Exact verify rounds (section 3.7): proposals per position from panel draft, replayed;
+# tokens must equal the plain run's (--out), whatever --rows
+(cd ../../tools/panel && cargo run --release -- draft --pages PAGES.tsv --run SCANDRUN --tokens PLAIN_TOKENS_DIR \
+  --tokenizer ~/.lmstudio/models/sahilchachra/ovisocr2-int8-mlx/tokenizer.json --dump-drafts $S/drafts)
+./target/release/ovis-read --max-pixels 4194304 --warmup 0 --rows 2 --spec-drafts $S/drafts/drafts-k3.txt --out $S/spec IMAGE...
+# Live verify rounds with the pages' hints (--dump-hints writes them; page text, private folder)
+(cd ../../tools/panel && cargo run --release -- draft --pages PAGES.tsv --run SCANDRUN --tokens PLAIN_TOKENS_DIR \
+  --tokenizer ~/.lmstudio/models/sahilchachra/ovisocr2-int8-mlx/tokenizer.json --dump-drafts $S/drafts --dump-hints $S/hints)
+./target/release/ovis-read --max-pixels 4194304 --warmup 0 --rows 4 --spec-live --hints $S/hints --out $S/live IMAGE...
+./target/release/bench --spec-a1 --max-pixels 4194304 --max-tokens 16384 --reps 20 --settle 10 $F/page_letter.jpg
 
 # Per-kernel profile (section 3.6): idle 150 s before each line (thermal);
 # each prints min / median / max per phase, the token digest per run, and

@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use scand::reader::engine::{EngineKind, EngineOptions, stop_servers};
-use scand::reader::{BatchItem, SpecOptions, parse_spec_with_engines};
+use scand::reader::{BatchItem, PageHint, SpecOptions, parse_spec_with_engines};
 
 /// Why the test does not run here, if it does not.
 fn skip_reason() -> Option<&'static str> {
@@ -92,10 +92,19 @@ fn the_default_engine_readers_read_a_page_with_the_real_servers() {
             image: &page,
             media_type: "image/jpeg",
             dpi: 300.0,
+            hint: None,
+        };
+        // The second with a hint, as the pipeline gives an `engine:ovis`
+        // that wants hints (the other reader ignores it).
+        let hint = PageHint::new();
+        hint.set("Invoice 42 Total due".to_owned());
+        let hinted = BatchItem {
+            hint: Some(&hint),
+            ..item
         };
         let started = Instant::now();
         // Two items in one batch: one request, one reply of two.
-        let results = reader.read_batch(&[item, item]);
+        let results = reader.read_batch(&[item, hinted]);
         assert_eq!(results.len(), 2, "{spec}");
         for result in results {
             let text = result.unwrap_or_else(|e| panic!("{spec}: {e}"));
@@ -116,6 +125,7 @@ fn the_default_engine_readers_read_a_page_with_the_real_servers() {
         image: &page,
         media_type: "image/jpeg",
         dpi: 300.0,
+        hint: None,
     }]);
     assert!(after[0].is_err(), "no server starts after the stop");
 }

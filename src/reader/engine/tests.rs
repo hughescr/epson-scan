@@ -183,6 +183,81 @@ fn a_request_header_lists_every_item_in_order() {
     );
 }
 
+#[test]
+fn hinted_headers_carry_the_hints_that_fit_and_nothing_else_changes() {
+    let options = json!({"max_pixels": 4_194_304, "spec": true});
+    let items = [(0, 5), (1, 6), (2, 7)];
+    let body = |frame: &[u8]| -> serde_json::Value { serde_json::from_slice(&frame[4..]).unwrap() };
+    // No hints: the plain header.
+    assert_eq!(
+        request_header_hinted(1, &items, &[], &options),
+        request_header(1, &items, &options)
+    );
+    // Hints where given, escaped as JSON; none for `None`.
+    let v = body(&request_header_hinted(
+        1,
+        &items,
+        &[Some("a \"b\"\n\u{0}"), None, Some("c")],
+        &options,
+    ));
+    assert_eq!(v["items"][0]["hint_text"], "a \"b\"\n\u{0}");
+    assert!(v["items"][1].get("hint_text").is_none());
+    assert_eq!(v["items"][2]["hint_text"], "c");
+    assert_eq!(v["items"][2]["len"], 7);
+    // Cut to the item bound at a character boundary.
+    let long = "\u{e9}".repeat(MAX_HINT_BYTES);
+    let v = body(&request_header_hinted(
+        1,
+        &items[..1],
+        &[Some(&long)],
+        &options,
+    ));
+    let sent = v["items"][0]["hint_text"].as_str().unwrap();
+    assert_eq!(sent.len(), MAX_HINT_BYTES);
+    assert!(long.starts_with(sent));
+    // The header bound: the hints that fit, in item order, then none.
+    let many: Vec<(u64, u64)> = (0..64).map(|i| (i, 1)).collect();
+    let quotes = "\"".repeat(MAX_HINT_BYTES);
+    let hints: Vec<Option<&str>> = vec![Some(quotes.as_str()); 64];
+    let frame = request_header_hinted(1, &many, &hints, &options);
+    assert!(
+        frame.len() - 4 <= MAX_HEADER_BYTES,
+        "{} bytes",
+        frame.len() - 4
+    );
+    let v = body(&frame);
+    let with: Vec<bool> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i.get("hint_text").is_some())
+        .collect();
+    let fit = with.iter().take_while(|&&w| w).count();
+    assert!(
+        fit > 0 && fit < 64 && with[fit..].iter().all(|&w| !w),
+        "{fit}"
+    );
+    assert_eq!(v["items"].as_array().unwrap().len(), 64);
+}
+
+#[test]
+fn hints_are_cut_at_character_boundaries() {
+    assert_eq!(cut_hint("abc", 5), "abc");
+    assert_eq!(cut_hint("abc", 2), "ab");
+    assert_eq!(cut_hint("a\u{e9}", 2), "a");
+    assert_eq!(cut_hint("\u{1f600}", 3), "");
+}
+
+#[test]
+fn the_spec_flags_exclude_each_other() {
+    assert_eq!(spec_flag("--ovis-spec", None), Ok(Some(true)));
+    assert_eq!(spec_flag("--no-ovis-spec", None), Ok(Some(false)));
+    assert_eq!(spec_flag("--ovis-spec", Some(true)), Ok(Some(true)));
+    assert_eq!(spec_flag("--other", Some(true)), Ok(None));
+    assert!(spec_flag("--ovis-spec", Some(false)).is_err());
+    assert!(spec_flag("--no-ovis-spec", Some(true)).is_err());
+}
+
 fn hello(engine: &str, protocol: u64, hash: &str) -> serde_json::Value {
     json!({"type": "hello", "protocol": protocol, "engine": engine,
            "model": {"dir": "/m", "hash": hash},

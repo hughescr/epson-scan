@@ -1507,6 +1507,7 @@ pub fn witness(
                     image: png,
                     media_type: media_type(png),
                     dpi,
+                    hint: None,
                 })
                 .collect();
             if items.len() == chunk.len() {

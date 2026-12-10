@@ -1,10 +1,241 @@
 use std::ffi::OsString;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{
-    Backend, Deadline, OVISOCR2_PROMPT, ReadError, Scope, SpecError, SpecOptions, distinct,
-    from_spec, from_spec_with, media_type, parse_spec, program_from_env, prompt_for,
+    Backend, Deadline, HintWait, OVISOCR2_PROMPT, PageHint, ReadError, Scope, SpecError,
+    SpecOptions, distinct, from_spec, from_spec_with, media_type, parse_spec, program_from_env,
+    prompt_for,
 };
+use crate::vision;
+
+/// A Vision page of `lines`, each a list of words (boxes do not matter here).
+fn vision_page(lines: &[&[&str]]) -> vision::Page {
+    let bounds = vision::Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 10.0,
+        height: 10.0,
+    };
+    let corners = [vision::Point { x: 0.0, y: 0.0 }; 4];
+    let lines = lines
+        .iter()
+        .map(|words| vision::Line {
+            text: words.join(" "),
+            candidates: vec![words.join(" ")],
+            bounds,
+            corners,
+            words: words
+                .iter()
+                .map(|w| vision::Word {
+                    text: (*w).to_owned(),
+                    bounds,
+                    corners,
+                })
+                .collect(),
+        })
+        .collect();
+    vision::Page {
+        width: 10,
+        height: 10,
+        lines,
+    }
+}
+
+#[test]
+fn a_vision_hint_is_its_lines_cut_to_the_bound() {
+    let page = vision_page(&[&["Invoice", "42"], &[], &["Total", "due"]]);
+    assert_eq!(PageHint::vision_text(&page), "Invoice 42\nTotal due");
+    // Far past the bound: built no further, cut at a character boundary, and
+    // the same text as the whole page's cut to the bound.
+    let word = "\u{e9}t\u{e9}";
+    let line: Vec<&str> = vec![word; 400];
+    let lines: Vec<&[&str]> = vec![line.as_slice(); 400];
+    let page = vision_page(&lines);
+    let hint = PageHint::vision_text(&page);
+    let whole = vec![line.join(" "); 400].join("\n");
+    assert!(whole.len() > 50 * PageHint::MAX_BYTES / 10);
+    assert!(hint.len() <= PageHint::MAX_BYTES && hint.len() > PageHint::MAX_BYTES - 4);
+    assert!(whole.starts_with(&hint));
+}
+
+#[test]
+fn a_hint_cell_is_set_once_cut_and_spent_by_its_request() {
+    let cell = PageHint::new();
+    assert_eq!(format!("{cell:?}"), "PageHint(not set)");
+    cell.set("\u{e9}".repeat(PageHint::MAX_BYTES));
+    assert_eq!(
+        cell.len(),
+        PageHint::MAX_BYTES,
+        "cut at a character boundary"
+    );
+    cell.set("second".to_owned());
+    assert_eq!(cell.len(), PageHint::MAX_BYTES, "the first set wins");
+    assert_eq!(
+        format!("{cell:?}"),
+        format!("PageHint({} bytes)", PageHint::MAX_BYTES)
+    );
+    let text = cell.take().expect("the text");
+    assert_eq!(text.len(), PageHint::MAX_BYTES);
+    assert!(cell.is_empty() && cell.take().is_none());
+    assert_eq!(format!("{cell:?}"), "PageHint(spent)");
+    // Taken before it was set (the wait for it ran out): a later set keeps
+    // nothing.
+    let early = PageHint::new();
+    assert!(early.take().is_none());
+    early.set("late text".to_owned());
+    assert!(early.is_empty() && early.take().is_none());
+    // Never the text in the Debug form.
+    let secret = PageHint::new();
+    secret.set("salary 4711".to_owned());
+    assert!(!format!("{secret:?}").contains("salary"));
+    let same = PageHint::new();
+    same.set("salary 4711".to_owned());
+    assert_eq!(secret, same);
+    assert_ne!(secret, early);
+    // Closed: no hint will come; a later set keeps nothing, and a cell
+    // already set keeps its text.
+    let closed = PageHint::new();
+    assert!(!closed.is_settled());
+    assert!(closed.close(), "closed by this call");
+    assert!(closed.is_settled());
+    assert_eq!(format!("{closed:?}"), "PageHint(none coming)");
+    assert!(!closed.close(), "closed already");
+    closed.set("late text".to_owned());
+    assert!(closed.take().is_none());
+    assert!(!secret.close(), "a cell set keeps its text");
+    let kept = secret.take();
+    assert!(
+        kept.as_deref() == Some("salary 4711"),
+        "the text set is the text taken"
+    );
+    assert!(!early.close(), "a spent cell is not closed");
+}
+
+/// The fail-safe of the waits for evidence below: long enough never to end
+/// a healthy run, short enough to end a broken one.
+const FAIL_SAFE: Duration = Duration::from_secs(30);
+
+/// Whether a wait on `cell` begins ([`PageHint::waiters`]) within
+/// [`FAIL_SAFE`].
+fn waited_on(cell: &PageHint) -> bool {
+    let until = Instant::now() + FAIL_SAFE;
+    while cell.waiters() == 0 {
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+/// A wait (up to `patience`) on a cell that another thread settles with
+/// `settle` once the wait is known to have begun. Returns how the wait
+/// ended, whether the other thread saw the wait begin, how long the wait
+/// took counted from before the other thread was spawned, and the cell.
+fn wait_for_cell(
+    settle: fn(&PageHint),
+    patience: Duration,
+) -> (HintWait, bool, Duration, std::sync::Arc<PageHint>) {
+    let cell = std::sync::Arc::new(PageHint::new());
+    let other = std::sync::Arc::clone(&cell);
+    let started = Instant::now();
+    let settler = std::thread::spawn(move || {
+        let seen = waited_on(&other);
+        settle(&other);
+        seen
+    });
+    let ended = cell.wait(started + patience, None);
+    let took = started.elapsed();
+    let seen = settler.join().unwrap();
+    (ended, seen, took, cell)
+}
+
+#[test]
+fn a_wait_for_a_hint_ends_when_the_cell_settles() {
+    // Filled while the wait runs: it ends then, with the text there.
+    let (ended, seen, took, cell) = wait_for_cell(|c| c.set("Total due".to_owned()), FAIL_SAFE * 2);
+    assert!(seen, "the wait began");
+    assert_eq!(ended, HintWait::Settled);
+    assert!(took < FAIL_SAFE, "{took:?}");
+    assert_eq!(cell.waiters(), 0);
+    let text = cell.take();
+    assert!(
+        text.as_deref() == Some("Total due"),
+        "the text set is taken"
+    );
+    // Closed while the wait runs (Vision did not read the page): it ends
+    // then, with no text.
+    let (ended, seen, took, cell) = wait_for_cell(
+        |c| {
+            assert!(c.close());
+        },
+        FAIL_SAFE * 2,
+    );
+    assert!(seen, "the wait began");
+    assert_eq!(ended, HintWait::Settled);
+    assert!(took < FAIL_SAFE, "{took:?}");
+    assert!(cell.take().is_none());
+    // A cell settled already: no wait at all.
+    let cell = PageHint::new();
+    assert!(cell.close());
+    let started = Instant::now();
+    assert_eq!(cell.wait(started + FAIL_SAFE, None), HintWait::Settled);
+    assert!(started.elapsed() < FAIL_SAFE);
+    assert_eq!(cell.waiters(), 0);
+}
+
+#[test]
+fn a_wait_for_a_hint_ends_at_its_deadline_with_the_cell_still_waiting() {
+    // Nothing settles the cell: the wait ends at its deadline, not before.
+    let cell = PageHint::new();
+    let patience = Duration::from_millis(200);
+    let started = Instant::now();
+    let ended = cell.wait(started + patience, None);
+    let took = started.elapsed();
+    assert_eq!(ended, HintWait::TimedOut);
+    assert!(took >= patience, "{took:?}");
+    assert!(took < FAIL_SAFE, "{took:?}");
+    assert!(!cell.is_settled());
+    assert_eq!(cell.waiters(), 0);
+    // A deadline passed already: no wait at all.
+    let started = Instant::now();
+    assert_eq!(cell.wait(started, None), HintWait::TimedOut);
+}
+
+#[test]
+fn a_stop_ends_the_wait_for_a_hint() {
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cell = std::sync::Arc::new(PageHint::new());
+    let started = Instant::now();
+    let raiser = {
+        let (stop, cell) = (std::sync::Arc::clone(&stop), std::sync::Arc::clone(&cell));
+        std::thread::spawn(move || {
+            let seen = waited_on(&cell);
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            seen
+        })
+    };
+    let ended = cell.wait(started + FAIL_SAFE * 2, Some(&stop));
+    let took = started.elapsed();
+    assert!(raiser.join().unwrap(), "the wait began");
+    assert_eq!(ended, HintWait::Stopped);
+    assert!(took < FAIL_SAFE, "{took:?}");
+    assert!(!cell.is_settled());
+}
+
+#[test]
+fn a_wait_for_a_hint_looks_at_the_cell_then_the_stop_then_the_deadline() {
+    let stop = std::sync::atomic::AtomicBool::new(true);
+    let past = Instant::now();
+    // Settled, with the stop set and the deadline passed: settled.
+    let settled = PageHint::new();
+    settled.set("Total due".to_owned());
+    assert_eq!(settled.wait(past, Some(&stop)), HintWait::Settled);
+    // Waiting, with the stop set and the deadline passed: stopped.
+    let waiting = PageHint::new();
+    assert_eq!(waiting.wait(past, Some(&stop)), HintWait::Stopped);
+    assert!(!waiting.is_settled());
+}
 
 #[test]
 fn a_deadline_counts_the_time_since_it_started_and_then_refuses() {

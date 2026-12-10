@@ -11,6 +11,28 @@
 //! rows of the page's prompt length (or `--context L` cached positions), for the attention dispatched over the
 //! slot capacity with the plain kernel, and over the longest row with the
 //! plain kernel and the pipelined ones (interleaved, min of `--runs`).
+//!
+//! `bench --spec-a0 [--max-pixels P] [--max-tokens T] [--reps N] [--settle S]
+//! [--a0-out FILE] IMAGE` (developer only) times decode steps shaped as the
+//! verify rounds of speculative decoding would be, built from the plain
+//! decode kernels (timing only): the first image's prompt is prefilled into 16
+//! slots of `prompt + T + 1` positions (T default 1024), then, interleaved
+//! over `N` repetitions (default 20, at least 1): independent rows (R = 1..16, the
+//! plain step), strips (P = 1..4 pages, R rows in all, each page's rows on
+//! its own KV slot at consecutive positions, the DeltaNet dispatches on a
+//! scratch slot per row), and strips of k + 1 rows per page (P = 1, 2;
+//! k = 1..4) with k one-row DeltaNet dispatch pairs added per DeltaNet
+//! layer. Prints a summary per configuration and writes every sample to
+//! FILE (TSV). `S` seconds of idle (default 0) separate the prefills from
+//! the timed steps.
+//!
+//! `bench --spec-a1 [--max-pixels P] [--max-tokens T] [--reps N] [--settle S]
+//! [--a0-out FILE] IMAGE` (developer only) times exact verify rounds
+//! (`Text::verify_round`) of P = 1, 2, 4 pages of width 1..5 on
+//! slots holding the first image's prompt, each round alternately with its
+//! per-position DeltaNet dispatches and with them merged into one dispatch
+//! per layer (timing only, wrong values): the difference is what the
+//! per-position dispatches cost. One warm-up repetition, then N.
 
 use std::time::Instant;
 
@@ -31,9 +53,14 @@ struct Args {
     mlx: Option<String>,
     dump_vision: Option<String>,
     images: Vec<String>,
+    spec_a0: bool,
+    spec_a1: bool,
+    reps: usize,
+    settle: u64,
+    a0_out: Option<String>,
 }
 
-const USAGE: &str = "usage: bench [--pages N] [--runs R] [--profile] [--profile-text] [--attn-sweep [--context L]] [--max-tokens T] [--max-pixels P] [--precision f32|mixed] [--mlx bench_mlx.json] [--dump-vision DIR] IMAGE...";
+const USAGE: &str = "usage: bench [--pages N] [--runs R] [--profile] [--profile-text] [--attn-sweep [--context L]] [--max-tokens T] [--max-pixels P] [--precision f32|mixed] [--mlx bench_mlx.json] [--dump-vision DIR] IMAGE...\n       bench --spec-a0|--spec-a1 [--max-pixels P] [--max-tokens T] [--reps N] [--settle S] [--a0-out FILE] IMAGE";
 
 fn parse() -> Result<Args, String> {
     let mut a = Args {
@@ -49,6 +76,11 @@ fn parse() -> Result<Args, String> {
         mlx: None,
         dump_vision: None,
         images: vec![],
+        spec_a0: false,
+        spec_a1: false,
+        reps: 20,
+        settle: 0,
+        a0_out: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(s) = it.next() {
@@ -61,6 +93,11 @@ fn parse() -> Result<Args, String> {
             "--max-pixels" => a.max_pixels = it.next().ok_or(USAGE)?.parse().map_err(|e| format!("{e}"))?,
             "--attn-sweep" => a.attn_sweep = true,
             "--context" => a.context = Some(it.next().ok_or(USAGE)?.parse().map_err(|e| format!("{e}"))?),
+            "--spec-a0" => a.spec_a0 = true,
+            "--spec-a1" => a.spec_a1 = true,
+            "--reps" => a.reps = it.next().ok_or(USAGE)?.parse().map_err(|e| format!("{e}"))?,
+            "--settle" => a.settle = it.next().ok_or(USAGE)?.parse().map_err(|e| format!("{e}"))?,
+            "--a0-out" => a.a0_out = Some(it.next().ok_or(USAGE)?),
             "--precision" => {
                 a.precision = match it.next().as_deref() {
                     Some("f32") => Precision::F32,
@@ -76,8 +113,8 @@ fn parse() -> Result<Args, String> {
     if a.images.is_empty() {
         return Err(USAGE.into());
     }
-    if a.runs == 0 || a.pages == 0 {
-        return Err("--runs and --pages must be at least 1".into());
+    if a.runs == 0 || a.pages == 0 || a.reps == 0 {
+        return Err("--runs, --pages and --reps must be at least 1".into());
     }
     Ok(a)
 }
@@ -107,6 +144,12 @@ fn main() -> Result<(), String> {
     let first = Rgb8::decode(pages[0])?;
     // As the engine sizes a job: a `--max-pixels` it would refuse is refused.
     let grid = Grid::checked(first.height, first.width, MIN_PIXELS, args.max_pixels)?;
+    if args.spec_a0 {
+        return spec_a0(&m, &first, grid, &args);
+    }
+    if args.spec_a1 {
+        return spec_a1(&m, &first, grid, &args);
+    }
     let ids = prompt::ids(grid.tokens());
     if args.attn_sweep {
         return attn_sweep(&mut m, args.context.unwrap_or(ids.len()), args.runs, args.max_tokens);
@@ -278,6 +321,201 @@ fn profile_text(m: &mut Model, vb: &ovis_engine::vision::VisionBatch, ids: &[i32
         for (name, s) in prof {
             println!("  {name:22} {:8.4}", s * 1e3);
         }
+    }
+    Ok(())
+}
+
+/// One step shape of the `--spec-a0` sweep.
+struct A0Cfg {
+    /// "indep" (rows on their own slots, the plain step), "strip", or
+    /// "extra" (a strip plus one-row DeltaNet dispatch pairs).
+    kind: &'static str,
+    pages: usize,
+    widest: usize,
+    extra: usize,
+    rows: Vec<[i32; 4]>,
+    gdn: Option<Vec<[i32; 4]>>,
+}
+
+fn i(x: usize) -> i32 {
+    i32::try_from(x).expect("small index")
+}
+
+/// `pages` pages of `rows` rows in all, widths as even as possible (the
+/// first `rows % pages` pages one row more). Page `p`'s rows read and write
+/// its KV slot `p` at positions `len..len + width`; row `r`'s DeltaNet
+/// dispatches use slot `r`'s recurrent state (scratch), and the extra
+/// dispatches slot `rows`.
+fn a0_strip(pages: usize, rows: usize, extra: usize, len: usize, pos: i32) -> A0Cfg {
+    let (mut t, mut g, mut widest) = (Vec::new(), Vec::new(), 0);
+    for p in 0..pages {
+        let w = rows / pages + usize::from(p < rows % pages);
+        widest = widest.max(w);
+        for j in 0..w {
+            let r = i(t.len());
+            t.push([i(p), i(len + j), pos + i(j), r]);
+            g.push([r, i(len + j), pos + i(j), r]);
+        }
+    }
+    if extra > 0 {
+        let r = i(t.len());
+        g.push([r, i(len), pos, r]);
+    }
+    A0Cfg { kind: if extra > 0 { "extra" } else { "strip" }, pages, widest, extra, rows: t, gdn: Some(g) }
+}
+
+fn a0_configs(len: usize, pos: i32) -> Vec<A0Cfg> {
+    let mut v = Vec::new();
+    for r in 1..=16 {
+        let rows = (0..r).map(|j| [i(j), i(len), pos, i(j)]).collect();
+        v.push(A0Cfg { kind: "indep", pages: r, widest: 1, extra: 0, rows, gdn: None });
+    }
+    for p in 1..=4 {
+        for r in p..=(9 * p).min(16) {
+            v.push(a0_strip(p, r, 0, len, pos));
+        }
+    }
+    for p in [1, 2] {
+        for k in 1..=4 {
+            v.push(a0_strip(p, p * (k + 1), k, len, pos));
+        }
+    }
+    v
+}
+
+fn median(v: &[f64]) -> f64 {
+    let mut s = v.to_vec();
+    s.sort_by(f64::total_cmp);
+    let n = s.len();
+    if n % 2 == 1 { s[n / 2] } else { 0.5 * (s[n / 2 - 1] + s[n / 2]) }
+}
+
+/// `--spec-a0`: decode steps shaped as speculative-decoding verify rounds
+/// (see the module comment).
+fn spec_a0(m: &Model, first: &Rgb8, grid: Grid, a: &Args) -> Result<(), String> {
+    use ovis_engine::text::{ProfileStep, Slots};
+    let ids = prompt::ids(grid.tokens());
+    let l = ids.len();
+    let (posid, delta) = prompt::mrope_positions(grid.height / 2, grid.width / 2);
+    let pos = i(l) + delta;
+    let vb = m.vision.batch(&m.gpu, grid, 1)?;
+    let mut pixels = vec![0f32; grid.patches() * PATCH_DIM];
+    preprocess::patchify(first, grid, &mut pixels);
+    m.vision.encode(&m.gpu, &m.weights, &vb, &pixels, None)?;
+    let pb = m.text.prefill_buf(&m.gpu, 1, &posid.concat())?;
+    let nslots = 16;
+    let slots = Slots::new(&m.gpu, nslots, slot_cap(l, a.max_tokens)?)?;
+    // Every slot holds the page's prompt (KV, DeltaNet state, conv window).
+    for s in 0..nslots {
+        m.vision.embed_to(&m.gpu, &m.weights, &vb, &ids, prompt::PREFIX.len(), &pb.h)?;
+        m.text.prefill(&m.gpu, &m.weights, &pb, &slots, &[s], None)?;
+    }
+    let db = m.text.decode_buf(&m.gpu, nslots, slots.cap())?;
+    println!("spec-a0: device {} | context {l} | slots {nslots} x {} positions | {} reps", m.gpu.device_name(), slots.cap(), a.reps);
+    std::thread::sleep(std::time::Duration::from_secs(a.settle));
+    let cfgs = a0_configs(l, pos);
+    let step = |c: &A0Cfg| {
+        let s = ProfileStep { rows: &c.rows, gdn: c.gdn.as_deref(), extra: c.extra };
+        m.text.profile_step(&m.gpu, &m.weights, &slots, &db, &s)
+    };
+    for c in &cfgs {
+        step(c)?; // warm-up
+    }
+    let mut samples: Vec<Vec<(f64, f64)>> = vec![Vec::new(); cfgs.len()];
+    let mut tsv = format!("# spec-a0 context {l} cap {} device {}\nkind\tpages\trows\twidest\textra\trep\tgpu_ms\twall_ms\n", slots.cap(), m.gpu.device_name());
+    for rep in 0..a.reps {
+        for (c, out) in cfgs.iter().zip(&mut samples) {
+            let (g, w) = step(c)?;
+            out.push((g, w));
+            tsv += &format!("{}\t{}\t{}\t{}\t{}\t{rep}\t{:.4}\t{:.4}\n", c.kind, c.pages, c.rows.len(), c.widest, c.extra, g * 1e3, w * 1e3);
+        }
+    }
+    if let Some(p) = &a.a0_out {
+        std::fs::write(p, &tsv).map_err(|e| format!("{p}: {e}"))?;
+    }
+    println!("{:6} {:>5} {:>4} {:>6} {:>5} {:>9} {:>9} {:>9} {:>9}", "kind", "pages", "rows", "widest", "extra", "gpu med", "gpu min", "wall med", "wall-gpu");
+    for (c, s) in cfgs.iter().zip(&samples) {
+        let g: Vec<f64> = s.iter().map(|x| x.0 * 1e3).collect();
+        let w: Vec<f64> = s.iter().map(|x| x.1 * 1e3).collect();
+        let gap: Vec<f64> = s.iter().map(|x| (x.1 - x.0) * 1e3).collect();
+        println!(
+            "{:6} {:>5} {:>4} {:>6} {:>5} {:>9.3} {:>9.3} {:>9.3} {:>9.3}",
+            c.kind,
+            c.pages,
+            c.rows.len(),
+            c.widest,
+            c.extra,
+            median(&g),
+            g.iter().copied().fold(f64::INFINITY, f64::min),
+            median(&w),
+            median(&gap)
+        );
+    }
+    Ok(())
+}
+
+/// `--spec-a1`: what the per-position DeltaNet dispatches of a verify round
+/// cost (see the module comment).
+fn spec_a1(m: &Model, first: &Rgb8, grid: Grid, a: &Args) -> Result<(), String> {
+    use ovis_engine::text::{Slots, Strip};
+    let ids = prompt::ids(grid.tokens());
+    let l = ids.len();
+    let (posid, delta) = prompt::mrope_positions(grid.height / 2, grid.width / 2);
+    let pos = i(l) + delta;
+    let vb = m.vision.batch(&m.gpu, grid, 1)?;
+    let mut pixels = vec![0f32; grid.patches() * PATCH_DIM];
+    preprocess::patchify(first, grid, &mut pixels);
+    m.vision.encode(&m.gpu, &m.weights, &vb, &pixels, None)?;
+    let pb = m.text.prefill_buf(&m.gpu, 1, &posid.concat())?;
+    let nslots = 4;
+    let slots = Slots::with_banks(&m.gpu, nslots, slot_cap(l, a.max_tokens)?, 4)?;
+    let mut tok = 0;
+    for s in 0..nslots {
+        m.vision.embed_to(&m.gpu, &m.weights, &vb, &ids, prompt::PREFIX.len(), &pb.h)?;
+        tok = m.text.prefill(&m.gpu, &m.weights, &pb, &slots, &[s], None).map_err(|e| e.to_string())?.0[0];
+    }
+    let db = m.text.decode_buf(&m.gpu, 16, slots.cap())?;
+    println!("spec-a1: device {} | context {l} | slots {nslots} x {} positions, 4 banks | {} reps", m.gpu.device_name(), slots.cap(), a.reps);
+    std::thread::sleep(std::time::Duration::from_secs(a.settle));
+    let inputs = [tok; 5];
+    let mut cfgs: Vec<(usize, usize)> = Vec::new();
+    for p in [1usize, 2, 4] {
+        for w in 1..=5 {
+            if p * w <= 16 {
+                cfgs.push((p, w));
+            }
+        }
+    }
+    let round = |p: usize, w: usize, merged: bool| {
+        let strips: Vec<Strip> = (0..p).map(|s| Strip { slot: s, len: l, pos, group: s, bank: 0, inputs: &inputs[..w] }).collect();
+        let g = if merged {
+            m.text.profile_round_merged(&m.gpu, &m.weights, &slots, &db, &strips)
+        } else {
+            m.text.verify_round(&m.gpu, &m.weights, &slots, &db, &strips).map(|r| r.1)
+        };
+        g.map(|g| g * 1e3)
+    };
+    // Per configuration: GPU ms per round, per-position dispatches then one dispatch for all positions.
+    let mut samples: Vec<[Vec<f64>; 2]> = vec![[Vec::new(), Vec::new()]; cfgs.len()];
+    let mut tsv = format!("# spec-a1 context {l} cap {} device {}\npages\twidth\trows\tmerged\trep\tgpu_ms\n", slots.cap(), m.gpu.device_name());
+    for rep in 0..=a.reps {
+        for (c, out) in cfgs.iter().zip(&mut samples) {
+            for merged in [false, true] {
+                let g = round(c.0, c.1, merged)?;
+                if rep > 0 {
+                    out[usize::from(merged)].push(g);
+                    tsv += &format!("{}\t{}\t{}\t{}\t{rep}\t{g:.4}\n", c.0, c.1, c.0 * c.1, u8::from(merged));
+                }
+            }
+        }
+    }
+    if let Some(p) = &a.a0_out {
+        std::fs::write(p, &tsv).map_err(|e| format!("{p}: {e}"))?;
+    }
+    println!("{:>5} {:>5} {:>4} {:>12} {:>12} {:>10} {:>7}", "pages", "width", "rows", "per-pos med", "merged med", "extra ms", "share");
+    for (c, s) in cfgs.iter().zip(&samples) {
+        let (e, g) = (median(&s[0]), median(&s[1]));
+        println!("{:>5} {:>5} {:>4} {:>12.3} {:>12.3} {:>10.3} {:>6.1}%", c.0, c.1, c.0 * c.1, e, g, e - g, 100.0 * (e - g) / e);
     }
     Ok(())
 }

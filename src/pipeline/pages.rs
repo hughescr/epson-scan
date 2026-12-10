@@ -303,6 +303,7 @@ pub(super) fn queue_reshaped_pages<'a, B: AsRef<[u8]> + Sync>(
                         block: None,
                         image,
                         part: None,
+                        hint: run.hint(reader, page),
                     },
                 );
             }

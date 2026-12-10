@@ -10,6 +10,7 @@
 //! adapted from erisinky (GPL-3.0-or-later, https://github.com/Eriskii/erisinky).
 
 pub mod config;
+mod fault;
 pub mod pipeline;
 pub mod preprocess;
 pub mod profile;
@@ -18,6 +19,7 @@ pub mod refdump;
 pub mod repeat;
 pub mod score;
 pub mod serve;
+pub mod spec;
 pub mod sys;
 pub mod text;
 pub mod tokenizer;

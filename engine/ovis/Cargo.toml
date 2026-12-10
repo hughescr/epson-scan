@@ -36,6 +36,10 @@ libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+# The drafter of speculative verify rounds and the model's tokenizer (encode)
+# it re-tokenizes hint text with (Apache-2.0; shared with tools/panel's
+# simulator, which makes the same proposals).
+lookup-draft = { path = "../lookup-draft" }
 
 [lints.rust]
 unsafe_code = "deny"

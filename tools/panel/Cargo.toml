@@ -23,6 +23,9 @@ path = "src/main.rs"
 # image decode and scaling (`scand::imageio`), the reading cleaner
 # (`scand::reader::sanitise`) and the word aligner (`scand::correct::Aligner`).
 scand = { path = "../.." }
+# The drafters and the model's tokenizer of `panel draft`: the same code the
+# Ovis engine drafts with while it decodes (Apache-2.0, depends on neither).
+lookup-draft = { path = "../../engine/lookup-draft" }
 # The run log (JSONL) and the Claude Code CLI's stream-json lines.
 serde_json = "1"
 # Base64 of the page image in the CLI's stdin line (the version scand uses).

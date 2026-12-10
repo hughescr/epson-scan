@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use scand::config::{Config, Raw, parse_flags};
 use scand::reader::engine::{
-    DEFAULT_OVIS_GLYPH_PX, DEFAULT_OVIS_MAX_PIXELS, DEFAULT_PADDLE_MAX_DPI,
+    DEFAULT_OVIS_GLYPH_PX, DEFAULT_OVIS_MAX_PIXELS, DEFAULT_OVIS_SPEC, DEFAULT_PADDLE_MAX_DPI,
     DEFAULT_PADDLE_MIN_PIXELS, DEFAULT_PADDLE_STRIP_LINES,
 };
 use scand::reader::{PagePolicy, StripPolicy};
@@ -719,5 +719,91 @@ fn the_command_lines_take_the_page_input_options() {
             .readers[0]
             .page_policy(),
         want
+    );
+}
+
+// ---- speculative decoding of engine:ovis --------------------------------------
+
+#[test]
+fn ovis_spec_follows_its_key_and_flags_and_defaults_to_the_constant() {
+    let dirs = Dirs::new();
+    let c = resolve("{}", &dirs.home()).unwrap();
+    assert_eq!(c.ovis_spec, DEFAULT_OVIS_SPEC);
+    let printed: Value = serde_json::from_str(&c.to_json()).unwrap();
+    assert_eq!(printed["ovis_spec"], DEFAULT_OVIS_SPEC);
+    assert_eq!(resolve(&c.to_json(), &dirs.home()).unwrap(), c);
+    for on in [true, false] {
+        let json = format!(
+            r#"{{"engine_dir": "{}", "ovis_spec": {on}, "readers": ["engine:ovis#{}", "engine:paddle#{}"]}}"#,
+            dirs.engines().display(),
+            dirs.model(),
+            dirs.model()
+        );
+        let settings = resolve(&json, &dirs.home())
+            .unwrap()
+            .job_settings()
+            .unwrap();
+        // Only the ovis reader takes hints, and only with the key on.
+        assert_eq!(settings.readers[0].wants_hints(), on);
+        assert!(!settings.readers[1].wants_hints());
+    }
+    assert!(resolve(r#"{"ovis_spec": "yes"}"#, &dirs.home()).is_err());
+    assert!(resolve(r#"{"ovis_spec": 1}"#, &dirs.home()).is_err());
+    // The daemon's flags.
+    assert_eq!(
+        parse_flags(&os(&["--ovis-spec"])).unwrap().flags.ovis_spec,
+        Some(true)
+    );
+    assert_eq!(
+        parse_flags(&os(&["--no-ovis-spec"]))
+            .unwrap()
+            .flags
+            .ovis_spec,
+        Some(false)
+    );
+    assert_eq!(parse_flags(&os(&[])).unwrap().flags.ovis_spec, None);
+    assert!(parse_flags(&os(&["--ovis-spec", "--no-ovis-spec"])).is_err());
+    // `scand process` and `scand scan`.
+    let engines = dirs.engines().display().to_string();
+    let spec = format!("engine:ovis#{}", dirs.model());
+    let process = |extra: &[&str]| {
+        let mut args = vec![
+            "--out",
+            "o.pdf",
+            "--engine-dir",
+            &engines,
+            "--reader",
+            &spec,
+        ];
+        args.extend_from_slice(extra);
+        args.push("page.jpg");
+        scand::pipeline::cli::parse_args(&os(&args))
+    };
+    let scan = |extra: &[&str]| {
+        let mut args = vec!["10.0.0.2", "--engine-dir", &engines, "--reader", &spec];
+        args.extend_from_slice(extra);
+        scand::scan::cli::parse_args(&os(&args))
+    };
+    assert_eq!(
+        process(&[]).unwrap().readers[0].wants_hints(),
+        DEFAULT_OVIS_SPEC
+    );
+    assert_eq!(
+        scan(&[]).unwrap().readers[0].wants_hints(),
+        DEFAULT_OVIS_SPEC
+    );
+    for (flag, on) in [("--ovis-spec", true), ("--no-ovis-spec", false)] {
+        assert_eq!(process(&[flag]).unwrap().readers[0].wants_hints(), on);
+        assert_eq!(scan(&[flag]).unwrap().readers[0].wants_hints(), on);
+    }
+    assert!(process(&["--ovis-spec", "--no-ovis-spec"]).is_err());
+    assert!(scan(&["--no-ovis-spec", "--ovis-spec"]).is_err());
+    // After `--` an argument is a page, whatever it looks like: no conflict.
+    let args = process(&["--ovis-spec", "--", "--no-ovis-spec"]).unwrap();
+    assert!(args.readers[0].wants_hints());
+    assert_eq!(
+        args.pages.len(),
+        2,
+        "the page named --no-ovis-spec and page.jpg"
     );
 }

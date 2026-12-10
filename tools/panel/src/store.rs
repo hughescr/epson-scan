@@ -231,6 +231,21 @@ pub fn stage_private(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
     Ok(tmp)
 }
 
+/// `name` if it is one normal path component (not empty, `.` or `..`, no
+/// `/`, no NUL), so that `dir.join(name)` names an entry of `dir` itself.
+pub fn file_name(name: &str) -> Result<&str, String> {
+    let mut parts = Path::new(name).components();
+    let one = matches!((parts.next(), parts.next()), (Some(std::path::Component::Normal(c)), None) if c == name);
+    if one && !name.contains('\0') { Ok(name) } else { Err(format!("{name:?} is not a plain file name")) }
+}
+
+/// [`write_private`] to `dir/name`, `name` one plain file name
+/// ([`file_name`]): nothing is written, and no folder's permissions are
+/// changed, outside `dir`.
+pub fn write_private_in(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+    write_private(&dir.join(file_name(name)?), bytes)
+}
+
 /// Write `bytes` to `path`, owner-only (0600), through a new temporary file
 /// in the same folder ([`create_temp`]) renamed over any older one (a
 /// symbolic link at `path` is replaced, not followed). The folder is made

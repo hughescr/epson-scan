@@ -399,8 +399,8 @@ notifier, log), so tests drive it with a virtual clock and scripted timelines.
   (1 to 600), `workers` (1 to 64), the file-name keys `name_model`,
   `name_context` and `name_timeout_seconds` (see Filename), the engine keys
   `engine_dir`, `paddle_max_dpi`, `paddle_min_pixels`, `paddle_strip_lines`,
-  `paddle_request_items`, `ovis_max_pixels`, `ovis_glyph_px` and
-  `ovis_compact` (see Local model
+  `paddle_request_items`, `ovis_max_pixels`, `ovis_glyph_px`,
+  `ovis_compact` and `ovis_spec` (see Local model
   engines) and the acquisition limits below.
 - **Acquisition limits.** A scan that reaches any of these stops cleanly,
   releases the scanner and keeps the sides already complete. The daemon takes
@@ -1301,10 +1301,14 @@ still reports detection. A page that cannot be turned or read again is left
 as scanned (`Failed`).
 
 Page readers: a page whose file is shown as stored is sent to the page
-readers before Vision answers, so that they read while Vision works. A page
-that Vision's answer turns is sent again, as shown, and the reading of its
-file is dropped: one extra page-reader call per turned page (every page
-with a forced turn). A tagged or turned page is sent as shown, made by
+readers before Vision answers, so that they read while Vision works
+(`engine:ovis` with speculative decoding starts its server then and builds
+the page's request once Vision's text of it is there). A page that
+Vision's answer turns is sent again, as shown, and the reading of its file
+is dropped: one extra page-reader call per turned page (every page with a
+forced turn). The superseded call still runs; its hint cell is closed when
+Vision answers, and the call as shown gets a cell of its own with the
+hint. A tagged or turned page is sent as shown, made by
 decoding it again; its working bytes (8 bytes a pixel) are reserved from
 the run's crop budget while it is made. `scan --blank-check ocr` confirms a
 blank side with its first Vision pass, before the upside-down look: a side
@@ -2881,7 +2885,7 @@ can be mixed (`src/reader/engine.rs`).
   - *Flow.* A page reading is plain text matched to Vision's words by order,
     so no coordinate is mapped back. The policy needs Vision's words, so an
     opted-in page is queued after Vision answers (the other page readers' pages
-    are queued before, so the engine reads while Vision works). The reshaping
+    are queued before, so the engine starts while Vision works). The reshaping
     runs on its own thread, with its own feed of the batch lane, beside the
     cutting of the other readers' blocks, so neither waits for the other; its
     pages are reshaped in groups of 8 pages (a group's finished pages are
@@ -2912,6 +2916,58 @@ can be mixed (`src/reader/engine.rs`).
     edge shadows and show-through are untested. A reshaped page is not
     the page Vision read, so nothing downstream may use the page's pixel
     geometry for it.
+- **Speculative decoding** (`--ovis-spec` / `--no-ovis-spec`, config
+  `ovis_spec`, default on). An `engine:ovis` reader of page scope with it
+  says it wants hints (`Reader::wants_hints`); the pipeline then gives each
+  page a hint cell (`reader::PageHint`), carried with the page's lane item.
+  When the `recognize` call returns, every cell is settled: if the run is
+  not stopping and a reader still wants hints, each page Vision read gets
+  Vision's words (each line's words joined with spaces, lines with
+  newlines, in Vision's order), built no further than 32 KiB and cut there
+  at a character boundary; every other cell is closed (no hint will come).
+  A page queued before Vision that Vision's answer turns is queued again
+  as shown: its first cell is closed, and the request as shown (whose
+  reading is kept) gets a new cell with the hint. A drop guard closes the
+  cells if the run unwinds before that, so no wait
+  outlives the run. The reader starts its server (the model loads) when
+  its first batch arrives, as without hints, so a page queued before
+  Vision (stored upright and unpaired, such as the one side left of a
+  sheet whose other side was dropped as blank) has its server start
+  while Vision reads. A request to a server whose hello lists `spec` is
+  then built only once the cells of its own pages are settled: the call
+  gives up the process's GPU lock, waits on the cells' condition variable
+  (a stop flag is looked at every 0.1 s), and takes the lock again. The
+  GPU it gives up serves another run's engine calls in the same process;
+  the run's own lane is a single thread, so the batches queued behind
+  the waiting call wait for it. A page queued after Vision (a file not
+  stored upright, a side paired by `--duplex`, a reshaped page) does not
+  wait at all. A page is sent without a hint when Vision did not read it
+  or found no text on it, when the hints would push the header past
+  1 MiB (below), when the wait reaches its last resort, or when the
+  server does not list `spec`; every other page goes with its hint. Each
+  request is the one `engine::next_request` makes of the items left and
+  the server's limits, the same with or without the wait, and waits only
+  for its own pages (a batch larger than the server's request limit is
+  several requests). A stop ends the wait without a request (the items
+  fail as stopped, the server lives on). As a last resort the wait ends
+  600 s after the start of the batch call, counted before its waits for
+  the reader's state and the GPU (`engine::HINT_TIMEOUT`): the cells
+  still waiting are closed, their pages go without a hint, and the run's
+  log gets a counts-only warning of the hints that did not come. The reader takes the cell's text when it builds the page's
+  request, and that spends the cell: its text is released and a later
+  fill keeps nothing. The request asks for `spec` and carries each page's
+  `hint_text` only if the server's hello lists `spec`; once a server's
+  hello has left it out (an older server, or `ovis-serve --no-spec`), its
+  requests do not wait, the reader no longer wants hints, and the cells
+  are closed. Hints that would push the header past the protocol's 1 MiB
+  are left out from the last item back. `--no-ovis-spec` asks for no
+  speculative decoding and makes, waits for and sends no hints: its pages
+  go to the engine as soon as they are queued. The engine drafts the proposals
+  from the hint and the page's own output while it decodes and keeps only
+  the tokens of its own greedy decode, so the reading is the same as
+  without the option; anything that fails in it (tokenizer, memory for its
+  state, a drafter) leaves the pages decoding plain
+  (`engine/ovis/ARCHITECTURE.md`, section 3.7).
 - **Refusals.** An engine reader and another reader of the same model family
   (a name heuristic; see `scand process`) are refused as a pair. An `engine:`
   spec is refused as a tiebreak tier and as the name model.
@@ -3042,7 +3098,8 @@ Accuracy evidence so far is synthetic, plus one real page:
 Provisional defaults, pending more real pages: PaddleOCR-VL crops capped at
 about 200 dpi, and OvisOCR2 at 2048² max pixels (the `--paddle-max-dpi` and
 `--ovis-max-pixels` defaults). The page input options (`--ovis-compact`,
-`--ovis-glyph-px`) are off by default. Each server calls its library entry point
+`--ovis-glyph-px`) are off by default; speculative decoding (`--ovis-spec`)
+is on (same readings, faster decode). Each server calls its library entry point
 (`read_crops`, `read_pages`) once per batch. Speed work continues.
 
 ## PDF output

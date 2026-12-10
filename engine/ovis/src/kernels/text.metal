@@ -312,6 +312,81 @@ kernel void gdn_step_dec(device const float* mix [[buffer(0)]],
     UNROLL for (uint e = 0; e < 32; ++e) st[e] = s[e];
 }
 
+// Speculative verify rounds (developer option, text.rs `Text::verify_round`):
+// copies of gdn_conv_dec and gdn_step_dec that load a row's conv window or
+// recurrent state from slot rs[r].x and store it to slot rs[r].y (a state
+// bank: a pseudo-slot past the KV slots). The arithmetic is gdn_conv_dec's and
+// gdn_step_dec's, line for line. One dispatch per strip position, so position
+// j reads what position j - 1 stored.
+kernel void gdn_conv_bank(device const float* qkv [[buffer(0)]],
+                          device const ushort* cw [[buffer(1)]],
+                          device const float* ab [[buffer(2)]],
+                          device const ushort* alog [[buffer(3)]],
+                          device const ushort* dtb [[buffer(4)]],
+                          device float* mix [[buffer(5)]],
+                          device float* gb [[buffer(6)]],
+                          device float* conv [[buffer(7)]],
+                          device const int4* rs [[buffer(8)]],
+                          constant GdnDecParams& p [[buffer(9)]],
+                          uint2 tg [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float red[4];
+    const uint slot = tg.x, row = tg.y, c = slot * 128 + tid;
+    device const float* src = conv + (ulong(rs[row].x) * 18 + p.layer) * 3 * QKV_W + c;
+    device float* cs = conv + (ulong(rs[row].y) * 18 + p.layer) * 3 * QKV_W + c;
+    float x0 = src[0], x1 = src[QKV_W], x2 = src[2 * QKV_W], x3 = qkv[ulong(row) * QKV_W + c];
+    float acc = 0.0f;
+    acc += bf(cw[c * 4 + 0]) * x0;
+    acc += bf(cw[c * 4 + 1]) * x1;
+    acc += bf(cw[c * 4 + 2]) * x2;
+    acc += bf(cw[c * 4 + 3]) * x3;
+    cs[0] = x1;
+    cs[QKV_W] = x2;
+    cs[2 * QKV_W] = x3;
+    mix[ulong(row) * QKV_W + c] = gdn_finish(acc, slot, p.eps_n, red, lane, sg);
+    if (slot == 0 && tid < 16) gdn_gates(ab, alog, dtb, gb, row, tid);
+}
+
+kernel void gdn_step_bank(device const float* mix [[buffer(0)]],
+                          device const float* gb [[buffer(1)]],
+                          device float* Y [[buffer(2)]],
+                          device float* St [[buffer(3)]],
+                          device const int4* rs [[buffer(4)]],
+                          constant ScanParams& p [[buffer(5)]],
+                          uint3 tg [[threadgroup_position_in_grid]],
+                          uint lane [[thread_index_in_simdgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint row = tg.z, h = tg.y;
+    const uint dv = (tg.x * 2 + sg) * 8 + lane / 4, lr = lane % 4;
+    const ulong off = ulong(p.layer) * GDN_STATE + (h * 128 + dv) * 128 + lr * 32;
+    device const float* src = St + ulong(rs[row].x) * p.slot_stride + off;
+    device float* st = St + ulong(rs[row].y) * p.slot_stride + off;
+    float s[32];
+    UNROLL for (uint e = 0; e < 32; ++e) s[e] = src[e];
+    device const float* q = mix + ulong(row) * QKV_W + h * 128 + lr * 32;
+    float out = gdn_step(s, q, q + 2048, mix[ulong(row) * QKV_W + 4096 + h * 128 + dv], gb[ulong(row) * 32 + h], gb[ulong(row) * 32 + 16 + h]);
+    if (lr == 0) Y[ulong(row) * 2048 + h * 128 + dv] = out;
+    UNROLL for (uint e = 0; e < 32; ++e) st[e] = s[e];
+}
+
+// Copies whole recurrent slots as raw 32-bit words: slot pairs[i].x to slot
+// pairs[i].y, n4 uint4 per slot (canonicalising a selected state bank back to
+// the KV slot's own state). Grid (ceil(n4 / 256), pairs), 256 threads.
+struct SlotCopyParams { uint n4; };
+
+kernel void slot_copy(device uint4* buf [[buffer(0)]],
+                      device const int2* pairs [[buffer(1)]],
+                      constant SlotCopyParams& p [[buffer(2)]],
+                      uint2 tg [[threadgroup_position_in_grid]],
+                      uint tid [[thread_index_in_threadgroup]]) {
+    const uint i = tg.x * 256 + tid;
+    if (i >= p.n4) return;
+    const int2 pr = pairs[tg.y];
+    buf[ulong(pr.y) * p.n4 + i] = buf[ulong(pr.x) * p.n4 + i];
+}
+
 // RMSNormGated: y = rms_norm(y, w) * silu(z) per 128-wide head, in place.
 // Grid (16 heads, rows), 128 threads.
 struct GatedNormParams { float eps; uint ldz; };

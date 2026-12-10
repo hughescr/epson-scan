@@ -27,6 +27,12 @@ pub const MAX_REQUEST_BYTES: u64 = 1 << 30;
 pub const MAX_SAFETENSORS_HEADER: u64 = 100 << 20;
 /// Accepted range of the `max_pixels` option (448^2 to 4096^2).
 pub const MAX_PIXELS_RANGE: std::ops::RangeInclusive<u64> = 200_704..=16_777_216;
+/// Longest `hint_text` of an item, in bytes of UTF-8 (a longer one is a bad
+/// request; the parent cuts its hints to this).
+pub const MAX_HINT_BYTES: usize = lookup_draft::live::MAX_HINT_BYTES;
+/// The optional request options this server accepts, listed in its hello:
+/// `spec` (and with it the items' `hint_text`).
+pub const OPTIONS: [&str; 1] = ["spec"];
 
 // ------------------------------------------------------------------ types
 
@@ -35,12 +41,25 @@ pub const MAX_PIXELS_RANGE: std::ops::RangeInclusive<u64> = 200_704..=16_777_216
 pub struct Options {
     /// `ReadOptions::max_pixels`; `None`: the engine default.
     pub max_pixels: Option<usize>,
+    /// `spec`: decode in speculative verify rounds with live proposals
+    /// (`ReadOptions::live`); off unless asked for.
+    pub spec: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One item of a request: its id, its image, and its hint (`hint_text`, at
+/// most [`MAX_HINT_BYTES`]; page text, never logged).
+#[derive(Clone, PartialEq, Eq)]
 pub struct Item {
     pub id: u64,
     pub data: Vec<u8>,
+    pub hint: Option<String>,
+}
+
+impl std::fmt::Debug for Item {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let hint = self.hint.as_ref().map(String::len);
+        write!(f, "Item {{ id: {}, data: {} bytes, hint: {hint:?} bytes }}", self.id, self.data.len())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +88,10 @@ pub struct Hello {
     pub dir: String,
     /// `fnv1a64:` + 16 hex digits, see [`model_hash`].
     pub hash: String,
+    /// The hello lists `spec` in its `options` ([`OPTIONS`]); false for a
+    /// server started with `--no-spec`, which lists none (its requests may
+    /// still carry `spec` and hints: they are read plain).
+    pub spec: bool,
 }
 
 /// How the process ends.
@@ -189,14 +212,26 @@ fn parse_options(v: Option<&Value>) -> Result<Options, String> {
                 let x = x.ok_or_else(|| format!("max_pixels must be an integer in {}..={}", MAX_PIXELS_RANGE.start(), MAX_PIXELS_RANGE.end()))?;
                 o.max_pixels = Some(usize::try_from(x).map_err(|_| "max_pixels out of range".to_string())?);
             }
+            "spec" => o.spec = val.as_bool().ok_or("spec must be true or false")?,
             other => return Err(format!("unknown option {}", clip(other))),
         }
     }
     Ok(o)
 }
 
-/// Request-level checks that need no payload. Returns the request id and options.
-fn validate(obj: &Map<String, Value>, spec: &[(u64, u64)]) -> Result<(u64, Options), String> {
+/// An item's `hint_text`: absent, or a string of at most [`MAX_HINT_BYTES`].
+fn parse_hint(item: u64, v: Option<&Value>) -> Result<Option<String>, String> {
+    match v {
+        None => Ok(None),
+        Some(Value::String(s)) if s.len() <= MAX_HINT_BYTES => Ok(Some(s.clone())),
+        Some(Value::String(s)) => Err(format!("item {item}: hint_text of {} bytes, at most {MAX_HINT_BYTES}", s.len())),
+        Some(_) => Err(format!("item {item}: hint_text must be a string")),
+    }
+}
+
+/// Request-level checks that need no payload. Returns the request id,
+/// options and each item's hint.
+fn validate(obj: &Map<String, Value>, spec: &[(u64, u64)], hints: &[Option<&Value>]) -> Result<(u64, Options, Vec<Option<String>>), String> {
     if obj.get("type").and_then(Value::as_str) != Some("read") {
         return Err("type must be \"read\"".into());
     }
@@ -213,7 +248,9 @@ fn validate(obj: &Map<String, Value>, spec: &[(u64, u64)]) -> Result<(u64, Optio
             return Err(format!("item {item} has len 0"));
         }
     }
-    Ok((id, parse_options(obj.get("options"))?))
+    let options = parse_options(obj.get("options"))?;
+    let hints = spec.iter().zip(hints).map(|(&(item, _), &h)| parse_hint(item, h)).collect::<Result<_, _>>()?;
+    Ok((id, options, hints))
 }
 
 /// Read one request frame (header and payload).
@@ -243,9 +280,13 @@ pub fn read_request<R: Read>(r: &mut R) -> Result<Next, Fault> {
     // The payload length must be known: items is a list of {id, len} of u64.
     let list = obj.get("items").and_then(Value::as_array).ok_or_else(|| framing(known_id, "items missing or not a list"))?;
     let mut spec: Vec<(u64, u64)> = Vec::with_capacity(list.len());
+    let mut hints: Vec<Option<&Value>> = Vec::with_capacity(list.len());
     for e in list {
         match (e.get("id").and_then(Value::as_u64), e.get("len").and_then(Value::as_u64)) {
-            (Some(id), Some(len)) => spec.push((id, len)),
+            (Some(id), Some(len)) => {
+                spec.push((id, len));
+                hints.push(e.get("hint_text"));
+            }
             _ => return Err(framing(known_id, "an item is not {id, len} with unsigned integer values")),
         }
     }
@@ -260,7 +301,7 @@ pub fn read_request<R: Read>(r: &mut R) -> Result<Next, Fault> {
         return Err(too_large(known_id, format!("payload of {total} bytes, at most {MAX_REQUEST_BYTES}")));
     }
 
-    match validate(&obj, &spec) {
+    match validate(&obj, &spec, &hints) {
         Err(message) => {
             // Skip the payload without keeping it.
             let skipped = io::copy(&mut r.by_ref().take(total), &mut io::sink()).map_err(|e| io_fault(known_id, &e))?;
@@ -269,15 +310,15 @@ pub fn read_request<R: Read>(r: &mut R) -> Result<Next, Fault> {
             }
             Ok(Next::Rejected { id: known_id, message })
         }
-        Ok((id, options)) => {
+        Ok((id, options, hints)) => {
             let mut items = Vec::with_capacity(spec.len());
-            for (item, len) in spec {
+            for ((item, len), hint) in spec.into_iter().zip(hints) {
                 let mut data = Vec::with_capacity(len.min(1 << 20) as usize);
                 let got = r.by_ref().take(len).read_to_end(&mut data).map_err(|e| io_fault(Some(id), &e))?;
                 if got as u64 != len {
                     return Err(framing(Some(id), "end of input inside the payload"));
                 }
-                items.push(Item { id: item, data });
+                items.push(Item { id: item, data, hint });
             }
             Ok(Next::Request(Request { id, items, options }))
         }
@@ -307,6 +348,7 @@ pub fn hello_json(h: &Hello) -> Vec<u8> {
         "engine": ENGINE,
         "model": {"dir": h.dir, "hash": h.hash},
         "limits": {"max_items": MAX_ITEMS, "max_item_bytes": MAX_ITEM_BYTES, "max_request_bytes": MAX_REQUEST_BYTES},
+        "options": if h.spec { &OPTIONS[..] } else { &[] },
     }))
 }
 
@@ -508,7 +550,7 @@ pub fn model_hash(dir: &Path) -> Result<String, HashError> {
 
 // ------------------------------------------------------------ command line
 
-pub const USAGE: &str = "usage: ovis-serve [--model-dir DIR] [--kv-budget-mib N]";
+pub const USAGE: &str = "usage: ovis-serve [--model-dir DIR] [--kv-budget-mib N] [--no-spec]";
 
 /// The parsed command line.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -517,6 +559,9 @@ pub struct Args {
     pub model_dir: Option<PathBuf>,
     /// `--kv-budget-mib` in bytes; `None`: `ReadOptions::kv_budget`'s default.
     pub kv_budget: Option<usize>,
+    /// `--no-spec`: plain decode even for requests that ask for verify
+    /// rounds (their `spec` option and hints are accepted and ignored).
+    pub no_spec: bool,
 }
 
 /// The command line after the program name, or `Err(message)` for anything
@@ -537,6 +582,11 @@ pub fn parse_args<I: Iterator<Item = std::ffi::OsString>>(mut args: I) -> Result
                 let bytes = mib.ok_or_else(|| format!("--kv-budget-mib needs a whole number of MiB from 1, got {}", clip(&v.to_string_lossy())))?;
                 if out.kv_budget.replace(bytes).is_some() {
                     return Err("--kv-budget-mib given twice".into());
+                }
+            }
+            Some("--no-spec") => {
+                if std::mem::replace(&mut out.no_spec, true) {
+                    return Err("--no-spec given twice".into());
                 }
             }
             _ => return Err(format!("unexpected argument {}", clip(&a.to_string_lossy()))),

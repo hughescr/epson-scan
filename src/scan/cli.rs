@@ -15,6 +15,7 @@
 //!            [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]
 //!            [--paddle-min-pixels N] [--paddle-strip-lines N]
 //!            [--paddle-request-items N] [--ovis-glyph-px N] [--ovis-compact]
+//!            [--ovis-spec|--no-ovis-spec]
 //!            [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS]
 //! ```
 //!
@@ -128,7 +129,7 @@ const USAGE: &str = "usage: scand scan <host> [--port 1865] [--dpi 300] [--out-d
 [--recover-missed|--no-recover-missed] [--bleed-through remove|keep] [--vision-timeout SECS]\n  \
 [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]\n  \
 [--paddle-min-pixels N] [--paddle-strip-lines N] [--paddle-request-items N]\n  \
-[--ovis-glyph-px N] [--ovis-compact]\n  \
+[--ovis-glyph-px N] [--ovis-compact] [--ovis-spec|--no-ovis-spec]\n  \
 [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS]";
 
 /// A parsed command line. One field per option, so the flags are separate
@@ -213,6 +214,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
     let mut ovis_max_pixels = None;
     let mut ovis_glyph_px = None;
     let mut ovis_compact = false;
+    let mut ovis_spec: Option<bool> = None;
     let mut allow_remote_readers = false;
     let mut show_text = false;
     let mut strict = false;
@@ -336,6 +338,9 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
                 )?;
             }
             "--ovis-compact" => ovis_compact = true,
+            "--ovis-spec" | "--no-ovis-spec" => {
+                ovis_spec = crate::reader::engine::spec_flag(text, ovis_spec)?;
+            }
             "--allow-remote-readers" => allow_remote_readers = true,
             "--show-text" => show_text = true,
             "--strict" => strict = true,
@@ -370,6 +375,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
         ovis_max_pixels: ovis_max_pixels.unwrap_or(DEFAULT_OVIS_MAX_PIXELS),
         ovis_glyph_px: ovis_glyph_px.unwrap_or(DEFAULT_OVIS_GLYPH_PX),
         ovis_compact,
+        ovis_spec: ovis_spec.unwrap_or(crate::reader::engine::DEFAULT_OVIS_SPEC),
     };
     engines.check()?;
     let reader_specs = specs

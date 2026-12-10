@@ -12,7 +12,7 @@
 //!               [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]
 //!               [--paddle-min-pixels N] [--paddle-strip-lines N]
 //!               [--paddle-request-items N]
-//!               [--ovis-glyph-px N] [--ovis-compact]
+//!               [--ovis-glyph-px N] [--ovis-compact] [--ovis-spec|--no-ovis-spec]
 //!               PAGE.jpg...
 //! ```
 //!
@@ -38,6 +38,15 @@
 //! and `--ovis-compact` crops each page to its ink and shrinks its blank
 //! bands ([`compact`](super::compact)); each works alone, both are off by
 //! default, and a page that cannot safely be reshaped is read as scanned.
+//! `--ovis-spec` (the default) has `engine:ovis` decode with speculative
+//! decoding, its server drafting from each page's text from Vision; the text
+//! is the same as without it. The server starts while Vision reads, and
+//! each request waits until Vision has read its pages (or failed them), so
+//! a page goes with its hint unless Vision found no text on it, the hints
+//! would push the request header past 1 MiB, the wait reaches its last
+//! resort ([`HINT_TIMEOUT`](crate::reader::engine::HINT_TIMEOUT)), or the
+//! server does not offer `spec`. `--no-ovis-spec` decodes plain and waits
+//! for nothing.
 //!
 //! `--orientation` says what is done about each page's orientation
 //! ([`orient`]): `auto` (the default) turns a page upright when the direction
@@ -175,7 +184,7 @@ const USAGE: &str = "usage: scand process --out FILE.pdf [--reader SPEC]... [--w
 [--vision-timeout SECS]\n  \
 [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]\n  \
 [--paddle-min-pixels N] [--paddle-strip-lines N] [--paddle-request-items N]\n  \
-[--ovis-glyph-px N] [--ovis-compact]\n  \
+[--ovis-glyph-px N] [--ovis-compact] [--ovis-spec|--no-ovis-spec]\n  \
 PAGE.jpg...\n  \
 SPEC is claude:<model>, openai:<base-url>#<model>, lmstudio:<model>, or a local\n  \
 engine engine:paddle[#<model-dir>] or engine:ovis[#<model-dir>] (its server program\n  \
@@ -192,6 +201,10 @@ joining waiting batches: faster, but a failed request loses all of its crops;\n 
 --ovis-glyph-px N scales each page so its smallest print is N px tall (0 = off, or 14\n  \
 to 32; off by default); --ovis-compact crops each page to its ink and shrinks its\n  \
 blank bands (off by default); both wait for Vision before a page is sent.\n  \
+--ovis-spec (the default) has engine:ovis decode speculatively, drafting from each\n  \
+page's text from Vision (same text; each page waits until Vision has read it, and\n  \
+goes without a hint if Vision found no text or the wait times out);\n  \
+--no-ovis-spec decodes plain.\n  \
 --tiebreak SPEC (no scope prefix) settles the words the readers disputed, in order\n  \
 of tier; its requests hold pictures of lines of the page and, by default, the\n  \
 document's text. --tiebreak-omissions also asks it about a word only one reader\n  \
@@ -534,7 +547,8 @@ pub(crate) fn parse_ovis_glyph_px(text: &str) -> Result<u32, String> {
 /// The engine options of a command line: `--engine-dir`,
 /// `--paddle-max-dpi`, `--paddle-min-pixels`, `--paddle-strip-lines`,
 /// `--paddle-request-items`, `--ovis-max-pixels`, `--ovis-glyph-px`,
-/// `--ovis-compact`. `Ok(true)` if
+/// `--ovis-compact` (`--ovis-spec` and `--no-ovis-spec`, which exclude
+/// each other, are the caller's). `Ok(true)` if
 /// `option` was one of them (its value taken from `rest`). The options are
 /// not checked against each other here: the caller calls
 /// [`EngineOptions::check`] once every option is in.
@@ -606,6 +620,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
     let mut orientation = orient::Setting::default();
     let mut engines = EngineOptions::default();
     let mut vision_timeout = vision::watch::DEFAULT_TIMEOUT_SECONDS;
+    let mut ovis_spec: Option<bool> = None;
 
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
@@ -614,6 +629,9 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
             continue;
         }
         match &*text {
+            "--ovis-spec" | "--no-ovis-spec" => {
+                ovis_spec = crate::reader::engine::spec_flag(&text, ovis_spec)?;
+            }
             "--out" => out = Some(PathBuf::from(next_value(&mut rest, "--out")?)),
             "--reader" => {
                 specs.push(
@@ -685,6 +703,9 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
     let out = out.ok_or("--out FILE.pdf is required")?;
     if pages.is_empty() {
         return Err("no page images given".to_owned());
+    }
+    if let Some(spec) = ovis_spec {
+        engines.ovis_spec = spec;
     }
     engines.check()?;
     let options = SpecOptions {

@@ -253,3 +253,101 @@ fn a_page_that_cannot_be_made_as_shown_fails_its_page_readers_only() {
     // The blocks are still read.
     assert_turned_blocks(&pages);
 }
+
+/// A page batch reader that wants hints (as `engine:ovis` with speculative
+/// decoding): it waits for each item's cell (60 s at most, a fail-safe;
+/// only the pipeline settling the cell ends it sooner), takes it, and
+/// records per item what it was sent ([`describe`]), whether the wait ended
+/// settled, and whether it took a hint.
+#[derive(Default)]
+struct HintRecorder {
+    seen: Arc<Mutex<Vec<(String, bool, bool)>>>,
+}
+
+impl Reader for HintRecorder {
+    fn name(&self) -> &'static str {
+        "hint-page"
+    }
+    fn scope(&self) -> Scope {
+        Scope::Page
+    }
+    fn batch_limit(&self) -> Option<usize> {
+        Some(2)
+    }
+    fn wants_hints(&self) -> bool {
+        true
+    }
+    fn read(&self, _image: &[u8], _media_type: &str) -> Result<String, ReadError> {
+        Err(ReadError::Protocol("batches only".into()))
+    }
+    fn read_batch_until(
+        &self,
+        items: &[BatchItem<'_>],
+        _stop: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Vec<Result<String, ReadError>> {
+        let until = std::time::Instant::now() + Duration::from_secs(60);
+        for item in items {
+            let hint = item.hint.expect("a page of a reader that wants hints");
+            let settled = hint.wait(until, None) == crate::reader::HintWait::Settled;
+            let took = hint.take().is_some();
+            self.seen
+                .lock()
+                .unwrap()
+                .push((describe(item.image), settled, took));
+        }
+        items.iter().map(|i| Ok(describe(i.image))).collect()
+    }
+}
+
+#[test]
+fn a_turned_page_has_its_hint_on_the_request_whose_reading_is_kept() {
+    if !image_io() {
+        return;
+    }
+    // Two untagged pages, both sent before Vision answers: the first stays
+    // as stored, the second is turned by Vision's answer and sent again as
+    // shown.
+    let images = vec![b"plain".to_vec(), JPEG.to_vec()];
+    let turned = turned_copy(JPEG, Orientation::Right).unwrap();
+    let recognition = Recognition {
+        pages: vec![Ok(two_columns()), Ok(two_columns())],
+        orientations: vec![
+            PageOrientation::default(),
+            PageOrientation {
+                turn: Turn::Cw90,
+                action: Action::Turned,
+                ..PageOrientation::default()
+            },
+        ],
+        turned: vec![None, Some(Arc::new(turned))],
+    };
+    let recorder = HintRecorder::default();
+    let seen = Arc::clone(&recorder.seen);
+    let readers: Vec<Box<dyn Reader>> = vec![Box::new(recorder)];
+    let pages = prepare_upright(
+        &images,
+        || recognition,
+        &readers,
+        &Options {
+            keep_readings: true,
+            ..Options::default()
+        },
+        &TagCutter::default(),
+        None,
+    )
+    .unwrap();
+    // In call order: the first page with its hint; the turned page as
+    // stored, superseded, without one; the turned page as shown with it.
+    let seen = seen.lock().unwrap().clone();
+    let want = [
+        ("plain".to_owned(), true, true),
+        ("file:0".to_owned(), true, false),
+        ("shown:6".to_owned(), true, true),
+    ];
+    assert_eq!(seen, want, "(sent, settled, took a hint)");
+    // The reading kept of the turned page is the one that had the hint.
+    assert_eq!(
+        readings_of(&pages, "hint-page"),
+        vec![vec!["plain".to_owned()], vec!["shown:6".to_owned()]]
+    );
+}

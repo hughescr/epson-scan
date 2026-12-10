@@ -26,7 +26,7 @@ use scand::pipeline::crop::Cutter;
 use scand::pipeline::{Options, PreparedPage, prepare_with};
 use scand::reader::engine::{EngineKind, EngineOptions, EngineReader, model_hash};
 use scand::reader::{
-    BatchItem, ReadError, Reader, ReaderSpec, Scope, SpecError, SpecOptions, distinct,
+    BatchItem, PageHint, ReadError, Reader, ReaderSpec, Scope, SpecError, SpecOptions, distinct,
     parse_spec_with_engines,
 };
 use scand::vision::{self, Point, Rect};
@@ -179,8 +179,11 @@ fn fake_server(engine: &str, model: &Path) -> ExitCode {
         "model": {"dir": model.to_string_lossy(), "hash": hash},
         "limits": limits,
     });
-    // A server from before `min_pixels` has no `options` list.
-    if mode != "old-hello" {
+    // A server from before `min_pixels` has no `options` list; one that
+    // takes speculative decoding lists `spec` (mode `spec`, else it echoes).
+    if mode == "spec" {
+        hello["options"] = json!(["min_pixels", "spec"]);
+    } else if mode != "old-hello" {
         hello["options"] = json!(["min_pixels"]);
     }
     write_frame(&mut out, &hello);
@@ -503,6 +506,7 @@ fn items<'a>(images: &'a [&'a [u8]]) -> Vec<BatchItem<'a>> {
             image,
             media_type: "image/png",
             dpi: 300.0,
+            hint: None,
         })
         .collect()
 }
@@ -577,6 +581,7 @@ fn options_follow_the_resolution_settings() {
         image: b"x",
         media_type: "image/png",
         dpi,
+        hint: None,
     };
     // At or under the cap: no scale. Over it: the cap's share, never above 1.
     assert_eq!(paddle.read_batch(&[at(300.0)]).len(), 1);
@@ -1796,6 +1801,99 @@ fn each_page_input_option_alone_sends_a_reshaped_page() {
     }
 }
 
+/// Through the pipeline: an `ovis` reader with `ovis_spec` whose pages wait
+/// for Vision (here reshaped) gets each page's Vision text as its hint,
+/// lines joined with newlines; one without `ovis_spec` gets none (and the
+/// pipeline makes none).
+fn pages_sent_after_vision_carry_its_text_as_the_hint() {
+    for spec in [true, false] {
+        let f = Fixture::new("spec");
+        let reader = f
+            .reader(EngineKind::Ovis)
+            .with_ovis_compact(true)
+            .with_ovis_spec(spec);
+        let readers: Vec<Box<dyn Reader>> = vec![Box::new(reader)];
+        let cutter = ReshapeCutter::default();
+        let images = [b"page".to_vec()];
+        run(&images, &|| vec![paragraph(false)], &readers, &cutter);
+        let headers = headers_of(&f, "ovis");
+        assert_eq!(headers.len(), 1, "spec {spec}");
+        let hint = headers[0]["items"][0].get("hint_text").cloned();
+        if spec {
+            assert!(
+                hint == Some(json!(VISION.join("\n"))),
+                "the request's hint is not Vision's text"
+            );
+            assert_eq!(headers[0]["options"]["spec"], true);
+        } else {
+            assert!(hint.is_none(), "a hint without spec");
+            assert!(headers[0]["options"].get("spec").is_none());
+        }
+    }
+}
+
+/// Whether the fake server's log gets a line starting with `prefix` within
+/// ten seconds.
+fn logged_soon(f: &Fixture, prefix: &str) -> bool {
+    let until = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < until {
+        if f.count(prefix) > 0 {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+/// Through the pipeline, a page stored upright in a run without pairing
+/// (handed to the engine before Vision answers): with `ovis_spec` its
+/// server starts while Vision reads, and the request goes once Vision has
+/// answered, with the page's text as its hint; without it the request goes
+/// while Vision reads, as ever.
+fn an_upright_page_waits_for_vision_only_for_its_hint() {
+    for spec in [true, false] {
+        let f = Fixture::new("spec");
+        let reader = f.reader(EngineKind::Ovis).with_ovis_spec(spec);
+        let readers: Vec<Box<dyn Reader>> = vec![Box::new(reader)];
+        let images = [b"page".to_vec()];
+        let mut during_vision = (false, false);
+        let pages = prepare_with(
+            &images,
+            || {
+                // The server is started while Vision works; the request
+                // waits for Vision only with hints.
+                let started = logged_soon(&f, "ovis start");
+                let sent = if spec {
+                    f.count("ovis request") > 0
+                } else {
+                    logged_soon(&f, "ovis request")
+                };
+                during_vision = (started, sent);
+                vec![Ok(paragraph(false))]
+            },
+            &readers,
+            &Options {
+                keep_readings: true,
+                ..Options::default()
+            },
+            &TextCutter {
+                text: None,
+                n: AtomicUsize::new(0),
+            },
+        )
+        .unwrap();
+        assert_eq!(during_vision, (true, !spec), "spec {spec}");
+        assert!(pages[0].readings.iter().all(|r| r.result.is_ok()));
+        let headers = headers_of(&f, "ovis");
+        assert_eq!(headers.len(), 1, "spec {spec}");
+        let want = spec.then(|| VISION.join("\n"));
+        assert!(
+            hint_texts(&headers[0]) == [want],
+            "spec {spec}: the request's hint is not Vision's text"
+        );
+    }
+}
+
 /// A page the cutter cannot reshape is read as scanned, with the request of
 /// before, and the summary says so.
 fn a_page_that_cannot_be_reshaped_is_sent_as_scanned() {
@@ -2005,6 +2103,7 @@ fn the_input_floor_is_sent_only_below_the_models_own() {
         image: b"x",
         media_type: "image/png",
         dpi,
+        hint: None,
     };
     // The model's own floor is the server's default: not sent, so the
     // request is the old one.
@@ -2030,6 +2129,584 @@ fn the_input_floor_is_sent_only_below_the_models_own() {
         "{\"max_pixels\":4194304}",
     ];
     assert_eq!(options, expected);
+}
+
+/// The request headers the fake server logged, parsed.
+fn headers_of(f: &Fixture, engine: &str) -> Vec<Value> {
+    let prefix = format!("{engine} header ");
+    f.log()
+        .iter()
+        .filter_map(|l| {
+            l.strip_prefix(&prefix)
+                .map(|h| serde_json::from_str(h).unwrap())
+        })
+        .collect()
+}
+
+/// The fail-safe of the hint tests' waits for evidence: long enough never
+/// to end a healthy run, short enough to end a broken one.
+const FAIL_SAFE: Duration = Duration::from_secs(30);
+
+/// Whether a call is seen waiting on `cell` ([`PageHint::waiters`]) within
+/// [`FAIL_SAFE`].
+fn waited_on(cell: &PageHint) -> bool {
+    let until = Instant::now() + FAIL_SAFE;
+    while cell.waiters() == 0 {
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+/// The hint texts of a request header's items, in order.
+fn hint_texts(header: &Value) -> Vec<Option<String>> {
+    header["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["hint_text"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// An `ovis` reader with `ovis_spec` asks a server that lists `spec` for
+/// speculative decoding and sends each page's hint: the request waits until
+/// every page's cell is settled, with the server already started (and no
+/// request sent) while it waits. A page whose cell was closed (Vision did
+/// not read it) or whose hint is empty goes without one; the readings are
+/// the same. Building the request spends each cell: its text is released
+/// and a later `set` keeps nothing.
+fn spec_requests_wait_for_each_pages_hint() {
+    let f = Fixture::new("spec");
+    let reader = f.reader(EngineKind::Ovis).with_ovis_spec(true);
+    assert!(reader.wants_hints());
+    let (set, late, empty, closed) = (
+        PageHint::new(),
+        Arc::new(PageHint::new()),
+        PageHint::new(),
+        PageHint::new(),
+    );
+    set.set("Invoice \"42\"\nTotal\tdue \u{e9}".to_owned());
+    empty.set(String::new());
+    closed.close();
+    let images: [&[u8]; 4] = [b"a", b"b", b"c", b"d"];
+    let mut batch = items(&images);
+    batch[0].hint = Some(&set);
+    batch[1].hint = Some(&late);
+    batch[2].hint = Some(&empty);
+    batch[3].hint = Some(&closed);
+    // Vision fills the late cell once the request is seen waiting for it;
+    // by then the server is up and no request has been sent.
+    let filler = {
+        let late = Arc::clone(&late);
+        let log = f.model.join("fake-log");
+        std::thread::spawn(move || {
+            let seen = waited_on(&late);
+            let log = fs::read_to_string(log).unwrap_or_default();
+            let started = log.lines().filter(|l| l.starts_with("ovis start")).count();
+            let requests = log
+                .lines()
+                .filter(|l| l.starts_with("ovis request"))
+                .count();
+            late.set("Page two".to_owned());
+            (seen, started, requests)
+        })
+    };
+    assert_eq!(reader.read_batch(&batch), ok(&["a", "b", "c", "d"]));
+    assert_eq!(
+        filler.join().unwrap(),
+        (true, 1, 0),
+        "waiting, server up, nothing sent"
+    );
+    let headers = headers_of(&f, "ovis");
+    assert_eq!(headers.len(), 1);
+    let h = &headers[0];
+    assert_eq!(h["options"], json!({"max_pixels": 4_194_304, "spec": true}));
+    let want = [
+        Some("Invoice \"42\"\nTotal\tdue \u{e9}".to_owned()),
+        Some("Page two".to_owned()),
+        None,
+        None,
+    ];
+    assert!(
+        hint_texts(h) == want,
+        "the hints sent are not the 2 set and 2 none"
+    );
+    // The cells are spent: nothing kept, and a later set keeps nothing.
+    for cell in [&set, &*late, &empty, &closed] {
+        assert!(cell.is_empty());
+        assert_eq!(format!("{cell:?}"), "PageHint(spent)");
+    }
+    late.set("later".to_owned());
+    assert!(late.is_empty());
+    assert_eq!(reader.read_batch(&batch[1..2]), ok(&["b"]));
+    assert!(
+        headers_of(&f, "ovis")[1]["items"][0]
+            .get("hint_text")
+            .is_none()
+    );
+    // The server listed `spec`: the reader still wants hints.
+    assert!(reader.wants_hints());
+    assert!(reader.take_timings().iter().all(|l| !l.contains("warning")));
+}
+
+/// A cell closed while the request waits for it (Vision failed the page)
+/// ends the wait at once: the page goes without a hint.
+fn the_wait_for_a_hint_ends_when_vision_fails_the_page() {
+    let f = Fixture::new("spec");
+    let reader = f.reader(EngineKind::Ovis).with_ovis_spec(true);
+    let hint = PageHint::new();
+    let mut batch = items(&[b"a"]);
+    batch[0].hint = Some(&hint);
+    let started = Instant::now();
+    let (results, seen) = std::thread::scope(|scope| {
+        let closer = scope.spawn(|| {
+            let seen = waited_on(&hint);
+            assert!(hint.close());
+            seen
+        });
+        let results = reader.read_batch(&batch);
+        (results, closer.join().unwrap())
+    });
+    let took = started.elapsed();
+    assert!(seen, "the request waited for the hint");
+    assert_eq!(results, ok(&["a"]));
+    assert!(took < FAIL_SAFE, "{took:?}");
+    assert!(
+        hint_texts(&headers_of(&f, "ovis")[0]) == [None],
+        "a hint for a page Vision failed"
+    );
+}
+
+/// A stop while the request waits for its hints ends the wait: no request
+/// is sent and the items fail as stopped (the server, which has no request
+/// in flight, is not killed and uses no restart).
+fn a_stop_ends_the_wait_for_hints_without_a_request() {
+    let f = Fixture::new("spec");
+    let reader = f.reader(EngineKind::Ovis).with_ovis_spec(true);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let hint = PageHint::new();
+    let mut batch = items(&[b"a", b"b"]);
+    batch[0].hint = Some(&hint);
+    let started = Instant::now();
+    let (results, seen) = std::thread::scope(|scope| {
+        let raiser = scope.spawn(|| {
+            let seen = waited_on(&hint);
+            stop.store(true, Ordering::SeqCst);
+            seen
+        });
+        let results = reader.read_batch_until(&batch, Some(&stop));
+        (results, raiser.join().unwrap())
+    });
+    let took = started.elapsed();
+    assert!(seen, "the request waited for the hint");
+    assert!(took < FAIL_SAFE, "{took:?}");
+    assert_eq!(results, vec![Err(ReadError::Stopped); 2]);
+    assert_eq!(f.count("ovis start"), 1);
+    assert_eq!(f.count("ovis request"), 0);
+    assert!(!hint.is_settled(), "a stop settles no cell");
+    // The next document reads as ever, on the same server.
+    assert!(hint.close());
+    assert_eq!(reader.read_batch(&batch), ok(&["a", "b"]));
+    assert_eq!(f.count("ovis start"), 1);
+}
+
+/// Past the hint timeout, a page whose cell never settled is sent without
+/// a hint (its cell is closed, so a later fill keeps nothing), and the
+/// run's log gets a warning of counts only. Nothing settles the cell: the
+/// deadline alone ends the wait.
+fn past_the_hint_timeout_a_page_goes_without_its_hint_and_the_log_says_so() {
+    let f = Fixture::new("spec");
+    let timeout = Duration::from_millis(300);
+    let reader = f
+        .reader(EngineKind::Ovis)
+        .with_ovis_spec(true)
+        .with_hint_timeout(timeout);
+    let (never, set) = (PageHint::new(), PageHint::new());
+    set.set("Invoice 42".to_owned());
+    let mut batch = items(&[b"a", b"b"]);
+    batch[0].hint = Some(&never);
+    batch[1].hint = Some(&set);
+    let started = Instant::now();
+    assert_eq!(reader.read_batch(&batch), ok(&["a", "b"]));
+    let took = started.elapsed();
+    assert!(took >= timeout && took < FAIL_SAFE, "{took:?}");
+    assert!(
+        hint_texts(&headers_of(&f, "ovis")[0]) == [None, Some("Invoice 42".to_owned())],
+        "the hints sent are not none and the 1 set"
+    );
+    never.set("too late".to_owned());
+    assert!(never.is_empty());
+    let lines = reader.take_timings();
+    let warnings: Vec<&String> = lines.iter().filter(|l| l.contains("warning")).collect();
+    assert_eq!(
+        warnings,
+        ["engine:ovis: warning: 1 hint did not come within 0.3 s"]
+    );
+    assert!(
+        lines.iter().all(|l| !l.contains("Invoice")),
+        "a timings line holds a hint"
+    );
+    // The warning is taken once.
+    assert!(reader.take_timings().iter().all(|l| !l.contains("warning")));
+}
+
+/// The wait for hints counts from the start of the batch call: a call
+/// whose hint deadline passed while it waited for the GPU (another
+/// document's request held it) sends its page as soon as it has the GPU,
+/// without the hint it lacks, and does not wait again.
+fn the_hint_deadline_counts_from_the_start_of_the_call() {
+    let busy = Fixture::new("hang");
+    let holder = busy
+        .reader(EngineKind::Paddle)
+        .with_timeout(Duration::from_secs(60));
+    let f = Fixture::new("spec");
+    let timeout = Duration::from_secs(3);
+    let reader = f
+        .reader(EngineKind::Ovis)
+        .with_ovis_spec(true)
+        .with_hint_timeout(timeout);
+    // Its server is up before the GPU is taken.
+    assert_eq!(reader.read_batch(&items(&[b"warm"])), ok(&["warm"]));
+    let held = std::sync::atomic::AtomicBool::new(false);
+    let hint = PageHint::new();
+    let (results, after, waited_for_gpu) = std::thread::scope(|scope| {
+        let holding = scope.spawn(|| holder.read_batch_until(&items(&[b"a"]), Some(&held)));
+        let until = Instant::now() + FAIL_SAFE;
+        while pids(&busy, "paddle pids ").len() < 2 {
+            assert!(Instant::now() < until, "the holding request never started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (calling, called) = std::sync::mpsc::channel();
+        let (hint, reader) = (&hint, &reader);
+        let job = scope.spawn(move || {
+            let mut batch = items(&[b"x"]);
+            batch[0].hint = Some(hint);
+            calling.send(Instant::now()).unwrap();
+            let results = reader.read_batch(&batch);
+            (results, Instant::now())
+        });
+        // Hold the GPU until well past the call's hint deadline.
+        let called = called.recv().unwrap();
+        let release = called + timeout + Duration::from_millis(500);
+        std::thread::sleep(release.saturating_duration_since(Instant::now()));
+        let waited_for_gpu = !job.is_finished();
+        let released = Instant::now();
+        held.store(true, Ordering::SeqCst);
+        let (results, done) = job.join().unwrap();
+        let _ = holding.join().unwrap();
+        (
+            results,
+            done.saturating_duration_since(released),
+            waited_for_gpu,
+        )
+    });
+    assert!(waited_for_gpu, "the call did not wait for the GPU");
+    assert_eq!(results, ok(&["x"]));
+    assert!(after < timeout, "it waited for its hint again: {after:?}");
+    let headers = headers_of(&f, "ovis");
+    assert_eq!(headers.len(), 2);
+    assert!(
+        hint_texts(&headers[1]) == [None],
+        "a hint for a page whose deadline passed"
+    );
+    assert!(hint.is_settled());
+    let warnings: Vec<String> = reader
+        .take_timings()
+        .into_iter()
+        .filter(|l| l.contains("warning"))
+        .collect();
+    assert_eq!(
+        warnings,
+        ["engine:ovis: warning: 1 hint did not come within 3 s"]
+    );
+}
+
+/// While one reader's request waits for its hints, it holds no GPU: another
+/// reader's request is read meanwhile, with the first one's cell still
+/// unsettled.
+fn another_reader_reads_while_one_waits_for_its_hints() {
+    let f = Fixture::new("spec");
+    let waiting = f.reader(EngineKind::Ovis).with_ovis_spec(true);
+    let g = Fixture::new("echo");
+    let other = g.reader(EngineKind::Paddle);
+    let hint = PageHint::new();
+    let (first, second, read_meanwhile) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            let mut batch = items(&[b"a"]);
+            batch[0].hint = Some(&hint);
+            waiting.read_batch(&batch)
+        });
+        assert!(waited_on(&hint), "the request waits for its hint");
+        let second = scope.spawn(|| other.read_batch(&items(&[b"x"])));
+        let until = Instant::now() + FAIL_SAFE;
+        while !second.is_finished() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let read_meanwhile = second.is_finished() && !hint.is_settled() && !first.is_finished();
+        hint.set("Page one".to_owned());
+        (
+            first.join().unwrap(),
+            second.join().unwrap(),
+            read_meanwhile,
+        )
+    });
+    assert!(read_meanwhile, "the other reader waited for the first");
+    assert_eq!(second, ok(&["x"]));
+    assert_eq!(first, ok(&["a"]));
+    assert!(
+        hint_texts(&headers_of(&f, "ovis")[0]) == [Some("Page one".to_owned())],
+        "the waiting request did not carry its hint"
+    );
+}
+
+/// Whether the child process `pid` has exited (not yet reaped: the reader
+/// reaps it), within [`FAIL_SAFE`].
+fn exited(pid: u32) -> bool {
+    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+    let pid = Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+    let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    let until = Instant::now() + FAIL_SAFE;
+    while Instant::now() < until {
+        if matches!(waitid(WaitId::Pid(pid), options), Ok(Some(_))) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
+/// A server that exits while its request waits for hints is replaced, and
+/// the replacement's hello governs the request: its limits pack the pages
+/// (8 bytes a request: 2 pages, then 1) and, as it does not list `spec`,
+/// the pages go plain, without their hints and without another wait.
+fn a_server_that_exits_during_the_wait_is_replaced_and_its_hello_governs() {
+    let f = Fixture::new("spec");
+    let reader = f.reader(EngineKind::Ovis).with_ovis_spec(true);
+    let hints = [PageHint::new(), PageHint::new(), PageHint::new()];
+    let images: [&[u8]; 3] = [b"aaaa", b"bbbb", b"cccc"];
+    let mut batch = items(&images);
+    for (item, hint) in batch.iter_mut().zip(&hints) {
+        item.hint = Some(hint);
+    }
+    let (results, gone_while_waiting) = std::thread::scope(|scope| {
+        let job = scope.spawn(|| reader.read_batch(&batch));
+        assert!(waited_on(&hints[0]), "the request waits for its hints");
+        f.set_mode("small-limits");
+        let pid = pids(&f, "ovis start ")[0];
+        let pid_t = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+        rustix::process::kill_process(pid_t, rustix::process::Signal::KILL).unwrap();
+        let gone_while_waiting = exited(pid) && !job.is_finished();
+        // Vision's text comes now.
+        for hint in &hints {
+            hint.set("Page".to_owned());
+        }
+        (job.join().unwrap(), gone_while_waiting)
+    });
+    assert!(
+        gone_while_waiting,
+        "the server did not exit during the wait"
+    );
+    assert_eq!(results, ok(&["aaaa", "bbbb", "cccc"]));
+    assert_eq!(f.count("ovis start"), 2);
+    let headers = headers_of(&f, "ovis");
+    let sizes: Vec<usize> = headers
+        .iter()
+        .map(|h| h["items"].as_array().unwrap().len())
+        .collect();
+    assert_eq!(sizes, [2, 1]);
+    for h in &headers {
+        assert!(
+            h["options"].get("spec").is_none(),
+            "spec asked of a server without it"
+        );
+        assert!(
+            hint_texts(h).iter().all(Option::is_none),
+            "a hint sent to a server without spec"
+        );
+    }
+    assert!(!reader.wants_hints());
+}
+
+/// A batch split into requests (here 2 pages each) waits, before each, only
+/// for that request's own pages: the first request, whose pages have their
+/// hints, is sent while the third page's cell is still unsettled.
+fn a_split_batch_waits_only_for_the_request_whose_pages_lack_their_hints() {
+    let f = Fixture::new("spec");
+    let reader = f
+        .reader(EngineKind::Ovis)
+        .with_ovis_spec(true)
+        .with_batch_limit(2);
+    let hints = [PageHint::new(), PageHint::new(), PageHint::new()];
+    hints[0].set("Page one".to_owned());
+    hints[1].set("Page two".to_owned());
+    let images: [&[u8]; 3] = [b"a", b"b", b"c"];
+    let mut batch = items(&images);
+    for (item, hint) in batch.iter_mut().zip(&hints) {
+        item.hint = Some(hint);
+    }
+    let (results, sent_before) = std::thread::scope(|scope| {
+        let job = scope.spawn(|| reader.read_batch(&batch));
+        assert!(
+            waited_on(&hints[2]),
+            "the second request waits for its hint"
+        );
+        let sent_before = f.count("ovis request");
+        hints[2].set("Page three".to_owned());
+        (job.join().unwrap(), sent_before)
+    });
+    assert_eq!(sent_before, 1, "requests sent while the third page waited");
+    assert_eq!(results, ok(&["a", "b", "c"]));
+    let headers = headers_of(&f, "ovis");
+    assert_eq!(headers.len(), 2);
+    let sent: Vec<Vec<Option<String>>> = headers.iter().map(hint_texts).collect();
+    let want = vec![
+        vec![Some("Page one".to_owned()), Some("Page two".to_owned())],
+        vec![Some("Page three".to_owned())],
+    ];
+    assert!(
+        sent == want,
+        "the requests did not carry their pages' hints"
+    );
+}
+
+/// A reader that does not want hints never waits for a cell that is not
+/// settled: `ovis` without `ovis_spec`, `ovis` to a server that does not
+/// offer `spec` (an older one, or one started with `--no-spec`), `paddle`.
+fn a_reader_that_wants_no_hints_never_waits_for_one() {
+    for (kind, mode, spec) in [
+        (EngineKind::Ovis, "spec", false),
+        (EngineKind::Ovis, "echo", true),
+        (EngineKind::Ovis, "old-hello", true),
+        (EngineKind::Paddle, "spec", true),
+    ] {
+        let f = Fixture::new(mode);
+        let reader = f
+            .reader(kind)
+            .with_ovis_spec(spec)
+            .with_hint_timeout(Duration::from_secs(30));
+        let hint = PageHint::new();
+        let mut batch = items(&[b"a"]);
+        batch[0].hint = Some(&hint);
+        let started = Instant::now();
+        assert_eq!(reader.read_batch(&batch), ok(&["a"]), "{mode}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{mode} {spec}: waited"
+        );
+        assert!(
+            reader.take_timings().iter().all(|l| !l.contains("warning")),
+            "{mode}"
+        );
+    }
+}
+
+/// Without `ovis_spec`, or to a server that does not list `spec` (an older
+/// one, or one started with `--no-spec`), the request is the plain one: no
+/// `spec`, no `hint_text`. Once a server has left `spec` out of its hello
+/// the reader no longer wants hints (none are made for the rest of the
+/// run), and a hint it was given is released all the same.
+fn plain_requests_carry_no_spec_and_no_hints() {
+    for (mode, spec) in [("spec", false), ("echo", true), ("old-hello", true)] {
+        let hint = scand::reader::PageHint::new();
+        hint.set("text".to_owned());
+        let f = Fixture::new(mode);
+        let reader = f.reader(EngineKind::Ovis).with_ovis_spec(spec);
+        assert_eq!(reader.wants_hints(), spec, "{mode}");
+        let images: [&[u8]; 1] = [b"a"];
+        let mut batch = items(&images);
+        batch[0].hint = Some(&hint);
+        assert_eq!(reader.read_batch(&batch), ok(&["a"]), "{mode}");
+        assert!(!reader.wants_hints(), "{mode}: no hints wanted any more");
+        // A reader with `ovis_spec` spends the cell; one without leaves it.
+        assert_eq!(hint.is_empty(), spec, "{mode}");
+        let h = &headers_of(&f, "ovis")[0];
+        assert_eq!(
+            h["options"],
+            json!({"max_pixels": 4_194_304}),
+            "{mode} spec {spec}"
+        );
+        assert!(
+            h["items"][0].get("hint_text").is_none(),
+            "{mode} spec {spec}"
+        );
+    }
+    // A paddle reader never sends either, whatever it is given.
+    let f = Fixture::new("spec");
+    let paddle = f.reader(EngineKind::Paddle).with_ovis_spec(true);
+    assert!(!paddle.wants_hints());
+    let hint = scand::reader::PageHint::new();
+    hint.set("text".to_owned());
+    let images: [&[u8]; 1] = [b"a"];
+    let mut batch = items(&images);
+    batch[0].hint = Some(&hint);
+    assert_eq!(paddle.read_batch(&batch), ok(&["a"]));
+    assert_eq!(hint.len(), 4, "a paddle reader leaves the cell alone");
+    assert!(
+        headers_of(&f, "paddle")[0]["items"][0]
+            .get("hint_text")
+            .is_none()
+    );
+}
+
+/// Hints are cut to the server's 32 KiB at a character boundary, and left
+/// out (from the last item back) where they would make the header larger
+/// than the server takes (1 MiB): the items and images are sent all the same.
+fn hints_are_bounded_per_item_and_per_header() {
+    let f = Fixture::new("spec");
+    let reader = f.reader(EngineKind::Ovis).with_ovis_spec(true);
+    // 40 items with 30 000 escaped characters each (60 KB as JSON, under the
+    // item bound) and one of 40 000 two-byte characters (over it: the cell
+    // keeps the bound only).
+    let quoted: Vec<PageHint> = (0..40)
+        .map(|_| {
+            let hint = PageHint::new();
+            hint.set("\"".repeat(30_000));
+            hint
+        })
+        .collect();
+    let long = PageHint::new();
+    long.set("\u{e9}".repeat(40_000));
+    assert_eq!(long.len(), scand::reader::engine::MAX_HINT_BYTES);
+    let images: Vec<Vec<u8>> = (0..41).map(|i| format!("p{i}").into_bytes()).collect();
+    let refs: Vec<&[u8]> = images.iter().map(Vec::as_slice).collect();
+    let mut batch = items(&refs);
+    batch[0].hint = Some(&long);
+    for (item, hint) in batch[1..].iter_mut().zip(&quoted) {
+        item.hint = Some(hint);
+    }
+    let want: Vec<String> = (0..41).map(|i| format!("p{i}")).collect();
+    let want: Vec<&str> = want.iter().map(String::as_str).collect();
+    assert_eq!(reader.read_batch(&batch), ok(&want));
+    let raw = f
+        .log()
+        .into_iter()
+        .find_map(|l| l.strip_prefix("ovis header ").map(str::to_owned))
+        .unwrap();
+    assert!(
+        raw.len() <= scand::reader::engine::MAX_HEADER_BYTES,
+        "header of {} bytes",
+        raw.len()
+    );
+    let h: Value = serde_json::from_str(&raw).unwrap();
+    let hints: Vec<Option<&str>> = h["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["hint_text"].as_str())
+        .collect();
+    assert_eq!(hints.len(), 41);
+    assert_eq!(
+        hints[0].map(str::len),
+        Some(scand::reader::engine::MAX_HINT_BYTES)
+    );
+    let sent = hints.iter().filter(|h| h.is_some()).count();
+    assert!(sent > 1 && sent < 41, "{sent} hints sent");
+    assert!(
+        hints[..sent].iter().all(Option::is_some) && hints[sent..].iter().all(Option::is_none),
+        "the first hints that fit"
+    );
 }
 
 fn an_old_server_is_refused_a_lowered_floor_before_any_page_is_sent() {
@@ -2348,6 +3025,19 @@ const TESTS: &[(&str, fn())] = tests![
     strips_count_against_the_engines_batch_limit,
     a_failed_strip_fails_its_block_and_the_server_lives_on,
     the_input_floor_is_sent_only_below_the_models_own,
+    spec_requests_wait_for_each_pages_hint,
+    the_wait_for_a_hint_ends_when_vision_fails_the_page,
+    a_stop_ends_the_wait_for_hints_without_a_request,
+    past_the_hint_timeout_a_page_goes_without_its_hint_and_the_log_says_so,
+    the_hint_deadline_counts_from_the_start_of_the_call,
+    another_reader_reads_while_one_waits_for_its_hints,
+    a_server_that_exits_during_the_wait_is_replaced_and_its_hello_governs,
+    a_split_batch_waits_only_for_the_request_whose_pages_lack_their_hints,
+    a_reader_that_wants_no_hints_never_waits_for_one,
+    plain_requests_carry_no_spec_and_no_hints,
+    hints_are_bounded_per_item_and_per_header,
+    pages_sent_after_vision_carry_its_text_as_the_hint,
+    an_upright_page_waits_for_vision_only_for_its_hint,
     an_old_server_is_refused_a_lowered_floor_before_any_page_is_sent,
     strips_are_asked_for_only_by_a_paddle_block_reader_with_the_small_floor,
     engine_readings_are_sanitised_and_vote,

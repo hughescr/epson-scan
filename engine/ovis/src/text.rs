@@ -10,10 +10,17 @@
 //! the 18 DeltaNet layers. Rows of a decode step address slots through a
 //! small per-step table, so finished rows drop out without moving any state.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+
 use crate::config::Config;
+use crate::fault::{self, Faults};
 use crate::repeat::{Guard, MAX_PERIOD};
+use crate::spec::Drafts;
 use crate::sys::{self, Arg, Buf, Cmd, Enc, Gpu, Pso};
 use crate::weights::{DType, Weights};
+use lookup_draft::bpe::{Bpe, Cache};
+use lookup_draft::live::{Hint, Page as LivePage};
 
 pub const HIDDEN: usize = 1024;
 const MLP: usize = 3584;
@@ -126,6 +133,9 @@ struct Pipelines {
     conv_save: Pso,
     gdn_scan: Pso,
     gdn_step_dec: Pso,
+    gdn_conv_bank: Pso,
+    gdn_step_bank: Pso,
+    slot_copy: Pso,
     gated_norm: Pso,
     attn_prep: Pso,
     attn_prep_dec: Pso,
@@ -309,10 +319,19 @@ impl RowSel {
 /// recurrent buffers `rows` slots; [`Slots::shape`] lays out any `n <= rows`
 /// slots with `n * cap <= positions` over them (`cap` is the KV stride of a
 /// slot, so a new shape invalidates every slot's state).
+///
+/// With `banks > 0` (speculative verify rounds, [`Text::verify_round`]) the
+/// recurrent buffers also hold `groups` groups of `banks` extra DeltaNet
+/// states and conv windows ("state banks", pseudo-slots past the `rows`
+/// real ones, [`Slots::bank`]). A page in verify rounds holds one group;
+/// its bank 0 is its slot's own state. With fewer groups than slots, only
+/// that many pages decode in rounds at once ([`Decoder::set_live`]).
 pub struct Slots {
     n: usize,
     cap: usize,
     rows: usize,
+    banks: usize,
+    groups: usize,
     positions: usize,
     kc: Buf,
     vc: Buf,
@@ -320,11 +339,27 @@ pub struct Slots {
     conv: Buf,
 }
 
+/// Bytes of one slot's (or one state bank's) recurrent state: DeltaNet state
+/// plus conv window, f32 (20.2 MB).
+pub const RECURRENT_BYTES: usize = (SLOT_STATE + CONV_STATE) * 4;
+
 impl Slots {
     /// `n` slots of `cap` positions.
     pub fn new(gpu: &Gpu, n: usize, cap: usize) -> Result<Slots, String> {
+        Slots::with_banks(gpu, n, cap, 0)
+    }
+
+    /// `n` slots of `cap` positions and a group of `banks` state banks (0 to
+    /// [`crate::spec::MAX_K`]) per slot.
+    pub fn with_banks(gpu: &Gpu, n: usize, cap: usize, banks: usize) -> Result<Slots, String> {
+        Slots::with_bank_groups(gpu, n, cap, banks, n)
+    }
+
+    /// `n` slots of `cap` positions and `groups` (at most `n`) groups of
+    /// `banks` state banks (0 to [`crate::spec::MAX_K`]).
+    pub fn with_bank_groups(gpu: &Gpu, n: usize, cap: usize, banks: usize, groups: usize) -> Result<Slots, String> {
         let positions = n.checked_mul(cap).ok_or("GPU memory: slot positions overflow")?;
-        let mut s = Slots::alloc(gpu, n, positions)?;
+        let mut s = Slots::alloc_banks(gpu, n, positions, banks, groups)?;
         s.shape(n, cap)?;
         Ok(s)
     }
@@ -332,17 +367,108 @@ impl Slots {
     /// Up to `rows` slots and `positions` KV positions in all (shaped as
     /// `rows` slots of `positions / rows` until [`Slots::shape`]).
     pub fn alloc(gpu: &Gpu, rows: usize, positions: usize) -> Result<Slots, String> {
+        Slots::alloc_banks(gpu, rows, positions, 0, 0)
+    }
+
+    /// Recurrent states (slots and banks) of `rows` slots and `groups`
+    /// groups of `banks` state banks; `Err` past [`crate::spec::MAX_K`]
+    /// banks, more groups than slots, or on overflow.
+    fn recurrent_states(rows: usize, banks: usize, groups: usize) -> Result<usize, String> {
+        if banks > crate::spec::MAX_K {
+            return Err(format!("{banks} state banks per group: at most {}", crate::spec::MAX_K));
+        }
+        if groups > rows {
+            return Err(format!("{groups} groups of state banks for {rows} slots"));
+        }
+        banks.checked_mul(groups).and_then(|b| rows.checked_add(b)).ok_or_else(|| "GPU memory: state banks overflow".into())
+    }
+
+    /// As [`Slots::alloc`], with `groups` groups of `banks` state banks.
+    fn alloc_banks(gpu: &Gpu, rows: usize, positions: usize, banks: usize, groups: usize) -> Result<Slots, String> {
+        let recurrent = Slots::recurrent_states(rows, banks, groups)?;
         let kv = bytes(&[positions, KV_BYTES_PER_POSITION / 2], "KV cache")?;
         Ok(Slots {
             n: rows,
             cap: positions / rows.max(1),
             rows,
+            banks,
+            groups: if banks == 0 { 0 } else { groups },
             positions,
             kc: alloc(gpu, kv, "the K cache")?,
             vc: alloc(gpu, kv, "the V cache")?,
-            state: alloc(gpu, bytes(&[rows, SLOT_STATE, 4], "DeltaNet state")?, "DeltaNet state")?,
-            conv: alloc(gpu, bytes(&[rows, CONV_STATE, 4], "conv state")?, "conv state")?,
+            state: alloc(gpu, bytes(&[recurrent, SLOT_STATE, 4], "DeltaNet state")?, "DeltaNet state")?,
+            conv: alloc(gpu, bytes(&[recurrent, CONV_STATE, 4], "conv state")?, "conv state")?,
         })
+    }
+
+    /// Recurrent-state index of bank `j` of group `group` for a page in
+    /// slot `slot` (bank 0: the slot's own state, whatever the group; banks
+    /// `1..=banks` are pseudo-slots past the real ones).
+    pub fn bank(&self, slot: usize, group: usize, j: usize) -> usize {
+        assert!(slot < self.rows && j <= self.banks, "bank {j} of slot {slot} (rows {}, banks {})", self.rows, self.banks);
+        if j == 0 {
+            return slot;
+        }
+        assert!(group < self.groups, "bank group {group} of {}", self.groups);
+        self.rows + group * self.banks + j - 1
+    }
+
+    /// Groups of state banks ([`Slots::with_bank_groups`]; 0 without banks).
+    pub fn groups(&self) -> usize {
+        self.groups
+    }
+
+    /// Recurrent-state indices in all (slots and their banks).
+    fn recurrent(&self) -> usize {
+        self.rows + self.groups * self.banks
+    }
+
+    /// Raw words of the DeltaNet state at recurrent index `idx` ([`Slots::bank`]).
+    /// Tests and diagnostics; read while no command buffer uses the slots.
+    pub fn read_state(&self, idx: usize) -> Vec<u32> {
+        assert!(idx < self.recurrent(), "state index {idx}");
+        sys::read(&self.state, idx * SLOT_STATE, SLOT_STATE)
+    }
+
+    /// Raw words of the conv windows at recurrent index `idx` (as [`Slots::read_state`]).
+    pub fn read_conv(&self, idx: usize) -> Vec<u32> {
+        assert!(idx < self.recurrent(), "conv index {idx}");
+        sys::read(&self.conv, idx * CONV_STATE, CONV_STATE)
+    }
+
+    /// Element offset of position 0 of (`slot`, attention layer, KV head) in the KV buffers.
+    fn kv_base(&self, slot: usize, layer: usize, head: usize) -> usize {
+        ((slot * N_ATT + layer) * KV_HEADS + head) * self.cap * HEAD_DIM
+    }
+
+    /// Raw f16 bits of the K then V cache of `slot` at `positions`, every
+    /// attention layer and KV head (tests and diagnostics).
+    pub fn read_kv(&self, slot: usize, positions: std::ops::Range<usize>) -> Vec<u16> {
+        assert!(slot < self.n && positions.end <= self.cap, "KV of slot {slot} at {positions:?}");
+        let mut out = Vec::with_capacity(2 * N_ATT * KV_HEADS * positions.len() * HEAD_DIM);
+        for buf in [&self.kc, &self.vc] {
+            for layer in 0..N_ATT {
+                for head in 0..KV_HEADS {
+                    let off = self.kv_base(slot, layer, head) + positions.start * HEAD_DIM;
+                    out.extend(sys::read::<u16>(buf, off, positions.len() * HEAD_DIM));
+                }
+            }
+        }
+        out
+    }
+
+    /// Fills the K and V cache of `slot` at `positions` with the f16 bits
+    /// `value` (tests: poison positions no step may read).
+    pub fn fill_kv(&self, slot: usize, positions: std::ops::Range<usize>, value: u16) {
+        assert!(slot < self.n && positions.end <= self.cap, "KV of slot {slot} at {positions:?}");
+        let fill = vec![value; positions.len() * HEAD_DIM];
+        for buf in [&self.kc, &self.vc] {
+            for layer in 0..N_ATT {
+                for head in 0..KV_HEADS {
+                    sys::write(buf, self.kv_base(slot, layer, head) + positions.start * HEAD_DIM, &fill);
+                }
+            }
+        }
     }
 
     /// Lays out `n` slots of `cap` positions over the buffers.
@@ -433,6 +559,23 @@ pub struct DecodeBuf {
     rp: [Buf; 2],
 }
 
+impl DecodeBuf {
+    /// The residual stream of the last step's first `rows` rows (each row's
+    /// last layer output, before the final norm). Tests and diagnostics.
+    pub fn read_h(&self, rows: usize) -> Vec<f32> {
+        assert!(rows <= self.rows, "{rows} rows of {}", self.rows);
+        sys::read(&self.h, 0, rows * HIDDEN)
+    }
+
+    /// Fills the decode attention's split buffer with the f32 bits `bits`
+    /// (tests: a NaN there shows any split the combine reads but no
+    /// attention dispatch wrote in the step).
+    #[doc(hidden)]
+    pub fn fill_splits(&self, bits: u32) {
+        sys::write(&self.part, 0, &vec![bits; sys::len(&self.part) / 4]);
+    }
+}
+
 /// Hidden states captured during prefill for parity tests.
 #[derive(Default)]
 pub struct PrefillCapture {
@@ -465,11 +608,44 @@ pub struct RowInit {
 /// Decode statistics.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DecodeStats {
+    /// Steps (verify rounds included).
     pub steps: usize,
     /// Row-steps executed (including the at most one wasted step per row after it stopped).
     pub row_steps: usize,
     pub gpu_s: f64,
     pub wall_s: f64,
+    /// Verify rounds: page-rounds by tokens emitted (index 1..=7; 8+ in 0)
+    /// and rounds by rows (index = rows, up to [`MAX_ROUND_ROWS`]).
+    pub round_tokens: [usize; 8],
+    pub round_rows: [usize; MAX_ROUND_ROWS + 1],
+    /// Verify rounds: proposed tokens fed, and of those accepted.
+    pub drafted: usize,
+    pub accepted: usize,
+    /// GPU seconds of state-bank copies (canonicalising).
+    pub copy_s: f64,
+    /// Live proposals: pages whose drafter panicked and that decoded on
+    /// without proposals.
+    pub dropped: usize,
+}
+
+impl DecodeStats {
+    /// Adds `o`'s counts and times.
+    pub fn add(&mut self, o: &DecodeStats) {
+        self.steps += o.steps;
+        self.row_steps += o.row_steps;
+        self.gpu_s += o.gpu_s;
+        self.wall_s += o.wall_s;
+        for (a, b) in self.round_tokens.iter_mut().zip(o.round_tokens) {
+            *a += b;
+        }
+        for (a, b) in self.round_rows.iter_mut().zip(o.round_rows) {
+            *a += b;
+        }
+        self.drafted += o.drafted;
+        self.accepted += o.accepted;
+        self.copy_s += o.copy_s;
+        self.dropped += o.dropped;
+    }
 }
 
 pub struct Text {
@@ -488,7 +664,19 @@ pub struct Text {
     /// Dispatch decode attention over the whole slot capacity instead of the
     /// step's longest row (same results; timing comparisons only).
     pub attn_cap_width: bool,
+    /// Developer-only timing switch (env `OVIS_DECODE_ONE_DEEP=1` when the
+    /// model loads): [`Decoder::run`] waits for each step's tokens before it
+    /// commits the next, instead of keeping two steps in flight, to measure
+    /// the host gap a loop that must read every step back would pay. Same
+    /// tokens either way (a finished row is dropped one step earlier). It
+    /// changes host scheduling whether verify rounds are on or off.
+    pub one_deep_decode: bool,
 }
+
+/// Most rows a verify round holds ([`Text::verify_round`]). A decoder in
+/// verify-round mode with more live rows than this runs plain steps until
+/// enough of them finish ([`Decoder::set_spec`]).
+pub const MAX_ROUND_ROWS: usize = 16;
 
 /// Decode attention kernel (`kernels/text.metal`): all give the same bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -500,6 +688,158 @@ pub enum AttnKernel {
     Pipe2,
     /// K/V loads pipelined in groups of 4 keys.
     Pipe4,
+}
+
+/// One page's strip in a verify round ([`Text::verify_round`]): its last
+/// output token (not yet fed) followed by proposed next tokens, fed at
+/// consecutive positions of the page's slot.
+#[derive(Clone, Copy, Debug)]
+pub struct Strip<'a> {
+    pub slot: usize,
+    /// KV write index of the first input (the page's cached positions).
+    pub len: usize,
+    /// MRoPE position of the first input.
+    pub pos: i32,
+    /// The page's group of state banks ([`Slots::bank`]; read only for a
+    /// strip wider than 1 or a `bank` above 0).
+    pub group: usize,
+    /// State bank holding the page's current recurrent state (0: the slot's own).
+    pub bank: usize,
+    /// The inputs: the last output token, then the proposals.
+    pub inputs: &'a [i32],
+}
+
+/// Rows of a verify round. Strips are taken widest first (ties in input
+/// order) and their rows are position-major: position `j` of every strip at
+/// least `j + 1` wide is the contiguous block `groups[j] = (first row, rows)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoundLayout {
+    pub rows: usize,
+    pub groups: Vec<(usize, usize)>,
+    /// Per strip (input order), the row of each of its positions.
+    pub row_of: Vec<Vec<usize>>,
+}
+
+/// The [`RoundLayout`] of strips of `widths` inputs each.
+pub fn round_layout(widths: &[usize]) -> RoundLayout {
+    let mut order: Vec<usize> = (0..widths.len()).collect();
+    order.sort_by_key(|&s| std::cmp::Reverse(widths[s]));
+    let widest = widths.iter().copied().max().unwrap_or(0);
+    let mut groups = Vec::with_capacity(widest);
+    let mut row_of = vec![Vec::new(); widths.len()];
+    let mut r0 = 0;
+    for j in 0..widest {
+        let n = order.iter().take_while(|&&s| widths[s] > j).count();
+        for (q, &s) in order[..n].iter().enumerate() {
+            row_of[s].push(r0 + q);
+        }
+        groups.push((r0, n));
+        r0 += n;
+    }
+    RoundLayout { rows: r0, groups, row_of }
+}
+
+/// `Err` unless every `(slot, KV index)` is a decode row of its own slot
+/// among `n` slots of `cap` positions (`slot < n`, `len < cap`, no slot
+/// twice): a decode step writes each row's recurrent state in place, so two
+/// rows of one slot would race.
+fn check_row_slots(n: usize, cap: usize, rows: impl Iterator<Item = (usize, usize)>) -> Result<(), String> {
+    let mut seen: Vec<usize> = Vec::new();
+    for (i, (slot, len)) in rows.enumerate() {
+        if slot >= n || len >= cap || seen.contains(&slot) {
+            return Err(format!("row {i} (slot {slot}, KV index {len}) does not fit slots (n {n}, cap {cap}, or its slot is taken)"));
+        }
+        seen.push(slot);
+    }
+    Ok(())
+}
+
+/// `Err` unless the recurrent-state copies `(src, dst)` can run as one
+/// dispatch over `states` states: each in range, no state copied onto
+/// itself, no destination written twice or also read by another pair (the
+/// pairs run in no set order).
+fn check_copy_pairs(states: usize, pairs: &[(usize, usize)]) -> Result<(), String> {
+    for (i, &(s, d)) in pairs.iter().enumerate() {
+        if s >= states || d >= states || s == d {
+            return Err(format!("recurrent copy {s} -> {d} outside {states} states (or onto itself)"));
+        }
+        if pairs.iter().enumerate().any(|(j, &(s2, d2))| s2 == d || (j != i && d2 == d)) {
+            return Err(format!("recurrent copies {pairs:?}: state {d} is written twice or written and read"));
+        }
+    }
+    Ok(())
+}
+
+/// `Err` unless the tables of a [`ProfileStep`] of `n` rows fit `slots`
+/// slots of `cap` positions and `db_rows` decode rows: every row in the
+/// slots and reading a token of the step, no KV position `(slot, len)`
+/// written twice, a DeltaNet table (when given, and required with extra
+/// dispatches) of one entry per row (plus one for the extra dispatches)
+/// inside the slots, and no recurrent state (the DeltaNet table's slots,
+/// else the rows') written by two rows.
+fn check_profile_tables(slots: usize, cap: usize, db_rows: usize, s: &ProfileStep) -> Result<(), String> {
+    let n = s.rows.len();
+    if n == 0 {
+        return Err("a step needs at least one row".into());
+    }
+    let idx = |v: i32, below: usize| usize::try_from(v).ok().filter(|&x| x < below);
+    let in_slots = |t: &[i32; 4]| idx(t[0], slots).is_some() && idx(t[1], cap).is_some();
+    if let Some(bad) = s.rows.iter().find(|t| !in_slots(t) || idx(t[3], n).is_none()) {
+        return Err(format!("row {bad:?} is outside the slots ({slots} of {cap} positions) or reads a token past row {n}"));
+    }
+    if let Some((i, t)) = s.rows.iter().enumerate().find(|(i, t)| s.rows[..*i].iter().any(|o| o[..2] == t[..2])) {
+        return Err(format!("row {i} ({t:?}) writes a KV position another row writes"));
+    }
+    let want = n + usize::from(s.extra > 0);
+    if s.extra > 0 && (s.gdn.is_none() || want > db_rows) {
+        return Err(format!("extra dispatches need a DeltaNet table of {want} entries and {want} decode rows ({db_rows} allocated)"));
+    }
+    let recurrent = match s.gdn {
+        Some(g) => {
+            if g.len() != want || !g.iter().all(in_slots) {
+                return Err(format!("the DeltaNet table needs {want} entries inside the slots"));
+            }
+            g
+        }
+        None => s.rows,
+    };
+    if let Some((i, t)) = recurrent.iter().enumerate().find(|(i, t)| recurrent[..*i].iter().any(|o| o[0] == t[0])) {
+        return Err(format!("DeltaNet entry {i} ({t:?}) writes the recurrent state of a slot another entry writes"));
+    }
+    Ok(())
+}
+
+/// A decode step for timing only ([`Text::profile_step`]): explicit row
+/// tables instead of [`RowInit`]s, so rows can share a slot's KV cache at
+/// consecutive positions (a strip of positions of one page).
+pub struct ProfileStep<'a> {
+    /// `(slot, len, pos, src)` per row, as the decode row table: the
+    /// embedding reads token `src` of the step's input, the KV cache write
+    /// and attention use `slot` at position `len`, MRoPE uses `pos`.
+    pub rows: &'a [[i32; 4]],
+    /// When given, the DeltaNet dispatches (conv window and recurrent state)
+    /// address slots through this table instead (entry `r` for row `r`), so
+    /// rows sharing a KV slot can keep separate recurrent scratch state.
+    pub gdn: Option<&'a [[i32; 4]]>,
+    /// One-row DeltaNet decode dispatch pairs (conv, state step) added after
+    /// each DeltaNet layer's own, on activation row `rows.len()` and DeltaNet
+    /// table entry `rows.len()` (so `gdn` must have one more entry). Their
+    /// values are not used; they cost what per-position dispatches would.
+    pub extra: usize,
+}
+
+/// Extra dispatches of a decode step ([`ProfileStep`]) or a verify round's
+/// per-position DeltaNet dispatches ([`Text::verify_round`]); none in a
+/// plain decode step.
+#[derive(Clone, Copy, Default)]
+struct StepVariant<'a> {
+    gdn_table: bool,
+    extra: usize,
+    extra_row: usize,
+    /// Verify round: the DeltaNet conv and state dispatches run once per
+    /// position block `(first row, rows)` ([`RoundLayout::groups`]) on the
+    /// bank kernels, addressed through the bank table in `rp[1]`.
+    banks: Option<&'a [(usize, usize)]>,
 }
 
 impl Text {
@@ -570,6 +910,7 @@ impl Text {
             fused_decode: true,
             attn_kernel: AttnKernel::Auto,
             attn_cap_width: false,
+            one_deep_decode: std::env::var("OVIS_DECODE_ONE_DEEP").is_ok_and(|v| v == "1"),
             p: Pipelines {
                 qgemm: gpu.pso("qgemm"),
                 rmsnorm: gpu.pso("rmsnorm"),
@@ -578,6 +919,9 @@ impl Text {
                 conv_save: gpu.pso("conv_save"),
                 gdn_scan: gpu.pso("gdn_scan"),
                 gdn_step_dec: gpu.pso("gdn_step_dec"),
+                gdn_conv_bank: gpu.pso("gdn_conv_bank"),
+                gdn_step_bank: gpu.pso("gdn_step_bank"),
+                slot_copy: gpu.pso("slot_copy"),
                 gated_norm: gpu.pso("gated_norm"),
                 attn_prep: gpu.pso("attn_prep"),
                 attn_prep_dec: gpu.pso("attn_prep_dec"),
@@ -682,6 +1026,15 @@ impl Text {
     /// working threadgroups, per KV head.
     fn step_splits(lens: impl Iterator<Item = usize>) -> usize {
         lens.map(Self::live_splits).sum()
+    }
+
+    /// `(max_len, splits)` of a step whose row table holds the cache lengths
+    /// `lens`, one per row: the longest ([`Text::attn_width`]) and
+    /// [`Text::step_splits`]. A verify round passes every row of every strip
+    /// (`len + j`), not the strips' first rows: a strip's later rows attend
+    /// over more keys and may need one more split.
+    fn step_keys(lens: impl Iterator<Item = usize> + Clone) -> (usize, usize) {
+        (lens.clone().max().unwrap_or(0), Self::step_splits(lens))
     }
 
     /// The decode attention kernel for a step with `splits` working splits
@@ -979,12 +1332,7 @@ impl Text {
     /// is [`Decoder::add`]).
     fn check_rows(db: &DecodeBuf, slots: &Slots, rows: &[RowInit]) -> Result<(), String> {
         Self::check_fit(db, slots, rows.len())?;
-        for (i, r) in rows.iter().enumerate() {
-            if r.slot >= slots.n || r.len >= slots.cap || rows[..i].iter().any(|o| o.slot == r.slot) {
-                return Err(format!("row {i} ({r:?}) does not fit slots (n {}, cap {}, or its slot is taken)", slots.n, slots.cap));
-            }
-        }
-        Ok(())
+        check_row_slots(slots.n, slots.cap, rows.iter().map(|r| (r.slot, r.len)))
     }
 
     /// GPU seconds of each op of prefill layer `li` (one command buffer per
@@ -1228,6 +1576,228 @@ impl Text {
         cmd.wait()
     }
 
+    /// GPU seconds and wall seconds (encode, commit, wait) of one decode
+    /// step given as explicit row tables ([`ProfileStep`]), on whatever the
+    /// slots and buffers hold. Timing only: overwrites the state of every
+    /// slot the tables name and the decode buffers' contents. The row table
+    /// goes to `db.rp[0]`, the DeltaNet table to `db.rp[1]`; the embedding
+    /// reads `db.tok[1]`.
+    pub fn profile_step(&self, gpu: &Gpu, w: &Weights, slots: &Slots, db: &DecodeBuf, s: &ProfileStep) -> Result<(f64, f64), String> {
+        let n = s.rows.len();
+        Self::check_fit(db, slots, n)?;
+        check_profile_tables(slots.n, slots.cap, db.rows, s)?;
+        if let Some(g) = s.gdn {
+            let flat: Vec<i32> = g.iter().flatten().copied().collect();
+            sys::write(&db.rp[1], 0, &flat);
+        }
+        let flat: Vec<i32> = s.rows.iter().flatten().copied().collect();
+        sys::write(&db.rp[0], 0, &flat);
+        let v = StepVariant { gdn_table: s.gdn.is_some(), extra: s.extra, extra_row: n, banks: None };
+        let (max_len, splits) = Self::step_keys(s.rows.iter().map(|t| t[1] as usize));
+        let t0 = std::time::Instant::now();
+        let cmd = gpu.cmd();
+        let e = cmd.encoder();
+        self.decode_step_as(&e, w.buf(), db, slots, n, max_len, splits, 0, v);
+        e.end();
+        cmd.commit();
+        let g = cmd.wait()?;
+        Ok((g, t0.elapsed().as_secs_f64()))
+    }
+
+    // ----- speculative verify rounds (developer option) --------------------
+
+    /// One verify round of speculative decoding, as one synchronous command
+    /// buffer: every strip's inputs are fed at consecutive positions of its
+    /// slot (`len + j`, MRoPE `pos + j`), all strips together as the rows of
+    /// one decode step ([`round_layout`]). Every kernel but the DeltaNet conv
+    /// and state step runs once over all rows, unchanged; those two run
+    /// once per position on copies that load position `j`'s state from bank
+    /// `j - 1` (position 0: the strip's `bank`) and store it to bank `j`.
+    /// So the K/V, state and output of position `j` are those of feeding the
+    /// inputs one at a time (rows are computed independently; attention of
+    /// position `j` reads keys `0..=len + j`, written by this round's earlier
+    /// positions). The attention's width and kernel follow every row of the
+    /// round ([`Text::round_keys`]). Returns each strip's argmax per
+    /// position, and GPU seconds.
+    ///
+    /// The slots need `banks >= width - 1`; K/V positions `len..len + width`
+    /// and banks `1..width` of each strip's slot are overwritten. A round
+    /// holds at most [`MAX_ROUND_ROWS`] rows.
+    pub fn verify_round(&self, gpu: &Gpu, w: &Weights, slots: &Slots, db: &DecodeBuf, strips: &[Strip]) -> Result<(Vec<Vec<i32>>, f64), String> {
+        let (lay, g) = self.round(gpu, w, slots, db, strips, false)?;
+        let toks: Vec<i32> = sys::read(&db.tok[0], 0, lay.rows);
+        Ok((lay.row_of.iter().map(|rows| rows.iter().map(|&r| toks[r]).collect()).collect(), g))
+    }
+
+    /// Timing only (`bench --spec-a1`): GPU seconds of [`Text::verify_round`]
+    /// of `strips` with its DeltaNet bank dispatches issued once over all
+    /// rows instead of once per strip position. Its values are wrong (a
+    /// position reads a bank its predecessor writes in the same dispatch),
+    /// so it returns none; it measures what the per-position dispatches
+    /// cost. Overwrites what `verify_round` would.
+    #[doc(hidden)]
+    pub fn profile_round_merged(&self, gpu: &Gpu, w: &Weights, slots: &Slots, db: &DecodeBuf, strips: &[Strip]) -> Result<f64, String> {
+        self.round(gpu, w, slots, db, strips, true).map(|r| r.1)
+    }
+
+    /// Runs a verify round ([`Text::verify_round`]), its DeltaNet bank
+    /// dispatches merged into one per layer when `merged` (timing only).
+    fn round(&self, gpu: &Gpu, w: &Weights, slots: &Slots, db: &DecodeBuf, strips: &[Strip], merged: bool) -> Result<(RoundLayout, f64), String> {
+        let lay = self.round_tables(slots, db, strips)?;
+        let (max_len, splits) = Self::round_keys(strips);
+        let all = [(0, lay.rows)];
+        let groups: &[(usize, usize)] = if merged { &all } else { &lay.groups };
+        let cmd = gpu.cmd();
+        let e = cmd.encoder();
+        let v = StepVariant { banks: Some(groups), ..StepVariant::default() };
+        self.decode_step_as(&e, w.buf(), db, slots, lay.rows, max_len, splits, 0, v);
+        e.end();
+        cmd.commit();
+        let g = cmd.wait()?;
+        Ok((lay, g))
+    }
+
+    /// `(max_len, splits)` of a verify round ([`Text::step_keys`]) over all
+    /// its rows: position `j` of a strip has cached `len + j` positions, so
+    /// the round's attention is as wide as its longest strip's last row, and
+    /// the kernel follows the splits of every strip row. Taken from the
+    /// strips' first rows alone, a strip crossing a 256-key boundary would
+    /// lose its last split.
+    fn round_keys(strips: &[Strip]) -> (usize, usize) {
+        Self::step_keys(strips.iter().flat_map(|s| (0..s.inputs.len()).map(move |j| s.len + j)))
+    }
+
+    /// Tests: the decode attention of a verify round of `strips` on
+    /// `slots`, as [`Text::verify_round`] dispatches it: width in splits
+    /// per row, working splits, kernel.
+    #[doc(hidden)]
+    pub fn round_attn(&self, slots: &Slots, strips: &[Strip]) -> (usize, usize, AttnKernel) {
+        let (max_len, splits) = Self::round_keys(strips);
+        (self.attn_width(slots, max_len), splits, Self::attn_select(self.attn_kernel, splits))
+    }
+
+    /// Checks `strips` and writes a verify round's tables: the row table
+    /// (`rp[0]`: slot, KV index, position, input index), the bank table
+    /// (`rp[1]`: state index read, state index written) and the inputs
+    /// (`tok[1]`).
+    fn round_tables(&self, slots: &Slots, db: &DecodeBuf, strips: &[Strip]) -> Result<RoundLayout, String> {
+        if strips.is_empty() || strips.iter().any(|s| s.inputs.is_empty()) {
+            return Err("a verify round needs strips of at least one input".into());
+        }
+        let widths: Vec<usize> = strips.iter().map(|s| s.inputs.len()).collect();
+        let lay = round_layout(&widths);
+        if lay.rows > MAX_ROUND_ROWS {
+            return Err(format!("a verify round of {} rows: at most {MAX_ROUND_ROWS}", lay.rows));
+        }
+        Self::check_fit(db, slots, lay.rows)?;
+        for (i, s) in strips.iter().enumerate() {
+            let w = s.inputs.len();
+            if s.slot >= slots.n || strips[..i].iter().any(|o| o.slot == s.slot) {
+                return Err(format!("strip {i}: slot {} is out of range (n {}) or taken", s.slot, slots.n));
+            }
+            if s.bank > slots.banks || w - 1 > slots.banks {
+                return Err(format!("strip {i}: bank {} or width {w} needs more than the {} state banks", s.bank, slots.banks));
+            }
+            let banked = |s: &Strip| s.inputs.len() > 1 || s.bank > 0;
+            if banked(s) && (s.group >= slots.groups || strips[..i].iter().any(|o| banked(o) && o.group == s.group)) {
+                return Err(format!("strip {i}: bank group {} is out of range ({} groups) or taken", s.group, slots.groups));
+            }
+            if s.len.checked_add(w).is_none_or(|end| end > slots.cap) || s.pos.checked_add(i32::try_from(w).unwrap_or(i32::MAX)).is_none() {
+                return Err(format!("strip {i}: positions {}..{} exceed the slot capacity {}", s.len, s.len.saturating_add(w), slots.cap));
+            }
+            for &t in s.inputs {
+                self.check_token(t).map_err(|e| format!("strip {i}: input {e}"))?;
+            }
+        }
+        let mut rp = vec![0i32; lay.rows * 4];
+        let mut rs = vec![0i32; lay.rows * 4];
+        let mut toks = vec![0i32; lay.rows];
+        for (s, rows) in strips.iter().zip(&lay.row_of) {
+            for (j, &r) in rows.iter().enumerate() {
+                let src = if j == 0 { slots.bank(s.slot, s.group, s.bank) } else { slots.bank(s.slot, s.group, j - 1) };
+                rp[r * 4..r * 4 + 4].copy_from_slice(&[s.slot as i32, (s.len + j) as i32, s.pos + j as i32, r as i32]);
+                rs[r * 4..r * 4 + 4].copy_from_slice(&[src as i32, slots.bank(s.slot, s.group, j) as i32, 0, 0]);
+                toks[r] = s.inputs[j];
+            }
+        }
+        sys::write(&db.rp[0], 0, &rp);
+        sys::write(&db.rp[1], 0, &rs);
+        sys::write(&db.tok[1], 0, &toks);
+        Ok(lay)
+    }
+
+    /// One plain decode step (the production dispatches) of rows `(slot,
+    /// KV index, MRoPE position, input token)`, on each slot's own state;
+    /// returns each row's argmax. Each row in its own slot. Tests: the
+    /// serial reference a verify round is compared with.
+    pub fn teacher_step(&self, gpu: &Gpu, w: &Weights, slots: &Slots, db: &DecodeBuf, rows: &[(usize, usize, i32, i32)]) -> Result<Vec<i32>, String> {
+        if rows.is_empty() {
+            return Err("teacher_step: no rows".into());
+        }
+        Self::check_fit(db, slots, rows.len())?;
+        check_row_slots(slots.n, slots.cap, rows.iter().map(|r| (r.0, r.1))).map_err(|e| format!("teacher_step: {e}"))?;
+        for r in rows {
+            self.check_token(r.3)?;
+        }
+        let rp: Vec<i32> = rows.iter().enumerate().flat_map(|(j, r)| [r.0 as i32, r.1 as i32, r.2, j as i32]).collect();
+        let toks: Vec<i32> = rows.iter().map(|r| r.3).collect();
+        sys::write(&db.rp[0], 0, &rp);
+        sys::write(&db.tok[1], 0, &toks);
+        let (max_len, splits) = Self::step_keys(rows.iter().map(|r| r.1));
+        let cmd = gpu.cmd();
+        let e = cmd.encoder();
+        self.decode_step(&e, w.buf(), db, slots, rows.len(), max_len, splits, 0);
+        e.end();
+        cmd.commit();
+        cmd.wait()?;
+        Ok(sys::read(&db.tok[0], 0, rows.len()))
+    }
+
+    /// Copies whole recurrent states, DeltaNet state and conv window, from
+    /// recurrent index `src` to `dst` for each pair ([`Slots::bank`]), as raw
+    /// words in one command buffer. Canonicalises selected state banks. No
+    /// state may be written twice, or both written and read (the pairs run
+    /// in no set order).
+    pub fn copy_recurrent(&self, gpu: &Gpu, slots: &Slots, pairs: &[(usize, usize)]) -> Result<f64, String> {
+        if pairs.is_empty() {
+            return Ok(0.0);
+        }
+        check_copy_pairs(slots.recurrent(), pairs)?;
+        let cmd = gpu.cmd();
+        let e = cmd.encoder();
+        e.tag("decode.bank_copy");
+        self.encode_slot_copy(gpu, &e, &[(&slots.state, SLOT_STATE / 4), (&slots.conv, CONV_STATE / 4)], pairs)?;
+        e.end();
+        cmd.commit();
+        cmd.wait()
+    }
+
+    /// Copies KV slot `src` to `dst` whole: K/V cache, DeltaNet state and
+    /// conv window (tests: a scratch copy of a page's state).
+    pub fn copy_slot(&self, gpu: &Gpu, slots: &Slots, src: usize, dst: usize) -> Result<f64, String> {
+        if src >= slots.n || dst >= slots.n || src == dst {
+            return Err(format!("slot copy {src} -> {dst} outside {} slots", slots.n));
+        }
+        let kv4 = N_ATT * KV_HEADS * slots.cap * HEAD_DIM * 2 / 16;
+        let cmd = gpu.cmd();
+        let e = cmd.encoder();
+        let bufs = [(&slots.kc, kv4), (&slots.vc, kv4), (&slots.state, SLOT_STATE / 4), (&slots.conv, CONV_STATE / 4)];
+        self.encode_slot_copy(gpu, &e, &bufs, &[(src, dst)])?;
+        e.end();
+        cmd.commit();
+        cmd.wait()
+    }
+
+    /// Encodes `slot_copy` of `pairs` over each `(buffer, uint4 per slot)`.
+    fn encode_slot_copy(&self, gpu: &Gpu, e: &Enc, bufs: &[(&Buf, usize)], pairs: &[(usize, usize)]) -> Result<(), String> {
+        let flat: Vec<i32> = pairs.iter().flat_map(|&(s, d)| [s as i32, d as i32]).collect();
+        let table = gpu.try_buffer_from(&flat).ok_or("GPU memory: could not allocate a copy table")?;
+        for &(buf, n4) in bufs {
+            e.dispatch(&self.p.slot_copy, &[buf.into(), (&table).into()], &OneU32 { v: u(n4) }, (n4.div_ceil(256), pairs.len(), 1), 256);
+        }
+        Ok(())
+    }
+
     // ----- decode ---------------------------------------------------------
 
     /// One decode step of `rows` rows (row table `db.rp[par]`) whose longest
@@ -1235,10 +1805,21 @@ impl Text {
     /// attention splits in all ([`Text::step_splits`]).
     #[allow(clippy::too_many_arguments)]
     fn decode_step(&self, e: &Enc, wb: &Buf, db: &DecodeBuf, slots: &Slots, rows: usize, max_len: usize, splits: usize, par: usize) {
+        self.decode_step_as(e, wb, db, slots, rows, max_len, splits, par, StepVariant::default());
+    }
+
+    /// [`Text::decode_step`] with the extras of `v` (none in plain decode:
+    /// the same dispatches and bindings). `max_len` and `splits` describe
+    /// every row of the step's row table, strip rows included: the attention
+    /// is as wide as the longest row and its kernel follows all rows' splits.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_step_as(&self, e: &Enc, wb: &Buf, db: &DecodeBuf, slots: &Slots, rows: usize, max_len: usize, splits: usize, par: usize, v: StepVariant) {
         debug_assert!(Self::live_splits(max_len) <= Self::nsplit(slots), "a row's keys exceed its slot");
         let live = self.attn_width(slots, max_len);
         let wa = |off| Arg { buf: wb, off };
         let rp: Arg = (&db.rp[par]).into();
+        // The DeltaNet dispatches' row table: the step's own in production.
+        let grp: Arg = if v.gdn_table { (&db.rp[1]).into() } else { rp };
         let q = self.embed;
         e.tag("decode.embed");
         e.dispatch(
@@ -1269,23 +1850,97 @@ impl Text {
                         self.qmv(e, wb, xn, HIDDEN, *a, Epi::Store, at(&db.ab, 16 * 4), 32, rows);
                     }
                     let cp = GdnDecParams { layer: u(*idx), eps_n: EPS / 128.0 };
-                    e.tag("decode.gdn.conv");
-                    e.dispatch(
-                        &self.p.gdn_conv_dec,
-                        &[(&db.a).into(), wa(*conv_w), (&db.ab).into(), wa(*a_log), wa(*dt_bias), (&db.c).into(), (&db.gb).into(), (&slots.conv).into(), rp],
-                        &cp,
-                        (48, rows, 1),
-                        128,
-                    );
                     let sp = ScanParams { l: 1, layer: u(*idx), slot_stride: u(SLOT_STATE) };
-                    e.tag("decode.gdn.state_step");
-                    e.dispatch(
-                        &self.p.gdn_step_dec,
-                        &[(&db.c).into(), (&db.gb).into(), (&db.d).into(), (&slots.state).into(), rp],
-                        &sp,
-                        (8, GDN_HEADS, rows),
-                        64,
-                    );
+                    if let Some(groups) = v.banks {
+                        // Verify round: one conv and one state dispatch per
+                        // strip position, in position order, each on its
+                        // block of rows (bindings offset to the block).
+                        for &(r0, n) in groups {
+                            let tab = at(&db.rp[1], r0 * 16);
+                            e.tag("decode.gdn.conv_bank");
+                            e.dispatch(
+                                &self.p.gdn_conv_bank,
+                                &[
+                                    at(&db.a, r0 * QKV * 4),
+                                    wa(*conv_w),
+                                    at(&db.ab, r0 * 32 * 4),
+                                    wa(*a_log),
+                                    wa(*dt_bias),
+                                    at(&db.c, r0 * QKV * 4),
+                                    at(&db.gb, r0 * 32 * 4),
+                                    (&slots.conv).into(),
+                                    tab,
+                                ],
+                                &cp,
+                                (48, n, 1),
+                                128,
+                            );
+                            e.tag("decode.gdn.state_step_bank");
+                            e.dispatch(
+                                &self.p.gdn_step_bank,
+                                &[at(&db.c, r0 * QKV * 4), at(&db.gb, r0 * 32 * 4), at(&db.d, r0 * ZDIM * 4), (&slots.state).into(), tab],
+                                &sp,
+                                (8, GDN_HEADS, n),
+                                64,
+                            );
+                        }
+                    } else {
+                        e.tag("decode.gdn.conv");
+                        e.dispatch(
+                            &self.p.gdn_conv_dec,
+                            &[
+                                (&db.a).into(),
+                                wa(*conv_w),
+                                (&db.ab).into(),
+                                wa(*a_log),
+                                wa(*dt_bias),
+                                (&db.c).into(),
+                                (&db.gb).into(),
+                                (&slots.conv).into(),
+                                grp,
+                            ],
+                            &cp,
+                            (48, rows, 1),
+                            128,
+                        );
+                        e.tag("decode.gdn.state_step");
+                        e.dispatch(
+                            &self.p.gdn_step_dec,
+                            &[(&db.c).into(), (&db.gb).into(), (&db.d).into(), (&slots.state).into(), grp],
+                            &sp,
+                            (8, GDN_HEADS, rows),
+                            64,
+                        );
+                    }
+                    // Timing only: one-row dispatch pairs on row `extra_row`.
+                    let x = v.extra_row;
+                    for _ in 0..v.extra {
+                        let xr = at(&db.rp[1], x * 16);
+                        e.dispatch(
+                            &self.p.gdn_conv_dec,
+                            &[
+                                at(&db.a, x * QKV * 4),
+                                wa(*conv_w),
+                                at(&db.ab, x * 32 * 4),
+                                wa(*a_log),
+                                wa(*dt_bias),
+                                at(&db.c, x * QKV * 4),
+                                at(&db.gb, x * 32 * 4),
+                                (&slots.conv).into(),
+                                xr,
+                            ],
+                            &cp,
+                            (48, 1, 1),
+                            128,
+                        );
+                        e.dispatch(
+                            &self.p.gdn_step_dec,
+                            &[at(&db.c, x * QKV * 4), at(&db.gb, x * 32 * 4), at(&db.d, x * ZDIM * 4), (&slots.state).into(), xr],
+                            &sp,
+                            (8, GDN_HEADS, 1),
+                            64,
+                        );
+                    }
                     let gp = GatedNormParams { eps: EPS, ldz: u(ZDIM) };
                     e.tag("decode.gdn.gated_norm");
                     e.dispatch(&self.p.gated_norm, &[(&db.d).into(), (&db.bb).into(), wa(*norm_w)], &gp, (GDN_HEADS, rows, 1), 128);
@@ -1527,6 +2182,25 @@ struct Row {
     fed: usize,
     guard: Option<Guard>,
     done: bool,
+    /// State bank holding the row's recurrent state (verify rounds); 0 when
+    /// added (prefill writes the slot's own state) and after canonicalising.
+    bank: usize,
+    /// The row's group of state banks while it decodes in verify rounds;
+    /// `None` when added and after canonicalising.
+    group: Option<usize>,
+    /// Where its proposals come from (verify rounds).
+    proposer: Proposer,
+}
+
+/// Where a row's proposals come from in verify rounds.
+pub enum Proposer {
+    /// None: every round of the row is one row.
+    None,
+    /// Replayed from a drafts file ([`crate::spec`]).
+    Replay(Arc<Drafts>),
+    /// Drafted while it decodes from its hint and its own output
+    /// ([`lookup_draft::live`]).
+    Live(Box<LivePage>),
 }
 
 impl Row {
@@ -1534,6 +2208,16 @@ impl Row {
     fn finished(&self) -> bool {
         self.out.last().is_some_and(|t| STOP.contains(t)) || self.out.len() >= self.init.max_tokens
     }
+}
+
+/// After row `r`'s drafter panicked: the drafter and the tokenizer cache it
+/// shares with the other rows (either may be half-updated) are dropped, not
+/// reused; the row decodes on without proposals (rounds of one row for it,
+/// the same tokens) and the other rows' drafters start a new cache.
+fn drop_drafter(r: &mut Row, cache: &mut Cache, st: &mut DecodeStats) {
+    r.proposer = Proposer::None;
+    *cache = Cache::new();
+    st.dropped += 1;
 }
 
 /// Greedy decode of rows that join between steps: each row is prefilled
@@ -1557,6 +2241,26 @@ impl Row {
 /// so that step reads no memory out of bounds, and the error is returned
 /// only after it completes, so no command buffer outlives the run. No step
 /// is committed after an invalid token has been read back.
+///
+/// Speculative verify rounds ([`Decoder::set_spec`], [`Decoder::set_live`]):
+/// proposals replayed from each row's [`Drafts`] ([`Decoder::add_drafted`])
+/// or drafted while the row decodes ([`Decoder::add_live`]). Each round is
+/// one synchronous command buffer ([`Text::verify_round`]): every row feeds
+/// its last token plus up to `k` proposals for its next tokens; it keeps the
+/// longest prefix of proposals equal to the model's own greedy choices plus
+/// the one verified token after it, folded one at a time through the same
+/// token check, stop and limit test and runaway guard as a plain step, so
+/// its tokens, stop and guard index are those of plain decode, whatever was
+/// proposed. Its state is then the bank of the last input it consumed; a
+/// row's state is copied back to its own slot ("canonicalised") before plain
+/// steps and before its slot is handed back. While more rows are live than
+/// rounds take ([`Decoder::set_live`]'s `max_pages`, else
+/// [`MAX_ROUND_ROWS`]), the decoder runs plain steps, two deep as above,
+/// until enough of them finish; a run that starts with more rows than that
+/// (rows join between runs) goes back to plain steps. A live drafter that
+/// panics in `propose` or `commit` is dropped with the tokenizer cache
+/// (either may be half-updated): its row decodes on without proposals, the
+/// same tokens ([`DecodeStats::dropped`]).
 pub struct Decoder<'a> {
     text: &'a Text,
     gpu: &'a Gpu,
@@ -1564,12 +2268,76 @@ pub struct Decoder<'a> {
     slots: &'a Slots,
     db: &'a DecodeBuf,
     rows: Vec<Row>,
+    /// Verify rounds with up to this many proposals per row (0: plain decode).
+    spec: usize,
+    /// Most live rows that decode in verify rounds.
+    spec_pages: usize,
+    /// The tokenizer of live proposals ([`Decoder::set_live`]) and its cache.
+    bpe: Option<Arc<Bpe>>,
+    cache: Cache,
     pub stats: DecodeStats,
 }
 
 impl<'a> Decoder<'a> {
     pub fn new(text: &'a Text, gpu: &'a Gpu, w: &'a Weights, slots: &'a Slots, db: &'a DecodeBuf) -> Decoder<'a> {
-        Decoder { text, gpu, w, slots, db, rows: Vec::new(), stats: DecodeStats::default() }
+        Decoder {
+            text,
+            gpu,
+            w,
+            slots,
+            db,
+            rows: Vec::new(),
+            spec: 0,
+            spec_pages: MAX_ROUND_ROWS,
+            bpe: None,
+            cache: Cache::new(),
+            stats: DecodeStats::default(),
+        }
+    }
+
+    /// Developer option: decode in verify rounds feeding each row up to `k`
+    /// replayed proposals (0: plain decode, the default; at most
+    /// [`crate::spec::MAX_K`]). The slots need at least `k` state banks; a
+    /// round never holds more rows than the decode buffers or
+    /// [`MAX_ROUND_ROWS`] (proposals are cut to fit). While more than
+    /// [`MAX_ROUND_ROWS`] rows are live, the decoder runs plain steps.
+    pub fn set_spec(&mut self, k: usize) -> Result<(), String> {
+        if k > 0 {
+            crate::spec::check_k(k)?;
+        }
+        if k > self.slots.banks {
+            return Err(format!("verify rounds of {k} proposals need {k} state banks per slot ({} allocated)", self.slots.banks));
+        }
+        let pages = MAX_ROUND_ROWS.min(self.slots.n);
+        if k > 0 && self.slots.groups < pages {
+            return Err(format!("verify rounds of up to {pages} pages need {pages} groups of state banks ({} allocated)", self.slots.groups));
+        }
+        self.spec = k;
+        self.spec_pages = MAX_ROUND_ROWS;
+        Ok(())
+    }
+
+    /// Verify rounds with up to `k` proposals per row drafted while it
+    /// decodes ([`Decoder::add_live`], tokenizer `bpe`), while at most
+    /// `max_pages` rows are live (1 to [`MAX_ROUND_ROWS`]); plain steps while
+    /// more are. The slots need `k` state banks in `min(max_pages, slots)`
+    /// groups.
+    pub fn set_live(&mut self, k: usize, max_pages: usize, bpe: Arc<Bpe>) -> Result<(), String> {
+        crate::spec::check_k(k)?;
+        if !(1..=MAX_ROUND_ROWS).contains(&max_pages) {
+            return Err(format!("verify rounds of 1 to {MAX_ROUND_ROWS} pages, not {max_pages}"));
+        }
+        let groups = max_pages.min(self.slots.n);
+        if k > self.slots.banks || self.slots.groups < groups {
+            return Err(format!(
+                "verify rounds of {k} proposals for {groups} pages need {groups} groups of {k} state banks ({} of {} allocated)",
+                self.slots.groups, self.slots.banks
+            ));
+        }
+        self.spec = k;
+        self.spec_pages = max_pages;
+        self.bpe = Some(bpe);
+        Ok(())
     }
 
     /// Rows in the decoder (not yet handed back).
@@ -1584,13 +2352,33 @@ impl<'a> Decoder<'a> {
     /// Adds a row prefilled into slot `row.slot` (no other row of the decoder
     /// may use it); `id` names it in [`Decoder::run`]'s result.
     pub fn add(&mut self, id: usize, row: RowInit) -> Result<(), String> {
+        self.add_drafted(id, row, None)
+    }
+
+    /// [`Decoder::add`] with proposals to replay in verify rounds
+    /// ([`Decoder::set_spec`]; ignored in plain decode).
+    pub fn add_drafted(&mut self, id: usize, row: RowInit, drafts: Option<Arc<Drafts>>) -> Result<(), String> {
+        self.add_with(id, row, drafts.map_or(Proposer::None, Proposer::Replay))
+    }
+
+    /// [`Decoder::add`] with proposals drafted while the row decodes, from
+    /// `hint` (the page's text from another reader; `None`: none) and its
+    /// own output ([`Decoder::set_live`] first; ignored in plain decode).
+    pub fn add_live(&mut self, id: usize, row: RowInit, hint: Option<Arc<Hint>>) -> Result<(), String> {
+        if self.bpe.is_none() {
+            return Err("live proposals without a tokenizer (Decoder::set_live)".into());
+        }
+        self.add_with(id, row, Proposer::Live(Box::new(LivePage::new(hint))))
+    }
+
+    fn add_with(&mut self, id: usize, row: RowInit, proposer: Proposer) -> Result<(), String> {
         let (n, cap) = (self.slots.n, self.slots.cap);
         if row.slot >= n || row.len + row.max_tokens + 1 > cap || self.rows.iter().any(|r| r.init.slot == row.slot) {
             return Err(format!("row {row:?} does not fit slots (n {n}, cap {cap}, or its slot is taken)"));
         }
         self.text.check_token(row.first).map_err(|e| format!("prefill token: {e}"))?;
         let guard = (row.repeat_span > 0).then(|| Guard::new(MAX_PERIOD, row.repeat_span));
-        self.rows.push(Row { id, init: row, out: vec![row.first], fed: 0, guard, done: false });
+        self.rows.push(Row { id, init: row, out: vec![row.first], fed: 0, guard, done: false, bank: 0, group: None, proposer });
         Ok(())
     }
 
@@ -1600,7 +2388,9 @@ impl<'a> Decoder<'a> {
     /// reached), in the order they were added. On `Err` every row is dropped
     /// and the state of their slots is unusable.
     pub fn run(&mut self, want: usize) -> Result<Vec<(usize, Vec<i32>)>, String> {
-        let r = self.step_until(want);
+        let r = if self.spec > 0 { self.round_until(want) } else { self.canonicalize(|_| true).and_then(|()| self.step_until(want, 0)) };
+        // Finished rows hand their slots back with their state in the slot.
+        let r = r.and_then(|()| self.canonicalize(|r| r.done));
         if r.is_err() {
             self.rows.clear();
         }
@@ -1610,15 +2400,190 @@ impl<'a> Decoder<'a> {
         Ok(fin.into_iter().map(|r| (r.id, r.out)).collect())
     }
 
-    /// The step loop of [`Decoder::run`]: marks finished rows `done`.
-    fn step_until(&mut self, want: usize) -> Result<(), String> {
+    /// Copies the selected state bank of each row `which` picks, if not its
+    /// own state, back to its slot (one command buffer; none if no row
+    /// needs it), and frees those rows' groups of state banks.
+    fn canonicalize(&mut self, which: impl Fn(&Row) -> bool) -> Result<(), String> {
+        let slots = self.slots;
+        let pairs: Vec<(usize, usize)> = self
+            .rows
+            .iter()
+            .filter(|r| r.bank != 0 && which(r))
+            .map(|r| (slots.bank(r.init.slot, r.group.expect("a row in a bank has a group"), r.bank), r.init.slot))
+            .collect();
+        if !pairs.is_empty() {
+            let t0 = std::time::Instant::now();
+            let g = self.text.copy_recurrent(self.gpu, slots, &pairs)?;
+            self.stats.copy_s += g;
+            self.stats.gpu_s += g;
+            self.stats.wall_s += t0.elapsed().as_secs_f64();
+        }
+        for r in self.rows.iter_mut().filter(|r| which(r)) {
+            r.bank = 0;
+            r.group = None;
+        }
+        Ok(())
+    }
+
+    /// The round loop of [`Decoder::run`] in verify-round mode: marks
+    /// finished rows `done`. While more rows are live than rounds take
+    /// (`spec_pages`), plain steps on canonical state; rows only leave
+    /// within a run, so verify rounds follow once enough finish.
+    fn round_until(&mut self, want: usize) -> Result<(), String> {
+        for r in &mut self.rows {
+            r.done = r.done || r.finished();
+        }
+        if self.rows.iter().filter(|r| !r.done).count() > self.spec_pages {
+            self.canonicalize(|r| !r.done)?;
+            self.step_until(want, self.spec_pages)?;
+        }
+        let t0 = std::time::Instant::now();
+        let r = self.rounds(want);
+        self.stats.wall_s += t0.elapsed().as_secs_f64();
+        r
+    }
+
+    fn rounds(&mut self, want: usize) -> Result<(), String> {
+        let (text, gpu, w, slots, db, k, spec_pages) = (self.text, self.gpu, self.w, self.slots, self.db, self.spec, self.spec_pages);
+        let rows = &mut self.rows;
+        let st = &mut self.stats;
+        let (bpe, cache) = (self.bpe.as_deref(), &mut self.cache);
+        for r in rows.iter_mut() {
+            r.done = r.done || r.finished();
+        }
+        let mut nfin = rows.iter().filter(|r| r.done).count();
+        loop {
+            let cur: Vec<usize> = (0..rows.len()).filter(|&i| !rows[i].done).collect();
+            // Done, or plain steps ended on `want` with more rows live than
+            // rounds take (the next run goes on from there).
+            if cur.is_empty() || nfin >= want || cur.len() > spec_pages {
+                return Ok(());
+            }
+            // A group of state banks for every live row: at most `spec_pages`
+            // are live, and the slots hold that many groups.
+            if cur.iter().any(|&i| rows[i].group.is_none()) {
+                let mut taken = vec![false; slots.groups];
+                for g in rows.iter().filter_map(|r| r.group) {
+                    taken[g] = true;
+                }
+                for &i in &cur {
+                    if rows[i].group.is_none() {
+                        let g = taken.iter().position(|t| !t).ok_or("no free group of state banks for a verify round")?;
+                        taken[g] = true;
+                        rows[i].group = Some(g);
+                    }
+                }
+            }
+            // Each row's strip: its last token, then its proposal for its
+            // next output position, cut to k, to the tokens it may still
+            // emit (a row that has not finished has fewer than max_tokens),
+            // and before any id outside the vocabulary.
+            let mut inputs: Vec<Vec<i32>> = Vec::with_capacity(cur.len());
+            for &i in &cur {
+                let r = &mut rows[i];
+                let room = r.init.max_tokens - r.out.len() - 1;
+                let mut v = Vec::with_capacity(k + 1);
+                v.push(*r.out.last().expect("a row has its prefill token"));
+                let valid = |&&t: &&i32| text.check_token(t).is_ok();
+                let mut dropped = false;
+                match &mut r.proposer {
+                    Proposer::None => {}
+                    Proposer::Replay(d) => v.extend(d.at(r.out.len()).iter().take(k.min(room)).take_while(valid)),
+                    Proposer::Live(p) => {
+                        let bpe = bpe.ok_or("live proposals without a tokenizer")?;
+                        // A drafter that panics only loses its page's
+                        // proposals (`drop_drafter`); the page goes on in
+                        // rounds of one row, with the same tokens.
+                        let (id, out) = (r.id, &r.out);
+                        let drafted = catch_unwind(AssertUnwindSafe(|| {
+                            Faults::drafter(fault::get().propose, id, out.len());
+                            p.propose(bpe, cache, out, k).iter().map_while(|&t| i32::try_from(t).ok()).collect::<Vec<i32>>()
+                        }));
+                        match drafted {
+                            Ok(ids) => v.extend(ids.iter().take(k.min(room)).take_while(valid)),
+                            Err(_) => dropped = true,
+                        }
+                    }
+                }
+                if dropped {
+                    drop_drafter(r, cache, st);
+                }
+                inputs.push(v);
+            }
+            // All strips in one round (the decode rows, at most
+            // MAX_ROUND_ROWS): shorten the widest (the last of equals) until
+            // they fit. Every live row fits one row (round_until).
+            let fit = db.rows.min(MAX_ROUND_ROWS);
+            let mut total: usize = inputs.iter().map(Vec::len).sum();
+            while total > fit {
+                let i = (0..inputs.len()).max_by_key(|&i| inputs[i].len()).expect("rows");
+                if inputs[i].len() == 1 {
+                    break;
+                }
+                inputs[i].pop();
+                total -= 1;
+            }
+            let strips: Vec<Strip> = cur
+                .iter()
+                .zip(&inputs)
+                .map(|(&i, inp)| {
+                    let r = &rows[i];
+                    let group = r.group.expect("a live row has a group");
+                    Strip { slot: r.init.slot, len: r.init.len + r.fed, pos: r.init.pos + r.fed as i32, group, bank: r.bank, inputs: inp }
+                })
+                .collect();
+            let (ys, g) = text.verify_round(gpu, w, slots, db, &strips)?;
+            st.steps += 1;
+            st.row_steps += total;
+            st.gpu_s += g;
+            st.round_rows[total] += 1;
+            // Fold each row's verified ids in order, one at a time, exactly
+            // as plain steps would: position j's output counts only if the
+            // input it was fed (proposal j) equals the output before it.
+            for ((&i, inp), y) in cur.iter().zip(&inputs).zip(&ys) {
+                let r = &mut rows[i];
+                let mut used = 0;
+                for (j, &t) in y.iter().enumerate() {
+                    text.check_token(t).map_err(|e| format!("row {}: {e}", r.id))?;
+                    r.out.push(t);
+                    used = j + 1;
+                    r.done = r.finished() || r.guard.as_mut().is_some_and(|g| g.push(&r.out));
+                    if r.done || inp.get(j + 1) != Some(&t) {
+                        break;
+                    }
+                }
+                // Inputs 0..used were on the greedy path: the state after the last is in bank used - 1.
+                r.fed += used;
+                r.bank = used - 1;
+                nfin += usize::from(r.done);
+                if let (Proposer::Live(p), Some(bpe)) = (&mut r.proposer, bpe) {
+                    let (id, len) = (r.id, r.out.len());
+                    let committed = catch_unwind(AssertUnwindSafe(|| {
+                        Faults::drafter(fault::get().commit, id, len);
+                        p.commit(bpe, inp.len() - 1, used - 1);
+                    }));
+                    if committed.is_err() {
+                        drop_drafter(r, cache, st);
+                    }
+                }
+                st.drafted += inp.len() - 1;
+                st.accepted += used - 1;
+                st.round_tokens[if used < 8 { used } else { 0 }] += 1;
+            }
+        }
+    }
+
+    /// The step loop of [`Decoder::run`]: marks finished rows `done`. Commits
+    /// no step once `floor` or fewer rows are live (0: none live); every
+    /// committed step is read back before it returns.
+    fn step_until(&mut self, want: usize, floor: usize) -> Result<(), String> {
         let t0 = std::time::Instant::now();
         let (text, gpu, slots, db) = (self.text, self.gpu, self.slots, self.db);
         let wb = self.w.buf();
         let rows = &mut self.rows;
         let st = &mut self.stats;
         for r in rows.iter_mut() {
-            r.done = r.finished();
+            r.done = r.done || r.finished();
         }
         let mut nfin = rows.iter().filter(|r| r.done).count();
         let mut cur: Vec<usize> = (0..rows.len()).filter(|&i| !rows[i].done).collect();
@@ -1629,9 +2594,11 @@ impl<'a> Decoder<'a> {
         let mut prev_list: Vec<usize> = cur.clone();
         let mut inflight: Option<(Cmd, Vec<usize>, usize)> = None;
         let mut step = 0usize;
+        // Timing only (`Text::one_deep_decode`): wait for each step before the next.
+        let one_deep = text.one_deep_decode;
         loop {
             let mut this: Option<(Cmd, Vec<usize>, usize)> = None;
-            if !cur.is_empty() && nfin < want {
+            if cur.len() > floor && nfin < want {
                 let par = step % 2;
                 let mut rp = Vec::with_capacity(cur.len() * 4);
                 let (mut max_len, mut splits) = (0, 0);
@@ -1654,6 +2621,12 @@ impl<'a> Decoder<'a> {
                 st.row_steps += cur.len();
                 this = Some((cmd, cur.clone(), par));
                 step += 1;
+            }
+            // One deep: the step just committed is read back now, not next time.
+            let mut waited: Option<Vec<usize>> = None;
+            if one_deep && let Some((cmd, list, par)) = this.take() {
+                waited = Some(list.clone());
+                inflight = Some((cmd, list, par));
             }
             if let Some((cmd, list, par)) = inflight.take() {
                 let read = cmd.wait().and_then(|s| {
@@ -1682,16 +2655,105 @@ impl<'a> Decoder<'a> {
                     return Err(e);
                 }
             }
-            match this {
-                Some((cmd, list, par)) => {
+            match (this, waited) {
+                (Some((cmd, list, par)), _) => {
                     prev_list = list.clone();
                     cur = list.iter().copied().filter(|&i| !rows[i].done).collect();
                     inflight = Some((cmd, list, par));
                 }
-                None => break,
+                (None, Some(list)) => {
+                    cur = list.iter().copied().filter(|&i| !rows[i].done).collect();
+                    prev_list = list;
+                }
+                (None, None) => break,
             }
         }
         st.wall_s += t0.elapsed().as_secs_f64();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_rows_are_position_major_widest_first() {
+        // Strips of widths 2, 4, 1, 4: order by width (ties in input order) is 1, 3, 0, 2.
+        let lay = round_layout(&[2, 4, 1, 4]);
+        assert_eq!(lay.rows, 11);
+        assert_eq!(lay.groups, vec![(0, 4), (4, 3), (7, 2), (9, 2)]);
+        assert_eq!(lay.row_of, vec![vec![2, 6], vec![0, 4, 7, 9], vec![3], vec![1, 5, 8, 10]]);
+        // Every row once.
+        let mut all: Vec<usize> = lay.row_of.concat();
+        all.sort_unstable();
+        assert_eq!(all, (0..11).collect::<Vec<_>>());
+        let one = round_layout(&[1, 1]);
+        assert_eq!((one.rows, one.groups, one.row_of), (2, vec![(0, 2)], vec![vec![0], vec![1]]));
+    }
+
+    #[test]
+    fn state_banks_are_bounded_and_counted_without_overflow() {
+        let max = crate::spec::MAX_K;
+        assert_eq!(Slots::recurrent_states(16, 0, 16), Ok(16));
+        assert_eq!(Slots::recurrent_states(16, max, 16), Ok(16 * (max + 1)));
+        // Groups for 4 pages: 4 x 3 banks past the 16 slots.
+        assert_eq!(Slots::recurrent_states(16, 3, 4), Ok(16 + 12));
+        for banks in [max + 1, 1 << 40, usize::MAX] {
+            assert!(Slots::recurrent_states(1, banks, 1).is_err(), "banks {banks}");
+        }
+        // More groups than slots.
+        assert!(Slots::recurrent_states(2, 1, 3).is_err());
+        assert!(Slots::recurrent_states(usize::MAX, 1, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn decode_rows_need_their_own_slots() {
+        assert!(check_row_slots(4, 100, [(0, 10), (3, 99)].into_iter()).is_ok());
+        // Two rows of one slot (each would write its recurrent state).
+        assert!(check_row_slots(4, 100, [(1, 10), (1, 11)].into_iter()).is_err());
+        assert!(check_row_slots(4, 100, [(4, 10)].into_iter()).is_err());
+        assert!(check_row_slots(4, 100, [(0, 100)].into_iter()).is_err());
+    }
+
+    #[test]
+    fn recurrent_copies_never_collide() {
+        assert!(check_copy_pairs(10, &[(5, 0), (6, 1), (9, 2)]).is_ok());
+        assert!(check_copy_pairs(10, &[(5, 5)]).is_err());
+        assert!(check_copy_pairs(10, &[(10, 0)]).is_err());
+        assert!(check_copy_pairs(10, &[(0, 10)]).is_err());
+        // One destination twice.
+        assert!(check_copy_pairs(10, &[(5, 0), (6, 0)]).is_err());
+        // A destination another pair reads: the order would decide the value.
+        assert!(check_copy_pairs(10, &[(1, 0), (2, 1)]).is_err());
+        assert!(check_copy_pairs(10, &[(2, 1), (1, 0)]).is_err());
+        // One source to two destinations is fine.
+        assert!(check_copy_pairs(10, &[(5, 0), (5, 1)]).is_ok());
+    }
+
+    #[test]
+    fn profile_tables_are_checked() {
+        let check = |rows: &[[i32; 4]], gdn: Option<&[[i32; 4]]>, extra: usize| check_profile_tables(4, 100, 8, &ProfileStep { rows, gdn, extra });
+        // Independent rows on their own slots.
+        assert!(check(&[[0, 10, 10, 0], [1, 10, 10, 1]], None, 0).is_ok());
+        // A strip of one slot with a DeltaNet table of scratch slots, plus the extra entry.
+        let strip = [[0, 10, 10, 0], [0, 11, 11, 1]];
+        assert!(check(&strip, Some(&[[1, 10, 10, 0], [2, 11, 11, 1]]), 0).is_ok());
+        assert!(check(&strip, Some(&[[1, 10, 10, 0], [2, 11, 11, 1], [3, 10, 10, 2]]), 1).is_ok());
+        // Rows sharing a slot without a DeltaNet table: one recurrent state twice.
+        assert!(check(&strip, None, 0).is_err());
+        // A DeltaNet table naming one slot twice.
+        assert!(check(&strip, Some(&[[1, 10, 10, 0], [1, 11, 11, 1]]), 0).is_err());
+        assert!(check(&strip, Some(&[[1, 10, 10, 0], [2, 11, 11, 1], [2, 10, 10, 2]]), 1).is_err());
+        // One KV position written by two rows.
+        assert!(check(&[[0, 10, 10, 0], [0, 10, 11, 1]], Some(&[[1, 10, 10, 0], [2, 10, 11, 1]]), 0).is_err());
+        // Outside the slots, a token past the step, no rows, a short table, extra without a table.
+        assert!(check(&[[4, 10, 10, 0]], None, 0).is_err());
+        assert!(check(&[[0, 100, 10, 0]], None, 0).is_err());
+        assert!(check(&[[0, -1, 10, 0]], None, 0).is_err());
+        assert!(check(&[[0, 10, 10, 1]], None, 0).is_err());
+        assert!(check(&[], None, 0).is_err());
+        assert!(check(&strip, Some(&[[1, 10, 10, 0]]), 0).is_err());
+        assert!(check(&[[0, 10, 10, 0]], None, 1).is_err());
     }
 }

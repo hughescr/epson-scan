@@ -8,7 +8,9 @@
 //! [`char::is_whitespace`], and `\p{L}` is [`char::is_alphabetic`] without the
 //! numerics (Alphabetic also holds some combining marks, so a word with such a
 //! mark may split differently from the model's own tokenizer; `panel draft`
-//! measures the agreement on the token ids the engine wrote).
+//! measures the agreement on the token ids the engine wrote). A proposal
+//! made of such a split is only a worse guess: the engine verifies every
+//! proposed token.
 
 use std::collections::HashMap;
 
@@ -23,8 +25,48 @@ pub struct Bpe {
     merges: HashMap<(u32, u32), (u32, u32)>,
 }
 
-/// Per thread: the ids of each pre-token already encoded.
-pub type Cache = HashMap<Vec<u8>, Vec<u32>>;
+/// Per thread: the ids of each pre-token already encoded. It only saves
+/// work (an id list is the same whether cached or not), so it may be
+/// cleared at any time ([`bound_cache`]). Pre-tokens are page text: its
+/// [`Debug`] form shows only their count.
+#[derive(Clone, Default)]
+pub struct Cache(HashMap<Vec<u8>, Vec<u32>>);
+
+impl Cache {
+    pub fn new() -> Cache {
+        Cache::default()
+    }
+
+    /// Pre-tokens held.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+impl std::fmt::Debug for Cache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Cache {{ pre-tokens: {} }}", self.0.len())
+    }
+}
+
+/// Most pre-tokens a long-lived [`Cache`] keeps ([`bound_cache`]).
+pub const MAX_CACHE: usize = 1 << 14;
+
+/// Clears `cache` once it holds more than [`MAX_CACHE`] pre-tokens, so a
+/// cache that lives as long as a server stays bounded.
+pub fn bound_cache(cache: &mut Cache) {
+    if cache.len() > MAX_CACHE {
+        cache.clear();
+    }
+}
 
 /// GPT-2's byte-level alphabet: the visible character each byte is written as.
 pub fn byte_chars() -> [char; 256] {
@@ -44,15 +86,15 @@ pub fn byte_chars() -> [char; 256] {
 
 impl Bpe {
     pub fn load(path: &std::path::Path) -> Result<Bpe, String> {
-        let text = std::fs::read_to_string(path).map_err(|e| format!("--tokenizer: {e}"))?;
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         Bpe::from_json(&text)
     }
 
     pub fn from_json(text: &str) -> Result<Bpe, String> {
-        let v: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("--tokenizer: {e}"))?;
+        let v: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("tokenizer: {e}"))?;
         let chars = byte_chars();
         let unmap: HashMap<char, u8> = chars.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
-        let vocab = v.pointer("/model/vocab").and_then(|x| x.as_object()).ok_or("--tokenizer: no model.vocab")?;
+        let vocab = v.pointer("/model/vocab").and_then(|x| x.as_object()).ok_or("tokenizer: no model.vocab")?;
         let mut ids: HashMap<&str, u32> = HashMap::with_capacity(vocab.len());
         let mut bytes: Vec<Vec<u8>> = Vec::new();
         let put = |bytes: &mut Vec<Vec<u8>>, id: usize, b: Vec<u8>| {
@@ -80,7 +122,7 @@ impl Bpe {
                 byte_ids[b] = id;
             }
         }
-        let list = v.pointer("/model/merges").and_then(|x| x.as_array()).ok_or("--tokenizer: no model.merges")?;
+        let list = v.pointer("/model/merges").and_then(|x| x.as_array()).ok_or("tokenizer: no model.merges")?;
         let mut merges = HashMap::with_capacity(list.len());
         for (rank, m) in list.iter().enumerate() {
             let (a, b) = match m {
@@ -121,13 +163,13 @@ impl Bpe {
         let mut out = Vec::with_capacity(text.len() / 3 + 1);
         for piece in pretokenize(&text) {
             let b = piece.as_bytes();
-            if let Some(ids) = cache.get(b) {
+            if let Some(ids) = cache.0.get(b) {
                 out.extend_from_slice(ids);
                 continue;
             }
             let ids = self.merge(b);
             out.extend_from_slice(&ids);
-            cache.insert(b.to_vec(), ids);
+            cache.0.insert(b.to_vec(), ids);
         }
         out
     }

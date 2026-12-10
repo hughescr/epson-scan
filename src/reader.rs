@@ -207,6 +207,249 @@ pub struct BatchItem<'a> {
     /// keeps the page's resolution). An engine reader caps its resolution
     /// with it; other readers ignore it.
     pub dpi: f64,
+    /// For a whole page sent to a reader that [wants hints](Reader::wants_hints):
+    /// the page's text from Apple Vision once Vision has read it
+    /// ([`PageHint`]). Other items and readers have `None`.
+    pub hint: Option<&'a PageHint>,
+}
+
+/// A page's text from Apple Vision as a hint for a reader that drafts from
+/// it (`engine:ovis` with speculative decoding). The pipeline settles it
+/// once, after Vision's recognition call returns: with the page's text, cut
+/// to [`PageHint::MAX_BYTES`] ([`set`](Self::set)), or as "no hint will
+/// come" ([`close`](Self::close): Vision did not read the page, the run is
+/// stopping, no reader still wants hints, or the page was turned and its
+/// request as shown has a cell of its own); a run that unwinds before
+/// that closes every cell. The reader waits for its pages' cells to settle
+/// ([`wait`](Self::wait), with a deadline of its own as the last resort)
+/// before it builds their request, then takes the text, and that spends the
+/// cell: its text is released, and a later `set` keeps nothing. Page text:
+/// its [`Debug`] form shows only its length.
+#[derive(Default)]
+pub struct PageHint {
+    slot: std::sync::Mutex<HintSlot>,
+    /// Notified when the cell settles.
+    settled: std::sync::Condvar,
+    /// How many calls are in [`wait`](Self::wait) now ([`waiters`](Self::waiters)).
+    waiters: std::sync::atomic::AtomicUsize,
+}
+
+/// What a [`PageHint`] holds (page text: no `Debug`).
+#[derive(Clone, Default, PartialEq)]
+enum HintSlot {
+    /// Not settled yet.
+    #[default]
+    Waiting,
+    Text(String),
+    /// No hint will come.
+    Closed,
+    /// Taken for a request (or set aside): nothing more is kept.
+    Spent,
+}
+
+/// How a wait for a [`PageHint`] ended ([`PageHint::wait`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HintWait {
+    /// The cell is settled: its text is there, or no hint will come.
+    Settled,
+    /// The deadline passed first; the cell may still be waiting.
+    TimedOut,
+    /// The stop flag was set first.
+    Stopped,
+}
+
+impl PageHint {
+    /// The most text a hint keeps, in bytes of UTF-8 (the engine server's
+    /// bound; a longer text is cut at a character boundary).
+    pub const MAX_BYTES: usize = engine::MAX_HINT_BYTES;
+
+    /// An empty cell (no text yet).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn slot(&self) -> std::sync::MutexGuard<'_, HintSlot> {
+        self.slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Settles a waiting cell as `to` and wakes its waiters; a cell already
+    /// settled (or spent) keeps what it has. Returns whether this call
+    /// settled it.
+    fn settle(&self, to: impl FnOnce() -> HintSlot) -> bool {
+        let mut slot = self.slot();
+        if *slot != HintSlot::Waiting {
+            return false;
+        }
+        *slot = to();
+        drop(slot);
+        self.settled.notify_all();
+        true
+    }
+
+    /// Sets the text, cut to [`PageHint::MAX_BYTES`] at a character
+    /// boundary, if the cell is waiting: the first call (or
+    /// [`close`](Self::close)) wins, and a cell already spent keeps nothing.
+    pub fn set(&self, mut text: String) {
+        self.settle(|| {
+            text.truncate(engine::cut_hint(&text, Self::MAX_BYTES).len());
+            HintSlot::Text(text)
+        });
+    }
+
+    /// Settles a waiting cell with no text: no hint will come for its page.
+    /// A cell already settled keeps what it has. Returns whether this call
+    /// closed it (the cell was still waiting), under the cell's lock: a
+    /// count of these is a count of pages that got no hint.
+    pub fn close(&self) -> bool {
+        self.settle(|| HintSlot::Closed)
+    }
+
+    /// How many calls are in [`wait`](Self::wait) on this cell now: one
+    /// counts from the moment it holds the cell's lock (so a later settle
+    /// wakes it) until it returns. Lets a test act only once a reader is
+    /// known to wait.
+    #[must_use]
+    pub fn waiters(&self) -> usize {
+        self.waiters.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether the cell is settled: set, closed or spent (nothing more will
+    /// come for it).
+    #[must_use]
+    pub fn is_settled(&self) -> bool {
+        *self.slot() != HintSlot::Waiting
+    }
+
+    /// Waits until the cell is settled, `until` passes, or `stop` is set.
+    /// Each time it looks (on entry and on every wake), it looks in that
+    /// order and returns the first that holds: a settled cell is
+    /// [`HintWait::Settled`] even with the stop set or the deadline passed,
+    /// and a stop is [`HintWait::Stopped`] even past the deadline. A
+    /// condition variable wakes the wait when the cell settles; with a stop
+    /// flag the wait also looks at the flag every [`engine::STOP_SLICE`]
+    /// (the flag has no way to wake it), so a stop is seen within that.
+    pub fn wait(&self, until: Instant, stop: Option<&std::sync::atomic::AtomicBool>) -> HintWait {
+        /// Counts the wait in [`PageHint::waiters`] until it returns.
+        struct Counted<'c>(&'c std::sync::atomic::AtomicUsize);
+        impl Drop for Counted<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let mut slot = self.slot();
+        self.waiters
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _counted = Counted(&self.waiters);
+        loop {
+            if *slot != HintSlot::Waiting {
+                return HintWait::Settled;
+            }
+            if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::SeqCst)) {
+                return HintWait::Stopped;
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return HintWait::TimedOut;
+            }
+            let slice = if stop.is_some() {
+                left.min(engine::STOP_SLICE)
+            } else {
+                left
+            };
+            slot = match self.settled.wait_timeout(slot, slice) {
+                Ok((slot, _)) => slot,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+    }
+
+    /// The text for the page's request, if it has been set; either way the
+    /// cell is spent (its text released, later `set`s ignored).
+    #[must_use]
+    pub fn take(&self) -> Option<String> {
+        let taken = std::mem::replace(&mut *self.slot(), HintSlot::Spent);
+        // A cell taken while still waiting (its wait timed out) is settled
+        // now: wake anyone else waiting on it.
+        self.settled.notify_all();
+        match taken {
+            HintSlot::Text(text) => Some(text),
+            HintSlot::Waiting | HintSlot::Closed | HintSlot::Spent => None,
+        }
+    }
+
+    /// Bytes of text the cell holds now (0: none).
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match &*self.slot() {
+            HintSlot::Text(text) => text.len(),
+            HintSlot::Waiting | HintSlot::Closed | HintSlot::Spent => 0,
+        }
+    }
+
+    /// The cell holds no text.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The hint of a Vision page: each line's words joined with spaces, the
+    /// lines with newlines, in the order Vision gave them, cut to
+    /// [`PageHint::MAX_BYTES`] at a character boundary (built no further
+    /// than that).
+    #[must_use]
+    pub fn vision_text(page: &crate::vision::Page) -> String {
+        let mut out = String::new();
+        let mut line = String::new();
+        for words in page.lines.iter().map(|l| &l.words) {
+            if out.len() > Self::MAX_BYTES {
+                break;
+            }
+            line.clear();
+            for (n, word) in words.iter().enumerate() {
+                if n > 0 {
+                    line.push(' ');
+                }
+                line.push_str(&word.text);
+                if out.len() + line.len() > Self::MAX_BYTES {
+                    break;
+                }
+            }
+            if line.is_empty() {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&line);
+        }
+        out.truncate(engine::cut_hint(&out, Self::MAX_BYTES).len());
+        out
+    }
+}
+
+impl std::fmt::Debug for PageHint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &*self.slot() {
+            HintSlot::Waiting => f.write_str("PageHint(not set)"),
+            HintSlot::Text(text) => write!(f, "PageHint({} bytes)", text.len()),
+            HintSlot::Closed => f.write_str("PageHint(none coming)"),
+            HintSlot::Spent => f.write_str("PageHint(spent)"),
+        }
+    }
+}
+
+impl PartialEq for PageHint {
+    fn eq(&self, other: &Self) -> bool {
+        if std::ptr::eq(self, other) {
+            return true;
+        }
+        // One lock at a time, never both.
+        let mine = self.slot().clone();
+        mine == *other.slot()
+    }
 }
 
 /// How a batch reader of `block` scope wants its crops cut into strips
@@ -299,9 +542,23 @@ pub trait Reader: Send + Sync {
 
     /// Whether this batch reader of `page` scope wants its pages reshaped
     /// (an opt-in input policy of `engine:ovis`). `None` (the default): the
-    /// page is sent as scanned, and does not wait for Vision.
+    /// page is sent as scanned, and is queued before Vision answers (a
+    /// reader that [wants hints](Self::wants_hints) may then wait for them
+    /// in its call).
     fn page_policy(&self) -> Option<PagePolicy> {
         None
+    }
+
+    /// Whether this batch reader of `page` scope takes each page's text
+    /// from Vision as a hint ([`BatchItem::hint`]; `engine:ovis` with
+    /// speculative decoding). `false` (the default): the pipeline makes no
+    /// hints. Asked when a document starts and again when Vision is done
+    /// (the answer may turn `false` meanwhile: then every cell is closed
+    /// with no hint). The pipeline settles every cell it makes, so a reader
+    /// that wants hints may wait for its pages' cells ([`PageHint::wait`])
+    /// before it sends them.
+    fn wants_hints(&self) -> bool {
+        false
     }
 
     /// A new document starts: the pipeline calls this once per document,

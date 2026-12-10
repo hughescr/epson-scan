@@ -134,11 +134,14 @@ than 20 characters in all is read once more upside down, which finds pages
 whose upside-down text Vision does not read. Layout, crops, masks, the
 readers, the tiebreaker's pictures and the PDF all use the page as Vision
 read it last: upright when it was turned. The PDF page is shown that way and
-its text layer lies on the printed words. An upright page is read once, as
-before; a turned page is read a second time, upright. A page reader is sent
-an untagged page before Vision has answered, so that it reads while Vision
-works; a page that is then turned is sent again as shown, and the first
-reading is dropped (one extra page-reader call per turned page).
+its text layer lies on the printed words. An upright page is read once; a
+turned page is read a second time, upright. A page reader is sent an
+untagged page before Vision has answered, so that it reads while Vision
+works (`engine:ovis` with speculative decoding starts its server then and
+sends the page once Vision has read it, for its hint); a page that is then
+turned is sent again as shown, and the first reading is dropped (one extra
+page-reader call per turned page; the hint goes with the request as shown,
+whose reading is kept).
 `--orientation off` leaves pages as scanned (the EXIF tag is still applied),
 and `--orientation 90|180|270` turns every page that much clockwise, for
 testing (`0` is the same as `off`, but still reports what detection found).
@@ -871,9 +874,11 @@ Limits that are known and not yet checked on real scans:
   interpolation, and its PNG is what the engine reads.
 - A page waits for Vision before it is sent to the engine when either option
   is on, because the policy needs Vision's words. Without the options the
-  engine reads while Vision works, as before. The pages are reshaped on their
-  own threads while the blocks for the other readers are cut, so neither
-  waits for the other. The memory a page takes to reshape (width x height x 8
+  page is handed to the engine while Vision works, and the engine starts
+  its server then; with speculative decoding (below, on by default) the
+  request still waits for Vision's text of its pages. The pages are
+  reshaped on their own threads while the blocks for the other readers are
+  cut, so neither waits for the other. The memory a page takes to reshape (width x height x 8
   bytes) is held in the 256 MiB crop budget while it is reshaped, so the pages
   reshaped at once are bounded by bytes (and by 4 threads), and the reshaped
   pages count against the same budget, the 64-page batch and the batch
@@ -883,6 +888,62 @@ Limits that are known and not yet checked on real scans:
   there as stopped, unread.
 - The reading is plain text that is matched to Vision's words by their order,
   so nothing is mapped back to the page's own pixels.
+
+Speculative decoding (`engine:ovis` only): `--ovis-spec` / `--no-ovis-spec`
+(`ovis_spec`, default on). With it on, the reader asks `ovis-serve` to
+decode in verify rounds: while at most 4 pages decode together, each round
+feeds every page's last token plus up to 3 proposed next tokens, and keeps
+the proposals that equal the model's own choices plus one token more, so one
+step can emit several tokens per page. The text is exactly the text without
+it, whatever is proposed. The engine drafts the proposals itself while it
+decodes, from the page's own output (a repeat of what it wrote earlier) and
+from a hint: the page's text from Vision (each line's words joined with
+spaces, the lines with newlines, in Vision's order, cut to 32 KiB), sent
+with the page. The hint is made once Vision's recognition call for the run
+has returned, and released once the page's request is built. Every page
+waits for it: the engine's server starts (and loads its model) while
+Vision reads, as without the option, but a request is built only once each
+of its pages has its hint or is known to get none (Vision did not read the
+page, the run is stopping, or the server does not offer speculative
+decoding). So a page stored upright in a run without `--duplex`, or the
+one side left of a sheet whose other side was dropped as blank, waits for
+Vision as a side of a `--duplex` sheet or a reshaped page does, and a
+page that Vision turns has its hint on the request as shown. A page goes
+without a hint when Vision did not read it or found no text on it, when
+the hints would push the request header past the server's 1 MiB (they are
+left out from the last page back), when the wait reaches its last resort
+(below), or when the server does not offer speculative decoding. A
+request waits only for its own pages: a batch is split into requests by
+the server's limits alone, with or without the option. While a request
+waits, the GPU is free for the engine requests of another run in the same
+process; the batches queued behind it in its own run wait for it. As a
+last resort a request waits at most 10 minutes from the start of its
+batch call, then sends its pages without the hints that have not come,
+and the run's log says how many did not. A stop ends the wait within
+0.1 s: no request is sent. While more than 4 pages decode
+together (a request of more pages keeps up to 16 decoding), the engine
+decodes plain until 4 are left. Speculative decoding is only a speed-up:
+whatever goes wrong in it (its tokenizer does not load, its state does not
+fit the memory budget, a drafter fails), the engine decodes those pages
+plain and reads them the same. `--no-ovis-spec` turns it off and also stops
+`scand` making, waiting for and sending hints: pages go to the engine
+while Vision reads them. A server that does not offer it (one older than
+it, or `ovis-serve --no-spec`) gets the plain request without a wait, and
+`scand` makes no more hints for the run once it knows.
+
+Measured on the synthetic pages (`scand process --reader engine:ovis`
+against `--no-ovis-spec`, 25 pages, 3 interleaved repeats): documents of 2
+pages with `--duplex` ran 1.19 times faster end to end and decoded 1.62
+times faster (medians), 4 pages with `--duplex` 1.13 and 1.47 times, 10
+pages with `--duplex` (rounds only once 4 are left) 1.06 and 1.20 times,
+all with the GPU clock at 1368-1379 MHz; single pages without `--duplex`
+(each waiting for its hint), in a later session with the GPU clock at
+1229-1292 MHz, 1.20-1.28 and 1.68-1.74 times (per repeat). The readings
+were byte for byte the same on all 362 pages (documents of 2, `--duplex`).
+A single page's first request goes about 1 s after the job's start, once
+its server is up (Vision reads the page meanwhile); a 4-page document's
+about 0.5 s later, as Vision reads its pages (`engine/ovis/ARCHITECTURE.md`,
+3.7).
 
 How they run: each engine is one child process per reader, started with the
 first batch of a run (or of the daemon's first document) and kept until
@@ -1542,8 +1603,8 @@ The keys are `readers`, `tiebreaks`, `tiebreak_context`, `tiebreak_omissions`
 `shutdown_wait_seconds`, `max_side_mib`, `max_job_mib`, `max_sides`,
 `scan_deadline_seconds`, `min_free_mib`, `engine_dir`, `paddle_max_dpi`,
 `paddle_min_pixels`, `paddle_strip_lines`, `paddle_request_items`,
-`ovis_max_pixels`, `ovis_glyph_px` and `ovis_compact` (see **Local engine
-readers**). Each key is the flag of the same
+`ovis_max_pixels`, `ovis_glyph_px`, `ovis_compact` and `ovis_spec` (see
+**Local engine readers**). Each key is the flag of the same
 name where there is one (`settle_seconds` is `--settle`,
 `reader_timeout_seconds` is `--reader-timeout`, and so on), and the scan
 settings mean what they mean for `scand scan`. `scanner_address` is a numeric

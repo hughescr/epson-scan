@@ -9,6 +9,17 @@
 //! token ids (space-separated, the stop token included) to `DIR/<stem>.tokens`.
 //! `--vision-f32` runs the vision encoder at reference precision (about 3x
 //! slower) instead of the default f16-operand path.
+//! `--spec-drafts FILE` (developer option, off by default) decodes in
+//! speculative verify rounds, replaying the proposals of FILE (`panel draft
+//! --dump-drafts`, format in `ovis_engine::spec`) for each image whose file
+//! stem is a page id there; the tokens are the same as without it.
+//! `--spec-live` decodes in verify rounds with proposals drafted while the
+//! pages decode (`ReadOptions::live`, as `ovis-serve` does for a request
+//! that asks for `spec`), each page's hint read from `DIR/<file stem>.txt`
+//! with `--hints DIR` (`panel draft --dump-hints`; no file: no hint). With
+//! `--rows P` it decodes P pages together. Each run prints one `run` line
+//! (decode GPU and wall seconds, output tokens, steps) and, with either
+//! option, the verify rounds' tokens-per-round and rows-per-round counts.
 //!
 //! Pages cycle through the given images until there are N (default: one
 //! per image). The first W runs (default 1) are warm-up; timings are the
@@ -30,7 +41,7 @@ use std::path::Path;
 
 use ovis_engine::{Engine, PageText, ReadOptions, Timings, profile};
 
-const USAGE: &str = "usage: ovis-read [--pages N] [--runs R] [--warmup W] [--batch B] [--rows R] [--kv-budget-mib M] [--max-pixels P] [--max-tokens T] [--repeat-span S] [--raw] [--out DIR] [--ref DIR] [--truth] [--vision-f32] IMAGE...";
+const USAGE: &str = "usage: ovis-read [--pages N] [--runs R] [--warmup W] [--batch B] [--rows R] [--kv-budget-mib M] [--max-pixels P] [--max-tokens T] [--repeat-span S] [--raw] [--out DIR] [--ref DIR] [--truth] [--vision-f32] [--spec-drafts FILE | --spec-live [--hints DIR]] IMAGE...";
 
 struct Args {
     pages: Option<usize>,
@@ -41,6 +52,9 @@ struct Args {
     refdir: Option<String>,
     truth: bool,
     vision_f32: bool,
+    spec_drafts: Option<String>,
+    spec_live: bool,
+    hints: Option<String>,
     images: Vec<String>,
 }
 
@@ -49,8 +63,20 @@ fn num(v: Option<String>) -> Result<usize, String> {
 }
 
 fn parse() -> Result<Args, String> {
-    let mut a =
-        Args { pages: None, runs: 1, warmup: 1, opts: ReadOptions::default(), out: None, refdir: None, truth: false, vision_f32: false, images: vec![] };
+    let mut a = Args {
+        pages: None,
+        runs: 1,
+        warmup: 1,
+        opts: ReadOptions::default(),
+        out: None,
+        refdir: None,
+        truth: false,
+        vision_f32: false,
+        spec_drafts: None,
+        spec_live: false,
+        hints: None,
+        images: vec![],
+    };
     let mut it = std::env::args().skip(1);
     while let Some(s) = it.next() {
         match s.as_str() {
@@ -68,11 +94,14 @@ fn parse() -> Result<Args, String> {
             "--ref" => a.refdir = Some(it.next().ok_or(USAGE)?),
             "--truth" => a.truth = true,
             "--vision-f32" => a.vision_f32 = true,
+            "--spec-drafts" => a.spec_drafts = Some(it.next().ok_or(USAGE)?),
+            "--spec-live" => a.spec_live = true,
+            "--hints" => a.hints = Some(it.next().ok_or(USAGE)?),
             "-h" | "--help" => return Err(USAGE.into()),
             _ => a.images.push(s),
         }
     }
-    if a.images.is_empty() {
+    if a.images.is_empty() || (a.spec_live && a.spec_drafts.is_some()) || (a.hints.is_some() && !a.spec_live) {
         return Err(USAGE.into());
     }
     Ok(a)
@@ -112,7 +141,7 @@ fn mmm(v: &[f64], per: f64) -> (f64, f64, f64) {
 }
 
 fn main() -> Result<(), String> {
-    let args = parse()?;
+    let mut args = parse()?;
     let t = std::time::Instant::now();
     let mut eng = Engine::load(&ovis_engine::default_model_dir()).map_err(|e| e.to_string())?;
     if args.vision_f32 {
@@ -122,6 +151,24 @@ fn main() -> Result<(), String> {
     let files: Vec<Vec<u8>> = args.images.iter().map(|p| std::fs::read(p).map_err(|e| format!("{p}: {e}"))).collect::<Result<_, _>>()?;
     let n = args.pages.unwrap_or(files.len());
     let pages: Vec<&[u8]> = (0..n).map(|i| files[i % files.len()].as_slice()).collect();
+    if let Some(path) = &args.spec_drafts {
+        let f = ovis_engine::spec::load(Path::new(path))?;
+        let id = |p: &str| Path::new(p).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let per: Vec<_> = (0..n).map(|i| f.pages.get(&id(&args.images[i % files.len()])).cloned()).collect();
+        println!("verify rounds: k {} ({}), proposals for {} of {n} pages", f.k, f.drafter, per.iter().filter(|p| p.is_some()).count());
+        args.opts.spec = Some(ovis_engine::spec::Replay { k: f.k, pages: per });
+    }
+    if args.spec_live {
+        let id = |p: &str| Path::new(p).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let hint =
+            |i: usize| args.hints.as_ref().and_then(|d| std::fs::read_to_string(Path::new(d).join(format!("{}.txt", id(&args.images[i % files.len()])))).ok());
+        let hints: Vec<Option<String>> = (0..n).map(hint).collect();
+        let live = ovis_engine::spec::Live { hints, ..ovis_engine::spec::Live::default() };
+        let t = std::time::Instant::now();
+        let tok = eng.tokenizer().map(|_| t.elapsed().as_secs_f64());
+        println!("verify rounds: k {} live, at most {} pages; {live:?}; tokenizer {tok:?} s", live.k, live.max_pages);
+        args.opts.live = Some(live);
+    }
     println!(
         "device {} | load {load_s:.3}s | {n} pages | max_pixels {} | batch {} | decode rows {} | max_tokens {}",
         eng.model.gpu.device_name(),
@@ -144,6 +191,31 @@ fn main() -> Result<(), String> {
     for run in 0..args.warmup + args.runs {
         let (res, tm) = eng.read_pages_timed(&pages, &args.opts);
         digests.push(token_digest(&res));
+        let d = &tm.decode;
+        println!(
+            "run {run}{}: decode gpu {:.3} s wall {:.3} s | output tokens {} | steps {} | row-steps {} | bank copies {:.4} s",
+            if run < args.warmup { " (warm-up)" } else { "" },
+            tm.decode_gpu,
+            tm.decode_wall,
+            tm.out_tokens,
+            tm.decode_steps,
+            d.row_steps,
+            d.copy_s
+        );
+        if args.opts.spec.is_some() || args.opts.live.is_some() {
+            let rounds: usize = d.round_tokens.iter().sum();
+            let tokens: usize = d.round_tokens.iter().enumerate().map(|(t, &c)| if t == 0 { 8 * c } else { t * c }).sum();
+            let fmt = |v: &[usize], skip: usize| v.iter().enumerate().skip(skip).map(|(i, c)| format!("{i}:{c}")).collect::<Vec<_>>().join(" ");
+            println!(
+                "  page-rounds {rounds}, {:.3} tokens per page-round (8+: {}); proposed {} accepted {}; tokens per page-round {}; rows per round {}",
+                tokens as f64 / rounds.max(1) as f64,
+                d.round_tokens[0],
+                d.drafted,
+                d.accepted,
+                fmt(&d.round_tokens, 1),
+                fmt(&d.round_rows, 1)
+            );
+        }
         if let Some(rec) = eng.model.gpu.take_profile()
             && run >= args.warmup
         {

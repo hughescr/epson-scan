@@ -49,6 +49,7 @@
 //! | `ovis_max_pixels` | `--ovis-max-pixels`: `engine:ovis` reads pages scaled down to at most this many pixels, 200704 to 16777216 | 4194304 |
 //! | `ovis_glyph_px` | `--ovis-glyph-px`: `engine:ovis` reads each page scaled so that its smallest print is this many pixels tall, 0 (off) or 14 to 32 | 0 (off) |
 //! | `ovis_compact` | `--ovis-compact`: `engine:ovis` reads each page cropped to its ink with its blank bands shrunk | false |
+//! | `ovis_spec` | `--ovis-spec` / `--no-ovis-spec`: `engine:ovis` decodes with speculative decoding, drafting from each page's text from Vision (same text) | true ([`crate::reader::engine::DEFAULT_OVIS_SPEC`]) |
 //!
 //! # Trust
 //!
@@ -78,11 +79,11 @@ use crate::pipeline::DEFAULT_WORKERS;
 use crate::pipeline::cli::{MAX_WORKERS, parse_tiebreaks};
 use crate::publish::{check_private_dir, current_uid, read_regular_nofollow};
 use crate::reader::engine::{
-    DEFAULT_OVIS_COMPACT, DEFAULT_OVIS_GLYPH_PX, DEFAULT_OVIS_MAX_PIXELS, DEFAULT_PADDLE_MAX_DPI,
-    DEFAULT_PADDLE_MIN_PIXELS, DEFAULT_PADDLE_STRIP_LINES, EngineOptions, MAX_OVIS_GLYPH_PX,
-    MAX_OVIS_MAX_PIXELS, MAX_PADDLE_MAX_DPI, MAX_PADDLE_MIN_PIXELS, MAX_PADDLE_STRIP_LINES,
-    MIN_OVIS_GLYPH_PX, MIN_OVIS_MAX_PIXELS, MIN_PADDLE_MAX_DPI, MIN_PADDLE_MIN_PIXELS,
-    MIN_PADDLE_STRIP_LINES,
+    DEFAULT_OVIS_COMPACT, DEFAULT_OVIS_GLYPH_PX, DEFAULT_OVIS_MAX_PIXELS, DEFAULT_OVIS_SPEC,
+    DEFAULT_PADDLE_MAX_DPI, DEFAULT_PADDLE_MIN_PIXELS, DEFAULT_PADDLE_STRIP_LINES, EngineOptions,
+    MAX_OVIS_GLYPH_PX, MAX_OVIS_MAX_PIXELS, MAX_PADDLE_MAX_DPI, MAX_PADDLE_MIN_PIXELS,
+    MAX_PADDLE_STRIP_LINES, MIN_OVIS_GLYPH_PX, MIN_OVIS_MAX_PIXELS, MIN_PADDLE_MAX_DPI,
+    MIN_PADDLE_MIN_PIXELS, MIN_PADDLE_STRIP_LINES,
 };
 use crate::reader::engine::{
     DEFAULT_PADDLE_REQUEST_ITEMS, MAX_PADDLE_REQUEST_ITEMS, MIN_PADDLE_REQUEST_ITEMS,
@@ -216,10 +217,11 @@ pub struct Raw {
     pub ovis_max_pixels: Option<u64>,
     pub ovis_glyph_px: Option<u64>,
     pub ovis_compact: Option<bool>,
+    pub ovis_spec: Option<bool>,
 }
 
 /// Every key the file knows, in the order the printed form lists them.
-const KNOWN_KEYS: [&str; 45] = [
+const KNOWN_KEYS: [&str; 46] = [
     "readers",
     "tiebreaks",
     "tiebreak_context",
@@ -265,6 +267,7 @@ const KNOWN_KEYS: [&str; 45] = [
     "ovis_max_pixels",
     "ovis_glyph_px",
     "ovis_compact",
+    "ovis_spec",
 ];
 
 fn bad(key: &str, why: impl Into<String>) -> ConfigError {
@@ -388,6 +391,7 @@ impl Raw {
                 "ovis_max_pixels" => raw.ovis_max_pixels = Some(as_uint(key, v)?),
                 "ovis_glyph_px" => raw.ovis_glyph_px = Some(as_uint(key, v)?),
                 "ovis_compact" => raw.ovis_compact = Some(as_bool(key, v)?),
+                "ovis_spec" => raw.ovis_spec = Some(as_bool(key, v)?),
                 _ => return Err(ConfigError::UnknownKey(key.to_owned())),
             }
         }
@@ -443,6 +447,7 @@ impl Raw {
             ovis_max_pixels: over.ovis_max_pixels.or(self.ovis_max_pixels),
             ovis_glyph_px: over.ovis_glyph_px.or(self.ovis_glyph_px),
             ovis_compact: over.ovis_compact.or(self.ovis_compact),
+            ovis_spec: over.ovis_spec.or(self.ovis_spec),
         }
     }
 }
@@ -582,6 +587,10 @@ pub fn parse_flags(args: &[OsString]) -> Result<DaemonArgs, ConfigError> {
             "--ovis-max-pixels" => once(&mut f.ovis_max_pixels, option, whole(&value()?)?)?,
             "--ovis-glyph-px" => once(&mut f.ovis_glyph_px, option, whole(&value()?)?)?,
             "--ovis-compact" => f.ovis_compact = Some(true),
+            "--ovis-spec" | "--no-ovis-spec" => {
+                f.ovis_spec =
+                    crate::reader::engine::spec_flag(option, f.ovis_spec).map_err(flag)?;
+            }
             other => return Err(flag(format!("unknown option {other}"))),
         }
     }
@@ -686,6 +695,9 @@ pub struct Config {
     /// Whether `engine:ovis` pages are cropped to their ink with their blank
     /// bands shrunk.
     pub ovis_compact: bool,
+    /// Whether `engine:ovis` decodes with speculative decoding, drafting
+    /// from each page's text from Vision.
+    pub ovis_spec: bool,
 }
 
 /// Whether `ip` may be configured as the scanner's address: a unicast
@@ -1012,6 +1024,7 @@ impl Config {
             ovis_max_pixels,
             ovis_glyph_px,
             ovis_compact: raw.ovis_compact.unwrap_or(DEFAULT_OVIS_COMPACT),
+            ovis_spec: raw.ovis_spec.unwrap_or(DEFAULT_OVIS_SPEC),
         };
         config
             .engine_options()
@@ -1056,6 +1069,7 @@ impl Config {
             ovis_max_pixels: self.ovis_max_pixels,
             ovis_glyph_px: self.ovis_glyph_px,
             ovis_compact: self.ovis_compact,
+            ovis_spec: self.ovis_spec,
         }
     }
 
@@ -1135,6 +1149,7 @@ impl Config {
             "ovis_max_pixels": self.ovis_max_pixels,
             "ovis_glyph_px": self.ovis_glyph_px,
             "ovis_compact": self.ovis_compact,
+            "ovis_spec": self.ovis_spec,
         });
         if let (Some(first), serde_json::Value::Object(rest)) = (object.as_object_mut(), rest) {
             first.extend(rest);

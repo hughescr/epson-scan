@@ -14,10 +14,16 @@
 //! A page's text does not depend on which other pages share its job, chunk
 //! or decode steps (see the batch-invariance note in `kernels/text.metal`).
 
+use std::panic::catch_unwind;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use lookup_draft::bpe::Bpe;
+use lookup_draft::live::Hint;
+
+use crate::fault::{self, Faults};
 use crate::preprocess::{self, Grid, PATCH_DIM, Rgb8};
-use crate::text::{DecodeBuf, Decoder, KV_BYTES_PER_POSITION, PrefillBuf, RowInit, Slots, StepError};
+use crate::text::{DecodeBuf, DecodeStats, Decoder, KV_BYTES_PER_POSITION, MAX_ROUND_ROWS, PrefillBuf, RECURRENT_BYTES, RowInit, Slots, StepError};
 use crate::tokenizer::{self, Detokenizer};
 use crate::vision::VisionBatch;
 use crate::{Model, prompt};
@@ -74,6 +80,28 @@ pub struct ReadOptions {
     /// a runaway, read as not stopped, as if it had hit its token limit
     /// ([`crate::repeat`]). 0: off.
     pub repeat_span: usize,
+    /// Developer option (`None`, plain decode, by default): decode in
+    /// speculative verify rounds with proposals replayed from a file
+    /// ([`crate::spec`]). Same tokens; `k` is 1 to [`crate::spec::MAX_K`]
+    /// (else every page fails); each slot gets `k` state banks (20 MB each,
+    /// counted with the KV cache against `kv_budget`) and a round holds up
+    /// to 16 rows ([`crate::text::MAX_ROUND_ROWS`]; while more pages than
+    /// that decode, plain steps).
+    pub spec: Option<crate::spec::Replay>,
+    /// `None` (plain decode) by default: decode in speculative verify
+    /// rounds with proposals drafted while each page decodes, from its hint
+    /// and its own output ([`crate::spec::Live`]): up to `k` proposals per
+    /// round while at most `max_pages` pages decode together, plain steps
+    /// while more do. Same tokens. `k` groups of state banks for
+    /// `min(max_pages, rows)` pages (20 MB each, counted with the KV cache
+    /// against `kv_budget`); the model's tokenizer is loaded on first use
+    /// ([`Engine::tokenizer`]). An optimisation only: a tokenizer that does
+    /// not load, banks that do not fit the budget even at one row, or
+    /// buffers that cannot be allocated leave the job exactly as plain
+    /// decode (plain rows, no hints indexed); a hint whose indexing panics
+    /// is dropped, and a page whose drafter panics decodes on without
+    /// proposals. Not with `spec` (every page fails).
+    pub live: Option<crate::spec::Live>,
 }
 
 impl Default for ReadOptions {
@@ -88,6 +116,8 @@ impl Default for ReadOptions {
             kv_budget: DEFAULT_KV_BUDGET,
             postprocess: true,
             repeat_span: crate::repeat::SPAN,
+            spec: None,
+            live: None,
         }
     }
 }
@@ -126,23 +156,54 @@ pub struct Timings {
     pub decode_steps: usize,
     /// Decode rows of the job ([`decode_rows`]).
     pub rows: usize,
+    /// The decoder's counts (verify-round distributions with `spec` or `live`).
+    pub decode: DecodeStats,
+    /// Verify rounds with live proposals were on (`live`, with the tokenizer loaded).
+    pub live: bool,
+    /// Pages whose hint was indexed (`live` on, a hint that is not empty;
+    /// one whose indexing panicked is not counted).
+    pub hinted: usize,
 }
 
-/// Loaded model plus detokeniser; reuse across jobs.
+/// Loaded model plus detokeniser; reuse across jobs. The tokenizer of live
+/// proposals ([`ReadOptions::live`]) is loaded the first time a job asks
+/// for them.
 pub struct Engine {
     pub model: Model,
     pub detok: Detokenizer,
+    dir: std::path::PathBuf,
+    bpe: OnceLock<Result<Arc<Bpe>, String>>,
 }
 
-/// CPU-side result for one chunk: patchified pixels of the pages that decoded.
+/// CPU-side result for one chunk: patchified pixels of the pages that
+/// decoded, and their hints (live proposals) in the same order.
 struct Prepared {
     pages: Vec<usize>,
     pixels: Vec<f32>,
+    hints: Vec<Option<Arc<Hint>>>,
     failed: Vec<(usize, Error)>,
     secs: f64,
 }
 
-fn prepare(images: &[&[u8]], idx: &[usize], grid: Grid, limits: (usize, usize)) -> Prepared {
+/// Each page of `pages`' hint, indexed ([`Hint::new`]): `None` without
+/// live proposals, without a hint, or for an empty one. A panic while a
+/// page's hint is indexed drops that hint only: the page drafts from its own
+/// output, with the same tokens.
+fn index_hints(pages: &[usize], hints: Option<&[Option<String>]>, faults: Faults) -> Vec<Option<Arc<Hint>>> {
+    pages
+        .iter()
+        .map(|&i| {
+            let text = hints.and_then(|h| h.get(i)).and_then(Option::as_deref).filter(|h| !h.is_empty())?;
+            catch_unwind(|| {
+                assert!(faults.hint != Some(i), "injected hint fault");
+                Arc::new(Hint::new(text))
+            })
+            .ok()
+        })
+        .collect()
+}
+
+fn prepare(images: &[&[u8]], idx: &[usize], grid: Grid, limits: (usize, usize), hints: Option<&[Option<String>]>, faults: Faults) -> Prepared {
     let t = Instant::now();
     let per = grid.patches() * PATCH_DIM;
     let decoded: Vec<Result<Rgb8, String>> = std::thread::scope(|s| {
@@ -168,7 +229,8 @@ fn prepare(images: &[&[u8]], idx: &[usize], grid: Grid, limits: (usize, usize)) 
             s.spawn(move || preprocess::patchify(img, grid, out));
         }
     });
-    Prepared { pages, pixels, failed, secs: t.elapsed().as_secs_f64() }
+    let hints = index_hints(&pages, hints, faults);
+    Prepared { pages, pixels, hints, failed, secs: t.elapsed().as_secs_f64() }
 }
 
 /// The prompt of one grid: ids, the `[3][l]` MRoPE table, and the position
@@ -211,6 +273,58 @@ pub fn decode_rows(pages: usize, cap: usize, max_rows: usize, budget: usize) -> 
     (1..=most).rev().find(|&r| kv_bytes(r, cap) <= budget).unwrap_or(1)
 }
 
+/// State banks per page and the most pages in verify rounds that a job's
+/// options ask for: `(0, 0)` without verify rounds; the replay's `k` (1 to
+/// [`crate::spec::MAX_K`]) for up to [`MAX_ROUND_ROWS`] pages; or the live
+/// options' `k` (1 to [`crate::spec::MAX_K`]) for up to their `max_pages`
+/// (1 to [`MAX_ROUND_ROWS`]). Replay and live together are refused.
+fn spec_banks(opts: &ReadOptions) -> Result<(usize, usize), String> {
+    match (&opts.spec, &opts.live) {
+        (None, None) => Ok((0, 0)),
+        (Some(s), None) => Ok((crate::spec::check_k(s.k)?, MAX_ROUND_ROWS)),
+        (None, Some(l)) if (1..=MAX_ROUND_ROWS).contains(&l.max_pages) => Ok((crate::spec::check_k(l.k)?, l.max_pages)),
+        (None, Some(l)) => Err(format!("live verify rounds of 1 to {MAX_ROUND_ROWS} pages, not {}", l.max_pages)),
+        (Some(_), Some(_)) => Err("replayed and live proposals together".into()),
+    }
+}
+
+/// Decode buffer rows for `rows` slots with `banks` state banks for each of
+/// `groups` pages: the slots' plain steps, and with verify rounds a round's
+/// rows, `k + 1` per page up to [`MAX_ROUND_ROWS`] (`banks` is at most
+/// [`crate::spec::MAX_K`]).
+fn step_rows(rows: usize, banks: usize, groups: usize) -> usize {
+    if banks == 0 { rows } else { groups.saturating_mul(banks.saturating_add(1)).min(MAX_ROUND_ROWS).max(rows) }
+}
+
+/// A job's decode slots: `rows` slots, and `banks` state banks for each of
+/// `groups` pages in verify rounds (0 and 0: plain decode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Sizing {
+    rows: usize,
+    banks: usize,
+    groups: usize,
+}
+
+impl Sizing {
+    /// KV cache and state-bank bytes of the slots of `cap` positions.
+    fn bytes(&self, cap: usize) -> usize {
+        kv_bytes(self.rows, cap).saturating_add(self.groups.saturating_mul(self.banks).saturating_mul(RECURRENT_BYTES))
+    }
+
+    /// From these (plain) rows, the sizing with `banks` banks for each of
+    /// up to `pages` pages in rounds: rows cut until the KV cache and the
+    /// banks fit `budget`. At one row over the budget: that row with
+    /// `fit` false, `None` with `fit` true (the job then decodes plain).
+    fn with_banks(self, banks: usize, pages: usize, cap: usize, budget: usize, fit: bool) -> Option<Sizing> {
+        let at = |rows: usize| Sizing { rows, banks, groups: pages.min(rows) };
+        let mut s = at(self.rows.max(1));
+        while s.rows > 1 && s.bytes(cap) > budget {
+            s = at(s.rows - 1);
+        }
+        (!fit || s.bytes(cap) <= budget).then_some(s)
+    }
+}
+
 /// Chunks of at most `batch` consecutive pages of one grid.
 fn chunks_of(queue: &[(Grid, usize)], batch: usize) -> Vec<(Grid, Vec<usize>)> {
     let mut chunks: Vec<(Grid, Vec<usize>)> = Vec::new();
@@ -242,7 +356,28 @@ impl Engine {
     pub fn load(dir: &std::path::Path) -> Result<Engine, Error> {
         let model = Model::load(dir).map_err(Error::Engine)?;
         let detok = Detokenizer::load(dir).map_err(Error::Engine)?;
-        Ok(Engine { model, detok })
+        Ok(Engine { model, detok, dir: dir.to_path_buf(), bpe: OnceLock::new() })
+    }
+
+    /// [`Engine::load`], loading the tokenizer of live proposals
+    /// ([`Engine::tokenizer`]) on a second thread meanwhile, for a caller
+    /// that will ask for them (a server): its jobs then find it loaded.
+    pub fn load_with_tokenizer(dir: &std::path::Path) -> Result<Engine, Error> {
+        std::thread::scope(|s| {
+            let bpe = s.spawn(|| Bpe::load(&dir.join("tokenizer.json")).map(Arc::new));
+            let engine = Engine::load(dir)?;
+            if let Ok(bpe) = bpe.join() {
+                let _ = engine.bpe.set(bpe);
+            }
+            Ok(engine)
+        })
+    }
+
+    /// The model's tokenizer (encode) for live proposals, loaded from the
+    /// model directory's `tokenizer.json` on first use and kept (an error
+    /// is kept too: the file is not read again).
+    pub fn tokenizer(&self) -> Result<Arc<Bpe>, String> {
+        load_tokenizer(&self.bpe, &self.dir)
     }
 
     /// Text of each page (JPEG or PNG bytes), in input order.
@@ -309,10 +444,65 @@ impl Engine {
         tm: &mut Timings,
     ) {
         let m = &self.model;
+        let faults = fault::get();
         let prompt_of = |g: Grid| prompts.iter().find(|p| p.grid == g).expect("a prompt for every grid");
         let need = |&(g, i): &(Grid, usize)| (prompt_of(g).ids.len(), self.page_limit(opts, i));
         let cap = job_cap(queue.iter().map(need));
-        let rows = decode_rows(queue.len(), cap, opts.decode_rows, opts.kv_budget);
+        let plain = Sizing { rows: decode_rows(queue.len(), cap, opts.decode_rows, opts.kv_budget), banks: 0, groups: 0 };
+        // Verify rounds: `banks` state banks for each of `groups` pages (at
+        // most `spec_pages` decode in rounds at once), counted with the KV
+        // cache against the budget, and decode buffers for a round's rows
+        // ([`step_rows`]).
+        let (banks, spec_pages) = match spec_banks(opts) {
+            Ok(b) => b,
+            Err(e) => {
+                fail_pages(&Error::Engine(e), queue.iter().map(|q| q.1), out);
+                return;
+            }
+        };
+        // Live proposals are an optimisation: the tokenizer loads (once per
+        // engine) before the job is sized, and a job whose tokenizer does not
+        // load, whose state banks do not fit the budget even at one row, or
+        // whose buffers for them cannot be allocated is sized, allocated and
+        // decoded exactly as plain (no banks, the plain rows, no hints).
+        let bpe = match &opts.live {
+            Some(_) if banks > 0 && !faults.tokenizer => load_tokenizer(&self.bpe, &self.dir).ok(),
+            _ => None,
+        };
+        let banked = if opts.spec.is_some() {
+            // Replayed proposals (developer option): one row at least, as asked.
+            plain.with_banks(banks, spec_pages, cap, opts.kv_budget, false)
+        } else if bpe.is_some() {
+            plain.with_banks(banks, spec_pages, cap, opts.kv_budget, true)
+        } else {
+            None
+        };
+        let live_sized = opts.spec.is_none() && banked.is_some();
+        let alloc = |s: Sizing| -> Result<(Slots, DecodeBuf), String> {
+            if live_sized && s.banks > 0 && faults.live_alloc {
+                return Err("injected allocation fault".into());
+            }
+            let slots = Slots::with_bank_groups(&m.gpu, s.rows, cap, s.banks, s.groups)?;
+            let db = m.text.decode_buf(&m.gpu, step_rows(s.rows, s.banks, s.groups), cap)?;
+            Ok((slots, db))
+        };
+        let sizing = banked.unwrap_or(plain);
+        let (sizing, slots, db) = match alloc(sizing) {
+            Ok((s, d)) => (sizing, s, d),
+            // The live sizing's buffers (already freed): plain ones instead.
+            Err(_) if live_sized => match alloc(plain) {
+                Ok((s, d)) => (plain, s, d),
+                Err(e) => {
+                    fail_pages(&Error::Engine(e), queue.iter().map(|q| q.1), out);
+                    return;
+                }
+            },
+            Err(e) => {
+                fail_pages(&Error::Engine(e), queue.iter().map(|q| q.1), out);
+                return;
+            }
+        };
+        let rows = sizing.rows;
         let chunks = chunks_of(queue, opts.batch.clamp(1, rows));
         // Largest chunk of each grid: its vision and prefill buffers' size.
         let mut max_chunk: Vec<(Grid, usize)> = Vec::new();
@@ -322,25 +512,31 @@ impl Engine {
                 None => max_chunk.push((*g, c.len())),
             }
         }
-        let alloc = Slots::new(&m.gpu, rows, cap).and_then(|s| Ok((s, m.text.decode_buf(&m.gpu, rows, cap)?)));
-        let (slots, db): (Slots, DecodeBuf) = match alloc {
-            Ok(x) => x,
-            Err(e) => {
-                fail_pages(&Error::Engine(e), queue.iter().map(|q| q.1), out);
-                return;
-            }
-        };
         tm.rows = rows;
         let mut bufs = EncodeBufs::default();
         let limits = (opts.min_pixels, opts.max_pixels);
         let mut dec = Decoder::new(&m.text, &m.gpu, &m.weights, &slots, &db);
+        if opts.spec.is_some()
+            && let Err(e) = dec.set_spec(sizing.banks)
+        {
+            fail_pages(&Error::Engine(e), queue.iter().map(|q| q.1), out);
+            return;
+        }
+        // Live verify rounds, with the job sized for them; only then are the
+        // hints indexed.
+        let live = match (&opts.live, bpe) {
+            (Some(l), Some(bpe)) if sizing.banks > 0 => dec.set_live(l.k, l.max_pages, bpe).is_ok().then_some(l),
+            _ => None,
+        };
+        tm.live = live.is_some();
+        let hints: Option<&[Option<String>]> = live.map(|l| l.hints.as_slice());
         // The page decoding in each slot (a row's id in `dec` is its slot).
         let mut in_slot: Vec<Option<usize>> = vec![None; rows];
         let mut failed: Vec<Grid> = Vec::new();
         std::thread::scope(|s| {
             let spawn = |k: usize| {
                 let (g, idx) = (chunks[k].0, chunks[k].1.as_slice());
-                (k, s.spawn(move || prepare(images, idx, g, limits)))
+                (k, s.spawn(move || prepare(images, idx, g, limits, hints, faults)))
             };
             // The next chunk to encode (of a grid that has not failed), and its preparation.
             let skip = |k: usize, failed: &[Grid]| (k..chunks.len()).find(|&j| !failed.contains(&chunks[j].0));
@@ -385,6 +581,7 @@ impl Engine {
                     continue;
                 };
                 tm.cpu_prep += prep.secs;
+                tm.hinted += prep.hints.iter().filter(|h| h.is_some()).count();
                 for (i, e) in prep.failed {
                     out[i] = Some(Err(e));
                 }
@@ -396,10 +593,16 @@ impl Engine {
                 let size = max_chunk.iter().find(|x| x.0 == grid).map_or(prep.pages.len(), |x| x.1);
                 match self.encode(p, &prep.pixels, slot_ids, size, &mut bufs, &slots, tm) {
                     Ok(first) => {
-                        for ((&page, &slot), first) in prep.pages.iter().zip(slot_ids).zip(first) {
+                        for (((&page, &slot), first), hint) in prep.pages.iter().zip(slot_ids).zip(first).zip(&prep.hints) {
                             let max_tokens = self.page_limit(opts, page);
                             let row = RowInit { slot, first, len: p.ids.len(), pos: p.next_pos, max_tokens, repeat_span: opts.repeat_span };
-                            match dec.add(slot, row) {
+                            let added = if tm.live {
+                                dec.add_live(slot, row, hint.clone())
+                            } else {
+                                let drafts = opts.spec.as_ref().and_then(|s| s.pages.get(page).cloned().flatten());
+                                dec.add_drafted(slot, row, drafts)
+                            };
+                            match added {
                                 Ok(()) => in_slot[slot] = Some(page),
                                 Err(e) => out[page] = Some(Err(Error::Engine(e))),
                             }
@@ -425,6 +628,7 @@ impl Engine {
         tm.decode_gpu += dec.stats.gpu_s;
         tm.decode_wall += dec.stats.wall_s;
         tm.decode_steps += dec.stats.steps;
+        tm.decode.add(&dec.stats);
     }
 
     /// A finished row's [`PageText`].
@@ -478,6 +682,11 @@ impl Engine {
     }
 }
 
+/// [`Engine::tokenizer`] from its cell and the model directory `dir`.
+fn load_tokenizer(cell: &OnceLock<Result<Arc<Bpe>, String>>, dir: &std::path::Path) -> Result<Arc<Bpe>, String> {
+    cell.get_or_init(|| Bpe::load(&dir.join("tokenizer.json")).map(Arc::new)).clone()
+}
+
 /// Fails each page of `pages` that has no result yet with `e`.
 fn fail_pages(e: &Error, pages: impl IntoIterator<Item = usize>, out: &mut [Option<Result<PageText, Error>>]) {
     for i in pages {
@@ -523,6 +732,178 @@ mod tests {
         assert_eq!(decode_rows(40, 1001, 16, 1), 1);
         // The default budget holds 16 rows of the largest grid at the card's limit.
         assert_eq!(decode_rows(40, 8083 + 16384 + 1, 16, DEFAULT_KV_BUDGET), 16);
+    }
+
+    #[test]
+    fn verify_round_options_are_bounded() {
+        use crate::spec::{LIVE_K, LIVE_MAX_PAGES, Live, MAX_K, MAX_PAGE_TOKENS, Replay};
+        let with = |k| ReadOptions { spec: Some(Replay { k, pages: vec![] }), ..ReadOptions::default() };
+        let live = |k, max_pages| ReadOptions { live: Some(Live { k, max_pages, hints: vec![] }), ..ReadOptions::default() };
+        assert_eq!(spec_banks(&ReadOptions::default()), Ok((0, 0)));
+        assert_eq!(spec_banks(&with(1)), Ok((1, MAX_ROUND_ROWS)));
+        assert_eq!(spec_banks(&with(MAX_K)), Ok((MAX_K, MAX_ROUND_ROWS)));
+        for k in [0, MAX_K + 1, usize::MAX] {
+            assert!(spec_banks(&with(k)).is_err(), "k {k}");
+            assert!(spec_banks(&live(k, 4)).is_err(), "live k {k}");
+        }
+        // Live: k 3 while at most 4 pages decode together, by default.
+        assert_eq!((LIVE_K, LIVE_MAX_PAGES), (3, 4));
+        assert_eq!(spec_banks(&ReadOptions { live: Some(Live::default()), ..ReadOptions::default() }), Ok((3, 4)));
+        assert_eq!(spec_banks(&live(2, MAX_ROUND_ROWS)), Ok((2, MAX_ROUND_ROWS)));
+        for pages in [0, MAX_ROUND_ROWS + 1, usize::MAX] {
+            assert!(spec_banks(&live(3, pages)).is_err(), "pages {pages}");
+        }
+        // Not both.
+        assert!(spec_banks(&ReadOptions { live: Some(Live::default()), ..with(3) }).is_err());
+        // A drafts file's page limit is the default token limit.
+        assert_eq!(ReadOptions::default().max_tokens, MAX_PAGE_TOKENS);
+    }
+
+    #[test]
+    fn decode_buffers_hold_a_round_of_at_most_16_rows() {
+        assert_eq!(step_rows(5, 0, 0), 5);
+        assert_eq!(step_rows(2, 3, 2), 8);
+        assert_eq!(step_rows(4, 4, 4), 16);
+        assert_eq!(step_rows(16, 4, 16), 16);
+        // More slots than a round's rows: the plain steps' rows.
+        assert_eq!(step_rows(17, 1, 17), 17);
+        assert_eq!(step_rows(usize::MAX, 4, usize::MAX), usize::MAX);
+        // Live rounds of at most 4 pages of k = 3 among 16 slots: 16 rows.
+        assert_eq!(step_rows(16, 3, 4), 16);
+        assert_eq!(step_rows(2, 3, 2), 8);
+        assert_eq!(step_rows(8, 3, 1), 8);
+    }
+
+    #[test]
+    fn hints_are_indexed_for_their_pages_only() {
+        let hints = vec![Some("first page".to_owned()), None, Some(String::new()), Some("fourth".to_owned())];
+        let got = index_hints(&[3, 0, 1, 2, 7], Some(&hints), Faults::NONE);
+        let lens: Vec<Option<usize>> = got.iter().map(|h| h.as_ref().map(|h| h.len())).collect();
+        assert_eq!(lens, vec![Some(6), Some(10), None, None, None]);
+        assert!(index_hints(&[0, 3], None, Faults::NONE).iter().all(Option::is_none));
+        // A panic while one page's hint is indexed drops that hint only.
+        let got = index_hints(&[3, 0], Some(&hints), Faults { hint: Some(3), ..Faults::NONE });
+        let lens: Vec<Option<usize>> = got.iter().map(|h| h.as_ref().map(|h| h.len())).collect();
+        assert_eq!(lens, vec![None, Some(10)]);
+    }
+
+    #[test]
+    fn banks_that_do_not_fit_at_one_row_leave_a_live_job_plain() {
+        let cap = 1001;
+        let plain = Sizing { rows: decode_rows(40, cap, 16, 100 * MIB), banks: 0, groups: 0 };
+        assert_eq!(plain.rows, 8);
+        // 3 banks for each of up to 4 pages (242 MB) cut rows; at 2 rows they fit.
+        let budget = kv_bytes(2, cap) + 2 * 3 * RECURRENT_BYTES;
+        let plain2 = Sizing { rows: decode_rows(40, cap, 16, budget), ..plain };
+        assert_eq!(plain2.with_banks(3, 4, cap, budget, true), Some(Sizing { rows: 2, banks: 3, groups: 2 }));
+        // One row fits the budget alone, not with its 3 banks: plain (`None`),
+        // or for replayed proposals (developer option) one row all the same.
+        let budget = kv_bytes(1, cap) * 3 / 2;
+        assert!(budget < kv_bytes(1, cap) + 3 * RECURRENT_BYTES);
+        let one = Sizing { rows: decode_rows(40, cap, 16, budget), ..plain };
+        assert_eq!(one.rows, 1);
+        assert_eq!(one.with_banks(3, 4, cap, budget, true), None);
+        assert_eq!(one.with_banks(3, 16, cap, budget, false), Some(Sizing { rows: 1, banks: 3, groups: 1 }));
+        // Exactly enough.
+        let budget = kv_bytes(1, cap) + 3 * RECURRENT_BYTES;
+        assert_eq!(one.with_banks(3, 4, cap, budget, true), Some(Sizing { rows: 1, banks: 3, groups: 1 }));
+    }
+
+    /// A model directory for the GPU test, or with `ENGINE_SKIP_GPU_TESTS=1`
+    /// and no model, `None` (a `SKIPPED:` line).
+    fn model_dir() -> Option<std::path::PathBuf> {
+        let dir = crate::default_model_dir();
+        if dir.join("model.safetensors").exists() {
+            return Some(dir);
+        }
+        if std::env::var_os("ENGINE_SKIP_GPU_TESTS").is_some_and(|v| v == "1") {
+            eprintln!("SKIPPED: model missing at {} (ENGINE_SKIP_GPU_TESTS=1)", dir.display());
+            return None;
+        }
+        panic!("model missing at {} (set OVIS_MODEL_DIR); set ENGINE_SKIP_GPU_TESTS=1 to skip the GPU tests", dir.display());
+    }
+
+    fn crop_png(file: &str, x: u32, y: u32, w: u32, h: u32) -> Vec<u8> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ref/fixtures").join(file);
+        let img = image::open(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.crop_imm(x, y, w, h).write_to(&mut out, image::ImageFormat::Png).expect("png");
+        out.into_inner()
+    }
+
+    /// Speculative decoding is an optimisation: in each of its failure
+    /// states (injected on this thread, [`crate::fault`]) a job gives every
+    /// page exactly its plain tokens. A tokenizer that does not load, banks
+    /// that do not fit the budget at one row, and buffers that cannot be
+    /// allocated leave the job plain (plain rows, no hint indexed, no
+    /// round); a hint whose indexing panics is dropped alone; a drafter
+    /// that panics in `propose` or `commit` leaves its page without
+    /// proposals while the other pages draft on.
+    #[test]
+    fn every_live_failure_gives_the_plain_tokens() {
+        let Some(dir) = model_dir() else { return };
+        let eng = Engine::load(&dir).expect("engine");
+        let pages =
+            [crop_png("page_letter.jpg", 0, 0, 2545, 900), crop_png("page_codes.jpg", 250, 480, 2050, 1080), crop_png("page_table.jpg", 250, 520, 2050, 1080)];
+        let refs: Vec<&[u8]> = pages.iter().map(Vec::as_slice).collect();
+        let base = ReadOptions { max_pixels: 1_048_576, max_tokens: 160, decode_rows: 2, ..ReadOptions::default() };
+        let (res, plain) = eng.read_pages_timed(&refs, &base);
+        let gold: Vec<PageText> = res.into_iter().map(|r| r.expect("plain page")).collect();
+        let hints: Vec<Option<String>> = gold.iter().map(|p| Some(p.raw.clone())).collect();
+        let live = ReadOptions { live: Some(crate::spec::Live { hints, ..crate::spec::Live::default() }), ..base.clone() };
+        let rounds = |tm: &Timings| tm.decode.round_rows.iter().sum::<usize>();
+        let job = |label: &str, faults: Faults, opts: &ReadOptions| -> Timings {
+            fault::set(faults);
+            let (res, tm) = eng.read_pages_timed(&refs, opts);
+            fault::set(Faults::NONE);
+            for (i, (r, g)) in res.iter().zip(&gold).enumerate() {
+                let p = r.as_ref().unwrap_or_else(|e| panic!("{label}: page {i}: {e}"));
+                assert_eq!(p.tokens, g.tokens, "{label}: page {i} tokens differ from plain decode");
+            }
+            println!(
+                "{label}: rows {}, live {}, hinted {}, {} rounds of {} steps, proposed {}, accepted {}, drafters dropped {}",
+                tm.rows,
+                tm.live,
+                tm.hinted,
+                rounds(&tm),
+                tm.decode_steps,
+                tm.decode.drafted,
+                tm.decode.accepted,
+                tm.decode.dropped
+            );
+            tm
+        };
+        // Exactly plain: no verify round, no hint indexed, the plain rows and steps.
+        let as_plain = |label: &str, tm: &Timings, plain: &Timings| {
+            assert!(!tm.live && tm.hinted == 0 && rounds(tm) == 0 && tm.decode.drafted == 0, "{label}: plain decode");
+            assert_eq!((tm.rows, tm.decode_steps), (plain.rows, plain.decode_steps), "{label}: plain rows and steps");
+        };
+        // No fault: live rounds, every hint indexed, proposals accepted.
+        let tm = job("no fault", Faults::NONE, &live);
+        assert!(tm.live && tm.hinted == 3 && rounds(&tm) > 0 && tm.decode.accepted > 0 && tm.decode.dropped == 0);
+        let tm = job("tokenizer", Faults { tokenizer: true, ..Faults::NONE }, &live);
+        as_plain("tokenizer", &tm, &plain);
+        let tm = job("allocation", Faults { live_alloc: true, ..Faults::NONE }, &live);
+        as_plain("allocation", &tm, &plain);
+        // A budget that holds one row's KV cache and not its 3 banks.
+        let grids: Vec<Grid> =
+            refs.iter().map(|b| preprocess::header_dims(b).and_then(|(h, w)| Grid::checked(h, w, base.min_pixels, base.max_pixels)).expect("grid")).collect();
+        let cap = job_cap(grids.iter().map(|&g| (Prompt::new(g).ids.len(), base.max_tokens)));
+        let tight = kv_bytes(1, cap) * 3 / 2;
+        assert!(tight < kv_bytes(1, cap) + 3 * RECURRENT_BYTES, "the banks do not fit");
+        let (_, plain1) = eng.read_pages_timed(&refs, &ReadOptions { kv_budget: tight, ..base.clone() });
+        assert_eq!(plain1.rows, 1);
+        let tm = job("budget", Faults::NONE, &ReadOptions { kv_budget: tight, ..live.clone() });
+        as_plain("budget", &tm, &plain1);
+        // One hint's indexing panics: that page drafts from its own output.
+        let tm = job("hint", Faults { hint: Some(1), ..Faults::NONE }, &live);
+        assert!(tm.live && tm.hinted == 2 && rounds(&tm) > 0 && tm.decode.accepted > 0, "hint: the other pages' hints");
+        // The drafter of the row in slot 0 panics once it holds 12 tokens:
+        // that page goes on without proposals, the others draft on.
+        for (label, faults) in [("propose", Faults { propose: Some((0, 12)), ..Faults::NONE }), ("commit", Faults { commit: Some((0, 12)), ..Faults::NONE })] {
+            let tm = job(label, faults, &live);
+            assert!(tm.live && tm.decode.dropped > 0 && tm.decode.accepted > 0, "{label}: a drafter dropped, the others draft");
+        }
     }
 
     #[test]

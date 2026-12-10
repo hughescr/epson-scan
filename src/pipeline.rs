@@ -138,7 +138,9 @@ use crate::pdf::meta::Metadata;
 use crate::pdf::{self, Baseline, PageReport, PdfError, PdfWriter};
 use crate::reader::engine::pixel_scale;
 use crate::reader::sanitise::sanitise;
-use crate::reader::{PADDLEOCR_MAX_PIXELS, PagePolicy, ReadError, Reader, Scope, StripPolicy};
+use crate::reader::{
+    PADDLEOCR_MAX_PIXELS, PageHint, PagePolicy, ReadError, Reader, Scope, StripPolicy,
+};
 use crate::tiebreak::{self, TierStats};
 use crate::vision::{self, Point, VisionError};
 use crop::{Cutter, ImageIoCutter, MaskedRect, strips};
@@ -1738,6 +1740,7 @@ fn queue_blocks<'a>(
                             block: Some(block),
                             image: Payload::Crop(Arc::clone(&shared)),
                             part: None,
+                            hint: None,
                         },
                     );
                 }
@@ -2054,6 +2057,7 @@ fn queue_striped_blocks<'a>(
                             block: Some(block),
                             image: Payload::Crop(Arc::clone(shared)),
                             part: None,
+                            hint: None,
                         },
                     );
                 }
@@ -2109,6 +2113,7 @@ fn queue_striped_blocks<'a>(
                         block: Some(block),
                         image: Payload::Crop(Arc::new(Crop::new(bytes, run.budget))),
                         part: Some(lane::Part { index, count }),
+                        hint: None,
                     },
                 );
             }
@@ -2137,6 +2142,36 @@ struct Run<'q, 'a> {
     upright: &'q Upright<'q>,
     /// [`Upright::bytes`] of every page.
     bytes: &'q [&'q [u8]],
+    /// Each page's hint cell ([`PageHint`]) for the requests queued once
+    /// Vision has answered, for the page readers that want hints; empty when
+    /// none does. A page that was queued before and turned since has a cell
+    /// of its own here (its first request's cell was closed).
+    hints: &'q [Arc<PageHint>],
+    /// Per reader position, whether it wants hints ([`Reader::wants_hints`]).
+    wants_hints: &'q [bool],
+}
+
+impl Run<'_, '_> {
+    /// [`hint_for`] page `page` and reader `reader` of this run.
+    fn hint(&self, reader: usize, page: usize) -> Option<Arc<PageHint>> {
+        hint_for(self.hints, self.wants_hints, reader, page)
+    }
+}
+
+/// The hint cell of page `page` for batch reader `reader`, if it wants
+/// hints ([`Reader::wants_hints`]) and the run made them.
+fn hint_for(
+    hints: &[Arc<PageHint>],
+    wants: &[bool],
+    reader: usize,
+    page: usize,
+) -> Option<Arc<PageHint>> {
+    wants
+        .get(reader)
+        .copied()
+        .unwrap_or(false)
+        .then(|| hints.get(page).cloned())
+        .flatten()
 }
 
 /// Each page of a run as the steps after Vision see it: upright
@@ -2398,6 +2433,52 @@ fn page_policies(
                 .filter(|policy| policy.compact || policy.glyph_px > 0)
         })
         .collect()
+}
+
+/// Per reader position, whether it takes Vision's text of each page as a
+/// hint: a batch reader of `page` scope whose [`Reader::wants_hints`] says
+/// so (a panic there counts as `false`).
+fn hint_readers(
+    readers: &[Box<dyn Reader>],
+    infos: &[ReaderInfo],
+    limits: &[Option<usize>],
+) -> Vec<bool> {
+    readers
+        .iter()
+        .zip(infos)
+        .zip(limits)
+        .map(|((reader, info), limit)| {
+            limit.is_some()
+                && info.scope == Scope::Page
+                && catch_unwind(AssertUnwindSafe(|| reader.wants_hints())).unwrap_or(false)
+        })
+        .collect()
+}
+
+/// Closes every hint cell of a run when dropped ([`PageHint::close`]; a
+/// cell already settled keeps what it has), so a page waiting for its hint
+/// is never left waiting by a run that ends or unwinds before Vision's
+/// call has returned.
+struct CloseHintsOnDrop<'h>(&'h [Arc<PageHint>]);
+
+impl Drop for CloseHintsOnDrop<'_> {
+    fn drop(&mut self) {
+        for hint in self.0 {
+            hint.close();
+        }
+    }
+}
+
+/// Whether the hints are still worth making once Vision is done: the run is
+/// not stopping, and a reader that wanted them at the start
+/// ([`hint_readers`]) still does ([`Reader::wants_hints`]: an `engine:ovis`
+/// reader whose server turned out to offer no speculative decoding no
+/// longer does; a panic there counts as `false`).
+fn hints_wanted(readers: &[Box<dyn Reader>], wanted: &[bool], stop: Option<&AtomicBool>) -> bool {
+    !stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::SeqCst))
+        && readers.iter().zip(wanted).any(|(reader, &wanted)| {
+            wanted && catch_unwind(AssertUnwindSafe(|| reader.wants_hints())).unwrap_or(false)
+        })
 }
 
 /// What each reader wants of its blocks: its [`StripPolicy`], if it takes
@@ -2671,6 +2752,15 @@ where
             Some((reader, name, page_policies[reader]?))
         })
         .collect();
+    // Hints: Vision's text of each page, for the page batch readers that
+    // want it; a cell per page, settled once Vision's call has returned
+    // (below), which the reader waits for before it sends the page.
+    let wants_hints = hint_readers(readers, &infos, &limits);
+    let hints: Vec<Arc<PageHint>> = if wants_hints.contains(&true) {
+        images.iter().map(|_| Arc::new(PageHint::new())).collect()
+    } else {
+        Vec::new()
+    };
     for reader in readers {
         // A reader that panics here fails in its calls, not in the run.
         let _ = catch_unwind(AssertUnwindSafe(|| reader.begin_document()));
@@ -2708,6 +2798,10 @@ where
         // worker does. The lane ends when `to_lane` is dropped, which an
         // unwinding producer does too.
         let closer = CloseOnDrop(&queue);
+        // However the producer ends before it settles the hint cells (a
+        // panic in Vision's call included), they are closed before the lane
+        // is joined: no page waits for a hint that cannot come.
+        let _hints_closed = CloseHintsOnDrop(&hints);
         let (to_lane, lane_input) = std::sync::mpsc::channel::<lane::Batch<'_>>();
         let mut handles = Vec::with_capacity(workers);
         let mut failed = None;
@@ -2763,7 +2857,9 @@ where
         let mut feed = LaneFeed::new(&to_lane, &limits);
         // The pages' calls do not wait for Vision when the file is shown as
         // stored (most pages) and its other side is not to be checked for
-        // bleed-through; the blocks' calls do.
+        // bleed-through (a batch reader that wants hints then waits in its
+        // call for its pages' hint cells, settled below); the blocks' calls
+        // do.
         let stored_up: Vec<bool> = images
             .iter()
             .map(|image| orient::stored_orientation(image.as_ref()).is_up())
@@ -2786,11 +2882,51 @@ where
             &page_readers,
             &page_batchers,
             &mut feed,
+            (&hints, &wants_hints),
         );
         let mut times = StageTimes::default();
         let clock = Instant::now();
         let mut recognition = recognize();
         times.vision = clock.elapsed();
+        // The hints, once Vision's call has returned: every cell is settled
+        // now, with the page's text as Vision read it (before any
+        // bleed-through is taken out), cut to its bound, or closed with
+        // none: a page Vision did not read, and every page if no reader
+        // still wants hints (its server offers no speculative decoding) or
+        // the run is stopping. The pages waiting for them go now.
+        //
+        // A page queued before Vision answered that Vision's answer turns is
+        // read again as shown, and only that reading is kept (`stale`,
+        // below): its first request is superseded, so its cell is closed
+        // without the hint, and the request as shown gets a cell of its own,
+        // filled with it (`shown_hints`, the cells the steps after Vision
+        // hand out). An early page is never paired, so it is shown
+        // otherwise than stored only if it was turned.
+        let filling = recognition.pages.len() == hints.len()
+            && !hints.is_empty()
+            && hints_wanted(readers, &wants_hints, stop);
+        let shown_hints: Vec<Arc<PageHint>> = hints
+            .iter()
+            .enumerate()
+            .map(|(n, hint)| match recognition.pages.get(n) {
+                Some(Ok(page)) if filling => {
+                    let text = PageHint::vision_text(page);
+                    if early[n] && recognition.orientation(n).turn != orient::Turn::None {
+                        hint.close();
+                        let own = PageHint::new();
+                        own.set(text);
+                        Arc::new(own)
+                    } else {
+                        hint.set(text);
+                        Arc::clone(hint)
+                    }
+                }
+                _ => {
+                    hint.close();
+                    Arc::clone(hint)
+                }
+            })
+            .collect();
         let clock = Instant::now();
         let sheets::Cleared {
             reports: bleed_reports,
@@ -2863,6 +2999,8 @@ where
             strips: &strips,
             upright: &upright,
             bytes: &bytes,
+            hints: &shown_hints,
+            wants_hints: &wants_hints,
         };
         let shown_failed = if recognized.len() == images.len() {
             queue_shown_pages(
@@ -2992,7 +3130,9 @@ where
         };
         // The readings of a page that was queued before Vision answered and
         // was turned since are of the page as scanned: the page's readings
-        // as shown replace them.
+        // as shown replace them (and had its hint: `shown_hints`). The
+        // superseded requests still run (nothing takes back an item already
+        // queued); only their readings are dropped here.
         let stale: Vec<bool> = early
             .iter()
             .zip(&upright.shown)
@@ -3298,6 +3438,7 @@ fn queue_pages<'a, B: AsRef<[u8]>>(
     page_readers: &[usize],
     page_batchers: &[usize],
     feed: &mut LaneFeed<'a, '_>,
+    (hints, wants_hints): (&[Arc<PageHint>], &[bool]),
 ) {
     let pages = || images.iter().enumerate().filter(|&(page, _)| early[page]);
     for (page, image) in pages() {
@@ -3319,6 +3460,7 @@ fn queue_pages<'a, B: AsRef<[u8]>>(
                     block: None,
                     image: Payload::Page(image.as_ref()),
                     part: None,
+                    hint: hint_for(hints, wants_hints, reader, page),
                 },
             );
         }
@@ -3420,6 +3562,7 @@ fn queue_shown_pages<'a, B: AsRef<[u8]>>(
                     block: None,
                     image: share(),
                     part: None,
+                    hint: run.hint(reader, page),
                 },
             );
         }

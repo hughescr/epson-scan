@@ -3,8 +3,8 @@
 
 use ovis_engine::pipeline::{Error, PageText};
 use ovis_engine::serve::{
-    Args, Exit, Fnv64, HashError, Hello, Item, ItemResult, MAX_HEADER, MAX_ITEM_BYTES, MAX_ITEMS, MAX_REQUEST_BYTES, Next, Options, Request, map_page_results,
-    model_hash, parse_args, read_request, serve, write_frame,
+    Args, Exit, Fnv64, HashError, Hello, Item, ItemResult, MAX_HEADER, MAX_HINT_BYTES, MAX_ITEM_BYTES, MAX_ITEMS, MAX_REQUEST_BYTES, Next, Options, Request,
+    map_page_results, model_hash, parse_args, read_request, serve, write_frame,
 };
 use serde_json::{Value, json};
 use std::ffi::OsString;
@@ -52,7 +52,7 @@ fn frames(mut out: &[u8]) -> Vec<Value> {
 }
 
 fn hello() -> Hello {
-    Hello { dir: "/model/dir".into(), hash: "fnv1a64:0123456789abcdef".into() }
+    Hello { dir: "/model/dir".into(), hash: "fnv1a64:0123456789abcdef".into(), spec: true }
 }
 
 /// One handler call: request id, item ids, options.
@@ -92,8 +92,8 @@ fn write_frame_layout_and_round_trip() {
     let input = read_req(17, &[(0, b"abc"), (1, b"de")], Some(json!({"max_pixels": 4_194_304})));
     let Next::Request(req) = read_request(&mut Cursor::new(input)).unwrap() else { panic!("not a request") };
     assert_eq!(req.id, 17);
-    assert_eq!(req.items, vec![Item { id: 0, data: b"abc".to_vec() }, Item { id: 1, data: b"de".to_vec() }]);
-    assert_eq!(req.options, Options { max_pixels: Some(4_194_304) });
+    assert_eq!(req.items, vec![Item { id: 0, data: b"abc".to_vec(), hint: None }, Item { id: 1, data: b"de".to_vec(), hint: None }]);
+    assert_eq!(req.options, Options { max_pixels: Some(4_194_304), spec: false });
 }
 
 #[test]
@@ -123,6 +123,12 @@ fn hello_frame_content() {
     assert_eq!(h["limits"]["max_items"], 256);
     assert_eq!(h["limits"]["max_item_bytes"], 67_108_864);
     assert_eq!(h["limits"]["max_request_bytes"], 1_073_741_824u64);
+    // The optional request options: `spec` (with the items' `hint_text`).
+    assert_eq!(h["options"], json!(["spec"]));
+    // A server started with `--no-spec` lists none.
+    let plain = Hello { spec: false, ..hello() };
+    let h: Value = serde_json::from_slice(&ovis_engine::serve::hello_json(&plain)).expect("hello json");
+    assert_eq!(h["options"], json!([]));
 }
 
 fn assert_stream_error(input: Vec<u8>, want_kind: &str) {
@@ -258,6 +264,20 @@ fn bad_requests_are_answered_and_the_loop_continues() {
         ("max_pixels integral float", json!({"type": "read", "id": 1, "items": item3, "options": {"max_pixels": 300000.0}})),
         ("max_pixels string", json!({"type": "read", "id": 1, "items": item3, "options": {"max_pixels": "300000"}})),
         ("max_pixels null", json!({"type": "read", "id": 1, "items": item3, "options": {"max_pixels": null}})),
+        ("spec a number", json!({"type": "read", "id": 1, "items": item3, "options": {"spec": 1}})),
+        ("spec a string", json!({"type": "read", "id": 1, "items": item3, "options": {"spec": "true"}})),
+        ("spec null", json!({"type": "read", "id": 1, "items": item3, "options": {"spec": null}})),
+        ("hint_text a number", json!({"type": "read", "id": 1, "items": [{"id": 0, "len": 3, "hint_text": 5}]})),
+        ("hint_text null", json!({"type": "read", "id": 1, "items": [{"id": 0, "len": 3, "hint_text": null}]})),
+        ("hint_text a list", json!({"type": "read", "id": 1, "items": [{"id": 0, "len": 3, "hint_text": ["a"]}]})),
+        (
+            "hint_text over the bound",
+            json!({"type": "read", "id": 1, "items": [{"id": 0, "len": 2, "hint_text": "ok"}, {"id": 1, "len": 3, "hint_text": "x".repeat(MAX_HINT_BYTES + 1)}], "options": {"spec": true}}),
+        ),
+        (
+            "multibyte hint_text one byte over the bound",
+            json!({"type": "read", "id": 1, "items": [{"id": 0, "len": 3, "hint_text": format!("{}é", "x".repeat(MAX_HINT_BYTES - 1))}]}),
+        ),
     ];
     for (name, header) in bad {
         // The declared payload bytes are fully read and discarded; the next request is answered.
@@ -296,11 +316,81 @@ fn options_are_typed() {
         let Next::Request(r) = read_request(&mut Cursor::new(read_req(1, &[(0, b"x")], o))).unwrap() else { panic!("not a request") };
         r.options
     };
-    assert_eq!(one(None), Options { max_pixels: None });
-    assert_eq!(one(Some(json!({}))), Options { max_pixels: None });
-    assert_eq!(one(Some(json!({"max_pixels": 4194304}))), Options { max_pixels: Some(4_194_304) });
-    assert_eq!(one(Some(json!({"max_pixels": 200704}))), Options { max_pixels: Some(200_704) });
-    assert_eq!(one(Some(json!({"max_pixels": 16777216}))), Options { max_pixels: Some(16_777_216) });
+    assert_eq!(one(None), Options { max_pixels: None, spec: false });
+    assert_eq!(one(Some(json!({}))), Options { max_pixels: None, spec: false });
+    assert_eq!(one(Some(json!({"max_pixels": 4194304}))), Options { max_pixels: Some(4_194_304), spec: false });
+    assert_eq!(one(Some(json!({"max_pixels": 200704}))), Options { max_pixels: Some(200_704), spec: false });
+    assert_eq!(one(Some(json!({"max_pixels": 16777216}))), Options { max_pixels: Some(16_777_216), spec: false });
+    // Speculative decoding only when asked for.
+    assert_eq!(one(Some(json!({"spec": true}))), Options { max_pixels: None, spec: true });
+    assert_eq!(one(Some(json!({"spec": false, "max_pixels": 4194304}))), Options { max_pixels: Some(4_194_304), spec: false });
+}
+
+/// Items with a hint: absent, empty, any UTF-8 up to the bound (escapes and
+/// all) reach the handler as sent, with or without `spec`; a request of an
+/// older client (no hint, no `spec`) is read as before.
+#[test]
+fn item_hints_reach_the_handler_as_sent() {
+    let at_bound = format!("{}é", "x".repeat(MAX_HINT_BYTES - 2));
+    assert_eq!(at_bound.len(), MAX_HINT_BYTES);
+    let odd = "line one\nline \"two\"\t\\ <td>3</td> \u{0} \u{1f600} 速い".to_owned();
+    let header = json!({"type": "read", "id": 9, "options": {"spec": true}, "items": [
+        {"id": 0, "len": 1},
+        {"id": 1, "len": 1, "hint_text": ""},
+        {"id": 2, "len": 1, "hint_text": odd},
+        {"id": 3, "len": 1, "hint_text": at_bound},
+    ]});
+    let mut input = request(&header, &[b"a", b"b", b"c", b"d"]);
+    // The next request of an older client: no hint, no option.
+    input.extend(read_req(10, &[(0, b"e")], None));
+    let mut seen: Vec<(u64, Options, Vec<Option<String>>)> = Vec::new();
+    let mut out = Vec::new();
+    let exit = serve(
+        Cursor::new(input),
+        &mut out,
+        &hello(),
+        |_| {},
+        |r: Request| {
+            seen.push((r.id, r.options, r.items.iter().map(|i| i.hint.clone()).collect()));
+            r.items.iter().map(|_| ItemResult::Text("t".into())).collect()
+        },
+    );
+    assert_eq!(exit, Exit::Clean);
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0], (9, Options { max_pixels: None, spec: true }, vec![None, Some(String::new()), Some(odd), Some(at_bound)]));
+    assert_eq!(seen[1], (10, Options::default(), vec![None]));
+    assert_eq!(frames(&out).len(), 3);
+}
+
+/// Hint text is page text: neither the loop's log lines nor an item's
+/// `Debug` form carry it.
+#[test]
+fn hints_are_never_logged() {
+    let header = json!({"type": "read", "id": 4, "options": {"spec": true}, "items": [{"id": 0, "len": 1, "hint_text": "SECRET HINT"}]});
+    let mut bad = json!({"type": "read", "id": 5, "items": [{"id": 0, "len": 1, "hint_text": "SECRET HINT"}]});
+    bad["items"][0]["hint_text"] = json!(format!("SECRET HINT{}", "y".repeat(MAX_HINT_BYTES)));
+    let mut input = request(&header, &[b"a"]);
+    input.extend(request(&bad, &[b"b"]));
+    let mut lines: Vec<String> = Vec::new();
+    let mut debug = String::new();
+    let mut out = Vec::new();
+    serve(
+        Cursor::new(input),
+        &mut out,
+        &hello(),
+        |m| lines.push(m.to_string()),
+        |r: Request| {
+            debug = format!("{r:?}");
+            vec![ItemResult::Text("t".into())]
+        },
+    );
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines.iter().all(|l| !l.contains("SECRET")), "{lines:?}");
+    assert!(!debug.contains("SECRET") && debug.contains("hint: Some(11) bytes"), "{debug}");
+    // The bad request's message names the bound, not the text.
+    let f = frames(&out);
+    assert_eq!(kind(&f[2]), "bad-request");
+    assert!(!f[2]["message"].as_str().unwrap().contains("SECRET"), "{}", f[2]["message"]);
 }
 
 // --------------------------------------------------------- reply and handler
@@ -355,7 +445,11 @@ fn handler_is_called_once_per_request_with_every_item() {
     assert_eq!(exit, Exit::Clean);
     assert_eq!(
         calls,
-        vec![(1, vec![10, 11, 12, 13], Options { max_pixels: Some(300_000) }), (2, vec![0], Options::default()), (3, vec![5, 6], Options::default()),]
+        vec![
+            (1, vec![10, 11, 12, 13], Options { max_pixels: Some(300_000), spec: false }),
+            (2, vec![0], Options::default()),
+            (3, vec![5, 6], Options::default()),
+        ]
     );
     assert_eq!(out.len(), 4);
 }
@@ -552,8 +646,13 @@ fn model_hash_errors() {
 fn command_line() {
     let args = |a: &[&str]| parse_args(a.iter().map(OsString::from));
     assert_eq!(args(&[]), Ok(Args::default()));
-    assert_eq!(args(&["--model-dir", "/m"]), Ok(Args { model_dir: Some(PathBuf::from("/m")), kv_budget: None }));
-    assert_eq!(args(&["--kv-budget-mib", "2048", "--model-dir", "/m"]), Ok(Args { model_dir: Some(PathBuf::from("/m")), kv_budget: Some(2048 << 20) }));
+    assert_eq!(args(&["--model-dir", "/m"]), Ok(Args { model_dir: Some(PathBuf::from("/m")), kv_budget: None, no_spec: false }));
+    assert_eq!(
+        args(&["--kv-budget-mib", "2048", "--model-dir", "/m"]),
+        Ok(Args { model_dir: Some(PathBuf::from("/m")), kv_budget: Some(2048 << 20), no_spec: false })
+    );
+    assert_eq!(args(&["--no-spec"]), Ok(Args { no_spec: true, ..Args::default() }));
+    assert!(args(&["--no-spec", "--no-spec"]).is_err());
     assert!(args(&["--model-dir"]).is_err());
     assert!(args(&["--model-dir", "/a", "--model-dir", "/b"]).is_err());
     for bad in [

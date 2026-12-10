@@ -239,6 +239,7 @@ fn queued(reader: usize, tag: usize, n: usize) -> lane::Batch<'static> {
                 block: None,
                 image: Payload::Page(&[]),
                 part: None,
+                hint: None,
             })
             .collect(),
     }
@@ -400,6 +401,7 @@ fn interleaved_lane(readers: &[Box<dyn Reader>]) -> (Vec<(usize, usize)>, ReadBy
                     OTHER[page - 100]
                 }),
                 part: None,
+                hint: None,
             })
             .collect(),
     };
@@ -1039,6 +1041,7 @@ fn the_default_batch_call_reads_item_by_item_in_order() {
             image: i,
             media_type: "image/jpeg",
             dpi: 300.0,
+            hint: None,
         })
         .collect();
     assert_eq!(echo.batch_limit(), None);
@@ -1571,4 +1574,239 @@ fn block_cropping_does_not_wait_for_the_reshaping_of_pages() {
     // Every reader still read everything.
     assert_eq!(pages[0].readings.len(), 3);
     assert_eq!(*blocks_engine.batches.lock().unwrap(), [4]);
+}
+
+// ---- hints ------------------------------------------------------------------
+
+/// A page batch reader that wants hints and, as `engine:ovis` with
+/// speculative decoding does, waits for each item's cell (up to
+/// `patience`) before it reads the batch, then takes it. It waits without
+/// the stop flag, so that only the pipeline settling a cell (or the
+/// patience) ends a wait: a test sees whether every cell was settled.
+struct HintTaker {
+    patience: Duration,
+    /// Each batch call whose wait for its first item's cell was seen to
+    /// begin ([`PageHint::waiters`]).
+    waiting: Arc<Finished>,
+    /// Per item, in call order: how its wait ended and the text it took.
+    seen: Mutex<Vec<(crate::reader::HintWait, Option<String>)>>,
+}
+
+impl HintTaker {
+    fn new(patience: Duration) -> Self {
+        Self {
+            patience,
+            waiting: Arc::default(),
+            seen: Mutex::default(),
+        }
+    }
+
+    /// How the items' waits ended: settled, timed out and stopped, in that
+    /// order, then how many took text.
+    fn counts(&self) -> [usize; 4] {
+        use crate::reader::HintWait;
+        let seen = self.seen.lock().unwrap();
+        let ended = |e: HintWait| seen.iter().filter(|(w, _)| *w == e).count();
+        [
+            ended(HintWait::Settled),
+            ended(HintWait::TimedOut),
+            ended(HintWait::Stopped),
+            seen.iter().filter(|(_, t)| t.is_some()).count(),
+        ]
+    }
+
+    /// Per item, in call order, whether it took exactly `text`.
+    fn took(&self, text: &str) -> Vec<bool> {
+        let seen = self.seen.lock().unwrap();
+        seen.iter()
+            .map(|(_, t)| t.as_deref() == Some(text))
+            .collect()
+    }
+}
+
+impl Reader for HintTaker {
+    fn name(&self) -> &'static str {
+        "hints"
+    }
+    fn batch_limit(&self) -> Option<usize> {
+        Some(8)
+    }
+    fn wants_hints(&self) -> bool {
+        true
+    }
+    fn read(&self, _image: &[u8], _media_type: &str) -> Result<String, ReadError> {
+        Err(ReadError::Protocol("batches only".into()))
+    }
+    fn read_batch_until(
+        &self,
+        items: &[BatchItem<'_>],
+        _stop: Option<&AtomicBool>,
+    ) -> Vec<Result<String, ReadError>> {
+        let until = Instant::now() + self.patience;
+        let hints: Vec<&PageHint> = items
+            .iter()
+            .map(|item| {
+                item.hint
+                    .expect("every page of a reader that wants hints has a cell")
+            })
+            .collect();
+        std::thread::scope(|scope| {
+            // Reports the batch once its wait for the first cell has begun
+            // (or gives up once that cell is settled, or at the patience).
+            let first = hints[0];
+            scope.spawn(|| {
+                while Instant::now() < until && !first.is_settled() {
+                    if first.waiters() > 0 {
+                        self.waiting.add();
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+            for hint in &hints {
+                let ended = hint.wait(until, None);
+                self.seen.lock().unwrap().push((ended, hint.take()));
+            }
+        });
+        items
+            .iter()
+            .map(|i| Ok(format!("hints:{}", i.image[0])))
+            .collect()
+    }
+}
+
+/// Runs `pages` one-byte pages (stored upright, no pairing: sent to the lane
+/// before Vision answers) with `taker`; Vision answers `vision` once the
+/// reader's batch is seen waiting for its first cell, or after 30 s (a
+/// fail-safe) if it never is. Returns whether the batch was waiting while
+/// Vision worked.
+fn run_hinted(
+    taker: &Arc<HintTaker>,
+    pages: usize,
+    vision: impl FnOnce() -> Vec<Result<vision::Page, VisionError>>,
+    stop: Option<&AtomicBool>,
+) -> bool {
+    let readers: Vec<Box<dyn Reader>> = vec![Box::new(SharedHints(Arc::clone(taker)))];
+    let images: Vec<Vec<u8>> = (0..pages)
+        .map(|p| vec![u8::try_from(p + 1).unwrap()])
+        .collect();
+    let mut early = false;
+    let _ = prepare_stoppable(
+        &images,
+        || {
+            early = taker.waiting.wait_for(1, Duration::from_secs(30));
+            vision()
+        },
+        &readers,
+        &Options::default(),
+        &FakeCutter::default(),
+        stop,
+    );
+    early
+}
+
+/// A [`HintTaker`] that waits up to 60 s (a fail-safe) for its cells.
+fn hint_taker() -> Arc<HintTaker> {
+    Arc::new(HintTaker::new(Duration::from_secs(60)))
+}
+
+/// [`Shared`] for a [`HintTaker`], with its hints and its stop-aware batch call.
+struct SharedHints(Arc<HintTaker>);
+
+impl Reader for SharedHints {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+    fn batch_limit(&self) -> Option<usize> {
+        self.0.batch_limit()
+    }
+    fn wants_hints(&self) -> bool {
+        self.0.wants_hints()
+    }
+    fn read(&self, image: &[u8], media_type: &str) -> Result<String, ReadError> {
+        self.0.read(image, media_type)
+    }
+    fn read_batch_until(
+        &self,
+        items: &[BatchItem<'_>],
+        stop: Option<&AtomicBool>,
+    ) -> Vec<Result<String, ReadError>> {
+        self.0.read_batch_until(items, stop)
+    }
+}
+
+#[test]
+fn pages_sent_before_vision_answers_get_their_hint_once_it_does() {
+    let taker = hint_taker();
+    let early = run_hinted(
+        &taker,
+        3,
+        || {
+            vec![
+                Ok(two_columns()),
+                Err(VisionError::UndecodableImage),
+                Ok(two_columns()),
+            ]
+        },
+        None,
+    );
+    assert!(early, "the batch waited while Vision worked");
+    // Every wait ended settled; each page Vision read has its text, and the
+    // page Vision failed has a closed cell: no hint.
+    assert_eq!(
+        taker.counts(),
+        [3, 0, 0, 2],
+        "settled, timed out, stopped, text"
+    );
+    let want = PageHint::vision_text(&two_columns());
+    assert!(!want.is_empty());
+    assert_eq!(taker.took(&want), [true, false, true]);
+}
+
+#[test]
+fn a_run_that_stops_or_whose_vision_gives_no_pages_closes_every_hint_cell() {
+    // Vision's call returns while the run is stopping: no hint is made, and
+    // every cell is closed (the taker does not look at the stop: only the
+    // pipeline settling its cells ends its waits).
+    let stop = AtomicBool::new(false);
+    let taker = hint_taker();
+    let early = run_hinted(
+        &taker,
+        2,
+        || {
+            stop.store(true, Ordering::SeqCst);
+            vec![Ok(two_columns()), Ok(two_columns())]
+        },
+        Some(&stop),
+    );
+    assert!(early);
+    assert_eq!(
+        taker.counts(),
+        [2, 0, 0, 0],
+        "settled, timed out, stopped, text"
+    );
+    // Vision gives the wrong number of pages: every cell is closed.
+    let taker = hint_taker();
+    assert!(run_hinted(&taker, 2, || vec![Ok(two_columns())], None));
+    assert_eq!(
+        taker.counts(),
+        [2, 0, 0, 0],
+        "settled, timed out, stopped, text"
+    );
+}
+
+#[test]
+fn a_run_that_unwinds_in_vision_closes_every_hint_cell() {
+    let taker = hint_taker();
+    let unwound = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        run_hinted(&taker, 2, || panic!("a bug in the recognition"), None)
+    }));
+    assert!(unwound.is_err(), "the panic reaches the caller");
+    // The lane was joined after the cells were closed: its waits ended
+    // settled, none at its patience, and no hint was taken.
+    assert_eq!(
+        taker.counts(),
+        [2, 0, 0, 0],
+        "settled, timed out, stopped, text"
+    );
 }

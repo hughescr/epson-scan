@@ -15,6 +15,7 @@
 //!              [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]
 //!              [--paddle-min-pixels N] [--paddle-strip-lines N]
 //!              [--paddle-request-items N] [--ovis-glyph-px N] [--ovis-compact]
+//!              [--ovis-spec | --no-ovis-spec]
 //!              [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS]
 //!              [--keep-spool] [--on-failure publish-partial|keep-spool]
 //!              [--blank-check ocr|pixels] [--blank-threshold X] [--strict]
@@ -101,7 +102,7 @@ const DAEMON_USAGE: &str = "usage: scand daemon [--config FILE] [--print-config]
 [--workers N] [--reader-timeout SECS] [--allow-remote-readers]\n  \
 [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]\n  \
 [--paddle-min-pixels N] [--paddle-strip-lines N] [--paddle-request-items N]\n  \
-[--ovis-glyph-px N] [--ovis-compact]\n  \
+[--ovis-glyph-px N] [--ovis-compact] [--ovis-spec | --no-ovis-spec]\n  \
 [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS] [--keep-spool]\n  \
 [--on-failure publish-partial|keep-spool] [--blank-check ocr|pixels] [--blank-threshold X] [--strict]\n  \
 [--allow-damaged-vision] [--recover-missed | --no-recover-missed] [--bleed-through remove|keep]\n  \

@@ -7,9 +7,13 @@
 //! accepted `a` is the longest common prefix of `d` and `t[i..]`, and the round
 //! emits `a + 1` tokens (the accepted ones and the one the verify step yields),
 //! the last round fewer if the stream ends.
+//!
+//! The drafters themselves are the `lookup-draft` crate's (`engine/lookup-draft`),
+//! the same code the Ovis engine runs while it decodes.
 
-use std::cmp::Reverse;
 use std::collections::HashMap;
+
+pub use lookup_draft::{CharSource, Drafter, Kind, Pick, Prop, Proposal, Sources, TokSource, lcp};
 
 use super::bpe::{Bpe, Cache};
 
@@ -18,17 +22,6 @@ pub const STEP_POINTS: [(f64, f64); 5] = [(1.0, 5.48), (2.0, 5.88), (4.0, 7.36),
 
 /// The longest draft any policy proposes.
 pub const KMAX: usize = 15;
-
-/// Longest backward match a lookup measures (tokens, or bytes for text).
-const CAP_TOK: usize = 64;
-const CAP_OWN: usize = 32;
-const CAP_CHAR: usize = 64;
-/// Most recent earlier occurrences the self lookup examines.
-const OWN_CANDIDATES: usize = 256;
-/// Ovis tokens kept as context when a text continuation is re-tokenized.
-const TAIL_TOKENS: usize = 8;
-/// Bytes of a text continuation re-tokenized (cut back to a space).
-const CONT_BYTES: usize = 128;
 
 /// ms of one decode step of `rows` rows: linear between the measured points,
 /// proportional above 16 rows.
@@ -49,24 +42,37 @@ pub fn step_ms(rows: f64) -> f64 {
     c * rows / r
 }
 
-/// The tokens per round at which speculative rounds of draft `k` for `p`
-/// pages cost as much as plain decoding.
-pub fn break_even(p: usize, k: usize) -> f64 {
-    step_ms((p * (k + 1)) as f64) / step_ms(p as f64)
+/// The cost of one decode step.
+pub trait Cost: Sync {
+    /// ms of one step of `pages` pages and `rows` rows in all, the widest
+    /// page `widest` rows; `spec`: a verify round of speculative decoding,
+    /// else a plain step (one row per page). NaN when the model cannot cost it.
+    fn step(&self, pages: usize, rows: usize, widest: usize, spec: bool) -> f64;
 }
 
-/// The length of the common prefix of two runs.
-pub fn lcp(a: &[u32], b: &[u32]) -> usize {
-    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+/// The built-in model: [`step_ms`] of the row count, whatever the shape.
+pub struct Points;
+
+impl Cost for Points {
+    fn step(&self, _pages: usize, rows: usize, _widest: usize, _spec: bool) -> f64 {
+        step_ms(rows as f64)
+    }
+}
+
+/// The tokens per round at which speculative rounds of draft `k` for `p`
+/// pages cost as much as plain decoding.
+pub fn break_even(cost: &dyn Cost, p: usize, k: usize) -> f64 {
+    cost.step(p, p * (k + 1), k + 1, true) / cost.step(p, p, 1, false)
 }
 
 /// The total ms of decoding `pages` with `slots` decode slots (continuous
 /// batching: a finished page's slot takes the next page at once). Each page is
-/// its rounds' row counts; each step every busy slot runs one round.
-pub fn batch_cost(pages: &[Vec<u16>], slots: usize) -> f64 {
+/// its rounds' row counts; each step every busy slot runs one round, costed
+/// by `cost` as a verify round when `spec`.
+pub fn batch_cost(pages: &[Vec<u16>], slots: usize, model: &dyn Cost, spec: bool) -> f64 {
     let mut next = 0;
     let mut active: Vec<(usize, usize)> = Vec::with_capacity(slots);
-    let mut cost = 0.0;
+    let mut total = 0.0;
     loop {
         while active.len() < slots && next < pages.len() {
             if !pages[next].is_empty() {
@@ -75,159 +81,16 @@ pub fn batch_cost(pages: &[Vec<u16>], slots: usize) -> f64 {
             next += 1;
         }
         if active.is_empty() {
-            return cost;
+            return total;
         }
-        let rows: u32 = active.iter().map(|&(p, r)| u32::from(pages[p][r])).sum();
-        cost += step_ms(f64::from(rows));
+        let rows: usize = active.iter().map(|&(p, r)| usize::from(pages[p][r])).sum();
+        let widest = active.iter().map(|&(p, r)| usize::from(pages[p][r])).max().unwrap_or(0);
+        total += model.step(active.len(), rows, widest, spec);
         for a in &mut active {
             a.1 += 1;
         }
         active.retain(|&(p, r)| r < pages[p].len());
     }
-}
-
-/// Which occurrence a lookup takes among those that match far enough back.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Pick {
-    /// The longest match; of equal ones, the nearest after the cursor.
-    Longest,
-    /// The nearest after the cursor (else the nearest before it); of equal
-    /// distance, the longest.
-    Cursor,
-}
-
-/// The distance of a continuation start from the cursor: after it first.
-fn distance(start: usize, cursor: usize) -> u64 {
-    if start >= cursor { (start - cursor) as u64 } else { (1_u64 << 40) + (cursor - start) as u64 }
-}
-
-/// The best of `(match length, continuation start)` candidates.
-pub fn pick_best(cands: impl Iterator<Item = (usize, usize)>, cursor: usize, pick: Pick) -> Option<(usize, usize)> {
-    match pick {
-        Pick::Longest => cands.max_by_key(|&(l, s)| (l, Reverse(distance(s, cursor)))),
-        Pick::Cursor => cands.max_by_key(|&(l, s)| (Reverse(distance(s, cursor)), l)),
-    }
-}
-
-/// A token stream to look up in, indexed by token.
-#[derive(Debug, Clone, Default)]
-pub struct TokSource {
-    pub toks: Vec<u32>,
-    pub index: HashMap<u32, Vec<u32>>,
-}
-
-impl TokSource {
-    pub fn new(toks: Vec<u32>) -> TokSource {
-        let mut index: HashMap<u32, Vec<u32>> = HashMap::new();
-        for (p, &t) in toks.iter().enumerate() {
-            index.entry(t).or_default().push(p as u32);
-        }
-        TokSource { toks, index }
-    }
-}
-
-/// A normalized text to look up in, indexed by the 4 bytes that end at each position.
-#[derive(Debug, Clone, Default)]
-pub struct CharSource {
-    pub text: Vec<u8>,
-    pub index: HashMap<[u8; 4], Vec<u32>>,
-}
-
-impl CharSource {
-    pub fn new(raw: &[u8]) -> CharSource {
-        let mut n = Norm::default();
-        n.feed(raw);
-        n.flush();
-        let text = n.text;
-        let mut index: HashMap<[u8; 4], Vec<u32>> = HashMap::new();
-        for e in 4..=text.len() {
-            let g = [text[e - 4], text[e - 3], text[e - 2], text[e - 1]];
-            index.entry(g).or_default().push(e as u32);
-        }
-        CharSource { text, index }
-    }
-}
-
-/// Text as the character lookups compare it: HTML tags become a space,
-/// whitespace runs one space. A tag still open at the end is held apart.
-#[derive(Debug, Clone, Default)]
-pub struct Norm {
-    pub text: Vec<u8>,
-    pub pending: Vec<u8>,
-}
-
-impl Norm {
-    pub fn feed(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.push(b);
-        }
-    }
-
-    fn push(&mut self, b: u8) {
-        if self.pending.is_empty() {
-            if b == b'<' {
-                self.pending.push(b);
-            } else {
-                self.text_byte(b);
-            }
-            return;
-        }
-        self.pending.push(b);
-        if b == b'>' {
-            self.pending.clear();
-            self.space();
-        } else if (self.pending.len() == 2 && !(b.is_ascii_alphabetic() || b == b'/' || b == b'!')) || self.pending.len() > 64 {
-            self.flush();
-        }
-    }
-
-    /// An open tag that was not one: its bytes as text.
-    pub fn flush(&mut self) {
-        for b in std::mem::take(&mut self.pending) {
-            self.text_byte(b);
-        }
-    }
-
-    fn text_byte(&mut self, b: u8) {
-        if matches!(b, b' ' | b'\n' | b'\t' | b'\r') {
-            self.space();
-        } else {
-            self.text.push(b);
-        }
-    }
-
-    fn space(&mut self) {
-        if self.text.last().is_some_and(|&l| l != b' ') {
-            self.text.push(b' ');
-        }
-    }
-}
-
-/// What a drafter proposes: the tokens, and how long its match is so far (tokens).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Prop {
-    pub toks: Vec<u32>,
-    pub matched: usize,
-}
-
-/// A drafter's configuration.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Kind {
-    /// Suffix lookup of at least `m` tokens in a token source.
-    Tok { src: usize, m: usize, pick: Pick },
-    /// Lookup of the last `c` normalized bytes in a text source, the
-    /// continuation re-tokenized after Ovis's own last tokens.
-    Char { src: usize, c: usize, pick: Pick },
-    /// Prompt-lookup over Ovis's own earlier tokens, at least `m`.
-    Own { m: usize },
-    /// The longest match (in bytes) of the text lookups (sources in order),
-    /// the self lookup and, with `tok`, a token lookup (`m = 1`) in that token
-    /// source; with `markup`, inside a table at a word boundary, the self
-    /// lookup's tags followed by the text source's next words.
-    Combined { srcs: Vec<usize>, c: usize, m: usize, markup: bool, tok: Option<usize> },
-    /// The best continuation anywhere in the token sources `srcs`, and with
-    /// `own` in Ovis's own tokens so far (knows the future: an upper bound).
-    Oracle { srcs: Vec<usize>, own: bool },
 }
 
 /// A draft-length policy.
@@ -302,15 +165,23 @@ impl Policy {
     }
 }
 
-/// One page as the drafters see it.
-#[derive(Debug, Clone, Default)]
+/// One page as the drafters see it. Page text: its [`Debug`] form shows
+/// only counts.
+#[derive(Clone, Default)]
 pub struct Prepared {
     /// Ovis's tokens, the stop token last when it stopped.
     pub t: Vec<u32>,
     /// Per token: does it end inside an HTML table?
     pub in_table: Vec<bool>,
-    pub toks: Vec<TokSource>,
-    pub chars: Vec<CharSource>,
+    /// The page's free text (token and text sources).
+    pub src: Sources,
+}
+
+impl std::fmt::Debug for Prepared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // `Sources` shows counts only (`lookup_draft`).
+        write!(f, "Prepared {{ tokens: {}, src: {:?} }}", self.t.len(), self.src)
+    }
 }
 
 /// Counts of a simulation.
@@ -360,332 +231,6 @@ pub struct PageRun {
     pub stats: Stats,
 }
 
-/// A re-tokenized continuation with no token boundary where Ovis's tokens end
-/// (or bytes that are not UTF-8 there).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BoundaryMiss;
-
-/// The text proposal: `prefix` then `cont`, re-tokenized after Ovis's last
-/// tokens `h`.
-pub fn build(bpe: &Bpe, cache: &mut Cache, h: &[u32], prefix: &[u8], cont: &[u8], kmax: usize) -> Result<Vec<u32>, BoundaryMiss> {
-    let mut tail = bpe.decode(&h[h.len().saturating_sub(TAIL_TOKENS)..]);
-    let lead = tail.iter().take_while(|&&b| (0x80..0xC0).contains(&b)).count();
-    tail.drain(..lead);
-    if std::str::from_utf8(&tail).is_err() {
-        return Err(BoundaryMiss);
-    }
-    let mut cont = cont;
-    if cont.len() > CONT_BYTES {
-        let cut = cont[..CONT_BYTES].iter().rposition(|&b| b == b' ').unwrap_or(CONT_BYTES);
-        cont = &cont[..cut];
-    }
-    let cont = match std::str::from_utf8(cont) {
-        Ok(s) => s,
-        Err(e) => std::str::from_utf8(&cont[..e.valid_up_to()]).unwrap_or(""),
-    };
-    let prefix = String::from_utf8_lossy(prefix);
-    let text = format!("{}{prefix}{cont}", std::str::from_utf8(&tail).unwrap_or(""));
-    let ids = bpe.encode(&text, cache);
-    let mut acc = 0;
-    for (j, &id) in ids.iter().enumerate() {
-        if acc == tail.len() {
-            return Ok(ids[j..].iter().take(kmax).copied().collect());
-        }
-        acc += bpe.token(id).len();
-        if acc > tail.len() {
-            return Err(BoundaryMiss);
-        }
-    }
-    Ok(Vec::new())
-}
-
-/// The leading complete tags of `text` (after the rest of an open tag when
-/// `open`).
-pub fn markup_prefix(text: &[u8], open: bool) -> &[u8] {
-    let mut j = 0;
-    if open {
-        match text.iter().position(|&b| b == b'>') {
-            Some(p) => j = p + 1,
-            None => return &[],
-        }
-    }
-    while text[j..].starts_with(b"<") {
-        match text[j..].iter().position(|&b| b == b'>') {
-            Some(p) => j += p + 1,
-            None => break,
-        }
-    }
-    &text[..j]
-}
-
-/// Token lookup state.
-struct TokState {
-    cursor: usize,
-    last: Option<usize>,
-}
-
-impl TokState {
-    fn propose(&mut self, src: &TokSource, h: &[u32], m: usize, pick: Pick, kmax: usize) -> Option<Prop> {
-        self.last = None;
-        let i = h.len();
-        let last = *h.last()?;
-        let v = &src.toks;
-        let cands = src.index.get(&last)?;
-        let it = cands.iter().filter_map(|&p| {
-            let p = p as usize;
-            let s = p + 1;
-            if s >= v.len() {
-                return None;
-            }
-            let mut l = 1;
-            while l < CAP_TOK && l <= p && l < i && v[p - l] == h[i - 1 - l] {
-                l += 1;
-            }
-            (l >= m).then_some((l, s))
-        });
-        let (l, s) = pick_best(it, self.cursor, pick)?;
-        self.last = Some(s);
-        Some(Prop { toks: v[s..(s + kmax).min(v.len())].to_vec(), matched: l })
-    }
-
-    fn commit(&mut self, accepted: usize) {
-        if let Some(s) = self.last {
-            self.cursor = s + accepted;
-        }
-    }
-}
-
-/// Self lookup state: an index of Ovis's earlier tokens.
-#[derive(Default)]
-struct OwnState {
-    index: HashMap<u32, Vec<u32>>,
-    seen: usize,
-}
-
-impl OwnState {
-    fn propose(&mut self, h: &[u32], m: usize, kmax: usize) -> Option<Prop> {
-        let i = h.len();
-        if i < 2 {
-            return None;
-        }
-        while self.seen < i - 1 {
-            self.index.entry(h[self.seen]).or_default().push(self.seen as u32);
-            self.seen += 1;
-        }
-        let cands = self.index.get(&h[i - 1])?;
-        let mut best: Option<(usize, usize)> = None;
-        for &p in cands.iter().rev().take(OWN_CANDIDATES) {
-            let p = p as usize;
-            let mut l = 1;
-            while l < CAP_OWN && l <= p && h[p - l] == h[i - 1 - l] {
-                l += 1;
-            }
-            if l >= m && best.is_none_or(|(bl, _)| l > bl) {
-                best = Some((l, p + 1));
-            }
-        }
-        let (l, s) = best?;
-        Some(Prop { toks: h[s..(s + kmax).min(i)].to_vec(), matched: l })
-    }
-}
-
-/// Text lookup state: Ovis's normalized text so far, and the cursor.
-#[derive(Default)]
-struct CharState {
-    norm: Norm,
-    fed: usize,
-    cursor: usize,
-    /// The last proposal's continuation start and prefix bytes.
-    last: Option<(usize, usize)>,
-}
-
-impl CharState {
-    fn feed(&mut self, bpe: &Bpe, h: &[u32]) {
-        while self.fed < h.len() {
-            self.norm.feed(bpe.token(h[self.fed]));
-            self.fed += 1;
-        }
-    }
-
-    /// The continuation start and the match length (bytes) in `src`.
-    fn find(&self, src: &CharSource, c: usize, pick: Pick) -> Option<(usize, usize)> {
-        let n = &self.norm.text;
-        let len = n.len();
-        if len < c.max(4) {
-            return None;
-        }
-        let g = [n[len - 4], n[len - 3], n[len - 2], n[len - 1]];
-        let cands = src.index.get(&g)?;
-        let it = cands.iter().filter_map(|&e| {
-            let e = e as usize;
-            if e >= src.text.len() {
-                return None;
-            }
-            let mut l = 4;
-            while l < CAP_CHAR && l < e && l < len && src.text[e - 1 - l] == n[len - 1 - l] {
-                l += 1;
-            }
-            (l >= c).then_some((l, e))
-        });
-        pick_best(it, self.cursor, pick).map(|(l, e)| (e, l))
-    }
-
-    fn commit(&mut self, bpe: &Bpe, prop: &[u32], accepted: usize) {
-        if let Some((s, prefix)) = self.last {
-            let bytes: usize = prop[..accepted].iter().map(|&t| bpe.token(t).len()).sum();
-            self.cursor = s + bytes.saturating_sub(prefix);
-        }
-    }
-}
-
-/// A drafter running over one page.
-pub struct Drafter<'a> {
-    kind: &'a Kind,
-    page: &'a Prepared,
-    bpe: &'a Bpe,
-    tok: TokState,
-    own: OwnState,
-    chr: CharState,
-    /// Which text source the last proposal came from (index into `page.chars`).
-    used_src: Option<usize>,
-    /// Whether the last proposal came from the token lookup.
-    used_tok: bool,
-}
-
-/// The result of one proposal.
-struct Proposal {
-    prop: Option<Prop>,
-    miss: bool,
-    fused: bool,
-}
-
-impl<'a> Drafter<'a> {
-    pub fn new(kind: &'a Kind, page: &'a Prepared, bpe: &'a Bpe) -> Drafter<'a> {
-        Drafter {
-            kind,
-            page,
-            bpe,
-            tok: TokState { cursor: 0, last: None },
-            own: OwnState::default(),
-            chr: CharState::default(),
-            used_src: None,
-            used_tok: false,
-        }
-    }
-
-    /// The text proposal from source `src` at continuation start `e`.
-    fn text_prop(&mut self, cache: &mut Cache, h: &[u32], src: usize, e: usize, l: usize, kmax: usize) -> Proposal {
-        let page = self.page;
-        let text = &page.chars[src].text;
-        let open = !self.chr.norm.pending.is_empty();
-        let mut s = e;
-        let prefix: &[u8] = if open { b">" } else { b"" };
-        if open {
-            while text.get(s) == Some(&b' ') {
-                s += 1;
-            }
-        }
-        match build(self.bpe, cache, h, prefix, &text[s..], kmax) {
-            Ok(toks) if !toks.is_empty() => {
-                self.chr.last = Some((s, prefix.len()));
-                self.used_src = Some(src);
-                Proposal { prop: Some(Prop { toks, matched: (l / 4).max(1) }), miss: false, fused: false }
-            }
-            Ok(_) => Proposal { prop: None, miss: false, fused: false },
-            Err(BoundaryMiss) => Proposal { prop: None, miss: true, fused: false },
-        }
-    }
-
-    fn propose(&mut self, cache: &mut Cache, h: &[u32], kmax: usize) -> Proposal {
-        let none = Proposal { prop: None, miss: false, fused: false };
-        self.chr.last = None;
-        self.used_src = None;
-        self.used_tok = false;
-        let (kind, page) = (self.kind, self.page);
-        match kind {
-            Kind::Tok { src, m, pick } => {
-                Proposal { prop: self.tok.propose(&page.toks[*src], h, *m, *pick, kmax), miss: false, fused: false }
-            }
-            Kind::Own { m } => Proposal { prop: self.own.propose(h, *m, kmax), miss: false, fused: false },
-            Kind::Char { src, c, pick } => {
-                self.chr.feed(self.bpe, h);
-                match self.chr.find(&page.chars[*src], *c, *pick) {
-                    Some((e, l)) => self.text_prop(cache, h, *src, e, l, kmax),
-                    None => none,
-                }
-            }
-            Kind::Combined { srcs, c, m, markup, tok } => {
-                self.chr.feed(self.bpe, h);
-                let a = srcs.iter().find_map(|&s| self.chr.find(&page.chars[s], *c, Pick::Cursor).map(|(e, l)| (s, e, l)));
-                let b = self.own.propose(h, *m, kmax);
-                let tk = tok.and_then(|s| self.tok.propose(&page.toks[s], h, 1, Pick::Longest, kmax));
-                let open = !self.chr.norm.pending.is_empty();
-                let i = h.len();
-                let in_table = i > 0 && page.in_table[i - 1];
-                if *markup
-                    && (in_table || open)
-                    && let (Some((src, e, _)), Some(bp)) = (a, &b)
-                {
-                    let bt = self.bpe.decode(&bp.toks);
-                    let mk = markup_prefix(&bt, open);
-                    let text = &page.chars[src].text;
-                    let boundary = open || self.chr.norm.text.last() == Some(&b' ') || text.get(e) == Some(&b' ');
-                    if !mk.is_empty() && boundary {
-                        let mut s = e;
-                        while text.get(s) == Some(&b' ') {
-                            s += 1;
-                        }
-                        if let Ok(toks) = build(self.bpe, cache, h, mk, &text[s..], kmax)
-                            && !toks.is_empty()
-                        {
-                            self.chr.last = Some((s, mk.len()));
-                            self.used_src = Some(src);
-                            return Proposal { prop: Some(Prop { toks, matched: bp.matched }), miss: false, fused: true };
-                        }
-                    }
-                }
-                // The token candidates: the self lookup, or the token lookup if it matches longer.
-                let bpe = self.bpe;
-                let bytes = |p: &Option<Prop>| p.as_ref().map_or(0, |bp| bpe.decode(&h[i - bp.matched.min(i)..]).len());
-                let (b_bytes, tk_bytes) = (bytes(&b), bytes(&tk));
-                let use_tok = tk.is_some() && tk_bytes > b_bytes;
-                let (alt, alt_bytes) = if use_tok { (tk, tk_bytes) } else { (b, b_bytes) };
-                match a {
-                    Some((src, e, l)) if !(open && alt.is_some()) && l >= alt_bytes => {
-                        let p = self.text_prop(cache, h, src, e, l, kmax);
-                        if p.prop.is_some() || alt.is_none() {
-                            p
-                        } else {
-                            self.used_tok = use_tok;
-                            Proposal { prop: alt, miss: p.miss, fused: false }
-                        }
-                    }
-                    _ => {
-                        self.used_tok = use_tok;
-                        Proposal { prop: alt, miss: false, fused: false }
-                    }
-                }
-            }
-            Kind::Oracle { .. } => none,
-        }
-    }
-
-    fn commit(&mut self, prop: &[u32], accepted: usize) {
-        match self.kind {
-            Kind::Tok { .. } => self.tok.commit(accepted),
-            Kind::Char { .. } | Kind::Combined { .. } => {
-                if self.used_src.is_some() {
-                    self.chr.commit(self.bpe, prop, accepted);
-                }
-                if self.used_tok {
-                    self.tok.commit(accepted);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
 /// Ovis's tokens so far and their index by token.
 type History<'a> = (&'a [u32], &'a HashMap<u32, Vec<u32>>);
 
@@ -721,9 +266,33 @@ fn bucket(a: usize) -> usize {
 
 /// One page under one drafter and policy.
 pub fn simulate(page: &Prepared, kind: &Kind, policy: Policy, bpe: &Bpe, cache: &mut Cache) -> PageRun {
+    simulate_dump(page, kind, policy, bpe, cache, None)
+}
+
+/// [`simulate`], and with `every` the draft for every position `i` of the
+/// stream (`every[i]`, `i < t.len()`): at a round's start the round's own
+/// draft; inside a round (a position no round starts at while the drafts
+/// are verified exactly) what the drafter would propose there from `t[..i]`,
+/// its lookup cursors as the rounds so far left them. Those extra proposals
+/// change nothing the simulated rounds see: the drafter's indexes only grow
+/// with the history, and its cursors move only when a round commits.
+/// The oracle has no extra proposals.
+pub fn simulate_dump(
+    page: &Prepared,
+    kind: &Kind,
+    policy: Policy,
+    bpe: &Bpe,
+    cache: &mut Cache,
+    mut every: Option<&mut Vec<Vec<u32>>>,
+) -> PageRun {
     let t = &page.t;
     let n = t.len();
-    let mut d = Drafter::new(kind, page, bpe);
+    if let Some(e) = every.as_deref_mut() {
+        e.clear();
+        e.resize(n, Vec::new());
+    }
+    let in_table = |i: usize| i > 0 && page.in_table[i - 1];
+    let mut d = Drafter::new(kind, &page.src, bpe);
     let mut out = PageRun { drafts: Vec::with_capacity(n / 2 + 1), stats: Stats::default() };
     let mut i = 0;
     let mut streak = 3;
@@ -740,10 +309,10 @@ pub fn simulate(page: &Prepared, kind: &Kind, policy: Policy, bpe: &Bpe, cache: 
                 }
                 (&t[..i], &own_index)
             });
-            let srcs: Vec<&TokSource> = srcs.iter().map(|&s| &page.toks[s]).collect();
+            let srcs: Vec<&TokSource> = srcs.iter().map(|&s| &page.src.toks[s]).collect();
             Proposal { prop: oracle(&srcs, own, &t[i..], kmax), miss: false, fused: false }
         } else {
-            d.propose(cache, &t[..i], kmax)
+            d.propose(cache, &t[..i], in_table(i), kmax)
         };
         let s = &mut out.stats;
         s.boundary_miss += u64::from(p.miss);
@@ -755,6 +324,16 @@ pub fn simulate(page: &Prepared, kind: &Kind, policy: Policy, bpe: &Bpe, cache: 
         let emit = (a + 1).min(n - i);
         d.commit(draft, a);
         streak = Policy::next_streak(streak, k, a);
+        if let Some(e) = every.as_deref_mut() {
+            e[i] = draft.to_vec();
+            if !matches!(kind, Kind::Oracle { .. }) {
+                for j in i + 1..i + emit {
+                    let p = d.propose(cache, &t[..j], in_table(j), kmax).prop.unwrap_or_default();
+                    let k = policy.k(p.matched, streak).min(p.toks.len());
+                    e[j] = p.toks[..k].to_vec();
+                }
+            }
+        }
         s.rounds += 1;
         s.tokens += emit as u64;
         s.no_prop += u64::from(k == 0);
@@ -779,32 +358,43 @@ mod tests {
         assert!((step_ms(3.0) - 6.62).abs() < 1e-9);
         assert!((step_ms(12.0) - 13.48).abs() < 1e-9);
         assert!((step_ms(32.0) - 33.28).abs() < 1e-9);
-        assert!((break_even(1, 3) - 7.36 / 5.48).abs() < 1e-9);
-        assert!((break_even(2, 7) - 16.64 / 5.88).abs() < 1e-9);
+        assert!((break_even(&Points, 1, 3) - 7.36 / 5.48).abs() < 1e-9);
+        assert!((break_even(&Points, 2, 7) - 16.64 / 5.88).abs() < 1e-9);
     }
 
     #[test]
     fn batches_refill_their_slots() {
         // One slot: every round alone.
         let pages = vec![vec![1, 1], vec![4]];
-        assert!((batch_cost(&pages, 1) - (5.48 * 2.0 + 7.36)).abs() < 1e-9);
+        assert!((batch_cost(&pages, 1, &Points, true) - (5.48 * 2.0 + 7.36)).abs() < 1e-9);
         // Two slots: rows 1+4, then 1.
-        assert!((batch_cost(&pages, 2) - (step_ms(5.0) + 5.48)).abs() < 1e-9);
+        assert!((batch_cost(&pages, 2, &Points, true) - (step_ms(5.0) + 5.48)).abs() < 1e-9);
         // Three pages, two slots: the third takes the first free slot.
         let pages = vec![vec![1], vec![1, 1, 1], vec![2, 2]];
-        assert!((batch_cost(&pages, 2) - (5.88 + step_ms(3.0) + step_ms(3.0))).abs() < 1e-9);
+        assert!((batch_cost(&pages, 2, &Points, true) - (5.88 + step_ms(3.0) + step_ms(3.0))).abs() < 1e-9);
+    }
+
+    /// Records each step's shape.
+    struct Shapes(std::sync::Mutex<Vec<(usize, usize, usize, bool)>>);
+
+    impl Cost for Shapes {
+        fn step(&self, pages: usize, rows: usize, widest: usize, spec: bool) -> f64 {
+            self.0.lock().unwrap().push((pages, rows, widest, spec));
+            1.0
+        }
     }
 
     #[test]
-    fn lcp_counts_the_common_prefix() {
-        assert_eq!(lcp(&[1, 2, 3], &[1, 2, 4]), 2);
-        assert_eq!(lcp(&[], &[1]), 0);
-        assert_eq!(lcp(&[1, 2], &[1, 2, 3]), 2);
+    fn a_batch_step_reports_its_pages_rows_and_widest_page() {
+        let shapes = Shapes(std::sync::Mutex::new(Vec::new()));
+        let pages = vec![vec![1, 3], vec![2], vec![4]];
+        assert!((batch_cost(&pages, 2, &shapes, true) - 2.0).abs() < 1e-9);
+        assert_eq!(*shapes.0.lock().unwrap(), vec![(2, 3, 2, true), (2, 7, 4, true)]);
     }
 
     fn page(t: Vec<u32>, vision: Vec<u32>) -> Prepared {
         let n = t.len();
-        Prepared { t, in_table: vec![false; n], toks: vec![TokSource::new(vision)], chars: Vec::new() }
+        Prepared { t, in_table: vec![false; n], src: Sources { toks: vec![TokSource::new(vision)], chars: Vec::new() } }
     }
 
     #[test]
@@ -824,55 +414,45 @@ mod tests {
         assert_eq!(run.stats.no_prop, 2);
     }
 
-    #[test]
-    fn the_cursor_prefers_the_occurrence_after_the_last_match() {
-        // Two occurrences of [5, 6]: after each a different continuation.
-        let v = TokSource::new(vec![5, 6, 10, 0, 0, 5, 6, 20]);
-        let mut st = TokState { cursor: 4, last: None };
-        let p = st.propose(&v, &[5, 6], 2, Pick::Cursor, 1).expect("match");
-        assert_eq!(p.toks, vec![20]);
-        st.commit(1);
-        assert_eq!(st.cursor, 8);
-        // Before any match, the cursor is 0: the first occurrence.
-        let mut st = TokState { cursor: 0, last: None };
-        assert_eq!(st.propose(&v, &[5, 6], 2, Pick::Cursor, 1).expect("match").toks, vec![10]);
-        // A longer match wins under Longest even before the cursor.
-        let v = TokSource::new(vec![4, 5, 6, 10, 0, 5, 6, 20]);
-        let mut st = TokState { cursor: 4, last: None };
-        assert_eq!(st.propose(&v, &[4, 5, 6], 2, Pick::Longest, 1).expect("match").toks, vec![10]);
-        assert_eq!(st.propose(&v, &[4, 5, 6], 2, Pick::Cursor, 1).expect("match").toks, vec![20]);
-        // Too short a match proposes nothing.
-        assert!(st.propose(&v, &[9, 6], 2, Pick::Cursor, 1).is_none());
+    /// Rounds of exact verification replayed from per-position drafts: (rounds, tokens).
+    fn replay(t: &[u32], every: &[Vec<u32>]) -> (u64, u64) {
+        let (mut i, mut rounds) = (0, 0);
+        while i < t.len() {
+            i += (lcp(&every[i], &t[i..]) + 1).min(t.len() - i);
+            rounds += 1;
+        }
+        (rounds, t.len() as u64)
     }
 
     #[test]
-    fn the_self_lookup_takes_the_longest_recent_match_within_the_history() {
-        let mut st = OwnState::default();
-        let h = [1, 2, 3, 7, 1, 2, 3, 8, 2, 3];
-        let p = st.propose(&h, 2, 4).expect("match");
-        // [1 2 3] matched twice back (ends at 2, 6); [8 2 3] nowhere: both give length 2; most recent wins (6).
-        assert_eq!(p.toks, vec![8, 2, 3]);
-        assert_eq!(p.matched, 2);
-        assert!(st.propose(&h, 3, 4).is_none());
-    }
-
-    #[test]
-    fn normalization_turns_tags_into_spaces_and_holds_an_open_tag() {
-        let mut n = Norm::default();
-        n.feed(b"Total</td><td>12\n\n  a < b <t");
-        assert_eq!(n.text, b"Total 12 a < b ");
-        assert_eq!(n.pending, b"<t");
-        n.feed(b"d>x");
-        assert_eq!(n.text, b"Total 12 a < b x");
-    }
-
-    #[test]
-    fn markup_is_taken_as_whole_tags() {
-        assert_eq!(markup_prefix(b"</td><td>Harbour", false), b"</td><td>");
-        assert_eq!(markup_prefix(b">Harbour", true), b">");
-        assert_eq!(markup_prefix(b"d><td>3", true), b"d><td>");
-        assert_eq!(markup_prefix(b"Harbour", false), b"");
-        assert_eq!(markup_prefix(b"</td", false), b"");
+    fn dumped_drafts_replay_the_simulated_rounds() {
+        let t = vec![1, 2, 3, 4, 9, 6, 7, 8, 1, 2, 3, 4, 9, 6, 1, 2, 5];
+        let p = page(t.clone(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        for kind in [Kind::Tok { src: 0, m: 1, pick: Pick::Cursor }, Kind::Own { m: 2 }] {
+            for k in [1, 2, 3, 4] {
+                let mut every = Vec::new();
+                let bpe = Bpe::default();
+                let run = simulate_dump(&p, &kind, Policy::Fixed(k), &bpe, &mut Cache::new(), Some(&mut every));
+                assert_eq!(every.len(), t.len());
+                assert!(every.iter().all(|d| d.len() <= k));
+                assert_eq!(replay(&t, &every), (run.stats.rounds, run.stats.tokens), "{kind:?} k={k}");
+                // The dump changes nothing the rounds see.
+                let plain = simulate(&p, &kind, Policy::Fixed(k), &bpe, &mut Cache::new());
+                assert_eq!((plain.drafts, plain.stats), (run.drafts, run.stats));
+            }
+        }
+        // Positions inside a round get the drafter's proposal there: after [1 2], Vision continues 3 4 5.
+        let mut every = Vec::new();
+        simulate_dump(
+            &p,
+            &Kind::Tok { src: 0, m: 1, pick: Pick::Longest },
+            Policy::Fixed(3),
+            &Bpe::default(),
+            &mut Cache::new(),
+            Some(&mut every),
+        );
+        assert_eq!(every[1], vec![2, 3, 4]);
+        assert_eq!(every[2], vec![3, 4, 5]);
     }
 
     #[test]
@@ -909,13 +489,5 @@ mod tests {
         // 1, 2, 3 one by one (nothing earlier), then 1 2 3 proposed at i=3: 3 accepted + 4.
         assert_eq!(run.drafts, vec![0, 0, 0, 3]);
         assert_eq!(run.stats.tokens, 7);
-    }
-
-    #[test]
-    fn picks_order_by_length_or_distance() {
-        let c = [(3, 2), (5, 9), (3, 6)];
-        assert_eq!(pick_best(c.into_iter(), 5, Pick::Longest), Some((5, 9)));
-        assert_eq!(pick_best(c.into_iter(), 5, Pick::Cursor), Some((3, 6)));
-        assert_eq!(pick_best(c.into_iter(), 10, Pick::Cursor), Some((5, 9)));
     }
 }
