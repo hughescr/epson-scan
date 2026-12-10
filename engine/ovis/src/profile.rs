@@ -101,10 +101,13 @@ pub struct PhaseSum {
     /// Sum of command-buffer GPU times (`GPUEndTime - GPUStartTime`).
     pub gpu_busy: f64,
     /// GPU idle (no command buffer of any phase executing) just before this
-    /// phase's command buffers started.
+    /// phase's command buffers started; the record's first buffer, which has
+    /// no predecessor, adds none.
     pub gpu_idle: f64,
     /// The part of `gpu_idle` after the buffer was committed (launch latency;
-    /// the rest is CPU work before the commit).
+    /// the rest is CPU work before the commit). Not the commit-to-start
+    /// delay of every buffer: a buffer queued behind another adds none, nor
+    /// does the record's first.
     pub launch: f64,
     /// CPU time from command-buffer creation to commit (encoding).
     pub encode: f64,
@@ -337,7 +340,7 @@ pub fn report(runs: &[Summary], per: f64, level: Level) -> String {
         let _ = writeln!(out, "  wall (first create .. last wait return)  {}", mmm(&get(&|p| p.wall), per));
         let _ = writeln!(out, "  GPU busy (sum of command buffers)       {}", mmm(&get(&|p| p.gpu_busy), per));
         let _ = writeln!(out, "  GPU idle before the phase's buffers     {}", mmm(&get(&|p| p.gpu_idle), per));
-        let _ = writeln!(out, "    of which commit -> GPU start          {}", mmm(&get(&|p| p.launch), per));
+        let _ = writeln!(out, "    of which after commit                 {}", mmm(&get(&|p| p.launch), per));
         let _ = writeln!(out, "  CPU encode (create .. commit)           {}", mmm(&get(&|p| p.encode), per));
         let _ = writeln!(out, "  CPU blocked in waits                    {}", mmm(&get(&|p| p.wait), per));
         let _ = writeln!(out, "  wall - GPU busy                         {}", mmm(&get(&|p| p.wall - p.gpu_busy), per));

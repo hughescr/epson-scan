@@ -85,6 +85,21 @@ fn check_tokens(names: &[&str], got: &[Vec<i32>], label: &str) {
     }
 }
 
+/// The decode attention kernels (plain, pipelined in groups of 2 and 4
+/// keys) give the same bits at the live dispatch width as the plain kernel
+/// over the slot capacity, and `Auto` picks the rule's kernel at each edge
+/// of the rule, so choosing one by speed cannot change a token
+/// (`Text::attn_kernels_bitwise_check` lists the steps).
+#[test]
+fn decode_attention_kernels_agree_bitwise() {
+    let m = Model::load(&ovis_engine::default_model_dir()).unwrap();
+    let r = m.text.attn_kernels_bitwise_check(&m.gpu);
+    match &r {
+        Ok(s) | Err(s) => println!("{s}"),
+    }
+    assert!(r.is_ok(), "decode attention kernels differ or Auto broke its rule");
+}
+
 #[test]
 fn text_small_prefill_and_decode() {
     let m = Model::load(&ovis_engine::default_model_dir()).unwrap();

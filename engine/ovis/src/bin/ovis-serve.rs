@@ -10,7 +10,7 @@
 //! and none are written.
 
 use ovis_engine::serve::{self, Exit, Hello, ItemResult, Request, USAGE};
-use ovis_engine::{Engine, ReadOptions, Timings, default_model_dir};
+use ovis_engine::{Engine, ReadOptions, Timings, default_model_dir, profile};
 use std::io::Write;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -39,6 +39,23 @@ fn timings_line(tm: &Timings) -> String {
         tm.detok,
         tm.total
     )
+}
+
+/// With `OVIS_PROFILE` set, the line logged after a request's timings: the
+/// request's `total` less the summed phase walls (each wall a run of
+/// consecutive command buffers of one phase, first creation to last wait
+/// return: `PhaseSum::wall`), and per phase its wall, GPU busy time and GPU
+/// idle after commit (`PhaseSum::launch`: GPU idle time before a buffer that
+/// started on an idle GPU, from its commit on; the request's first buffer
+/// and buffers queued behind others add none).
+fn profile_line(s: &profile::Summary, total: f64) -> String {
+    let inside: f64 = s.phases.values().map(|p| p.wall).sum();
+    let cbs: usize = s.phases.values().map(|p| p.cbs).sum();
+    let mut line = format!("profile: {cbs} command buffers; total less phase walls {:.4} s of {total:.4}", (total - inside).max(0.0));
+    for (ph, p) in &s.phases {
+        line += &format!("; {ph}: wall {:.4}, gpu {:.4}, idle after commit {:.4}", p.wall, p.gpu_busy, p.launch);
+    }
+    line
 }
 
 /// Write one frame to stdout, ignoring a closed pipe (the parent is gone).
@@ -76,6 +93,8 @@ fn main() -> ExitCode {
         }
     };
     log(&format!("model loaded in {:.2} s", t.elapsed().as_secs_f64()));
+    // Profile records of the load are not a request's.
+    let _ = engine.model.gpu.take_profile();
 
     // One library call per request: every page of the request goes in
     // together, read in place from the request the handler owns. `serve`
@@ -88,6 +107,9 @@ fn main() -> ExitCode {
         let opts = ReadOptions { max_pixels: req.options.max_pixels.unwrap_or(defaults.max_pixels), kv_budget, ..defaults };
         let (results, tm) = engine.read_pages_timed(&pages, &opts);
         log(&timings_line(&tm));
+        if let Some(rec) = engine.model.gpu.take_profile() {
+            log(&profile_line(&rec.summarize(), tm.total));
+        }
         serve::map_page_results(results)
     };
     let exit = serve::serve(std::io::stdin().lock(), std::io::stdout().lock(), &hello, log, handler);

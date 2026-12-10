@@ -66,6 +66,7 @@ impl Mmap {
             return Err(std::io::Error::last_os_error());
         }
         let ptr = NonNull::new(p.cast::<u8>()).ok_or_else(|| std::io::Error::other("null mmap"))?;
+        read_only_maps().push((ptr.as_ptr() as usize, map_len));
         Ok(Mmap { ptr, len, map_len })
     }
 
@@ -81,12 +82,28 @@ impl Mmap {
 
 impl Drop for Mmap {
     fn drop(&mut self) {
+        // Deregistered first: once unmapped, the range may be reused by a
+        // writable allocation. No buffer over this mapping is left (below).
+        {
+            let mut maps = read_only_maps();
+            if let Some(i) = maps.iter().position(|&m| m == (self.ptr.as_ptr() as usize, self.map_len)) {
+                maps.swap_remove(i);
+            }
+        }
         // SAFETY: unmapping exactly the region mapped in `open`. Any Metal
         // buffer wrapping it is owned by `Weights`, which drops it first.
         unsafe {
             libc::munmap(self.ptr.as_ptr().cast::<c_void>(), self.map_len);
         }
     }
+}
+
+/// Address ranges `(start, len)` of the live read-only mappings ([`Mmap`]).
+/// [`write`] refuses a buffer whose contents overlap one (a no-copy buffer
+/// over the weights), so no safe call writes through a `PROT_READ` mapping.
+fn read_only_maps() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
+    static MAPS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+    MAPS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub type Buf = Retained<ProtocolObject<dyn MTLBuffer>>;
@@ -336,16 +353,21 @@ pub fn len(buf: &Buf) -> usize {
     buf.length()
 }
 
-/// Copies `data` into `buf` at element offset `off`.
+/// Copies `data` into `buf` at element offset `off`. Panics past the end of
+/// `buf` or if `buf` wraps a read-only mapping ([`Gpu::buffer_nocopy`]).
 pub fn write<T: Pod>(buf: &Buf, off: usize, data: &[T]) {
     let n = std::mem::size_of_val(data);
     let start = off * std::mem::size_of::<T>();
-    assert!(start + n <= buf.length(), "write past end of buffer");
+    assert!(start.checked_add(n).is_some_and(|e| e <= buf.length()), "write past end of buffer");
+    let dst = buf.contents().as_ptr().cast::<u8>();
+    let (lo, hi) = (dst as usize, dst as usize + buf.length());
+    assert!(!read_only_maps().iter().any(|&(s, l)| lo < s + l && s < hi), "write to a read-only mapping");
     let t = IO_ON.load(Ordering::Relaxed).then(std::time::Instant::now);
-    // SAFETY: bounds checked above; shared-storage buffers expose CPU-visible
-    // contents; callers only write while no command buffer uses `buf`.
+    // SAFETY: bounds checked above, and `buf` is not a read-only mapping;
+    // shared-storage buffers expose CPU-visible contents; callers only write
+    // while no command buffer uses `buf`.
     unsafe {
-        std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), buf.contents().as_ptr().cast::<u8>().add(start), n);
+        std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), dst.add(start), n);
     }
     if let Some(t) = t {
         io_account(&WRITE_NS, &WRITE_BYTES, &WRITES, t, n);
@@ -504,5 +526,30 @@ impl Enc {
         if let Some(e) = &self.e {
             e.endEncoding();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `write` refuses a no-copy buffer over a read-only mapping (it would
+    /// fault, and alias `Mmap::bytes`) and still writes an ordinary buffer.
+    #[test]
+    fn write_refuses_read_only_mapping() {
+        let path = std::env::temp_dir().join(format!("ovis-sys-ro-{}", std::process::id()));
+        std::fs::write(&path, [7u8; 100]).unwrap();
+        let m = Mmap::open(&path).unwrap();
+        let gpu = Gpu::new("kernel void k() {}").unwrap();
+        let ro = gpu.buffer_nocopy(&m);
+        let rw = gpu.buffer(64);
+        write(&rw, 0, &[1u8; 64]);
+        assert_eq!(read::<u8>(&rw, 63, 1), vec![1]);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write(&ro, 0, &[1u8])));
+        assert!(r.is_err(), "write to the read-only mapping was accepted");
+        assert_eq!(m.bytes()[0], 7);
+        drop(ro);
+        drop(m);
+        std::fs::remove_file(&path).unwrap();
     }
 }

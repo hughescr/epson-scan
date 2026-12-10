@@ -289,7 +289,7 @@ loses or garbles. These are synthetic, clean renders; real scans may differ.
 
 | file | role |
 |---|---|
-| `src/sys.rs` | The only `unsafe` module: mmap of the safetensors file, Metal device/queue/library, zero-copy no-copy buffer over the mapping, pipeline cache, command buffers with GPU timestamps, dispatch helper, profiling hooks (`OVIS_PROFILE`, section 3.6). Every `unsafe` block has a `// SAFETY:` comment. Structure follows erisinky's Metal wrapper (credited in the file). |
+| `src/sys.rs` | The only `unsafe` module: mmap of the safetensors file, Metal device/queue/library, zero-copy no-copy buffer over the mapping, CPU buffer reads and writes (a write to a buffer over a read-only mapping panics), pipeline cache, command buffers with GPU timestamps, dispatch helper, profiling hooks (`OVIS_PROFILE`, section 3.6). Every `unsafe` block has a `// SAFETY:` comment. Structure follows erisinky's Metal wrapper (credited in the file). |
 | `src/profile.rs` | Profiling records and reports (command-buffer timeline, per-dispatch GPU spans, per-phase and per-class tables, CSV trace). Safe code; the same module as engine/paddle's. |
 | `src/weights.rs` | safetensors header parser and tensor table over the mmapped file (no copies); dtype/shape checks. |
 | `src/config.rs` | `config.json`; rejects any architecture other than the one implemented. |
@@ -304,7 +304,7 @@ loses or garbles. These are synthetic, clean renders; real scans may differ.
 | `src/bin/ovis-read.rs` | Images to text with per-phase timings (min / median / max over runs), a digest of all output tokens per run, the repeat-page determinism check, optional reference and ground-truth comparison, and the profile report when `OVIS_PROFILE` is set. |
 | `src/serve.rs`, `src/bin/ovis-serve.rs`, `tests/serve_protocol.rs`, `tests/serve_gpu.rs` | The server protocol (frames, limits, request validation, reply builders, model hash, GPU-free request loop), the long-lived server binary that wires the loop to a loaded `Engine`, and its tests: the protocol over in-memory frames with a fake handler, and one end-to-end test that spawns the binary (section 3.5). |
 | `src/bin/ovis-wer.rs` | Word errors of any text file (for example mlx-vlm output) against ground truth. |
-| `src/bin/bench.rs` | Per-phase vision timings, per-op profiles of the vision block (`--profile`), text prefill layers and decode steps (`--profile-text`), optional dump of visual tokens. |
+| `src/bin/bench.rs` | Per-phase vision timings, per-op profiles of the vision block (`--profile`), text prefill layers and decode steps and ops at 1-16 rows (`--profile-text`), decode attention configurations at 1..=16 rows (`--attn-sweep`, `--context`), decode slots sized for a token limit (`--max-tokens`), optional dump of visual tokens. |
 
 Kernels: tiled GEMM with bias, residual and GELU epilogues (f32, and an
 f16-operand variant with f32 accumulation reading bf16 weights directly:
@@ -340,6 +340,28 @@ Text kernels (`text.metal`):
   SwiGLU, as one dispatch), single-step conv/delta-rule kernels, split-K
   attention over 256-key chunks plus a combine kernel, and the lm_head fused
   with argmax (`qmv_argmax` + `argmax_reduce`; ties go to the lower id).
+  The split attention has three kernels with the same bits: `attn_dec`
+  (one key at a time) and `attn_dec_pipe2` / `attn_dec_pipe4` (the K/V of
+  the next 2 or 4 keys loaded into registers before the current ones are
+  used, the group's scores computed before its sequential online-softmax
+  updates; each key's expressions and their order are those of
+  `attn_dec`). Each writes per split a 258-float record (max, sum, 256
+  outputs) whose vector part starts 2 floats in, stored through
+  `packed_float4`. Each step picks a kernel from its working splits `S`
+  (the sum over rows of `ceil((len + 1) / 256)`; `Text::attn_auto`):
+  `pipe4` for `S <= 80`, `attn_dec` for `130 <= S <= 180` and
+  `276 <= S <= 300`, `pipe2` otherwise. The rule was fitted for speed on
+  this M3 Max with rows of equal length (section 3.4); a step of mixed
+  lengths gets the kernel for its `S`, untested for speed. The GPU test
+  `decode_attention_kernels_agree_bitwise` compares all three kernels and
+  `Auto`'s choice, each at the live width, with `attn_dec` over the slot
+  capacity, bit for bit (every split the combine reads, no write to the
+  others, every combined output), on random K/V/Q in every attention layer:
+  a step of 20 lengths around the split and pipeline-group edges, one of
+  short rows only, one mixing 255, 256 and 257 keys, and one at each side
+  of every edge of the rule (`S` = 80/81, 129/130, 180/181, 275/276,
+  300/301), where `Auto` must pick the rule's kernel; every step's live
+  width is below the 20 splits reserved.
 - Decode loop (`Text::decode`): rows address their slot through a small
   per-step table, so finished rows drop out (compaction) without moving
   state; buffers are allocated once; the next token never leaves the GPU;
@@ -347,9 +369,13 @@ Text kernels (`text.metal`):
   extra step is discarded. The table also carries each row's own cache
   length and MRoPE position, so rows of different prompt lengths (pages of
   different grids) decode in one batch. The slot capacity `cap` is the KV
-  stride of a slot and also sets the decode attention's dispatch width:
-  `ceil(cap / 256)` splits per row and KV head, of which those past a row's
-  length return at once; it does not change any token.
+  stride of a slot and of the attention's split buffer (`ceil(cap / 256)`
+  splits per row and head); the attention dispatch is
+  `ceil((max_len + 1) / 256)` splits wide per row and KV head (the live
+  width), `max_len` the step's longest cache before the step, and the
+  threadgroups past a shorter row's own splits return at once, writing
+  nothing. The combine reads only a row's own splits, so neither
+  the capacity nor the other rows change any token.
 - Token checks: the prefill tokens and every token read back are checked
   against the vocabulary (argmax over non-finite logits gives the sentinel
   `i32::MAX`); an invalid one fails the call. Step n + 1 is committed
@@ -612,6 +638,64 @@ interleaved runs, min of 5, GPU s per step at context 8083):
 | 8 | 0.01112 | 0.01032 |
 | 16 | 0.01638 | 0.01664 |
 
+**Decode attention** (`bench --attn-sweep --max-tokens 16384`: rows of
+equal cached length, slots of `len + 16385` positions; each configuration
+interleaved run by run, min of 5 runs, then the median of 3 sweeps; the GPU
+below 60 C before each sweep, clock 1270-1380 MHz while it ran). "cap" is
+the plain kernel dispatched over the slot capacity (`cap plain`); "auto"
+is the engine's: the live width and `Text::attn_auto`'s kernel. In the
+sweep every row of a step has the same length, so the rule was fitted on
+equal-length rows only. Attention ms is one dispatch (20 back to back),
+step ms the whole step:
+
+| rows | context 4142: attention cap / auto | step cap / auto | context 8083: attention cap / auto | step cap / auto |
+|---|---|---|---|---|
+| 1 | 0.083 / 0.031 (-62%) | 5.39 / 4.89 (-9.1%) | 0.100 / 0.042 (-58%) | 5.28 / 4.81 (-8.9%) |
+| 2 | 0.101 / 0.044 (-57%) | 5.83 / 5.48 (-6.0%) | 0.129 / 0.076 (-41%) | 5.79 / 5.60 (-3.2%) |
+| 4 | 0.128 / 0.076 (-41%) | 6.61 / 6.37 (-3.7%) | 0.188 / 0.178 (-6%) | 7.08 / 6.97 (-1.6%) |
+| 8 | 0.190 / 0.190 (0%) | 9.11 / 9.11 (0%) | 0.394 / 0.354 (-10%) | 10.52 / 10.19 (-3.1%) |
+| 10 | 0.311 / 0.227 (-27%) | 11.18 / 10.50 (-6.0%) | 0.551 / 0.468 (-15%) | 12.73 / 12.07 (-5.2%) |
+| 16 | 0.399 / 0.361 (-10%) | 14.13 / 13.85 (-2.0%) | 0.813 / 0.718 (-12%) | 16.82 / 16.11 (-4.2%) |
+
+The rule was fitted at contexts 1100, 4142, 8083 and 12000 and checked at
+2500, 6000 and 10000 (all 16 row counts each): auto's attention is at most
+about 3% above the fastest of the three kernels, and at 4142, 6000 and
+8083 never measurably above cap (worst +0.8%, within run-to-run spread;
+the narrow plain band at 276-300 splits avoids a 1-2% loss of `pipe2`
+there). At one row and context 8083 the pipelined kernel reads K/V at
+about 395 GB/s (cap: 166 GB/s); at 16 rows about 370 GB/s (cap: 326). The
+deeper pipeline holds more registers: at 3 or more rows of a long context
+`pipe4` alone is up to 60% slower than cap, which is why the kernel is
+chosen per step. The dispatch width alone (the plain kernel at the live
+width instead of the slot capacity, 32 of 96 splits at context 8083 in
+24468-position slots) changes attention by under 1% at most row counts;
+where the capacity's extra threadgroups tip the GPU's scheduling it saves
+up to 27% (context 4142 at 10 rows: 0.311 -> 0.227 ms, step -6%) and 2-3%
+at a few others. In a whole job the width is within the clock noise: 16
+synthetic pages at 2048^2, 16 rows, 1193 steps, plain kernel,
+`--max-tokens` 16384 vs 4096 (slots of 20527 vs 8239 positions): best of
+3 runs 10.70 / 10.91 ms per step at the capacity width, 10.66 / 11.19 at
+the live width, the same tokens in all 12 runs (digest
+`4061523269ad3be2`); per-run GPU clock means ranged 910-1282 MHz and
+decode time follows it. On the 362 synthetic pages of `scand`'s tests
+(`ovis-read --max-pixels 4194304`, all pages in one job), every page's
+tokens are identical to those of the plain kernel over the slot capacity
+(digest `1154b073ea554b32`).
+
+Whole decode step, the plain kernel over the slot capacity ("cap",
+measured on a build that dispatches only that way) vs the engine
+("auto"), `bench --profile-text --max-tokens 16384` on the letter page:
+context 8083, slots of 24468 positions; paired products; min of 5 runs,
+median of 3 interleaved repeats, GPU clock 1350-1370 MHz, ms:
+
+| rows | step cap | step auto | attention cap | attention auto |
+|---|---|---|---|---|
+| 1 | 5.41 | 4.89 (-9.6%) | 0.098 | 0.043 |
+| 2 | 5.83 | 5.78 (-0.9%) | 0.129 | 0.076 |
+| 4 | 7.16 | 6.93 (-3.2%) | 0.186 | 0.176 |
+| 8 | 10.47 | 10.23 (-2.3%) | 0.387 | 0.347 |
+| 16 | 16.84 | 16.08 (-4.5%) | 0.791 | 0.707 |
+
 **Runaway pages.** On the 362-page synthetic set of `scand`'s tests
 (2048^2, engine read of every page alone, guard off), 12 pages never emit a
 stop token and decode to the 16384-token limit, repeating one line or table
@@ -716,7 +800,17 @@ this protocol is the whole contract. Version 1.
   phase timings (`ovis-serve: timings: 8 pages, 8 rows, 1342 steps, 5674
   tokens; prep 0.700 (wait 0.090), vision 9.080, embed 0.000, prefill 4.300,
   decode 9.500 gpu / 9.510 wall, detok 0.002, total 23.100 s`: counts and
-  seconds of `Timings`) and then the request's line
+  seconds of `Timings`), with `OVIS_PROFILE` set a profile line
+  (`ovis-serve: profile: 787 command buffers; total less phase walls
+  0.1121 s of 11.5214; decode: wall 4.4670, gpu 4.4657, idle after commit
+  0.0010; prefill: wall 2.2340, gpu 2.1771, idle after commit 0.0554;
+  vision: wall 4.7083, gpu 4.6772, idle after commit 0.0228`: the
+  request's total less the sum of its phase walls (a phase wall is a run
+  of consecutive command buffers of one phase, first creation to last wait
+  return, summed over its runs), and per phase its wall, GPU busy time and
+  GPU idle after commit (idle time before a buffer that started on an idle
+  GPU, counted from its commit; the request's first buffer and buffers
+  queued behind another add none), and then the request's line
   (`ovis-serve: request 17: 32 items, 31 ok, 1 failed, 88.10 s`, with
   `, engine panicked, exiting` appended after a panic) and one per error
   (`ovis-serve: error framing`). A panic hook prints only
@@ -913,7 +1007,7 @@ kernel level).
 
 **Outside the kernels** (`cb` level, seconds per page, median of 5 runs):
 
-| job | phase | command buffers | wall - GPU busy | of which commit to GPU start |
+| job | phase | command buffers | wall - GPU busy | of which GPU idle after commit |
 |---|---|---|---|---|
 | 1 page 2880^2 | vision | 3 | 0.023 | 0.018 |
 | | prefill (embed + layers) | 2 | 0.017 | 0.017 |
@@ -925,14 +1019,21 @@ kernel level).
 Decode keeps two command buffers in flight, so CPU encoding (0.027 s per
 page) and token readback are hidden. Every page's prefill command buffer
 waits 11-30 ms between commit and GPU start (more at the larger size and
-in multi-page jobs); the cause is not identified
-(the likely one is the first GPU touch of a fresh slot region in the
-multi-GB decode-state buffers, which are sized for `max_tokens` 16384).
-The vision buffers show the same delay only on first use in a job. A
-1-page job also spends about 0.1 s outside any command buffer (buffer
-allocation, CPU position-table interpolation, slots). Uploads at 2880^2
-are 98 MB of pixels per page plus a 98 MB position table per job: 204 MB
-and 0.011 s for a 1-page job.
+in multi-page jobs), and the wait grows with the size of the KV buffers
+it binds: with 4.5 GiB of KV bound, a 4-page job's prefill buffers waited
+0.03-0.05 s longer per page than with the 0.94 GiB the job sizes for
+itself. The vision buffers show the same delay only on first use in a
+job. A 1-page job also spends about 0.1 s outside any command buffer
+(buffer allocation, CPU position-table interpolation, slots). Uploads at
+2880^2 are 98 MB of pixels per page plus a 98 MB position table per job:
+204 MB and 0.011 s for a 1-page job.
+
+**Per request in `ovis-serve`** (`OVIS_PROFILE=cb`, two back-to-back
+requests of the same 4 synthetic pages at 2048^2 to one server, 4 rows,
+3 runs, 1280-1380 MHz): 11.5-12.4 s per request; of the total less the
+phase walls, 0.09 s is the first page's CPU preparation (not overlapped)
+and 0.020-0.022 s the rest of the request's setup; GPU idle after commit
+is 0.015-0.024 s for vision and 0.065-0.071 s for prefill.
 
 ## 4. Ranked opportunities
 
@@ -942,7 +1043,7 @@ moved, not yet built.
 
 | # | opportunity | status | gain per page | notes |
 |---|---|---|---|---|
-| 1 | Batched greedy decode (up to `decode_rows` rows within the KV budget, per-row stop, whatever their grids) | **built, measured** | decode per page: 1.74-1.81 s alone -> 0.78 s (card) / 0.72 s (2048^2) in an 8-page job; 8 pages of 6 different grids: 1.82 -> 0.65 s (section 3.4) | GPU s per step at context 8083 (shared GPU, min of runs): 5.2 ms at 1 row, 7.2 ms at 4, 10.5 ms at 8, 16.2 ms at 16, i.e. 1.0 ms per row-token at 16 rows vs 5.2 ms alone. Attention over the KV cache grows with rows and context; the weight reads do not. |
+| 1 | Batched greedy decode (up to `decode_rows` rows within the KV budget, per-row stop, whatever their grids) | **built, measured** | decode per page: 1.74-1.81 s alone -> 0.78 s (card) / 0.72 s (2048^2) in an 8-page job; 8 pages of 6 different grids: 1.82 -> 0.65 s (section 3.4) | GPU s per step at context 8083, slots for 16384 tokens (section 3.4): 4.9 ms at 1 row, 6.9 ms at 4, 10.2 ms at 8, 16.1 ms at 16, i.e. 1.0 ms per row-token at 16 rows vs 4.9 ms alone. Attention over the KV cache grows with rows and context; the weight reads do not. |
 | 2 | Input resolution | measured (engine and mlx-vlm) | card -> 2048^2: vision 4.03 -> 1.17 s, prefill 1.16 -> 0.54 s per page | Sections 2.4 and 3.4. Accuracy on the 6 synthetic pages was not worse at lower resolution. Reserved for the orchestrator; needs real scans. |
 | 3 | Prefill with int8 dequantised to f16 in the GEMM tile loader; fragment epilogue; layer 23 for the last row only | **built, measured** | prefill 1.16 s per page vs mlx-vlm 1.38 s at card resolution, 0.54 vs 0.67 s at 2048^2 (cool GPU): 16-19% faster. The GEMM layout change alone: -0.43 s / -0.19 s per page; layer 23 last row: -0.063 / -0.021 s | All prefill GEMMs: 0.73 s for 7.8 TFLOP at 10.6 TFLOP/s; full attention 0.22 s, GDN scan 0.145 s (section 3.6). |
 | 4 | Vision encoder | measured (engine and mlx-vlm, cool GPU) | 4.03 s vs mlx-vlm 3.83 s at card resolution (5% slower), 1.17 vs 1.12 s at 2048^2; the GEMM layout change gave -0.26 / -0.13 s per page | Attention 0.287 s/block vs MLX fused attention 0.268 s (0.23 s, the whole gap); GEMMs at 10.9-11.4 TFLOP/s. LayerNorm and RoPE together are 0.025 s per page, so fusing them into the GEMMs gains under 1%. Section 6, item 4. |
@@ -954,6 +1055,8 @@ moved, not yet built.
 | 10 | Concurrent prefill encoder (independent projections overlap, barriers between steps) | tried, reverted | 0.004 s per page at 2880^2 and at 2048^2 (1.156 -> 1.152, 0.541 -> 0.537 s), within run-to-run spread; tokens unchanged | With the faster GEMMs little overlap is left to win: kernel level (separate passes, which overlap) gives 1.150 s against 1.156 serial. Not worth the barrier bookkeeping and the race risk. |
 | 11 | Runaway guard (end a row whose last 2048 tokens repeat a unit of at most 200) | **built, measured** | 7 runaway pages: decode 181.5 -> 25.2 s; none of the 350 pages that stop is touched (section 3.4) | A runaway's reply is `truncated` with or without the guard. |
 | 12 | Continuous batching: a finished row takes the next queued page, whatever its grid; `scand` sends up to 64 pages a request | **built, measured** | 40-page `scand` job: decode steps 6599 -> 2985, Ovis decode 47.6 -> 31.3 s, 0.41 s per page; same readings (section 3.4) | Vision and prefill still run in chunks of one grid (up to the free rows); the gain comes from never waiting on a request's longest page. |
+| 13 | Decode attention dispatched over the step's longest row instead of the slot capacity | **built, measured** | under 1% at most row counts; up to 27% less attention (6% less step) where the capacity's empty threadgroups upset scheduling (context 4142, 10 rows); a 16-page job: within clock noise (section 3.4) | Same tokens. |
+| 14 | Pipelined decode attention kernels (2 or 4 keys of K/V loaded ahead), chosen per step by the attention's work | **built, measured** | attention 41-62% less at 1-2 rows, 10-27% less at 10-16 rows, never measurably more; decode step 9% less at 1 row, 2-5% at 10-16 rows (section 3.4; equal-length rows) | Same bits as the plain kernel (GPU test). `pipe4` for every step is up to 60% slower at many rows. |
 
 **int8 vs dequantise-to-f16.** For decode (bandwidth bound), keep int8: f16
 weights would double the bytes per step (about 1.5 GB vs 0.8 GB). For prefill
@@ -1006,6 +1109,12 @@ cargo clippy --release --all-targets && cargo fmt --check
 ./target/release/bench --runs 5 --profile ref/fixtures/page_letter.jpg
 ./target/release/bench --runs 5 --profile --pages 3 --dump-vision $S/vis_mixed $F/page_letter.jpg $F/page_dense.jpg $F/page_codes.jpg
 ./target/release/bench --runs 5 --profile-text ref/fixtures/page_letter.jpg   # prefill ops, decode steps per batch size
+./target/release/bench --runs 5 --profile-text --max-tokens 16384 ref/fixtures/page_letter.jpg   # slots as a 16384-token job's
+# Decode attention configurations at 1..=16 rows (section 3.4): before each run wait until the GPU is
+# below 60 C (macmon pipe), log macmon beside it; repeat 3 times interleaved and take medians
+for c in 1100 2500 4142 6000 8083 10000 12000; do
+  ./target/release/bench --attn-sweep --context $c --runs 5 --max-tokens 16384 ref/fixtures/page_letter.jpg
+done
 
 # Per-kernel profile (section 3.6): idle 150 s before each line (thermal);
 # each prints min / median / max per phase, the token digest per run, and
@@ -1068,8 +1177,9 @@ kernel change must keep the batch-invariance rules of section 3.1.
 2. **Decode products.** Each simdgroup re-reads the batch rows' activations
    for every 4 outputs; computing 8 outputs per simdgroup (or staging the
    activations while keeping enough threadgroups) should cut the per-row
-   cost at 8-16 rows. Decode attention reads the f16 KV cache at about
-   150 GB/s; wider loads should roughly double that.
+   cost at 8-16 rows. Decode attention reads the f16 KV cache at
+   about 370-395 GB/s at context 8083 (section 3.4), near the memory
+   bandwidth; little is left there.
 3. **Vision attention and GEMMs** (tokens unchanged if each output keeps
    its order of accumulation). The whole remaining vision gap to mlx-vlm
    (0.20 s at 2880^2) is the ViT attention, 7% slower per block than
@@ -1079,10 +1189,11 @@ kernel change must keep the batch-invariance rules of section 3.1.
    section 6), so larger tiles (64 x 128) might save about 0.11 s of
    prefill and 0.06 s of vision per page at 2880^2 (estimated). Prefetching
    the next k tile into registers was 9-15% slower (section 3.3).
-4. **Prefill structure** (tokens unchanged): find the 11-30 ms delay
-   between commit and GPU start of every prefill command buffer; cut the
-   0.1 s of job setup outside command buffers. Changes to numerics, each
-   needing a parity decision: prefill attention runs at 6.1 TFLOP/s
+4. **Prefill structure** (tokens unchanged): the 11-30 ms delay between
+   commit and GPU start of every prefill command buffer grows with the size
+   of the KV buffers it binds (section 3.6); KV sized to each job's real
+   need (per-row slot offsets, item 5) should shrink it. Changes to
+   numerics, each needing a parity decision: prefill attention runs at 6.1 TFLOP/s
    against 10.8 for the vision attention (about 0.09 s at 2880^2); the
    patch embedding is an f32 GEMM at 0.7 TFLOP/s (0.045 s; f16 operands);
    a chunked GDN scan in place of the sequential one (0.145 s; about 0.1 s

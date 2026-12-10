@@ -131,6 +131,8 @@ struct Pipelines {
     attn_prep_dec: Pso,
     attn_prefill: Pso,
     attn_dec: Pso,
+    attn_dec_pipe2: Pso,
+    attn_dec_pipe4: Pso,
     attn_dec_combine: Pso,
     qmv: Pso,
     qmv_pair: Pso,
@@ -479,6 +481,25 @@ pub struct Text {
     /// Decode issues paired products (qkv+z, b+a, k+v, gate+up as SwiGLU)
     /// as one dispatch each. Same results either way; off only for timing.
     pub fused_decode: bool,
+    /// Decode attention kernel; `Auto` picks one of the three per step by
+    /// the step's working splits ([`Text::attn_auto`]). Same results bit for
+    /// bit; the others only for timing.
+    pub attn_kernel: AttnKernel,
+    /// Dispatch decode attention over the whole slot capacity instead of the
+    /// step's longest row (same results; timing comparisons only).
+    pub attn_cap_width: bool,
+}
+
+/// Decode attention kernel (`kernels/text.metal`): all give the same bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttnKernel {
+    Auto,
+    /// One key at a time.
+    Plain,
+    /// K/V loads pipelined in groups of 2 keys.
+    Pipe2,
+    /// K/V loads pipelined in groups of 4 keys.
+    Pipe4,
 }
 
 impl Text {
@@ -547,6 +568,8 @@ impl Text {
             embed: q8(w, "language_model.model.embed_tokens", t.vocab_size, HIDDEN)?,
             invf: gpu.buffer_from(&invf),
             fused_decode: true,
+            attn_kernel: AttnKernel::Auto,
+            attn_cap_width: false,
             p: Pipelines {
                 qgemm: gpu.pso("qgemm"),
                 rmsnorm: gpu.pso("rmsnorm"),
@@ -560,6 +583,8 @@ impl Text {
                 attn_prep_dec: gpu.pso("attn_prep_dec"),
                 attn_prefill: gpu.pso("attn_prefill"),
                 attn_dec: gpu.pso("attn_dec"),
+                attn_dec_pipe2: gpu.pso("attn_dec_pipe2"),
+                attn_dec_pipe4: gpu.pso("attn_dec_pipe4"),
                 attn_dec_combine: gpu.pso("attn_dec_combine"),
                 qmv: gpu.pso("qmv"),
                 qmv_pair: gpu.pso("qmv_pair"),
@@ -630,10 +655,72 @@ impl Text {
         })
     }
 
-    /// Splits of decode attention on `slots` (dispatch width and `part`
-    /// stride: one per 256 positions of the slot capacity).
+    /// Splits of decode attention on `slots`: the `part` stride, one per 256
+    /// positions of the slot capacity.
     fn nsplit(slots: &Slots) -> usize {
         slots.cap.div_ceil(ATTN_CHUNK)
+    }
+
+    /// Width of a decode step's attention dispatch: the splits of the
+    /// longest row, whose cache holds `max_len` positions before the step
+    /// (the step attends over `max_len + 1` keys). A row's own splits
+    /// (`ceil((len + 1) / 256)`) are at most this, and the threadgroups past
+    /// a shorter row's length return at once, as those past `cap` did, so
+    /// each row's arithmetic is the same whatever the width.
+    fn live_splits(max_len: usize) -> usize {
+        (max_len + 1).div_ceil(ATTN_CHUNK)
+    }
+
+    /// Decode attention dispatch width: [`Text::live_splits`], or the slot
+    /// capacity's splits with `attn_cap_width` (timing only).
+    fn attn_width(&self, slots: &Slots, max_len: usize) -> usize {
+        if self.attn_cap_width { Self::nsplit(slots) } else { Self::live_splits(max_len) }
+    }
+
+    /// Splits holding keys in a step whose rows' caches hold `lens`
+    /// positions (each row attends over `len + 1` keys): the attention's
+    /// working threadgroups, per KV head.
+    fn step_splits(lens: impl Iterator<Item = usize>) -> usize {
+        lens.map(Self::live_splits).sum()
+    }
+
+    /// The decode attention kernel for a step with `splits` working splits
+    /// ([`Text::step_splits`]). Every kernel gives the same bits, so the
+    /// choice is speed only ([`Text::attn_auto`] for `Auto`).
+    fn attn_pso(&self, splits: usize) -> &Pso {
+        self.attn_kernel_pso(Self::attn_select(self.attn_kernel, splits))
+    }
+
+    /// The kernel `kernel` runs for a step of `splits` working splits:
+    /// itself, or [`Text::attn_auto`]'s choice for `Auto`.
+    fn attn_select(kernel: AttnKernel, splits: usize) -> AttnKernel {
+        if kernel == AttnKernel::Auto { Self::attn_auto(splits) } else { kernel }
+    }
+
+    fn attn_kernel_pso(&self, kernel: AttnKernel) -> &Pso {
+        match kernel {
+            AttnKernel::Pipe2 => &self.p.attn_dec_pipe2,
+            AttnKernel::Pipe4 => &self.p.attn_dec_pipe4,
+            AttnKernel::Plain | AttnKernel::Auto => &self.p.attn_dec,
+        }
+    }
+
+    /// `Auto`'s kernel for `splits` working splits per KV head, fitted with
+    /// `bench --attn-sweep` on the M3 Max (1..=16 rows at contexts 1100,
+    /// 4142, 8083 and 12000) and checked at 2500, 6000 and 10000: at most
+    /// about 3% above the fastest kernel and never measurably above the
+    /// plain kernel. With few threadgroups load latency is exposed and the
+    /// deepest pipeline (4 keys) is fastest (up to 65% less attention time);
+    /// with more, its registers cost occupancy and 2 keys is fastest (8-17%
+    /// less), except in two bands where the plain kernel's threadgroups fill
+    /// the GPU better (pipelining was 1-18% slower at most points there; the
+    /// second band is narrow and only 1-3% either way).
+    fn attn_auto(splits: usize) -> AttnKernel {
+        match splits {
+            0..=80 => AttnKernel::Pipe4,
+            130..=180 | 276..=300 => AttnKernel::Plain,
+            _ => AttnKernel::Pipe2,
+        }
     }
 
     // ----- primitive encoders -------------------------------------------
@@ -886,6 +973,20 @@ impl Text {
         Ok(())
     }
 
+    /// `Err` unless `rows` fit `db` and `slots` for one decode step: each in
+    /// its own slot of the current shape, with room in it for the step's key
+    /// (`len + 1 <= cap`). The profiling entry points' check (the decoder's
+    /// is [`Decoder::add`]).
+    fn check_rows(db: &DecodeBuf, slots: &Slots, rows: &[RowInit]) -> Result<(), String> {
+        Self::check_fit(db, slots, rows.len())?;
+        for (i, r) in rows.iter().enumerate() {
+            if r.slot >= slots.n || r.len >= slots.cap || rows[..i].iter().any(|o| o.slot == r.slot) {
+                return Err(format!("row {i} ({r:?}) does not fit slots (n {}, cap {}, or its slot is taken)", slots.n, slots.cap));
+            }
+        }
+        Ok(())
+    }
+
     /// GPU seconds of each op of prefill layer `li` (one command buffer per
     /// op) on whatever `pb` holds. Profiling only; overwrites slot state.
     pub fn profile_prefill_layer(&self, gpu: &Gpu, w: &Weights, pb: &PrefillBuf, slots: &Slots, li: usize) -> Result<Vec<(String, f64)>, String> {
@@ -983,7 +1084,10 @@ impl Text {
         rows: &[RowInit],
         reps: usize,
     ) -> Result<Vec<(String, f64)>, String> {
-        Self::check_fit(db, slots, rows.len())?;
+        Self::check_rows(db, slots, rows)?;
+        if reps == 0 {
+            return Err("profile_decode_ops: reps must be at least 1".into());
+        }
         let rp: Vec<i32> = rows.iter().enumerate().flat_map(|(j, r)| [r.slot as i32, r.len as i32, r.pos, j as i32]).collect();
         sys::write(&db.rp[0], 0, &rp);
         let wb = w.buf();
@@ -1063,15 +1167,12 @@ impl Text {
                 );
             })?);
             let nsplit = Self::nsplit(slots);
+            let max_len = rows.iter().map(|r| r.len).max().unwrap_or(0);
+            let live = self.attn_width(slots, max_len);
             let ap = DecAttnParams { cap: u(slots.cap), layer: u(*idx), chunk: u(ATTN_CHUNK), nsplit: u(nsplit), scale: (HEAD_DIM as f32).powf(-0.5) };
+            let attn = self.attn_pso(Self::step_splits(rows.iter().map(|r| r.len)));
             v.push(run("attn split", &|e| {
-                e.dispatch(
-                    &self.p.attn_dec,
-                    &[(&db.qd).into(), (&slots.kc).into(), (&slots.vc).into(), rpa, (&db.part).into()],
-                    &ap,
-                    (nsplit, KV_HEADS, b),
-                    128,
-                );
+                e.dispatch(attn, &[(&db.qd).into(), (&slots.kc).into(), (&slots.vc).into(), rpa, (&db.part).into()], &ap, (live, KV_HEADS, b), 128);
             })?);
             v.push(run("attn combine", &|e| {
                 e.dispatch(&self.p.attn_dec_combine, &[(&db.part).into(), (&db.a).into(), rpa, (&db.d).into()], &ap, (ATT_HEADS, b, 1), 256);
@@ -1082,15 +1183,46 @@ impl Text {
         Ok(v)
     }
 
+    /// GPU seconds of one decode attention dispatch (`attn_kernel`'s choice)
+    /// for `rows`, the mean of `reps` back to back in one command buffer.
+    /// Profiling only.
+    pub fn profile_decode_attn(&self, gpu: &Gpu, slots: &Slots, db: &DecodeBuf, rows: &[RowInit], reps: usize) -> Result<f64, String> {
+        Self::check_rows(db, slots, rows)?;
+        if reps == 0 {
+            return Err("profile_decode_attn: reps must be at least 1".into());
+        }
+        let rp: Vec<i32> = rows.iter().enumerate().flat_map(|(j, r)| [r.slot as i32, r.len as i32, r.pos, j as i32]).collect();
+        sys::write(&db.rp[0], 0, &rp);
+        let max_len = rows.iter().map(|r| r.len).max().unwrap_or(0);
+        let ap = DecAttnParams { cap: u(slots.cap), layer: 0, chunk: u(ATTN_CHUNK), nsplit: u(Self::nsplit(slots)), scale: (HEAD_DIM as f32).powf(-0.5) };
+        let pso = self.attn_pso(Self::step_splits(rows.iter().map(|r| r.len)));
+        let cmd = gpu.cmd();
+        let e = cmd.encoder();
+        for _ in 0..reps {
+            e.dispatch(
+                pso,
+                &[(&db.qd).into(), (&slots.kc).into(), (&slots.vc).into(), (&db.rp[0]).into(), (&db.part).into()],
+                &ap,
+                (self.attn_width(slots, max_len), KV_HEADS, rows.len()),
+                128,
+            );
+        }
+        e.end();
+        cmd.commit();
+        Ok(cmd.wait()? / reps as f64)
+    }
+
     /// GPU seconds of one decode step for `rows` rows already set up by a
     /// previous `decode` call (slots and buffers hold valid state). Profiling only.
     pub fn profile_decode_step(&self, gpu: &Gpu, w: &Weights, slots: &Slots, db: &DecodeBuf, rows: &[RowInit]) -> Result<f64, String> {
-        Self::check_fit(db, slots, rows.len())?;
+        Self::check_rows(db, slots, rows)?;
         let rp: Vec<i32> = rows.iter().enumerate().flat_map(|(j, r)| [r.slot as i32, r.len as i32, r.pos, j as i32]).collect();
         sys::write(&db.rp[0], 0, &rp);
+        let max_len = rows.iter().map(|r| r.len).max().unwrap_or(0);
+        let splits = Self::step_splits(rows.iter().map(|r| r.len));
         let cmd = gpu.cmd();
         let e = cmd.encoder();
-        self.decode_step(&e, w.buf(), db, slots, rows.len(), 0);
+        self.decode_step(&e, w.buf(), db, slots, rows.len(), max_len, splits, 0);
         e.end();
         cmd.commit();
         cmd.wait()
@@ -1098,7 +1230,13 @@ impl Text {
 
     // ----- decode ---------------------------------------------------------
 
-    fn decode_step(&self, e: &Enc, wb: &Buf, db: &DecodeBuf, slots: &Slots, rows: usize, par: usize) {
+    /// One decode step of `rows` rows (row table `db.rp[par]`) whose longest
+    /// cache holds `max_len` positions before the step, `splits` working
+    /// attention splits in all ([`Text::step_splits`]).
+    #[allow(clippy::too_many_arguments)]
+    fn decode_step(&self, e: &Enc, wb: &Buf, db: &DecodeBuf, slots: &Slots, rows: usize, max_len: usize, splits: usize, par: usize) {
+        debug_assert!(Self::live_splits(max_len) <= Self::nsplit(slots), "a row's keys exceed its slot");
+        let live = self.attn_width(slots, max_len);
         let wa = |off| Arg { buf: wb, off };
         let rp: Arg = (&db.rp[par]).into();
         let q = self.embed;
@@ -1187,10 +1325,10 @@ impl Text {
                     let ap = DecAttnParams { cap: u(slots.cap), layer: u(*idx), chunk: u(ATTN_CHUNK), nsplit: u(nsplit), scale: (HEAD_DIM as f32).powf(-0.5) };
                     e.tag("decode.attn.attn_partial");
                     e.dispatch(
-                        &self.p.attn_dec,
+                        self.attn_pso(splits),
                         &[(&db.qd).into(), (&slots.kc).into(), (&slots.vc).into(), rp, (&db.part).into()],
                         &ap,
-                        (nsplit, KV_HEADS, rows),
+                        (live, KV_HEADS, rows),
                         128,
                     );
                     e.tag("decode.attn.attn_combine_gate");
@@ -1213,6 +1351,153 @@ impl Text {
         }
         e.tag("decode.final_norm_lm_head_argmax");
         self.lm_argmax(e, wb, &db.h, 1, 0, &db.xn, &db.pv, &db.pi, &db.tok[par], rows);
+    }
+
+    /// Test hook: each decode attention kernel (plain, pipe2, pipe4 and
+    /// `Auto`'s choice) at the live dispatch width against the plain kernel
+    /// at the capacity width, on random K/V/Q in every attention layer: bit
+    /// for bit over every split the combine reads, the combined outputs, and
+    /// no write to a split the combine does not read. Steps: 20 lengths
+    /// around the 256-key split and group edges; short rows only; a mix of
+    /// 255, 256 and 257 keys; and one step at each side of every edge of
+    /// `Auto`'s rule (80/81, 129/130, 180/181, 275/276, 300/301 working
+    /// splits), where the selected kernel must be the rule's. Every step's
+    /// live width is below the 20 reserved splits. `Err` carries the counts.
+    #[doc(hidden)]
+    pub fn attn_kernels_bitwise_check(&self, gpu: &Gpu) -> Result<String, String> {
+        use AttnKernel::{Auto, Pipe2, Pipe4, Plain};
+        // Rows may share a slot (attention only reads the cache).
+        let (nslots, cap, max_rows) = (6, 5000, 24);
+        let slots = Slots::new(gpu, nslots, cap)?;
+        let db = self.decode_buf(gpu, max_rows, cap)?;
+        let nsplit = Self::nsplit(&slots);
+        // Rows of `s` working splits in all, at most 17 per row; lengths
+        // vary within each row's last split (full, one key, in between).
+        let rows_of = |s: usize| -> Vec<usize> {
+            let ks: Vec<usize> = (0..s.div_ceil(17)).map(|j| (s - 17 * j).min(17)).collect();
+            ks.iter()
+                .enumerate()
+                .map(|(j, &k)| match j % 3 {
+                    0 => ATTN_CHUNK * k - 1,
+                    1 => ATTN_CHUNK * (k - 1),
+                    _ => ATTN_CHUNK * (k - 1) + 1 + (j * 37) % 255,
+                })
+                .collect()
+        };
+        // (name, row cache lengths, for a rule edge: working splits and the rule's kernel)
+        type Step = (String, Vec<usize>, Option<(usize, AttnKernel)>);
+        let mut steps: Vec<Step> = vec![
+            ("mixed lengths".into(), vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 255, 256, 257, 258, 511, 512, 513, 1000, 2049, 4141, 4142], None),
+            ("short rows".into(), vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 511, 512, 513], None),
+            ("255/256/257 keys".into(), vec![254, 255, 256, 256, 255, 254, 255], None),
+        ];
+        for (s, k) in [(80, Pipe4), (81, Pipe2), (129, Pipe2), (130, Plain), (180, Plain), (181, Pipe2), (275, Pipe2), (276, Plain), (300, Plain), (301, Pipe2)]
+        {
+            steps.push((format!("auto edge S={s}"), rows_of(s), Some((s, k))));
+        }
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // Finite halves of magnitude 2^-6 .. 2^2, random sign and mantissa.
+        let half = |r: u64| -> u16 { (((r >> 20) & 1) as u16) << 15 | ((9 + (r % 8)) as u16) << 10 | ((r >> 32) & 0x3ff) as u16 };
+        for buf in [&slots.kc, &slots.vc] {
+            let len = sys::len(buf) / 2;
+            let v: Vec<u16> = (0..len).map(|_| half(next())).collect();
+            sys::write(buf, 0, &v);
+        }
+        let q: Vec<f32> = (0..max_rows * ATT_HEADS * HEAD_DIM).map(|_| ((next() % 2001) as f32 - 1000.0) / 250.0).collect();
+        sys::write(&db.qd, 0, &q);
+        let g: Vec<f32> = (0..max_rows * QKV).map(|_| ((next() % 2001) as f32 - 1000.0) / 500.0).collect();
+        sys::write(&db.a, 0, &g);
+        // All-ones bits (a NaN) mark what no kernel wrote.
+        let (poison_part, poison_d) = (vec![u8::MAX; sys::len(&db.part)], vec![u8::MAX; sys::len(&db.d)]);
+        let mut report = String::new();
+        let mut bad = 0usize;
+        for (name, lens, auto) in &steps {
+            let n = lens.len();
+            let max_len = lens.iter().copied().max().unwrap_or(0);
+            let live = Self::live_splits(max_len);
+            let s = Self::step_splits(lens.iter().copied());
+            if n > max_rows || max_len >= cap || live >= nsplit {
+                return Err(format!("{name}: {n} rows, longest {max_len}, live width {live}: not a valid check against {nsplit} reserved splits"));
+            }
+            let chosen = Self::attn_select(Auto, s);
+            let mut line = format!("{name}: {n} rows, live width {live} of {nsplit}, {s} working splits, auto -> {chosen:?}");
+            if let Some((want_s, want_k)) = *auto {
+                if s != want_s {
+                    return Err(format!("{name}: rows give {s} working splits, not {want_s}"));
+                }
+                if chosen != want_k {
+                    bad += 1;
+                    line += &format!(" (rule: {want_k:?}: MISMATCH)");
+                }
+            }
+            report += &line;
+            report.push('\n');
+            let rp: Vec<i32> = lens.iter().enumerate().flat_map(|(j, &l)| [(j % nslots) as i32, l as i32, 0, j as i32]).collect();
+            sys::write(&db.rp[0], 0, &rp);
+            // Per kernel: split values compared, differing, written past a
+            // row's splits, outputs compared, differing; over all layers.
+            let mut tally = [[0usize; 5]; 4];
+            for layer in 0..N_ATT {
+                let ap = DecAttnParams { cap: u(cap), layer: u(layer), chunk: u(ATTN_CHUNK), nsplit: u(nsplit), scale: (HEAD_DIM as f32).powf(-0.5) };
+                let run = |pso: &Pso, width: usize| -> Result<(Vec<f32>, Vec<f32>), String> {
+                    sys::write(&db.part, 0, &poison_part);
+                    sys::write(&db.d, 0, &poison_d);
+                    let cmd = gpu.cmd();
+                    let e = cmd.encoder();
+                    let rpa: Arg = (&db.rp[0]).into();
+                    e.dispatch(pso, &[(&db.qd).into(), (&slots.kc).into(), (&slots.vc).into(), rpa, (&db.part).into()], &ap, (width, KV_HEADS, n), 128);
+                    e.dispatch(&self.p.attn_dec_combine, &[(&db.part).into(), (&db.a).into(), rpa, (&db.d).into()], &ap, (ATT_HEADS, n, 1), 256);
+                    e.end();
+                    cmd.commit();
+                    cmd.wait()?;
+                    Ok((sys::read(&db.part, 0, n * ATT_HEADS * nsplit * 258), sys::read(&db.d, 0, n * ZDIM)))
+                };
+                // Splits written past each row's own (`ceil((len + 1) / 256)`).
+                let stray = |p: &[f32]| -> usize {
+                    let mut c = 0;
+                    for (row, &len) in lens.iter().enumerate() {
+                        for h in 0..ATT_HEADS {
+                            let off = (row * ATT_HEADS + h) * nsplit * 258;
+                            c += p[off + Self::live_splits(len) * 258..off + nsplit * 258].iter().filter(|x| x.to_bits() != u32::MAX).count();
+                        }
+                    }
+                    c
+                };
+                let (pr, or) = run(&self.p.attn_dec, nsplit)?;
+                let rstray = stray(&pr);
+                if rstray > 0 {
+                    bad += rstray;
+                    report += &format!("  layer {layer} reference: {rstray} values written past a row's splits\n");
+                }
+                for (t, kernel) in tally.iter_mut().zip([Plain, Pipe2, Pipe4, Auto]) {
+                    let (pn, on) = run(self.attn_kernel_pso(Self::attn_select(kernel, s)), live)?;
+                    for (row, &len) in lens.iter().enumerate() {
+                        let ns = Self::live_splits(len);
+                        for h in 0..ATT_HEADS {
+                            let off = (row * ATT_HEADS + h) * nsplit * 258;
+                            let (a, b) = (&pn[off..off + ns * 258], &pr[off..off + ns * 258]);
+                            t[0] += a.len();
+                            t[1] += a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+                        }
+                    }
+                    t[2] += stray(&pn);
+                    t[3] += on.len();
+                    t[4] += on.iter().zip(&or).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                }
+            }
+            for (t, kname) in tally.iter().zip(["plain", "pipe2", "pipe4", "auto"]) {
+                bad += t[1] + t[2] + t[4];
+                report += &format!("  {kname}: {} split values ({} differ, {} stray), {} outputs ({} differ)\n", t[0], t[1], t[2], t[3], t[4]);
+            }
+        }
+        report += &format!("total mismatches {bad}\n");
+        if bad == 0 { Ok(report) } else { Err(report) }
     }
 
     /// Greedy decode of `rows` (each already prefilled into its slot) until
@@ -1349,17 +1634,20 @@ impl<'a> Decoder<'a> {
             if !cur.is_empty() && nfin < want {
                 let par = step % 2;
                 let mut rp = Vec::with_capacity(cur.len() * 4);
+                let (mut max_len, mut splits) = (0, 0);
                 for (j, &i) in cur.iter().enumerate() {
                     let src = if step == 0 { j } else { prev_list.iter().position(|&x| x == i).expect("row in previous step") };
                     let r = &mut rows[i];
                     let k = r.fed;
                     rp.extend_from_slice(&[r.init.slot as i32, (r.init.len + k) as i32, r.init.pos + k as i32, src as i32]);
+                    max_len = max_len.max(r.init.len + k);
+                    splits += Text::live_splits(r.init.len + k);
                     r.fed += 1;
                 }
                 sys::write(&db.rp[par], 0, &rp);
                 let cmd = gpu.cmd();
                 let e = cmd.encoder();
-                text.decode_step(&e, wb, db, slots, cur.len(), par);
+                text.decode_step(&e, wb, db, slots, cur.len(), max_len, splits, par);
                 e.end();
                 cmd.commit();
                 st.steps += 1;

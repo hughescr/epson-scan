@@ -532,11 +532,107 @@ kernel void attn_prefill(device const half* Q [[buffer(0)]],
 }
 
 // Decode attention, split over fixed 'chunk'-key ranges (flash decoding).
-// Grid (nsplit, 2 kv heads, rows), 128 threads: simdgroup = one of the 4
-// query heads sharing the KV head, lane = 8 of the 256 dims. Splits depend
+// Grid (splits of the step's longest row, 2 kv heads, rows), 128 threads:
+// simdgroup = one of the 4 query heads sharing the KV head, lane = 8 of the
+// 256 dims; a split past the row's own keys returns at once. Splits depend
 // only on the row's own length, so the result is batch invariant.
-// part: [rows][8][nsplit][258] = (max, sum, o[256]) in base-2 exponent units.
+// part: [rows][8][nsplit][258] = (max, sum, o[256]) in base-2 exponent units;
+// nsplit (the stride) covers the slot capacity. A record's payload starts 2
+// floats in, so its vector stores go through packed_float4 (4-byte
+// alignment): same values, same layout.
+//
+// Three kernels, bit for bit the same results (`Text::attn_kernels_bitwise_check`):
+// `attn_dec`, one key at a time, and `attn_dec_pipe<G>` for G = 2 and 4,
+// software-pipelined in groups of G keys: the K and V of the next group are
+// loaded into registers before the current group is consumed, and the
+// current group's scores (independent of each other) are computed before
+// its online-softmax updates, which run one key at a time in key order.
+// Each key's arithmetic (score, max, rescale, accumulate) is the same
+// expression in the same order; only the loads move. Indices past the split
+// are clamped to its last key, so every load is in range; those duplicates
+// are never consumed. The pipelined kernels hold more registers (fewer
+// threadgroups in flight), so the host picks per step by the step's working
+// splits (`Text::attn_auto`).
 struct DecAttnParams { uint cap; uint layer; uint chunk; uint nsplit; float scale; };
+
+template <uint G>
+kernel void attn_dec_pipe(device const float* Qd [[buffer(0)]],
+                          device const half* Kc [[buffer(1)]],
+                          device const half* Vc [[buffer(2)]],
+                          device const int4* rp [[buffer(3)]],
+                          device float* part [[buffer(4)]],
+                          constant DecAttnParams& p [[buffer(5)]],
+                          uint3 tg [[threadgroup_position_in_grid]],
+                          uint lane [[thread_index_in_simdgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint row = tg.z, kvh = tg.y, split = tg.x, h = kvh * 4 + sg;
+    const int4 r = rp[row];
+    const uint nkeys = uint(r.y) + 1;
+    const uint start = split * p.chunk;
+    if (start >= nkeys) return;
+    const uint end = min(nkeys, start + p.chunk);
+    const ulong kvb = ((ulong(r.x) * 6 + p.layer) * 2 + kvh) * p.cap * 256 + lane * 8;
+    device const half* kc = Kc + kvb;
+    device const half* vc = Vc + kvb;
+    const float sc = p.scale * M_LOG2E_F;
+    device const float* qs = Qd + (ulong(row) * 8 + h) * 256 + lane * 8;
+    float4 q0 = *(device const float4*)qs * sc, q1 = *(device const float4*)(qs + 4) * sc;
+    float m = -1e30f, l = 0.0f;
+    float4 o0 = 0.0f, o1 = 0.0f;
+    half4 k0[G], k1[G], v0[G], v1[G];
+    UNROLL for (uint j = 0; j < G; ++j) {
+        const ulong at = ulong(min(start + j, end - 1)) * 256;
+        k0[j] = *(device const half4*)(kc + at);
+        k1[j] = *(device const half4*)(kc + at + 4);
+        v0[j] = *(device const half4*)(vc + at);
+        v1[j] = *(device const half4*)(vc + at + 4);
+    }
+    for (uint key = start; key < end; key += G) {
+        half4 nk0[G], nk1[G], nv0[G], nv1[G];
+        UNROLL for (uint j = 0; j < G; ++j) {
+            const ulong at = ulong(min(key + G + j, end - 1)) * 256;
+            nk0[j] = *(device const half4*)(kc + at);
+            nk1[j] = *(device const half4*)(kc + at + 4);
+            nv0[j] = *(device const half4*)(vc + at);
+            nv1[j] = *(device const half4*)(vc + at + 4);
+        }
+        float s[G];
+        UNROLL for (uint j = 0; j < G; ++j) s[j] = simd_sum(dot(q0, float4(k0[j])) + dot(q1, float4(k1[j])));
+        UNROLL for (uint j = 0; j < G; ++j) {
+            if (key + j < end) {
+                float m_new = max(m, s[j]);
+                float alpha = exp2(m - m_new), e = exp2(s[j] - m_new);
+                l = l * alpha + e;
+                m = m_new;
+                o0 = o0 * alpha + e * float4(v0[j]);
+                o1 = o1 * alpha + e * float4(v1[j]);
+            }
+        }
+        UNROLL for (uint j = 0; j < G; ++j) {
+            k0[j] = nk0[j];
+            k1[j] = nk1[j];
+            v0[j] = nv0[j];
+            v1[j] = nv1[j];
+        }
+    }
+    device float* pp = part + ((ulong(row) * 8 + h) * p.nsplit + split) * 258;
+    if (lane == 0) {
+        pp[0] = m;
+        pp[1] = l;
+    }
+    *(device packed_float4*)(pp + 2 + lane * 8) = packed_float4(o0);
+    *(device packed_float4*)(pp + 6 + lane * 8) = packed_float4(o1);
+}
+
+#define ATTN_DEC_PIPE(NAME, G)                                                                \
+    template [[host_name(NAME)]] kernel void attn_dec_pipe<G>(                                \
+        device const float* Qd [[buffer(0)]], device const half* Kc [[buffer(1)]],            \
+        device const half* Vc [[buffer(2)]], device const int4* rp [[buffer(3)]],             \
+        device float* part [[buffer(4)]], constant DecAttnParams& p [[buffer(5)]],            \
+        uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],   \
+        uint sg [[simdgroup_index_in_threadgroup]]);
+ATTN_DEC_PIPE("attn_dec_pipe2", 2)
+ATTN_DEC_PIPE("attn_dec_pipe4", 4)
 
 kernel void attn_dec(device const float* Qd [[buffer(0)]],
                      device const half* Kc [[buffer(1)]],
@@ -576,8 +672,8 @@ kernel void attn_dec(device const float* Qd [[buffer(0)]],
         pp[0] = m;
         pp[1] = l;
     }
-    *(device float4*)(pp + 2 + lane * 8) = o0;
-    *(device float4*)(pp + 6 + lane * 8) = o1;
+    *(device packed_float4*)(pp + 2 + lane * 8) = packed_float4(o0);
+    *(device packed_float4*)(pp + 6 + lane * 8) = packed_float4(o1);
 }
 
 // Merge the splits of each (row, head) in split order, then apply the
