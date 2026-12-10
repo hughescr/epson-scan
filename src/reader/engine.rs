@@ -19,7 +19,18 @@
 //! request, bytes per item, bytes per request); the client checks all of
 //! them and sends nothing above the limits. A request
 //! (`{"type":"read","id":..,"items":[{"id":..,"len":..}],"options":{..}}`)
-//! is one batch; its reply (`{"type":"result","id":..,"items":[..]}`) has one
+//! holds at most one batch ([`EngineKind::batch_limit`]: 48 crops, 64 pages)
+//! or the server's lower limit. With the opt-in `paddle_request_items`
+//! (`--paddle-request-items`, 48 to 256) a `paddle` reader takes larger
+//! requests: the pipeline still hands it its document in batches of 48, and
+//! joins those that wait together into one call, which goes as one request,
+//! so the engine plans its own batches across all of them
+//! ([`Reader::request_limit`]). That trades a larger failure domain (a
+//! request that fails as a whole fails every crop in it), a longer deadline
+//! before a hung server is noticed, and a lane order that is no longer first
+//! in, first out across readers for throughput; it is not
+//! failure-equivalent to the default. Its reply
+//! (`{"type":"result","id":..,"items":[..]}`) has one
 //! entry per item, matched by id, with exactly one of `text` (a string) and
 //! `error` (`image`, `truncated` or `engine`). A reply with `"exiting": true`
 //! comes from a server that hit a panic in its engine: its items carry
@@ -57,23 +68,31 @@
 //!
 //! # Failure
 //!
-//! The server runs in its own process group. One deadline per batch
+//! The server runs in its own process group. One deadline per request
 //! ([`EngineReader::batch_deadline`]: the reader timeout plus a per-item
-//! allowance) covers both writing the whole request and receiving a valid
-//! reply: the request is written without blocking (the pipe is
-//! non-blocking, and the writer waits for room with `poll` only until the
-//! deadline), so a server that stops reading cannot hold the caller. A batch
-//! that misses its deadline, a reply that breaks the protocol, a reply that
-//! says the server is exiting, or a server that exits fails the batch: the
-//! whole group is killed (before anything waits on it) and the next batch
-//! starts a new server, at most once per document ([`MAX_RESTARTS`]). An item
-//! the engine could not read (a bad image, a cut off reading) fails alone.
-//! Dropping the reader kills the server, and so does [`stop_servers`] (the
-//! program's shutdown), after which no server starts again in this process.
-//! A reader whose state lock was poisoned by a panic discards its server.
+//! allowance for each item of the request, so it grows with the request)
+//! covers both writing the whole request and receiving a valid reply: the
+//! request is written without blocking (the pipe is non-blocking, and the
+//! writer waits for room with `poll` only until the deadline), so a server
+//! that stops reading cannot hold the caller. A request that misses its
+//! deadline, a reply that breaks the protocol, a reply that says the server
+//! is exiting, or a server that exits fails the request: the whole group is
+//! killed (before anything waits on it) and the next request starts a new
+//! server, at most once per document ([`MAX_RESTARTS`]). An item the engine
+//! could not read (a bad image, a cut off reading) fails alone. Under a stop
+//! flag ([`Reader::read_batch_until`]) every wait looks at the flag: the
+//! wait for the reader's state and for the GPU (held by another call) every
+//! 5 ms, the server's start and the wait for the reply every
+//! [`STOP_SLICE`], and the write before every write and wait for room. A stop
+//! gives up the request (its group is killed, its items fail as stopped) and
+//! starts no other; a server killed for a stop has not failed, so it does not
+//! use the document's restart. Dropping the
+//! reader kills the server, and so does [`stop_servers`] (the program's
+//! shutdown), after which no server starts again in this process. A reader
+//! whose state lock was poisoned by a panic discards its server.
 //!
 //! The engines share the GPU, and a loaded GPU makes each of them several
-//! times slower, so batches of all engine readers in this process run one at
+//! times slower, so requests of all engine readers in this process run one at
 //! a time (a process-wide lock), whichever document they belong to.
 //!
 //! # The server program
@@ -90,7 +109,10 @@
 //! # Privacy
 //!
 //! The server's stderr carries timings and counts only; this client keeps
-//! its last few kilobytes for error details and prints none of it. Errors
+//! its last few kilobytes for error details and prints none of it. Of each
+//! line it keeps only the numbers of the two per-request formats, matched
+//! exactly (`timings`): the run's `engine request:` lines
+//! ([`Reader::take_timings`]) are written from those numbers alone. Errors
 //! follow [`ReadError`]'s rule: the engine's messages are only in
 //! [`ReadError::reveal`].
 
@@ -102,8 +124,9 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LockResult, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -182,9 +205,33 @@ pub const MAX_OVIS_GLYPH_PX: u32 = 32;
 /// The default of `ovis_compact`: off.
 pub const DEFAULT_OVIS_COMPACT: bool = false;
 
+/// The most items sent in one request (the protocol's limit; a server's
+/// hello may set a lower one).
+pub const MAX_ITEMS: usize = 256;
+
+/// The default of `paddle_request_items`: one batch of crops (48), so
+/// `engine:paddle`'s batches are never joined and every request is one batch,
+/// sent first in, first out with the other readers' batches.
+pub const DEFAULT_PADDLE_REQUEST_ITEMS: u32 = 48;
+
+/// The fewest `paddle_request_items` accepted: one batch.
+pub const MIN_PADDLE_REQUEST_ITEMS: u32 = DEFAULT_PADDLE_REQUEST_ITEMS;
+
+/// The most `paddle_request_items` accepted: the protocol's [`MAX_ITEMS`].
+pub const MAX_PADDLE_REQUEST_ITEMS: u32 = 256;
+
 /// The largest image sent as one item, in bytes (the protocol's limit; a
 /// server's hello may set a lower one).
 pub const MAX_ITEM_BYTES: usize = 64 << 20;
+
+/// How often a request in flight looks at the run's stop flag: the longest a
+/// stop waits for an engine request before the server is killed.
+pub const STOP_SLICE: Duration = Duration::from_millis(100);
+
+/// How long [`Reader::take_timings`] waits for the servers' timings of the
+/// requests that answered (written before each reply, so normally already
+/// read).
+const TIMINGS_WAIT: Duration = Duration::from_millis(500);
 
 /// The most image bytes sent in one request (the protocol's limit; a
 /// server's hello may set a lower one).
@@ -222,6 +269,33 @@ const WRITE_SLICE: Duration = Duration::from_millis(50);
 /// Held while any engine reader of this process runs a batch or starts a
 /// server: the engines share one GPU.
 static GPU: Mutex<()> = Mutex::new(());
+
+/// How often a wait for a reader's state or for the GPU looks at the stop
+/// flag.
+const LOCK_SLICE: Duration = Duration::from_millis(5);
+
+/// `mutex`, locked once it is free (a poisoned lock as the error). With a
+/// stop flag the wait looks at the flag every [`LOCK_SLICE`] and gives up
+/// (`None`) once it is set, so a stop never waits for another call that
+/// holds the lock.
+fn lock_until<'m, T>(
+    mutex: &'m Mutex<T>,
+    stop: Option<&AtomicBool>,
+) -> Option<LockResult<MutexGuard<'m, T>>> {
+    if stop.is_none() {
+        return Some(mutex.lock());
+    }
+    loop {
+        if stopping(stop) {
+            return None;
+        }
+        match mutex.try_lock() {
+            Ok(guard) => return Some(Ok(guard)),
+            Err(TryLockError::Poisoned(poisoned)) => return Some(Err(poisoned)),
+            Err(TryLockError::WouldBlock) => thread::sleep(LOCK_SLICE),
+        }
+    }
+}
 
 /// Kill and reap every engine server of this process, and start none after
 /// this. The program's shutdown calls it on every exit path (a job thread
@@ -306,10 +380,12 @@ impl EngineKind {
         }
     }
 
-    /// The most items in one batch: 48 crops for `PaddleOCR-VL` (about what
-    /// its 8 GiB memory budget holds at once), 64 pages for `OvisOCR2` (it
-    /// decodes at most 16 pages at a time whatever the batch, about 4 GB of
-    /// decode memory for 16 pages of 2048 x 2048, and gives a finished
+    /// The most items in one batch, the unit in which the pipeline hands a
+    /// document's items to the engine as they are made: 48 crops for
+    /// `PaddleOCR-VL` (about what its 8 GiB memory budget holds at once, so
+    /// the first batch of a document starts early), 64 pages for `OvisOCR2`
+    /// (it decodes at most 16 pages at a time whatever the batch, about 4 GB
+    /// of decode memory for 16 pages of 2048 x 2048, and gives a finished
     /// page's row to the next page of the batch, so a larger batch keeps its
     /// rows full for longer).
     #[must_use]
@@ -375,6 +451,10 @@ pub struct EngineOptions {
     /// The target number of text lines in one strip of a block that
     /// `engine:paddle` reads; 0: the block is read whole (the default).
     pub paddle_strip_lines: u32,
+    /// The most crops in one `engine:paddle` request
+    /// ([`DEFAULT_PADDLE_REQUEST_ITEMS`], one batch, by default; above it the
+    /// lane joins waiting batches, an opt-in that is not failure-equivalent).
+    pub paddle_request_items: u32,
     /// The pixel budget of one `engine:ovis` page.
     pub ovis_max_pixels: u64,
     /// The height in pixels of the smallest print of a page at the input of
@@ -393,6 +473,7 @@ impl Default for EngineOptions {
             paddle_max_dpi: DEFAULT_PADDLE_MAX_DPI,
             paddle_min_pixels: DEFAULT_PADDLE_MIN_PIXELS,
             paddle_strip_lines: DEFAULT_PADDLE_STRIP_LINES,
+            paddle_request_items: DEFAULT_PADDLE_REQUEST_ITEMS,
             ovis_max_pixels: DEFAULT_OVIS_MAX_PIXELS,
             ovis_glyph_px: DEFAULT_OVIS_GLYPH_PX,
             ovis_compact: DEFAULT_OVIS_COMPACT,
@@ -445,6 +526,8 @@ pub struct EngineSpec {
     /// The target number of text lines in one strip of an `engine:paddle`
     /// block; 0: no strips.
     pub paddle_strip_lines: u32,
+    /// The most crops in one `engine:paddle` request.
+    pub paddle_request_items: u32,
     /// The pixel budget of one `engine:ovis` page.
     pub ovis_max_pixels: u64,
     /// The print size of `engine:ovis` pages in pixels; 0: off.
@@ -473,7 +556,7 @@ impl EngineSpec {
     /// The reader, not yet started: its server starts with its first batch.
     #[must_use]
     pub fn reader(&self) -> EngineReader {
-        EngineReader::new(
+        let reader = EngineReader::new(
             self.kind,
             self.program.clone(),
             vec![
@@ -487,7 +570,11 @@ impl EngineSpec {
         .with_paddle_strip_lines(self.paddle_strip_lines)
         .with_ovis_max_pixels(self.ovis_max_pixels)
         .with_ovis_glyph_px(self.ovis_glyph_px)
-        .with_ovis_compact(self.ovis_compact)
+        .with_ovis_compact(self.ovis_compact);
+        match self.kind {
+            EngineKind::Paddle => reader.with_request_limit(self.paddle_request_items as usize),
+            EngineKind::Ovis => reader,
+        }
     }
 }
 
@@ -540,6 +627,7 @@ pub(super) fn parse(
         paddle_max_dpi: options.paddle_max_dpi,
         paddle_min_pixels: options.paddle_min_pixels,
         paddle_strip_lines: options.paddle_strip_lines,
+        paddle_request_items: options.paddle_request_items,
         ovis_max_pixels: options.ovis_max_pixels,
         ovis_glyph_px: options.ovis_glyph_px,
         ovis_compact: options.ovis_compact,
@@ -869,18 +957,31 @@ pub(crate) struct Limits {
     pub request_bytes: usize,
 }
 
-/// Check a server's first frame: a hello for `kind`, protocol
-/// [`PROTOCOL`], the `expected` model hash (if known), and limits (each a
-/// positive integer) that allow a batch of `batch_limit` items. Returns the
-/// limits this client keeps to.
-///
-/// # Errors
-/// What is wrong, in words that name the field.
+/// [`check_hello_for_requests`] for a reader whose requests are its batches.
+#[cfg(test)]
 pub(crate) fn check_hello(
     hello: &Value,
     kind: EngineKind,
     expected: Option<&str>,
     batch_limit: usize,
+) -> Result<Limits, String> {
+    check_hello_for_requests(hello, kind, expected, batch_limit, batch_limit)
+}
+
+/// Check a server's first frame: a hello for `kind`, protocol
+/// [`PROTOCOL`], the `expected` model hash (if known), and limits (each a
+/// positive integer) that allow a batch of `batch_limit` items. Returns the
+/// limits this client keeps to: the lower of the server's and its own, its
+/// requests at most `request_limit` items (never below `batch_limit`).
+///
+/// # Errors
+/// What is wrong, in words that name the field.
+pub(crate) fn check_hello_for_requests(
+    hello: &Value,
+    kind: EngineKind,
+    expected: Option<&str>,
+    batch_limit: usize,
+    request_limit: usize,
 ) -> Result<Limits, String> {
     match hello.get("type").and_then(Value::as_str) {
         Some("hello") => {}
@@ -930,7 +1031,7 @@ pub(crate) fn check_hello(
         ));
     }
     Ok(Limits {
-        items: batch_limit,
+        items: request_limit.max(batch_limit).min(max_items),
         item_bytes: limit("max_item_bytes")?.min(MAX_ITEM_BYTES),
         request_bytes: limit("max_request_bytes")?.min(MAX_REQUEST_BYTES),
     })
@@ -1117,9 +1218,18 @@ pub(crate) fn pump(mut stdout: impl Read, frames: &SyncSender<Frame>) {
 }
 
 /// The stderr drain's body: read to the end, keep the last [`STDERR_TAIL`]
-/// bytes.
-fn drain(mut stderr: impl Read, tail: &Mutex<Vec<u8>>) {
+/// bytes for error details, and give each line to `lines`, which keeps the
+/// numbers of the server's per-request timings in `ledger` and nothing else
+/// ([`timings`]). A line longer than [`timings::MAX_LINE`] is skipped.
+fn drain(
+    mut stderr: impl Read,
+    tail: &Mutex<Vec<u8>>,
+    lines: &mut timings::Lines,
+    ledger: &timings::Ledger,
+) {
     let mut chunk = [0u8; 4096];
+    let mut line: Vec<u8> = Vec::new();
+    let mut overlong = false;
     loop {
         match stderr.read(&mut chunk) {
             Ok(0) | Err(_) => return,
@@ -1128,6 +1238,20 @@ fn drain(mut stderr: impl Read, tail: &Mutex<Vec<u8>>) {
                 tail.extend_from_slice(&chunk[..n]);
                 let excess = tail.len().saturating_sub(STDERR_TAIL);
                 tail.drain(..excess);
+                drop(tail);
+                for &byte in &chunk[..n] {
+                    if byte == b'\n' {
+                        if !overlong && let Ok(text) = std::str::from_utf8(&line) {
+                            lines.line(text, ledger);
+                        }
+                        line.clear();
+                        overlong = false;
+                    } else if line.len() < timings::MAX_LINE {
+                        line.push(byte);
+                    } else {
+                        overlong = true;
+                    }
+                }
             }
         }
     }
@@ -1142,22 +1266,78 @@ enum WriteError {
     EarlyFrame,
     /// The server's stdout closed.
     Stopped,
+    /// The run's stop flag was set.
+    Cancelled,
     /// The pipe failed (the server closed its stdin).
     Io(io::Error),
 }
 
+/// Whether the run's stop flag is set.
+fn stopping(stop: Option<&AtomicBool>) -> bool {
+    stop.is_some_and(|s| s.load(Ordering::SeqCst))
+}
+
+/// Why no frame came.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    /// `until` passed.
+    Timeout,
+    /// The stdout reader thread ended.
+    Disconnected,
+    /// The run's stop flag was set.
+    Stopped,
+}
+
+/// The next frame from the server before `until`, looking at `stop` every
+/// [`STOP_SLICE`] (without a flag, one wait).
+fn recv_until(
+    frames: &Receiver<Frame>,
+    until: Instant,
+    stop: Option<&AtomicBool>,
+) -> Result<Frame, Wait> {
+    loop {
+        if stopping(stop) {
+            return Err(Wait::Stopped);
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        let slice = if stop.is_some() {
+            left.min(STOP_SLICE)
+        } else {
+            left
+        };
+        match frames.recv_timeout(slice) {
+            Ok(frame) => return Ok(frame),
+            Err(RecvTimeoutError::Disconnected) => return Err(Wait::Disconnected),
+            Err(RecvTimeoutError::Timeout) if Instant::now() >= until => {
+                return Err(Wait::Timeout);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
 /// Write `parts` in order to the non-blocking `stdin` before `until`,
 /// waiting for room with `poll`, and looking at `frames` between waits: the
-/// server must not send anything before it has the whole request.
+/// server must not send anything before it has the whole request. The stop
+/// flag and the deadline are looked at before every write (an interrupted
+/// write included) and every wait, so a stop ends the write however the
+/// pipe behaves, at most one [`WRITE_SLICE`] after it is set.
 fn write_request(
     stdin: &mut ChildStdin,
     parts: &[&[u8]],
     frames: &Receiver<Frame>,
     until: Instant,
+    stop: Option<&AtomicBool>,
 ) -> Result<(), WriteError> {
     for part in parts {
         let mut rest = *part;
         while !rest.is_empty() {
+            if stopping(stop) {
+                return Err(WriteError::Cancelled);
+            }
+            if Instant::now() >= until {
+                return Err(WriteError::Timeout);
+            }
             match stdin.write(rest) {
                 Ok(0) => return Err(WriteError::Io(io::ErrorKind::WriteZero.into())),
                 Ok(n) => rest = &rest[n..],
@@ -1167,6 +1347,9 @@ fn write_request(
                         Ok(_) => return Err(WriteError::EarlyFrame),
                         Err(TryRecvError::Disconnected) => return Err(WriteError::Stopped),
                         Err(TryRecvError::Empty) => {}
+                    }
+                    if stopping(stop) {
+                        return Err(WriteError::Cancelled);
                     }
                     let left = until.saturating_duration_since(Instant::now());
                     if left.is_zero() {
@@ -1211,10 +1394,17 @@ impl State {
     /// The current server is finished: drop it (which kills and reaps its
     /// group) and count the failure.
     fn discard(&mut self) {
+        self.give_up();
+        self.failures += 1;
+    }
+
+    /// The current server is given up because of a stop: drop it (which
+    /// kills and reaps its group) without counting a failure, so a stop
+    /// never uses the document's restart.
+    fn give_up(&mut self) {
         if let Some(mut server) = self.server.take() {
             server.group.kill_and_reap();
         }
-        self.failures += 1;
     }
 }
 
@@ -1231,6 +1421,7 @@ pub struct EngineReader {
     per_item: Duration,
     startup: Duration,
     batch_limit: usize,
+    request_limit: usize,
     paddle_max_dpi: u32,
     paddle_min_pixels: u32,
     paddle_strip_lines: u32,
@@ -1238,6 +1429,8 @@ pub struct EngineReader {
     ovis_glyph_px: u32,
     ovis_compact: bool,
     state: Mutex<State>,
+    /// The requests sent and their servers' timings ([`timings`]).
+    ledger: Arc<timings::Ledger>,
 }
 
 impl EngineReader {
@@ -1258,6 +1451,7 @@ impl EngineReader {
             per_item: kind.per_item(),
             startup: STARTUP_TIMEOUT,
             batch_limit: kind.batch_limit(),
+            request_limit: kind.batch_limit(),
             paddle_max_dpi: DEFAULT_PADDLE_MAX_DPI,
             paddle_min_pixels: DEFAULT_PADDLE_MIN_PIXELS,
             paddle_strip_lines: DEFAULT_PADDLE_STRIP_LINES,
@@ -1270,6 +1464,7 @@ impl EngineReader {
                 too_old: false,
                 next_id: 0,
             }),
+            ledger: Arc::default(),
         }
     }
 
@@ -1315,11 +1510,32 @@ impl EngineReader {
         self
     }
 
-    /// The most items in one batch (at least 1).
+    /// The most items in one batch and in one request (at least 1): the
+    /// batches are not joined ([`with_request_limit`](Self::with_request_limit)
+    /// after this sets a larger request).
     #[must_use]
     pub fn with_batch_limit(mut self, limit: usize) -> Self {
         self.batch_limit = limit.max(1);
+        self.request_limit = self.batch_limit;
         self
+    }
+
+    /// The most items in one request (never below the batch limit, at most
+    /// the protocol's [`MAX_ITEMS`]; a server that takes fewer gets requests
+    /// of its own limit). Above the batch limit the pipeline's lane joins
+    /// this reader's waiting batches into one call (the opt-in
+    /// `paddle_request_items`; see the module documentation for what that
+    /// trades).
+    #[must_use]
+    pub fn with_request_limit(mut self, limit: usize) -> Self {
+        self.request_limit = limit.clamp(1, MAX_ITEMS);
+        self
+    }
+
+    /// The most items in one request as this reader asks for them: its
+    /// request limit, at least its batch limit.
+    fn requested(&self) -> usize {
+        self.request_limit.max(self.batch_limit)
     }
 
     /// The resolution cap of a `paddle` engine, in dots per inch.
@@ -1386,7 +1602,13 @@ impl EngineReader {
     /// the server may be out of step: it is discarded (killed) and counted
     /// as a failure.
     pub(crate) fn lock_state(&self) -> MutexGuard<'_, State> {
-        match self.state.lock() {
+        self.recovered(self.state.lock())
+    }
+
+    /// The state from its lock: a lock poisoned by a panic discards the
+    /// server (see [`lock_state`](Self::lock_state)).
+    fn recovered<'s>(&self, locked: LockResult<MutexGuard<'s, State>>) -> MutexGuard<'s, State> {
+        match locked {
             Ok(state) => state,
             Err(poisoned) => {
                 let mut state = poisoned.into_inner();
@@ -1439,8 +1661,9 @@ impl EngineReader {
         command
     }
 
-    /// Start a server and wait for its hello.
-    fn start(&self) -> Result<Server, ReadError> {
+    /// Start a server and wait for its hello (a stop ends the wait and
+    /// kills the server).
+    fn start(&self, stop: Option<&AtomicBool>) -> Result<Server, ReadError> {
         let spawn_error =
             |why: String| ReadError::Spawn(format!("{}: {why}", self.program.display()));
         let (mut group, pipes) =
@@ -1468,9 +1691,11 @@ impl EngineReader {
         }
         let tail = Arc::new(Mutex::new(Vec::new()));
         let drain_tail = Arc::clone(&tail);
+        let ledger = Arc::clone(&self.ledger);
+        let mut lines = timings::Lines::new(self.kind);
         let threads = thread::Builder::new()
             .name(format!("{}-stderr", self.kind.program()))
-            .spawn(move || drain(stderr, &drain_tail));
+            .spawn(move || drain(stderr, &drain_tail, &mut lines, &ledger));
         if let Err(e) = threads {
             group.kill_and_reap();
             return Err(spawn_error(e.to_string()));
@@ -1487,7 +1712,16 @@ impl EngineReader {
             },
             options: Vec::new(),
         };
-        let hello = match server.frames.recv_timeout(self.startup) {
+        let hello = match recv_until(&server.frames, Instant::now() + self.startup, stop) {
+            Err(Wait::Stopped) => {
+                server.group.kill_and_reap();
+                return Err(ReadError::Stopped);
+            }
+            Err(Wait::Timeout) => Err(RecvTimeoutError::Timeout),
+            Err(Wait::Disconnected) => Err(RecvTimeoutError::Disconnected),
+            Ok(frame) => Ok(frame),
+        };
+        let hello = match hello {
             Ok(Frame::Json(hello)) => hello,
             Ok(Frame::Eof | Frame::Malformed(_)) | Err(RecvTimeoutError::Disconnected) => {
                 server.group.kill_and_reap();
@@ -1508,11 +1742,12 @@ impl EngineReader {
                 )));
             }
         };
-        server.limits = check_hello(
+        server.limits = check_hello_for_requests(
             &hello,
             self.kind,
             self.expected_hash.as_deref(),
             self.batch_limit,
+            self.requested(),
         )
         .map_err(spawn_error)?;
         server.options = hello_options(&hello);
@@ -1526,14 +1761,15 @@ impl EngineReader {
     }
 
     /// Send one request and wait for its reply. One deadline covers the
-    /// whole write and the reply; on any failure the caller discards the
-    /// server (which kills its group first).
+    /// whole write and the reply; on any failure, a stop included, the
+    /// caller discards the server (which kills its group first).
     fn exchange(
         &self,
         server: &mut Server,
         id: u64,
         items: &[(u64, &[u8])],
         options: &Value,
+        stop: Option<&AtomicBool>,
     ) -> Result<Reply, ReadError> {
         let deadline = self.batch_deadline(items.len());
         let until = Instant::now() + deadline;
@@ -1564,9 +1800,10 @@ impl EngineReader {
         let mut parts: Vec<&[u8]> = Vec::with_capacity(items.len() + 1);
         parts.push(&header);
         parts.extend(items.iter().map(|(_, image)| *image));
-        match write_request(&mut server.stdin, &parts, &server.frames, until) {
+        match write_request(&mut server.stdin, &parts, &server.frames, until, stop) {
             Ok(()) => {}
             Err(WriteError::Timeout) => return Err(ReadError::Timeout(deadline)),
+            Err(WriteError::Cancelled) => return Err(ReadError::Stopped),
             Err(WriteError::EarlyFrame) => {
                 return Err(ReadError::Malformed(
                     "the engine server answered before it had the whole request".to_owned(),
@@ -1580,20 +1817,24 @@ impl EngineReader {
                 )));
             }
         }
-        let left = until.saturating_duration_since(Instant::now());
         let ids: Vec<u64> = items.iter().map(|(id, _)| *id).collect();
-        match server.frames.recv_timeout(left) {
+        match recv_until(&server.frames, until, stop) {
             Ok(Frame::Json(reply)) => parse_reply(&reply, id, &ids),
-            Ok(Frame::Eof) | Err(RecvTimeoutError::Disconnected) => Err(stopped(server)),
+            Ok(Frame::Eof) | Err(Wait::Disconnected) => Err(stopped(server)),
             Ok(Frame::Malformed(why)) => Err(ReadError::Malformed(why)),
             Ok(Frame::TooLarge(limit)) => Err(ReadError::TooLarge(limit as u64)),
-            Err(RecvTimeoutError::Timeout) => Err(ReadError::Timeout(deadline)),
+            Err(Wait::Timeout) => Err(ReadError::Timeout(deadline)),
+            Err(Wait::Stopped) => Err(ReadError::Stopped),
         }
     }
 
     /// A running server: the current one if it is alive, else a new one
     /// unless this document has used up its restarts. Returns its limits.
-    fn ensure_server(&self, state: &mut State) -> Result<Limits, ReadError> {
+    fn ensure_server(
+        &self,
+        state: &mut State,
+        stop: Option<&AtomicBool>,
+    ) -> Result<Limits, ReadError> {
         if let Some(server) = state.server.as_mut()
             && server.group.exited().is_some()
         {
@@ -1612,7 +1853,9 @@ impl EngineReader {
                 state.failures
             )));
         }
-        match self.start() {
+        match self.start(stop) {
+            // A stop is not the server's failure: it uses no restart.
+            Err(ReadError::Stopped) => Err(ReadError::Stopped),
             // A server that does not list `min_pixels` would refuse every
             // request that carries it: stop it now, before a page is sent. It
             // is not a failure of the server, so it uses no restart.
@@ -1639,17 +1882,26 @@ impl EngineReader {
     /// slots: one request at a time, each within the running server's
     /// limits. An item over the server's item limit fails alone; a failed
     /// request discards the server, and the next request starts a new one
-    /// if the document's restarts allow.
+    /// if the document's restarts allow. Once `stop` is set no request
+    /// starts, and the one in flight is given up (its server killed): the
+    /// items left fail with [`ReadError::Stopped`].
     fn read_group(
         &self,
         state: &mut State,
         items: &[(usize, &[u8])],
         options: &Value,
         results: &mut [Option<Result<String, ReadError>>],
+        stop: Option<&AtomicBool>,
     ) {
         let mut rest = items;
         while !rest.is_empty() {
-            let limits = match self.ensure_server(state) {
+            if stopping(stop) {
+                for (slot, _) in rest {
+                    results[*slot] = Some(Err(ReadError::Stopped));
+                }
+                return;
+            }
+            let limits = match self.ensure_server(state, stop) {
                 Ok(limits) => limits,
                 Err(error) => {
                     for (slot, _) in rest {
@@ -1671,7 +1923,7 @@ impl EngineReader {
             let send: Vec<(usize, &[u8])> = next.send.iter().map(|&n| rest[n]).collect();
             rest = &rest[next.taken..];
             if !send.is_empty() {
-                self.request(state, &send, options, results);
+                self.request(state, &send, options, results, stop);
             }
         }
     }
@@ -1683,6 +1935,7 @@ impl EngineReader {
         items: &[(usize, &[u8])],
         options: &Value,
         results: &mut [Option<Result<String, ReadError>>],
+        stop: Option<&AtomicBool>,
     ) {
         let id = state.next_id;
         state.next_id += 1;
@@ -1691,12 +1944,20 @@ impl EngineReader {
             .enumerate()
             .map(|(n, (_, image))| (n as u64, *image))
             .collect();
+        self.ledger.open(id);
+        let started = Instant::now();
         let outcome = match state.server.as_mut() {
-            Some(server) => self.exchange(server, id, &numbered, options),
+            Some(server) => self.exchange(server, id, &numbered, options, stop),
             None => Err(ReadError::Spawn(
                 "the engine server is not running".to_owned(),
             )),
         };
+        self.ledger.sent(timings::Sent {
+            id,
+            items: items.len(),
+            host: started.elapsed(),
+            failed: outcome.is_err(),
+        });
         let texts = match outcome {
             Ok(reply) => {
                 if reply.exiting {
@@ -1705,6 +1966,12 @@ impl EngineReader {
                     state.discard();
                 }
                 reply.results
+            }
+            Err(ReadError::Stopped) => {
+                // Given up for a stop: the server is killed (it may be part
+                // way through the request), but it did not fail.
+                state.give_up();
+                vec![Err(ReadError::Stopped); items.len()]
             }
             Err(error) => {
                 // Out of step or gone: this server is finished.
@@ -1750,6 +2017,10 @@ impl Reader for EngineReader {
         Some(self.batch_limit)
     }
 
+    fn request_limit(&self) -> Option<usize> {
+        Some(self.requested())
+    }
+
     /// Strips for a `paddle` reader of `block` scope with `paddle_strip_lines`
     /// above 0 and a minimum input size of at most [`MAX_STRIP_MIN_PIXELS`]:
     /// with the model's full floor a strip would be enlarged, so no strips.
@@ -1786,7 +2057,41 @@ impl Reader for EngineReader {
         self.lock_state().failures = 0;
     }
 
+    /// One line per request sent since the last call: the items sent, the
+    /// server's phase timings (preparation, vision, prefill, decode, steps,
+    /// tokens, wall, and its batches and patches for `paddle` or its pages
+    /// and rows for `ovis`) and the time this client saw. Only numbers that
+    /// the server wrote in its exact timings format are used
+    /// (the private `timings` module); a request without them says so.
+    fn take_timings(&self) -> Vec<String> {
+        let (taken, dropped) = self.ledger.take(TIMINGS_WAIT);
+        let mut lines: Vec<String> = Vec::with_capacity(taken.len() + 1);
+        if dropped > 0 {
+            lines.push(timings::render_dropped(&self.name, dropped));
+        }
+        lines.extend(
+            taken.iter().map(|(sent, record)| {
+                timings::render(&self.name, self.kind, sent, record.as_ref())
+            }),
+        );
+        lines
+    }
+
     fn read_batch(&self, items: &[BatchItem<'_>]) -> Vec<Result<String, ReadError>> {
+        self.read_batch_until(items, None)
+    }
+
+    /// The batch as requests of at most the server's item limit (this
+    /// reader's [`request_limit`](Reader::request_limit) or lower), one at a
+    /// time. Each request has its own deadline ([`Self::batch_deadline`] for
+    /// its items), so a larger request gets a proportionally longer one. A
+    /// stop gives up the request in flight within [`STOP_SLICE`] (its server
+    /// is killed) and starts no other.
+    fn read_batch_until(
+        &self,
+        items: &[BatchItem<'_>],
+        stop: Option<&AtomicBool>,
+    ) -> Vec<Result<String, ReadError>> {
         let mut results: Vec<Option<Result<String, ReadError>>> = vec![None; items.len()];
         // Items with the same options, in order of first appearance.
         let mut groups: Vec<OptionGroup<'_>> = Vec::new();
@@ -1805,10 +2110,22 @@ impl Reader for EngineReader {
             }
         }
         if !groups.is_empty() {
-            let mut state = self.lock_state();
-            let _gpu = GPU.lock().unwrap_or_else(PoisonError::into_inner);
-            for (options, group) in &groups {
-                self.read_group(&mut state, group, options, &mut results);
+            // The waits for this reader's state and for the GPU look at the
+            // stop flag: a stop while another call holds either fails these
+            // items as stopped, and no request is made.
+            if let Some(locked) = lock_until(&self.state, stop) {
+                let mut state = self.recovered(locked);
+                if let Some(gpu) = lock_until(&GPU, stop) {
+                    let _gpu = gpu.unwrap_or_else(PoisonError::into_inner);
+                    for (options, group) in &groups {
+                        self.read_group(&mut state, group, options, &mut results, stop);
+                    }
+                }
+            }
+            for (_, group) in &groups {
+                for (slot, _) in group {
+                    results[*slot].get_or_insert(Err(ReadError::Stopped));
+                }
             }
         }
         results
@@ -1820,3 +2137,4 @@ impl Reader for EngineReader {
 
 #[cfg(test)]
 mod tests;
+mod timings;

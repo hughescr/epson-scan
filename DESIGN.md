@@ -399,7 +399,8 @@ notifier, log), so tests drive it with a virtual clock and scripted timelines.
   (1 to 600), `workers` (1 to 64), the file-name keys `name_model`,
   `name_context` and `name_timeout_seconds` (see Filename), the engine keys
   `engine_dir`, `paddle_max_dpi`, `paddle_min_pixels`, `paddle_strip_lines`,
-  `ovis_max_pixels`, `ovis_glyph_px` and `ovis_compact` (see Local model
+  `paddle_request_items`, `ovis_max_pixels`, `ovis_glyph_px` and
+  `ovis_compact` (see Local model
   engines) and the acquisition limits below.
 - **Acquisition limits.** A scan that reaches any of these stops cleanly,
   releases the scanner and keeps the sides already complete. The daemon takes
@@ -536,7 +537,19 @@ not a dark page or a photograph) and fewer than 0.01 % of its pixels (a
 median. By default a candidate is dropped only if Vision also finds no text on
 it: any word keeps it, whatever the bleed-through setting (a side whose only
 words are judged bleed-through is kept, its words removed in the pipeline);
-with `--blank-check pixels` the pixel rule alone decides. A side that
+with `--blank-check pixels` the pixel rule alone decides. The pixel rule
+judges the sides on up to `--workers` threads (the job reads each side's file
+in turn and hands it over), and the verdicts are used in side order, so the
+result and the warnings are those of a check one side at a time. Each side
+is decoded whole before it is thumbnailed, so a side is handed over only once
+its decode memory, estimated from its header (its pixels at 4 bytes, twice
+when its orientation tag turns it), fits beside the sides already handed over
+within 1 GiB, and their encoded bytes within 256 MiB; a side over either
+limit goes alone (`scan/job/judging.rs`). Eight turned 300 dpi letter sides
+(67 MB each) all fit, so ordinary jobs are judged fully in parallel at the
+default `--workers`; a turned side at the spool's 250-megapixel limit is
+judged alone. A stop during the check reads no more sides, drops none and
+warns of none (the job is left for the next start). A side that
 cannot be judged, or a failed Vision call, keeps the side. The constants are
 chosen from the geometry of a legal-size page at 300 dpi and are not yet tuned
 on real blank sides. A full-page flat tint looks blank to the rule and Vision
@@ -991,7 +1004,12 @@ thread, and the memory its request holds, live until the process ends. No
 worker thread is joined, even one that answered, so a thread that never
 finishes its teardown cannot hold the caller either. A panic in a reader, or
 while one is made, is passed on to the caller; any worker still reading then
-is counted as abandoned.
+is counted as abandoned. The missed-words stage's crop reads run under the
+run's stop flag (`watch::read_watched_until`): once it is set no image is
+sent, the caller stops waiting within 0.1 s, and the workers still reading
+are let go without being counted as abandoned (a stop is not a hang, and the
+program that asked for it ends soon); the stage uses none of that call's
+results.
 
 **What each command does.**
 
@@ -1918,13 +1936,28 @@ row neighbour, no pixels) is not added.
 **When it runs.** Blank-side suppression (`scand scan`, `src/scan/job.rs`)
 runs before the pipeline, so a side dropped as blank never reaches this
 stage; a test (`src/scan/job/tests.rs`) pins that the same sides are dropped
-with and without the stage. In the pipeline the stage runs after the batch
-lane has drained, when every reader call of the run has returned: its
-Vision and Paddle calls cannot delay a correction's, and the readers'
-batches are the same as without the stage. Its own time comes on top of the
-run's (measured below). It does not run when a read of Vision's first pass
-did not answer in time, and the first crop read of its own that does not
-answer stops it for the document (see Vision read time limit).
+with and without the stage. In the pipeline the stage is in two parts.
+**Planning** (regions, the two Vision reads, every gate before `witness`,
+and the witness bands) needs only the page, Vision's first pass, the layout
+and the bleed-through step, so it runs on a thread of its own beside the
+readers: it starts once Vision's first pass and the bleed-through step are
+done, while the blocks are cut and the engines read, page after page in
+page order. Vision's first pass is over by then, so its reads never wait
+behind the stage's (and a daemon runs one job at a time). **Finishing**
+needs the readers: the witness reads its bands only once every reader call
+of the run has returned, in exactly the requests of the serial stage (see
+Schedule below), so the planning waits for the readers at the first page
+where the serial stage would have read bands; then the last gates
+(`finish_with`: the extra copies, `cap`, `ceiling`) run on each page after
+its correction. So the stage's Vision and Paddle calls cannot delay a
+correction's, the readers' batches are the same as without the stage, and
+the witness's requests are the same as the serial stage's; its planning time
+is hidden behind the readers up to that first band read, and the rest comes
+after them. If the run unwinds before its readers are joined, the stage
+reads no band and its plans are dropped. It does not run when a read of
+Vision's first pass did not answer in time, and the first crop read of its
+own that does not answer stops it for the document (see Vision read time
+limit): every page keeps its text without added words.
 
 **Steps, per page** (the page as Vision read it last, upright):
 
@@ -2081,16 +2114,50 @@ answer stops it for the document (see Vision read time limit).
 | components after the speck filter | 100,000 | no region on the page |
 | grid entries of the block grouping | 4,000,000 | no region on the page |
 | pixels of one crop | 2,000,000 | the block is cut into pieces |
-| crops and bands of the stage | the run's crop budget (256 MiB by default), held whole while the stage runs | every page is skipped (`over budget`) if it is not free |
+| crops and bands of the stage | a soft payload budget of its own, the size of the run's crop budget (256 MiB by default) | see the next two rows |
 | crops of one Vision call | half the budget, at 24 bytes a pixel of the enlarged crop | a piece that does not fit alone is not read (`over budget`) |
-| witness bands waiting | the other half, at 6 bytes a pixel | a band that does not fit is not made; its words drop at `witness` (`over budget`) |
+| witness bands of a page | the other half, less the earlier pages' bands still waiting to be read, at 6 bytes a pixel | a band that does not fit is not made; its words drop at `witness` (`over budget`) |
 
-The crop budget bounds the crops and bands only, not the stage's memory: the
-page's grey copy and detection's per-pixel maps are proportional to the page
-and outside it, and so are Vision's own working memory and the readings the
+The budget is an accounting of payloads the stage makes (crop images for
+Vision, band PNGs for the witness), estimated before they are made; it is
+not a limit on the process's memory. The stage plans while the readers'
+crops are held, so its account runs beside the run's: while both run, the
+payloads of the run and the stage are bounded by about twice the crop budget
+(512 MiB at the default): the run's crops, one Vision call's crops of the
+stage (half the budget) and the stage's unread band PNGs (at most half the
+budget: before its first band read the stage holds at most a quarter of the
+budget of waiting bands plus one page's room). Outside the accounting, and
+proportional to the page: the page's decoded image and grey copy, the
+detection's per-pixel maps, Vision's own working memory and the readings the
 witness uses. The summary line reports `skipped: N over budget`. The stop
-signal is checked before each page and before each Vision call; a stopped
-page is skipped (`stopped`) and its waiting bands are not read.
+signal is checked before each page and before each Vision call, and passed
+into the call: once it is set no more crop is sent to Vision, the wait for
+those in flight ends within 0.1 s without abandoning or counting any of them
+(they are not hung reads), and the page is skipped (`stopped`) without
+using any result of that call, so an interrupted call adds no word and its
+reads that pass their limit afterwards abandon nothing. A stopped page's
+bands are not read. A stop that comes while the readers still work stops
+every page, as it did when the stage ran only after the readers: the
+planning done beside them is dropped.
+
+**Schedule.** The witness requests are exactly those the serial stage made
+(`pipeline::schedule_missed`): page by page, before a page the bands waiting
+are all read (partial batch included) if they hold more than a quarter of
+the budget, and after a page they are read in whole batches once a batch of
+them waits; the rest at the end. Each page's room is what that leaves, so
+every request has the same bands in the same order and the same batch
+boundaries. The planning runs beside the readers only up to the first point
+where the serial stage would have read bands: it waits there until every
+reader call has returned, reads them, and goes on after the readers. With
+batches of 48 bands and a 256 MiB budget, a document whose risky words make
+fewer than 48 bands in all (and at most 64 MiB of them, a quarter of the
+budget) is planned wholly beside the readers; a document with more is
+planned beside them up to the page where its 48th band is made (or, before
+the next page, its waiting bands pass 64 MiB).
+A test (`pipeline/tests/schedule.rs`) runs a frozen copy of the serial
+stage beside it on made-up documents and checks the requests, the plans and
+their outcomes. The summary's `timings:` line says how much of the planning,
+and how many pages, ran beside the readers.
 
 **Output.** The PDF wraps each added word in its own marked-content sequence,
 `/ScandAdded <</Id n>> BDC … EMC`, inside its line's text object, so a tool
@@ -2116,12 +2183,16 @@ are). An added word that the PDF writer cannot place is reported and does
 not count for `--strict`.
 
 **Byte-identical corrections.** The stage adds no call to the readers'
-batches: its Vision calls and the witness's Paddle calls come after the
-batch lane has finished. A pipeline test (`src/pipeline/tests/missed.rs`)
-runs two batching readers that correct one word and dispute three others,
-and checks that the replacements, disputes, held words, the lines without
-the added words and every reader batch are identical with and without the
-stage, and that the witness bands come after every page batch.
+batches: its Vision calls run beside them, and the witness's Paddle calls
+come after the batch lane has finished. A pipeline test
+(`src/pipeline/tests/missed.rs`) runs two batching readers that correct one
+word and dispute three others, and checks that the replacements, disputes,
+held words, the lines without the added words and every reader batch are
+identical with and without the stage, and that the witness bands come after
+every page batch. Others check that the second pass reads while an engine
+batch is in flight, that no band is read before the lane is done (bands past
+the hold make planning wait for it), and that a planning thread that cannot
+start gives the same result planned after the lane.
 
 **Measured** (readers `engine:paddle` and `engine:ovis`, no tiebreaker, one
 M3 Max). The scores are order-free proxies, not placement accuracy: a
@@ -2592,8 +2663,8 @@ can be mixed (`src/reader/engine.rs`).
   server runs per reader, starts with the first batch and keeps its model
   loaded until `scand` ends (an idle server is not unloaded). `scand` talks to
   it over stdin and stdout with a length-prefixed protocol: each frame is a
-  4-byte length and a JSON object. A request is one batch, its frame followed
-  by the images; the reply has one result per item. The server's first frame
+  4-byte length and a JSON object. A request is a frame followed by the
+  images; the reply has one result per item. The server's first frame
   is a hello with the engine, the protocol version, the model fingerprint and
   its limits (items, bytes per item, bytes per request), and `scand` sends
   nothing above them. Images travel only through the pipe: no file is written.
@@ -2609,24 +2680,78 @@ can be mixed (`src/reader/engine.rs`).
   header of `model.safetensors`, not the weights. It is advisory: it tells
   whether two readers name one model and whether a server loaded the model it
   was given. It does not protect against a model directory changed on purpose.
-- **The batch lane.** Engine readers get a document's items in whole batches
-  (48 crops or 64 pages, fewer if the server's limits are lower) on one extra
-  thread, the batch lane, one batch at a time. Hosted and LM Studio readers
-  keep the worker pool. One GPU batch runs at a time in the whole process,
-  because the engines share the GPU. A batch of block crops is sent as soon as
-  it is full, while later pages are still being cut; the crops cut and not yet
-  read are held to a 256 MiB budget, and cutting waits for room.
-- **Failure.** One deadline covers both writing a batch and getting its reply:
-  the reader timeout plus 5 s a crop (PaddleOCR-VL) or 60 s a page (OvisOCR2).
-  The request is written without blocking, so a server that stops reading
-  cannot hold the caller. At most one reply frame may be pending, and a frame
-  that nothing asked for is a failure. A failed or hung server (a missed
-  deadline, a crash, a broken protocol, an unsolicited frame) fails that batch
-  only. Its process group is killed, and the next batch starts a new server, at
-  most once per document. An engine that panicked says so in its reply and
-  exits, and that server is never reused. An item the engine cannot read fails
-  alone. The document is still published, with Vision's text where no reader
-  voted.
+- **The batch lane.** Engine readers get a document's items in batches (48
+  crops or 64 pages, `Reader::batch_limit`) on one extra thread, the batch
+  lane, one request at a time. Hosted and LM Studio readers keep the worker
+  pool. One GPU request runs at a time in the whole process, because the
+  engines share the GPU. A batch of block crops is handed to the lane as soon
+  as it is full, while later pages are still being cut, so the first request
+  starts early; the crops cut and not yet read are held to a 256 MiB budget,
+  and cutting waits for room. By default each batch is one request (or fewer
+  items if the server's limit is lower), and the batches of all readers run
+  first in, first out.
+- **Joined Paddle requests (opt-in).** With `paddle_request_items` above 48
+  (`--paddle-request-items`, up to the protocol's 256; `Reader::request_limit`)
+  the lane joins the PaddleOCR-VL batches queued behind the one it takes, in
+  order, up to that many crops; OvisOCR2 is never joined. PaddleOCR-VL plans
+  batches inside a request by its memory budget (about 48 letter-page crops
+  each at the default 8 GiB) and runs the vision work of the next during the
+  decode of the current one; across requests that overlap and its memory
+  planning cannot engage. Each crop's tokens do not depend on its batch (the
+  engine's determinism tests), so a healthy run reads the same text. It is
+  off by default because it is not failure-equivalent: a request that fails
+  as a whole loses every crop in it (up to 256 instead of 48); its deadline
+  grows with it (23 min 20 s for 256 crops against 6 min for 48 at the
+  default timeout), so a hung server is found later; the joined request runs
+  before the other readers' batches queued between its parts, so the lane is
+  no longer first in, first out; and the crop budget its crops hold is given
+  back only when the whole request returns. The missed-words witness reads
+  its bands in batches of 48 whatever the setting.
+- **Failure.** One deadline covers both writing a request and getting its
+  reply: the reader timeout plus 5 s a crop (PaddleOCR-VL) or 60 s a page
+  (OvisOCR2) for each item of the request, so it grows with the request and
+  one slow crop does not time out a large one. The request is written without
+  blocking, so a server that stops reading cannot hold the caller. At most
+  one reply frame may be pending, and a frame that nothing asked for is a
+  failure. A failed or hung server (a missed deadline, a crash, a broken
+  protocol, an unsolicited frame) fails that request only, so by default a
+  hung engine costs at most one batch (48 crops or 64 pages) and is found
+  within that request's deadline. Its process group is
+  killed, and the next request starts a new server, at most once per document.
+  An engine that panicked says so in its reply and exits, and that server is
+  never reused. An item the engine cannot read fails alone. The document is
+  still published, with Vision's text where no reader voted.
+- **Stop.** Once the daemon's stop flag is set no request starts, and every
+  wait of a call looks at the flag: the wait for the reader's state or for
+  the GPU lock held by another call (every 5 ms), the server's start and the
+  wait for the reply (every 0.1 s, `engine::STOP_SLICE`), and the write
+  (before every write, an interrupted one included, and every wait for
+  room). The request is given up, its server killed and reaped, and its
+  items fail as stopped. A server killed for a stop has not failed: it does
+  not use the document's restart. A stop therefore waits at most about 0.1 s
+  for the lane, whatever the size of the request (the stopped document is
+  not published, and the next start redoes it).
+- **Timings.** Each server writes, per request, a line of phase timings and
+  the request's own line on its stderr (counts and seconds). `scand` keeps the
+  last 4 KiB of stderr for error details and, of each line, only the numbers
+  of those two formats, matched exactly: the words and punctuation as the
+  servers write them and every field a plain decimal number
+  (`src/reader/engine/timings.rs`); any other line is never forwarded. The
+  run logs one `engine request:` line per request, written from those numbers
+  (items sent; preparation, vision, prefill, decode, steps, tokens, wall; the
+  batches and patches of PaddleOCR-VL or the pages and rows of OvisOCR2; the
+  server's and `scand`'s seconds), or says that the server gave none. With
+  the stage timers (`timings:` lines: Vision pass 1, bleed-through,
+  layout+crop+encode, the lane wait per reader, correction, missed-word
+  planning and finish, PDF write, and for scans the blank check and naming)
+  they go to stderr in `scand process` and `scand scan` and to the daemon's
+  log. A server's line is kept only for a request the reader has sent and
+  not yet logged, and at most 256 requests are kept per reader (older ones
+  are dropped and the log says how many), so a server that writes lines for
+  other ids, or a caller that never takes them, cannot grow the reader's
+  memory. The limit of the guarantee: a logged line holds only numbers in the
+  known format, but they are the server's numbers; a compromised engine
+  process could still encode information in their digits.
 - **Image limits.** The engine reads each item's image header before it decodes
   any pixel, and an image with a side over 40,000 pixels, over 250 megapixels
   or with an aspect ratio over 200:1 fails alone as a bad image.
@@ -2685,8 +2810,8 @@ can be mixed (`src/reader/engine.rs`).
   it is unbroken, and a neighbour's ink in a gap only keeps that gap uncut.
   Each strip is then those rows of the block's crop painted with the block's
   mask, so a strip shows what the whole crop would. The strips of a block are batch items like any crop: they count
-  against the 48-crop limit, the 256 MiB crop budget and the batch deadline,
-  and the run's crop counters (cut, failed, oversize) count the crops cut, the
+  against the 48-crop batch and request limits, the 256 MiB crop
+  budget and the request deadline, and the run's crop counters (cut, failed, oversize) count the crops cut, the
   strips and not the block they came from; the lane (`pipeline/lane.rs`) joins
   the readings of a block's strips with newlines in strip order into the
   block's one reading before the correct, guard and tiebreak stages. If any

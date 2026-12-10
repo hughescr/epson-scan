@@ -14,7 +14,7 @@
 //!            [--vision-timeout SECS]
 //!            [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]
 //!            [--paddle-min-pixels N] [--paddle-strip-lines N]
-//!            [--ovis-glyph-px N] [--ovis-compact]
+//!            [--paddle-request-items N] [--ovis-glyph-px N] [--ovis-compact]
 //!            [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS]
 //! ```
 //!
@@ -79,13 +79,15 @@ use crate::orient;
 use crate::pipeline::DEFAULT_WORKERS;
 use crate::pipeline::cli::{
     Recognize, damaged_vision_summary, next_value, parse_ovis_glyph_px, parse_ovis_max_pixels,
-    parse_paddle_max_dpi, parse_paddle_min_pixels, parse_paddle_strip_lines, parse_tiebreaks,
-    parse_timeout, parse_vision_timeout, parse_workers, vision_recognize, vision_startup,
+    parse_paddle_max_dpi, parse_paddle_min_pixels, parse_paddle_request_items,
+    parse_paddle_strip_lines, parse_tiebreaks, parse_timeout, parse_vision_timeout, parse_workers,
+    vision_recognize, vision_startup,
 };
 use crate::publish::{Staging, create_private_file};
 use crate::reader::engine::{
     DEFAULT_OVIS_GLYPH_PX, DEFAULT_OVIS_MAX_PIXELS, DEFAULT_PADDLE_MAX_DPI,
-    DEFAULT_PADDLE_MIN_PIXELS, DEFAULT_PADDLE_STRIP_LINES, EngineOptions,
+    DEFAULT_PADDLE_MIN_PIXELS, DEFAULT_PADDLE_REQUEST_ITEMS, DEFAULT_PADDLE_STRIP_LINES,
+    EngineOptions,
 };
 use crate::reader::{
     DEFAULT_TIMEOUT, Reader, ReaderSpec, SpecOptions, distinct, parse_spec_with_engines,
@@ -125,7 +127,8 @@ const USAGE: &str = "usage: scand scan <host> [--port 1865] [--dpi 300] [--out-d
 [--tiebreak-omissions] [--orientation auto|off|0|90|180|270] [--allow-damaged-vision]\n  \
 [--recover-missed|--no-recover-missed] [--bleed-through remove|keep] [--vision-timeout SECS]\n  \
 [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]\n  \
-[--paddle-min-pixels N] [--paddle-strip-lines N] [--ovis-glyph-px N] [--ovis-compact]\n  \
+[--paddle-min-pixels N] [--paddle-strip-lines N] [--paddle-request-items N]\n  \
+[--ovis-glyph-px N] [--ovis-compact]\n  \
 [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS]";
 
 /// A parsed command line. One field per option, so the flags are separate
@@ -206,6 +209,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
     let mut paddle_max_dpi = None;
     let mut paddle_min_pixels = None;
     let mut paddle_strip_lines = None;
+    let mut paddle_request_items = None;
     let mut ovis_max_pixels = None;
     let mut ovis_glyph_px = None;
     let mut ovis_compact = false;
@@ -310,6 +314,13 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
                     parse_paddle_strip_lines(&value(text)?)?,
                 )?;
             }
+            "--paddle-request-items" => {
+                once(
+                    &mut paddle_request_items,
+                    text,
+                    parse_paddle_request_items(&value(text)?)?,
+                )?;
+            }
             "--ovis-max-pixels" => {
                 once(
                     &mut ovis_max_pixels,
@@ -355,6 +366,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
         paddle_max_dpi: paddle_max_dpi.unwrap_or(DEFAULT_PADDLE_MAX_DPI),
         paddle_min_pixels: paddle_min_pixels.unwrap_or(DEFAULT_PADDLE_MIN_PIXELS),
         paddle_strip_lines: paddle_strip_lines.unwrap_or(DEFAULT_PADDLE_STRIP_LINES),
+        paddle_request_items: paddle_request_items.unwrap_or(DEFAULT_PADDLE_REQUEST_ITEMS),
         ovis_max_pixels: ovis_max_pixels.unwrap_or(DEFAULT_OVIS_MAX_PIXELS),
         ovis_glyph_px: ovis_glyph_px.unwrap_or(DEFAULT_OVIS_GLYPH_PX),
         ovis_compact,

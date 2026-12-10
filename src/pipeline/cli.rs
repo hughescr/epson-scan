@@ -11,6 +11,7 @@
 //!               [--tiebreak-omissions] [--vision-timeout SECS]
 //!               [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]
 //!               [--paddle-min-pixels N] [--paddle-strip-lines N]
+//!               [--paddle-request-items N]
 //!               [--ovis-glyph-px N] [--ovis-compact]
 //!               PAGE.jpg...
 //! ```
@@ -26,7 +27,12 @@
 //! strips of about that many text lines
 //! ([`crop::strips`](super::crop::strips)). Strips need
 //! `--paddle-min-pixels` of at most 56448, else the command line is a usage
-//! error. Both are off by default.
+//! error. Both are off by default. `--paddle-request-items` (48, the
+//! default, to 256) is the most crops in one `engine:paddle` request: above
+//! 48 the batches of crops that wait together are joined into one request,
+//! which is faster but loses every crop of a request that fails as a whole,
+//! notices a hung server later, and no longer runs the readers' batches
+//! first in, first out (see [`crate::reader::engine`]).
 //! `--ovis-glyph-px` (0, off, the default, or 14 to 32) scales each page
 //! `engine:ovis` reads so that its smallest print is that many pixels tall,
 //! and `--ovis-compact` crops each page to its ink and shrinks its blank
@@ -133,6 +139,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{BufWriter, Write};
 use std::os::unix::fs::MetadataExt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -152,6 +159,7 @@ use crate::reader::engine::{
     MAX_PADDLE_MIN_PIXELS, MAX_PADDLE_STRIP_LINES, MIN_OVIS_GLYPH_PX, MIN_OVIS_MAX_PIXELS,
     MIN_PADDLE_MAX_DPI, MIN_PADDLE_MIN_PIXELS, MIN_PADDLE_STRIP_LINES,
 };
+use crate::reader::engine::{MAX_PADDLE_REQUEST_ITEMS, MIN_PADDLE_REQUEST_ITEMS};
 use crate::reader::{
     DEFAULT_TIMEOUT, MAX_TIMEOUT_SECS, MIN_TIMEOUT_SECS, Reader, ReaderSpec, SpecOptions, distinct,
     parse_spec, parse_spec_with_engines,
@@ -166,7 +174,8 @@ const USAGE: &str = "usage: scand process --out FILE.pdf [--reader SPEC]... [--w
 [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none] [--tiebreak-omissions]\n  \
 [--vision-timeout SECS]\n  \
 [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]\n  \
-[--paddle-min-pixels N] [--paddle-strip-lines N] [--ovis-glyph-px N] [--ovis-compact]\n  \
+[--paddle-min-pixels N] [--paddle-strip-lines N] [--paddle-request-items N]\n  \
+[--ovis-glyph-px N] [--ovis-compact]\n  \
 PAGE.jpg...\n  \
 SPEC is claude:<model>, openai:<base-url>#<model>, lmstudio:<model>, or a local\n  \
 engine engine:paddle[#<model-dir>] or engine:ovis[#<model-dir>] (its server program\n  \
@@ -177,6 +186,8 @@ reads blocks, any other pages.\n  \
 --paddle-min-pixels sets its minimum input size (56448 to 112896, default 112896);\n  \
 --paddle-strip-lines N reads each block as strips of about N lines (0 = off, or 3 to\n  \
 6; needs --paddle-min-pixels 56448; off by default);\n  \
+--paddle-request-items N sends up to N crops (48 to 256, default 48) in one request,\n  \
+joining waiting batches: faster, but a failed request loses all of its crops;\n  \
 --ovis-max-pixels caps engine:ovis's pixels per page (default 4194304);\n  \
 --ovis-glyph-px N scales each page so its smallest print is N px tall (0 = off, or 14\n  \
 to 32; off by default); --ovis-compact crops each page to its ink and shrinks its\n  \
@@ -481,6 +492,19 @@ pub(crate) fn parse_paddle_strip_lines(text: &str) -> Result<u32, String> {
         })
 }
 
+/// The value of `--paddle-request-items`: a whole number from
+/// [`MIN_PADDLE_REQUEST_ITEMS`] to [`MAX_PADDLE_REQUEST_ITEMS`].
+pub(crate) fn parse_paddle_request_items(text: &str) -> Result<u32, String> {
+    text.parse::<u32>()
+        .ok()
+        .filter(|n| (MIN_PADDLE_REQUEST_ITEMS..=MAX_PADDLE_REQUEST_ITEMS).contains(n))
+        .ok_or_else(|| {
+            format!(
+                "--paddle-request-items needs a whole number from {MIN_PADDLE_REQUEST_ITEMS} to {MAX_PADDLE_REQUEST_ITEMS}, got {text:?}"
+            )
+        })
+}
+
 /// The value of `--ovis-max-pixels`: a whole number from
 /// [`MIN_OVIS_MAX_PIXELS`] to [`MAX_OVIS_MAX_PIXELS`].
 pub(crate) fn parse_ovis_max_pixels(text: &str) -> Result<u64, String> {
@@ -509,7 +533,8 @@ pub(crate) fn parse_ovis_glyph_px(text: &str) -> Result<u32, String> {
 
 /// The engine options of a command line: `--engine-dir`,
 /// `--paddle-max-dpi`, `--paddle-min-pixels`, `--paddle-strip-lines`,
-/// `--ovis-max-pixels`, `--ovis-glyph-px`, `--ovis-compact`. `Ok(true)` if
+/// `--paddle-request-items`, `--ovis-max-pixels`, `--ovis-glyph-px`,
+/// `--ovis-compact`. `Ok(true)` if
 /// `option` was one of them (its value taken from `rest`). The options are
 /// not checked against each other here: the caller calls
 /// [`EngineOptions::check`] once every option is in.
@@ -533,6 +558,10 @@ pub(crate) fn engine_option(
         "--paddle-strip-lines" => {
             engines.paddle_strip_lines =
                 parse_paddle_strip_lines(&next_value(rest, option)?.to_string_lossy())?;
+        }
+        "--paddle-request-items" => {
+            engines.paddle_request_items =
+                parse_paddle_request_items(&next_value(rest, option)?.to_string_lossy())?;
         }
         "--ovis-max-pixels" => {
             engines.ovis_max_pixels =
@@ -1108,8 +1137,9 @@ pub(crate) struct PageSettings<'a> {
     /// Hold the readers' raw text (only to write it out).
     pub keep_readings: bool,
     pub show_text: bool,
-    /// The daemon's stop flag: once set, no new engine batch starts
-    /// ([`super::prepare_stoppable`]) and no further tiebreak call is made
+    /// The daemon's stop flag: once set, no new engine batch starts and the
+    /// engine request in flight is given up ([`super::prepare_stoppable`]),
+    /// and no further tiebreak call is made
     /// ([`tiebreak::run_stoppable`]).
     pub stop: Option<&'a std::sync::atomic::AtomicBool>,
     /// What to do about each page's orientation (`--orientation`).
@@ -1172,7 +1202,15 @@ pub(crate) fn prepare_pages(
             *image = Arc::try_unwrap(copy).unwrap_or_else(|shared| (*shared).clone());
         }
     }
-    let (mut pages, painted) = prepared.map_err(|e| RunError {
+    // One line per engine request of the run, whatever became of the run:
+    // the servers' phase timings, numbers only.
+    for reader in settings.readers {
+        let lines = catch_unwind(AssertUnwindSafe(|| reader.take_timings())).unwrap_or_default();
+        for line in lines {
+            let _ = writeln!(err, "{line}");
+        }
+    }
+    let (mut pages, painted, times) = prepared.map_err(|e| RunError {
         message: if settings.show_text {
             e.reveal().to_string()
         } else {
@@ -1182,6 +1220,7 @@ pub(crate) fn prepare_pages(
     })?;
     let counts = orient::Counts::of(pages.iter().filter_map(|p| p.summary.orientation.as_ref()));
     let _ = writeln!(err, "{counts}");
+    let _ = writeln!(err, "{times}");
 
     // The disputes of the whole document go to the tiebreaker tiers, if any
     // were asked for. With none, nothing is sent anywhere.
@@ -1236,7 +1275,13 @@ pub(crate) fn write_document(
     metadata: Metadata,
     err: &mut dyn Write,
 ) -> Result<Vec<crate::pdf::PageReport>, String> {
+    let clock = Instant::now();
     let reports = write_file(staged, images, pages, dpi, metadata)?;
+    let _ = writeln!(
+        err,
+        "timings: PDF write {:.2} s",
+        clock.elapsed().as_secs_f64()
+    );
 
     // Words Vision found that the text layer lacks are said so, never
     // silently dropped. `--strict` makes them an error, before anything is

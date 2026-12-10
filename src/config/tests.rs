@@ -737,6 +737,7 @@ fn the_printed_configuration_is_json_in_the_files_own_format_and_loads_back_the_
         "paddle_max_dpi",
         "paddle_min_pixels",
         "paddle_strip_lines",
+        "paddle_request_items",
         "ovis_max_pixels",
         "ovis_glyph_px",
         "ovis_compact",
@@ -746,7 +747,8 @@ fn the_printed_configuration_is_json_in_the_files_own_format_and_loads_back_the_
     ] {
         assert!(object.contains_key(key), "{key} missing from {text}");
     }
-    assert_eq!(object.len(), 44, "{text}");
+    assert_eq!(object.len(), 45, "{text}");
+    assert_eq!(object["paddle_request_items"], serde_json::json!(48));
     assert_eq!(object["vision_timeout_seconds"], serde_json::json!(120));
     assert_eq!(object["bleed_through"], serde_json::json!("remove"));
     assert_eq!(object["tiebreak_omissions"], serde_json::json!(false));

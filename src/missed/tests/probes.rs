@@ -68,7 +68,10 @@ fn line(s: &Spec) -> vision::Line {
     }
 }
 
-fn reread(images: &[Vec<u8>]) -> Vec<Result<vision::Page, VisionError>> {
+fn reread(
+    images: &[Vec<u8>],
+    _stop: Option<&AtomicBool>,
+) -> Vec<Result<vision::Page, VisionError>> {
     READS.with_borrow(|all| {
         assert_eq!(all.len(), images.len(), "one script per image");
         all.iter()

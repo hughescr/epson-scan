@@ -64,14 +64,16 @@
 //! # Blank sides
 //!
 //! Every completed side is first judged by the pixel rule of [`crate::blank`]
-//! on a downscaled gray copy. A side flagged blank is dropped only if it is
+//! on a downscaled gray copy, on up to [`Settings::workers`] threads within a
+//! decode-memory admission limit (`judging`; the verdicts are used in side
+//! order). A side flagged blank is dropped only if it is
 //! also confirmed: with `--blank-check ocr` (the default) Vision must find no
 //! text on it at all, and a Vision failure keeps the side; with
 //! `--blank-check pixels` the pixel rule alone decides. Any word Vision finds
 //! keeps the side, whatever the bleed-through setting. A side that cannot be
 //! decoded is kept. Only side indices are reported, never anything read from
-//! a page. A stop asked for between the confirmation batches ends the check
-//! (the job is then deferred).
+//! a page. A stop asked for during the pixel rule or between the
+//! confirmation batches ends the check (the job is then deferred).
 //!
 //! With `--bleed-through remove`, the kept sides go to the page pipeline
 //! with the two faces of each sheet paired for the bleed-through step
@@ -111,7 +113,8 @@
 //! With [`Settings::stop`] set, the flag is checked at each phase boundary
 //! (before the blank check, before the pipeline, after the pipeline, and
 //! after naming, before anything is staged), and the pipeline's batch lane
-//! starts no new engine batch once it is set. A stop
+//! starts no new engine batch once it is set and gives up the engine
+//! request in flight within 0.1 s. A stop
 //! there ends processing cleanly: nothing is published, the spool is kept
 //! and the job stays open for the next start ([`NoDocument::Deferred`]).
 
@@ -394,7 +397,13 @@ impl Job<'_, '_> {
             return (NoDocument::Failed(why).into(), Vec::new());
         }
         self.attempt_open = true;
-        let blank = match self.drop_blank_sides(recognize) {
+        let checking = Instant::now();
+        let checked = self.drop_blank_sides(recognize);
+        self.say(&format!(
+            "timings: blank check {:.2} s",
+            checking.elapsed().as_secs_f64()
+        ));
+        let blank = match checked {
             Ok(blank) => blank,
             Err(why) => {
                 self.say(&format!("could not publish: {why}"));
@@ -460,13 +469,20 @@ impl Job<'_, '_> {
             ..blank::Params::default()
         };
         let sides: Vec<SideRecord> = self.spool.completed().cloned().collect();
+        let verdicts = judge_sides(
+            &self.spool,
+            &sides,
+            &params,
+            self.settings.workers,
+            self.settings.stop,
+        );
+        // A stop asked for during the check: the job is deferred (the
+        // caller sees the flag), nothing is dropped and nothing is warned.
+        if self.stopping() {
+            return Ok(Vec::new());
+        }
         let mut candidates = Vec::new();
-        for side in sides {
-            let judged = self
-                .spool
-                .read_side(&side)
-                .map_err(|e| e.to_string())
-                .and_then(|bytes| judge(&bytes, &params));
+        for (side, judged) in sides.into_iter().zip(verdicts) {
             match judged {
                 Ok(true) => candidates.push(side),
                 Ok(false) => {}
@@ -600,7 +616,13 @@ impl Job<'_, '_> {
         suggester: &dyn NameSuggester,
         started: DateTime<FixedOffset>,
     ) -> Result<Option<(String, String)>, String> {
-        let Some(recorded) = self.document_name(pages, suggester) else {
+        let naming = Instant::now();
+        let recorded = self.document_name(pages, suggester);
+        self.say(&format!(
+            "timings: naming {:.2} s",
+            naming.elapsed().as_secs_f64()
+        ));
+        let Some(recorded) = recorded else {
             return Ok(None);
         };
         let name = base_name(recorded.source, &recorded.base, started);
@@ -886,6 +908,31 @@ impl Job<'_, '_> {
     }
 }
 
+/// The pixel rule ([`judge`]) on every side of `sides`, one verdict per side
+/// in their order, or why a side could not be judged. The sides are read
+/// from `spool` here, one after another, and judged (a decode and a
+/// thumbnail each) on up to `workers` threads, each once its decode memory
+/// fits the admission limit ([`judging`]). Once `stop` is set no more side
+/// is read, and the sides not judged say so.
+fn judge_sides(
+    spool: &Spool,
+    sides: &[SideRecord],
+    params: &blank::Params,
+    workers: usize,
+    stop: Option<&AtomicBool>,
+) -> Vec<Result<bool, String>> {
+    judging::judge_sides_with(
+        sides,
+        &mut |side| spool.read_side(side).map_err(|e| e.to_string()),
+        &|bytes| judge(bytes, params),
+        &judging::decode_weight,
+        judging::Budgets::DEFAULT,
+        workers,
+        stop,
+    )
+    .verdicts
+}
+
 /// Whether the pixel rule calls the side (its JPEG bytes) a blank candidate.
 fn judge(bytes: &[u8], params: &blank::Params) -> Result<bool, String> {
     let image = DecodedImage::decode(bytes).map_err(|e| e.to_string())?;
@@ -914,5 +961,6 @@ fn first_page_text(pages: &[PreparedPage]) -> String {
     })
 }
 
+mod judging;
 #[cfg(test)]
 mod tests;

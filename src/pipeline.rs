@@ -142,7 +142,9 @@ use crate::reader::{PADDLEOCR_MAX_PIXELS, PagePolicy, ReadError, Reader, Scope, 
 use crate::tiebreak::{self, TierStats};
 use crate::vision::{self, Point, VisionError};
 use crop::{Cutter, ImageIoCutter, MaskedRect, strips};
-use pool::{CloseOnDrop, Crop, CropBudget, Done, Job, Payload, Queue};
+use pool::{
+    CancelOnDrop, CloseOnDrop, Crop, CropBudget, Done, Job, LaneEnd, Latch, Payload, Queue,
+};
 pub use textlayer::{TextLayer, WordEdit};
 
 /// Default number of reader calls in flight at once.
@@ -391,6 +393,110 @@ pub struct PageInput {
     /// What was done, or why the page was sent as scanned
     /// ([`compact::Outcome`]); counts only.
     pub detail: String,
+}
+
+/// Wall-clock times of a run's stages: its `timings:` lines
+/// ([`Display`](fmt::Display), counts, labels and seconds only).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StageTimes {
+    /// Vision's first pass, orientation included.
+    pub vision: Duration,
+    /// The bleed-through step (`None`: off, and not in the line).
+    pub bleed: Option<Duration>,
+    /// Layout, cutting and encoding the block crops and making the pages
+    /// as shown: the run's own work from the bleed-through step until every
+    /// item was handed to the readers (waits for crop-budget room included).
+    pub cutting: Duration,
+    /// Per reader, in reader order: how long the run waited for it after
+    /// the cutting was done.
+    pub readers: Vec<ReaderTime>,
+    /// The correction of every page.
+    pub correction: Duration,
+    /// The missed-words stage (`None`: off, or not run).
+    pub missed: Option<MissedTimes>,
+}
+
+/// How long a run waited for one reader.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReaderTime {
+    /// The reader's label.
+    pub reader: String,
+    /// For a reader served by the batch lane, the lane's calls of it and
+    /// their summed time; `None` for a reader of the worker pool. A call is
+    /// one `read_batch`, which an engine may send as several requests (its
+    /// own `engine request:` lines count those).
+    pub lane: Option<(usize, Duration)>,
+    /// Its calls (a lane reader's items).
+    pub calls: usize,
+    /// From the end of the cutting to the end of its last call (zero if it
+    /// was done before).
+    pub wait: Duration,
+}
+
+/// The times of the missed-words stage.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MissedTimes {
+    /// Planning (regions, the second Vision pass, the gates before the
+    /// witness, the bands) in all, on its own thread.
+    pub planning: Duration,
+    /// The part of `planning` done while the readers were still at work.
+    pub beside: Duration,
+    /// The pages planned while the readers were still at work.
+    pub pages_beside: usize,
+    /// How long the run waited for the stage's planning after every reader
+    /// call had returned (the witness's time not counted).
+    pub after_readers: Duration,
+    /// The witness reading its bands, after the readers.
+    pub witness: Duration,
+    /// The last gates and the composing of every page.
+    pub finish: Duration,
+}
+
+impl fmt::Display for StageTimes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = |d: Duration| d.as_secs_f64();
+        write!(f, "timings: vision pass 1 {:.2} s", s(self.vision))?;
+        if let Some(bleed) = self.bleed {
+            write!(f, "; bleed-through {:.2} s", s(bleed))?;
+        }
+        write!(
+            f,
+            "; layout+crop+encode {:.2} s; correction {:.2} s",
+            s(self.cutting),
+            s(self.correction)
+        )?;
+        if !self.readers.is_empty() {
+            f.write_str("\ntimings: lane wait after the cutting:")?;
+            for (n, r) in self.readers.iter().enumerate() {
+                let sep = if n == 0 { " " } else { "; " };
+                write!(f, "{sep}{} {:.2} s", r.reader, s(r.wait))?;
+                match r.lane {
+                    Some((lane_calls, busy)) => write!(
+                        f,
+                        " ({} items in {lane_calls} lane calls, busy {:.2} s)",
+                        r.calls,
+                        s(busy)
+                    )?,
+                    None => write!(f, " ({} calls)", r.calls)?,
+                }
+            }
+        }
+        if let Some(m) = &self.missed {
+            write!(
+                f,
+                "\ntimings: missed words: planning {:.2} s ({:.2} s of it on {} pages beside \
+                 the readers); waited {:.2} s for it after the readers; witness {:.2} s; \
+                 finish {:.2} s",
+                s(m.planning),
+                s(m.beside),
+                m.pages_beside,
+                s(m.after_readers),
+                s(m.witness),
+                s(m.finish)
+            )?;
+        }
+        Ok(())
+    }
 }
 
 /// What happened to one page.
@@ -2042,8 +2148,9 @@ struct Upright<'r> {
     files: Vec<&'r [u8]>,
     /// The page as shown with its bleed-through painted out ([`sheets`]),
     /// for each page that was painted, until the steps that read it are done
-    /// ([`Upright::take_painted`]).
-    painted: Vec<Option<Vec<u8>>>,
+    /// ([`Upright::take_painted`]); shared with the missed-words stage's
+    /// planning, which may read it longer.
+    painted: Vec<Option<Arc<Vec<u8>>>>,
     /// Whether a page reader is sent the page as shown
     /// ([`Cutter::shown_page`]) rather than its file: the file is not shown
     /// as stored (a reader might not apply its tag), the page was turned, or
@@ -2063,8 +2170,10 @@ impl<'r> Upright<'r> {
         images: &'r [B],
         recognition: &'r Recognition,
         (stored_up, early): (&[bool], &[bool]),
-        mut painted: Vec<Option<Vec<u8>>>,
+        painted: Vec<Option<Vec<u8>>>,
     ) -> Self {
+        let mut painted: Vec<Option<Arc<Vec<u8>>>> =
+            painted.into_iter().map(|p| p.map(Arc::new)).collect();
         painted.resize_with(images.len(), || None);
         Self {
             files: images
@@ -2091,7 +2200,7 @@ impl<'r> Upright<'r> {
         self.painted
             .get(page)
             .and_then(Option::as_deref)
-            .unwrap_or(self.files[page])
+            .map_or(self.files[page], Vec::as_slice)
     }
 
     /// [`Upright::bytes`] of every page.
@@ -2106,10 +2215,61 @@ impl<'r> Upright<'r> {
     }
 
     /// The painted copies, taken out (the pages' bytes are their files or
-    /// turned copies after this).
+    /// turned copies after this). Called once nothing else shares them, so
+    /// nothing is copied.
     fn take_painted(&mut self) -> Vec<Option<Vec<u8>>> {
         let n = self.painted.len();
         std::mem::replace(&mut self.painted, vec![None; n])
+            .into_iter()
+            .map(|p| p.map(|p| Arc::try_unwrap(p).unwrap_or_else(|shared| (*shared).clone())))
+            .collect()
+    }
+
+    /// Drop this run's share of the painted copies: a page's copy is freed
+    /// unless the missed-words stage's planning still reads it.
+    fn drop_painted(&mut self) {
+        let n = self.painted.len();
+        self.painted = vec![None; n];
+    }
+
+    /// Each page as the missed-words stage reads it ([`Upright::bytes`]),
+    /// owned or shared so that the stage can read it beside the rest of the
+    /// run: its painted copy, its turned copy (`turned`, from the
+    /// [`Recognition`]), or its file.
+    fn planned<'i, B: AsRef<[u8]>>(
+        &self,
+        images: &'i [B],
+        turned: &[Option<Arc<Vec<u8>>>],
+    ) -> Vec<PageBytes<'i>> {
+        images
+            .iter()
+            .enumerate()
+            .map(|(page, image)| {
+                match (
+                    self.painted.get(page).and_then(Option::as_ref),
+                    turned.get(page).and_then(Option::as_ref),
+                ) {
+                    (Some(copy), _) | (None, Some(copy)) => PageBytes::Copy(Arc::clone(copy)),
+                    (None, None) => PageBytes::File(image.as_ref()),
+                }
+            })
+            .collect()
+    }
+}
+
+/// A page's bytes as the missed-words stage's planning holds them: borrowed
+/// from the run's input, or a shared copy (turned, or painted).
+enum PageBytes<'a> {
+    File(&'a [u8]),
+    Copy(Arc<Vec<u8>>),
+}
+
+impl PageBytes<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::File(bytes) => bytes,
+            Self::Copy(copy) => copy,
+        }
     }
 }
 
@@ -2343,6 +2503,45 @@ fn lane_failed(
         .collect()
 }
 
+/// Per reader, how long the run waited for it after the cutting was done
+/// (`cut_done`, from the start of the run): the end of its last call, from
+/// `done`, and for a reader of the batch lane its calls (`lane`).
+fn reader_times(
+    infos: &[ReaderInfo],
+    limits: &[Option<usize>],
+    done: &[Done],
+    lane: &[lane::Call],
+    cut_done: Duration,
+) -> Vec<ReaderTime> {
+    infos
+        .iter()
+        .enumerate()
+        .map(|(reader, info)| {
+            let mine = || done.iter().filter(move |d| d.reader == reader);
+            let last = mine()
+                .map(|d| d.outcome.started.saturating_add(d.outcome.elapsed))
+                .max()
+                .unwrap_or_default();
+            let calls = lane.iter().filter(|c| c.reader == reader);
+            ReaderTime {
+                reader: info.name.clone(),
+                lane: limits.get(reader).copied().flatten().map(|_| {
+                    (
+                        calls.clone().count(),
+                        calls.clone().map(|c| c.elapsed).sum(),
+                    )
+                }),
+                calls: if limits.get(reader).copied().flatten().is_some() {
+                    calls.map(|c| c.items).sum()
+                } else {
+                    mine().count()
+                },
+                wait: last.saturating_sub(cut_done),
+            }
+        })
+        .collect()
+}
+
 /// [`prepare`] with another [`Cutter`] (tests pass a fake one).
 ///
 /// # Errors
@@ -2365,9 +2564,10 @@ where
 }
 
 /// [`prepare_with`] under a stop flag: once `stop` is set, the batch lane
-/// starts no new engine batch, and every batch item not yet read fails with
-/// [`ReadError::Stopped`] (the caller, which set the flag, does not publish
-/// the result).
+/// starts no new engine batch, the call in flight is given the flag
+/// ([`Reader::read_batch_until`]: an engine gives up its request), and every
+/// batch item not yet read fails with [`ReadError::Stopped`] (the caller,
+/// which set the flag, does not publish the result).
 ///
 /// # Errors
 /// As [`prepare`].
@@ -2421,7 +2621,7 @@ where
     F: FnOnce() -> Recognition,
 {
     prepare_painted(images, recognize, readers, options, cutter, stop, false)
-        .map(|(pages, _)| pages)
+        .map(|(pages, _, _)| pages)
 }
 
 /// Per page of a run, the page as shown with its bleed-through painted out,
@@ -2432,7 +2632,7 @@ pub(crate) type PaintedPages = Vec<Option<Vec<u8>>>;
 /// its bleed-through painted out (`None` for a page that was not painted),
 /// for the dispute tiebreaker, which cuts its word pictures after the run.
 /// Without it the painted pages are dropped as soon as the run's last step
-/// that reads them is done.
+/// that reads them is done. Also returns the run's [`StageTimes`].
 ///
 /// # Errors
 /// As [`prepare`].
@@ -2448,7 +2648,7 @@ pub(crate) fn prepare_painted<B, F>(
     cutter: &dyn Cutter,
     stop: Option<&AtomicBool>,
     keep_painted: bool,
-) -> Result<(Vec<PreparedPage>, PaintedPages), PipelineError>
+) -> Result<(Vec<PreparedPage>, PaintedPages, StageTimes), PipelineError>
 where
     B: AsRef<[u8]> + Sync,
     F: FnOnce() -> Recognition,
@@ -2486,6 +2686,21 @@ where
     };
     let batching =
         !(page_batchers.is_empty() && block_batchers.is_empty() && reshaped_pages.is_empty());
+    // The missed-words stage plans on its own thread beside the readers
+    // ([`recover_missed`]): it is handed its pages once Vision and the
+    // bleed-through step are done, and reads no witness band before
+    // `lane_done` opens.
+    let lane_done = Latch::default();
+    let recovery = options.recover_missed.map(|reread| Recovery {
+        cutter,
+        reread,
+        readers,
+        crop_bytes: options.crop_budget,
+        dpi: options.dpi,
+        stop,
+        lane_done: &lane_done,
+    });
+    let (to_planner, planner_input) = std::sync::mpsc::channel::<Planning<'_>>();
 
     let scoped = thread::scope(|scope| {
         // However the producer ends (a worker that cannot start included),
@@ -2529,6 +2744,21 @@ where
         } else {
             None
         };
+        // Opened as drained once every reader call of the run has returned
+        // (below), or as cancelled when the run unwinds before that: the
+        // planning never waits on it forever, and reads no band for a run
+        // that is unwinding.
+        let lane_closed = CancelOnDrop(&lane_done);
+        // A planning thread that cannot start: the stage plans after the
+        // lane instead (below).
+        let planner = recovery.as_ref().map(|recovery| {
+            pool::spawn_worker(scope, workers + 2, move || {
+                planner_input
+                    .recv()
+                    .ok()
+                    .map(|input| recover_missed(&input, recovery))
+            })
+        });
 
         let mut feed = LaneFeed::new(&to_lane, &limits);
         // The pages' calls do not wait for Vision when the file is shown as
@@ -2557,7 +2787,11 @@ where
             &page_batchers,
             &mut feed,
         );
+        let mut times = StageTimes::default();
+        let clock = Instant::now();
         let mut recognition = recognize();
+        times.vision = clock.elapsed();
+        let clock = Instant::now();
         let sheets::Cleared {
             reports: bleed_reports,
             painted,
@@ -2585,8 +2819,37 @@ where
             ),
             None => sheets::Cleared::default(),
         };
+        times.bleed = options.bleed_through.as_ref().map(|_| clock.elapsed());
+        let clock = Instant::now();
+        // The missed-words stage does not run when a read of Vision's first
+        // pass did not answer in time: the run fails on it (`assemble`), and
+        // a stuck reader may still hold Vision.
+        let pass1_timed_out = recognition
+            .pages
+            .iter()
+            .any(|r| r.as_ref().err().is_some_and(VisionError::is_timeout));
+        let recovering = options.recover_missed.is_some()
+            && recognition.pages.len() == images.len()
+            && !pass1_timed_out;
+        // Vision's pages are shared with the planning until it is done, and
+        // given back to the run's result after it.
+        let shared_pages = Arc::new(std::mem::take(&mut recognition.pages));
         let mut upright = Upright::of(images, &recognition, (&stored_up, &early), painted);
-        let recognized = &recognition.pages;
+        let recognized: &Vec<Result<vision::Page, VisionError>> = &shared_pages;
+        let mut plan_here = None;
+        if recovering {
+            let input = Planning {
+                pages: Arc::clone(&shared_pages),
+                actions: (0..images.len())
+                    .map(|page| recognition.orientations.get(page).map(|o| o.action))
+                    .collect(),
+                images: upright.planned(images, &recognition.turned),
+            };
+            if let Err(std::sync::mpsc::SendError(input)) = to_planner.send(input) {
+                plan_here = Some(input);
+            }
+        }
+        drop(to_planner);
         let bytes = upright.all();
 
         let run = Run {
@@ -2657,19 +2920,14 @@ where
         for (note, reshaped) in notes.iter_mut().zip(reshape_notes) {
             note.inputs = reshaped.inputs;
         }
-        // Every block is cut and every page payload made: the painted pages
-        // go now, while the readers work, unless the missed-words stage or
-        // the caller still reads them. The stage does not run when a read of
-        // Vision's first pass did not answer in time: the run fails on it
-        // (`assemble`), and a stuck reader may still hold Vision.
-        let pass1_timed_out = recognized
-            .iter()
-            .any(|r| r.as_ref().err().is_some_and(VisionError::is_timeout));
-        let recovering = options.recover_missed.is_some()
-            && recognized.len() == images.len()
-            && !pass1_timed_out;
-        if !(recovering || keep_painted) {
-            drop(upright.take_painted());
+        times.cutting = clock.elapsed();
+        let cut_done = t0.elapsed();
+        // Every block is cut and every page payload made: the run's share of
+        // the painted pages goes now, while the readers work, unless the
+        // caller still reads them. A page the missed-words stage's planning
+        // still reads is freed when the planning is done with it.
+        if !keep_painted {
+            upright.drop_painted();
         }
         let mut given = std::mem::take(&mut feed.given);
         given.extend(reshape_given);
@@ -2688,30 +2946,49 @@ where
             (None, Some(e)) => Err(ReadError::Spawn(format!(
                 "the batch lane could not start: {e}"
             ))),
-            (None, None) => Ok(Vec::new()),
+            (None, None) => Ok((Vec::new(), Vec::new())),
         };
-        match lane_result {
-            Ok(finished) => done.extend(finished),
-            Err(error) => done.extend(lane_failed(&given, readers, t0, &error)),
-        }
-        // The missed-words stage runs only now, once every reader call of
-        // the run has returned: its Vision and witness calls cannot delay
-        // or time out a correction's, and the readers' batches are the same
-        // as in a run without it.
-        let plans = match options.recover_missed {
-            Some(reread) if recovering => recover_missed(
-                &upright.all(),
-                &recognition,
-                &Recovery {
-                    cutter,
-                    reread,
-                    readers,
-                    budget: &budget,
-                    dpi: options.dpi,
-                    stop,
-                },
-            ),
-            _ => Vec::new(),
+        let lane_calls = match lane_result {
+            Ok((finished, calls)) => {
+                done.extend(finished);
+                calls
+            }
+            Err(error) => {
+                done.extend(lane_failed(&given, readers, t0, &error));
+                Vec::new()
+            }
+        };
+        times.readers = reader_times(&infos, &limits, &done, &lane_calls, cut_done);
+        // Every reader call of the run has returned: the missed-words
+        // stage's witness may read its bands now (never before, so its calls
+        // cannot delay or time out a correction's, and the readers' batches
+        // are the same as in a run without it). Then the stage's plans.
+        let readers_done = Instant::now();
+        // A stop set by now came while the readers worked: the serial stage,
+        // which started here, would have planned no page.
+        lane_done.open(LaneEnd::Drained {
+            stopped: stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::SeqCst)),
+        });
+        drop(lane_closed);
+        let recovered = match planner {
+            Some(Ok(handle)) => match handle.join() {
+                Ok(recovered) => recovered,
+                Err(panic) => std::panic::resume_unwind(panic),
+            },
+            _ => match (plan_here, &recovery) {
+                (Some(input), Some(recovery)) => Some(recover_missed(&input, recovery)),
+                _ => None,
+            },
+        };
+        let plans = match recovered {
+            Some((plans, mut missed)) => {
+                // What the run waited for after the readers, less the
+                // witness: the planning that was not done beside them.
+                missed.after_readers = readers_done.elapsed().saturating_sub(missed.witness);
+                times.missed = Some(missed);
+                plans
+            }
+            None => Vec::new(),
         };
         // The readings of a page that was queued before Vision answered and
         // was turned since are of the page as scanned: the page's readings
@@ -2731,12 +3008,22 @@ where
             Vec::new()
         };
         drop(upright);
+        // The planning is done: Vision's pages are the run's alone again.
+        recognition.pages =
+            Arc::try_unwrap(shared_pages).unwrap_or_else(|shared| (*shared).clone());
         let extras = (crops, notes, plans, bleed_reports, removed);
-        Ok((recognition, done, extras, painted))
+        Ok((recognition, done, extras, painted, times))
     });
-    let (recognition, done, extras, painted) = scoped?;
-    let pages = assemble(images.len(), recognition, done, extras, &infos, options)?;
-    Ok((pages, painted))
+    let (recognition, done, extras, painted, mut times) = scoped?;
+    let pages = assemble(
+        images.len(),
+        recognition,
+        done,
+        extras,
+        (&infos, options),
+        &mut times,
+    )?;
+    Ok((pages, painted, times))
 }
 
 /// What the missed-words stage of a run works with.
@@ -2744,69 +3031,42 @@ struct Recovery<'a> {
     cutter: &'a dyn Cutter,
     reread: missed::Reread,
     readers: &'a [Box<dyn Reader>],
-    /// The run's crop budget, free by the time the stage runs.
-    budget: &'a Arc<CropBudget>,
+    /// The size of the run's crop budget. The stage keeps its own soft
+    /// account of that size beside the run's (it plans while the readers'
+    /// crops are held): half for the images of one Vision call, half for
+    /// the witness bands not yet read.
+    crop_bytes: usize,
     dpi: f64,
     stop: Option<&'a AtomicBool>,
+    /// Open once every reader call of the run has returned; no witness band
+    /// is read before.
+    lane_done: &'a Latch,
+}
+
+/// The pages the missed-words stage plans, handed over once Vision and the
+/// bleed-through step are done.
+struct Planning<'a> {
+    /// Vision's first pass, one result per page.
+    pages: Arc<Vec<Result<vision::Page, VisionError>>>,
+    /// What orientation did on each page (`None`: the run did not orient).
+    actions: Vec<Option<orient::Action>>,
+    /// Each page as the steps after Vision read it.
+    images: Vec<PageBytes<'a>>,
 }
 
 /// The missed-words stage on every page Vision read, up to
-/// [`missed::finish`]; `None` for a page Vision failed on. It holds the whole
-/// crop budget while it runs (every page is skipped as over budget if the
-/// budget is not free). Page by page, the stop signal is checked, the page's
-/// grey pixels come from the cutter, and [`missed::plan_page`] reads its
-/// regions again and makes the witness bands of its risky words (only when
-/// the run has an `engine:paddle` reader). The bands wait for the witness
-/// across pages, at most half the budget: they are read whenever they fill
-/// a whole batch, before a page could find too little room, and at the end.
+/// [`missed::finish`]; `None` for a page Vision failed on. It runs on its own
+/// thread beside the readers, on the schedule of [`schedule_missed`]: each
+/// page's grey pixels come from the cutter and [`missed::plan_page`] reads
+/// its regions again and makes the witness bands of its risky words (only
+/// when the run has an `engine:paddle` reader). Returns the plans and the
+/// times of the planning and of the witness.
 fn recover_missed(
-    images: &[&[u8]],
-    recognition: &Recognition,
+    input: &Planning<'_>,
     run: &Recovery<'_>,
-) -> Vec<Option<missed::Plan>> {
-    let pages = &recognition.pages;
-    let Some(_held) = run.budget.try_reserve(run.budget.limit()) else {
-        return pages
-            .iter()
-            .map(|p| {
-                p.as_ref()
-                    .ok()
-                    .map(|_| missed::Plan::skipped(missed::Skip::Budget))
-            })
-            .collect();
-    };
-    let crop_bytes = run.budget.limit();
-    let half = crop_bytes / 2;
-    let witness = missed::witness_reader(run.readers)
-        .map(|(reader, limit)| (run.readers[reader].as_ref(), limit));
-    let waiting = |plans: &[Option<missed::Plan>]| {
-        plans
-            .iter()
-            .flatten()
-            .map(missed::Plan::waiting)
-            .fold((0, 0), |(n, b), (m, c)| (n + m, b + c))
-    };
-    let mut plans: Vec<Option<missed::Plan>> = Vec::with_capacity(pages.len());
-    for (page, (&image, vision)) in images.iter().zip(pages).enumerate() {
-        let Ok(vision) = vision else {
-            plans.push(None);
-            continue;
-        };
-        if let Some((reader, limit)) = witness {
-            // Room for this page's bands: the waiting ones are read first
-            // when they hold more than half of theirs.
-            if waiting(&plans).1 > half / 2 {
-                missed::witness(&mut plans, Some((reader, limit)), run.dpi, run.stop, false);
-            }
-        }
-        if run
-            .stop
-            .is_some_and(|s| s.load(std::sync::atomic::Ordering::SeqCst))
-        {
-            plans.push(Some(missed::Plan::skipped(missed::Skip::Stopped)));
-            continue;
-        }
-        let action = recognition.orientations.get(page).map(|o| o.action);
+) -> (Vec<Option<missed::Plan>>, MissedTimes) {
+    let mut plan_one = |page: usize, vision: &vision::Page, limits: &missed::Limits<'_>| {
+        let action = input.actions.get(page).copied().flatten();
         let gray = (missed::may_try(action) && vision.width > 0 && vision.height > 0)
             .then(|| {
                 let whole = PixelRect {
@@ -2815,33 +3075,189 @@ fn recover_missed(
                     width: vision.width,
                     height: vision.height,
                 };
-                catch_unwind(AssertUnwindSafe(|| run.cutter.cut_gray(image, &[whole])))
-                    .ok()
-                    .and_then(|mut cut| cut.pop())
-                    .and_then(Result::ok)
+                let image = input.images.get(page)?;
+                catch_unwind(AssertUnwindSafe(|| {
+                    run.cutter.cut_gray(image.bytes(), &[whole])
+                }))
+                .ok()
+                .and_then(|mut cut| cut.pop())
+                .and_then(Result::ok)
             })
             .flatten();
-        let limits = missed::Limits {
-            crop_bytes,
-            band_bytes: half.saturating_sub(waiting(&plans).1),
+        missed::plan_page(vision, gray.as_ref(), action, run.reread, limits)
+    };
+    let witness = missed::witness_reader(run.readers)
+        .map(|(reader, limit)| (run.readers[reader].as_ref(), limit));
+    schedule_missed(
+        &input.pages,
+        &mut plan_one,
+        &MissedSchedule {
+            crop_bytes: run.crop_bytes,
+            witness,
+            dpi: run.dpi,
             stop: run.stop,
-            witness: witness.is_some(),
+            lane_done: run.lane_done,
+        },
+    )
+}
+
+/// One page's planning as [`schedule_missed`] calls it: the page's index,
+/// Vision's page and the page's limits in, its plan out.
+type PlanPage<'p> = dyn FnMut(usize, &vision::Page, &missed::Limits<'_>) -> missed::Plan + 'p;
+
+/// What [`schedule_missed`] works with.
+struct MissedSchedule<'a> {
+    /// The size of the crop budget ([`Recovery::crop_bytes`]).
+    crop_bytes: usize,
+    /// The witness reader and its batch size.
+    witness: Option<(&'a dyn Reader, usize)>,
+    dpi: f64,
+    stop: Option<&'a AtomicBool>,
+    /// Open once every reader call of the run has returned; no witness band
+    /// is read before.
+    lane_done: &'a Latch,
+}
+
+/// The missed-words stage's schedule: the serial stage's, call for call.
+///
+/// Page by page, in page order: a page Vision failed on gets `None`; before
+/// a page Vision read, the bands waiting for the witness are all read
+/// (partial batch included) if they hold more than a quarter of the crop
+/// budget; the stop flag is checked (a stopped page is skipped); the page is
+/// planned (`plan_one`) with room for half the budget less the waiting
+/// bands; the first page whose crop read did not answer in time ends the
+/// stage for the document ([`abandon`]); and after the page, the waiting
+/// bands are read in whole witness batches once there are a batch of them.
+/// At the end every band still waiting is read. So the witness requests are
+/// exactly the serial stage's: the same bands, in the same order, cut at the
+/// same batch boundaries, and every page plans with the same room.
+///
+/// The planning runs beside the readers until the first witness request:
+/// there it waits until every reader call of the run has returned
+/// (`lane_done`), so a witness call never runs beside a reader's, and the
+/// rest of the stage runs after the readers, as the serial stage did. It
+/// also waits there before it ends (or abandons), and what it learns of the
+/// readers' end decides the result as it would have the serial stage's,
+/// which started only then: if the run unwinds, nothing is read and the
+/// plans are given up (empty); if the stop flag was set while the readers
+/// worked, every page Vision read is skipped as stopped and nothing is read,
+/// whatever the planning did beside the readers.
+fn schedule_missed(
+    pages: &[Result<vision::Page, VisionError>],
+    plan_one: &mut PlanPage<'_>,
+    s: &MissedSchedule<'_>,
+) -> (Vec<Option<missed::Plan>>, MissedTimes) {
+    let started = Instant::now();
+    let mut times = MissedTimes::default();
+    // Time waiting for the lane (the readers' time, not the stage's).
+    let lane_wait = std::cell::Cell::new(Duration::ZERO);
+    let half = s.crop_bytes / 2;
+    let waiting = |plans: &[Option<missed::Plan>]| {
+        plans
+            .iter()
+            .flatten()
+            .map(missed::Plan::waiting)
+            .fold((0, 0), |(n, b), (m, c)| (n + m, b + c))
+    };
+    // Wait for the lane; `Err` with the stage's result if the readers'
+    // end decides it.
+    let lane = || {
+        let waited = Instant::now();
+        let end = s.lane_done.wait();
+        lane_wait.set(lane_wait.get() + waited.elapsed());
+        match end {
+            LaneEnd::Drained { stopped: false } => Ok(()),
+            LaneEnd::Drained { stopped: true } => Err(stopped_stage(pages)),
+            LaneEnd::Cancelled => Err(Vec::new()),
+        }
+    };
+    // A witness call as the serial stage made it, once the lane is done.
+    let read = |plans: &mut Vec<Option<missed::Plan>>,
+                times: &mut MissedTimes,
+                witness: Option<(&dyn Reader, usize)>,
+                whole: bool| {
+        lane()?;
+        let reading = Instant::now();
+        missed::witness(plans, witness, s.dpi, s.stop, whole);
+        times.witness += reading.elapsed();
+        Ok(())
+    };
+    let finished = |times: &mut MissedTimes| {
+        times.planning = started
+            .elapsed()
+            .saturating_sub(lane_wait.get() + times.witness);
+    };
+    let mut plans: Vec<Option<missed::Plan>> = Vec::with_capacity(pages.len());
+    for (page, vision) in pages.iter().enumerate() {
+        let Ok(vision) = vision else {
+            plans.push(None);
+            continue;
         };
-        let plan = missed::plan_page(vision, gray.as_ref(), action, run.reread, &limits);
-        drop(gray);
+        if let Some((reader, limit)) = s.witness {
+            // Room for this page's bands: the waiting ones are read first
+            // when they hold more than half of theirs.
+            if waiting(&plans).1 > half / 2
+                && let Err(ended) = read(&mut plans, &mut times, Some((reader, limit)), false)
+            {
+                finished(&mut times);
+                return (ended, times);
+            }
+        }
+        if s.stop
+            .is_some_and(|s| s.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            plans.push(Some(missed::Plan::skipped(missed::Skip::Stopped)));
+            continue;
+        }
+        let limits = missed::Limits {
+            crop_bytes: s.crop_bytes,
+            band_bytes: half.saturating_sub(waiting(&plans).1),
+            stop: s.stop,
+            witness: s.witness.is_some(),
+        };
+        let beside = s.lane_done.peek().is_none();
+        let planning = Instant::now();
+        let plan = plan_one(page, vision, &limits);
+        if beside {
+            times.beside += planning.elapsed();
+            times.pages_beside += 1;
+        }
         let timed_out = plan.report.skipped == Some(missed::Skip::VisionTimeout);
         plans.push(Some(plan));
         if timed_out {
-            return abandon(plans, pages);
+            let result = match lane() {
+                Ok(()) => abandon(plans, pages),
+                Err(ended) => ended,
+            };
+            finished(&mut times);
+            return (result, times);
         }
-        if let Some((reader, limit)) = witness
+        if let Some((reader, limit)) = s.witness
             && waiting(&plans).0 >= limit
+            && let Err(ended) = read(&mut plans, &mut times, Some((reader, limit)), true)
         {
-            missed::witness(&mut plans, Some((reader, limit)), run.dpi, run.stop, true);
+            finished(&mut times);
+            return (ended, times);
         }
     }
-    missed::witness(&mut plans, witness, run.dpi, run.stop, false);
-    plans
+    if let Err(ended) = read(&mut plans, &mut times, s.witness, false) {
+        plans = ended;
+    }
+    finished(&mut times);
+    (plans, times)
+}
+
+/// The serial stage's result when the stop flag was set before it started:
+/// every page Vision read skipped as stopped, nothing read.
+fn stopped_stage(pages: &[Result<vision::Page, VisionError>]) -> Vec<Option<missed::Plan>> {
+    pages
+        .iter()
+        .map(|p| {
+            p.as_ref()
+                .ok()
+                .map(|_| missed::Plan::skipped(missed::Skip::Stopped))
+        })
+        .collect()
 }
 
 /// The stage after a crop read of the second pass did not answer in time
@@ -3024,14 +3440,15 @@ type Noted = (
 );
 
 /// The prepared pages of a run: each page's outcomes in reader order, then
-/// block order, through [`prepare_page`].
+/// block order, through [`prepare_page`]. The correction's and the
+/// missed-words stage's last time are added to `times`.
 fn assemble(
     pages: usize,
     recognition: Recognition,
     done: Vec<Done>,
     (crops, notes, mut plans, mut bleed, removed): Noted,
-    infos: &[ReaderInfo],
-    options: &Options,
+    (infos, options): (&[ReaderInfo], &Options),
+    times: &mut StageTimes,
 ) -> Result<Vec<PreparedPage>, PipelineError> {
     let orientations = recognition.orientations;
     let recognized = recognition.pages;
@@ -3069,7 +3486,9 @@ fn assemble(
             let outcomes: Vec<ReadOutcome> = calls.into_iter().map(|(_, o)| o).collect();
             match vision {
                 Ok(vision) => {
+                    let clock = Instant::now();
                     let mut prepared = prepare_page(&vision, infos, &outcomes, options);
+                    times.correction += clock.elapsed();
                     prepared.summary.crops = crops;
                     prepared.summary.strips = notes.strips;
                     prepared.summary.page_inputs = notes.inputs;
@@ -3078,6 +3497,7 @@ fn assemble(
                     // The added words join the lines after the correction,
                     // which never saw them.
                     if let Some(plan) = plans.get_mut(page).and_then(Option::take) {
+                        let clock = Instant::now();
                         // Nothing comes back where bleed-through was removed.
                         let evidence = missed_evidence(&prepared, &outcomes, options)
                             .removed(removed.get(page).map_or(&[], Vec::as_slice));
@@ -3086,6 +3506,9 @@ fn assemble(
                         prepared.lines =
                             missed::compose(std::mem::take(&mut prepared.lines), &outcome);
                         prepared.missed = Some(outcome);
+                        if let Some(missed) = times.missed.as_mut() {
+                            missed.finish += clock.elapsed();
+                        }
                     }
                     Ok(prepared)
                 }

@@ -279,6 +279,17 @@ pub trait Reader: Send + Sync {
         None
     }
 
+    /// The most items this batch reader takes in one
+    /// [`read_batch`](Self::read_batch) call when several of its batches
+    /// wait for it together: the pipeline's batch lane joins the batches of
+    /// this reader that are queued when it starts one, up to this many items,
+    /// into one call. The default is [`batch_limit`](Self::batch_limit):
+    /// batches are never joined. A local engine runs one call as one
+    /// request, inside which it plans its own batches and overlaps them.
+    fn request_limit(&self) -> Option<usize> {
+        self.batch_limit()
+    }
+
     /// Whether this batch reader of `block` scope reads strips of a block
     /// instead of the block (an opt-in input policy of `engine:paddle`).
     /// `None` (the default): one item per block crop, as always.
@@ -298,6 +309,14 @@ pub trait Reader: Send + Sync {
     /// resets its restart budget here.
     fn begin_document(&self) {}
 
+    /// Lines of per-request timings this reader collected since the last
+    /// call, for the run's log: counts and seconds only, never document
+    /// text. The default has none; a local engine has one line per request
+    /// with its server's phase timings.
+    fn take_timings(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Transcribe several images, one result per item, in item order. The
     /// default calls [`read`](Self::read) for each item in turn, so a reader
     /// without batches behaves exactly as with single calls.
@@ -309,6 +328,19 @@ pub trait Reader: Send + Sync {
             .iter()
             .map(|item| self.read(item.image, item.media_type))
             .collect()
+    }
+
+    /// [`read_batch`](Self::read_batch) under a stop flag: a reader that can
+    /// gives up a call in flight soon after `stop` is set, and its items
+    /// fail with [`ReadError::Stopped`]. The default ignores the flag (the
+    /// call runs to its end).
+    fn read_batch_until(
+        &self,
+        items: &[BatchItem<'_>],
+        stop: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Vec<Result<String, ReadError>> {
+        let _ = stop;
+        self.read_batch(items)
     }
 
     /// Answer one question about several images: one user message with the

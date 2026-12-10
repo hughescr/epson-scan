@@ -112,8 +112,11 @@ pub fn flag(flag: &str, current: Option<bool>) -> Result<Option<bool>, String> {
     Ok(Some(wanted))
 }
 
-/// The second Vision pass: one result per image, in order.
-pub type Reread = fn(&[Vec<u8>]) -> Vec<Result<vision::Page, VisionError>>;
+/// The second Vision pass: one result per image, in order. Under a stop flag
+/// it sends no more image once the flag is set and stops waiting for those
+/// in flight; the caller uses no result of a call during which the flag was
+/// set.
+pub type Reread = fn(&[Vec<u8>], Option<&AtomicBool>) -> Vec<Result<vision::Page, VisionError>>;
 
 /// Vision workers of the second pass (its crops are small).
 pub const REREAD_WORKERS: usize = 4;
@@ -121,8 +124,11 @@ pub const REREAD_WORKERS: usize = 4;
 /// The real second pass: Apple Vision at the settings of the first
 /// (accurate, `en-US`, language correction on).
 #[must_use]
-pub fn reread_with_vision(images: &[Vec<u8>]) -> Vec<Result<vision::Page, VisionError>> {
-    vision::recognize_pages(images, &vision::Options::default(), REREAD_WORKERS)
+pub fn reread_with_vision(
+    images: &[Vec<u8>],
+    stop: Option<&AtomicBool>,
+) -> Vec<Result<vision::Page, VisionError>> {
+    vision::recognize_pages_until(images, &vision::Options::default(), REREAD_WORKERS, stop)
 }
 
 /// A line more than this many degrees off level is turned.
@@ -484,7 +490,10 @@ pub struct Limits<'a> {
     /// The bytes this page's witness bands may take (at most half the crop
     /// budget, less the bands of earlier pages still waiting).
     pub band_bytes: usize,
-    /// Checked before the page and before each Vision call.
+    /// Checked before the page and before each Vision call, passed into the
+    /// call (which stops sending and waiting once it is set), and checked
+    /// again before the call's results are used: a page stopped part way
+    /// is skipped as stopped and gets nothing from the interrupted call.
     pub stop: Option<&'a AtomicBool>,
     /// Whether there is a witness reader: without one no band is made.
     pub witness: bool,
@@ -525,6 +534,24 @@ impl Plan {
                 ..Report::default()
             },
             ..Self::default()
+        }
+    }
+
+    /// A plan made up by a test: its report, candidates and bands, as if
+    /// [`plan_page`] had made them on a page of `pass1` words.
+    #[cfg(test)]
+    pub(crate) fn made_up(
+        report: Report,
+        candidates: Vec<Candidate>,
+        bands: Vec<Band>,
+        pass1: usize,
+    ) -> Self {
+        Self {
+            report,
+            candidates,
+            bands,
+            pass1,
+            line_height: 30.0,
         }
     }
 
@@ -1157,7 +1184,13 @@ pub fn plan_page(
         }
         let call = std::mem::take(call);
         plan.report.images += call.images.len();
-        let pages = catch_unwind(AssertUnwindSafe(|| reread(&call.images))).unwrap_or_default();
+        let pages = catch_unwind(AssertUnwindSafe(|| reread(&call.images, limits.stop)))
+            .unwrap_or_default();
+        // A stop during the call: none of its results is used (a read that
+        // was let go is no timeout, and nothing is added from it).
+        if stopped(limits.stop) {
+            return Err(Skip::Stopped);
+        }
         if pages.len() != call.images.len() {
             return Err(Skip::Vision);
         }
@@ -1477,7 +1510,8 @@ pub fn witness(
                 })
                 .collect();
             if items.len() == chunk.len() {
-                catch_unwind(AssertUnwindSafe(|| reader.read_batch(&items))).unwrap_or_default()
+                catch_unwind(AssertUnwindSafe(|| reader.read_batch_until(&items, stop)))
+                    .unwrap_or_default()
             } else {
                 Vec::new()
             }

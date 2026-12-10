@@ -310,7 +310,7 @@ fn the_painted_pages_are_kept_for_the_tiebreaker_only_when_asked_for() {
     for keep in [true, false] {
         let cutter = SheetCutter::new();
         let recognize = || Recognition::from(pages());
-        let (prepared, painted) =
+        let (prepared, painted, _) =
             prepare_painted(&images, recognize, &readers, &options, &cutter, None, keep).unwrap();
         assert_eq!(words(&prepared[1]), ["real"]);
         if keep {

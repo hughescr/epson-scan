@@ -3,6 +3,7 @@
 //! time, with failures costing only their own items. Fake readers and a fake
 //! cutter; no model, no Vision.
 
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use super::*;
@@ -53,6 +54,8 @@ struct Batcher {
     strips: Option<StripPolicy>,
     /// The page reshaping the reader asks for (`None`: pages as scanned).
     pub(super) page_policy: Option<PagePolicy>,
+    /// The most items of a joined call (`None`: its batch limit).
+    request: Option<usize>,
 }
 
 impl Batcher {
@@ -71,6 +74,7 @@ impl Batcher {
             before: None,
             strips: None,
             page_policy: None,
+            request: None,
         }
     }
 
@@ -91,6 +95,9 @@ impl Reader for Batcher {
     }
     fn batch_limit(&self) -> Option<usize> {
         Some(self.limit)
+    }
+    fn request_limit(&self) -> Option<usize> {
+        Some(self.request.unwrap_or(self.limit))
     }
     fn strip_policy(&self) -> Option<StripPolicy> {
         self.strips
@@ -221,6 +228,341 @@ fn an_engine_reader_gets_one_batch_call_per_chunk_of_the_whole_document() {
     }
 }
 
+/// `n` page items of `reader` as one queued batch; each item's page is its
+/// `tag`, so the joined batch shows whose items it holds, in order.
+fn queued(reader: usize, tag: usize, n: usize) -> lane::Batch<'static> {
+    lane::Batch {
+        reader,
+        items: (0..n)
+            .map(|_| lane::Item {
+                page: tag,
+                block: None,
+                image: Payload::Page(&[]),
+                part: None,
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn the_lane_joins_a_readers_queued_batches_in_order_up_to_its_request_limit() {
+    // Reader 0 joins up to 6 items; reader 1 never joins.
+    let joins = [Some(6), None];
+    let mut queue: std::collections::VecDeque<lane::Batch<'_>> = [
+        queued(0, 1, 2),
+        queued(1, 2, 3),
+        queued(0, 3, 2),
+        queued(1, 4, 3),
+        queued(0, 5, 2),
+        queued(0, 6, 2),
+        queued(0, 7, 1),
+    ]
+    .into();
+    let mut calls = Vec::new();
+    while let Some(batch) = lane::take_joined(&mut queue, &joins) {
+        let tags: Vec<usize> = batch.items.iter().map(|i| i.page).collect();
+        calls.push((batch.reader, tags));
+    }
+    assert_eq!(
+        calls,
+        [
+            // The first batch and the next two of its reader: 6 items.
+            (0, vec![1, 1, 3, 3, 5, 5]),
+            // Other readers keep their order and are never joined.
+            (1, vec![2, 2, 2]),
+            (1, vec![4, 4, 4]),
+            (0, vec![6, 6, 7]),
+        ]
+    );
+    // The reader's join limit comes from its two limits.
+    let gate = Arc::new(Gate::default());
+    let mut joining = Batcher::new("bk", Scope::Block, 2, &gate);
+    joining.request = Some(6);
+    let readers: Vec<Box<dyn Reader>> = vec![
+        Box::new(joining),
+        Box::new(Batcher::new("pg", Scope::Page, 2, &gate)),
+        Box::new(Fixed("hosted", None)),
+    ];
+    assert_eq!(lane::join_limits(&readers), [Some(6), None, None]);
+}
+
+/// An engine as the lane sees it, with a fake server: a call goes as
+/// requests of at most `request` items or the server's own `server` limit;
+/// the first request in a document that holds a `CRASH` item kills the
+/// server, which fails every item of that request (a transport failure);
+/// the next request restarts it, at most once per document.
+struct FakeEngine {
+    name: &'static str,
+    batch: usize,
+    request: usize,
+    server: usize,
+    state: Mutex<FakeServer>,
+}
+
+#[derive(Default)]
+struct FakeServer {
+    /// Servers that failed in this document.
+    failures: usize,
+    /// Whether the crash already happened (it happens once per test).
+    crashed: bool,
+    /// Every request the servers got: its items' texts.
+    requests: Vec<Vec<String>>,
+}
+
+impl FakeEngine {
+    fn new(name: &'static str, batch: usize, request: usize, server: usize) -> Self {
+        Self {
+            name,
+            batch,
+            request,
+            server,
+            state: Mutex::new(FakeServer::default()),
+        }
+    }
+
+    fn requests(&self) -> Vec<usize> {
+        let state = self.state.lock().unwrap();
+        state.requests.iter().map(Vec::len).collect()
+    }
+}
+
+impl Reader for FakeEngine {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn batch_limit(&self) -> Option<usize> {
+        Some(self.batch)
+    }
+    fn request_limit(&self) -> Option<usize> {
+        Some(self.request)
+    }
+    fn read(&self, _image: &[u8], _media_type: &str) -> Result<String, ReadError> {
+        Err(ReadError::Protocol("read item by item".to_owned()))
+    }
+    fn begin_document(&self) {
+        self.state.lock().unwrap().failures = 0;
+    }
+    fn read_batch(&self, items: &[BatchItem<'_>]) -> Vec<Result<String, ReadError>> {
+        let mut state = self.state.lock().unwrap();
+        let mut out = Vec::with_capacity(items.len());
+        for chunk in items.chunks(self.request.max(self.batch).min(self.server)) {
+            let texts: Vec<String> = chunk
+                .iter()
+                .map(|i| String::from_utf8_lossy(i.image).into_owned())
+                .collect();
+            if state.failures > 1 {
+                out.extend(chunk.iter().map(|_| {
+                    Err(ReadError::Spawn(
+                        "the server failed twice in this document".to_owned(),
+                    ))
+                }));
+                continue;
+            }
+            state.requests.push(texts.clone());
+            if !state.crashed && texts.iter().any(|t| t == "CRASH") {
+                state.crashed = true;
+                state.failures += 1;
+                out.extend(
+                    chunk
+                        .iter()
+                        .map(|_| Err(ReadError::Protocol("the server stopped".to_owned()))),
+                );
+                continue;
+            }
+            out.extend(texts.into_iter().map(Ok));
+        }
+        out
+    }
+}
+
+/// Each item's reading, by page.
+type ReadByPage = BTreeMap<usize, Result<String, ReadError>>;
+
+/// Reader 0 (the engine) and reader 1 (another batch reader) with their
+/// batches queued interleaved before the lane starts: the engine's batches
+/// of 4 items (pages 0-3, 4-7 with `CRASH` at page 5, 8-11) between the
+/// other reader's two batches of 2 (pages 100-101, 102-103). Returns the
+/// lane's calls (reader, items) in order and each item's reading by page.
+fn interleaved_lane(readers: &[Box<dyn Reader>]) -> (Vec<(usize, usize)>, ReadByPage) {
+    static IMAGES: [&[u8]; 12] = [
+        b"a0", b"a1", b"a2", b"a3", b"a4", b"CRASH", b"a6", b"a7", b"a8", b"a9", b"a10", b"a11",
+    ];
+    static OTHER: [&[u8]; 4] = [b"b0", b"b1", b"b2", b"b3"];
+    let batch = |reader: usize, pages: std::ops::Range<usize>| lane::Batch {
+        reader,
+        items: pages
+            .map(|page| lane::Item {
+                page,
+                block: None,
+                image: Payload::Page(if reader == 0 {
+                    IMAGES[page]
+                } else {
+                    OTHER[page - 100]
+                }),
+                part: None,
+            })
+            .collect(),
+    };
+    let (to_lane, batches) = std::sync::mpsc::channel();
+    for queued in [
+        batch(0, 0..4),
+        batch(1, 100..102),
+        batch(0, 4..8),
+        batch(1, 102..104),
+        batch(0, 8..12),
+    ] {
+        to_lane.send(queued).unwrap();
+    }
+    drop(to_lane);
+    for reader in readers {
+        reader.begin_document();
+    }
+    let (done, calls) = lane::run(&batches, readers, 300.0, Instant::now(), None);
+    let read = done
+        .into_iter()
+        .map(|d| (d.page, d.outcome.result))
+        .collect();
+    (calls.iter().map(|c| (c.reader, c.items)).collect(), read)
+}
+
+/// The pages whose items failed.
+fn failed_pages(read: &ReadByPage) -> Vec<usize> {
+    read.iter()
+        .filter(|(_, r)| r.is_err())
+        .map(|(&page, _)| page)
+        .collect()
+}
+
+#[test]
+fn joined_engine_requests_lose_every_item_of_a_failed_request_and_the_default_loses_one_batch() {
+    let other = || {
+        Box::new(Batcher::new(
+            "pg",
+            Scope::Page,
+            2,
+            &Arc::new(Gate::default()),
+        ))
+    };
+    // The default: the engine's request limit is its batch, so the lane
+    // makes one call per batch, first in, first out across the readers, and
+    // the crash costs only the batch that held it; the restarted server
+    // reads the rest.
+    let engine = Arc::new(FakeEngine::new("engine:paddle", 4, 4, 256));
+    let readers: Vec<Box<dyn Reader>> = vec![Box::new(SharedEngine(Arc::clone(&engine))), other()];
+    let (calls, read) = interleaved_lane(&readers);
+    assert_eq!(calls, [(0, 4), (1, 2), (0, 4), (1, 2), (0, 4)]);
+    assert_eq!(failed_pages(&read), [4, 5, 6, 7]);
+    assert_eq!(read[&0].as_deref(), Ok("a0"));
+    assert_eq!(read[&11].as_deref(), Ok("a11"));
+    assert_eq!(read[&100].as_deref(), Ok("pg:98"));
+    assert_eq!(engine.requests(), [4, 4, 4]);
+
+    // Joining opted in (requests of up to 12): the engine's three batches
+    // go as one call that runs before the other reader's batches queued
+    // between them, and the crash fails all 12 of its items.
+    let engine = Arc::new(FakeEngine::new("engine:paddle", 4, 12, 256));
+    let readers: Vec<Box<dyn Reader>> = vec![Box::new(SharedEngine(Arc::clone(&engine))), other()];
+    let (calls, read) = interleaved_lane(&readers);
+    assert_eq!(calls, [(0, 12), (1, 2), (1, 2)]);
+    assert_eq!(failed_pages(&read), (0..12).collect::<Vec<_>>());
+    assert_eq!(engine.requests(), [12]);
+    // The restart serves the next document whole.
+    let (calls, read) = interleaved_lane(&readers);
+    assert_eq!(calls, [(0, 12), (1, 2), (1, 2)]);
+    assert!(failed_pages(&read).is_empty(), "{read:?}");
+    assert_eq!(engine.requests(), [12, 12]);
+
+    // A server that takes at most 8 items: the joined call goes as requests
+    // of 8 and 4; the crash fails the first 8 items, the restarted server
+    // reads the last 4.
+    let engine = Arc::new(FakeEngine::new("engine:paddle", 4, 12, 8));
+    let readers: Vec<Box<dyn Reader>> = vec![Box::new(SharedEngine(Arc::clone(&engine))), other()];
+    let (calls, read) = interleaved_lane(&readers);
+    assert_eq!(calls, [(0, 12), (1, 2), (1, 2)]);
+    assert_eq!(failed_pages(&read), (0..8).collect::<Vec<_>>());
+    assert_eq!(read[&8].as_deref(), Ok("a8"));
+    assert_eq!(engine.requests(), [8, 4]);
+    let (_, read) = interleaved_lane(&readers);
+    assert!(failed_pages(&read).is_empty(), "{read:?}");
+}
+
+/// Shares a test's [`FakeEngine`] with the lane.
+struct SharedEngine(Arc<FakeEngine>);
+
+impl Reader for SharedEngine {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+    fn batch_limit(&self) -> Option<usize> {
+        self.0.batch_limit()
+    }
+    fn request_limit(&self) -> Option<usize> {
+        self.0.request_limit()
+    }
+    fn read(&self, image: &[u8], media_type: &str) -> Result<String, ReadError> {
+        self.0.read(image, media_type)
+    }
+    fn begin_document(&self) {
+        self.0.begin_document();
+    }
+    fn read_batch(&self, items: &[BatchItem<'_>]) -> Vec<Result<String, ReadError>> {
+        self.0.read_batch(items)
+    }
+}
+
+#[test]
+fn queued_engine_batches_join_into_one_call_and_every_answer_lands_in_place() {
+    let gate = Arc::new(Gate::default());
+    let cutter = Arc::new(FakeCutter::default());
+    let mut page_engine = Batcher::new("pg", Scope::Page, 8, &gate);
+    let cut = Arc::clone(&cutter);
+    // The page batch holds the lane until every page's crops are cut and
+    // queued behind it.
+    page_engine.before = Some(Box::new(move || {
+        let t = Instant::now();
+        while cut.calls.load(Ordering::SeqCst) < 5 && t.elapsed() < Duration::from_secs(20) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        thread::sleep(Duration::from_millis(300));
+    }));
+    let page_engine = Arc::new(page_engine);
+    let mut block_engine = Batcher::new("bk", Scope::Block, 2, &gate);
+    block_engine.request = Some(6);
+    let block_engine = Arc::new(block_engine);
+    let readers: Vec<Box<dyn Reader>> = vec![
+        Box::new(Shared(Arc::clone(&page_engine))),
+        Box::new(Shared(Arc::clone(&block_engine))),
+    ];
+    let images: Vec<Vec<u8>> = (1..=5).map(|p| vec![p]).collect();
+    let pages = prepare_with(
+        &images,
+        || (0..5).map(|_| Ok(two_columns())).collect(),
+        &readers,
+        &Options {
+            keep_readings: true,
+            ..Options::default()
+        },
+        &*cutter,
+    )
+    .unwrap();
+    assert_eq!(*page_engine.batches.lock().unwrap(), [5]);
+    // 10 crops handed over two at a time, read as 6 and 4.
+    assert_eq!(*block_engine.batches.lock().unwrap(), [6, 4]);
+    for (p, page) in pages.iter().enumerate() {
+        let blocks: Vec<(Option<usize>, &str)> = page
+            .readings
+            .iter()
+            .filter(|o| o.reader == "bk")
+            .map(|o| (o.block, o.result.as_deref().unwrap()))
+            .collect();
+        assert_eq!(blocks.len(), 2);
+        for (block, text) in blocks {
+            assert!(block.is_some());
+            assert!(text.starts_with(&format!("bk:crop:{}:", p + 1)), "{text}");
+        }
+    }
+}
+
 /// A reader shared with the test, so the test can look at its counters.
 pub(super) struct Shared<R>(pub(super) Arc<R>);
 
@@ -233,6 +575,9 @@ impl<R: Reader> Reader for Shared<R> {
     }
     fn batch_limit(&self) -> Option<usize> {
         self.0.batch_limit()
+    }
+    fn request_limit(&self) -> Option<usize> {
+        self.0.request_limit()
     }
     fn strip_policy(&self) -> Option<StripPolicy> {
         self.0.strip_policy()

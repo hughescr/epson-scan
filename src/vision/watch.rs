@@ -18,7 +18,7 @@ use std::any::Any;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -363,11 +363,12 @@ impl<B: AsRef<[u8]>> Pool<'_, B> {
         }
     }
 
-    /// Wait for answers until the soonest deadline, take every answer that
-    /// has arrived by then (so that none that came in time is expired), then
-    /// abandon the reads past their limits. `false` when nothing is in
-    /// flight.
-    fn wait(&mut self, inbox: &Receiver<Answer>) -> bool {
+    /// Wait for answers until the soonest deadline (with a stop flag, at
+    /// most [`STOP_SLICE`]), take every answer that has arrived by then (so
+    /// that none that came in time is expired), then, unless the stop flag
+    /// is set, abandon the reads past their limits. `false` when nothing is
+    /// in flight.
+    fn wait(&mut self, inbox: &Receiver<Answer>, stop: Option<&AtomicBool>) -> bool {
         let Some(soonest) = self
             .live
             .iter()
@@ -376,15 +377,47 @@ impl<B: AsRef<[u8]>> Pool<'_, B> {
         else {
             return false;
         };
-        if let Ok(answer) = inbox.recv_timeout(soonest.saturating_duration_since(Instant::now())) {
+        let mut left = soonest.saturating_duration_since(Instant::now());
+        if stop.is_some() {
+            left = left.min(STOP_SLICE);
+        }
+        if let Ok(answer) = inbox.recv_timeout(left) {
             self.take(answer);
         }
         while let Ok(answer) = inbox.try_recv() {
             self.take(answer);
         }
-        self.abandon_expired();
+        if !stopping(stop) {
+            self.abandon_expired();
+        }
         true
     }
+
+    /// Give up every image not read yet, for a stop: its result says so,
+    /// and the workers still reading are let go (their channels dropped)
+    /// without being counted as abandoned: a stop is not a hung read, and the
+    /// program that asked for it ends soon.
+    fn stop(&mut self) {
+        self.live.clear();
+        for index in 0..self.pages.len() {
+            if self.pages[index].is_none() {
+                self.finish(index, Err(stopped()));
+            }
+        }
+    }
+}
+
+/// How often a watched read under a stop flag looks at the flag: the
+/// longest a stop waits for a Vision read in flight.
+pub const STOP_SLICE: Duration = Duration::from_millis(100);
+
+/// The result of an image not read because of a stop.
+fn stopped() -> VisionError {
+    VisionError::Request("not read: the run was stopped".to_owned())
+}
+
+fn stopping(stop: Option<&AtomicBool>) -> bool {
+    stop.is_some_and(|s| s.load(Ordering::SeqCst))
 }
 
 /// Read `images` on at most `workers` threads (at least 1, at most one per
@@ -407,6 +440,26 @@ pub fn read_watched<B: AsRef<[u8]>>(
     make: &Arc<MakeReader>,
     note: &dyn Fn(),
 ) -> Watched {
+    read_watched_until(images, workers, limit, make, note, None)
+}
+
+/// [`read_watched`] under a stop flag: once `stop` is set no image is sent
+/// to a worker, the wait for the reads in flight ends within
+/// [`STOP_SLICE`], no read is abandoned or counted for passing its limit
+/// after that, and every image not read gets an error
+/// ([`VisionError::Request`]); a caller that sees the flag uses none of the
+/// results. The workers still reading are let go uncounted.
+///
+/// # Panics
+/// As [`read_watched`].
+pub fn read_watched_until<B: AsRef<[u8]>>(
+    images: &[B],
+    workers: usize,
+    limit: &dyn Fn(&[u8]) -> Duration,
+    make: &Arc<MakeReader>,
+    note: &dyn Fn(),
+    stop: Option<&AtomicBool>,
+) -> Watched {
     let count = images.len();
     let (answers, inbox) = mpsc::channel::<Answer>();
     let mut pool = Pool {
@@ -425,8 +478,12 @@ pub fn read_watched<B: AsRef<[u8]>>(
         abandoned: 0,
     };
     while pool.left > 0 {
+        if stopping(stop) {
+            pool.stop();
+            break;
+        }
         pool.dispatch();
-        if pool.left == 0 || !pool.wait(&inbox) {
+        if pool.left == 0 || !pool.wait(&inbox, stop) {
             // Done, or nothing in flight and nothing could be sent (each
             // such image already has its error).
             break;

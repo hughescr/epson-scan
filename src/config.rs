@@ -45,6 +45,7 @@
 //! | `paddle_max_dpi` | `--paddle-max-dpi`: `engine:paddle` reads crops scaled down to at most this resolution, 50 to 2400 | 200 |
 //! | `paddle_min_pixels` | `--paddle-min-pixels`: the minimum input size of `engine:paddle` in pixels, 56448 to 112896 | 112896 (the model's own) |
 //! | `paddle_strip_lines` | `--paddle-strip-lines`: `engine:paddle` reads each block as strips of about this many text lines, 0 (off) or 3 to 6; needs `paddle_min_pixels` of at most 56448 | 0 (off) |
+//! | `paddle_request_items` | `--paddle-request-items`: the most crops in one `engine:paddle` request, 48 to 256; above 48 the batches that wait together are joined (more throughput, but a failed request loses every crop in it, a hung server is noticed later, and the lane's order is no longer first in, first out) | 48 (one batch, never joined) |
 //! | `ovis_max_pixels` | `--ovis-max-pixels`: `engine:ovis` reads pages scaled down to at most this many pixels, 200704 to 16777216 | 4194304 |
 //! | `ovis_glyph_px` | `--ovis-glyph-px`: `engine:ovis` reads each page scaled so that its smallest print is this many pixels tall, 0 (off) or 14 to 32 | 0 (off) |
 //! | `ovis_compact` | `--ovis-compact`: `engine:ovis` reads each page cropped to its ink with its blank bands shrunk | false |
@@ -82,6 +83,9 @@ use crate::reader::engine::{
     MAX_OVIS_MAX_PIXELS, MAX_PADDLE_MAX_DPI, MAX_PADDLE_MIN_PIXELS, MAX_PADDLE_STRIP_LINES,
     MIN_OVIS_GLYPH_PX, MIN_OVIS_MAX_PIXELS, MIN_PADDLE_MAX_DPI, MIN_PADDLE_MIN_PIXELS,
     MIN_PADDLE_STRIP_LINES,
+};
+use crate::reader::engine::{
+    DEFAULT_PADDLE_REQUEST_ITEMS, MAX_PADDLE_REQUEST_ITEMS, MIN_PADDLE_REQUEST_ITEMS,
 };
 use crate::reader::{
     DEFAULT_TIMEOUT, MAX_TIMEOUT_SECS, MIN_TIMEOUT_SECS, Reader, ReaderSpec, SpecOptions, distinct,
@@ -208,13 +212,14 @@ pub struct Raw {
     pub paddle_max_dpi: Option<u64>,
     pub paddle_min_pixels: Option<u64>,
     pub paddle_strip_lines: Option<u64>,
+    pub paddle_request_items: Option<u64>,
     pub ovis_max_pixels: Option<u64>,
     pub ovis_glyph_px: Option<u64>,
     pub ovis_compact: Option<bool>,
 }
 
 /// Every key the file knows, in the order the printed form lists them.
-const KNOWN_KEYS: [&str; 44] = [
+const KNOWN_KEYS: [&str; 45] = [
     "readers",
     "tiebreaks",
     "tiebreak_context",
@@ -256,6 +261,7 @@ const KNOWN_KEYS: [&str; 44] = [
     "paddle_max_dpi",
     "paddle_min_pixels",
     "paddle_strip_lines",
+    "paddle_request_items",
     "ovis_max_pixels",
     "ovis_glyph_px",
     "ovis_compact",
@@ -378,6 +384,7 @@ impl Raw {
                 "paddle_max_dpi" => raw.paddle_max_dpi = Some(as_uint(key, v)?),
                 "paddle_min_pixels" => raw.paddle_min_pixels = Some(as_uint(key, v)?),
                 "paddle_strip_lines" => raw.paddle_strip_lines = Some(as_uint(key, v)?),
+                "paddle_request_items" => raw.paddle_request_items = Some(as_uint(key, v)?),
                 "ovis_max_pixels" => raw.ovis_max_pixels = Some(as_uint(key, v)?),
                 "ovis_glyph_px" => raw.ovis_glyph_px = Some(as_uint(key, v)?),
                 "ovis_compact" => raw.ovis_compact = Some(as_bool(key, v)?),
@@ -432,6 +439,7 @@ impl Raw {
             paddle_max_dpi: over.paddle_max_dpi.or(self.paddle_max_dpi),
             paddle_min_pixels: over.paddle_min_pixels.or(self.paddle_min_pixels),
             paddle_strip_lines: over.paddle_strip_lines.or(self.paddle_strip_lines),
+            paddle_request_items: over.paddle_request_items.or(self.paddle_request_items),
             ovis_max_pixels: over.ovis_max_pixels.or(self.ovis_max_pixels),
             ovis_glyph_px: over.ovis_glyph_px.or(self.ovis_glyph_px),
             ovis_compact: over.ovis_compact.or(self.ovis_compact),
@@ -568,6 +576,9 @@ pub fn parse_flags(args: &[OsString]) -> Result<DaemonArgs, ConfigError> {
             "--paddle-max-dpi" => once(&mut f.paddle_max_dpi, option, whole(&value()?)?)?,
             "--paddle-min-pixels" => once(&mut f.paddle_min_pixels, option, whole(&value()?)?)?,
             "--paddle-strip-lines" => once(&mut f.paddle_strip_lines, option, whole(&value()?)?)?,
+            "--paddle-request-items" => {
+                once(&mut f.paddle_request_items, option, whole(&value()?)?)?;
+            }
             "--ovis-max-pixels" => once(&mut f.ovis_max_pixels, option, whole(&value()?)?)?,
             "--ovis-glyph-px" => once(&mut f.ovis_glyph_px, option, whole(&value()?)?)?,
             "--ovis-compact" => f.ovis_compact = Some(true),
@@ -664,6 +675,9 @@ pub struct Config {
     /// The target number of text lines in one strip of an `engine:paddle`
     /// block; 0: no strips.
     pub paddle_strip_lines: u32,
+    /// The most crops in one `engine:paddle` request (48, one batch, by
+    /// default).
+    pub paddle_request_items: u32,
     /// The pixel budget of one `engine:ovis` page.
     pub ovis_max_pixels: u64,
     /// The height in pixels of the smallest print of an `engine:ovis` page at
@@ -922,6 +936,20 @@ impl Config {
                     ),
                 )
             })?;
+        let paddle_request_items = raw
+            .paddle_request_items
+            .map_or(Some(DEFAULT_PADDLE_REQUEST_ITEMS), |n| {
+                u32::try_from(n).ok()
+            })
+            .filter(|n| (MIN_PADDLE_REQUEST_ITEMS..=MAX_PADDLE_REQUEST_ITEMS).contains(n))
+            .ok_or_else(|| {
+                bad(
+                    "paddle_request_items",
+                    format!(
+                        "must be from {MIN_PADDLE_REQUEST_ITEMS} to {MAX_PADDLE_REQUEST_ITEMS}"
+                    ),
+                )
+            })?;
         let ovis_max_pixels = raw.ovis_max_pixels.unwrap_or(DEFAULT_OVIS_MAX_PIXELS);
         if !(MIN_OVIS_MAX_PIXELS..=MAX_OVIS_MAX_PIXELS).contains(&ovis_max_pixels) {
             return Err(bad(
@@ -980,6 +1008,7 @@ impl Config {
             paddle_max_dpi,
             paddle_min_pixels,
             paddle_strip_lines,
+            paddle_request_items,
             ovis_max_pixels,
             ovis_glyph_px,
             ovis_compact: raw.ovis_compact.unwrap_or(DEFAULT_OVIS_COMPACT),
@@ -1023,6 +1052,7 @@ impl Config {
             paddle_max_dpi: self.paddle_max_dpi,
             paddle_min_pixels: self.paddle_min_pixels,
             paddle_strip_lines: self.paddle_strip_lines,
+            paddle_request_items: self.paddle_request_items,
             ovis_max_pixels: self.ovis_max_pixels,
             ovis_glyph_px: self.ovis_glyph_px,
             ovis_compact: self.ovis_compact,
@@ -1101,6 +1131,7 @@ impl Config {
             "paddle_max_dpi": self.paddle_max_dpi,
             "paddle_min_pixels": self.paddle_min_pixels,
             "paddle_strip_lines": self.paddle_strip_lines,
+            "paddle_request_items": self.paddle_request_items,
             "ovis_max_pixels": self.ovis_max_pixels,
             "ovis_glyph_px": self.ovis_glyph_px,
             "ovis_compact": self.ovis_compact,

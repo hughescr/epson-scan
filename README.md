@@ -97,6 +97,29 @@ scope, calls made, calls failed, readings the guardrail dropped, readings kept
 re-ordered, and wall time. Details are in the module
 docs of `src/pipeline.rs`.
 
+Stage timings go to stderr too (and to the daemon's log), numbers and reader
+labels only: one `engine request:` line per engine request (items sent, the
+server's own phase timings: preparation, vision, prefill, decode, steps,
+tokens and wall, with PaddleOCR-VL's batches and patches or OvisOCR2's pages
+and rows; the server's and `scand`'s seconds), then
+
+```
+timings: vision pass 1 S s; bleed-through S s; layout+crop+encode S s; correction S s
+timings: lane wait after the cutting: READER S s (N items in C lane calls, busy S s); ...
+timings: missed words: planning S s (S s of it on N pages beside the readers); waited S s for it after the readers; witness S s; finish S s
+timings: PDF write S s
+```
+
+and with `scand scan` and the daemon `timings: blank check S s` and
+`timings: naming S s`. The lane wait is how long the run waited for each
+reader after the last crop was cut; a lane call is one batch call of the
+reader, which an engine may send as more than one request (the
+`engine request:` lines count those); `bleed-through` is left out when the step
+is off, and the missed-words line when the stage is. Its planning is all of
+the stage's planning, the part of it (and the pages) done while the readers
+were still at work, and how long the run waited for the rest once they were
+done.
+
 **Page orientation.** Each page is brought upright, when its text says
 clearly which way is up, before layout. A JPEG's EXIF orientation tag (all
 eight values, mirrored ones included) is applied first. Then the direction of
@@ -387,13 +410,25 @@ reading, no neighbour, no pixels) is not added. A word is added only if:
   every word is risky, every added word has a witness, so only the second
   limit applies.
 
-The stage runs after every reader call of the run has returned, so it cannot
-change a correction or delay a reader's call; its own time is added to the
-run's (measured below). With `scand scan`, sides dropped as blank never reach
-it. Its crops and witness bands are held to the run's crop budget (256 MiB
-by default) and its detection to fixed limits; a page or region over a limit
-is skipped and counted as `over budget`. The page's grey copy and the
-detection's maps are outside that budget. Added words join the text layer
+The stage's planning (regions, the two Vision reads, the gates before the
+witness, and the witness bands) runs on its own thread beside the readers,
+once Vision and the bleed-through step are done; the witness reads its bands
+only after every reader call of the run has returned, in exactly the
+requests the stage made when it ran after the readers, and the last gates
+run after each page's correction. So it cannot change a correction or delay
+a reader's call. Its planning is hidden while the engines read up to the
+first page where it must read bands (with `engine:paddle`, once 48 bands
+wait, or more than a quarter of its budget of them before a page); from
+there it waits for the readers and goes on after them. The `timings:` line
+says how much of the planning ran beside the readers. With `scand scan`,
+sides dropped as blank never reach it. Its crops and witness bands are
+counted against a payload budget of their own the size of the run's crop
+budget (256 MiB by default), so while it plans beside the readers the run's
+and the stage's payloads together can reach about twice that; its detection
+is held to fixed limits; a page or region over a limit is skipped and
+counted as `over budget`. The budget is an estimate of what the stage makes,
+not a limit on memory: the page's decoded image and grey copy, the
+detection's maps and Vision's own memory are outside it. Added words join the text layer
 after correction and tiebreaking. They never vote and are never corrected,
 so every correction is the same as without the stage. A word joins a line only where that line's
 baseline and neighbours at the word's own position fit it; otherwise it gets a
@@ -512,7 +547,12 @@ text. The summaries and error messages hold counts, word and block indices,
 reader names, timings, HTTP status codes and classified error kinds, and not
 the words that were replaced or disputed, a reader's error body, or a CLI
 diagnostic. The tiebreak lines are counts, sizes, context levels and timings
-too. `--show-text` adds the words (replaced and disputed words, each
+too. The `engine request:` lines are written by `scand` from the numbers of
+the engine servers' per-request timing lines, which it matches exactly
+(every field a plain number), and only for requests `scand` sent; any other
+line a server writes on stderr is never shown. The numbers are still the
+server's: an engine program that had been tampered with could hide
+information in their digits. `--show-text` adds the words (replaced and disputed words, each
 tiebreak dispute with its candidates and outcome, raw reader diagnostics, the
 word and line of a Vision error) for debugging. Raw readings are held in memory
 only with `--dump-readings`.
@@ -755,10 +795,10 @@ Strips (`engine:paddle` only; off by default, pending a check on real scans):
   wide; if one does not, the block is cut into one strip fewer, down to being
   read whole. A block with at most N lines, with no place to cut, or with more
   than 64 MiB of pixels, is read whole. A strip that the model reads as empty
-  fails its block. Strips count against the 48-crop batch limit, the 256 MiB
-  crop budget and the batch deadline, like any other crop, and the crop
-  counters of the run summary count the strips cut. Other readers are not
-  affected.
+  fails its block. Strips count against the 48-crop batch and request
+  limits, the 256 MiB crop budget and the request deadline, like any
+  other crop, and the crop counters of the run summary count the strips cut.
+  Other readers are not affected.
 
   Strips are refused unless `--paddle-min-pixels` is 56448 or less: at the
   model's own floor a strip would be enlarged, which corrupts digit columns.
@@ -847,24 +887,48 @@ Limits that are known and not yet checked on real scans:
 How they run: each engine is one child process per reader, started with the
 first batch of a run (or of the daemon's first document) and kept until
 `scand` ends, so the model is loaded once. It gets a document's items in
-batches (48 crops or 64 pages a request, fewer if the server's own limits are
-lower), on one extra thread, one batch at a time, while the other readers keep
-the `--workers` pool. A batch of block crops is sent as soon as it is full,
-while later pages are still being cut; the crops cut and not yet read are held
-to 256 MiB in all, and cutting waits for room. The two engines never run a
-batch at the same time: they share the GPU. Images travel only through the
+batches (48 crops or 64 pages), on one extra thread, one request at a time,
+while the other readers keep the `--workers` pool. A batch of block crops is
+handed over as soon as it is full, while later pages are still being cut, so
+the first request starts early. Each batch is one request (fewer items if the
+server's own limit is lower), and the batches of all engine readers run in
+the order they were handed over. The crops cut and not yet read are held to
+256 MiB in all, and cutting waits for room. The two engines never run a
+request at the same time: they share the GPU. Images travel only through the
 child's stdin; no file is written.
 
-When a batch fails: a batch has one deadline, the reader timeout plus 5 s a
-crop (PaddleOCR-VL) or 60 s a page (OvisOCR2), which covers both writing the
-request and getting the reply. A batch past it, a server that crashes, a
-server that answers before it has read the whole request or sends a reply no
-request asked for, a reply that breaks the protocol, and a server whose
-engine panicked (it says so in its reply and exits) fail that batch's items
-only: the server's whole process group is killed, the next batch starts a new
-one, at most once per document, and the document is still published with
-Vision's text where no reader voted. The engine's stderr (timings and counts)
-is not shown.
+- `--paddle-request-items N` (`paddle_request_items`, default 48; 48 to 256):
+  the most crops in one PaddleOCR-VL request. Above 48 the batches of crops
+  that wait while the lane is busy (behind the OvisOCR2 pages, or behind an
+  earlier request) are joined into one request of up to N crops (fewer if the
+  server's own limit is lower). PaddleOCR-VL plans its own batches inside a
+  request and runs the vision work of one during the decode of the one
+  before, and it reads each crop the same whatever its batch, so a healthy
+  run reads the same text sooner. It is not failure-equivalent to the
+  default: a request that fails as a whole (a crash, a timeout) loses every
+  crop in it, up to N instead of 48; a hung server is noticed only at the
+  larger request's deadline (120 s + 5 s per crop: 23 min 20 s for 256 crops
+  against 6 min for 48); the joined request runs before the OvisOCR2 pages
+  queued between its parts, so the lane is no longer first in, first out; and
+  the crop budget held by its crops is given back only when the whole request
+  returns. OvisOCR2 requests stay at 64 pages, and the witness of the
+  missed-words stage reads its bands in batches of 48 whatever the setting.
+
+When a request fails: a request has one deadline, the reader timeout plus 5 s
+a crop (PaddleOCR-VL) or 60 s a page (OvisOCR2) for each item in it, which
+covers both writing the request and getting the reply; a larger request gets
+a proportionally longer deadline, so one slow crop does not time out a
+large request. A request past it, a server that crashes, a server that answers
+before it has read the whole request or sends a reply no request asked for, a
+reply that breaks the protocol, and a server whose engine panicked (it says
+so in its reply and exits) fail that request's items only: the server's whole
+process group is killed, the next request starts a new one, at most once per
+document, and the document is still published with Vision's text where no
+reader voted. An item the engine cannot read fails alone, whatever the size
+of its request. A daemon stop gives up the request in flight within 0.1 s
+(its server is killed, which does not count as the document's restart),
+ends a wait for the GPU held by another document, and starts no other
+request.
 
 When `scand` ends, by any path (the daemon's stop, an expired shutdown wait,
 an error, the end of `process` or `scan`), every engine server it started is
@@ -942,10 +1006,15 @@ the long side, the outer 3 % margin ignored) has a paper-coloured median and
 less than `--blank-threshold` (default 0.0001, at most 0.05) of its pixels
 darker than 80 % of that median. With `--blank-check ocr` (the default) Vision
 must also find no text on a candidate before it is dropped: any word keeps
-it; with `pixels` the pixel test alone decides. A failed test or a failed
-OCR keeps the side. The count and numbers of dropped sides go to stderr. A
-stop asked for between Vision's confirmation batches (8 sides each) ends the
-check, and the job is left for the next start.
+it; with `pixels` the pixel test alone decides. The pixel test runs on up
+to `--workers` sides at once (each a decode and a thumbnail; the files are
+read one after another), with the same verdicts in side order as one at a
+time, while the sides being decoded fit in 1 GiB of decoded pixels and
+256 MiB of file bytes; a side larger than that is tested alone. A failed
+test or a failed OCR keeps the side. The count and numbers of dropped sides
+go to stderr. A stop asked for during the pixel test or between Vision's
+confirmation batches (8 sides each) ends the check, and the job is left for
+the next start.
 
 **Bleed-through.** The spool records each side's sheet number and face, so
 `--bleed-through remove` (the default) removes the words that are the
@@ -1472,8 +1541,9 @@ The keys are `readers`, `tiebreaks`, `tiebreak_context`, `tiebreak_omissions`
 `escl_port`, `esci2_port`, `scanner_fingerprint`, `scanner_name`, `pin_file`,
 `shutdown_wait_seconds`, `max_side_mib`, `max_job_mib`, `max_sides`,
 `scan_deadline_seconds`, `min_free_mib`, `engine_dir`, `paddle_max_dpi`,
-`paddle_min_pixels`, `paddle_strip_lines`, `ovis_max_pixels`, `ovis_glyph_px`
-and `ovis_compact` (see **Local engine readers**). Each key is the flag of the same
+`paddle_min_pixels`, `paddle_strip_lines`, `paddle_request_items`,
+`ovis_max_pixels`, `ovis_glyph_px` and `ovis_compact` (see **Local engine
+readers**). Each key is the flag of the same
 name where there is one (`settle_seconds` is `--settle`,
 `reader_timeout_seconds` is `--reader-timeout`, and so on), and the scan
 settings mean what they mean for `scand scan`. `scanner_address` is a numeric

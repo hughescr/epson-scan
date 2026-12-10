@@ -793,23 +793,72 @@ fn a_failed_publication_record_keeps_the_spool_and_the_restart_makes_no_duplicat
     assert!(!dir.exists());
 }
 
+/// What a test saw of a directory, for a failure's message: its names, or
+/// that it is gone.
+fn listing(env: &Env, dir: &Path) -> String {
+    if dir.exists() {
+        format!("{:?}", env.scratch.names_in(dir))
+    } else {
+        "gone".to_owned()
+    }
+}
+
 #[test]
 fn an_output_folder_that_cannot_be_flushed_keeps_the_spool_and_the_restart_makes_no_duplicate() {
     let env = Env::new();
     let dir = build(&env, "job-n", 12, &[TEXT_A], Phase::Scanned);
     fault::reset();
     fault::fail_at(Point::SyncOutDir, 0);
-    let (report, ..) = env.run();
+    let first = env.run();
+    // Taken before the reset. This test failed now and then under the whole
+    // suite's load and never alone; every assertion below prints all of
+    // this, so the next failure says which step and what state.
+    let trace = fault::trace();
     fault::reset();
+    let state = |stage: &str, again: Option<&(Report, Vec<Notice>, Vec<String>)>| {
+        let manifest = fs::read_to_string(dir.join(MANIFEST_NAME))
+            .unwrap_or_else(|e| format!("(unreadable: {e})"));
+        format!(
+            "failed at: {stage}\nfault points passed in the first run: {trace:?}\nfirst run: \
+             {:#?}\nfirst run notices: {:?}\nfirst run log: {:#?}\nsecond run: {again:#?}\n\
+             spool directory now: {}\nmanifest now: {manifest}\noutput folder now: {:?}",
+            first.0,
+            first.1,
+            first.2,
+            listing(&env, &dir),
+            env.out_names()
+        )
+    };
     assert_eq!(
-        report.recovered[0].result.spool,
-        SpoolFate::Kept(dir.clone())
+        first.0.recovered.first().map(|r| &r.result.spool),
+        Some(&SpoolFate::Kept(dir.clone())),
+        "{}",
+        state("the first run kept the spool", None)
     );
-    assert_eq!(env.out_names(), [pdf_of(12)]);
-    let (again, ..) = env.run();
-    assert_eq!(again.already_published, 1);
-    assert_eq!(env.out_names(), [pdf_of(12)]);
-    assert!(!dir.exists());
+    assert_eq!(
+        env.out_names(),
+        [pdf_of(12)],
+        "{}",
+        state("the first run published one PDF", None)
+    );
+    let again = env.run();
+    assert_eq!(
+        again.0.already_published,
+        1,
+        "{}",
+        state("the restart found the PDF published", Some(&again))
+    );
+    assert_eq!(
+        env.out_names(),
+        [pdf_of(12)],
+        "{}",
+        state("the restart made no second PDF", Some(&again))
+    );
+    assert!(
+        !dir.exists(),
+        "{}",
+        state("the restart removed the spool", Some(&again))
+    );
 }
 
 #[test]

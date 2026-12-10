@@ -158,7 +158,10 @@ fn png_size(png: &[u8]) -> (f64, f64) {
 /// A second pass that reads every crop as one word, `Quillwort`, over the
 /// middle half of the image across and its middle 0.4 down (inside the
 /// crop's page pixels, so both reads of a region agree).
-fn reread_quillwort(images: &[Vec<u8>]) -> Vec<Result<vision::Page, VisionError>> {
+fn reread_quillwort(
+    images: &[Vec<u8>],
+    _stop: Option<&AtomicBool>,
+) -> Vec<Result<vision::Page, VisionError>> {
     reread_as(images, "Quillwort")
 }
 
@@ -178,7 +181,10 @@ fn reread_as(images: &[Vec<u8>], text: &str) -> Vec<Result<vision::Page, VisionE
 
 /// A second pass whose two reads disagree: the enlarged crop reads another
 /// word.
-fn reread_disagreeing(images: &[Vec<u8>]) -> Vec<Result<vision::Page, VisionError>> {
+fn reread_disagreeing(
+    images: &[Vec<u8>],
+    _stop: Option<&AtomicBool>,
+) -> Vec<Result<vision::Page, VisionError>> {
     images
         .iter()
         .enumerate()
@@ -189,7 +195,10 @@ fn reread_disagreeing(images: &[Vec<u8>]) -> Vec<Result<vision::Page, VisionErro
         .collect()
 }
 
-fn reread_failing(images: &[Vec<u8>]) -> Vec<Result<vision::Page, VisionError>> {
+fn reread_failing(
+    images: &[Vec<u8>],
+    _stop: Option<&AtomicBool>,
+) -> Vec<Result<vision::Page, VisionError>> {
     images
         .iter()
         .map(|_| Err(VisionError::UndecodableImage))
@@ -682,9 +691,12 @@ fn a_page_that_cannot_be_tried_says_why() {
 
 static REREADS: AtomicUsize = AtomicUsize::new(0);
 
-fn reread_counted(images: &[Vec<u8>]) -> Vec<Result<vision::Page, VisionError>> {
+fn reread_counted(
+    images: &[Vec<u8>],
+    _stop: Option<&AtomicBool>,
+) -> Vec<Result<vision::Page, VisionError>> {
     REREADS.fetch_add(1, Ordering::SeqCst);
-    reread_quillwort(images)
+    reread_quillwort(images, None)
 }
 
 #[test]
@@ -1015,8 +1027,11 @@ fn the_report_line_holds_counts_and_text_only_when_asked() {
 
 /// The second pass, where the second image of every call did not answer in
 /// time (twice: what the watched pool gives).
-fn reread_timing_out(images: &[Vec<u8>]) -> Vec<Result<vision::Page, VisionError>> {
-    let mut read = reread_quillwort(images);
+fn reread_timing_out(
+    images: &[Vec<u8>],
+    _stop: Option<&AtomicBool>,
+) -> Vec<Result<vision::Page, VisionError>> {
+    let mut read = reread_quillwort(images, None);
     if let Some(second) = read.get_mut(1) {
         *second = Err(VisionError::TimedOut {
             limit: std::time::Duration::from_secs(130),

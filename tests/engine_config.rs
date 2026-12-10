@@ -351,6 +351,84 @@ fn the_daemon_flags_set_the_strip_options() {
     assert!(error.to_string().contains("paddle_strip_lines"), "{error}");
 }
 
+// ---- larger Paddle requests (one batch by default) ----------------------------
+
+#[test]
+fn paddle_requests_hold_one_batch_unless_the_option_asks_for_more() {
+    let dirs = Dirs::new();
+    let paddle = |json: &str| {
+        let c = resolve(json, &dirs.home()).unwrap();
+        let limits = c.job_settings().unwrap().readers[0].request_limit();
+        (c.paddle_request_items, limits)
+    };
+    let readers = format!(
+        r#""engine_dir": "{}", "readers": ["engine:paddle#{}"]"#,
+        dirs.engines().display(),
+        dirs.model()
+    );
+    assert_eq!(paddle(&format!("{{{readers}}}")), (48, Some(48)));
+    let c = resolve("{}", &dirs.home()).unwrap();
+    let printed: Value = serde_json::from_str(&c.to_json()).unwrap();
+    assert_eq!(printed["paddle_request_items"], 48);
+    let opted = format!(r#"{{"paddle_request_items": 256, {readers}}}"#);
+    assert_eq!(paddle(&opted), (256, Some(256)));
+    let c = resolve(&opted, &dirs.home()).unwrap();
+    assert_eq!(resolve(&c.to_json(), &dirs.home()).unwrap(), c);
+    for bad in ["47", "257", "0", "-1", "100.5", "\"many\""] {
+        let json = format!(r#"{{"paddle_request_items": {bad}}}"#);
+        let error = resolve(&json, &dirs.home()).expect_err(&json);
+        assert!(error.contains("paddle_request_items"), "{json}: {error}");
+    }
+    // The daemon's flag, once only.
+    let args = parse_flags(&os(&["--paddle-request-items", "128"])).unwrap();
+    let c = Config::resolve(args.flags, Some(&dirs.home())).unwrap();
+    assert_eq!(c.paddle_request_items, 128);
+    assert!(
+        parse_flags(&os(&[
+            "--paddle-request-items",
+            "64",
+            "--paddle-request-items",
+            "64"
+        ]))
+        .is_err()
+    );
+    // `scand scan` and `scand process` take it too, within its range.
+    let spec = format!("engine:paddle#{}", dirs.model());
+    let engines = dirs.engines().display().to_string();
+    let scan = |n: &str| {
+        scand::scan::cli::parse_args(&os(&[
+            "10.0.0.2",
+            "--engine-dir",
+            &engines,
+            "--reader",
+            &spec,
+            "--paddle-request-items",
+            n,
+        ]))
+    };
+    let args = scan("200").unwrap();
+    assert_eq!(args.readers[0].request_limit(), Some(200));
+    let error = scan("300").err().expect("out of range");
+    assert!(error.contains("--paddle-request-items"), "{error}");
+    let process = |n: &str| {
+        scand::pipeline::cli::parse_args(&os(&[
+            "--out",
+            "o.pdf",
+            "--engine-dir",
+            &engines,
+            "--reader",
+            &spec,
+            "--paddle-request-items",
+            n,
+            "page.jpg",
+        ]))
+    };
+    let args = process("96").unwrap();
+    assert_eq!(args.readers[0].request_limit(), Some(96));
+    let error = process("12").err().expect("out of range");
+    assert!(error.contains("--paddle-request-items"), "{error}");
+}
+
 /// What `scand scan` and `scand process` say to the strip options.
 #[test]
 fn the_command_lines_take_the_strip_options_and_refuse_strips_with_the_default_floor() {

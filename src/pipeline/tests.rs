@@ -19,6 +19,7 @@ mod blocks;
 mod masks;
 mod missed;
 mod orient;
+mod schedule;
 mod strips;
 mod textlayer;
 

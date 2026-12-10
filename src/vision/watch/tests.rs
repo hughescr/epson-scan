@@ -1,12 +1,12 @@
 //! The time limit with stand-in readers that block: no test waits for more
 //! than a few hundred milliseconds of limits.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::{Deadline, MakeReader, PageRead, ReadKind, read_watched};
+use super::{Deadline, MakeReader, PageRead, ReadKind, read_watched, read_watched_until};
 use crate::vision::{Page, VisionError};
 
 /// The limit of every read in these tests.
@@ -115,6 +115,67 @@ fn bench_with(
         }) as Box<dyn PageRead>)
     });
     (bench, make, open)
+}
+
+#[test]
+fn a_stop_during_a_stuck_read_ends_the_wait_and_abandons_nothing() {
+    // `b` blocks for good; the limit is long, so only the stop can end it.
+    let (bench, make, open) = bench("b", 1);
+    let noted = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let started = std::time::Instant::now();
+    let watched = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // Once `b` is being read, stop.
+            while !bench.reads.lock().unwrap().iter().any(|(_, i)| i == b"b") {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            stop.store(true, Ordering::SeqCst);
+        });
+        read_watched_until(
+            &images(&["a", "b", "c", "d"]),
+            1,
+            &|_| Duration::from_secs(60),
+            &make,
+            &|| {
+                noted.fetch_add(1, Ordering::SeqCst);
+            },
+            Some(&stop),
+        )
+    });
+    // Within about one slice of the stop, without a minute's limit.
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(watched.abandoned, 0);
+    assert_eq!(noted.load(Ordering::SeqCst), 0);
+    assert!(watched.pages[0].is_ok());
+    // The stuck image and those never sent are not read, and none is a
+    // timeout; `c` and `d` never reached a reader.
+    for page in &watched.pages[1..] {
+        assert!(matches!(page, Err(VisionError::Request(_))), "{page:?}");
+    }
+    let reads = bench.reads.lock().unwrap().clone();
+    assert!(
+        reads.iter().all(|(_, i)| i != b"c" && i != b"d"),
+        "{reads:?}"
+    );
+    drop(open);
+}
+
+#[test]
+fn a_stop_set_before_the_call_sends_nothing() {
+    let (bench, make, open) = bench("none", 0);
+    let stop = AtomicBool::new(true);
+    let watched = read_watched_until(
+        &images(&["a", "b"]),
+        2,
+        &|_| LIMIT,
+        &make,
+        &quiet,
+        Some(&stop),
+    );
+    assert!(watched.pages.iter().all(Result::is_err));
+    assert!(bench.reads.lock().unwrap().is_empty());
+    drop(open);
 }
 
 #[test]

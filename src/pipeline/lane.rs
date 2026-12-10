@@ -10,11 +10,21 @@
 //!
 //! Batches arrive as the producer fills them (a block batch is sent as soon
 //! as enough crops are cut), so the first engine batch starts while later
-//! pages are still being cut. Once the run's stop flag is set, the lane
-//! starts no new batch: every batch still queued or sent later fails
-//! ([`ReadError::Stopped`]) without a call.
+//! pages are still being cut. By default every batch is one call, in the
+//! order the batches were queued. A reader whose [`Reader::request_limit`]
+//! is above its batch limit (only `engine:paddle` with the opt-in
+//! `paddle_request_items` above 48) has the batches of its own that are
+//! already queued behind the one the lane takes joined to it, in their
+//! order, up to that limit: one call, so the engine plans its own batches
+//! across all of them and overlaps them. The joined call runs before the
+//! other readers' batches queued between its parts (the lane is then not
+//! first in, first out), and fails or succeeds as one: a request that fails
+//! as a whole fails every item of every joined batch. Once the run's stop
+//! flag is set, the lane starts no new batch: every batch still queued or
+//! sent later fails ([`ReadError::Stopped`]) without a call, and the call in
+//! flight is given the flag ([`Reader::read_batch_until`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
@@ -56,20 +66,43 @@ pub(super) struct Batch<'a> {
 /// in the block.
 type HeldStrips = HashMap<(usize, usize, Option<usize>), Vec<(usize, ReadOutcome)>>;
 
+/// One call the lane made: whose, how many items, and how long it took.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Call {
+    pub reader: usize,
+    pub items: usize,
+    pub elapsed: Duration,
+}
+
 /// The lane's body: run every batch sent until the sender is dropped.
 /// `dpi` is the run's resolution; `t0` the start of the run; once `stop` is
-/// set, the batches that remain fail without a call.
+/// set, the batches that remain fail without a call. Returns the outcomes
+/// and the calls made, in order.
 pub(super) fn run(
     batches: &Receiver<Batch<'_>>,
     readers: &[Box<dyn Reader>],
     dpi: f64,
     t0: Instant,
     stop: Option<&AtomicBool>,
-) -> Vec<Done> {
+) -> (Vec<Done>, Vec<Call>) {
     let mut done = Vec::new();
+    let mut calls = Vec::new();
     // The strips read so far of each block that has some, by block.
     let mut strips = HeldStrips::new();
-    for batch in batches {
+    let joins = join_limits(readers);
+    // Batches received and not yet run, in order.
+    let mut queued: VecDeque<Batch<'_>> = VecDeque::new();
+    loop {
+        if queued.is_empty() {
+            match batches.recv() {
+                Ok(batch) => queued.push_back(batch),
+                Err(_) => break,
+            }
+        }
+        queued.extend(batches.try_iter());
+        let Some(batch) = take_joined(&mut queued, &joins) else {
+            break;
+        };
         let Some(reader) = readers.get(batch.reader) else {
             continue;
         };
@@ -81,7 +114,13 @@ pub(super) fn run(
             let stopped = batch.items.iter().map(|_| Err(ReadError::Stopped));
             (stopped.collect(), Duration::ZERO)
         } else {
-            read_batch(reader.as_ref(), &batch.items, dpi)
+            let read = read_batch(reader.as_ref(), &batch.items, dpi, stop);
+            calls.push(Call {
+                reader: batch.reader,
+                items: batch.items.len(),
+                elapsed: read.1,
+            });
+            read
         };
         for (item, result) in batch.items.iter().zip(results) {
             let outcome = ReadOutcome {
@@ -123,7 +162,48 @@ pub(super) fn run(
             shown: false,
         });
     }
-    done
+    (done, calls)
+}
+
+/// Per reader position, how many items its joined batches may hold: its
+/// request limit if that is above its batch limit, else `None` (its batches
+/// are never joined). A panic in either method counts as `None`.
+pub(super) fn join_limits(readers: &[Box<dyn Reader>]) -> Vec<Option<usize>> {
+    readers
+        .iter()
+        .map(|r| {
+            let batch = catch_unwind(AssertUnwindSafe(|| r.batch_limit()))
+                .ok()
+                .flatten()?;
+            let request = catch_unwind(AssertUnwindSafe(|| r.request_limit()))
+                .ok()
+                .flatten()?;
+            (request > batch.max(1)).then_some(request)
+        })
+        .collect()
+}
+
+/// The next call to make from `queued`: its first batch, joined by the later
+/// batches of the same reader (in their order) while the items stay within
+/// the reader's join limit (`joins`); the first that would not fit stops
+/// the joining. Other readers' batches stay queued in their order.
+pub(super) fn take_joined<'a>(
+    queued: &mut VecDeque<Batch<'a>>,
+    joins: &[Option<usize>],
+) -> Option<Batch<'a>> {
+    let mut batch = queued.pop_front()?;
+    let Some(limit) = joins.get(batch.reader).copied().flatten() else {
+        return Some(batch);
+    };
+    while let Some(at) = queued.iter().position(|b| b.reader == batch.reader) {
+        if batch.items.len() + queued[at].items.len() > limit {
+            break;
+        }
+        if let Some(next) = queued.remove(at) {
+            batch.items.extend(next.items);
+        }
+    }
+    Some(batch)
 }
 
 /// One block's outcome from the outcomes of its strips (`count` of them, or
@@ -200,6 +280,7 @@ fn read_batch(
     reader: &dyn Reader,
     items: &[Item<'_>],
     dpi: f64,
+    stop: Option<&AtomicBool>,
 ) -> (Vec<Result<String, ReadError>>, Duration) {
     let started = Instant::now();
     let batch: Vec<BatchItem<'_>> = items
@@ -213,7 +294,7 @@ fn read_batch(
             }
         })
         .collect();
-    let mut results = catch_unwind(AssertUnwindSafe(|| reader.read_batch(&batch)))
+    let mut results = catch_unwind(AssertUnwindSafe(|| reader.read_batch_until(&batch, stop)))
         .unwrap_or_else(|_| batch.iter().map(|_| Err(ReadError::Panicked)).collect());
     results.truncate(items.len());
     results.resize_with(items.len(), || {

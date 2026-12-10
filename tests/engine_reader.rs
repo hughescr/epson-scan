@@ -167,6 +167,9 @@ fn fake_server(engine: &str, model: &Path) -> ExitCode {
     let protocol = if mode == "bad-hello" { 99 } else { 1 };
     let limits = if mode == "small-limits" {
         json!({"max_items": 256, "max_item_bytes": 4, "max_request_bytes": 8})
+    } else if mode.starts_with("max-items-100") {
+        json!({"max_items": 100, "max_item_bytes": 67_108_864_u64,
+               "max_request_bytes": 1_073_741_824_u64})
     } else {
         json!({"max_items": 256, "max_item_bytes": 67_108_864_u64,
                "max_request_bytes": 1_073_741_824_u64})
@@ -191,6 +194,18 @@ fn fake_server(engine: &str, model: &Path) -> ExitCode {
                     .map(|i| json!({"id": i, "text": "early"}))
                     .collect();
                 result(&mut out, &header["id"], &items);
+            }
+            std::thread::sleep(Duration::from_secs(600));
+            return ExitCode::SUCCESS;
+        }
+        // Reads the whole request, writes the start of a reply frame, and
+        // says no more.
+        "partial-reply" => {
+            if let Some((header, _, _)) = read_request(&mut input) {
+                out.write_all(&1000u32.to_be_bytes()).unwrap();
+                out.write_all(b"{\"type\":\"result\",\"id\":").unwrap();
+                out.flush().unwrap();
+                log(model, &format!("{engine} half-replied {}", header["id"]));
             }
             std::thread::sleep(Duration::from_secs(600));
             return ExitCode::SUCCESS;
@@ -236,6 +251,12 @@ fn fake_server(engine: &str, model: &Path) -> ExitCode {
             .iter()
             .map(|i| i["id"].clone())
             .collect();
+        // The first server dies on the request that holds a `CRASH` item
+        // (any mode ending in `crash-on-marker`); a later one reads it.
+        if mode.ends_with("crash-on-marker") && starts == 0 && images.iter().any(|i| i == b"CRASH")
+        {
+            return ExitCode::from(3);
+        }
         match mode {
             "crash" => return ExitCode::from(3),
             "crash-once" if starts == 0 => return ExitCode::from(3),
@@ -332,6 +353,41 @@ fn fake_server(engine: &str, model: &Path) -> ExitCode {
                 }
                 std::thread::sleep(Duration::from_millis(300));
                 let _ = fs::remove_file(&mark);
+                let items: Vec<Value> = ids
+                    .iter()
+                    .zip(&images)
+                    .map(|(i, image)| echo_item(i, image))
+                    .collect();
+                result(&mut out, &id, &items);
+            }
+            // Echoes, and writes its timings on stderr as the real servers
+            // do, after a line with words from a page that must never be
+            // forwarded.
+            "echo-timed" => {
+                let n = images.len();
+                let mut err = io::stderr().lock();
+                let _ = writeln!(err, "{engine}-serve: Quillwort from the page");
+                if engine == "paddle" {
+                    let _ = writeln!(
+                        err,
+                        "paddle-serve: timings: {n} crops, 1 batches, {} patches, 9 steps, \
+                         40 tokens, 0 regrows; preprocess 0.010, vision 0.020 (wait 0.030), \
+                         prefill 0.040, decode 0.050, wall 0.200 s",
+                        n * 100
+                    );
+                } else {
+                    let _ = writeln!(
+                        err,
+                        "ovis-serve: timings: {n} pages, {n} rows, 9 steps, 40 tokens; prep \
+                         0.010 (wait 0.001), vision 0.020, embed 0.002, prefill 0.040, decode \
+                         0.050 gpu / 0.060 wall, detok 0.001, total 0.200 s"
+                    );
+                }
+                let _ = writeln!(
+                    err,
+                    "{engine}-serve: request {id}: {n} items, {n} ok, 0 failed, 0.20 s"
+                );
+                drop(err);
                 let items: Vec<Value> = ids
                     .iter()
                     .zip(&images)
@@ -822,6 +878,323 @@ fn the_servers_limits_are_kept() {
         .collect();
     assert_eq!(sizes, ["2", "1"]);
     assert_eq!(f.count("paddle start"), 1);
+}
+
+/// The sizes of the requests the fake server got, in order.
+fn request_sizes(f: &Fixture, engine: &str) -> Vec<usize> {
+    f.log()
+        .iter()
+        .filter_map(|l| l.strip_prefix(&format!("{engine} request ")))
+        .map(|rest| rest.split(' ').next().unwrap().parse().unwrap())
+        .collect()
+}
+
+fn a_paddle_request_holds_one_batch_unless_larger_requests_are_opted_in() {
+    let f = Fixture::new("echo");
+    // By default a request is one batch: 48 crops, 64 pages.
+    let reader = f.reader(EngineKind::Paddle);
+    assert_eq!(reader.batch_limit(), Some(48));
+    assert_eq!(reader.request_limit(), Some(48));
+    assert_eq!(f.reader(EngineKind::Ovis).request_limit(), Some(64));
+    let texts: Vec<String> = (0..100).map(|n| format!("crop {n}")).collect();
+    let images: Vec<&[u8]> = texts.iter().map(String::as_bytes).collect();
+    let expected: Vec<&str> = texts.iter().map(String::as_str).collect();
+    assert_eq!(reader.read_batch(&items(&images)), ok(&expected));
+    assert_eq!(request_sizes(&f, "paddle"), [48, 48, 4]);
+    // `paddle_request_items` as a spec gives it: the default, then 256.
+    let spec = |request_items: u32| {
+        let options = EngineOptions {
+            paddle_request_items: request_items,
+            ..f.options()
+        };
+        let spec = parse_spec(&f.spec("paddle"), &options).unwrap();
+        let reader = spec.build();
+        (reader.batch_limit(), reader.request_limit())
+    };
+    assert_eq!(spec(48), (Some(48), Some(48)));
+    assert_eq!(spec(256), (Some(48), Some(256)));
+
+    // Opted in: requests of up to 256 (the protocol's limit).
+    let f = Fixture::new("echo");
+    let reader = f.reader(EngineKind::Paddle).with_request_limit(256);
+    assert_eq!(reader.request_limit(), Some(256));
+    let texts: Vec<String> = (0..300).map(|n| format!("crop {n}")).collect();
+    let images: Vec<&[u8]> = texts.iter().map(String::as_bytes).collect();
+    let results = reader.read_batch(&items(&images));
+    let expected: Vec<&str> = texts.iter().map(String::as_str).collect();
+    assert_eq!(results, ok(&expected));
+    assert_eq!(request_sizes(&f, "paddle"), [256, 44]);
+    // Each request's deadline is the timeout plus 5 s for each of its items.
+    let reader = reader.with_per_item(Duration::from_secs(5));
+    assert_eq!(
+        reader.batch_deadline(256),
+        Duration::from_secs(10 + 5 * 256)
+    );
+    assert_eq!(f.count("paddle start"), 1);
+}
+
+fn a_server_that_takes_fewer_items_gets_requests_of_its_own_limit() {
+    let f = Fixture::new("max-items-100");
+    let reader = f.reader(EngineKind::Paddle).with_request_limit(256);
+    let texts: Vec<String> = (0..150).map(|n| format!("crop {n}")).collect();
+    let images: Vec<&[u8]> = texts.iter().map(String::as_bytes).collect();
+    let results = reader.read_batch(&items(&images));
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    assert_eq!(request_sizes(&f, "paddle"), [100, 50]);
+}
+
+fn a_failed_item_of_a_large_request_costs_only_itself() {
+    let f = Fixture::new("echo");
+    let reader = f.reader(EngineKind::Paddle).with_request_limit(256);
+    let texts: Vec<String> = (0..200)
+        .map(|n| match n {
+            77 => "ERR:not a PNG".to_owned(),
+            150 => "TRUNC".to_owned(),
+            _ => format!("crop {n}"),
+        })
+        .collect();
+    let images: Vec<&[u8]> = texts.iter().map(String::as_bytes).collect();
+    let results = reader.read_batch(&items(&images));
+    assert_eq!(request_sizes(&f, "paddle"), [200]);
+    for (n, result) in results.iter().enumerate() {
+        match n {
+            77 => assert!(matches!(result, Err(ReadError::Engine(_))), "{result:?}"),
+            150 => assert!(matches!(result, Err(ReadError::Truncated(_))), "{result:?}"),
+            _ => assert_eq!(result.as_deref(), Ok(texts[n].as_str())),
+        }
+    }
+}
+
+/// 144 crops (three batches of 48) with `CRASH` as crop 48, the first of
+/// the second batch.
+fn three_batches_with_a_crash() -> Vec<String> {
+    (0..144)
+        .map(|n| {
+            if n == 48 {
+                "CRASH".to_owned()
+            } else {
+                format!("crop {n}")
+            }
+        })
+        .collect()
+}
+
+/// The crops of `results` that failed, by position.
+fn failed(results: &[Result<String, ReadError>]) -> Vec<usize> {
+    results
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.is_err())
+        .map(|(n, _)| n)
+        .collect()
+}
+
+fn a_server_crash_loses_the_crops_of_its_request_and_joining_makes_that_request_larger() {
+    let texts = three_batches_with_a_crash();
+    let images: Vec<&[u8]> = texts.iter().map(String::as_bytes).collect();
+    let lost = |results: &[Result<String, ReadError>], range: std::ops::Range<usize>| {
+        assert_eq!(failed(results), range.clone().collect::<Vec<_>>());
+        for n in range {
+            assert!(
+                matches!(results[n], Err(ReadError::Protocol(_))),
+                "{:?}",
+                results[n]
+            );
+        }
+    };
+
+    // The default: the lane hands the reader one batch per call, and each
+    // is one request. The crash costs the second batch only; the restarted
+    // server reads the third.
+    let f = Fixture::new("crash-on-marker");
+    let reader = f.reader(EngineKind::Paddle);
+    let mut results = Vec::new();
+    for batch in images.chunks(48) {
+        results.extend(reader.read_batch(&items(batch)));
+    }
+    lost(&results, 48..96);
+    assert_eq!(results[0].as_deref(), Ok("crop 0"));
+    assert_eq!(results[143].as_deref(), Ok("crop 143"));
+    assert_eq!(request_sizes(&f, "paddle"), [48, 48, 48]);
+    assert_eq!(f.count("paddle start"), 2);
+
+    // Joining opted in: the lane hands the three batches as one call, which
+    // is one request, and the crash costs all 144 crops.
+    let f = Fixture::new("crash-on-marker");
+    let reader = f.reader(EngineKind::Paddle).with_request_limit(256);
+    let results = reader.read_batch(&items(&images));
+    lost(&results, 0..144);
+    assert_eq!(request_sizes(&f, "paddle"), [144]);
+    // The restarted server reads the next call of the document.
+    let results = reader.read_batch(&items(&images));
+    assert!(failed(&results).is_empty(), "{results:?}");
+    assert_eq!(f.count("paddle start"), 2);
+    // And so does the next document.
+    reader.begin_document();
+    let results = reader.read_batch(&items(&images));
+    assert!(failed(&results).is_empty(), "{results:?}");
+    assert_eq!(request_sizes(&f, "paddle"), [144, 144, 144]);
+
+    // A server that takes at most 100 items: the joined call goes as
+    // requests of 100 and 44; the crash costs the first 100, and the
+    // restarted server reads the last 44.
+    let f = Fixture::new("max-items-100-crash-on-marker");
+    let reader = f.reader(EngineKind::Paddle).with_request_limit(256);
+    let results = reader.read_batch(&items(&images));
+    lost(&results, 0..100);
+    assert_eq!(results[100].as_deref(), Ok("crop 100"));
+    assert_eq!(request_sizes(&f, "paddle"), [100, 44]);
+    assert_eq!(f.count("paddle start"), 2);
+    reader.begin_document();
+    let results = reader.read_batch(&items(&images));
+    assert!(failed(&results).is_empty(), "{results:?}");
+}
+
+fn a_stop_gives_up_the_request_in_flight_and_kills_its_server() {
+    let f = Fixture::new("hang");
+    let reader = f
+        .reader(EngineKind::Paddle)
+        .with_timeout(Duration::from_secs(60));
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let job = scope.spawn(|| reader.read_batch_until(&items(&[b"a", b"b"]), Some(&stop)));
+        let until = Instant::now() + Duration::from_secs(10);
+        while pids(&f, "paddle pids ").len() < 2 {
+            assert!(Instant::now() < until, "the request never started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let stopped_at = Instant::now();
+        stop.store(true, Ordering::SeqCst);
+        let results = job.join().unwrap();
+        let took = stopped_at.elapsed();
+        assert!(
+            results.iter().all(|r| matches!(r, Err(ReadError::Stopped))),
+            "{results:?}"
+        );
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    });
+    for pid in pids(&f, "paddle pids ") {
+        assert!(gone(pid), "process {pid} outlived the stop");
+    }
+    // No request starts once the flag is set.
+    f.set_mode("echo");
+    let results = reader.read_batch_until(&items(&[b"c"]), Some(&stop));
+    assert!(matches!(results[0], Err(ReadError::Stopped)), "{results:?}");
+    assert_eq!(f.count("paddle start"), 1);
+}
+
+/// Run `reader` on `images` under a stop flag set once the fake server's
+/// log has a line starting with `ready`; returns the results and how long
+/// the call took after the stop.
+fn stopped_once(
+    f: &Fixture,
+    reader: &EngineReader,
+    images: &[&[u8]],
+    ready: &str,
+) -> (Vec<Result<String, ReadError>>, Duration) {
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let job = scope.spawn(|| reader.read_batch_until(&items(images), Some(&stop)));
+        let until = Instant::now() + Duration::from_secs(10);
+        while f.count(ready) == 0 {
+            assert!(Instant::now() < until, "never {ready}: {:?}", f.log());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let stopped_at = Instant::now();
+        stop.store(true, Ordering::SeqCst);
+        let results = job.join().unwrap();
+        (results, stopped_at.elapsed())
+    })
+}
+
+/// After a stop killed `reader`'s server, the document still has its one
+/// restart: two crashing servers start before the third request is refused
+/// (a stop counted as a failure would leave room for one).
+fn the_stop_used_no_restart(f: &Fixture, reader: &EngineReader, kind: &str) {
+    let starts = f.count(&format!("{kind} start"));
+    f.set_mode("crash");
+    for _ in 0..2 {
+        let results = reader.read_batch(&items(&[b"a"]));
+        assert!(
+            matches!(results[0], Err(ReadError::Protocol(_))),
+            "{results:?}"
+        );
+    }
+    let results = reader.read_batch(&items(&[b"a"]));
+    assert!(
+        matches!(results[0], Err(ReadError::Spawn(_))),
+        "{results:?}"
+    );
+    assert_eq!(f.count(&format!("{kind} start")), starts + 2);
+}
+
+fn a_stop_during_a_partial_write_gives_up_the_request_without_using_the_restart() {
+    let f = Fixture::new("stall-mid-payload");
+    let reader = f
+        .reader(EngineKind::Paddle)
+        .with_timeout(Duration::from_secs(60));
+    let big = big_image();
+    let (results, took) = stopped_once(&f, &reader, &[&big], "paddle stalled");
+    assert!(matches!(results[0], Err(ReadError::Stopped)), "{results:?}");
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    let first = pids(&f, "paddle start ");
+    assert!(gone(first[0]), "the server still runs");
+    the_stop_used_no_restart(&f, &reader, "paddle");
+}
+
+fn a_stop_during_a_partial_reply_gives_up_the_request_without_using_the_restart() {
+    let f = Fixture::new("partial-reply");
+    let reader = f
+        .reader(EngineKind::Paddle)
+        .with_timeout(Duration::from_secs(60));
+    let (results, took) = stopped_once(&f, &reader, &[b"a", b"b"], "paddle half-replied");
+    assert!(
+        results.iter().all(|r| matches!(r, Err(ReadError::Stopped))),
+        "{results:?}"
+    );
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    let first = pids(&f, "paddle start ");
+    assert!(gone(first[0]), "the server still runs");
+    the_stop_used_no_restart(&f, &reader, "paddle");
+}
+
+fn a_stop_while_waiting_for_the_gpu_fails_the_items_without_a_request() {
+    // One reader holds the GPU in a request that hangs.
+    let busy = Fixture::new("hang");
+    let holder = busy
+        .reader(EngineKind::Paddle)
+        .with_timeout(Duration::from_secs(60));
+    let waiting = Fixture::new("echo");
+    let other = waiting.reader(EngineKind::Ovis);
+    let held = std::sync::atomic::AtomicBool::new(false);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let holding = scope.spawn(|| holder.read_batch_until(&items(&[b"a"]), Some(&held)));
+        let until = Instant::now() + Duration::from_secs(10);
+        while pids(&busy, "paddle pids ").len() < 2 {
+            assert!(Instant::now() < until, "the request never started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The other document's reader waits for the GPU; its stop ends the
+        // wait at once, and it starts no server and sends nothing.
+        let job = scope.spawn(|| other.read_batch_until(&items(&[b"x", b"y"]), Some(&stop)));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!job.is_finished(), "it did not wait for the GPU");
+        let stopped_at = Instant::now();
+        stop.store(true, Ordering::SeqCst);
+        let results = job.join().unwrap();
+        let took = stopped_at.elapsed();
+        held.store(true, Ordering::SeqCst);
+        let _ = holding.join().unwrap();
+        assert!(
+            results.iter().all(|r| matches!(r, Err(ReadError::Stopped))),
+            "{results:?}"
+        );
+        assert!(took < Duration::from_secs(1), "{took:?}");
+    });
+    assert_eq!(waiting.count("ovis start"), 0);
+    // Without a stop it reads as ever once the GPU is free.
+    assert_eq!(other.read_batch(&items(&[b"x"])), ok(&["x"]));
 }
 
 fn two_documents_at_once_never_share_the_gpu() {
@@ -1751,6 +2124,133 @@ fn engine_readings_are_sanitised_and_vote() {
     assert_eq!(summary.disputed.len(), 0, "{summary}");
 }
 
+fn each_request_gets_one_timing_line_of_numbers_only() {
+    let f = Fixture::new("echo-timed");
+    let reader = f.reader(EngineKind::Paddle);
+    assert_eq!(reader.read_batch(&items(&[b"a", b"b"])), ok(&["a", "b"]));
+    assert_eq!(reader.read_batch(&items(&[b"c"])), ok(&["c"]));
+    let lines = reader.take_timings();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(
+        lines[0].starts_with(
+            "engine request: engine:paddle #0: 2 items sent; 2 crops, 1 batches, 200 patches, \
+             9 steps, 40 tokens, 0 regrows; preparation 0.010 s, vision 0.020 s (waited 0.030 \
+             s), prefill 0.040 s, decode 0.050 s, wall 0.200 s; server 0.20 s; host "
+        ),
+        "{lines:?}"
+    );
+    assert!(lines[1].contains("#1: 1 items sent; 1 crops,"), "{lines:?}");
+    // The line with the page's words never reaches a report.
+    assert!(lines.iter().all(|l| !l.contains("Quillwort")), "{lines:?}");
+    assert_eq!(reader.take_timings(), Vec::<String>::new());
+
+    let ovis = f.reader(EngineKind::Ovis);
+    assert_eq!(ovis.read_batch(&items(&[b"p"])), ok(&["p"]));
+    let lines = ovis.take_timings();
+    assert_eq!(lines.len(), 1);
+    assert!(
+        lines[0].contains(
+            "1 pages, 1 rows, 9 steps, 40 tokens; preparation 0.010 s (waited 0.001 s), vision \
+             0.020 s, embed 0.002 s, prefill 0.040 s, decode 0.050 s (wall 0.060 s), detok \
+             0.001 s, wall 0.200 s"
+        ),
+        "{lines:?}"
+    );
+
+    // A server that writes no timings: the line says so, with the host's
+    // time; a failed request says it failed.
+    let plain = Fixture::new("echo");
+    let reader = plain.reader(EngineKind::Paddle);
+    assert_eq!(reader.read_batch(&items(&[b"a"])), ok(&["a"]));
+    let lines = reader.take_timings();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].starts_with(
+            "engine request: engine:paddle #0: 1 items sent; no phase timings from the server; \
+             host "
+        ),
+        "{lines:?}"
+    );
+    let crashing = Fixture::new("crash");
+    let reader = crashing.reader(EngineKind::Paddle);
+    assert!(reader.read_batch(&items(&[b"b"]))[0].is_err());
+    let lines = reader.take_timings();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].starts_with(
+            "engine request: engine:paddle #0: 1 items sent, failed; no phase timings from the \
+             server; host "
+        ),
+        "{lines:?}"
+    );
+}
+
+fn a_run_logs_its_engine_requests_and_stage_timings_without_text() {
+    let f = Fixture::new("echo-timed");
+    let out = f.root.join("out.pdf");
+    let manifest = env!("CARGO_MANIFEST_DIR");
+    let page = format!("{manifest}/tests/fixtures/vision/upright.jpg");
+    let args: Vec<OsString> = [
+        "--out",
+        &out.display().to_string(),
+        "--engine-dir",
+        &f.engines.display().to_string(),
+        "--reader",
+        &f.spec("paddle"),
+        "--reader",
+        &f.spec("ovis"),
+        "--no-recover-missed",
+        &page,
+    ]
+    .iter()
+    .map(OsString::from)
+    .collect();
+    let mut err = Vec::new();
+    let status = run_with(&args, &mut err, &|images| {
+        images
+            .iter()
+            .map(|_| {
+                Ok(vision::Page {
+                    width: 900,
+                    height: 360,
+                    lines: vec![line("Complete Template", 20.0, 20.0)],
+                })
+            })
+            .collect()
+    });
+    let err = String::from_utf8_lossy(&err);
+    assert_eq!(status, 0, "{err}");
+    let requests: Vec<&str> = err
+        .lines()
+        .filter(|l| l.starts_with("engine request: "))
+        .collect();
+    assert_eq!(requests.len(), 2, "{err}");
+    let paddle = f.spec("paddle");
+    let ovis = f.spec("ovis");
+    assert!(
+        requests[0].starts_with(&format!(
+            "engine request: {paddle} #0: 1 items sent; 1 crops"
+        )),
+        "{err}"
+    );
+    assert!(
+        requests[1].starts_with(&format!("engine request: {ovis} #0: 1 items sent; 1 pages")),
+        "{err}"
+    );
+    let lanes = format!("timings: lane wait after the cutting: {paddle} ");
+    for stage in [
+        "timings: vision pass 1 ",
+        "; layout+crop+encode ",
+        "; correction ",
+        &lanes,
+        "timings: PDF write ",
+    ] {
+        assert!(err.contains(stage), "{stage}: {err}");
+    }
+    assert!(!err.contains("Quillwort"), "{err}");
+    assert!(!err.contains("Complete"), "document text in the log: {err}");
+}
+
 fn a_failing_engine_still_publishes_the_document() {
     let f = Fixture::new("crash");
     let out = f.root.join("out.pdf");
@@ -1823,6 +2323,14 @@ const TESTS: &[(&str, fn())] = tests![
     a_frame_no_request_asked_for_breaks_the_protocol,
     a_server_whose_engine_panicked_is_never_used_again,
     the_servers_limits_are_kept,
+    a_paddle_request_holds_one_batch_unless_larger_requests_are_opted_in,
+    a_server_that_takes_fewer_items_gets_requests_of_its_own_limit,
+    a_failed_item_of_a_large_request_costs_only_itself,
+    a_server_crash_loses_the_crops_of_its_request_and_joining_makes_that_request_larger,
+    a_stop_gives_up_the_request_in_flight_and_kills_its_server,
+    a_stop_during_a_partial_write_gives_up_the_request_without_using_the_restart,
+    a_stop_during_a_partial_reply_gives_up_the_request_without_using_the_restart,
+    a_stop_while_waiting_for_the_gpu_fails_the_items_without_a_request,
     two_documents_at_once_never_share_the_gpu,
     a_server_starts_from_its_resolved_path_with_a_minimal_environment,
     an_empty_batch_starts_nothing,
@@ -1843,6 +2351,8 @@ const TESTS: &[(&str, fn())] = tests![
     an_old_server_is_refused_a_lowered_floor_before_any_page_is_sent,
     strips_are_asked_for_only_by_a_paddle_block_reader_with_the_small_floor,
     engine_readings_are_sanitised_and_vote,
+    each_request_gets_one_timing_line_of_numbers_only,
+    a_run_logs_its_engine_requests_and_stage_timings_without_text,
     a_failing_engine_still_publishes_the_document,
     // Last: it closes the process's registry of servers.
     stopping_the_servers_kills_every_one_and_starts_no_more,

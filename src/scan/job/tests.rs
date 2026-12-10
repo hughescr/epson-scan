@@ -1990,6 +1990,69 @@ fn a_failure_to_set_the_attribute_is_logged_once_without_text_and_the_publish_su
     assert!(ran.result.is_finished());
 }
 
+/// Twelve sides of every kind; with `broken`, the third one is not an image.
+fn mixed_sides(scratch: &Scratch, broken: bool) -> Spool {
+    let sides: &[&[u8]] = &[
+        TEXT_A, BLANK, TEXT_B, BLANK_GREY, PENCIL, BLANK, TEXT_A, BLANK, BLANK_GREY, TEXT_B, BLANK,
+        TEXT_A,
+    ];
+    let spool = spool_with(scratch, sides, false);
+    if broken {
+        // An undecodable side, as long as the manifest says.
+        let third = spool.dir().join("side-0003.jpg");
+        let len = usize::try_from(fs::metadata(&third).unwrap().len()).unwrap();
+        fs::write(&third, vec![b'x'; len]).unwrap();
+    }
+    spool
+}
+
+#[test]
+fn the_pixel_rule_judges_sides_in_parallel_with_the_verdicts_of_one_thread_in_order() {
+    let d = dirs();
+    let spool = mixed_sides(&d.scratch, true);
+    let records: Vec<crate::spool::SideRecord> = spool.completed().cloned().collect();
+    let params = crate::blank::Params {
+        max_dark_fraction: crate::blank::MAX_DARK_FRACTION,
+        ..crate::blank::Params::default()
+    };
+    let serial = super::judge_sides(&spool, &records, &params, 1, None);
+    assert_eq!(serial.len(), 12);
+    assert!(serial[2].is_err(), "{serial:?}");
+    assert!(serial.contains(&Ok(true)), "{serial:?}");
+    assert!(serial.contains(&Ok(false)), "{serial:?}");
+    for workers in [0, 2, 3, 8, 64] {
+        assert_eq!(
+            super::judge_sides(&spool, &records, &params, workers, None),
+            serial,
+            "{workers} workers"
+        );
+    }
+}
+
+#[test]
+fn a_parallel_blank_check_drops_and_warns_as_a_serial_one() {
+    let job = |workers: usize| {
+        let d = dirs();
+        let vision = FakeVision::standard();
+        let mut s = settings(&d.out);
+        s.workers = workers;
+        let ran = run(mixed_sides(&d.scratch, false), complete(), &s, &vision);
+        let pages = match ran.result.document {
+            Document::Published { pages, .. } => pages,
+            other @ Document::NotPublished(_) => panic!("{other:?}"),
+        };
+        (
+            ran.result.blank_dropped,
+            ran.result.warnings,
+            vision.images_asked(),
+            pages,
+        )
+    };
+    let serial = job(1);
+    assert!(!serial.0.is_empty(), "{serial:?}");
+    assert_eq!(job(6), serial);
+}
+
 #[test]
 fn the_scanners_serial_number_is_nowhere_in_the_document() {
     let d = dirs();

@@ -381,6 +381,28 @@ pub fn recognize_pages<B>(
 where
     B: AsRef<[u8]> + Sync,
 {
+    recognize_pages_until(pages, options, workers, None)
+}
+
+/// [`recognize_pages`] under a stop flag ([`watch::read_watched_until`]):
+/// once `stop` is set no page is sent to Vision, the wait for the reads in
+/// flight ends within [`watch::STOP_SLICE`] without abandoning or counting
+/// any of them, and the pages not read get an error. A caller that sees
+/// the flag uses none of the results.
+///
+/// # Panics
+///
+/// As [`recognize_pages`].
+#[must_use]
+pub fn recognize_pages_until<B>(
+    pages: &[B],
+    options: &Options,
+    workers: usize,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+) -> Vec<Result<Page, VisionError>>
+where
+    B: AsRef<[u8]> + Sync,
+{
     if pages.is_empty() {
         return Vec::new();
     }
@@ -392,12 +414,13 @@ where
         TextRecognizer::new(&options).map(|r| Box::new(r) as Box<dyn watch::PageRead>)
     });
     let deadline = watch::deadline();
-    watch::read_watched(
+    watch::read_watched_until(
         pages,
         workers,
         &|image| deadline.for_image(image),
         &make,
         &watch::count_abandoned,
+        stop,
     )
     .pages
 }

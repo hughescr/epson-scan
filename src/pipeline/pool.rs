@@ -143,26 +143,6 @@ impl CropBudget {
             bytes: n,
         }
     }
-
-    /// Take `n` bytes now if they fit beside what is held, without waiting;
-    /// `None` if they do not.
-    pub(super) fn try_reserve(self: &Arc<Self>, n: usize) -> Option<Reservation> {
-        let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
-        if used.saturating_add(n) > self.limit {
-            return None;
-        }
-        *used = used.saturating_add(n);
-        drop(used);
-        Some(Reservation {
-            budget: Arc::clone(self),
-            bytes: n,
-        })
-    }
-
-    /// The most bytes it lets be held.
-    pub(super) fn limit(&self) -> usize {
-        self.limit
-    }
 }
 
 /// Bytes of a [`CropBudget`] held for work in progress, given back on drop.
@@ -310,6 +290,90 @@ pub(super) struct CloseOnDrop<'q, 'a>(pub &'q Queue<'a>);
 impl Drop for CloseOnDrop<'_, '_> {
     fn drop(&mut self) {
         self.0.close();
+    }
+}
+
+/// How the run's reader calls ended, as a [`Latch`] tells it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LaneEnd {
+    /// Every reader call of the run returned and the run goes on;
+    /// `stopped`: the run's stop flag was set by then.
+    Drained { stopped: bool },
+    /// The run is unwinding (a panic before every reader call was joined):
+    /// nothing more may be read for it.
+    Cancelled,
+}
+
+/// A gate that opens once, with how the readers ended, and then stays open:
+/// a thread waits on it until another opens it. The first opening counts.
+#[derive(Default)]
+pub(super) struct Latch {
+    end: Mutex<Option<LaneEnd>>,
+    opened: Condvar,
+    /// Threads waiting in [`Latch::wait`] (for tests' rendezvous).
+    waiting: Mutex<usize>,
+    arrived: Condvar,
+}
+
+impl Latch {
+    /// Open the gate with `end`, unless it is already open: every waiter goes
+    /// on, and no later wait waits.
+    pub(super) fn open(&self, end: LaneEnd) {
+        self.end
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert(end);
+        self.opened.notify_all();
+    }
+
+    /// How the readers ended, if the gate is open.
+    pub(super) fn peek(&self) -> Option<LaneEnd> {
+        *self.end.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Wait until the gate is open; how the readers ended.
+    pub(super) fn wait(&self) -> LaneEnd {
+        let mut end = self.end.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(end) = *end {
+            return end;
+        }
+        *self.waiting.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        self.arrived.notify_all();
+        let end = loop {
+            if let Some(end) = *end {
+                break end;
+            }
+            end = self
+                .opened
+                .wait(end)
+                .unwrap_or_else(PoisonError::into_inner);
+        };
+        *self.waiting.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+        end
+    }
+
+    /// Wait (at most `limit`) until a thread waits on the closed gate: the
+    /// test's rendezvous with a thread that must stop at it. `false` if none
+    /// came in time.
+    #[cfg(test)]
+    pub(super) fn wait_for_a_waiter(&self, limit: Duration) -> bool {
+        let waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        let (waiting, _) = self
+            .arrived
+            .wait_timeout_while(waiting, limit, |n| *n == 0)
+            .unwrap_or_else(PoisonError::into_inner);
+        *waiting > 0
+    }
+}
+
+/// Opens the latch as [`LaneEnd::Cancelled`] when dropped, unless it was
+/// opened before: a run that unwinds cannot leave a thread waiting on it
+/// forever, and that thread learns that the run is not going on.
+pub(super) struct CancelOnDrop<'l>(pub &'l Latch);
+
+impl Drop for CancelOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.open(LaneEnd::Cancelled);
     }
 }
 
