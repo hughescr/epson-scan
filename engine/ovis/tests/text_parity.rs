@@ -9,8 +9,10 @@
 //! gives each page exactly the tokens it gets when read alone.
 //!
 //! Needs the model in the LM Studio store and the dumps from
-//! `ref/ovis_ref.py dump --f32` (ARCHITECTURE.md, "Reproduce"); the
-//! mixed-grid test needs only the model and `ref/fixtures`.
+//! `ref/ovis_ref.py dump --f32` (ARCHITECTURE.md, "Reproduce"); without
+//! the dumps the parity tests print `SKIPPED:` with those instructions
+//! (`OVIS_REQUIRE_REF=1` makes that a failure). The attention-kernel and
+//! mixed-grid tests need only the model and `ref/fixtures`.
 
 use std::path::Path;
 
@@ -102,6 +104,9 @@ fn decode_attention_kernels_agree_bitwise() {
 
 #[test]
 fn text_small_prefill_and_decode() {
+    if !refdump::present(&["f32", "bf16"]) {
+        return;
+    }
     let m = Model::load(&ovis_engine::default_model_dir()).unwrap();
     let slots = Slots::new(&m.gpu, 2, 607 + MAX_TOKENS + 1).unwrap();
     // The two images have different grids: prefill separately, decode together
@@ -119,6 +124,9 @@ fn text_small_prefill_and_decode() {
 /// batch-of-8 run repeats pages in extra slots prefilled separately.
 #[test]
 fn text_pages_prefill_and_decode_batches() {
+    if !refdump::present(&["f32", "bf16"]) {
+        return;
+    }
     let m = Model::load(&ovis_engine::default_model_dir()).unwrap();
     let l = case("f32", CASES_PAGES[0]).i32("input_ids").unwrap().len();
     let slots = Slots::new(&m.gpu, 8, l + MAX_TOKENS + 1).unwrap();

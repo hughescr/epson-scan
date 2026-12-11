@@ -2,7 +2,9 @@
 //!
 //! Needs the model in the LM Studio store and dumps from
 //! `ref/ovis_ref.py dump ... --f32` (see ARCHITECTURE.md, "Reproduce").
-//! Missing inputs fail the test with instructions rather than skipping.
+//! Without the dumps each test prints `SKIPPED:` with those instructions
+//! (`OVIS_REQUIRE_REF=1` makes that a failure); a missing model or a dump
+//! missing one case fails.
 //!
 //! Tolerances compare against the f32 reference (mlx-vlm with every bf16
 //! parameter widened to f32), so the bound reflects only summation order and
@@ -62,6 +64,9 @@ fn check(stage: &str, name: &str, got: &[f32], want: &[f32], tol_rel: f32) {
 
 #[test]
 fn preprocessing_matches_reference() {
+    if !refdump::present(&["f32"]) {
+        return;
+    }
     for name in CASES_SMALL.iter().chain(&CASES_PAGES) {
         let rc = case("f32", name);
         let bytes = std::fs::read(image_path(&rc.index.image)).unwrap();
@@ -137,6 +142,9 @@ const TOL_MIXED_HIDDEN: f32 = 6e-2;
 
 #[test]
 fn vision_small_matches_reference() {
+    if !refdump::present(&["f32", "bf16"]) {
+        return;
+    }
     let mut m = Model::load(&ovis_engine::default_model_dir()).unwrap();
     for name in CASES_SMALL {
         run_vision(&mut m, &[name], Precision::F32, TOL_F32, TOL_F32);
@@ -146,6 +154,9 @@ fn vision_small_matches_reference() {
 
 #[test]
 fn vision_full_pages_batched_match_reference() {
+    if !refdump::present(&["f32", "bf16"]) {
+        return;
+    }
     let mut m = Model::load(&ovis_engine::default_model_dir()).unwrap();
     // Three 2545x3328 pages in one batch (31824 patches each).
     run_vision(&mut m, &CASES_PAGES, Precision::Mixed, TOL_MIXED, TOL_MIXED_HIDDEN);

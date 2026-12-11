@@ -35,6 +35,33 @@ pub fn ref_root() -> PathBuf {
     std::env::var_os("OVIS_REF_DIR").map_or_else(|| std::env::temp_dir().join("engine-ovis/refdump"), PathBuf::from)
 }
 
+/// For a test that compares against the dumps: `true` when every one of
+/// `variants` (`bf16`, `f32`) has a non-empty directory under [`ref_root`].
+/// Otherwise a `SKIPPED:` line naming the directories and how to produce
+/// them, and `false`; with `OVIS_REQUIRE_REF=1` a panic instead, so that a
+/// verification run cannot pass without the comparison.
+pub fn present(variants: &[&str]) -> bool {
+    let root = ref_root();
+    let missing: Vec<String> = variants
+        .iter()
+        .map(|v| root.join(v))
+        .filter(|d| std::fs::read_dir(d).map_or(true, |mut entries| entries.next().is_none()))
+        .map(|d| d.display().to_string())
+        .collect();
+    if missing.is_empty() {
+        return true;
+    }
+    let msg = format!(
+        "reference dumps missing at {}; produce them with `ref/ovis_ref.py dump ... --f32` (ARCHITECTURE.md, section 5, needs the GPU) or set OVIS_REF_DIR",
+        missing.join(", ")
+    );
+    if std::env::var_os("OVIS_REQUIRE_REF").is_some_and(|v| v == "1") {
+        panic!("{msg} (OVIS_REQUIRE_REF=1)");
+    }
+    eprintln!("SKIPPED: {msg}");
+    false
+}
+
 impl RefCase {
     pub fn open(dir: &Path) -> Result<RefCase, String> {
         let p = dir.join("index.json");

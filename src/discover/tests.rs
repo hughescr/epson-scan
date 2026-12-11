@@ -9,7 +9,7 @@ use super::mdns::{Announced, Browser, ServiceNotice, USCAN, choose_addr, notice_
 use super::{Discovery, DiscoveryEvent, Endpoint, StaticHost, acceptable_announced};
 
 const USCAN_NAME: &str = "ES-C320W Scanner._uscan._tcp.local.";
-const SCANNER_IP: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 220);
+const SCANNER_IP: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 50);
 
 fn plain(ip: &str) -> Announced {
     Announced {
@@ -61,7 +61,7 @@ fn the_scanner_appears_when_its_escl_service_resolves() {
     let mut b = browser();
     assert_eq!(
         b.on_notice(uscan(&[v4()], 443)),
-        [appeared("192.168.1.220:443")]
+        [appeared("192.168.1.50:443")]
     );
 }
 
@@ -73,12 +73,12 @@ fn an_identical_announcement_is_coalesced_and_a_changed_one_is_announced() {
         assert!(b.on_notice(uscan(&[v4()], 443)).is_empty());
     }
     assert_eq!(
-        b.on_notice(uscan(&[plain("192.168.1.221")], 443)),
-        [appeared("192.168.1.221:443")]
+        b.on_notice(uscan(&[plain("192.168.1.51")], 443)),
+        [appeared("192.168.1.51:443")]
     );
     assert_eq!(
-        b.on_notice(uscan(&[plain("192.168.1.221")], 8443)),
-        [appeared("192.168.1.221:8443")]
+        b.on_notice(uscan(&[plain("192.168.1.51")], 8443)),
+        [appeared("192.168.1.51:8443")]
     );
 }
 
@@ -111,7 +111,7 @@ fn removal_of_the_resolved_instance_is_a_disappearance() {
     );
     assert_eq!(
         b.on_notice(uscan(&[v4()], 443)),
-        [appeared("192.168.1.220:443")]
+        [appeared("192.168.1.50:443")]
     );
 }
 
@@ -171,10 +171,10 @@ fn ipv4_is_preferred_then_unique_local_then_scoped_link_local() {
     let loopback = plain("127.0.0.1");
     assert_eq!(
         choose_addr(
-            &[ll, ula, public, loopback, plain("192.168.1.221"), v4()],
+            &[ll, ula, public, loopback, plain("192.168.1.51"), v4()],
             443
         ),
-        Some("192.168.1.220:443".parse().unwrap())
+        Some("192.168.1.50:443".parse().unwrap())
     );
     assert_eq!(
         choose_addr(&[ll, ula, public], 443),
@@ -221,7 +221,7 @@ fn info(ty: &str, name: &str, port: u16) -> ServiceInfo {
         ty,
         name,
         "Scanner.local.",
-        "192.168.1.220",
+        "192.168.1.50",
         port,
         &[("is", "adf")][..],
     )
@@ -294,7 +294,7 @@ fn the_whole_chain_from_a_crate_event_to_a_discovery_event() {
         .collect();
     assert_eq!(
         got,
-        [appeared("192.168.1.220:443"), DiscoveryEvent::Disappeared]
+        [appeared("192.168.1.50:443"), DiscoveryEvent::Disappeared]
     );
 }
 
@@ -303,7 +303,7 @@ fn the_whole_chain_from_a_crate_event_to_a_discovery_event() {
 #[test]
 fn a_static_host_appears_once_and_never_disappears() {
     let ep = Endpoint {
-        status: "192.168.1.220:443".parse().unwrap(),
+        status: "192.168.1.50:443".parse().unwrap(),
     };
     let mut s = StaticHost::new(ep);
     assert_eq!(s.poll(), [DiscoveryEvent::Appeared(ep)]);

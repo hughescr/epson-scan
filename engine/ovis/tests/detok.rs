@@ -1,6 +1,7 @@
 //! The Rust detokeniser against the reference: mlx-vlm's greedy tokens
 //! (stop tokens removed) must decode to exactly the reference `text.md`
-//! (Hugging Face `tokenizer.decode`). No GPU needed.
+//! (Hugging Face `tokenizer.decode`). No GPU needed, but the dumps are made
+//! with one; without them the test prints `SKIPPED:` (`refdump::present`).
 
 use ovis_engine::refdump::{self, RefCase};
 use ovis_engine::text::STOP;
@@ -8,6 +9,9 @@ use ovis_engine::tokenizer::Detokenizer;
 
 #[test]
 fn detokenizer_matches_reference_text() {
+    if !refdump::present(&["bf16", "f32"]) {
+        return;
+    }
     let d = Detokenizer::load(&ovis_engine::default_model_dir()).unwrap();
     let mut checked = 0;
     for variant in ["bf16", "f32"] {

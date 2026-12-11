@@ -1490,8 +1490,8 @@ $S/venv/bin/python -I ref/ovis_ref.py sweep $F/page_*.jpg --max-pixels-list 1677
   --ref $S/refdump/bf16 --out $S/sweep.json
 $S/venv/bin/python -I ref/ovis_ref.py sdpa       # MLX fused attention on the ViT shape
 
-# Engine: tests (parity needs the dumps above), lints, bench
-cargo test --release -- --nocapture --test-threads 1
+# Engine: tests (parity needs the dumps above; without them it is skipped), lints, bench
+OVIS_REQUIRE_REF=1 cargo test --release -- --nocapture --test-threads 1
 cargo clippy --release --all-targets && cargo fmt --check
 ./target/release/bench --runs 5 --profile ref/fixtures/page_letter.jpg
 ./target/release/bench --runs 5 --profile --pages 3 --dump-vision $S/vis_mixed $F/page_letter.jpg $F/page_dense.jpg $F/page_codes.jpg
@@ -1566,12 +1566,20 @@ $S/venv/bin/python -I ref/ovis_ref.py crossdecode $F/page_letter.jpg $F/page_den
 ```
 
 `OVIS_MODEL_DIR` overrides the model directory (default: the LM Studio store,
-opened read-only); `OVIS_REF_DIR` overrides the dump directory.
+opened read-only); `OVIS_REF_DIR` overrides the dump directory (default:
+`engine-ovis/refdump` in the system temporary directory, the `$S/refdump`
+above). The reference dumps are not in the repository: they are made by the
+`ref/ovis_ref.py dump ... --f32` line above, which needs the Python oracle and
+the GPU. Without them, the tests that compare against them
+(`tests/detok.rs`, `tests/parity.rs` and the two parity tests of
+`tests/text_parity.rs`) print a `SKIPPED:` line naming the directory and pass;
+`OVIS_REQUIRE_REF=1` turns that into a failure, for a run that must check
+parity (any change to a kernel or to preprocessing).
 
 ## 6. Next
 
 Each step must keep token identity against mlx-vlm on the synthetic pages
-(`cargo test --release`) and the repeat-page check in `ovis-read`; any
+(`OVIS_REQUIRE_REF=1 cargo test --release`) and the repeat-page check in `ovis-read`; any
 kernel change must keep the batch-invariance rules of section 3.1.
 
 1. **Resolution** (decision reserved for the orchestrator): the largest
