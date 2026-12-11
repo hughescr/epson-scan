@@ -69,6 +69,42 @@ fn recover_missed_is_on_unless_turned_off() {
 }
 
 #[test]
+fn page_pictures_are_layered_unless_another_level_is_named_once() {
+    use crate::pageimage::Level;
+    assert_eq!(parse(&["h"]).unwrap().pdf_images, Level::Layered);
+    for level in Level::ALL {
+        assert_eq!(
+            parse(&["h", "--pdf-images", level.name()])
+                .unwrap()
+                .pdf_images,
+            level
+        );
+    }
+    assert!(error(&["h", "--pdf-images", "jbig2"]).contains("--pdf-images"));
+    assert!(
+        error(&["h", "--pdf-images", "original", "--pdf-images", "layered"])
+            .contains("--pdf-images")
+    );
+}
+
+#[test]
+fn ink_edges_are_sharp_unless_another_setting_is_named_once() {
+    use crate::pageimage::Edge;
+    assert_eq!(parse(&["h"]).unwrap().pdf_edges, Edge::Stencil);
+    for edge in Edge::ALL {
+        let parsed = parse(&["h", "--pdf-edges", edge.name()]).unwrap();
+        assert_eq!(parsed.pdf_edges, edge);
+        // It reaches the job.
+        assert_eq!(
+            super::job_settings(&parsed, std::path::Path::new("out")).pdf_edges,
+            edge
+        );
+    }
+    assert!(error(&["h", "--pdf-edges", "blurry"]).contains("--pdf-edges"));
+    assert!(error(&["h", "--pdf-edges", "soft", "--pdf-edges", "sharp"]).contains("--pdf-edges"));
+}
+
+#[test]
 fn bleed_removal_is_on_unless_turned_off() {
     use crate::bleed::Setting;
     assert_eq!(

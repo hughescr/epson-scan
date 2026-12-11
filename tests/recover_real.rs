@@ -170,6 +170,9 @@ fn settings(out: &Path, spool: &Path) -> JobSettings {
         orientation: scand::orient::Setting::Auto,
         recover_missed: false,
         bleed_through: scand::bleed::Setting::Remove,
+        pdf_images: scand::pageimage::Level::Original,
+        pdf_edges: scand::pageimage::Edge::default(),
+        read_drawings: &scand::pageimage::verify::read_by_vision,
         name_model: None,
         limits: roomy(),
     }

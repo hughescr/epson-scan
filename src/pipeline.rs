@@ -133,6 +133,7 @@ use crate::imageio::{GrayImage, PixelRect};
 use crate::layout::{self, Layout};
 use crate::missed;
 use crate::orient::{self, PageOrientation, Recognition};
+use crate::pageimage::Stored;
 use crate::pdf::baseline::Fit;
 use crate::pdf::meta::Metadata;
 use crate::pdf::{self, Baseline, PageReport, PdfError, PdfWriter};
@@ -851,6 +852,34 @@ impl PreparedPage {
             }
         }
         changed
+    }
+
+    /// The words Vision must read on the page's stored picture (the reading
+    /// check, [`crate::pageimage::verify`]): each word of the text layer
+    /// that Vision found (not an added word), with the text layer's text and
+    /// Vision's own reading of the scan when a reader changed it
+    /// ([`crate::pageimage::verify::expected_of`], from the places the
+    /// [`TextLayer`] holds). A page built by hand, without a text layer,
+    /// gives its lines' words as they are.
+    #[must_use]
+    pub fn expected_words(&self) -> Vec<crate::pageimage::verify::Expected> {
+        use crate::pageimage::verify;
+        match &self.text {
+            Some(text) => verify::expected_of(text.vision(), text.kept_words()),
+            None => self
+                .lines
+                .iter()
+                .flat_map(|l| &l.words)
+                .filter(|w| w.added.is_none() && !w.text.is_empty())
+                .map(|w| verify::Expected {
+                    x: w.x,
+                    y: w.y,
+                    width: w.width,
+                    height: w.height,
+                    texts: vec![w.text.clone()],
+                })
+                .collect(),
+        }
     }
 
     /// The page's lines without the added words: Vision's words as
@@ -3760,27 +3789,79 @@ where
     W: Write,
     B: AsRef<[u8]>,
 {
-    if images.len() != pages.len() {
-        return Err(PipelineError::PageCount {
-            expected: images.len(),
-            got: pages.len(),
-        });
+    let stored = vec![Stored::Original; images.len()];
+    write_pdf_stored(out, images, &stored, pages, dpi, metadata)
+}
+
+/// [`write_pdf_with_metadata`] with each page's picture stored as `stored[i]`
+/// says ([`crate::pageimage`]): the scan as received, a re-encoded image, or
+/// layers. The text layer is the same whatever the picture; its content
+/// streams are compressed (Flate) when any picture is re-encoded. A stored
+/// picture the writer rejects (a validation error: nothing of it was
+/// written) is replaced by the scan as received, so one bad picture never
+/// fails the document, and the page's report says so
+/// ([`PageReport::picture_replaced`]); the encoder checks the same before
+/// it chooses a picture, so this does not happen in a run.
+///
+/// # Errors
+/// As [`write_pdf`]; [`PipelineError::PageCount`] also if `stored` differs
+/// in length.
+pub fn write_pdf_stored<W, B>(
+    out: W,
+    images: &[B],
+    stored: &[Stored],
+    pages: &[PreparedPage],
+    dpi: f64,
+    metadata: Metadata,
+) -> Result<(W, Vec<PageReport>), PipelineError>
+where
+    W: Write,
+    B: AsRef<[u8]>,
+{
+    for count in [pages.len(), stored.len()] {
+        if images.len() != count {
+            return Err(PipelineError::PageCount {
+                expected: images.len(),
+                got: count,
+            });
+        }
     }
     let whole = |error| PipelineError::Pdf { page: None, error };
-    let mut writer = PdfWriter::new(out).map_err(whole)?.with_metadata(metadata);
+    // Content streams are compressed when any picture is re-encoded; a
+    // document of scans as received is written as it always was.
+    let compress = stored.iter().any(|s| *s != Stored::Original);
+    let mut writer = PdfWriter::new(out)
+        .map_err(whole)?
+        .with_metadata(metadata)
+        .with_compressed_content(compress);
     let mut reports = Vec::with_capacity(pages.len());
-    for (page, (image, prepared)) in images.iter().zip(pages).enumerate() {
-        let report = writer
-            .add_page(&pdf::Page {
-                jpeg: image.as_ref(),
-                dpi,
-                lines: &prepared.lines,
-            })
-            .map_err(|error| PipelineError::Pdf {
-                page: Some(page),
-                error,
-            })?;
-        reports.push(report);
+    for (page, ((image, prepared), stored)) in images.iter().zip(pages).zip(stored).enumerate() {
+        let lines = &prepared.lines;
+        let original = pdf::Page {
+            jpeg: image.as_ref(),
+            dpi,
+            lines,
+        };
+        let written = match stored {
+            Stored::Original => writer.add_page(&original),
+            Stored::Recompressed(image) => writer.add_picture_page(image, dpi, lines),
+            Stored::Layered(layers) => writer.add_layered_page(layers, dpi, lines),
+        };
+        // A rejected picture wrote nothing: the page gets the scan.
+        let (written, replaced) = match written {
+            Err(e) if e.is_validation() && *stored != Stored::Original => {
+                (writer.add_page(&original), true)
+            }
+            other => (other, false),
+        };
+        let report = written.map_err(|error| PipelineError::Pdf {
+            page: Some(page),
+            error,
+        })?;
+        reports.push(PageReport {
+            picture_replaced: replaced,
+            ..report
+        });
     }
     let sink = writer.finish().map_err(whole)?;
     Ok((sink, reports))

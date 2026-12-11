@@ -189,6 +189,8 @@ fn with_no_file_and_no_flags_the_defaults_are_the_scan_defaults_below_home() {
     // Bleed-through of a sheet's other side is removed unless turned off.
     assert_eq!(c.bleed_through, crate::bleed::DEFAULT_SETTING);
     assert_eq!(c.bleed_through, crate::bleed::Setting::Remove);
+    // Page pictures are layered unless set otherwise.
+    assert_eq!(c.pdf_images, crate::pageimage::Level::Layered);
     // Names come from Apple's on-device model.
     assert_eq!(c.name_model.as_deref(), Some("apple"));
     assert_eq!(c.name_context, NameContext::FirstPage);
@@ -267,6 +269,8 @@ fn the_file_sets_every_documented_option() {
             "strict": true,
             "recover_missed": true,
             "bleed_through": "remove",
+            "pdf_images": "original",
+            "pdf_edges": "soft2",
             "scanner_address": "192.0.2.10",
             "escl_port": 8443,
             "esci2_port": 1866,
@@ -309,6 +313,17 @@ fn the_file_sets_every_documented_option() {
     assert_eq!(
         c.job_settings().unwrap().bleed_through,
         crate::bleed::Setting::Remove
+    );
+    assert_eq!(c.pdf_images, crate::pageimage::Level::Original);
+    assert_eq!(
+        c.job_settings().unwrap().pdf_images,
+        crate::pageimage::Level::Original
+    );
+    // Not the default: the file is what sets it.
+    assert_eq!(c.pdf_edges, crate::pageimage::Edge::Soft { bits: 2 });
+    assert_eq!(
+        c.job_settings().unwrap().scan_settings(300.0).pdf_edges,
+        crate::pageimage::Edge::Soft { bits: 2 }
     );
     assert_eq!(c.scanner_address, Some("192.0.2.10".parse().unwrap()));
     assert_eq!(
@@ -430,6 +445,8 @@ fn values_of_the_wrong_type_or_range_name_their_key() {
         (r#"{"orientation": 90}"#, "orientation"),
         (r#"{"bleed_through": "erase"}"#, "bleed_through"),
         (r#"{"bleed_through": true}"#, "bleed_through"),
+        (r#"{"pdf_images": "tiny"}"#, "pdf_images"),
+        (r#"{"pdf_images": 1}"#, "pdf_images"),
         (r#"{"blank_threshold": 0.9}"#, "blank_threshold"),
         (r#"{"on_failure": "shrug"}"#, "on_failure"),
         (r#"{"workers": 65}"#, "workers"),
@@ -463,6 +480,19 @@ fn values_of_the_wrong_type_or_range_name_their_key() {
     ] {
         let (got, why) = value_error(text);
         assert_eq!(got, key, "{text}: {why}");
+        assert!(!why.is_empty());
+    }
+}
+
+#[test]
+fn an_ink_edge_that_is_not_a_setting_names_pdf_edges() {
+    for text in [
+        r#"{"pdf_edges": "stencil"}"#,
+        r#"{"pdf_edges": "soft8"}"#,
+        r#"{"pdf_edges": 4}"#,
+    ] {
+        let (got, why) = value_error(text);
+        assert_eq!(got, "pdf_edges", "{text}: {why}");
         assert!(!why.is_empty());
     }
 }
@@ -611,6 +641,10 @@ fn every_daemon_flag_parses() {
         "--recover-missed",
         "--bleed-through",
         "keep",
+        "--pdf-images",
+        "recompressed",
+        "--pdf-edges",
+        "soft2",
         "--vision-timeout",
         "600",
     ]);
@@ -641,6 +675,8 @@ fn every_daemon_flag_parses() {
     assert_eq!(f.strict, Some(true));
     assert_eq!(f.recover_missed, Some(true));
     assert_eq!(f.bleed_through.as_deref(), Some("keep"));
+    assert_eq!(f.pdf_images.as_deref(), Some("recompressed"));
+    assert_eq!(f.pdf_edges.as_deref(), Some("soft2"));
     assert_eq!(f.vision_timeout_seconds, Some(600));
     assert_eq!(f.shutdown_wait_seconds, Some(20));
     // With no flags nothing is set.
@@ -773,10 +809,12 @@ fn the_printed_configuration_is_json_in_the_files_own_format_and_loads_back_the_
         "tiebreak_omissions",
         "vision_timeout_seconds",
         "bleed_through",
+        "pdf_images",
+        "pdf_edges",
     ] {
         assert!(object.contains_key(key), "{key} missing from {text}");
     }
-    assert_eq!(object.len(), 46, "{text}");
+    assert_eq!(object.len(), 48, "{text}");
     assert_eq!(
         object["ovis_spec"],
         serde_json::json!(crate::reader::engine::DEFAULT_OVIS_SPEC)
@@ -784,6 +822,8 @@ fn the_printed_configuration_is_json_in_the_files_own_format_and_loads_back_the_
     assert_eq!(object["paddle_request_items"], serde_json::json!(48));
     assert_eq!(object["vision_timeout_seconds"], serde_json::json!(120));
     assert_eq!(object["bleed_through"], serde_json::json!("remove"));
+    assert_eq!(object["pdf_images"], serde_json::json!("layered"));
+    assert_eq!(object["pdf_edges"], serde_json::json!("sharp"));
     assert_eq!(object["tiebreak_omissions"], serde_json::json!(false));
     assert_eq!(object["allow_damaged_vision"], serde_json::json!(false));
     assert_eq!(object["recover_missed"], serde_json::json!(true));

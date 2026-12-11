@@ -7,6 +7,8 @@
 //!               [--show-text] [--strict] [--orientation auto|off|0|90|180|270]
 //!               [--allow-damaged-vision] [--recover-missed|--no-recover-missed]
 //!               [--duplex] [--bleed-through remove|keep]
+//!               [--pdf-images layered|recompressed|original]
+//!               [--pdf-edges sharp|soft|soft2]
 //!               [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]
 //!               [--tiebreak-omissions] [--vision-timeout SECS]
 //!               [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]
@@ -156,11 +158,12 @@ use std::time::{Duration, Instant};
 use super::crop::ImageIoCutter;
 use super::{
     DEFAULT_DPI, DEFAULT_WORKERS, MAX_DPI, MIN_DPI, Options, PreparedPage, expected_json,
-    jpeg_is_complete, omissions, prepare_painted, write_pdf_with_metadata,
+    jpeg_is_complete, omissions, prepare_painted, write_pdf_stored,
 };
 use crate::bleed;
 use crate::missed;
 use crate::orient;
+use crate::pageimage;
 use crate::pdf::meta::Metadata;
 use crate::publish::{self, Staging};
 use crate::reader::engine::{
@@ -180,6 +183,7 @@ const USAGE: &str = "usage: scand process --out FILE.pdf [--reader SPEC]... [--w
 [--reader-timeout SECS] [--allow-remote-readers] [--show-text] [--strict]\n  \
 [--orientation auto|off|0|90|180|270] [--allow-damaged-vision]\n  \
 [--recover-missed|--no-recover-missed] [--duplex] [--bleed-through remove|keep]\n  \
+[--pdf-images layered|recompressed|original] [--pdf-edges sharp|soft|soft2]\n  \
 [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none] [--tiebreak-omissions]\n  \
 [--vision-timeout SECS]\n  \
 [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]\n  \
@@ -218,6 +222,14 @@ witness from engine:paddle or engine:ovis; --no-recover-missed turns it off\n  \
 --duplex: the images are the sides of duplex sheets, front then back; the words\n  \
 that are the other side's print showing through, faint and mirrored, are removed\n  \
 (--bleed-through remove, the default; keep leaves every word)\n  \
+--pdf-images layered (the default) stores each page as a small background, picture\n  \
+regions and masks of the ink; recompressed as one re-encoded JPEG or JPEG 2000;\n  \
+original as the scanner's JPEG; a page that fails the fidelity check falls back a\n  \
+level\n  \
+--pdf-edges sharp (the default) draws the ink of layered pages through 1-bit\n  \
+Group 4 stencils (hard edges, smallest); soft through 4-bit soft masks (smooth\n  \
+edges, larger files); soft2 through 2-bit ones; black-and-white pages keep one\n  \
+stencil whatever it is\n  \
 --vision-timeout SECS limits each Vision read to SECS plus 5 s per megapixel\n  \
 (default 120, 10 to 3600); a read past it is tried once more, then the run fails\n  \
 with exit status 8";
@@ -272,6 +284,12 @@ pub struct Args {
     /// Whether bleed-through is removed where a side's other side is known
     /// (`--bleed-through`, [`crate::bleed`]).
     pub bleed_through: bleed::Setting,
+    /// How each page's picture is stored in the PDF (`--pdf-images`,
+    /// [`crate::pageimage`]).
+    pub pdf_images: pageimage::Level,
+    /// How the inks of layered pages draw the edges of strokes
+    /// (`--pdf-edges`, [`pageimage::Edge`]).
+    pub pdf_edges: pageimage::Edge,
     /// The configurable part of each Vision read's limit, in seconds
     /// (`--vision-timeout`, [`vision::watch`]).
     pub vision_timeout: u64,
@@ -609,6 +627,8 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
     let mut recover_missed: Option<bool> = None;
     let mut duplex = false;
     let mut bleed_through = bleed::Setting::default();
+    let mut pdf_images = pageimage::Level::default();
+    let mut pdf_edges = pageimage::Edge::default();
     let mut pages = Vec::new();
     let mut workers = DEFAULT_WORKERS;
     let mut dpi = DEFAULT_DPI;
@@ -683,6 +703,18 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
                 )
                 .map_err(|e| format!("--bleed-through: {e}"))?;
             }
+            "--pdf-images" => {
+                pdf_images = pageimage::Level::parse(
+                    &next_value(&mut rest, "--pdf-images")?.to_string_lossy(),
+                )
+                .map_err(|e| format!("--pdf-images {e}"))?;
+            }
+            "--pdf-edges" => {
+                pdf_edges = pageimage::Edge::parse(
+                    &next_value(&mut rest, "--pdf-edges")?.to_string_lossy(),
+                )
+                .map_err(|e| format!("--pdf-edges {e}"))?;
+            }
             "--workers" => {
                 workers = parse_workers(&next_value(&mut rest, "--workers")?.to_string_lossy())?;
             }
@@ -741,6 +773,8 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
         recover_missed: recover_missed.unwrap_or(missed::ON_BY_DEFAULT),
         duplex,
         bleed_through,
+        pdf_images,
+        pdf_edges,
         vision_timeout,
     })
 }
@@ -1059,6 +1093,13 @@ fn run_checked(
         &args.out,
         // Not a scan made by a job: titled `Scan`, dated now.
         Metadata::untitled_now(),
+        Pictures {
+            level: args.pdf_images,
+            edge: args.pdf_edges,
+            workers: args.workers,
+            stop: None,
+            read: &pageimage::verify::read_by_vision,
+        },
         err,
     )?;
 
@@ -1311,15 +1352,18 @@ pub(crate) fn write_document(
     strict: bool,
     label: &Path,
     metadata: Metadata,
+    pictures: Pictures<'_>,
     err: &mut dyn Write,
 ) -> Result<Vec<crate::pdf::PageReport>, String> {
+    let stored = store_pictures(images, pages, dpi, pictures, label, err);
     let clock = Instant::now();
-    let reports = write_file(staged, images, pages, dpi, metadata)?;
+    let reports = write_file(staged, images, &stored, pages, dpi, metadata)?;
     let _ = writeln!(
         err,
         "timings: PDF write {:.2} s",
         clock.elapsed().as_secs_f64()
     );
+    say_replaced_pictures(&reports, &stored, label, err);
 
     // Words Vision found that the text layer lacks are said so, never
     // silently dropped. `--strict` makes them an error, before anything is
@@ -1373,18 +1417,158 @@ pub(crate) fn write_document(
     Ok(reports)
 }
 
+/// Say on `err` each page of `label` whose stored picture (`stored`) the PDF
+/// writer refused, so that the scan as received was written instead
+/// ([`crate::pdf::PageReport::picture_replaced`]), and how many: page
+/// numbers and levels only.
+fn say_replaced_pictures(
+    reports: &[crate::pdf::PageReport],
+    stored: &[pageimage::Stored],
+    label: &Path,
+    err: &mut dyn Write,
+) {
+    let mut replaced = 0;
+    for (page, (report, stored)) in reports.iter().zip(stored).enumerate() {
+        if report.picture_replaced {
+            replaced += 1;
+            let _ = writeln!(
+                err,
+                "{}: page {}: the PDF writer refused the {} picture; wrote the scan as received",
+                label.display(),
+                page + 1,
+                stored.level()
+            );
+        }
+    }
+    if replaced > 0 {
+        let _ = writeln!(
+            err,
+            "page pictures: {replaced} refused by the PDF writer and written as the scan"
+        );
+    }
+}
+
+/// How the pages' pictures are stored: the level asked for
+/// (`--pdf-images`), the inks' edges (`--pdf-edges`), the run's reader
+/// worker count, which bounds the encoding threads ([`pageimage::workers`]),
+/// the daemon's stop flag (once set, the pages not yet stored keep their
+/// scans), and the reader of the drawings for the reading check (Vision,
+/// [`pageimage::verify::read_by_vision`], in a run; a fake in tests).
+#[derive(Clone, Copy)]
+pub(crate) struct Pictures<'a> {
+    pub level: pageimage::Level,
+    pub edge: pageimage::Edge,
+    pub workers: usize,
+    pub stop: Option<&'a std::sync::atomic::AtomicBool>,
+    pub read: pageimage::ReadDrawings<'a>,
+}
+
+/// The settings, without the reader.
+impl std::fmt::Debug for Pictures<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pictures")
+            .field("level", &self.level)
+            .field("edge", &self.edge)
+            .field("workers", &self.workers)
+            .field("stop", &self.stop)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Store each page's picture at the level asked for, with the fidelity
+/// guard's fallbacks and the reading check ([`pageimage::encode_pages`]);
+/// say on `err` each page that fell back (as `label`'s page, with the
+/// guard's numbers) and one line of counts for the run. Nothing of the
+/// pages' content is said.
+fn store_pictures(
+    images: &[Vec<u8>],
+    pages: &[PreparedPage],
+    dpi: f64,
+    pictures: Pictures<'_>,
+    label: &Path,
+    err: &mut dyn Write,
+) -> Vec<pageimage::Stored> {
+    if pictures.level == pageimage::Level::Original {
+        return vec![pageimage::Stored::Original; images.len()];
+    }
+    let clock = Instant::now();
+    let scans: Vec<&[u8]> = images.iter().map(Vec::as_slice).collect();
+    let lines: Vec<&[crate::pdf::Line]> = pages.iter().map(|p| p.lines.as_slice()).collect();
+    let expected: Vec<Vec<pageimage::verify::Expected>> =
+        pages.iter().map(PreparedPage::expected_words).collect();
+    let encoded = pageimage::encode_pages(&pageimage::Job {
+        scans: &scans,
+        lines: &lines,
+        expected: &expected,
+        dpi,
+        level: pictures.level,
+        edge: pictures.edge,
+        workers: pageimage::workers(pictures.workers),
+        stop: pictures.stop,
+        read: Some(pictures.read),
+    });
+    for (page, e) in encoded.iter().enumerate() {
+        for fallback in &e.fallbacks {
+            let _ = writeln!(
+                err,
+                "{}: page {}: {fallback}; stored {}",
+                label.display(),
+                page + 1,
+                e.stored.level()
+            );
+        }
+        let weighed = e
+            .inconclusive
+            .map(|w| w.to_string())
+            .or_else(|| e.reads_better.map(|w| w.to_string()));
+        if let Some(why) = weighed {
+            let _ = writeln!(
+                err,
+                "{}: page {}: {why}; stored {}",
+                label.display(),
+                page + 1,
+                e.stored.level()
+            );
+        }
+        if e.unread {
+            let _ = writeln!(
+                err,
+                "{}: page {}: not read back (Vision read none of the drawings); stored {}",
+                label.display(),
+                page + 1,
+                e.stored.level()
+            );
+        }
+    }
+    let summary = pageimage::Summary::of(
+        &encoded,
+        &scans,
+        pictures.edge,
+        clock.elapsed().as_secs_f64(),
+    );
+    let _ = writeln!(err, "{summary}");
+    encoded.into_iter().map(|e| e.stored).collect()
+}
+
 /// Write the PDF into the staging file and return the writer's reports.
 fn write_file(
     staged: &mut Staging,
     images: &[Vec<u8>],
+    stored: &[pageimage::Stored],
     pages: &[PreparedPage],
     dpi: f64,
     metadata: Metadata,
 ) -> Result<Vec<crate::pdf::PageReport>, String> {
     let shown = staged.path().display().to_string();
-    let (mut sink, reports) =
-        write_pdf_with_metadata(BufWriter::new(staged.file()), images, pages, dpi, metadata)
-            .map_err(|e| e.to_string())?;
+    let (mut sink, reports) = write_pdf_stored(
+        BufWriter::new(staged.file()),
+        images,
+        stored,
+        pages,
+        dpi,
+        metadata,
+    )
+    .map_err(|e| e.to_string())?;
     sink.flush().map_err(|e| format!("{shown}: {e}"))?;
     Ok(reports)
 }

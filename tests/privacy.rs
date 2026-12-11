@@ -446,6 +446,24 @@ fn a05_scan_job_output_holds_no_document_text() {
         },
         warnings: Vec::new(),
     };
+    let text_page = vision::Page {
+        width: 900,
+        height: 360,
+        lines: vec![text_line(
+            &format!("Dear {SECRET} customer your balance is due"),
+            100.0,
+        )],
+    };
+    // The reading check's reader of the drawn pages: a fake that reads the
+    // secret too, with three words changed (the page fails the check, which
+    // must say so in counts only).
+    let mut misread = scand::pageimage::verify::words_of(&text_page);
+    for w in misread.iter_mut().take(3) {
+        w.text.push_str("42");
+    }
+    let read_drawings = |files: &[Vec<u8>], _: Option<&std::sync::atomic::AtomicBool>| {
+        files.iter().map(|_| Some(misread.clone())).collect()
+    };
     let settings = Settings {
         out_dir: &out,
         name: None,
@@ -462,18 +480,13 @@ fn a05_scan_job_output_holds_no_document_text() {
         orientation: scand::orient::Setting::Auto,
         recover_missed: false,
         bleed_through: scand::bleed::Setting::Remove,
+        pdf_images: scand::pageimage::Level::default(),
+        pdf_edges: scand::pageimage::Edge::default(),
+        read_drawings: &read_drawings,
         strict: false,
         show_text: false,
         name_model: None,
         stop: None,
-    };
-    let text_page = vision::Page {
-        width: 900,
-        height: 360,
-        lines: vec![text_line(
-            &format!("Dear {SECRET} customer your balance is due"),
-            100.0,
-        )],
     };
     let recognize = |images: &[Vec<u8>]| -> Vec<Result<vision::Page, VisionError>> {
         images
@@ -512,9 +525,15 @@ fn a05_scan_job_output_holds_no_document_text() {
     for word in [SECRET, "Dear", "customer", "balance"] {
         assert!(!shown.contains(word), "{word} leaked: {shown}");
     }
-    // What it does hold: counts, indices, paths.
+    // What it does hold: counts, indices, paths, and the reading check's
+    // verdict on the misread drawing in counts.
     assert!(stderr.contains("scanned 2 sides"), "{stderr}");
     assert!(stderr.contains("dropped 1 blank side: 2"), "{stderr}");
+    assert!(
+        stderr.contains("layered failed the reading check (3 of 7 words not read the same"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("page pictures: "), "{stderr}");
 }
 
 #[test]

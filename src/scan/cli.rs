@@ -12,6 +12,7 @@
 //!            [--tiebreak-omissions]
 //!            [--orientation auto|off|0|90|180|270] [--allow-damaged-vision]
 //!            [--recover-missed|--no-recover-missed] [--bleed-through remove|keep]
+//!            [--pdf-images layered|recompressed|original] [--pdf-edges sharp|soft|soft2]
 //!            [--vision-timeout SECS]
 //!            [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]
 //!            [--paddle-min-pixels N] [--paddle-strip-lines N]
@@ -21,7 +22,8 @@
 //! ```
 //!
 //! The reader, engine, tiebreak, orientation, missed-words, bleed-through,
-//! Vision time limit and privacy options are those of `scand process`
+//! page picture (`--pdf-images`, `--pdf-edges`), Vision time limit and privacy options are
+//! those of `scand process`
 //! (see [`crate::pipeline::cli`]); the scan knows which sides are the two
 //! faces of one sheet ([`crate::spool::sheet_pairs`]), so
 //! `--bleed-through remove` (the default) needs no `--duplex`. `--blank-check`
@@ -132,7 +134,9 @@ const USAGE: &str = "usage: scand scan <host> [--port 1865] [--dpi 300] [--out-d
 [--reader SPEC]... [--workers N] [--reader-timeout SECS] [--allow-remote-readers]\n  \
 [--show-text] [--strict] [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]\n  \
 [--tiebreak-omissions] [--orientation auto|off|0|90|180|270] [--allow-damaged-vision]\n  \
-[--recover-missed|--no-recover-missed] [--bleed-through remove|keep] [--vision-timeout SECS]\n  \
+[--recover-missed|--no-recover-missed] [--bleed-through remove|keep]\n  \
+[--pdf-images layered|recompressed|original] [--pdf-edges sharp|soft|soft2]\n  \
+[--vision-timeout SECS]\n  \
 [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]\n  \
 [--paddle-min-pixels N] [--paddle-strip-lines N] [--paddle-request-items N]\n  \
 [--ovis-glyph-px N] [--ovis-compact] [--ovis-spec|--no-ovis-spec]\n  \
@@ -176,6 +180,11 @@ pub struct Args {
     pub recover_missed: bool,
     /// Remove the bleed-through of a sheet's other side (`--bleed-through`).
     pub bleed_through: bleed::Setting,
+    /// How each page's picture is stored in the PDF (`--pdf-images`).
+    pub pdf_images: crate::pageimage::Level,
+    /// How the inks of layered pages draw the edges of strokes
+    /// (`--pdf-edges`).
+    pub pdf_edges: crate::pageimage::Edge,
     /// The configurable part of each Vision read's limit, in seconds
     /// (`--vision-timeout`).
     pub vision_timeout: u64,
@@ -228,6 +237,8 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
     let mut allow_damaged_vision = false;
     let mut recover_missed: Option<bool> = None;
     let mut bleed_through = None;
+    let mut pdf_images = None;
+    let mut pdf_edges = None;
     let mut vision_timeout = None;
 
     let mut rest = args.iter();
@@ -360,6 +371,16 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
                     .map_err(|e| format!("--bleed-through: {e}"))?;
                 once(&mut bleed_through, text, setting)?;
             }
+            "--pdf-images" => {
+                let level = crate::pageimage::Level::parse(&value(text)?)
+                    .map_err(|e| format!("--pdf-images {e}"))?;
+                once(&mut pdf_images, text, level)?;
+            }
+            "--pdf-edges" => {
+                let edge = crate::pageimage::Edge::parse(&value(text)?)
+                    .map_err(|e| format!("--pdf-edges {e}"))?;
+                once(&mut pdf_edges, text, edge)?;
+            }
             other => return Err(format!("unknown option {other}")),
         }
     }
@@ -426,6 +447,8 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
         orientation: orientation.unwrap_or_default(),
         recover_missed: recover_missed.unwrap_or(crate::missed::ON_BY_DEFAULT),
         bleed_through: bleed_through.unwrap_or_default(),
+        pdf_images: pdf_images.unwrap_or_default(),
+        pdf_edges: pdf_edges.unwrap_or_default(),
         vision_timeout: vision_timeout.unwrap_or(crate::vision::watch::DEFAULT_TIMEOUT_SECONDS),
         name_model,
         name_context,
@@ -580,6 +603,9 @@ fn job_settings<'a>(parsed: &'a Args, out_dir: &'a Path) -> Settings<'a> {
         orientation: parsed.orientation,
         recover_missed: parsed.recover_missed,
         bleed_through: parsed.bleed_through,
+        pdf_images: parsed.pdf_images,
+        pdf_edges: parsed.pdf_edges,
+        read_drawings: &crate::pageimage::verify::read_by_vision,
         strict: parsed.strict,
         show_text: parsed.show_text,
         name_model: parsed.name_model.as_ref(),

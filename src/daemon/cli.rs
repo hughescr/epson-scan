@@ -10,6 +10,7 @@
 //!              [--reader SPEC]... [--tiebreak SPEC]... [--tiebreak-context LEVEL]
 //!              [--tiebreak-omissions] [--orientation auto|off|0|90|180|270]
 //!              [--recover-missed | --no-recover-missed] [--bleed-through remove|keep]
+//!              [--pdf-images layered|recompressed|original] [--pdf-edges sharp|soft|soft2]
 //!              [--vision-timeout SECS]
 //!              [--workers N] [--reader-timeout SECS] [--allow-remote-readers]
 //!              [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]
@@ -109,6 +110,7 @@ const DAEMON_USAGE: &str = "usage: scand daemon [--config FILE] [--print-config]
 [--blank-check show-through|ocr|pixels]\n  \
 [--blank-threshold X] [--strict]\n  \
 [--allow-damaged-vision] [--recover-missed | --no-recover-missed] [--bleed-through remove|keep]\n  \
+[--pdf-images layered|recompressed|original] [--pdf-edges sharp|soft|soft2]\n  \
 [--vision-timeout SECS]";
 
 const INSTALL_USAGE: &str = "usage: scand install-agent [--dry-run] [--config FILE]";

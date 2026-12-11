@@ -40,6 +40,17 @@ pub(crate) const TEXT_A_LINES: [&str; 3] = [
 ];
 pub(crate) const TEXT_B_LINES: [&str; 1] = ["Quarterly statement of account"];
 
+/// The reading check's reader of drawn page pictures in tests
+/// ([`crate::pageimage::ReadDrawings`]): it reads every drawing and finds
+/// no word on it, so a page with words fails the check and goes on to its
+/// recompressed picture, and a page without passes.
+pub(crate) fn read_no_words(
+    files: &[Vec<u8>],
+    _stop: Option<&AtomicBool>,
+) -> Vec<Option<Vec<crate::pageimage::verify::Word>>> {
+    files.iter().map(|_| Some(Vec::new())).collect()
+}
+
 /// A small count as a coordinate multiplier.
 fn f(n: usize) -> f64 {
     f64::from(u32::try_from(n).unwrap_or(0))

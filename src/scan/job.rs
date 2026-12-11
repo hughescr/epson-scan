@@ -157,7 +157,9 @@ use crate::namegen::{Failure as NameFailure, NameModel};
 use crate::orient;
 use crate::pdf::meta::Metadata;
 use crate::pipeline::PreparedPage;
-use crate::pipeline::cli::{PageSettings, Recognize, RunError, prepare_pages, write_document};
+use crate::pipeline::cli::{
+    PageSettings, Pictures, Recognize, RunError, prepare_pages, write_document,
+};
 use crate::publish::{PublishError, Staging};
 use crate::reader::Reader;
 use crate::spool::{
@@ -287,6 +289,15 @@ pub struct Settings<'a> {
     /// (`--bleed-through`, [`crate::bleed`]), from the pages and in the
     /// blank check.
     pub bleed_through: bleed::Setting,
+    /// How each page's picture is stored in the PDF (`--pdf-images`,
+    /// [`crate::pageimage`]).
+    pub pdf_images: crate::pageimage::Level,
+    /// How the inks of layered pages draw the edges of strokes
+    /// (`--pdf-edges`, [`crate::pageimage::Edge`]).
+    pub pdf_edges: crate::pageimage::Edge,
+    /// The reader of the drawn page pictures for the reading check: Vision
+    /// ([`crate::pageimage::verify::read_by_vision`]), or a fake in tests.
+    pub read_drawings: crate::pageimage::ReadDrawings<'a>,
     pub strict: bool,
     pub show_text: bool,
     /// The model that writes the document's title (`--name-model`), if any.
@@ -294,6 +305,20 @@ pub struct Settings<'a> {
     pub name_model: Option<&'a NameModel>,
     /// The daemon's stop flag, checked at phase boundaries.
     pub stop: Option<&'a AtomicBool>,
+}
+
+impl<'a> Settings<'a> {
+    /// How the pages' pictures are stored (`--pdf-images`, `--pdf-edges`,
+    /// the workers, the stop flag and the drawings' reader).
+    fn pictures(&self) -> Pictures<'a> {
+        Pictures {
+            level: self.pdf_images,
+            edge: self.pdf_edges,
+            workers: self.workers,
+            stop: self.stop,
+            read: self.read_drawings,
+        }
+    }
 }
 
 /// Turn a finished scan into a published document and a [`JobResult`]. See
@@ -1299,6 +1324,7 @@ impl Job<'_, '_> {
             settings.strict,
             &label,
             Metadata::new(title, started),
+            settings.pictures(),
             self.err,
         )
         .map_err(|why| self.scrub(&why))?;

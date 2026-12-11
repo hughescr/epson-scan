@@ -88,6 +88,9 @@ impl Env {
             orientation: crate::orient::Setting::Auto,
             recover_missed: false,
             bleed_through: crate::bleed::Setting::Remove,
+            pdf_images: crate::pageimage::Level::default(),
+            pdf_edges: crate::pageimage::Edge::default(),
+            read_drawings: &crate::scan::testkit::read_no_words,
             name_model: None,
             limits: roomy(),
         };

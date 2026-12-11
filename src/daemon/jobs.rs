@@ -44,6 +44,7 @@ use crate::bleed;
 use crate::esci2::session::{ScanLimits, sleep_idle};
 use crate::namegen::NameModel;
 use crate::orient;
+use crate::pageimage;
 use crate::pipeline::cli::{Recognize, vision_recognize_until};
 use crate::reader::Reader;
 use crate::scan::acquire::{Acquired, acquire, scan_params};
@@ -82,6 +83,14 @@ pub struct JobSettings {
     pub recover_missed: bool,
     /// Remove the bleed-through of a sheet's other side (`bleed_through`).
     pub bleed_through: bleed::Setting,
+    /// How each page's picture is stored in the PDF (`pdf_images`).
+    pub pdf_images: pageimage::Level,
+    /// How the inks of layered pages draw the edges of strokes
+    /// (`pdf_edges`).
+    pub pdf_edges: pageimage::Edge,
+    /// The reader of the drawn page pictures for the reading check: Vision
+    /// ([`pageimage::verify::read_by_vision`]), or a fake in tests.
+    pub read_drawings: pageimage::ReadDrawings<'static>,
     /// The model that writes document titles (`name_model`), if any.
     pub name_model: Option<NameModel>,
     /// The acquisition budgets (bytes, sides, deadline, free space).
@@ -109,6 +118,9 @@ impl JobSettings {
             orientation: self.orientation,
             recover_missed: self.recover_missed,
             bleed_through: self.bleed_through,
+            pdf_images: self.pdf_images,
+            pdf_edges: self.pdf_edges,
+            read_drawings: self.read_drawings,
             strict: self.strict,
             show_text: false,
             name_model: self.name_model.as_ref(),

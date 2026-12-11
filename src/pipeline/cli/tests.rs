@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use super::{dump_readings, parse_args, run, run_with};
+use super::{dump_readings, parse_args, run, run_with, say_replaced_pictures};
 use crate::pipeline::{DEFAULT_WORKERS, PageSummary, PreparedPage, ReadOutcome};
 use crate::reader::{ReadError, Scope};
 use crate::tiebreak::Context;
@@ -371,6 +371,49 @@ fn duplex_pairing_is_off_unless_asked_for_and_bleed_removal_is_the_default() {
 }
 
 #[test]
+fn page_pictures_are_layered_unless_another_level_is_named() {
+    use crate::pageimage::Level;
+    let parsed = parse_args(&args(&["--out", "o.pdf", "a.jpg"])).unwrap();
+    assert_eq!(parsed.pdf_images, Level::Layered);
+    for level in Level::ALL {
+        let parsed = parse_args(&args(&[
+            "--out",
+            "o.pdf",
+            "--pdf-images",
+            level.name(),
+            "a.jpg",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.pdf_images, level);
+    }
+    let message = error(&["--out", "o.pdf", "--pdf-images", "tiny", "a.jpg"]);
+    assert!(message.contains("--pdf-images"), "{message}");
+    assert!(
+        message.contains("layered, recompressed or original"),
+        "{message}"
+    );
+}
+
+#[test]
+fn ink_edges_are_sharp_unless_another_setting_is_named() {
+    use crate::pageimage::Edge;
+    let parsed = parse_args(&args(&["--out", "o.pdf", "a.jpg"])).unwrap();
+    assert_eq!(parsed.pdf_edges, Edge::Stencil);
+    for (name, edge) in [
+        ("soft", Edge::Soft { bits: 4 }),
+        ("soft2", Edge::Soft { bits: 2 }),
+        ("sharp", Edge::Stencil),
+    ] {
+        let parsed = parse_args(&args(&["--out", "o.pdf", "--pdf-edges", name, "a.jpg"])).unwrap();
+        assert_eq!(parsed.pdf_edges, edge);
+    }
+    let message = error(&["--out", "o.pdf", "--pdf-edges", "stencil", "a.jpg"]);
+    assert!(message.contains("--pdf-edges"), "{message}");
+    assert!(message.contains("sharp, soft or soft2"), "{message}");
+    assert!(error(&["--out", "o.pdf", "a.jpg", "--pdf-edges"]).contains("--pdf-edges"));
+}
+
+#[test]
 fn by_default_there_are_no_tiebreak_tiers_and_the_context_is_the_document() {
     let parsed = parse_args(&args(&["--out", "o.pdf", "a.jpg"])).unwrap();
     assert!(parsed.tiebreaks.is_empty());
@@ -586,4 +629,48 @@ fn the_self_check_lines_go_out_prefixed_as_soon_as_each_is_complete() {
         String::from_utf8(out).unwrap(),
         "scand process: one\nscand process: two\nscand process: three\n"
     );
+}
+
+#[test]
+fn a_picture_the_writer_refused_is_said_with_its_page_and_counted() {
+    use crate::pageimage::{Image, Stored};
+    use crate::pdf::PageReport;
+    let report = |picture_replaced| PageReport {
+        width_pt: 1.0,
+        height_pt: 1.0,
+        lines_written: 0,
+        lines_skipped: 0,
+        words_written: 0,
+        words_skipped: 0,
+        added_written: 0,
+        picture_replaced,
+    };
+    let picture = Stored::Recompressed(Image {
+        bytes: Vec::new(),
+        width: 1,
+        height: 1,
+        grey: true,
+        codec: crate::pageimage::Codec::Jpeg,
+    });
+    let mut err = Vec::new();
+    say_replaced_pictures(
+        &[report(false), report(true)],
+        &[Stored::Original, picture.clone()],
+        std::path::Path::new("OUT.pdf"),
+        &mut err,
+    );
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        "OUT.pdf: page 2: the PDF writer refused the recompressed picture; wrote the scan as \
+         received\npage pictures: 1 refused by the PDF writer and written as the scan\n"
+    );
+    // Nothing refused: nothing said.
+    let mut err = Vec::new();
+    say_replaced_pictures(
+        &[report(false)],
+        &[picture],
+        std::path::Path::new("OUT.pdf"),
+        &mut err,
+    );
+    assert!(err.is_empty());
 }

@@ -159,6 +159,53 @@ fn the_texts_are_the_corrected_ones_not_visions() {
 }
 
 #[test]
+fn the_reading_check_expects_the_corrected_text_and_visions_where_they_differ() {
+    let vision = page(vec![text_line("Complete Template B-l to", 100.0, 100.0)]);
+    let mut p = prepare_one(
+        &vision,
+        &[
+            ok("a", "Complete Template B-1 to"),
+            ok("b", "Complete Template B-1 to"),
+        ],
+    );
+    let expected = p.expected_words();
+    assert_eq!(expected.len(), 4);
+    let texts: Vec<Vec<&str>> = expected
+        .iter()
+        .map(|e| e.texts.iter().map(String::as_str).collect())
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            vec!["Complete"],
+            vec!["Template"],
+            vec!["B-1", "B-l"],
+            vec!["to"]
+        ]
+    );
+    // Each at its place in Vision's page, as the text layer has it.
+    let words = &p.lines[0].words;
+    for (e, w) in expected.iter().zip(words) {
+        assert_eq!((e.x, e.y, e.width, e.height), (w.x, w.y, w.width, w.height));
+    }
+    // A removed word is not expected; an empty one neither.
+    p.retext(&[
+        WordEdit::Remove { word: 0 },
+        WordEdit::Replace {
+            word: 3,
+            text: String::new(),
+        },
+    ]);
+    assert_eq!(p.expected_words().len(), 2);
+    // A page built by hand: its lines' words.
+    let by_hand = PreparedPage {
+        lines: p.lines.clone(),
+        ..PreparedPage::default()
+    };
+    assert_eq!(by_hand.expected_words().len(), 2);
+}
+
+#[test]
 fn edits_replace_or_remove_words_and_the_lines_are_rebuilt_in_place() {
     let mut p = two_blocks();
     let before = p.lines.clone();

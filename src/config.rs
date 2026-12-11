@@ -28,6 +28,8 @@
 //! | `allow_damaged_vision` | `--allow-damaged-vision`: process jobs with a Vision model that stays damaged after the repairs (with a warning) instead of refusing them (see [`crate::vision::health`]) | false |
 //! | `recover_missed` | `--recover-missed` / `--no-recover-missed`: add the words Vision missed, read twice by a second Vision pass and gated (see [`crate::missed`]) | true ([`crate::missed::ON_BY_DEFAULT`]) |
 //! | `bleed_through` | `--bleed-through`: `remove` takes out the words that are the other side of the sheet showing through the paper, faint and mirrored; `keep` leaves every word (see [`crate::bleed`]) | `remove` ([`crate::bleed::DEFAULT_SETTING`]) |
+//! | `pdf_images` | `--pdf-images`: how each page's picture is stored in the PDF: `layered` (a small background, picture regions, and the ink through masks, see `pdf_edges`), `recompressed` (one re-encoded JPEG or JPEG 2000) or `original` (the scanner's JPEG as received); a page that fails the fidelity check falls back a level (see [`crate::pageimage`]) | `layered` |
+//! | `pdf_edges` | `--pdf-edges`: how the ink of a layered page draws the edges of strokes: `sharp` (1-bit Group 4 stencils at scan resolution: hard edges, smallest), `soft` (4-bit soft masks: smooth edges, larger files) or `soft2` (2-bit soft masks); a page scanned in black and white keeps its one stencil whatever it is (see [`crate::pageimage::Edge`]) | `sharp` |
 //! | `vision_timeout_seconds` | `--vision-timeout`: each Vision read may take this many seconds plus 5 s per megapixel of its image, 10 to 3600 (see [`crate::vision::watch`]) | 120 |
 //! | `scanner_address` | bypass Bonjour: the scanner's numeric IP address | none |
 //! | `escl_port` | the eSCL status port with `scanner_address` | 443 |
@@ -75,6 +77,7 @@ use crate::discover::{DEFAULT_ESCI2_PORT, DEFAULT_ESCL_PORT};
 use crate::escl::pin::{Fingerprint, parse_fingerprint, to_hex};
 use crate::namegen::{self, NameContext, NameModel};
 use crate::orient;
+use crate::pageimage;
 use crate::pipeline::DEFAULT_WORKERS;
 use crate::pipeline::cli::{MAX_WORKERS, parse_tiebreaks};
 use crate::publish::{check_private_dir, current_uid, read_regular_nofollow};
@@ -196,6 +199,8 @@ pub struct Raw {
     pub allow_damaged_vision: Option<bool>,
     pub recover_missed: Option<bool>,
     pub bleed_through: Option<String>,
+    pub pdf_images: Option<String>,
+    pub pdf_edges: Option<String>,
     pub vision_timeout_seconds: Option<u64>,
     pub scanner_address: Option<String>,
     pub escl_port: Option<u16>,
@@ -221,7 +226,7 @@ pub struct Raw {
 }
 
 /// Every key the file knows, in the order the printed form lists them.
-const KNOWN_KEYS: [&str; 46] = [
+const KNOWN_KEYS: [&str; 48] = [
     "readers",
     "tiebreaks",
     "tiebreak_context",
@@ -246,6 +251,8 @@ const KNOWN_KEYS: [&str; 46] = [
     "allow_damaged_vision",
     "recover_missed",
     "bleed_through",
+    "pdf_images",
+    "pdf_edges",
     "vision_timeout_seconds",
     "scanner_address",
     "escl_port",
@@ -365,6 +372,8 @@ impl Raw {
                 "allow_damaged_vision" => raw.allow_damaged_vision = Some(as_bool(key, v)?),
                 "recover_missed" => raw.recover_missed = Some(as_bool(key, v)?),
                 "bleed_through" => raw.bleed_through = Some(as_string(key, v)?),
+                "pdf_images" => raw.pdf_images = Some(as_string(key, v)?),
+                "pdf_edges" => raw.pdf_edges = Some(as_string(key, v)?),
                 // The printed form writes "not set" as null.
                 "scanner_address" | "scanner_fingerprint" | "engine_dir" if v.is_null() => {}
                 // An explicit null means "no model"; only a missing key takes
@@ -426,6 +435,8 @@ impl Raw {
             allow_damaged_vision: over.allow_damaged_vision.or(self.allow_damaged_vision),
             recover_missed: over.recover_missed.or(self.recover_missed),
             bleed_through: over.bleed_through.or(self.bleed_through),
+            pdf_images: over.pdf_images.or(self.pdf_images),
+            pdf_edges: over.pdf_edges.or(self.pdf_edges),
             vision_timeout_seconds: over.vision_timeout_seconds.or(self.vision_timeout_seconds),
             scanner_address: over.scanner_address.or(self.scanner_address),
             escl_port: over.escl_port.or(self.escl_port),
@@ -576,6 +587,8 @@ pub fn parse_flags(args: &[OsString]) -> Result<DaemonArgs, ConfigError> {
                 f.recover_missed = crate::missed::flag(option, f.recover_missed).map_err(flag)?;
             }
             "--bleed-through" => once(&mut f.bleed_through, option, value()?)?,
+            "--pdf-images" => once(&mut f.pdf_images, option, value()?)?,
+            "--pdf-edges" => once(&mut f.pdf_edges, option, value()?)?,
             "--vision-timeout" => once(&mut f.vision_timeout_seconds, option, whole(&value()?)?)?,
             "--engine-dir" => once(&mut f.engine_dir, option, PathBuf::from(value()?))?,
             "--paddle-max-dpi" => once(&mut f.paddle_max_dpi, option, whole(&value()?)?)?,
@@ -659,6 +672,11 @@ pub struct Config {
     pub recover_missed: bool,
     /// Remove the bleed-through of a sheet's other side ([`crate::bleed`]).
     pub bleed_through: bleed::Setting,
+    /// How each page's picture is stored in the PDF ([`crate::pageimage`]).
+    pub pdf_images: pageimage::Level,
+    /// How the inks of layered pages draw the edges of strokes
+    /// ([`pageimage::Edge`]).
+    pub pdf_edges: pageimage::Edge,
     /// The configurable part of each Vision read's limit
     /// ([`crate::vision::watch`]).
     pub vision_timeout: Duration,
@@ -830,6 +848,14 @@ impl Config {
         let bleed_through = match raw.bleed_through.as_deref() {
             None => bleed::Setting::default(),
             Some(text) => bleed::Setting::parse(text).map_err(|e| bad("bleed_through", e))?,
+        };
+        let pdf_images = match raw.pdf_images.as_deref() {
+            None => pageimage::Level::default(),
+            Some(text) => pageimage::Level::parse(text).map_err(|e| bad("pdf_images", e))?,
+        };
+        let pdf_edges = match raw.pdf_edges.as_deref() {
+            None => pageimage::Edge::default(),
+            Some(text) => pageimage::Edge::parse(text).map_err(|e| bad("pdf_edges", e))?,
         };
         let scanner_address = match raw.scanner_address {
             None => None,
@@ -1006,6 +1032,8 @@ impl Config {
             allow_damaged_vision: raw.allow_damaged_vision.unwrap_or(false),
             recover_missed: raw.recover_missed.unwrap_or(crate::missed::ON_BY_DEFAULT),
             bleed_through,
+            pdf_images,
+            pdf_edges,
             vision_timeout: Duration::from_secs(vision_timeout_seconds),
             scanner_address,
             escl_port,
@@ -1122,6 +1150,8 @@ impl Config {
             "allow_damaged_vision": self.allow_damaged_vision,
             "recover_missed": self.recover_missed,
             "bleed_through": self.bleed_through.to_string(),
+            "pdf_images": self.pdf_images.name(),
+            "pdf_edges": self.pdf_edges.name(),
             "vision_timeout_seconds": self.vision_timeout.as_secs(),
         });
         let rest = json!({
@@ -1189,6 +1219,9 @@ impl Config {
             orientation: self.orientation,
             recover_missed: self.recover_missed,
             bleed_through: self.bleed_through,
+            pdf_images: self.pdf_images,
+            pdf_edges: self.pdf_edges,
+            read_drawings: &pageimage::verify::read_by_vision,
             name_model,
             limits: self.limits,
         })

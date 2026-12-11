@@ -1206,6 +1206,77 @@ fn write_pdf_streams_pages_whose_text_layer_has_the_corrected_words() {
 }
 
 #[test]
+fn a_stored_picture_the_writer_rejects_becomes_the_scan_not_a_failed_document() {
+    let prepared = vec![
+        prepare_one(&paragraph(), &[]),
+        prepare_one(&page(Vec::new()), &[]),
+    ];
+    let images = vec![TINY_JPEG.to_vec(), TINY_JPEG.to_vec()];
+    // Page 1's re-encoded picture is not a JPEG at all; page 2's layers
+    // claim a background that does not cover the page. The background is
+    // a JPEG of other bytes than the scan's (a comment segment after its
+    // start), so that finding the scan's bytes twice means both pages hold
+    // the scan, not that the background was written.
+    let bad_jpeg = crate::pageimage::Image {
+        bytes: b"not a jpeg".to_vec(),
+        width: 40,
+        height: 30,
+        grey: false,
+        codec: crate::pageimage::Codec::Jpeg,
+    };
+    let mut background = TINY_JPEG[..2].to_vec();
+    background.extend_from_slice(&[0xFF, 0xFE, 0x00, 0x08, b'o', b't', b'h', b'e', b'r', b'!']);
+    background.extend_from_slice(&TINY_JPEG[2..]);
+    let short = crate::pageimage::Layers {
+        width: 40,
+        height: 30,
+        background: crate::pageimage::Image {
+            bytes: background.clone(),
+            width: 40,
+            height: 30,
+            grey: false,
+            codec: crate::pageimage::Codec::Jpeg,
+        },
+        background_scale: 0,
+        pictures: Vec::new(),
+        inks: Vec::new(),
+        bitonal: false,
+    };
+    let stored = vec![Stored::Recompressed(bad_jpeg), Stored::Layered(short)];
+    let (bytes, reports) = write_pdf_stored(
+        Vec::new(),
+        &images,
+        &stored,
+        &prepared,
+        72.0,
+        Metadata::untitled_now(),
+    )
+    .unwrap();
+    assert_eq!(reports.len(), 2);
+    assert_eq!(reports[0].words_written, 10);
+    assert!(reports.iter().all(|r| r.picture_replaced));
+    let doc = lopdf::Document::load_mem(&bytes).unwrap();
+    assert_eq!(doc.get_pages().len(), 2);
+    // Both pages embed the scan as received, and nothing of the refused
+    // pictures was written.
+    let count = |what: &[u8]| bytes.windows(what.len()).filter(|w| *w == what).count();
+    assert_eq!(count(TINY_JPEG), 2);
+    assert_eq!(count(&background), 0);
+    // Pages stored as received are not replaced.
+    let good = vec![Stored::Original, Stored::Original];
+    let (_, reports) = write_pdf_stored(
+        Vec::new(),
+        &images,
+        &good,
+        &prepared,
+        72.0,
+        Metadata::untitled_now(),
+    )
+    .unwrap();
+    assert!(reports.iter().all(|r| !r.picture_replaced));
+}
+
+#[test]
 fn write_pdf_refuses_a_page_count_mismatch() {
     let prepared = vec![prepare_one(&page(Vec::new()), &[])];
     let images: Vec<Vec<u8>> = Vec::new();

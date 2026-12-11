@@ -136,6 +136,15 @@ impl TextLayer {
         self.texts.get(word)?.as_deref()
     }
 
+    /// Every word not removed, in layout order: its place in Vision's page
+    /// ([`WordPos::line`], [`WordPos::index`]) and its current text.
+    pub fn kept_words(&self) -> impl Iterator<Item = (usize, usize, &str)> {
+        self.positions
+            .iter()
+            .zip(&self.texts)
+            .filter_map(|(pos, text)| Some((pos.line, pos.index, text.as_deref()?)))
+    }
+
     /// The text of each layout block, in block order: the block's lines one
     /// per line of text, each line's words separated by a space. A word
     /// whose number is a key of `gaps` is printed as `[[n]]` for its value
