@@ -6,8 +6,10 @@
 //!
 //! `unsafe` is confined to [`sys`] (Metal and mmap).
 //!
-//! SPDX-License-Identifier: GPL-3.0-or-later. Parts of the Metal wrapper are
-//! adapted from erisinky (GPL-3.0-or-later, https://github.com/Eriskii/erisinky).
+//! SPDX-License-Identifier: GPL-3.0-or-later. The Metal compute wrapper in
+//! [`sys`] is adapted from erisinky (GPL-3.0-or-later,
+//! https://github.com/Eriskii/erisinky). `scand` runs this engine as a
+//! separate process over a pipe (`ovis-serve`) and links none of its code.
 
 pub mod config;
 mod fault;

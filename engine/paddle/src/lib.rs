@@ -2,8 +2,11 @@
 //! built for one job: OCR of many block crops with the fixed prompt `OCR:`,
 //! greedy decoding, whole batch at once. See ARCHITECTURE.md.
 //!
-//! Licence: GPL-3.0-or-later (techniques and wrapper shape adapted from
-//! erisinky, https://github.com/Eriskii/erisinky, GPL-3.0-or-later).
+//! Licence: GPL-3.0-or-later. The Metal compute wrapper in [`sys`] and the
+//! argmax kernels in `text.metal` are adapted from erisinky
+//! (https://github.com/Eriskii/erisinky, GPL-3.0-or-later). `scand` runs this
+//! engine as a separate process over a pipe (`paddle-serve`) and links none
+//! of its code.
 
 pub mod api;
 pub mod config;

@@ -18,6 +18,10 @@
 //! - [`Kind`]: a drafter's configuration; [`Drafter`] runs one over one page.
 //! - [`build`]: a text continuation re-tokenized after Ovis's last tokens.
 //! - [`bpe`]: the model's tokenizer (encode and decode).
+//!
+//! Licence: GPL-3.0-or-later, because the BPE merge loop in [`bpe`] is
+//! adapted from erisinky (https://github.com/Eriskii/erisinky,
+//! GPL-3.0-or-later). `scand` does not link this crate.
 
 pub mod bpe;
 pub mod live;

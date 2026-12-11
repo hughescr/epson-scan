@@ -30,6 +30,10 @@
 //!   their false positives and the safety margin of the healthy readings;
 //!   [`draft`]: lookup-drafted speculative decoding (Vision's words, Ovis's
 //!   own output) simulated on the same token ids, with its projected speed-up.
+//!
+//! Licence: GPL-3.0-or-later, because it links `engine/lookup-draft`, whose
+//! BPE merge loop is adapted from erisinky (https://github.com/Eriskii/erisinky,
+//! GPL-3.0-or-later). `scand` does not link this crate.
 
 pub mod agree;
 pub mod collect;

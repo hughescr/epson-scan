@@ -12,9 +12,10 @@
 // never on how many rows share the dispatch. That is what makes a page's
 // text independent of the batch it is decoded in.
 //
-// The Gated DeltaNet recurrence follows mlx-lm's packed Dk=128 kernel
-// (gated_delta.py, MIT licence): eight value rows per simdgroup, four lanes
-// per row, 32 state elements per lane, the same partial-sum tree.
+// The Gated DeltaNet recurrence is ported from mlx-vlm's packed Dk=128
+// kernel (mlx_vlm/models/qwen3_5/gated_delta.py, MIT licence; mlx-vlm
+// vendors it from mlx-lm, also MIT): eight value rows per simdgroup, four
+// lanes per row, 32 state elements per lane, the same partial-sum tree.
 
 inline float silu(float x) { return x / (1.0f + exp(-x)); }
 inline float sigm(float x) { return 1.0f / (1.0f + exp(-x)); }

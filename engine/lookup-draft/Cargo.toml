@@ -3,12 +3,12 @@ name = "lookup-draft"
 version = "0.1.0"
 edition = "2024"
 description = "Lookup drafting for speculative decoding of OvisOCR2: proposals from a page's hint text and from the page's own output, shared by the Ovis engine and the panel's simulator"
-license = "Apache-2.0"
+license = "GPL-3.0-or-later"
 publish = false
 
-# Standalone: not a member of the root scand workspace. The Ovis engine
-# (GPL) and tools/panel (Apache-2.0) both depend on it; it depends on
-# neither.
+# Standalone: not a member of the root scand workspace. The Ovis engine and
+# tools/panel (both GPL-3.0-or-later) depend on it; it depends on neither.
+# GPL because the BPE merge loop in src/bpe.rs is adapted from erisinky.
 [workspace]
 
 [lib]

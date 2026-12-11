@@ -3079,10 +3079,15 @@ streaming are dropped. Each crate has an `ARCHITECTURE.md` with the forward
 pass, the parity tests (token-for-token agreement with the reference) and the
 timings.
 
-They are licensed GPL-3.0-or-later, because they reuse ideas and possibly code
-from the GPL project erisinky. The rest of the project is intended to be
-Apache-2.0, so the engines stay separable: they are not part of the root crate
-and the root crate does not depend on them.
+They are licensed GPL-3.0-or-later, because they contain code adapted from the
+GPL-3.0-or-later project erisinky (the Metal compute wrapper in both
+`src/sys.rs`, the argmax kernels in `engine/paddle/src/text.metal`, and the
+BPE merge loop in `engine/lookup-draft`, which the Ovis engine and
+`tools/panel` link). The rest of the project is Apache-2.0, so the engines
+stay separable: they are not part of the root crate, the root crate does not
+depend on them, and `scand` runs them as separate processes over a pipe. The
+licences and credits are listed in README.md ("Credits and licences") and
+`NOTICE`.
 
 Python exists only as a throwaway reference oracle under `engine/*/ref/`: the
 mlx-vlm run (a Python package that runs models on Apple's MLX machine-learning

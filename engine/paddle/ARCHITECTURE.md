@@ -2,9 +2,13 @@
 
 A from-scratch inference engine for one job: greedy OCR of many block crops
 of scanned pages with the fixed prompt `OCR:`, the whole batch at once, on an
-Apple M3 Max shared with other GPU work. Licence GPL-3.0-or-later; the Metal
-wrapper shape and several techniques follow erisinky
-(https://github.com/Eriskii/erisinky, GPL-3.0).
+Apple M3 Max shared with other GPU work. Licence GPL-3.0-or-later
+(`LICENSE`): the Metal compute wrapper in `src/sys.rs` and the argmax kernels
+in `src/text.metal` are adapted from erisinky
+(https://github.com/Eriskii/erisinky, GPL-3.0-or-later), and several other
+techniques follow it. `scand` runs the engine as a separate process over a
+pipe (`paddle-serve`) and links none of its code. Other credits are in the
+repository's `NOTICE`.
 
 Model: `mlx-community/PaddleOCR-VL-1.8-8bit` as stored by LM Studio
 (`~/.lmstudio/models/mlx-community/PaddleOCR-VL-1.8-8bit`, read-only, mapped

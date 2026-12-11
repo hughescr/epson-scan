@@ -3,6 +3,7 @@ name = "scand"
 version = "0.1.0"
 edition = "2024"
 description = "Background program that scans from an Epson ES-C320W and writes searchable PDFs"
+license = "Apache-2.0"
 publish = false
 
 [lib]

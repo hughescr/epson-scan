@@ -1,9 +1,16 @@
 # scand
 
-`scand` is a macOS background program that watches an Epson ES-C320W on the
-LAN, scans whatever is loaded in the feeder over ESC/I-2, runs OCR, and writes
-searchable PDFs to the Desktop. The design, measured scanner facts, and open
-questions are in [DESIGN.md](DESIGN.md).
+Put a document in the feeder of an Epson ES-C320W scanner, and a named,
+searchable PDF appears on your Desktop. `scand` is a background program for
+macOS that notices the loaded feeder, scans every page over the local
+network, reads the text with Apple Vision (optionally checked by local OCR
+models) and names the file with Apple's on-device language model.
+Everything runs on the Mac: no page, text or name goes to a cloud service
+unless you choose a hosted model.
+
+`scand` talks to the scanner over ESC/I-2. The design, measured scanner
+facts, and open questions are in [DESIGN.md](DESIGN.md); licences and credits
+are at the end of this file ([Credits and licences](#credits-and-licences)).
 
 ## Probe
 
@@ -721,7 +728,9 @@ Studio does not need to be installed or running; `lmstudio:` readers still work
 as before, and both kinds can be mixed.
 
 Build the two server programs (each engine is a separate crate under
-`engine/`, GPL-licensed and never linked into `scand`):
+`engine/`, licensed GPL-3.0-or-later, run by `scand` as a separate process
+over a pipe and never linked into it; see
+[Credits and licences](#credits-and-licences)):
 
     (cd engine/paddle && cargo build --release --bin paddle-serve)
     (cd engine/ovis && cargo build --release --bin ovis-serve)
@@ -3406,3 +3415,46 @@ REQUIRE_VISION=1 cargo test  # the test binaries (each checks itself)
 `corpus triage` and `panel collect` run the same check (and repair) when
 they start; their log shows the verdict. A binary copied or linked under a
 new name compiles a new model on first use, so check it again.
+
+## Credits and licences
+
+`scand` (the root crate) and `tools/corpus`, `tools/synth` and
+`spikes/vision-objc2` are licensed under the Apache License 2.0
+([LICENSE](LICENSE)).
+
+`engine/ovis`, `engine/paddle`, `engine/lookup-draft` and `tools/panel` are
+licensed GPL-3.0-or-later (the `LICENSE` in each directory). They contain code
+adapted from erisinky, a GPL-3.0-or-later project: the Metal compute wrapper
+in both engines' `src/sys.rs`, the argmax kernels in
+`engine/paddle/src/text.metal`, and the BPE merge loop in
+`engine/lookup-draft/src/bpe.rs` (linked by the Ovis engine and by
+`tools/panel`). `scand` runs the engines as separate processes over a pipe
+(`ovis-serve`, `paddle-serve`) and links none of their code, so it stays
+Apache-2.0.
+
+Work this repository uses or adapts (the notices the licences require are in
+[NOTICE](NOTICE)):
+
+| Project | Licence | Used |
+|---|---|---|
+| erisinky, <https://github.com/Eriskii/erisinky> | GPL-3.0-or-later | as above |
+| MLX, Apple Inc., <https://github.com/ml-explore/mlx> | MIT | in both engines: the structure of the steel GEMM and attention kernels, the summation order of the quantised matrix-vector product (qmv), the numerics of 8-bit affine dequantisation, and the erff of `mlx/backend/metal/kernels/erf.h` |
+| mlx-vlm, Prince Canuma, <https://github.com/Neywa-Labs/mlx-vlm> | MIT | the packed Gated DeltaNet scan kernel of `mlx_vlm/models/qwen3_5/gated_delta.py`, ported to `engine/ovis/src/kernels/text.metal`; the Python reference runs (`engine/*/ref/`) |
+| mlx-lm, Apple Inc., <https://github.com/ml-explore/mlx-lm> | MIT | the origin of that kernel, which mlx-vlm vendors from it |
+| Pillow, <https://github.com/python-pillow/Pillow> | MIT-CMU | the 8-bit bicubic resample, ported to both engines' `src/preprocess.rs` |
+| Hugging Face transformers, <https://github.com/huggingface/transformers> | Apache-2.0 | `smart_resize` of `qwen2_vl/image_processing_qwen2_vl.py`, ported to `engine/ovis/src/preprocess.rs` |
+| PaddleOCR-VL processor code, PaddlePaddle Authors, <https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.8> | Apache-2.0 | `smart_resize` of `image_processing_paddleocr_vl.py`, ported to `engine/paddle/src/preprocess.rs` |
+| OvisOCR2, ATH-MaaS, <https://huggingface.co/ATH-MaaS/OvisOCR2> | Apache-2.0 | the model card's prompt and output post-processing (`engine/ovis/src/prompt.rs`, `engine/ovis/src/tokenizer.rs`) |
+| Norbert Juffa's erff, <https://stackoverflow.com/a/35148199> | CC BY-SA 4.0 | through MLX, the erf of both engines' GELU |
+
+Models. The repository contains no model weights. The engines read weights
+that are downloaded separately (for example by LM Studio) and are governed by
+their own licences:
+
+- `sahilchachra/ovisocr2-int8-mlx` (Apache-2.0,
+  <https://huggingface.co/sahilchachra/ovisocr2-int8-mlx>), a conversion of
+  `ATH-MaaS/OvisOCR2` (Apache-2.0), based on `Qwen/Qwen3.5-0.8B` (Apache-2.0,
+  <https://huggingface.co/Qwen/Qwen3.5-0.8B>).
+- `mlx-community/PaddleOCR-VL-1.8-8bit` (Apache-2.0,
+  <https://huggingface.co/mlx-community/PaddleOCR-VL-1.8-8bit>), a conversion
+  of `PaddlePaddle/PaddleOCR-VL-1.8` (Baidu, Apache-2.0).

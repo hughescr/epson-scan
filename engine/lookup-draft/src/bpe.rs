@@ -175,6 +175,8 @@ impl Bpe {
     }
 
     /// One pre-token's ids: its bytes merged lowest rank first, leftmost first.
+    /// The loop is adapted from erisinky's BPE encoder
+    /// (https://github.com/Eriskii/erisinky, GPL-3.0-or-later).
     fn merge(&self, b: &[u8]) -> Vec<u32> {
         let mut syms: Vec<u32> = b.iter().map(|&x| self.byte_ids[x as usize]).collect();
         loop {

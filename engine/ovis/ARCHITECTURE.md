@@ -4,7 +4,11 @@ Standalone Rust + Metal inference engine for OvisOCR2 on Apple silicon, built
 for one use: whole-page OCR of 300 dpi colour scans (about 2545x3328), the
 fixed documented prompt, thinking disabled, greedy decoding, many pages per
 call, throughput over latency, deterministic output. Not part of the root
-crate. Licence GPL-3.0-or-later.
+crate. Licence GPL-3.0-or-later (`LICENSE`): the Metal compute wrapper in
+`src/sys.rs` is adapted from erisinky (https://github.com/Eriskii/erisinky,
+GPL-3.0-or-later). `scand` runs the engine as a separate process over a pipe
+(`ovis-serve`) and links none of its code. Other credits are in the
+repository's `NOTICE`.
 
 Status: the whole pipeline runs on Metal with no Python: JPEG/PNG in, page
 text out (`Engine::read_pages`, binary `ovis-read`). Preprocessing, vision
@@ -299,7 +303,7 @@ loses or garbles. These are synthetic, clean renders; real scans may differ.
 | `src/text.rs` + `src/kernels/text.metal` | Text decoder: batched prefill (int8 GEMM, DeltaNet scan, causal flash attention) writing per-page decode slots (KV cache, DeltaNet and conv state), and the batched greedy decode loop; speculative verify rounds with groups of state banks (section 3.7). |
 | `src/spec.rs`, `tests/spec_rounds.rs` | Where verify rounds' proposals come from: live (`ReadOptions::live`, drafted while pages decode) or replayed (file format, `ReadOptions::spec`); the verify-round exactness tests (section 3.7). |
 | `src/fault.rs` | Faults the crate's own tests inject into live proposals (tokenizer, allocation, hint indexing, drafter panics) on their own thread; a constant "none" in any other build (section 3.7). |
-| `../lookup-draft` (crate `lookup-draft`, Apache-2.0) | The drafter and the model's tokenizer (encode): `live::Page`, the drafter "combined c=4 m=2 no-markup" over one page's hint and its own output; the same code `tools/panel`'s simulator runs (section 3.7). |
+| `../lookup-draft` (crate `lookup-draft`, GPL-3.0-or-later) | The drafter and the model's tokenizer (encode): `live::Page`, the drafter "combined c=4 m=2 no-markup" over one page's hint and its own output; the same code `tools/panel`'s simulator runs (section 3.7). |
 | `src/tokenizer.rs` | Byte-level BPE detokeniser from `tokenizer.json`, and the model card's post-processing (strip, image-tag filter, truncated-repeat clean-up; ported from the card, Apache-2.0). |
 | `src/pipeline.rs` | `Engine::read_pages`: pages ordered by grid, continuous batching over `decode_rows` rows cut to the KV budget, rows of any grids (vision and prefill in chunks of one grid as rows free up), CPU preprocessing overlapped with GPU work, per-page errors, per-phase timings. `src/repeat.rs`: the runaway guard. |
 | `src/score.rs` | Word errors against ground truth (`ref/fixtures/*.txt`) after removing Markdown/HTML layout. |
@@ -324,7 +328,9 @@ Text kernels (`text.metal`):
   f16 in the tile loader, f32 accumulation; store, residual-add and SwiGLU
   epilogues on the fragments),
   `rmsnorm`, DeltaNet causal conv + gates (`gdn_conv`), the sequential packed
-  delta-rule scan ported from mlx-vlm's Metal kernel (`gdn_scan`, f32 state),
+  delta-rule scan ported from mlx-vlm's packed Dk=128 Metal kernel
+  (`mlx_vlm/models/qwen3_5/gated_delta.py`, which vendors it from mlx-lm;
+  `gdn_scan`, f32 state),
   `gated_norm`, q/k norm + MRoPE + KV-cache write (`attn_prep`), causal flash
   attention for head dim 256 with the sigmoid-gate epilogue (`attn_prefill`).
   The DeltaNet layers use the sequential form, not the chunked form.

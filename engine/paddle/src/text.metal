@@ -477,6 +477,10 @@ QMVB(4, 8)
 QMVB(4, 4)
 QMVB(2, 16)
 
+// The argmax kernels below (head_argmax*, argmax_partials, argmax_rows) are
+// adapted from erisinky (https://github.com/Eriskii/erisinky,
+// GPL-3.0-or-later).
+//
 // lm_head fused with argmax: the qmvb arithmetic (so logits are bit-identical
 // to the unfused path), but instead of storing logits each threadgroup keeps,
 // per input row, the best bf16 logit of its 32 vocabulary rows (first index on
