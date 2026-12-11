@@ -2004,8 +2004,14 @@ fn every_failure_falls_back_to_the_default_name_and_logs_only_its_category() {
         let namer = model.namer();
         let ran = run_titled(&d, &namer, &[TEXT_A], complete());
         assert_eq!(d.out_names(), [format!("{STEM}.pdf")], "{category}");
+        // The category, then the rule of a rejected title and the counts.
         assert!(
-            ran.stderr.contains(&format!("name: default ({category})")),
+            ran.stderr.contains(&format!("name: default ({category}")),
+            "{category}: {}",
+            ran.stderr
+        );
+        assert!(
+            ran.stderr.contains("sent page 1 of 1, "),
             "{category}: {}",
             ran.stderr
         );
@@ -2049,19 +2055,23 @@ fn an_unavailable_apple_model_still_publishes_under_the_default_name() {
         ),
         (
             FakeBridge::failing(BridgeError::Refused),
-            "name: default (model refused)",
+            "name: default (model refused; sent page 1 of 1, ",
+        ),
+        (
+            FakeBridge::failing(BridgeError::Context),
+            "name: default (text too long for the model; sent page 1 of 1, ",
         ),
         (
             FakeBridge::failing(BridgeError::Timeout(std::time::Duration::from_secs(30))),
-            "name: default (timeout: timed out after 30 s; the model is not asked again for 10 minutes)",
+            "name: default (timeout: timed out after 30 s; the model is not asked again for 10 minutes; sent page 1 of 1, ",
         ),
         (
             FakeBridge::failing(BridgeError::Failed),
-            "name: default (model error)",
+            "name: default (model error; sent page 1 of 1, ",
         ),
         (
             FakeBridge::failing(BridgeError::Protocol(crate::namegen::apple::Fault::NotJson)),
-            "name: default (model error: the Apple model helper failed: its answer is not a JSON object; the model is not asked again for 10 minutes)",
+            "name: default (model error: the Apple model helper failed: its answer is not a JSON object; the model is not asked again for 10 minutes; sent page 1 of 1, ",
         ),
     ];
     for (bridge, logged) in cases {
@@ -2083,6 +2093,64 @@ fn an_unavailable_apple_model_still_publishes_under_the_default_name() {
         assert!(!ran.stderr.contains("ZEBRAFISH"), "{}", ran.stderr);
         assert_eq!(bridge.calls(), 1, "one attempt, no retry");
     }
+}
+
+#[test]
+fn an_apple_title_rejected_from_the_first_page_is_asked_again_with_the_next() {
+    use crate::namegen::apple::Availability;
+    use crate::namegen::testkit::{FakeBridge, answer};
+    let d = dirs();
+    let vision = FakeVision::new();
+    vision.sees(
+        TEXT_A,
+        900,
+        360,
+        Sees::Lines(vec![
+            "ZEBRAFISHONE Acme Electric statement of your account for the month of November"
+                .to_owned(),
+        ]),
+    );
+    vision.sees(
+        TEXT_B,
+        1275,
+        2100,
+        Sees::Lines(vec!["ZEBRAFISHTWO usage and charges".to_owned()]),
+    );
+    // A digit the page does not label refuses the first title.
+    let bridge = FakeBridge::new(
+        Availability::Available {
+            context_tokens: 8192,
+        },
+        vec![
+            Ok(answer("Statement 2026 from ZEBRAFISH Electric")),
+            Ok(answer("Statement from Acme Electric")),
+        ],
+    );
+    let namer = bridge.namer();
+    let spool = spool_with(&d.scratch, &[TEXT_A, TEXT_B], false);
+    let mut s = settings(&d.out);
+    s.name_model = Some(&namer);
+    let ran = run(spool, complete(), &s, &vision);
+    assert_eq!(
+        d.out_names(),
+        ["2026-12-06 Scan of Statement from Acme Electric.pdf"],
+        "{}",
+        ran.stderr
+    );
+    let seen = bridge.seen();
+    assert_eq!(seen.len(), 2);
+    assert!(!seen[0].text.contains("ZEBRAFISHTWO"), "{}", seen[0].text);
+    assert!(seen[1].text.contains("ZEBRAFISHONE"), "{}", seen[1].text);
+    assert!(seen[1].text.contains("ZEBRAFISHTWO"), "{}", seen[1].text);
+    assert!(
+        ran.stderr.contains(
+            "name: model (sent pages 1 and 2 of 2, 125 characters, 600 tokens; second attempt, \
+             page 1 alone failed: rejected title: a digit that is not a labelled identifier)"
+        ),
+        "{}",
+        ran.stderr
+    );
+    assert!(!ran.stderr.contains("ZEBRAFISH"), "{}", ran.stderr);
 }
 
 #[test]

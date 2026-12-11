@@ -13,11 +13,14 @@
 //               appleIntelligenceNotEnabled, modelNotReady, serviceUnreachable,
 //               unknown)
 //
-//   scand-apple-name name      (stdin: {"instructions","head","text","tail"})
-//       The prompt is head + text + tail. Only `text` (the page's text) is
-//       ever shortened, and only from its end, so the top of the page stays.
-//       The title is the model's plain text answer (greedy, at most 64
-//       tokens); scand cleans and checks it.
+//   scand-apple-name name      (stdin: {"instructions","head","text","tail","budget":N})
+//       The prompt is head + text + tail. If it and the instructions come to
+//       more than `budget` tokens (the model's own count), or more than the
+//       context window less room for the answer, only `text` (the page's
+//       text) is shortened, and only from its end, so the top of the page
+//       stays. Without `budget`, the window is the only bound. The title is
+//       the model's plain text answer (greedy, at most 64 tokens); scand
+//       cleans and checks it.
 //       stdout: {"title":"...","context":N,"tokens":N,"cut":false}
 //            or {"error":"<kind>"} with kind one of unavailable, context,
 //               refused, language, rate_limited, timeout, failed.
@@ -115,6 +118,7 @@ func name(_ request: [String: Any]) async -> Int32 {
         emit(["error": "failed"])
         return 2
     }
+    let budget = request["budget"] as? Int ?? Int.max
     // The default guardrails and a plain String answer. Measured on 12
     // made-up sensitive first pages (pharmacy receipts, medical and clinic
     // bills, explanations of benefits, a discharge summary, a court order, a
@@ -131,14 +135,17 @@ func name(_ request: [String: Any]) async -> Int32 {
     }
     do {
         let context = model.contextSize
+        // The window less room for the answer: the hard limit.
+        let limit = context - reserveTokens
         let fixed = try await model.tokenCount(for: Instructions(instructions))
         var tokens = try await model.tokenCount(for: Prompt(head + text + tail)) + fixed
         var cut = false
         // Measured, not guessed: shorten the text by a tenth more than the
-        // excess each round, from its end, until it fits.
+        // excess each round, from its end, until it fits the budget.
+        let target = min(budget, limit)
         var rounds = 0
-        while tokens + reserveTokens > context && rounds < 8 {
-            let over = Double(tokens + reserveTokens - context)
+        while tokens > target && rounds < 8 {
+            let over = Double(tokens - target)
             let share = max(0.1, 1.0 - (over / Double(max(tokens, 1))) * 1.1)
             let keep = Int(Double(text.count) * min(share, 0.9))
             text = shortened(text, keep: keep)
@@ -147,7 +154,7 @@ func name(_ request: [String: Any]) async -> Int32 {
             tokens = try await model.tokenCount(for: Prompt(head + text + tail)) + fixed
             rounds += 1
         }
-        if text.isEmpty || tokens + reserveTokens > context {
+        if text.isEmpty || tokens > limit {
             emit(["error": "context"])
             return 0
         }

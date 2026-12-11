@@ -19,7 +19,7 @@ use super::{
 };
 use crate::namegen::testkit::FakeBridge;
 use crate::namegen::{
-    APPLE_TIMEOUT, COOL_OFF, DEFAULT_MODEL, DEFAULT_TIMEOUT, Failure, NameContext, build,
+    APPLE_TIMEOUT, COOL_OFF, DEFAULT_MODEL, DEFAULT_TIMEOUT, Failure, NameContext, Rule, build,
     default_timeout, request,
 };
 use crate::testdir::Scratch;
@@ -73,6 +73,7 @@ fn the_request_type_does_not_print_the_page_text() {
         head: "<page-text>\n",
         text: "SECRET page words",
         tail: "\n</page-text>\n",
+        budget: 4096,
     };
     let shown = format!("{request:?}");
     assert!(!shown.contains("SECRET"), "{shown}");
@@ -123,7 +124,7 @@ fn an_unavailable_model_fails_as_unavailable_says_why_and_then_rests() {
 fn the_other_failures_have_their_categories_and_only_outages_rest() {
     let cases = [
         (BridgeError::Failed, Failure::ModelError, false),
-        (BridgeError::Context, Failure::ModelError, false),
+        (BridgeError::Context, Failure::TooLong, false),
         (BridgeError::Refused, Failure::Refused, false),
         (BridgeError::Language, Failure::Refused, false),
         (BridgeError::Stopped, Failure::Stopped, false),
@@ -157,11 +158,22 @@ fn the_other_failures_have_their_categories_and_only_outages_rest() {
         if outage {
             let said = namer.explain(expected);
             assert!(said.starts_with(expected.label()), "{said}");
-            assert!(said.ends_with("not asked again for 10 minutes"), "{said}");
+            assert!(
+                said.ends_with("not asked again for 10 minutes; sent page 1 of 1, 63 characters"),
+                "{said}"
+            );
             assert_eq!(namer.suggest(LETTER), Err(Failure::Resting));
             assert_eq!(bridge.calls(), 1);
-        } else {
+        } else if expected == Failure::Stopped {
             assert_eq!(namer.explain(expected), expected.label());
+            assert_eq!(namer.suggest(LETTER).as_deref(), Ok("Next"));
+            assert_eq!(bridge.calls(), 2);
+        } else {
+            // The category and how much was sent, counts only.
+            assert_eq!(
+                namer.explain(expected),
+                format!("{}; sent page 1 of 1, 63 characters", expected.label())
+            );
             // Not an outage: the next document asks again.
             assert_eq!(namer.suggest(LETTER).as_deref(), Ok("Next"));
             assert_eq!(bridge.calls(), 2);
@@ -181,8 +193,12 @@ fn a_rejected_title_is_not_an_outage() {
         ],
     );
     let namer = bridge.namer();
-    assert_eq!(namer.suggest(LETTER), Err(Failure::RejectedTitle));
-    assert_eq!(namer.explain(Failure::RejectedTitle), "rejected title");
+    let rejected = Failure::RejectedTitle(Rule::DigitRun);
+    assert_eq!(namer.suggest(LETTER), Err(rejected));
+    assert_eq!(
+        namer.explain(rejected),
+        "rejected title: a run of digits; sent page 1 of 1, 63 characters, 600 tokens"
+    );
     assert_eq!(
         namer.suggest(LETTER).as_deref(),
         Ok("Statement from Acme Bank")
@@ -235,6 +251,11 @@ fn garbage_titles_are_cleaned_or_refused() {
         ("Acme \u{202e}Bank\u{200b}", "Acme Bank"),
         ("../../etc/passwd", "-..-etc-passwd"),
         ("Dr. Smith Co. Ltd.", "Dr. Smith Co. Ltd"),
+        // Too long: shortened at a word boundary.
+        (
+            &"Long title ".repeat(20),
+            "Long title Long title Long title Long title Long title Long title Long title",
+        ),
     ];
     for (raw, expected) in clean {
         let bridge = FakeBridge::titling(raw);
@@ -249,14 +270,19 @@ fn garbage_titles_are_cleaned_or_refused() {
         ("", Failure::EmptyTitle),
         (" \n\t ", Failure::EmptyTitle),
         ("...", Failure::EmptyTitle),
-        ("Account 1234 5678 9012", Failure::RejectedTitle),
-        ("Invoice 123456", Failure::RejectedTitle),
-        (&"Long title ".repeat(20), Failure::RejectedTitle),
+        (
+            "Account 1234 5678 9012",
+            Failure::RejectedTitle(Rule::DigitRun),
+        ),
+        ("Invoice 123456", Failure::RejectedTitle(Rule::DigitRun)),
         // The letter has no form label: no digit may appear.
-        ("Form 1099-INT 2025", Failure::RejectedTitle),
-        ("Statement Page 1 of 2", Failure::RejectedTitle),
+        ("Form 1099-INT 2025", Failure::RejectedTitle(Rule::Digit)),
+        ("Statement Page 1 of 2", Failure::RejectedTitle(Rule::Digit)),
         // A placeholder of the instructions, copied.
-        ("Schedule K-1 from <partnership>", Failure::RejectedTitle),
+        (
+            "Schedule K-1 from <partnership>",
+            Failure::RejectedTitle(Rule::Markup),
+        ),
     ];
     for (raw, expected) in refused {
         let bridge = FakeBridge::titling(raw);
@@ -265,24 +291,316 @@ fn garbage_titles_are_cleaned_or_refused() {
 }
 
 #[test]
-fn an_over_long_page_sends_the_top_of_the_page_within_the_shared_limit() {
-    // 40,000 characters of numbered-free filler words after a distinctive top.
+fn the_first_page_is_sent_whole_and_the_helper_fits_it_to_the_token_budget() {
+    // 3,000 characters: past a reader's 2,000, sent whole to Apple's model.
     let page = format!(
-        "TOPMARK Acme Bank statement of account {}",
-        "filler words follow here ".repeat(1600)
+        "TOPMARK Acme Bank statement of account {}ENDMARK",
+        "filler words follow here ".repeat(118)
     );
+    assert!(page.chars().count() > request::MAX_CHARS);
     let bridge = FakeBridge::titling("Acme Bank Statement");
     bridge.namer().suggest(&page).unwrap();
     let seen = bridge.seen();
     assert_eq!(seen.len(), 1);
-    assert!(seen[0].text.chars().count() <= request::MAX_CHARS);
-    assert!(
-        seen[0].text.starts_with("TOPMARK Acme Bank"),
-        "{}",
-        seen[0].text
+    assert_eq!(seen[0].text, page);
+    assert_eq!(seen[0].budget, request::TOKEN_BUDGET);
+    assert_eq!(seen[0].head, request::USER_HEAD);
+    // A page past any window is cut to the ceiling here, from its end; the
+    // helper then fits the start to the budget by the model's own count.
+    let huge = format!(
+        "TOPMARK Acme Bank statement of account {}",
+        "filler words follow here ".repeat(1600)
     );
-    // Cut from the end: what is sent is the start of the page.
-    assert!(page.starts_with(&seen[0].text));
+    let bridge = FakeBridge::titling("Acme Bank Statement");
+    bridge.namer().suggest(&huge).unwrap();
+    let sent = &bridge.seen()[0].text;
+    assert!(sent.chars().count() <= request::PAGE_CEILING);
+    assert!(sent.chars().count() > request::PAGE_CEILING - 30);
+    assert!(huge.starts_with(sent.as_str()));
+}
+
+/// The pages of a made-up document, each with a marker word.
+fn pages(texts: &[&str]) -> Vec<String> {
+    texts.iter().map(|&t| t.to_owned()).collect()
+}
+
+const PAGE_ONE: &str = "PAGEONE Harbor Lantern Savings Bank\nNotice of change to your account \
+                        terms and the fees that apply from next month";
+const PAGE_TWO: &str = "PAGETWO Schedule of fees for savings accounts and the dates they apply";
+const PAGE_THREE: &str = "PAGETHREE Questions and answers about the changes to your account";
+
+#[test]
+fn a_document_of_several_pages_sends_its_first_page_only() {
+    let bridge = FakeBridge::titling("Notice from Harbor Lantern Savings Bank");
+    let namer = bridge.namer();
+    let name = namer
+        .suggest_until(&pages(&[PAGE_ONE, PAGE_TWO, PAGE_THREE]), None)
+        .unwrap();
+    assert_eq!(name, "Notice from Harbor Lantern Savings Bank");
+    let seen = bridge.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].text, PAGE_ONE);
+    assert_eq!(seen[0].head, request::USER_HEAD);
+    let sent = namer.sent().unwrap();
+    assert_eq!(sent.next, None);
+    assert_eq!(sent.of, 3);
+    assert_eq!(
+        sent.to_string(),
+        format!(
+            "sent page 1 of 3, {} characters, 600 tokens",
+            PAGE_ONE.chars().count()
+        )
+    );
+}
+
+#[test]
+fn a_sparse_first_page_is_sent_with_the_next_page_that_has_text() {
+    assert_eq!(request::SPARSE_WORDS, 10);
+    // A cover of four words, then an empty side, then the letter.
+    let cover = "PAGEONE Harbor Lantern Bank";
+    let bridge = FakeBridge::titling("Notice from Harbor Lantern Savings Bank");
+    let namer = bridge.namer();
+    namer
+        .suggest_until(&pages(&[cover, " \n ", PAGE_THREE]), None)
+        .unwrap();
+    let seen = bridge.seen();
+    assert_eq!(seen.len(), 1, "one request, with both pages");
+    assert_eq!(seen[0].head, request::USER_HEAD_PAGES);
+    assert_eq!(
+        seen[0].text,
+        format!("{cover}{}{PAGE_THREE}", request::page_break(3))
+    );
+    assert_eq!(namer.sent().unwrap().next, Some(3));
+    // A sparse page with no next page is sent alone, if it has 5 words.
+    let bridge = FakeBridge::titling("Notice from Harbor Lantern");
+    bridge
+        .namer()
+        .suggest_until(&pages(&["PAGEONE Harbor Lantern Bank notice"]), None)
+        .unwrap();
+    assert_eq!(bridge.seen()[0].text, "PAGEONE Harbor Lantern Bank notice");
+    // Too few words even with the next page: no request.
+    let bridge = FakeBridge::titling("Never");
+    assert_eq!(
+        bridge
+            .namer()
+            .suggest_until(&pages(&["Harbor", "Lantern Bank"]), None),
+        Err(Failure::TooLittleText)
+    );
+    assert_eq!(bridge.calls(), 0);
+}
+
+#[test]
+fn an_unusable_title_from_the_first_page_is_asked_again_with_the_next_page() {
+    for first in [
+        Ok(crate::namegen::testkit::answer(
+            "Notice 2026 from Harbor Lantern",
+        )),
+        Ok(crate::namegen::testkit::answer("  ")),
+        Err(BridgeError::Failed),
+    ] {
+        let bridge = FakeBridge::new(
+            Availability::Available {
+                context_tokens: 8192,
+            },
+            vec![
+                first.clone(),
+                Ok(crate::namegen::testkit::answer(
+                    "Notice from Harbor Lantern",
+                )),
+            ],
+        );
+        let namer = bridge.namer();
+        let name = namer.suggest_until(&pages(&[PAGE_ONE, "", PAGE_THREE]), None);
+        assert_eq!(
+            name.as_deref(),
+            Ok("Notice from Harbor Lantern"),
+            "{first:?}"
+        );
+        let seen = bridge.seen();
+        assert_eq!(seen.len(), 2, "{first:?}");
+        assert_eq!(seen[0].text, PAGE_ONE);
+        assert_eq!(seen[1].head, request::USER_HEAD_PAGES);
+        assert_eq!(
+            seen[1].text,
+            format!("{PAGE_ONE}{}{PAGE_THREE}", request::page_break(3))
+        );
+        let sent = namer.sent().unwrap();
+        assert_eq!(sent.next, Some(3));
+        assert!(sent.after.is_some());
+        assert_eq!(namer.named(), 1);
+    }
+}
+
+#[test]
+fn no_second_attempt_after_a_refusal_an_outage_too_long_a_text_or_a_stop() {
+    for (error, failure) in [
+        (BridgeError::Refused, Failure::Refused),
+        (BridgeError::Language, Failure::Refused),
+        (BridgeError::Context, Failure::TooLong),
+        (
+            BridgeError::Timeout(Duration::from_secs(15)),
+            Failure::Timeout,
+        ),
+        (BridgeError::RateLimited, Failure::ModelError),
+        (BridgeError::Protocol(Fault::NotJson), Failure::ModelError),
+        (
+            BridgeError::Unavailable(Unavailable::ModelNotReady),
+            Failure::Unavailable,
+        ),
+        (BridgeError::Stopped, Failure::Stopped),
+    ] {
+        let bridge = FakeBridge::new(
+            Availability::Available {
+                context_tokens: 8192,
+            },
+            vec![
+                Err(error.clone()),
+                Ok(crate::namegen::testkit::answer("Never used")),
+            ],
+        );
+        let namer = bridge.namer();
+        assert_eq!(
+            namer.suggest_until(&pages(&[PAGE_ONE, PAGE_TWO]), None),
+            Err(failure),
+            "{error:?}"
+        );
+        assert_eq!(bridge.calls(), 1, "{error:?}");
+    }
+}
+
+#[test]
+fn a_failed_second_attempt_logs_both_reasons_and_the_counts() {
+    let bridge = FakeBridge::new(
+        Availability::Available {
+            context_tokens: 8192,
+        },
+        vec![
+            Ok(crate::namegen::testkit::answer("Notice 2026 from PAGEONE")),
+            Ok(crate::namegen::testkit::answer("<sender>")),
+        ],
+    );
+    let namer = bridge.namer();
+    let failure = namer
+        .suggest_until(&pages(&[PAGE_ONE, PAGE_TWO]), None)
+        .unwrap_err();
+    assert_eq!(failure, Failure::RejectedTitle(Rule::Markup));
+    let chars = PAGE_ONE.chars().count()
+        + request::page_break(2).chars().count()
+        + PAGE_TWO.chars().count();
+    let said = namer.explain(failure);
+    assert_eq!(
+        said,
+        format!(
+            "rejected title: angle brackets; sent pages 1 and 2 of 2, {chars} characters, 600 \
+             tokens; second attempt, page 1 alone failed: rejected title: a digit that is not a \
+             labelled identifier"
+        )
+    );
+    assert!(!said.contains("PAGE"), "{said}");
+    assert_eq!(namer.failures(failure), 1);
+}
+
+#[test]
+fn every_fallback_reason_is_logged_as_a_category_with_counts_and_no_text() {
+    // Each first answer from the fake helper, and the words the log line
+    // starts with. A one-page document: no second attempt.
+    let page = "SECRETWORD Harbor Lantern Savings Bank notice of new terms";
+    let chars = page.chars().count();
+    let cases: Vec<(Result<Answer, BridgeError>, String)> = vec![
+        (
+            Err(BridgeError::Context),
+            format!("text too long for the model; sent page 1 of 1, {chars} characters"),
+        ),
+        (
+            Err(BridgeError::Refused),
+            format!("model refused; sent page 1 of 1, {chars} characters"),
+        ),
+        (
+            Err(BridgeError::Timeout(Duration::from_secs(15))),
+            format!(
+                "timeout: timed out after 15 s; the model is not asked again for 10 minutes; \
+                 sent page 1 of 1, {chars} characters"
+            ),
+        ),
+        (
+            Err(BridgeError::Unavailable(Unavailable::ModelNotReady)),
+            "model unavailable: the Apple on-device model is not ready (still downloading or \
+             preparing); the model is not asked again for 10 minutes"
+                .to_owned(),
+        ),
+        (
+            Ok(crate::namegen::testkit::answer("SECRETWORD 12345 Notice")),
+            format!(
+                "rejected title: a run of digits; sent page 1 of 1, {chars} characters, 600 tokens"
+            ),
+        ),
+        (
+            Ok(crate::namegen::testkit::answer("SECRETWORD Notice 2026")),
+            format!(
+                "rejected title: a digit that is not a labelled identifier; sent page 1 of 1, \
+                 {chars} characters, 600 tokens"
+            ),
+        ),
+        (
+            Ok(crate::namegen::testkit::answer("Notice from <secretword>")),
+            format!(
+                "rejected title: angle brackets; sent page 1 of 1, {chars} characters, 600 tokens"
+            ),
+        ),
+        (
+            Ok(crate::namegen::testkit::answer(&"SECRETWORD".repeat(9))),
+            format!("rejected title: too long; sent page 1 of 1, {chars} characters, 600 tokens"),
+        ),
+        (
+            Ok(crate::namegen::testkit::answer(&"\u{1f4c4}".repeat(60))),
+            format!(
+                "rejected title: not a valid file name; sent page 1 of 1, {chars} characters, \
+                 600 tokens"
+            ),
+        ),
+        (
+            Ok(crate::namegen::testkit::answer(" ")),
+            format!("empty title; sent page 1 of 1, {chars} characters, 600 tokens"),
+        ),
+    ];
+    for (first, expected) in cases {
+        let bridge = FakeBridge::new(
+            Availability::Available {
+                context_tokens: 8192,
+            },
+            vec![first.clone()],
+        );
+        let namer = bridge.namer();
+        let failure = namer.suggest(page).unwrap_err();
+        let said = namer.explain(failure);
+        assert_eq!(said, expected, "{first:?}");
+        assert!(!said.to_lowercase().contains("secretword"), "{said}");
+    }
+}
+
+#[test]
+fn a_cut_to_fit_is_said() {
+    let bridge = FakeBridge::new(
+        Availability::Available {
+            context_tokens: 8192,
+        },
+        vec![Ok(Answer {
+            cut: true,
+            prompt_tokens: 4090,
+            ..crate::namegen::testkit::answer("Notice from Harbor Lantern")
+        })],
+    );
+    let namer = bridge.namer();
+    namer.suggest(PAGE_ONE).unwrap();
+    assert!(
+        namer
+            .sent()
+            .unwrap()
+            .to_string()
+            .ends_with("4090 tokens, cut to fit"),
+        "{:?}",
+        namer.sent()
+    );
 }
 
 // ---- the default -------------------------------------------------------------------------------------------------
@@ -537,6 +855,7 @@ const REQUEST: Request<'static> = Request {
     head: "<page-text>\n",
     text: "Acme Bank monthly statement of your savings account",
     tail: "\n</page-text>\n",
+    budget: 4096,
 };
 
 #[test]
@@ -553,7 +872,7 @@ case "$1" in
   name)
     body=$(cat)
     case "$body" in
-      *'"text":"Acme Bank monthly statement of your savings account"'*) printf '{"title":"Seen it","context":8192,"tokens":12,"cut":false}\n' ;;
+      *'"budget":4096'*'"text":"Acme Bank monthly statement of your savings account"'*) printf '{"title":"Seen it","context":8192,"tokens":12,"cut":false}\n' ;;
       *) printf '{"error":"failed"}\n' ;;
     esac ;;
 esac"#,
@@ -754,7 +1073,7 @@ fn a_raised_stop_flag_ends_the_wait_and_kills_the_helper() {
     // A namer turns the stop into its own category, which is no outage.
     let namer = crate::namegen::NameModel::apple(Box::new(bridge));
     assert_eq!(
-        namer.suggest_until(LETTER, Some(&stop)),
+        namer.suggest_until(&[LETTER.to_owned()], Some(&stop)),
         Err(Failure::Stopped)
     );
 }

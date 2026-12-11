@@ -1096,8 +1096,10 @@ impl Job<'_, '_> {
     ///    exactly: no model is called again;
     /// 2. `--name`, if given: no model is called;
     /// 3. with a name model, its title as the description; the log line says
-    ///    only `name: model`, or `name: default (<category>)` when the model
-    ///    gave nothing usable (the category never holds text);
+    ///    `name: model (<counts>)`, or `name: default (<category>; <counts>)`
+    ///    when the model gave nothing usable ([`NameModel::explain`]: the
+    ///    category, a rejected title's rule, and how many pages, characters
+    ///    and tokens were sent, never text);
     /// 4. the suggester's description, if it has one, else no description
     ///    (`YYYY-MM-DD Scan`).
     ///
@@ -1121,9 +1123,13 @@ impl Job<'_, '_> {
             });
         }
         if let Some(model) = settings.name_model {
-            match model.suggest_until(&first_page_text(pages), settings.stop) {
+            match model.suggest_until(&page_texts(pages), settings.stop) {
                 Ok(title) => {
-                    self.say("name: model");
+                    // Counts only: how much text the model was given.
+                    match model.sent() {
+                        Some(sent) => self.say(&format!("name: model ({sent})")),
+                        None => self.say("name: model"),
+                    }
                     return Some(RecordedName {
                         base: title,
                         source: NameSource::Model,
@@ -1395,19 +1401,29 @@ fn judge(
 /// without the words the missed-words stage added (a name rests on the
 /// first pass only).
 fn first_page_text(pages: &[PreparedPage]) -> String {
-    pages.first().map_or_else(String::new, |page| {
-        page.base_lines()
-            .iter()
-            .map(|line| {
-                line.words
-                    .iter()
-                    .map(|w| w.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    })
+    pages.first().map_or_else(String::new, page_text)
+}
+
+/// Every kept page's text, in order, for the name model (which leads with the
+/// first and adds the others as its budget allows).
+fn page_texts(pages: &[PreparedPage]) -> Vec<String> {
+    pages.iter().map(page_text).collect()
+}
+
+/// One page's text: its lines in reading order, one per line, from the
+/// words of Vision's first pass as corrected.
+fn page_text(page: &PreparedPage) -> String {
+    page.base_lines()
+        .iter()
+        .map(|line| {
+            line.words
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 mod judging;

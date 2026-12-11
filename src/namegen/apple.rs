@@ -41,7 +41,9 @@
 //! context window, which is 0 when the model service cannot be reached from
 //! this process). `name` measures the prompt with the model's own token
 //! counter, shortens only the page text and only from its end until the
-//! prompt and 256 tokens for the answer fit the context window, and then
+//! prompt fits the request's token budget
+//! ([`TOKEN_BUDGET`](super::request::TOKEN_BUDGET)) and, with 256 tokens for
+//! the answer, the context window, and then
 //! asks for a plain text answer of at most 64 tokens under Apple's default
 //! guardrails, with greedy sampling (the same text gives the same name). A
 //! plain answer, not a guided-generation schema: on made-up sensitive pages
@@ -338,8 +340,9 @@ impl fmt::Display for BridgeError {
 }
 
 /// One naming request. `head + text + tail` is the prompt: only `text` is
-/// ever shortened, from its end. Its `Debug` shows the sizes only: `text`
-/// is document text.
+/// ever shortened, from its end, until the prompt and the instructions fit
+/// `budget` tokens (and the context window, less room for the answer). Its
+/// `Debug` shows the sizes only: `text` is document text.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Request<'a> {
     /// The fixed instructions (the system role).
@@ -350,6 +353,9 @@ pub struct Request<'a> {
     pub text: &'a str,
     /// The prompt after the page text.
     pub tail: &'a str,
+    /// The most tokens of the prompt, instructions included, as the model
+    /// counts them.
+    pub budget: u64,
 }
 
 impl fmt::Debug for Request<'_> {
@@ -357,6 +363,7 @@ impl fmt::Debug for Request<'_> {
         f.debug_struct("Request")
             .field("instructions_chars", &self.instructions.chars().count())
             .field("text_chars", &self.text.chars().count())
+            .field("budget", &self.budget)
             .finish_non_exhaustive()
     }
 }
@@ -673,6 +680,7 @@ impl Bridge for ProcessBridge {
             "head": request.head,
             "text": request.text,
             "tail": request.tail,
+            "budget": request.budget,
         })
         .to_string();
         parse_name(

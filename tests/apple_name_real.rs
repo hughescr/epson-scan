@@ -85,3 +85,78 @@ fn the_apple_model_names_made_up_documents() {
     }
     assert_eq!(namer.named(), 3);
 }
+
+/// A made-up 6-page letter (both sides of 3 sheets) with a large subject
+/// heading and a long sender, of about 280, 290, 510, 165, 350 and 340
+/// words: the shape of letter whose titles the model wrote too long.
+fn six_page_letter() -> Vec<String> {
+    let filler = "Please read this letter carefully and keep it with your important records. \
+                  The enclosed pages explain the details, the choices available to you, and the \
+                  dates that apply. If your contact information has changed, please update it \
+                  so that future notices reach you promptly. ";
+    let words = |n: usize| -> String {
+        filler
+            .split_whitespace()
+            .cycle()
+            .take(n)
+            .collect::<Vec<_>>()
+            .chunks(12)
+            .map(|line| line.join(" "))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let first = format!(
+        "STATE DEPARTMENT OF LABOR, UNEMPLOYMENT INSURANCE DIVISION, CLAIMS CENTER\n\
+         PO Box 2210\nCapital City, ST 00000\nDecember 1, 2026\nJORDAN A SAMPLE\n\
+         1427 W ELMWOOD AVE APT 2\nRIVERTON, ST 00000-1234\n\
+         NOTICE OF MONETARY BENEFIT DETERMINATION AND WEEKLY BENEFIT AMOUNT\n\
+         Dear Jordan Sample,\nThis determination shows the wages reported for you during your \
+         base period and the weekly benefit amount you may receive.\n{}\nSincerely,\n\
+         Claims Center\nPage 1 of 6",
+        words(230)
+    );
+    let mut pages = vec![first];
+    for (number, count) in [(2, 290), (3, 510), (4, 165), (5, 350), (6, 340)] {
+        pages.push(format!(
+            "Department of Labor | Claim review\n{}\nPage {number} of 6",
+            words(count)
+        ));
+    }
+    pages
+}
+
+#[test]
+#[ignore = "needs Apple Intelligence and a process the model service answers"]
+fn the_apple_model_names_a_six_page_letter_from_its_first_page() {
+    let dir = Path::new(env!("CARGO_BIN_EXE_scand"))
+        .parent()
+        .expect("scand's directory")
+        .canonicalize()
+        .expect("scand's directory exists");
+    let bridge = ProcessBridge::in_dir(dir.clone(), namegen::APPLE_TIMEOUT);
+    if let Availability::Unavailable(
+        why @ (Unavailable::DeviceNotEligible
+        | Unavailable::AppleIntelligenceNotEnabled
+        | Unavailable::ModelNotReady),
+    ) = bridge.check()
+    {
+        eprintln!("skipped: Apple Intelligence is unavailable on this machine: {why}");
+        return;
+    }
+    let namer = NameModel::apple(Box::new(bridge));
+    let pages = six_page_letter();
+    let clock = Instant::now();
+    let name = namer
+        .suggest_until(&pages, None)
+        .unwrap_or_else(|why| panic!("six-page letter: no name ({})", namer.explain(why)));
+    let took = clock.elapsed();
+    let sent = namer.sent().expect("a request was made");
+    eprintln!(
+        "six-page letter: {name} ({:.2} s; {sent})",
+        took.as_secs_f64()
+    );
+    assert!(took < Duration::from_secs(15), "{took:?}");
+    assert!(name.chars().count() <= 80, "{name}");
+    assert!(!name.contains(['/', ':', '<', '>']), "{name}");
+    assert_eq!(sent.of, 6);
+}

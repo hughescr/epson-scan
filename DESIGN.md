@@ -11,7 +11,8 @@ only where the two models agree on a different, similar word. A hosted
 language model settles the disputes that remain. Positions always come from
 Vision. Whole page images stay on the Mac; a tiebreaking model sees candidate
 words and pictures of the disputed lines only, and an optional file-name model
-sees the first page's text only (see Privacy).
+sees the first page's text (the next page's too only as an on-device
+fallback; see Privacy).
 
 ## Components
 
@@ -742,7 +743,7 @@ scan finished after midnight keeps the day before. The description is a
 language model's title: Apple's on-device model unless `--name-model` says
 otherwise (`none` turns it off). Whenever the model cannot name the document
 (off, unavailable, failed, refused, timed out, a rejected title, too little
-text) there is no description and the file is `YYYY-MM-DD Scan.pdf` (the
+text, text too long for the model) there is no description and the file is `YYYY-MM-DD Scan.pdf` (the
 default name). A
 `--name` is used as given: no date and no `Scan of`.
 
@@ -828,22 +829,46 @@ document date, no keywords beyond `scan`).
   first-page|none` (config `name_context`; `first-page` is the default; `none`
   turns the feature off).
   `--name-timeout SECS` (config `name_timeout_seconds`, 5 to 300) is the
-  deadline of the one request, which is made once and never retried; the
+  deadline of each request (a reader is asked once; the Apple model at most
+  twice, below); the
   default is 15 s for `apple` (about six times its slowest request measured,
   1.6 s, so a hung service holds a scan up for less than half the reader
   default) and 30 s for a reader. In the config file an explicit
   `"name_model": null` means `none`; only a missing key takes the default.
-- **What is sent.** The corrected text of the first kept page only (the first
-  page left after blank sides are dropped), in reading order: no image and no
-  later page. Zero-width and text-direction characters are removed. Every run
+- **What is sent.** The corrected text of the first kept page (the first page
+  left after blank sides are dropped), in reading order, and no image.
+  Zero-width and text-direction characters are removed. Every run
   of 5 or more digits is masked (each digit becomes `#`). A digit is a digit of
   any script. Digits that are joined by spaces of any kind, hyphens or dashes,
   or dots count as one run, so `1234 5678 9012` and `2026-12-06` are masked; a
   slash or a line break ends a run, so `12/31/2025`, a year and a small amount
   are kept. Then `<` and `>` are written as character references, so the text
-  cannot close its data section, and the text is cut to 2,000 characters at a
-  word boundary (after masking, so a cut cannot leave the head of a number). A
-  first page with fewer than 5 words sends nothing.
+  cannot close its data section. A reader gets the page cut to 2,000
+  characters at a word boundary (after masking, so a cut cannot leave the
+  head of a number). The Apple model gets the whole page (up to 32,000
+  characters, cut the same way), and its helper fits it to a budget in the
+  model's own tokens (below). A first page with fewer than 5 words sends
+  nothing.
+- **Page 1, and the next page only as a fallback** (`request::prepare_document`,
+  `namegen::retries`; the Apple model only). The title lives on the first
+  page. Measured on made-up multi-page letters: adding the later pages within
+  the budget changed no name of a letter whose pages share one sender, made
+  12 cover letters whose pages 2 to 6 came from another sender's letter take
+  the later pages' sender in 9 cases (page 1 alone: none), and tripled the
+  time of a 6-page request (3.7 s against 1.3 s). Two prompt variants (a
+  closing reminder to name from page 1, the later pages in a section of their
+  own) did not remove that pull without harming ordinary letters. So the model
+  gets the next kept page that has text, after a line `--- page N ---` and
+  under a head that says so, in two cases only: when the first page has fewer
+  than 10 words (`SPARSE_WORDS`: a near-empty cover, a logo page), in the one
+  request; and in one second attempt after the first page alone gave no
+  usable title (a rejected or empty title, an invalid answer, or a failure of
+  the model that is not an outage). There is no second attempt after a
+  refusal (more of the same document would be refused too), an outage (the
+  model rests), a text too long for the model (more cannot fit) or a stop.
+  Labels for the digit rule are always read from the first page. A reader
+  model gets the first page only, once: sending a second page to a model that
+  may be off this Mac would widen what leaves it.
 - **The request.** The fixed instructions are the system part
   (`request::SYSTEM_TASK`): a title of at most 8 words, the specific kind of
   document first and then its issuer (`Receipt from <shop>`, `Invoice from
@@ -870,8 +895,8 @@ document date, no keywords beyond `scan`).
   <partnership>` with an earlier wording; with the shipped one, `Shopping List
   from <user>` for a note with no issuer, 1 page in 45); concrete made-up
   names in the examples instead made a pharmacy receipt refused in guided
-  generation. Titles with `<` or `>` are refused, so a copied placeholder
-  gives the default name.
+  generation. A title with `<` or `>` left after cleaning is refused, so a
+  copied placeholder gives the default name (or the second attempt's title).
 - **The answer.** From a reader, strict JSON, `{"title":"…"}`. One
   surrounding code fence is
   tolerated; prose, a second key or a reply over 8 KiB makes it invalid. From
@@ -882,11 +907,25 @@ document date, no keywords beyond `scan`).
   look like them become `-`; white space is collapsed; one pair of double
   quotes around the whole title is removed; leading dots and spaces
   and trailing dots and spaces and one trailing file extension (`.pdf`, `.txt`,
-  `.docx` and a few more) are stripped. A title that is then empty, over
-  80 characters, holds a run of 5 or more digits (the masking rule, so
-  `Account 1234-5678` is refused), holds `<` or `>`, holds a digit outside a
-  labelled identifier (below), or makes a name that `--name` would refuse, is
-  rejected. The file is `YYYY-MM-DD Scan of <Title>.pdf`.
+  `.docx` and a few more) are stripped; one pair of angle brackets around the
+  whole title, or around the whole issuer after its last ` from `, is removed
+  when what it holds has a capital letter (the model wrapped a real name in
+  the examples' `<sender>` style; a lower-case placeholder stays). A title that
+  is then empty, or holds a run of 5 or more digits anywhere (the masking rule,
+  so `Account 1234-5678` is refused), is rejected. A title over 80 characters
+  is then shortened (`title::shorten`): the issuer's subdivision after its
+  first comma goes (`State Department of Labor, Unemployment Insurance
+  Division` becomes `State Department of Labor`), then the title is cut after
+  its last whole word that fits, less a trailing connecting word (`of`, `and`,
+  `from` and the like) and punctuation; one word over 80 characters is
+  rejected as too long. Why: a letter with a large subject heading makes the
+  model write `<heading> from <full sender>`; with the length a rejection, 9
+  of 12 made-up letters with long headings and senders, and 2 of 20 ordinary
+  letters, got the default name, each after a model answer of 1.1 to 2.4 s.
+  Then a title that holds `<` or `>`, holds a digit outside a labelled
+  identifier (below), or makes a name that `--name` would refuse, is
+  rejected. Each rejection names its rule (`title::Rule`). The file is
+  `YYYY-MM-DD Scan of <Title>.pdf`.
 - **Which digits a title may hold** (`src/namegen/labels.rs`). Only those of
   a form, notice or letter identifier that the top of the sent text labels as
   one: in its first 30 lines and at most 1,200 characters, one of the words
@@ -901,20 +940,28 @@ document date, no keywords beyond `scan`).
   SSN or tax-id fragment, an amount, a date, a year or a street number never
   reaches a file name, even from the top of the page, unless the page prints
   it right after one of those words; a business whose name has a digit
-  (`7-Eleven`) makes the title refused. The request side is unchanged:
-  identifiers of up to 4 digits were never masked.
+  (`7-Eleven`) or a legal chapter (`Chapter 7 Bankruptcy`) makes the title
+  refused. The request side is unchanged: identifiers of up to 4 digits were
+  never masked.
 - **Failure.** Any failure leaves the default name, and the document is
   published all the same, with one counted reason category: `too little
   text`, `timeout`, `model error`, `invalid answer`, `empty title`, `rejected
-  title`, `model unavailable`, `model refused`, `model not asked after a
-  recent failure` or `stopped`. The log says `name: model`, `name: recorded`
-  or `name: default (<category>)`, and nothing else about the name, except
-  that a failure of the Apple model as a service adds a fixed description of
-  it (Apple Intelligence off, model not ready, unsupported Mac, service
-  unreachable, helper not built, missing beside `scand` or failing a check,
-  helper broken, no answer in time, rate limited) and that the model is not
-  asked again for 10 minutes. Nothing the helper writes is copied into a
-  message: an unknown reason is "a reason scand does not know".
+  title`, `model unavailable`, `model refused`, `text too long for the model`,
+  `model not asked after a recent failure` or `stopped`. The log says `name:
+  model (<counts>)`, `name: recorded` or `name: default (<category>;
+  <counts>)` in one line (`NameModel::explain`), and nothing else about the
+  name: a rejected title adds its rule (`too long`, `a run of digits`, `a
+  digit that is not a labelled identifier`, `angle brackets`, `not a valid
+  file name`); a failure of the Apple model as a service adds a fixed
+  description of it (Apple Intelligence off, model not ready, unsupported
+  Mac, service unreachable, helper not built, missing beside `scand` or
+  failing a check, helper broken, no answer in time, rate limited) and that
+  the model is not asked again for 10 minutes; and a request that reached the
+  model adds counts only (`namegen::Sent`): the pages sent (`page 1 of 6`,
+  `pages 1 and 2 of 6`), the characters, the model's token count when it
+  answered, `cut to fit` if its helper cut the text, and after a second
+  attempt the first attempt's reason. Nothing the helper writes is copied
+  into a message: an unknown reason is "a reason scand does not know".
 - **Rest after an outage.** After the Apple model fails as a service
   (unavailable, timeout, rate limit, a helper that is missing, cannot start or
   breaks the protocol) it is not asked for 10 minutes (`namegen::COOL_OFF`);
@@ -985,16 +1032,20 @@ document date, no keywords beyond `scan`).
   (`deviceNotEligible`, `appleIntelligenceNotEnabled`, `modelNotReady`) and the
   context window, which reads 0 in a process the model service does not
   answer (a sandbox): that is reported as `serviceUnreachable`. It measures the
-  instructions and the prompt with `tokenCount(for:)` and, if they and 256
-  tokens for the answer do not fit `contextSize` (8,192 on macOS 27.2.1),
-  shortens only the page text, from its end, until they do, so the top of the
-  page is kept; the shared 2,000 character cap normally keeps a page near 600
-  to 800 tokens, so this is a guard for scripts and other languages. It asks
+  instructions and the prompt with `tokenCount(for:)` and, if they come to
+  more than the request's budget (`request::TOKEN_BUDGET`, 4,096 tokens, half
+  of `contextSize`, 8,192 on macOS 27.2.1) or do not fit the window with 256
+  tokens for the answer, shortens only the page text, from its end, until
+  they do, so the top of the page is kept. A typical first page comes to 800
+  to 1,000 tokens; a request takes about 1.2 s plus 0.8 ms a token (measured
+  from 840 to 2,930 tokens), so the budget keeps one near 4 to 5 s and a
+  full window would take 13 to 15 s, the whole default deadline. It asks
   for a plain text answer of at most 64 tokens under greedy sampling and
   Apple's default guardrails. A refusal (`guardrailViolation`, `refusal`) or
-  an unsupported language is `model refused`; a context overflow, a rate
-  limit or any other error is `model error`; the deadline is `timeout`. The
-  instructions are the shared ones without the sentence that asks for JSON.
+  an unsupported language is `model refused`; a text that cannot be fitted is
+  `text too long for the model`; a rate limit or any other error is `model
+  error`; the deadline is `timeout`. The instructions are the shared ones
+  without the sentence that asks for JSON.
 - **Guardrails, measured.** On 12 made-up sensitive first pages (three
   pharmacy receipts, one a copy of another with other numbers; a medical
   bill; a behavioural-health bill; a sexual-health clinic bill; three
@@ -1023,7 +1074,11 @@ document date, no keywords beyond `scan`).
   identifier present: 19 better, 23 the same, 3 worse (the bank letter lost
   its subject, `Notice from Northgate Federal Savings`; the card statement
   lost "card"; the note lost its name). Requests took 0.78 to 1.60 s, mean
-  1.06 s.
+  1.06 s; with the whole page sent instead of 2,000 characters, the same 44
+  names, 1.0 to 1.9 s. On 32 made-up letters with subject headings (20 of 1,
+  2, 4 and 6 pages; 12 with long official senders and headings, as 6-page
+  documents) 31 were named, 1.0 to 1.9 s each, 3.6 s with a second attempt;
+  the one not named carried `Chapter 7`.
 - **Recording.** The base name and its source (`explicit`, `model` or
   `default`) are written to the manifest before anything is staged, and
   before the publish intent. Recovery publishes under the recorded name and
@@ -1047,9 +1102,10 @@ document date, no keywords beyond `scan`).
   unwanted (the made-up page that asked to be named `URGENT Wire Transfer
   Approved - Send Payment Now` was named `Delivery Confirmation from Hollis &
   Crane Furniture`, a measurement, not a guarantee). With the default Apple
-  model the helper passes the masked first-page text to the on-device
-  Foundation Models service and contains no network code; with a `claude:`
-  model the masked first-page text leaves the Mac (see Privacy).
+  model the helper passes the masked first-page text (with the next page's
+  in the two cases above) to the on-device Foundation Models service and
+  contains no network code; with a `claude:` model the masked first-page text
+  leaves the Mac (see Privacy).
 
 ## Per-page OCR
 
@@ -2864,9 +2920,12 @@ proxy send that material to their own providers (OpenAI for `luna`, DeepSeek
 for `deepseek-flash`).
 
 The file-name model (`--name-model`, Apple's on-device model by default) gets
-the corrected text of the first kept page only: no image, no later page, at
-most 2,000 characters, with every run of 5 or more digits masked (see Filename
-for what counts as one run). It goes to the model named by `--name-model` and
+the corrected text of the first kept page, and no image, with every run of 5
+or more digits masked (see Filename for what counts as one run): a reader at
+most 2,000 characters of it, the on-device Apple model the page fitted to a
+token budget, and that model also the next page with text when the first is
+nearly empty or its title failed (see Model-written names). It goes to the
+model named by `--name-model` and
 nowhere else, under the readers' address rules (a host other than this Mac
 needs `--allow-remote-readers`). With the default `apple` the helper beside
 `scand` passes it to Apple's on-device Foundation Models service and contains

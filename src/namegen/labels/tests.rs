@@ -2,9 +2,9 @@
 //! of the page may reach a title; no other digit can, however near the top.
 
 use super::{digits_are_labels, identifiers};
-use crate::namegen::Failure;
 use crate::namegen::request::prepare;
 use crate::namegen::title::clean;
+use crate::namegen::{Failure, Rule};
 
 /// A made-up IRS notice: the notice and form identifiers are labelled, and
 /// around them are an SSN, a phone number, a ZIP code, dates and a street
@@ -102,9 +102,8 @@ fn no_account_ssn_phone_or_other_number_from_the_top_can_reach_a_title() {
         "Statement 1 of 2",
         "Harbor Lantern 2024",
     ] {
-        assert_eq!(
-            judged(title, BANK),
-            Err(Failure::RejectedTitle),
+        assert!(
+            matches!(judged(title, BANK), Err(Failure::RejectedTitle(_))),
             "{title} reached a title"
         );
     }
@@ -118,9 +117,8 @@ fn no_account_ssn_phone_or_other_number_from_the_top_can_reach_a_title() {
         "Notice CP2000 call 1040 1-800",
         "Notice CP2000 1040",
     ] {
-        assert_eq!(
-            judged(title, NOTICE),
-            Err(Failure::RejectedTitle),
+        assert!(
+            matches!(judged(title, NOTICE), Err(Failure::RejectedTitle(_))),
             "{title} reached a title"
         );
     }
@@ -137,7 +135,7 @@ fn a_page_that_labels_an_account_number_as_a_form_still_cannot_pass_a_long_one()
     assert!(identifiers(&prepared).is_empty(), "{prepared}");
     assert_eq!(
         judged("Form 1234 5678 from Harbor Lantern", page),
-        Err(Failure::RejectedTitle)
+        Err(Failure::RejectedTitle(Rule::DigitRun))
     );
 }
 
@@ -152,6 +150,6 @@ fn every_digit_word_is_checked_and_two_identifiers_cannot_make_a_long_number() {
     let page = "Form 1098 Form 1099 statements of the year";
     assert_eq!(
         judged("Form 1098 1099 from Lender", page),
-        Err(Failure::RejectedTitle)
+        Err(Failure::RejectedTitle(Rule::DigitRun))
     );
 }

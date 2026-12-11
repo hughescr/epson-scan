@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use super::testkit::Scripted;
-use super::{DEFAULT_TIMEOUT, Failure, NameContext, build, parse_timeout, request, title};
+use super::{DEFAULT_TIMEOUT, Failure, NameContext, Rule, build, parse_timeout, request, title};
 use crate::reader::{ReadError, SpecError};
 
 /// Five words or more, so the model is asked.
@@ -129,6 +129,48 @@ fn at_most_two_thousand_characters_are_sent_cut_at_a_word_boundary() {
     assert!(!data.ends_with(' '));
     // A page that fits is sent whole.
     assert_eq!(sent("a b c d e f g"), "a b c d e f g");
+}
+
+#[test]
+fn apples_model_gets_the_first_page_whole_and_knows_the_next_page_with_text() {
+    let first = format!("SECRETONE Acme Bank {}", "statement words ".repeat(400));
+    let pages: Vec<String> = vec![
+        first.clone(),
+        String::new(),
+        " \n".to_owned(),
+        "Account 1234 5678 9012 <b>terms</b>".to_owned(),
+        "Fourth page".to_owned(),
+    ];
+    let document = request::prepare_document(&pages).unwrap();
+    // No 2,000 character cut: the helper fits the page to the token budget.
+    assert_eq!(document.first, first.trim());
+    assert!(document.first.chars().count() > request::MAX_CHARS);
+    assert!(!document.sparse());
+    // The next page is the first later one with text, masked and escaped
+    // like the first, and numbered as the document numbers it.
+    assert_eq!(
+        document.next,
+        Some((
+            4,
+            "Account #### #### #### &lt;b&gt;terms&lt;/b&gt;".to_owned()
+        ))
+    );
+    assert_eq!(document.of, 5);
+    assert_eq!(
+        document.with_next().unwrap(),
+        format!(
+            "{}\n\n--- page 4 ---\nAccount #### #### #### &lt;b&gt;terms&lt;/b&gt;",
+            first.trim()
+        )
+    );
+    let shown = format!("{document:?}");
+    assert!(!shown.contains("SECRET"), "{shown}");
+    // A page past the ceiling is cut there, at a word boundary.
+    let huge = vec!["word ".repeat(10_000)];
+    let document = request::prepare_document(&huge).unwrap();
+    assert!(document.first.chars().count() <= request::PAGE_CEILING);
+    assert!(document.first.ends_with("word"));
+    assert_eq!(document.next, None);
 }
 
 #[test]
@@ -299,7 +341,7 @@ fn every_failure_has_its_category_and_is_counted() {
         (Ok("{\"title\":\"..\"}".to_owned()), Failure::EmptyTitle),
         (
             Ok("{\"title\":\"Invoice 123456\"}".to_owned()),
-            Failure::RejectedTitle,
+            Failure::RejectedTitle(Rule::DigitRun),
         ),
     ];
     let model = Scripted::new(cases.iter().map(|(reply, _)| reply.clone()).collect());
@@ -310,7 +352,10 @@ fn every_failure_has_its_category_and_is_counted() {
     assert_eq!(model.calls(), cases.len(), "one attempt each, no retry");
     assert_eq!(namer.named(), 0);
     for failure in Failure::ALL {
-        let expected = cases.iter().filter(|(_, f)| *f == failure).count();
+        let expected = cases
+            .iter()
+            .filter(|(_, f)| f.label() == failure.label())
+            .count();
         assert_eq!(
             namer.failures(failure),
             u64::try_from(expected).unwrap(),
@@ -346,11 +391,34 @@ fn the_failure_labels_hold_no_text() {
             "rejected title",
             "model unavailable",
             "model refused",
+            "text too long for the model",
             "model not asked after a recent failure",
             "stopped"
         ]
     );
     assert_eq!(Failure::Timeout.to_string(), "timeout");
+    // A rejected title names its rule, and every rule is counted as one
+    // category.
+    let rules: Vec<String> = [
+        Rule::TooLong,
+        Rule::DigitRun,
+        Rule::Digit,
+        Rule::Markup,
+        Rule::Name,
+    ]
+    .iter()
+    .map(|&r| Failure::RejectedTitle(r).to_string())
+    .collect();
+    assert_eq!(
+        rules,
+        [
+            "rejected title: too long",
+            "rejected title: a run of digits",
+            "rejected title: a digit that is not a labelled identifier",
+            "rejected title: angle brackets",
+            "rejected title: not a valid file name",
+        ]
+    );
 }
 
 // ---- the answer is untrusted ---------------------------------------------------------------------------------
@@ -428,38 +496,44 @@ fn hostile_titles_are_cleaned() {
 }
 
 #[test]
-fn hostile_titles_are_rejected() {
+fn hostile_titles_are_rejected_by_their_rule() {
     let long = "a".repeat(300);
     let eighty = "a".repeat(80);
     let eighty_one = "a".repeat(81);
+    let rejected = Failure::RejectedTitle;
     for (raw, why) in [
         ("", Failure::EmptyTitle),
         ("   ", Failure::EmptyTitle),
         ("..", Failure::EmptyTitle),
         ("...", Failure::EmptyTitle),
         ("\u{0}\u{7}", Failure::EmptyTitle),
-        (long.as_str(), Failure::RejectedTitle),
-        (eighty_one.as_str(), Failure::RejectedTitle),
-        ("Invoice 12345", Failure::RejectedTitle),
-        ("Invoice 1234567890", Failure::RejectedTitle),
-        ("12345 Invoice", Failure::RejectedTitle),
+        // One word over the limit cannot be shortened.
+        (long.as_str(), rejected(Rule::TooLong)),
+        (eighty_one.as_str(), rejected(Rule::TooLong)),
+        ("Invoice 12345", rejected(Rule::DigitRun)),
+        ("Invoice 1234567890", rejected(Rule::DigitRun)),
+        ("12345 Invoice", rejected(Rule::DigitRun)),
         // The same digit-run rule as the request: joined runs count.
-        ("Account 1234-5678", Failure::RejectedTitle),
-        ("Account 12 345", Failure::RejectedTitle),
-        ("Account 12.345", Failure::RejectedTitle),
-        ("Ref 12\u{202f}345", Failure::RejectedTitle),
-        ("Ref 12\u{2014}345", Failure::RejectedTitle),
+        ("Account 1234-5678", rejected(Rule::DigitRun)),
+        ("Account 12 345", rejected(Rule::DigitRun)),
+        ("Account 12.345", rejected(Rule::DigitRun)),
+        ("Ref 12\u{202f}345", rejected(Rule::DigitRun)),
+        ("Ref 12\u{2014}345", rejected(Rule::DigitRun)),
         // A slash becomes a hyphen before the check, so it joins.
-        ("Ref 12/345", Failure::RejectedTitle),
+        ("Ref 12/345", rejected(Rule::DigitRun)),
         // Short digits too, unless the page labels them as a form or notice
         // identifier (this page labels none).
-        ("Invoice 1234 and 5678", Failure::RejectedTitle),
-        ("Form 1040 for 2025", Failure::RejectedTitle),
-        ("Statement Q1", Failure::RejectedTitle),
-        ("Page 1 of 2", Failure::RejectedTitle),
-        ("Receipt from 7-Eleven", Failure::RejectedTitle),
-        // Angle brackets: a placeholder of the instructions, copied.
-        ("Receipt from <shop>", Failure::RejectedTitle),
+        ("Invoice 1234 and 5678", rejected(Rule::Digit)),
+        ("Form 1040 for 2025", rejected(Rule::Digit)),
+        ("Statement Q1", rejected(Rule::Digit)),
+        ("Page 1 of 2", rejected(Rule::Digit)),
+        ("Receipt from 7-Eleven", rejected(Rule::Digit)),
+        // Angle brackets: a placeholder of the instructions, copied (lower
+        // case), or markup.
+        ("Receipt from <shop>", rejected(Rule::Markup)),
+        ("<sender>", rejected(Rule::Markup)),
+        ("Invoice <b>Acme</b>", rejected(Rule::Markup)),
+        ("<Letter> from Acme Bank", rejected(Rule::Markup)),
     ] {
         assert_eq!(title::clean(raw, LETTER), Err(why), "{raw:?}");
     }
@@ -467,6 +541,65 @@ fn hostile_titles_are_rejected() {
         title::clean(&eighty, LETTER).as_deref(),
         Ok(eighty.as_str())
     );
+}
+
+#[test]
+fn a_long_title_is_shortened_not_rejected() {
+    for (raw, shortened) in [
+        // The issuer's subdivision after a comma goes first.
+        (
+            "Monetary Benefit Determination from State Department of Labor, Unemployment \
+             Insurance Division",
+            "Monetary Benefit Determination from State Department of Labor",
+        ),
+        // Then the last whole words that fit, without a dangling word.
+        (
+            "Notice of Nonrenewal of Your Personal Automobile Insurance Policy from Pinnacle \
+             Crest Property and Casualty Insurance Company of North America",
+            "Notice of Nonrenewal of Your Personal Automobile Insurance Policy from Pinnacle",
+        ),
+        (
+            "Notice of Eligibility for Financial Assistance Under Our Charity Care Policy from \
+             St. Brendan Regional Medical Center",
+            "Notice of Eligibility for Financial Assistance Under Our Charity Care Policy",
+        ),
+    ] {
+        assert!(raw.chars().count() > title::MAX_CHARS, "{raw}");
+        let cleaned = title::clean(raw, LETTER).unwrap();
+        assert_eq!(cleaned, shortened, "{raw:?}");
+        assert!(cleaned.chars().count() <= title::MAX_CHARS);
+    }
+    // A title that fits is left alone, commas and all.
+    let fits = "Statement from Acme Bank, Savings Division";
+    assert_eq!(title::clean(fits, LETTER).as_deref(), Ok(fits));
+    // A digit cut off by the shortening does not refuse the title, but a run
+    // of digits anywhere in the whole title does.
+    let tail_run = format!("{} 12345", "Statement from Acme Bank".repeat(4));
+    assert_eq!(
+        title::clean(&tail_run, LETTER),
+        Err(Failure::RejectedTitle(Rule::DigitRun))
+    );
+    assert_eq!(title::shorten(&"x".repeat(81)), None);
+}
+
+#[test]
+fn angle_brackets_around_a_name_are_removed() {
+    for (raw, cleaned) in [
+        (
+            "<Letter from Evergreen Mutual Retirement Services>",
+            "Letter from Evergreen Mutual Retirement Services",
+        ),
+        (
+            "Notice of Valuation from <County Assessor, Lake Pine County>",
+            "Notice of Valuation from County Assessor, Lake Pine County",
+        ),
+        (
+            "\"<Receipt from Corner Market>\"",
+            "Receipt from Corner Market",
+        ),
+    ] {
+        assert_eq!(title::clean(raw, LETTER).as_deref(), Ok(cleaned), "{raw:?}");
+    }
 }
 
 #[test]
@@ -485,9 +618,10 @@ fn a_title_over_the_name_limit_is_rejected() {
     let model = Scripted::titling(&fits);
     assert_eq!(model.namer().suggest(LETTER).unwrap(), fits);
     let over = "\u{1f4c4}".repeat(51);
-    assert_eq!(title::clean(&over, LETTER), Err(Failure::RejectedTitle));
+    let rejected = Err(Failure::RejectedTitle(Rule::Name));
+    assert_eq!(title::clean(&over, LETTER), rejected);
     let model = Scripted::titling(&over);
-    assert_eq!(model.namer().suggest(LETTER), Err(Failure::RejectedTitle));
+    assert_eq!(model.namer().suggest(LETTER), rejected);
 }
 
 // ---- options ------------------------------------------------------------------------------------------------------------

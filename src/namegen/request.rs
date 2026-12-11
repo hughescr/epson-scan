@@ -1,9 +1,11 @@
 //! The request: what the model is told and what text it is given.
 //!
 //! The fixed instructions are the system part ([`SYSTEM`]); the page text is
-//! the user part ([`user_message`]), prepared by [`prepare`]: digit runs
-//! masked, `<` and `>` escaped, control characters gone, at most
-//! [`MAX_CHARS`] characters cut at a word boundary. Page text never shares a
+//! the user part ([`user_message`]), prepared by [`prepare`] for a reader
+//! model and by [`prepare_document`] for Apple's: digit runs masked, `<` and
+//! `>` escaped, control characters gone; for a reader at most [`MAX_CHARS`]
+//! characters cut at a word boundary, for Apple's model the whole first page,
+//! which its helper fits to [`TOKEN_BUDGET`] tokens. Page text never shares a
 //! role with the instructions and cannot close the tag it is sent in.
 //!
 //! This keeps page text from being read as instructions by position and by
@@ -12,11 +14,29 @@
 //! odd name, not a path, a hidden file or a long one. It reduces the risk
 //! that a page steers the model; it does not remove it.
 
-/// The most characters of page text sent (after masking and escaping).
+/// The most characters of page text sent to a reader model, which gets the
+/// first page only (after masking and escaping).
 pub const MAX_CHARS: usize = 2000;
 
-/// A page with fewer words than this sends nothing.
+/// The most tokens of the whole prompt to Apple's model (instructions, page
+/// text and wrapping, as the model counts them): half its 8,192-token window,
+/// which leaves room for the answer and keeps a request near 4 s on this Mac
+/// (1.2 s plus about 0.8 ms a token, measured). A typical first page comes to
+/// about 850; a longer text is cut from its end by the helper.
+pub const TOKEN_BUDGET: u64 = 4096;
+
+/// The most characters of one page sent to Apple's model: more than the
+/// budget holds, so the bound is the model's own count; this only keeps the
+/// request small.
+pub const PAGE_CEILING: usize = 32_000;
+
+/// A text with fewer words than this sends nothing.
 pub const MIN_WORDS: usize = 5;
+
+/// A first page with fewer words than this (a near-empty cover, a page that
+/// is only a logo and an address) is too little to name from: Apple's model
+/// gets it together with the next page that has text.
+pub const SPARSE_WORDS: usize = 10;
 
 /// The task, without the answer format (one text for both constants below).
 macro_rules! task {
@@ -66,13 +86,111 @@ pub const SYSTEM_TASK: &str = task!();
 /// cannot leave the head of a number behind.
 #[must_use]
 pub fn prepare(page_text: &str) -> Option<String> {
-    let text = cap(&escape(&super::digits::mask(&strip_invisible(page_text))));
+    let text = cap(
+        &escape(&super::digits::mask(&strip_invisible(page_text))),
+        MAX_CHARS,
+    );
     (text.split_whitespace().count() >= MIN_WORDS).then_some(text)
+}
+
+/// A document's text as Apple's model may be given it: the first page whole
+/// (up to [`PAGE_CEILING`] characters; the helper fits it to
+/// [`TOKEN_BUDGET`] tokens), and the next page that has text, for when the
+/// first is too little to name from or its title failed. Each page is
+/// prepared as [`prepare`] does, without its 2,000 character cut. `Debug`
+/// shows sizes only.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Document {
+    /// The first page's text.
+    pub first: String,
+    /// The number (from 1) and text of the first later page with text.
+    pub next: Option<(usize, String)>,
+    /// The pages of the document, with text or not.
+    pub of: usize,
+}
+
+impl std::fmt::Debug for Document {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Document")
+            .field("first_chars", &self.first.chars().count())
+            .field(
+                "next",
+                &self.next.as_ref().map(|(n, t)| (n, t.chars().count())),
+            )
+            .field("of", &self.of)
+            .finish()
+    }
+}
+
+impl Document {
+    /// Whether the first page is too little to name from on its own
+    /// ([`SPARSE_WORDS`]).
+    #[must_use]
+    pub fn sparse(&self) -> bool {
+        self.first.split_whitespace().count() < SPARSE_WORDS
+    }
+
+    /// The first page and the next page with text, after its
+    /// [`page_break`]; `None` without a next page.
+    #[must_use]
+    pub fn with_next(&self) -> Option<String> {
+        self.next
+            .as_ref()
+            .map(|(number, text)| format!("{}{}{text}", self.first, page_break(*number)))
+    }
+}
+
+/// The text to give Apple's model for a document whose pages read `pages`
+/// (the first is the first kept page): `None` when the first page, with the
+/// next page that has text if the first is sparse, has fewer than
+/// [`MIN_WORDS`] words (then no request is made).
+#[must_use]
+pub fn prepare_document(pages: &[String]) -> Option<Document> {
+    let whole = |text: &str| {
+        cap(
+            &escape(&super::digits::mask(&strip_invisible(text))),
+            PAGE_CEILING,
+        )
+    };
+    let first = whole(pages.first()?);
+    let next = pages
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, text)| !text.trim().is_empty())
+        .map(|(index, text)| (index + 1, whole(text)))
+        .filter(|(_, text)| !text.is_empty());
+    let document = Document {
+        first,
+        next,
+        of: pages.len(),
+    };
+    let count = |text: &str| text.split_whitespace().count();
+    let mut words = count(&document.first);
+    if document.sparse()
+        && let Some((_, next)) = &document.next
+    {
+        words += count(next);
+    }
+    (words >= MIN_WORDS).then_some(document)
+}
+
+/// What stands between the two pages' texts: a line that names the next
+/// page's number. Page text cannot forge a tag; this is plain text.
+#[must_use]
+pub fn page_break(number: usize) -> String {
+    format!("\n\n--- page {number} ---\n")
 }
 
 /// The user message before the page text.
 pub const USER_HEAD: &str = "Text of the document's first page, read by OCR (digits in runs of \
 five or more are masked as #; < and > are written as &lt; and &gt;):\n<page-text>\n";
+
+/// The user message before the page text when the next page follows the
+/// first.
+pub const USER_HEAD_PAGES: &str = "Text of the document's first page, then of its next page \
+after a line that gives that page's number, read by OCR (digits in runs of five or more are \
+masked as #; < and > are written as &lt; and &gt;):\n<page-text>\n";
 
 /// The user message after the page text.
 pub const USER_TAIL: &str = "\n</page-text>\n";
@@ -110,11 +228,11 @@ fn escape(text: &str) -> String {
     out
 }
 
-/// At most [`MAX_CHARS`] characters of `text`, cut at a word boundary, and
-/// trimmed. A text whose first [`MAX_CHARS`] characters hold no boundary is
-/// not one that can be cut: nothing is kept.
-fn cap(text: &str) -> String {
-    let Some((cut, next)) = text.char_indices().nth(MAX_CHARS) else {
+/// At most `most` characters of `text`, cut at a word boundary, and
+/// trimmed. A text whose first `most` characters hold no boundary is not one
+/// that can be cut: nothing is kept.
+fn cap(text: &str, most: usize) -> String {
+    let Some((cut, next)) = text.char_indices().nth(most) else {
         return text.trim().to_owned();
     };
     let head = &text[..cut];

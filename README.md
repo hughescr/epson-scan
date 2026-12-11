@@ -1296,20 +1296,30 @@ files but its three pipes. It contains no network code and opens no file: it
 passes the text to the on-device Foundation Models service of macOS and
 returns the model's answer. The model has an 8,192 token context window on the
 Mac this was measured on; the helper measures the prompt with the model's own
-token counter and, if the first page's text does not fit with room for the
-answer, shortens the text from its end (the top of the page is kept). The
-answer is the model's plain text (greedy, so the same page gives the same
+token counter and, if the prompt (instructions included) comes to more than
+4,096 tokens, half the window, shortens the text from its end (the top of the
+page is kept). A typical first page comes to about 850 tokens; a request takes
+about 1.2 s plus 0.8 ms a token, so one at the budget takes about 4 to 5 s.
+The answer is the model's plain text (greedy, so the same page gives the same
 name), cleaned and checked as below. On 45 made-up first pages a request took
-0.8 to 1.6 seconds (mean 1.06 s). `scand doctor` says whether the model is
+1.0 to 1.9 seconds. `scand doctor` says whether the model is
 available and, if not, why (the device is not eligible, Apple Intelligence is
 off, the model is not ready, the model service cannot be reached from this
 process, the helper is missing or fails a check, or this `scand` was built
 without it); it asks the helper only for the model's availability and sends no
 page text.
 
-What it sends. The corrected text of the first page only (the first page kept
-after blank sides are dropped), in reading order, and nothing else: no image and
-no later page. Before it is sent, zero-width and text-direction characters are
+What it sends. The corrected text of the first page (the first page kept
+after blank sides are dropped), in reading order, and no image. The title
+lives there, so later pages are not sent, with two exceptions for the Apple
+model, which then gets the first page followed by the next page that has
+text: when the first page has fewer than 10 words (a near-empty cover, a page
+that is only a logo), and in one second attempt when the first page alone
+gave no usable title (a refused or empty title, or a failure of the model
+that is not an outage; not after the model declined, timed out or was
+unavailable). In a test with cover letters whose later pages came from
+another sender, sending the later pages made the title follow them; with the
+first page alone it did not. Before it is sent, zero-width and text-direction characters are
 removed and every run of 5 or more digits is masked (each digit becomes `#`).
 A digit is a digit of any script. The digits of a run may be joined by spaces
 of any kind (including the no-break, narrow no-break and thin spaces),
@@ -1317,9 +1327,11 @@ hyphens and dashes of any kind, and dots, so `1234 5678 9012`, `1234-5678`,
 `12 345` and a date written `2026-12-06` are masked too; a slash, a line break
 or any other character ends a run, so a date such as `12/31/2025`, a year, a
 small amount and a form number are shorter runs and are kept. Then `<` and `>`
-are written as `&lt;` and `&gt;`, and the text is cut to 2,000 characters at a
-word boundary. A first page with fewer than 5 words
-sends nothing and gets the default name.
+are written as `&lt;` and `&gt;`. A reader model (`claude:`, `openai:`,
+`lmstudio:`) gets the first page cut to 2,000 characters at a word boundary;
+the Apple model gets the whole page, which its helper fits to the token budget
+above. A first page with fewer than 5 words (with the next page, if the first
+has fewer than 10) sends nothing and gets the default name.
 
 To whom. To the model named by `--name-model` and nowhere else: by default
 Apple's on-device model: the helper passes the text to the Foundation Models
@@ -1331,7 +1343,8 @@ is given, as for readers. `--name-model none` turns the feature off: no model
 is asked and nothing is sent. `--name-context none` (config key
 `name_context`; `first-page` is the default) turns the feature off as well.
 `--name-timeout SECS` (config `name_timeout_seconds`, 5 to 300) is the
-deadline of the one request, which is made once and not retried; the default
+deadline of each request (a reader model is asked once; the Apple model at
+most twice, as above); the default
 is 15 seconds for `apple` (about six times its slowest measured request, so a
 hung model service holds a scan up for at most that long) and 30 for a reader
 model. For `apple` the deadline covers everything: finding the helper,
@@ -1361,12 +1374,22 @@ letter mark) are removed, `/` and `:` and the characters that look like them
 (fullwidth, small and other look-alike slashes and colons) become `-`, white
 space is collapsed, one pair of double quotes around the whole title is
 removed, leading dots and trailing dots and spaces are stripped, one trailing
-file extension (`.pdf`, `.txt`, `.docx` and a few more) is dropped, and a
-title is refused if it is empty, over 80 characters, holds a run of 5 or more
-digits (by the same rule as the masking above, so `Account 1234-5678` is
-refused), holds `<` or `>` (an example's placeholder copied), is not a valid
-`--name`, or holds any digit that is not part of a form or notice identifier
-the page labels as one.
+file extension (`.pdf`, `.txt`, `.docx` and a few more) is dropped, and one
+pair of angle brackets around the whole title, or around the whole issuer
+after its last ` from `, is removed when what they hold has a capital letter
+(`<Letter from Evergreen Mutual>` becomes `Letter from Evergreen Mutual`; a
+lower-case placeholder such as `<sender>` stays and is refused). A title over
+80 characters is shortened, not refused: first the issuer's subdivision after
+a comma goes (`from State Department of Labor, Unemployment Insurance
+Division` becomes `from State Department of Labor`), then the title is cut
+after its last whole word that fits, without a trailing `of`, `and`, `from` or
+the like. A letter with a long subject heading makes the model write
+`<heading> from <full sender>`, which often passes 80 characters. A title is
+refused if it is empty, holds a run of 5 or more digits (by the same rule as
+the masking above, so `Account 1234-5678` is refused; this is checked before
+any shortening), holds `<` or `>` (an example's placeholder copied, or
+markup), is not a valid `--name` (over 200 bytes, say), or holds any digit
+that is not part of a form or notice identifier the page labels as one.
 
 That last rule decides which numbers a title may carry. The top of the text
 that was sent (its first 30 lines and at most 1,200 characters) is searched for
@@ -1378,7 +1401,9 @@ a digit must be one of those tokens (letter case aside); otherwise the title is
 refused. So an account, card, phone or tax-id number, an amount, a date, a
 year or a street number cannot reach a file name even when it is near the top
 of the page, and neither can a name with a digit in it (`Receipt from
-7-Eleven` is refused, and that document gets the default name).
+7-Eleven` is refused, and so is `Notice of Chapter 7 Bankruptcy Case`; such a
+document gets the default name unless the second attempt gives a title
+without the digit).
 
 The page can still steer the model. The structure of the name is safe whatever
 the page says (no path, no hidden file, no overwrite, nothing run, at most 80
@@ -1393,8 +1418,14 @@ it fails or declines to answer, the deadline passes, the answer is not valid,
 the title is refused) the document gets the default name and is published all
 the same, and the log says `name: default (` and one of `too little text`,
 `timeout`, `model error`, `invalid answer`, `empty title`, `rejected title`,
-`model unavailable`, `model refused` or `model not asked after a recent
-failure` `)`. A success is `name: model`. When the Apple model fails as a
+`model unavailable`, `model refused`, `text too long for the model` or `model
+not asked after a recent failure`; a rejected title adds its rule (`too long`,
+`a run of digits`, `a digit that is not a labelled identifier`, `angle
+brackets` or `not a valid file name`), and a request that reached the model
+adds how much it was given, counts only: `sent page 1 of 6, 1690 characters,
+843 tokens`, `, cut to fit` if the helper cut it, and after a second attempt
+`; second attempt, page 1 alone failed: <reason>`. A success is `name: model
+(` and the same counts `)`. When the Apple model fails as a
 service (it is unavailable, its helper is missing, broken or does not answer,
 the deadline passes, or it is rate limited), the line says why in fixed words
 (`Apple Intelligence is turned off`, `the Apple model helper is not installed
@@ -1443,6 +1474,15 @@ Community Credit Union`, `Receipt from Pecan Row Grocers` (a grocery receipt),
 Electric & Gas`. Its weak spots there: a bank's letter about new branch hours
 became `Notice from Northgate Federal Savings`, and a credit card statement
 `Statement from Cobalt Mesa Bank`.
+
+On 32 made-up letters with a subject heading (20 of 1, 2, 4 and 6 pages, and
+12 more with long official senders and headings, as 6-page documents), it
+named 31 (each took 1.0 to 1.9 s, or 3.6 s with the second attempt). The one
+not named, `Notice of Chapter 7 Bankruptcy Case from ...`, carried a digit no
+label allows. Shortened titles look like `Notice of Nonrenewal of Personal
+Automobile Insurance Policy from Pinnacle Crest`. A weak spot: when a letter
+is signed by a department (`Customer Care Department`), the model sometimes
+names that as the sender.
 
 ### First hardware test
 

@@ -50,18 +50,22 @@ pub fn parse(reply: &str, page: &str) -> Result<String, Failure> {
 /// look-alike slashes and colons), become `-`; white space is collapsed to single
 /// spaces; one pair of double quotes around the whole title is removed;
 /// leading dots and spaces and trailing dots and spaces are
-/// stripped, as is one trailing file extension (`.pdf`, `.txt`, ...). What is
-/// left must be non-empty, at most [`MAX_CHARS`]
-/// characters, hold no digit run (the rule of [`digits`](super::digits),
-/// the same that masks the request), no digit at all outside a form or
-/// notice identifier that the top of `page` labels as one (the rule of
-/// [`labels`](super::labels)), no `<` or `>` (a placeholder of the
-/// instructions copied, or markup), and pass [`validate_name`], the
-/// validator of `--name`.
+/// stripped, as is one trailing file extension (`.pdf`, `.txt`, ...); one
+/// pair of angle brackets around the whole title, or around the whole issuer
+/// after its last ` from `, is removed when what it holds has a capital
+/// letter (a name the model wrapped in the instructions' `<sender>` style;
+/// a placeholder or a tag is lower case and stays, to be refused). What is
+/// left must be non-empty, hold no digit run (the rule of
+/// [`digits`](super::digits), the same that masks the request), no digit at
+/// all outside a form or notice identifier that the top of `page` labels as
+/// one (the rule of [`labels`](super::labels)), no `<` or `>` (a placeholder
+/// of the instructions copied, or markup), and pass [`validate_name`], the
+/// validator of `--name`. A title over [`MAX_CHARS`] characters is shortened
+/// ([`shorten`]) rather than refused.
 ///
 /// # Errors
-/// [`Failure::EmptyTitle`] for nothing left, [`Failure::RejectedTitle`] for
-/// the other refusals.
+/// [`Failure::EmptyTitle`] for nothing left, [`Failure::RejectedTitle`] with
+/// the [`Rule`] for the other refusals.
 pub fn clean(raw: &str, page: &str) -> Result<String, Failure> {
     let mut text = String::with_capacity(raw.len());
     for c in raw.chars() {
@@ -77,23 +81,142 @@ pub fn clean(raw: &str, page: &str) -> Result<String, Failure> {
         }
     }
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let title = without_extension(
-        unquote(&collapsed)
-            .trim_start_matches(['.', ' '])
-            .trim_end_matches(['.', ' ']),
-    )
-    .trim_end_matches(['.', ' ']);
-    if title.is_empty() {
+    let unwrapped = unbracket(
+        without_extension(
+            unquote(&collapsed)
+                .trim_start_matches(['.', ' '])
+                .trim_end_matches(['.', ' ']),
+        )
+        .trim_end_matches(['.', ' ']),
+    );
+    let whole = unwrapped
+        .trim_start_matches(['.', ' '])
+        .trim_end_matches(['.', ' ']);
+    if whole.is_empty() {
         return Err(Failure::EmptyTitle);
     }
-    if title.chars().count() > MAX_CHARS
-        || super::digits::has_run(title)
-        || title.contains(['<', '>'])
-        || !super::labels::digits_are_labels(title, &super::labels::identifiers(page))
-    {
-        return Err(Failure::RejectedTitle);
+    // The digit-run rule sees the whole title: a cut must not leave the head
+    // of a long number behind.
+    if super::digits::has_run(whole) {
+        return Err(Failure::RejectedTitle(Rule::DigitRun));
     }
-    validate_name(title).map_err(|_| Failure::RejectedTitle)
+    let title = shorten(whole).ok_or(Failure::RejectedTitle(Rule::TooLong))?;
+    if title.contains(['<', '>']) {
+        return Err(Failure::RejectedTitle(Rule::Markup));
+    }
+    if !super::labels::digits_are_labels(&title, &super::labels::identifiers(page)) {
+        return Err(Failure::RejectedTitle(Rule::Digit));
+    }
+    validate_name(&title).map_err(|_| Failure::RejectedTitle(Rule::Name))
+}
+
+/// Which check refused a title. A category only: it never holds text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rule {
+    /// Over [`MAX_CHARS`] characters even after [`shorten`] (one word that
+    /// long).
+    TooLong,
+    /// A run of 5 or more digits ([`digits`](super::digits)).
+    DigitRun,
+    /// A digit outside a labelled identifier ([`labels`](super::labels)).
+    Digit,
+    /// `<` or `>`: a placeholder of the instructions copied, or markup.
+    Markup,
+    /// [`validate_name`] refused it (over the name's byte limit, a leading
+    /// dot).
+    Name,
+}
+
+impl Rule {
+    /// The words a log line uses.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TooLong => "too long",
+            Self::DigitRun => "a run of digits",
+            Self::Digit => "a digit that is not a labelled identifier",
+            Self::Markup => "angle brackets",
+            Self::Name => "not a valid file name",
+        }
+    }
+}
+
+/// Words that do not end a shortened title: a cut after one of them reads as
+/// cut.
+const DANGLING: [&str; 16] = [
+    "a", "an", "and", "at", "by", "for", "from", "in", "of", "on", "or", "the", "to", "under",
+    "with", "&",
+];
+
+/// `title` within [`MAX_CHARS`] characters: as it is if it fits; otherwise
+/// first without the issuer's subdivision (after its last ` from `, the text
+/// from the first comma on: `Department of Labor, Unemployment Division`
+/// becomes `Department of Labor`), then if still too long cut after its last
+/// whole word that fits, without trailing connecting words ([`DANGLING`])
+/// and punctuation. `None` when no whole word fits (one word longer than the
+/// limit).
+#[must_use]
+pub fn shorten(title: &str) -> Option<String> {
+    let fits = |t: &str| t.chars().count() <= MAX_CHARS;
+    if fits(title) {
+        return Some(title.to_owned());
+    }
+    let mut text = title.to_owned();
+    if let Some(at) = text.rfind(" from ") {
+        let issuer_from = at + " from ".len();
+        if let Some(comma) = text[issuer_from..].find(',') {
+            text.truncate(issuer_from + comma);
+        }
+    }
+    if fits(&text) {
+        return Some(text);
+    }
+    let mut words: Vec<&str> = Vec::new();
+    let mut count = 0;
+    for word in text.split(' ') {
+        let more = word.chars().count() + usize::from(!words.is_empty());
+        if count + more > MAX_CHARS {
+            break;
+        }
+        count += more;
+        words.push(word);
+    }
+    while let Some(last) = words.last() {
+        let bare = last.trim_end_matches([',', ';', '-', '.']);
+        if bare.is_empty() || DANGLING.contains(&bare.to_lowercase().as_str()) {
+            words.pop();
+        } else {
+            break;
+        }
+    }
+    let cut = words.join(" ");
+    let cut = cut.trim_end_matches([',', ';', '-', '.', ' ']);
+    (!cut.is_empty()).then(|| cut.to_owned())
+}
+
+/// `title` without one pair of angle brackets around all of it, or around
+/// all of the issuer after its last ` from `, when the bracketed text holds
+/// a capital letter and no other bracket.
+fn unbracket(title: &str) -> String {
+    let named = |inner: &str| {
+        !inner.trim().is_empty()
+            && !inner.contains(['<', '>'])
+            && inner.chars().any(char::is_uppercase)
+    };
+    if let Some(inner) = title.strip_prefix('<').and_then(|t| t.strip_suffix('>'))
+        && named(inner)
+    {
+        return inner.trim().to_owned();
+    }
+    if let Some(at) = title.rfind(" from <") {
+        let (kind, issuer) = title.split_at(at + " from ".len());
+        if let Some(inner) = issuer.strip_prefix('<').and_then(|t| t.strip_suffix('>'))
+            && named(inner)
+        {
+            return format!("{kind}{}", inner.trim());
+        }
+    }
+    title.to_owned()
 }
 
 /// `text` without one pair of double quotes around all of it (straight or

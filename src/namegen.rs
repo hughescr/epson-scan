@@ -12,9 +12,12 @@
 //!
 //! # What is sent, and to whom
 //!
-//! The corrected text of the **first kept page only**, in reading order, and
-//! nothing else: no image, no later page. Before it goes
-//! ([`request::prepare`]):
+//! The corrected text of the **first kept page**, in reading order, and
+//! nothing else: no image. Apple's model gets the second kept page with text
+//! as well in two cases only: when the first has fewer than
+//! [`request::SPARSE_WORDS`] (10) words (a near-empty cover), and in a second
+//! attempt after the first page alone gave no usable title ([`retries`]).
+//! Before it goes ([`request::prepare`], [`request::prepare_document`]):
 //!
 //! * every run of 5 or more digits is masked (each digit becomes `#`), where a
 //!   run may be broken by spaces, tabs, hyphens and dots between its digits,
@@ -22,8 +25,11 @@
 //!   too; shorter runs (a year, a small amount, a form number) are kept;
 //! * `<` and `>` are written as `&lt;` and `&gt;`, so the text cannot close
 //!   the section it is sent in;
-//! * the text is cut to 2,000 characters at a word boundary;
-//! * a page with fewer than 5 words sends nothing.
+//! * for a reader model the text is cut to 2,000 characters at a word
+//!   boundary; Apple's model gets the whole page, and its helper cuts it
+//!   from its end only if the prompt would pass [`request::TOKEN_BUDGET`]
+//!   (4,096) tokens by the model's own count;
+//! * a text with fewer than 5 words sends nothing.
 //!
 //! It goes to the model named by `--name-model` (default `apple`, the model
 //! on this Mac; `none` sends nothing), with the reader spec grammar and the
@@ -33,8 +39,9 @@
 //!
 //! # The request and the answer
 //!
-//! One attempt, one deadline (`--name-timeout`; by default [`APPLE_TIMEOUT`]
-//! for `apple`, [`DEFAULT_TIMEOUT`] for a reader). The fixed instructions are
+//! One attempt for a reader, at most two for Apple's model (see above), each
+//! with one deadline (`--name-timeout`; by default [`APPLE_TIMEOUT`] for
+//! `apple`, [`DEFAULT_TIMEOUT`] for a reader). The fixed instructions are
 //! the system part, [`request::SYSTEM`]; the page text is the user part,
 //! inside `<page-text>` tags, as data. A reader's answer must be one JSON
 //! object `{"title":"..."}` (one code fence around it is tolerated, nothing
@@ -42,21 +49,26 @@
 //! answer is untrusted: [`title::clean`] strips control and direction
 //! characters, turns `/` and `:` into `-`, collapses white space, removes one
 //! pair of surrounding double quotes, strips leading dots and trailing dots
-//! and spaces and a trailing file extension such as `.pdf`, and rejects an
-//! empty title, one over 80 characters, one with a run of 5 digits, one with
-//! `<` or `>`, one with any digit that is not a form or notice identifier the
-//! page labels ([`labels`]), and one that
-//! [`validate_name`](crate::scan::name::validate_name) refuses. No
-//! Unicode normalisation is done: the crate has no such facility and takes no
-//! new dependency.
+//! and spaces and a trailing file extension such as `.pdf`, and one pair of
+//! angle brackets around a capitalised name; it shortens a title over 80
+//! characters (the issuer's subdivision after a comma first, then at a word
+//! boundary, [`title::shorten`]); and it rejects an empty title, one with a
+//! run of 5 digits, one with `<` or `>`, one with any digit that is not a
+//! form or notice identifier the page labels ([`labels`]), and one that
+//! [`validate_name`](crate::scan::name::validate_name) refuses, each by its
+//! [`Rule`]. No Unicode normalisation is done: the crate has no such facility
+//! and takes no new dependency.
 //!
 //! # Failure and privacy
 //!
 //! Any failure leaves the default name. The reason is one of the categories of
-//! [`Failure`], counted in [`NameModel::failures`] and logged by its label
-//! only (for a failure of the Apple model as a service a fixed description of
-//! the system's state is added: [`NameModel::explain`]). After such a failure
-//! the Apple model rests for [`COOL_OFF`]. The title is document text: it may
+//! [`Failure`] (for a rejected title with its [`Rule`]), counted in
+//! [`NameModel::failures`] and logged as one line by
+//! [`NameModel::explain`]: the category, for a failure of the Apple model as a
+//! service a fixed description of the system's state, and how much text the
+//! model was given ([`Sent`]: pages, characters, the model's token count, and
+//! the first attempt's reason after a second). After a service failure the
+//! Apple model rests for [`COOL_OFF`]. The title is document text: it may
 //! appear in the file name and in a notification, never in a log line, and
 //! the job's output replaces the file name by `<named by model>` wherever it
 //! prints a path.
@@ -75,6 +87,7 @@ use std::time::{Duration, Instant};
 
 use crate::reader::{MultiRequest, ReadError, Reader, SpecError, SpecOptions, parse_spec};
 use apple::{Bridge, BridgeError};
+pub use title::Rule;
 
 /// The name model when none is given: Apple's on-device model.
 pub const DEFAULT_MODEL: &str = apple::SPEC;
@@ -183,13 +196,15 @@ pub enum Failure {
     InvalidAnswer,
     /// The title is empty (also after cleaning).
     EmptyTitle,
-    /// The title was refused: too long, a run of digits, or not a valid name.
-    RejectedTitle,
+    /// The title was refused, by this rule.
+    RejectedTitle(Rule),
     /// The model cannot be used now (the Apple model: not built in, Apple
     /// Intelligence off, model not downloaded, unsupported Mac).
     Unavailable,
     /// The model declined to answer (a guardrail, an unsupported language).
     Refused,
+    /// The text did not fit the model's context window.
+    TooLong,
     /// The model was not asked: it failed as a service less than
     /// [`COOL_OFF`] ago.
     Resting,
@@ -199,21 +214,23 @@ pub enum Failure {
 }
 
 impl Failure {
-    /// Every category, in the order of [`label`](Self::label)s in the docs.
-    pub const ALL: [Self; 10] = [
+    /// Every category, in the order of [`label`](Self::label)s in the docs (a
+    /// rejected title stands for every [`Rule`]: they are counted together).
+    pub const ALL: [Self; 11] = [
         Self::TooLittleText,
         Self::Timeout,
         Self::ModelError,
         Self::InvalidAnswer,
         Self::EmptyTitle,
-        Self::RejectedTitle,
+        Self::RejectedTitle(Rule::TooLong),
         Self::Unavailable,
         Self::Refused,
+        Self::TooLong,
         Self::Resting,
         Self::Stopped,
     ];
 
-    /// The words a log line uses.
+    /// The category's words, without the rule of a rejected title.
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
@@ -222,22 +239,90 @@ impl Failure {
             Self::ModelError => "model error",
             Self::InvalidAnswer => "invalid answer",
             Self::EmptyTitle => "empty title",
-            Self::RejectedTitle => "rejected title",
+            Self::RejectedTitle(_) => "rejected title",
             Self::Unavailable => "model unavailable",
             Self::Refused => "model refused",
+            Self::TooLong => "text too long for the model",
             Self::Resting => "model not asked after a recent failure",
             Self::Stopped => "stopped",
         }
     }
 
+    /// The counter of this category (every rule of a rejected title shares
+    /// one).
     fn slot(self) -> usize {
-        Self::ALL.iter().position(|&f| f == self).unwrap_or(0)
+        match self {
+            Self::TooLittleText => 0,
+            Self::Timeout => 1,
+            Self::ModelError => 2,
+            Self::InvalidAnswer => 3,
+            Self::EmptyTitle => 4,
+            Self::RejectedTitle(_) => 5,
+            Self::Unavailable => 6,
+            Self::Refused => 7,
+            Self::TooLong => 8,
+            Self::Resting => 9,
+            Self::Stopped => 10,
+        }
+    }
+
+    /// Whether the model was given the text (so the log line says how much).
+    fn reached_model(self) -> bool {
+        !matches!(
+            self,
+            Self::TooLittleText | Self::Unavailable | Self::Resting | Self::Stopped
+        )
     }
 }
 
+/// The words a log line uses: the category, and for a rejected title the
+/// rule (`rejected title: too long`).
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.label())
+        match self {
+            Self::RejectedTitle(rule) => write!(f, "{}: {}", self.label(), rule.label()),
+            _ => f.write_str(self.label()),
+        }
+    }
+}
+
+/// How much text the last request gave the model: counts only, never text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Sent {
+    /// The number of the later page sent after the first, if one was.
+    pub next: Option<usize>,
+    /// Pages of the document.
+    pub of: usize,
+    /// Characters of page text given to the model (before any cut).
+    pub chars: usize,
+    /// The prompt's size in the model's tokens, instructions included, when
+    /// the model measured it.
+    pub tokens: Option<u64>,
+    /// The helper cut the text from its end to fit
+    /// [`request::TOKEN_BUDGET`].
+    pub cut: bool,
+    /// This was the second attempt, made because the first, with the first
+    /// page alone, failed for this reason.
+    pub after: Option<Failure>,
+}
+
+impl fmt::Display for Sent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.next {
+            Some(next) => write!(f, "sent pages 1 and {next} of {}", self.of)?,
+            None => write!(f, "sent page 1 of {}", self.of)?,
+        }
+        write!(f, ", {} characters", self.chars)?;
+        if let Some(tokens) = self.tokens {
+            write!(f, ", {tokens} tokens")?;
+        }
+        if self.cut {
+            f.write_str(", cut to fit")?;
+        }
+        if let Some(first) = self.after {
+            write!(f, "; second attempt, page 1 alone failed: {first}")?;
+        }
+        Ok(())
     }
 }
 
@@ -257,12 +342,29 @@ impl From<&BridgeError> for Failure {
             BridgeError::Refused | BridgeError::Language => Self::Refused,
             BridgeError::Timeout(_) => Self::Timeout,
             BridgeError::Stopped => Self::Stopped,
-            BridgeError::Context
-            | BridgeError::RateLimited
-            | BridgeError::Protocol(_)
-            | BridgeError::Failed => Self::ModelError,
+            BridgeError::Context => Self::TooLong,
+            BridgeError::RateLimited | BridgeError::Protocol(_) | BridgeError::Failed => {
+                Self::ModelError
+            }
         }
     }
+}
+
+/// Whether Apple's model is asked again, with the first page and its next
+/// page, after the first page alone ended in `failure`: when the answer was
+/// not usable (a rejected or empty title, a failure the helper reported that
+/// is not an outage). Not after a refusal (more of the same document would
+/// be refused too), an outage (the model rests), text too long for the model
+/// (more text cannot fit) or a stop.
+#[must_use]
+pub fn retries(failure: Failure) -> bool {
+    matches!(
+        failure,
+        Failure::RejectedTitle(_)
+            | Failure::EmptyTitle
+            | Failure::InvalidAnswer
+            | Failure::ModelError
+    )
 }
 
 /// What a namer asks.
@@ -281,6 +383,8 @@ pub struct NameModel {
     /// What the last failure of the Apple model was, in words fit for a log
     /// line (no document text), if it is worth more than its category.
     said: Mutex<Option<String>>,
+    /// How much text the last request gave the model (counts only).
+    sent: Mutex<Option<Sent>>,
     /// The Apple model is not asked before this time (see [`COOL_OFF`]).
     resting_until: Mutex<Option<Instant>>,
     /// The rest after a service failure: [`COOL_OFF`], shorter in tests.
@@ -321,6 +425,7 @@ impl NameModel {
             named: AtomicU64::new(0),
             failed: Default::default(),
             said: Mutex::new(None),
+            sent: Mutex::new(None),
             resting_until: Mutex::new(None),
             cool_off: COOL_OFF,
         }
@@ -350,36 +455,60 @@ impl NameModel {
     /// [`COOL_OFF`].
     #[must_use]
     pub fn explain(&self, failure: Failure) -> String {
-        match locked(&self.said).as_ref() {
+        let words = match locked(&self.said).as_ref() {
             Some(said) if failure != Failure::Resting => format!("{failure}: {said}"),
-            _ => failure.label().to_owned(),
+            _ => failure.to_string(),
+        };
+        match *locked(&self.sent) {
+            Some(sent) if failure.reached_model() => format!("{words}; {sent}"),
+            _ => words,
         }
     }
 
-    /// The description of a document whose first page reads `page_text`: the
-    /// cleaned title, which [`base_name`](crate::scan::name::base_name) puts
-    /// after the date and `Scan of`. One request, no retry. The outcome is
-    /// counted.
+    /// How much text the last request gave the model (counts only), if it
+    /// made one.
+    #[must_use]
+    pub fn sent(&self) -> Option<Sent> {
+        *locked(&self.sent)
+    }
+
+    /// The description of a one-page document that reads `page_text`: see
+    /// [`suggest_until`](Self::suggest_until).
+    ///
+    /// # Errors
+    /// As [`suggest_until`](Self::suggest_until).
+    pub fn suggest(&self, page_text: &str) -> Result<String, Failure> {
+        self.suggest_until(&[page_text.to_owned()], None)
+    }
+
+    /// The description of a document whose pages read `pages` (in order;
+    /// the first is the first kept page): the cleaned title, which
+    /// [`base_name`](crate::scan::name::base_name) puts after the date and
+    /// `Scan of`. The outcome is counted, and [`sent`](Self::sent) says how
+    /// much text the model was given.
+    ///
+    /// A reader model is given the first page alone, cut to 2,000
+    /// characters ([`request::prepare`]), once. Apple's model is given the
+    /// first page whole, which its helper fits to [`request::TOKEN_BUDGET`]
+    /// tokens ([`request::prepare_document`]). It is given the first page
+    /// together with the next page that has text instead when the first has
+    /// fewer than [`request::SPARSE_WORDS`] words, and in a second attempt
+    /// when the first page alone gave no usable title: [`retries`] says after
+    /// which failures. The request is abandoned as [`Failure::Stopped`] as
+    /// soon as `stop` is raised (the Apple model; a reader's own deadline
+    /// holds).
     ///
     /// # Errors
     /// The [`Failure`] category; the caller names the document without a
     /// description.
-    pub fn suggest(&self, page_text: &str) -> Result<String, Failure> {
-        self.suggest_until(page_text, None)
-    }
-
-    /// [`suggest`](Self::suggest), abandoned as [`Failure::Stopped`] as soon
-    /// as `stop` is raised (the Apple model; a reader's own deadline holds).
-    ///
-    /// # Errors
-    /// As [`suggest`](Self::suggest).
     pub fn suggest_until(
         &self,
-        page_text: &str,
+        pages: &[String],
         stop: Option<&AtomicBool>,
     ) -> Result<String, Failure> {
         *locked(&self.said) = None;
-        let outcome = self.ask(page_text, stop);
+        *locked(&self.sent) = None;
+        let outcome = self.ask(pages, stop);
         match outcome {
             Ok(_) => self.named.fetch_add(1, Ordering::Relaxed),
             Err(failure) => self.failed[failure.slot()].fetch_add(1, Ordering::Relaxed),
@@ -387,10 +516,16 @@ impl NameModel {
         outcome
     }
 
-    fn ask(&self, page_text: &str, stop: Option<&AtomicBool>) -> Result<String, Failure> {
-        let text = request::prepare(page_text).ok_or(Failure::TooLittleText)?;
+    fn ask(&self, pages: &[String], stop: Option<&AtomicBool>) -> Result<String, Failure> {
         match &self.backend {
             Backend::Reader(reader) => {
+                let first = pages.first().map_or("", String::as_str);
+                let text = request::prepare(first).ok_or(Failure::TooLittleText)?;
+                *locked(&self.sent) = Some(Sent {
+                    of: pages.len(),
+                    chars: text.chars().count(),
+                    ..Sent::default()
+                });
                 let user = request::user_message(&text);
                 let reply = reader
                     .ask(&MultiRequest {
@@ -402,32 +537,88 @@ impl NameModel {
                 title::parse(&reply, &text)
             }
             Backend::Apple(bridge) => {
-                if locked(&self.resting_until).is_some_and(|until| Instant::now() < until) {
+                let document = request::prepare_document(pages).ok_or(Failure::TooLittleText)?;
+                if self.resting() {
                     return Err(Failure::Resting);
                 }
-                let answer = bridge
-                    .name(
-                        &apple::Request {
-                            instructions: request::SYSTEM_TASK,
-                            head: request::USER_HEAD,
-                            text: &text,
-                            tail: request::USER_TAIL,
-                        },
-                        stop,
-                    )
-                    .map_err(|e| {
-                        if e.is_outage() {
-                            *locked(&self.resting_until) = Some(Instant::now() + self.cool_off);
-                            *locked(&self.said) = Some(format!(
-                                "{e}; the model is not asked again for {} minutes",
-                                self.cool_off.as_secs().div_ceil(60)
-                            ));
-                        }
-                        Failure::from(&e)
-                    })?;
-                title::clean(&answer.title, &text)
+                let bridge = bridge.as_ref();
+                let has_next = document.next.is_some();
+                if document.sparse() && has_next {
+                    return self.ask_apple(bridge, &document, true, None, stop);
+                }
+                match self.ask_apple(bridge, &document, false, None, stop) {
+                    Err(failure) if has_next && retries(failure) && !self.resting() => {
+                        self.ask_apple(bridge, &document, true, Some(failure), stop)
+                    }
+                    first => first,
+                }
             }
         }
+    }
+
+    /// Whether the Apple model rests after a service failure ([`COOL_OFF`]).
+    fn resting(&self) -> bool {
+        locked(&self.resting_until).is_some_and(|until| Instant::now() < until)
+    }
+
+    /// One request to Apple's model: the first page of `document`, alone or,
+    /// with `with_next`, followed by its next page (`after`: the first
+    /// attempt's failure, for a second attempt). What was sent is recorded
+    /// for the log line, the title is cleaned against the first page, and an
+    /// outage makes the model rest.
+    fn ask_apple(
+        &self,
+        bridge: &dyn Bridge,
+        document: &request::Document,
+        with_next: bool,
+        after: Option<Failure>,
+        stop: Option<&AtomicBool>,
+    ) -> Result<String, Failure> {
+        let both = document.with_next().filter(|_| with_next);
+        let next = document
+            .next
+            .as_ref()
+            .map(|(number, _)| *number)
+            .filter(|_| both.is_some());
+        let text = both.as_deref().unwrap_or(&document.first);
+        *locked(&self.sent) = Some(Sent {
+            next,
+            of: document.of,
+            chars: text.chars().count(),
+            tokens: None,
+            cut: false,
+            after,
+        });
+        let answer = bridge
+            .name(
+                &apple::Request {
+                    instructions: request::SYSTEM_TASK,
+                    head: if next.is_some() {
+                        request::USER_HEAD_PAGES
+                    } else {
+                        request::USER_HEAD
+                    },
+                    text,
+                    tail: request::USER_TAIL,
+                    budget: request::TOKEN_BUDGET,
+                },
+                stop,
+            )
+            .map_err(|e| {
+                if e.is_outage() {
+                    *locked(&self.resting_until) = Some(Instant::now() + self.cool_off);
+                    *locked(&self.said) = Some(format!(
+                        "{e}; the model is not asked again for {} minutes",
+                        self.cool_off.as_secs().div_ceil(60)
+                    ));
+                }
+                Failure::from(&e)
+            })?;
+        if let Some(sent) = locked(&self.sent).as_mut() {
+            sent.tokens = Some(answer.prompt_tokens);
+            sent.cut = answer.cut;
+        }
+        title::clean(&answer.title, &document.first)
     }
 
     /// How many documents this namer has named.

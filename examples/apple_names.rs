@@ -2,15 +2,17 @@
 //! each call: `cargo run --example apple_names -- DIR [--passes N]
 //! [--requests OUT]`.
 //!
-//! Every `*.txt` file of DIR is taken as the first page of one document, in
-//! name order, through the same path a scan takes (`NameModel::suggest`, the
-//! helper `target/<profile>/scand-apple-name` beside `scand`), and one line
-//! is printed for it: the pass, the seconds, the file, the name or the
-//! failure. With `--requests OUT`, the request each page makes (the JSON the
-//! helper reads) is also written to `OUT/<file>.json`. Then, for the first
-//! file only, the prompt is sent past the shared 2,000 character cap,
-//! straight to the bridge, to show how the helper fits a long page into the
-//! model's context window. Use it on made-up documents only (`tools/synth`,
+//! Every `*.txt` file of DIR is one document, in name order; a form feed
+//! (U+000C) in it separates its pages. Each goes through the same path a scan
+//! takes (`NameModel::suggest_until`, the helper
+//! `target/<profile>/scand-apple-name` beside `scand`), and one line is
+//! printed for it: the pass, the seconds, the file, the name or the failure,
+//! and how much text the model was given. With `--requests OUT`, the first
+//! request each document makes (the JSON the helper reads) is also written to
+//! `OUT/<file>.json`. Then, for the first file only, its first page repeated
+//! far past the context window is sent straight to the bridge, once with the
+//! token budget and once without, to show how the helper fits a long page.
+//! Use it on made-up documents only (`tools/synth`,
 //! `synth pages --family realistic`): it prints what the model wrote.
 
 use std::fs;
@@ -21,6 +23,11 @@ use std::time::Instant;
 
 use scand::namegen::apple::{Bridge, ProcessBridge, Request};
 use scand::namegen::{self, NameModel, request};
+
+/// A document file's pages.
+fn pages_of(text: &str) -> Vec<String> {
+    text.split('\u{c}').map(str::to_owned).collect()
+}
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
@@ -60,18 +67,24 @@ fn main() -> ExitCode {
         .collect();
     files.sort();
     if let Some(out) = &requests {
-        // The request each page makes, as the helper reads it on its stdin.
+        // The first request each document makes, as the helper reads it on
+        // its stdin.
         fs::create_dir_all(out).expect("OUT can be made");
         for file in &files {
             let text = fs::read_to_string(file).expect("a text file");
-            let Some(prepared) = request::prepare(&text) else {
+            let Some(document) = request::prepare_document(&pages_of(&text)) else {
                 continue;
+            };
+            let (head, text) = match document.with_next().filter(|_| document.sparse()) {
+                Some(both) => (request::USER_HEAD_PAGES, both),
+                None => (request::USER_HEAD, document.first.clone()),
             };
             let body = serde_json::json!({
                 "instructions": request::SYSTEM_TASK,
-                "head": request::USER_HEAD,
-                "text": prepared,
+                "head": head,
+                "text": text,
                 "tail": request::USER_TAIL,
+                "budget": request::TOKEN_BUDGET,
             });
             let name = file.file_name().expect("a file name");
             fs::write(out.join(name).with_extension("json"), body.to_string())
@@ -83,11 +96,12 @@ fn main() -> ExitCode {
         for file in &files {
             let text = fs::read_to_string(file).expect("a text file");
             let clock = Instant::now();
-            let outcome = namer.suggest(&text);
+            let outcome = namer.suggest_until(&pages_of(&text), None);
             let seconds = clock.elapsed().as_secs_f64();
             let stem = file.file_stem().unwrap().to_string_lossy();
+            let sent = namer.sent().map(|s| s.to_string()).unwrap_or_default();
             match outcome {
-                Ok(name) => println!("pass {pass}\t{seconds:.2} s\t{stem}\t{name}"),
+                Ok(name) => println!("pass {pass}\t{seconds:.2} s\t{stem}\t{name}\t({sent})"),
                 Err(why) => {
                     failures += 1;
                     println!(
@@ -100,27 +114,37 @@ fn main() -> ExitCode {
     }
     println!("failures: {failures} of {}", files.len() * passes);
     if let Some(first) = files.first() {
-        let text = fs::read_to_string(first).expect("a text file");
-        // Past the shared cap: the same page repeated until it is far too
-        // long for the context window.
-        let long = format!("{text}\n").repeat(400);
+        long_page(first, helper_dir);
+    }
+    ExitCode::SUCCESS
+}
+
+/// The first page of `file` repeated far past the window, sent with the
+/// token budget and without one.
+fn long_page(file: &std::path::Path, helper_dir: PathBuf) {
+    let text = fs::read_to_string(file).expect("a text file");
+    let page = pages_of(&text).swap_remove(0);
+    let long = format!("{page}\n").repeat(400);
+    // Without a budget the whole window is used, which takes longer than the
+    // naming deadline.
+    let bridge = ProcessBridge::in_dir(helper_dir, Duration::from_secs(60));
+    for budget in [request::TOKEN_BUDGET, u64::from(u32::MAX)] {
         let clock = Instant::now();
-        // A full context window takes longer than the naming deadline.
-        let outcome = ProcessBridge::in_dir(helper_dir, Duration::from_secs(60)).name(
+        let outcome = bridge.name(
             &Request {
                 instructions: request::SYSTEM_TASK,
                 head: request::USER_HEAD,
                 text: &long,
                 tail: request::USER_TAIL,
+                budget,
             },
             None,
         );
         println!(
-            "long page ({} characters) -> {:?} in {:.2} s",
+            "long page ({} characters, budget {budget}) -> {:?} in {:.2} s",
             long.chars().count(),
             outcome.map(|a| (a.title, a.context_tokens, a.prompt_tokens, a.cut)),
             clock.elapsed().as_secs_f64()
         );
     }
-    ExitCode::SUCCESS
 }

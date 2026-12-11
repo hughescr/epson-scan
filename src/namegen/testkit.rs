@@ -101,6 +101,7 @@ pub(crate) struct SeenApple {
     pub head: String,
     pub text: String,
     pub tail: String,
+    pub budget: u64,
 }
 
 /// A fake Apple bridge: it reports a fixed availability, gives its scripted
@@ -226,6 +227,7 @@ impl Bridge for BridgeHandle {
             head: request.head.to_owned(),
             text: request.text.to_owned(),
             tail: request.tail.to_owned(),
+            budget: request.budget,
         });
         self.0
             .answers
