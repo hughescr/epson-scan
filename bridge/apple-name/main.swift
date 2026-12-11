@@ -21,8 +21,10 @@
 //       stays. Without `budget`, the window is the only bound. `title` is
 //       the model's plain text answer (greedy, at most 96 tokens), as the
 //       instructions ask for it (for naming, a title line and a source
-//       line); scand reads, cleans and checks it.
-//       stdout: {"title":"...","context":N,"tokens":N,"cut":false}
+//       line); scand reads, cleans and checks it. `kept` is the length in
+//       UTF-8 bytes of the text the model was given, a prefix of `text`:
+//       all of it unless `cut`.
+//       stdout: {"title":"...","context":N,"tokens":N,"cut":false,"kept":N}
 //            or {"error":"<kind>"} with kind one of unavailable, context,
 //               refused, language, rate_limited, timeout, failed.
 //
@@ -100,14 +102,16 @@ func kind(of error: Error) -> String {
     return "failed"
 }
 
-/// `text` cut to `keep` characters at a word boundary (the top is kept).
+/// `text` cut to `keep` characters at a word boundary (the top is kept),
+/// without the white space before the cut: always a prefix of `text`, so
+/// that its length in UTF-8 bytes says what scand's text the model saw.
 func shortened(_ text: String, keep: Int) -> String {
     if text.count <= keep { return text }
-    let head = String(text.prefix(keep))
-    if let space = head.lastIndex(where: { $0.isWhitespace }) {
-        return String(head[..<space]).trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-    return ""
+    let head = text.prefix(keep)
+    guard let space = head.lastIndex(where: { $0.isWhitespace }) else { return "" }
+    var kept = head[..<space]
+    while let last = kept.last, last.isWhitespace { kept = kept.dropLast() }
+    return String(kept)
 }
 
 func name(_ request: [String: Any]) async -> Int32 {
@@ -167,7 +171,10 @@ func name(_ request: [String: Any]) async -> Int32 {
         let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 96)
         let response = try await session.respond(
             to: Prompt(head + text + tail), options: options)
-        emit(["title": response.content, "context": context, "tokens": tokens, "cut": cut])
+        emit([
+            "title": response.content, "context": context, "tokens": tokens, "cut": cut,
+            "kept": text.utf8.count,
+        ])
     } catch {
         emit(["error": kind(of: error)])
     }

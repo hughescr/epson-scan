@@ -143,7 +143,7 @@ use chrono::{DateTime, FixedOffset};
 
 use super::acquire::Acquired;
 use super::name::{
-    NameSuggester, PLAIN, base_name, file_name, fit_for, pdf_file_name, suffix,
+    NameSuggester, PLAIN, base_name, description_room, file_name, fit_for, pdf_file_name, suffix,
     suggested_description, title_of,
 };
 use super::outcome::{
@@ -406,11 +406,13 @@ struct Job<'a, 'e> {
     abandoned_before: usize,
     /// The publication is durable and recorded: the spool may go.
     cleanup_ok: bool,
-    /// The names of a document named by the model (document text): its base
-    /// name and every file name the publish step tried for it (a numbered
-    /// name can be shortened as well, [`file_name`]), kept out of everything
-    /// this job prints or returns as a message. Empty for any other name.
-    /// See [`Job::scrub`].
+    /// The names of a document named by the model (document text), kept out
+    /// of everything this job prints or returns as a message: its base name,
+    /// and once the publish step ran, the first file name it tried and the
+    /// last (the one it published, or the one an error names; a numbered
+    /// name can be shortened as well, [`file_name`]). No other try can reach
+    /// a message, so however many names were taken, at most three are kept.
+    /// Empty for any other name. See [`Job::scrub`].
     hidden: Vec<String>,
 }
 
@@ -420,7 +422,14 @@ impl Job<'_, '_> {
     /// a warning or an error would carry it. The longest name is replaced
     /// first, so that no part of a longer one is left.
     fn scrub(&self, text: &str) -> String {
-        let mut names: Vec<&String> = self.hidden.iter().collect();
+        let mut names: Vec<&String> = self
+            .hidden
+            .iter()
+            .filter(|name| text.contains(name.as_str()))
+            .collect();
+        if names.is_empty() {
+            return text.to_owned();
+        }
         names.sort_by_key(|name| std::cmp::Reverse(name.len()));
         names.into_iter().fold(text.to_owned(), |text, name| {
             text.replace(name.as_str(), HIDDEN_NAME)
@@ -1025,14 +1034,21 @@ impl Job<'_, '_> {
         })?;
         let spool = &mut self.spool;
         let model_named = !self.hidden.is_empty();
-        let mut tried = Vec::new();
+        // The first name tried and the last: a message names one of them
+        // (the published path, or the name an error is about).
+        let mut first = None;
+        let mut last = None;
         // The name for each try: a model's name gives up sender characters,
         // then title characters, to make room for its number.
         let published = staged.publish_candidates_with(
             &mut |n| {
                 let file = file_name(name, started, incomplete, n);
                 if model_named {
-                    tried.push(file.clone());
+                    if first.is_none() {
+                        first = Some(file.clone());
+                    } else {
+                        last = Some(file.clone());
+                    }
                 }
                 out_dir.join(file)
             },
@@ -1046,7 +1062,7 @@ impl Job<'_, '_> {
                     .map_err(io::Error::other)
             },
         );
-        self.hidden.extend(tried);
+        self.hidden.extend(first.into_iter().chain(last));
         match published {
             Ok(path) => Ok((path, true)),
             Err(PublishError::NotDurable { path, source }) => {
@@ -1152,7 +1168,13 @@ impl Job<'_, '_> {
             });
         }
         if let Some(model) = settings.name_model {
-            match model.suggest_until(&page_texts(pages), settings.stop) {
+            // The title's room is the description's in this document's file
+            // name: smaller for an incomplete one.
+            match model.suggest_within(
+                &page_texts(pages),
+                settings.stop,
+                description_room(incomplete),
+            ) {
                 Ok(named) => {
                     let recorded = RecordedName {
                         base: named.title,

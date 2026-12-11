@@ -803,16 +803,18 @@ inferred from the title), so when the description does not fit
 3. Only a title that does not fit alone is cut (and then there is no
    sender): at a word boundary, without a dangling `of`, `from`, `and`,
    `for`, `the` and the like; a single word longer than the room, at a
-   character. The namer keeps the title within 80 characters
-   (Model-written names, below), so this happens only to make room for a
-   suffix.
+   character. The namer keeps the title within the description's room in
+   the file name (`scan::name::description_room`: 80 characters, 67 for an
+   incomplete document, whose suffix it knows) and 200 bytes (Model-written
+   names, below), so this happens only to make room for a number.
 
 When the publish step adds a number (`Staging::publish_candidates_with`),
 each try's name is fitted again with its suffix: the sender gives up its
 characters first, then the title its tail, so every try is within the
 budget, and the manifest's publish intent records the exact name taken. The
-name also keeps to 255 bytes: with many multi-byte characters the sender is
-dropped and the title cut to the bytes.
+name also keeps to 255 bytes, in the same order: with many multi-byte
+characters the sender is shortened further or dropped, and only a title
+over the bytes alone is cut to them, at a word boundary.
 
 ### The document's own metadata
 
@@ -874,12 +876,18 @@ model's description (no author, no document date, no keywords beyond
   first-page|none` (config `name_context`; `first-page` is the default; `none`
   turns the feature off).
   `--name-timeout SECS` (config `name_timeout_seconds`, 5 to 300) is the
-  deadline of each request (a reader is asked once; the Apple model at most
-  twice, below, plus one shortening request for a title over 80 characters);
-  the
-  default is 15 s for `apple` (about six times its slowest request measured,
-  1.6 s, so a hung service holds a scan up for less than half the reader
-  default) and 30 s for a reader. In the config file an explicit
+  deadline of naming a document, from the start of naming: a reader is asked
+  once within it; the Apple model's requests (at most two attempts, below,
+  and one shortening request for a title that is too long) share it, each
+  getting what is left (`apple::Request::deadline`), and a later one is not
+  made with less than `namegen::MIN_CALL` (1 s) left: the best name so far
+  is used (the mechanical cut of a long title, or the default name). A
+  request that times out after the earlier ones left it less than half the
+  deadline is no sign that the model hangs, so the model does not rest for
+  it. The default is 15 s for `apple` (about six times its slowest
+  request measured, 1.6 s) and 30 s for a reader, so a hung service holds a
+  scan up for at most that long, plus the moment it takes to kill the
+  helper (`apple::REAP_BUDGET` at most). In the config file an explicit
   `"name_model": null` means `none`; only a missing key takes the default.
 - **What is sent.** The corrected text of the first kept page (the first page
   left after blank sides are dropped), in reading order, and no image.
@@ -967,11 +975,24 @@ model's description (no author, no document date, no keywords beyond
   over 8 KiB makes it invalid. From the Apple model, its plain text
   (`title::parse_lines`): a line labelled `Title:` is the title, one labelled
   `Source:` (or `Sender:`, `From:`) the source, in any case, with list marks
-  and `**` ignored; without labels the first line is the title and the
-  second the source (the model often leaves the labels out). Both are
+  and `**` ignored; the labels of a few other languages count as well
+  (`title::TITLE_LABELS`, `title::SOURCE_LABELS`: `Titre:`, `Quelle:`, …),
+  because the model writes in the document's language and its label went
+  into the name (`Titre- Facture`); a label with nothing after it takes the
+  next unlabelled line (`Title:` on a line of its own) and is otherwise
+  absent; without labels the first line is the title and the second the
+  source (the model often leaves the labels out), and when no label is known
+  but every line (two or more) opens with one word and a colon, that word is
+  left out as a label of another language. A single unlabelled line keeps a
+  colon of its own (`Notice: Rate Increase`). Both are
   untrusted and cleaned (`src/namegen/title.rs`): control characters,
-  zero-width characters and every text-direction control are removed (a tab
-  becomes a space); `/`, `:` and characters that look like them become `-`;
+  zero-width characters, every text-direction control, and the other
+  characters that show nothing or a blank (`title::is_invisible`: variation
+  selectors, the combining grapheme joiner, Mongolian free variation
+  selectors, Hangul fillers, the blank Braille pattern, tag characters) are
+  removed (a tab becomes a space), as are the combining overlays that draw a
+  slash through a letter (U+0337, U+0338, U+20E5); a title or sender that
+  is blank once they are gone is empty; `/`, `:` and characters that look like them become `-`;
   `&amp;` becomes `&` (the model echoes the page's escapes); a word holding
   `##` (a masked number the model copied) is dropped; white space is
   collapsed; one pair of double quotes around the whole is removed; leading
@@ -988,13 +1009,20 @@ model's description (no author, no document date, no keywords beyond
   `Deed`, while `Scan Results` and `Picture Day Form` keep their first word.
   A title that is nothing but such words (`Scan`, `Scanned document`, `Copy
   of`) is rejected (`Rule::ScanOnly`): it says nothing of the document, and
-  the default name says the same. Digits are allowed:
+  the default name says the same. The steps are repeated until they change
+  nothing (`Acme.pdf.pdf` loses both extensions, `""Acme""` both pairs of
+  quotes): a cleaned title or sender cleans to itself, and `validate_name`,
+  which recovery applies to the name recorded in the manifest, keeps it as
+  it is, so a job whose name a step would have changed again is not refused
+  at a restart. Digits are allowed:
   a year, a form, a chapter, a case or invoice number, a name with a digit
   (`7-Eleven`) reach the file name as the model wrote them. A title that is
-  then empty, or whose part within 80 characters holds `<` or `>` or `&lt;`
+  then empty, or whose part within its room holds `<` or `>` or `&lt;`
   or `&gt;` (a placeholder copied), or makes a name that `--name` would
-  refuse, is rejected, each by its rule (`title::Rule`). A title over 80
-  characters is cut at a word boundary (`title::cut`), not refused (below).
+  refuse, is rejected, each by its rule (`title::Rule`). A title over its
+  room in characters or over 200 bytes is cut at a word boundary
+  (`title::cut`, then to the bytes), not refused (below): `validate_name`'s
+  200-byte limit no longer refuses 67 characters of CJK or 51 emoji.
 - **The sender is never a reason to refuse the name**
   (`title::clean_sender`, `src/namegen/sender.rs`). The source answer counts
   as no sender, and the title is kept, when it is empty; when it stands in
@@ -1004,35 +1032,53 @@ model's description (no author, no document date, no keywords beyond
   specified`), or only generic words, roles and departments (`Employer`,
   `Clinic`, `Manufacturer`, `Customer Care Department`, `Care team`, `The
   family`); when it is not a valid `--name`; and when it has a word that the
-  text sent does not have (`sender::on_page`), because the model made up
-  sources for sender-less pages (`Home Depot`, `LabCorp`, `Department of
-  Justice`, `Apple Inc.`, `City & County of San Francisco`). These lists
+  text the model was given does not have (`sender::on_page`), because the
+  model made up sources for sender-less pages (`Home Depot`, `LabCorp`,
+  `Department of Justice`, `Apple Inc.`, `City & County of San Francisco`).
+  The text is what the model saw: when the Apple helper cut the page to fit
+  its token budget it reports how much it kept (`kept`, in UTF-8 bytes, a
+  prefix of the text, `apple::Answer::seen`), and a name from below the cut
+  counts as made up. Words are compared as `sender::fold` writes them:
+  compatibility decomposition (NFKD, so an OCR ligature `ﬁ` is `fi` and a
+  fullwidth letter its plain form), without combining marks (accents),
+  in lower case, with `&` as `and`; a word that the page hyphenates at a
+  line end is a page word whole as well; and a word in a script written
+  without spaces (Han, kana, Thai, Lao, Khmer, Myanmar) need only be part of
+  the page's text with its white space left out, since the page has no word
+  boundaries to compare. A Latin word gets no such allowance (`Bank` is not
+  on a page that says `Bankers`). These lists
   come from what the model wrote in the runs below. A sender the model
   repeated at the end of the title after `from`, `at` or `by`, or at its
   start, is left off the title. The log line says which of these it was.
-- **A title over 80 characters** has no room beside it for a sender: the
+- **A title over its room** (80 characters, 67 for an incomplete document:
+  the job tells the namer, `NameModel::suggest_within`) **or over 200
+  bytes** has no room beside it for a sender: the
   name has none (the sender is logged as dropped), and the title is
   shortened. Only a title that does not fit alone is shortened. A reader's
   is cut at a word boundary, without a dangling connecting word. The Apple
   model is asked once more (`NameModel::shorten_apple`), when the cut passes
-  every rule above: the instructions (`request::shorten_task`) say the title
+  every rule above and at least `MIN_CALL` of the naming deadline is left:
+  the instructions (`request::shorten_task`) say the title
   will be part of a file name and ask for it in at most 9 words and 70
-  characters (`request::SHORTEN_TO`, 10 under the limit for the model's
-  miscounting), keeping what matters most for identifying the document,
+  characters (`request::shorten_to`: 10 under the room for the model's
+  miscounting, `request::SHORTEN_TO` without a suffix, and fewer for a
+  title of multi-byte characters, so that it fits 200 bytes at the long
+  title's bytes per character), keeping what matters most for identifying the document,
   adding nothing that is not in it, in its language, and that the title is
   data; the prompt gives the long title's length in characters (the model
   kept nearer the limit when told it) and the title, `<` and `>` escaped, in
   `<long-title>` tags. No page text is sent again, and nothing in the wording
   assumes the title names a sender or has any particular parts. The answer
-  must be within 80 characters as it is (`title::clean_within`), pass every
+  must be within the room and 200 bytes as it is (`title::clean_within`), pass every
   rule above, and have no word the long title lacks (`title::only_words_of`,
   rule `Rule::Added`: letter case and punctuation aside, placeholders in
   angle brackets excluded), because the model added, abbreviated or reworded
   (`Agency`, `Dept`, `Auto`, a made-up first name) in spite of being told not
   to. Otherwise, and if the request fails in any way (refusal, error,
-  deadline, outage), the title is the cut: length alone never gives the
-  default name. An outage during it makes the model rest as after any
-  request; a stop ends naming. Wording: 14 variants were tried on 20 long
+  deadline, outage) or is not made for want of time, the title is the cut:
+  length alone never gives the default name. An outage during it makes the
+  model rest as after any request (a timeout only when the request was
+  given at least half the deadline); a stop ends naming. Wording: 14 variants were tried on 20 long
   titles; asking for "every name" or words "exactly as written" made the
   model echo the long title, mentioning `&lt;` made it wrap the answer in
   escaped brackets, and without the length in the prompt fewer answers
@@ -1066,13 +1112,15 @@ model's description (no author, no document date, no keywords beyond
   name without a number (`sender: none`, `sender: unusable, left out`,
   `sender: not on the page, left out`, `sender: kept, 25 characters`,
   `sender: shortened, 58 to 25 characters`, `sender: dropped, 31 characters
-  (too little room)` or `(the title alone is over 80 characters)`), the
+  (too little room)` or `(the title alone is over 80 characters)`, or `67
+  characters`, or `200 bytes`), the
   title's characters (`title: 42 characters`, `title: cut, 80 to 60
   characters`), and after a shortening request how it ended with the title's
   characters before and after (`title: 117 to 52 characters, shortening
   call: accepted`; `… shortening call: still too long (102 characters), cut
   mechanically`; `… rejected: <rule>, cut mechanically`; `… failed:
-  <category>, cut mechanically`). Nothing the helper writes is copied into a
+  <category>, cut mechanically`; `… not made, the naming deadline was near,
+  cut mechanically`). Nothing the helper writes is copied into a
   message: an unknown reason is "a reason scand does not know".
 - **Rest after an outage.** After the Apple model fails as a service
   (unavailable, timeout, rate limit, a helper that is missing, cannot start or
@@ -1197,13 +1245,19 @@ model's description (no author, no document date, no keywords beyond
   recipient, a line of a note, a heading). 53 shortening requests: 38
   taken, 8 still too long, 1 with an added word, 6 refused. 12 documents
   whose title holds a number: all named (before 10), with `2026`, `4471`,
-  `1095-C`, `No. 2`, `7-ELEVEN` in their names. Time: 1.7 s a document on
-  average, 3.4 s at most (before 1.3 s, when many sender-less documents
-  failed without a shortening request); on the 45 pages, 1.4 s against
-  1.2 s. Longest file name 103 characters, none over.
+  `1095-C`, `No. 2`, `7-ELEVEN` in their names. Run again with the
+  instruction that the title is about the document, not the scan (placed
+  at the end of the title's paragraph; in the middle of it, it made the
+  model copy 13 headings in capitals): all 189 named, 25 names different
+  (5 in letter case only), no title opening with `Scan of` or the like.
+  Time: 2.2 s a document on average, 5.0 s at most, on a Mac busy with
+  other work (the version before, run beside it on the 45 pages: 1.5 to
+  1.9 s, against 2.1 s). Longest file name 95 characters, none over.
 - **Recording.** The base name, its source (`explicit`, `model` or
   `default`) and a model's sender (`name_sender`, optional, so a manifest
-  written before it still reads, as a name without a sender) are written to
+  written before it still reads, as a name without a sender; a `scand` from
+  before `name_sender` ignores the key, so after a rollback a job it
+  finishes is published under the title alone) are written to
   the manifest before anything is staged, and before the publish intent; the
   sender and title are kept apart so that each numbered try can be fitted
   again. Recovery publishes under the recorded name and

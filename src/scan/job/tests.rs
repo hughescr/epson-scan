@@ -2367,6 +2367,37 @@ fn a_taken_name_at_the_budget_gives_up_the_sender_for_its_number() {
 }
 
 #[test]
+fn many_taken_names_keep_every_message_free_of_the_title() {
+    let d = dirs();
+    let title = "Acme Electric Bill";
+    for n in 0..30 {
+        let file = crate::scan::name::file_name(
+            &RecordedName {
+                base: title.to_owned(),
+                source: NameSource::Model,
+                sender: None,
+            },
+            crate::scan::name::local_now(),
+            false,
+            n,
+        );
+        // The names the publish step tries, on the scan's day.
+        let file = format!("2026-12-06{}", &file["2026-12-06".len()..]);
+        fs::write(d.out.join(file), b"mine").unwrap();
+    }
+    let model = Scripted::titling(title);
+    let namer = model.namer();
+    let ran = run_titled(&d, &namer, &[TEXT_A], complete());
+    assert_eq!(
+        published_path(&ran),
+        d.out.join("2026-12-06 Acme Electric Bill-30.pdf")
+    );
+    for secret in ["Acme", "Electric"] {
+        assert!(!ran.stderr.contains(secret), "{secret}: {}", ran.stderr);
+    }
+}
+
+#[test]
 fn a_job_with_a_recorded_name_publishes_under_exactly_that_name_and_never_asks_the_model() {
     // Descriptions that end the way a numbered or incomplete file name does
     // are kept whole: the recorded description is used exactly, not

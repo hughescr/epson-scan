@@ -1376,13 +1376,20 @@ is given, as for readers. `--name-model none` turns the feature off: no model
 is asked and nothing is sent. `--name-context none` (config key
 `name_context`; `first-page` is the default) turns the feature off as well.
 `--name-timeout SECS` (config `name_timeout_seconds`, 5 to 300) is the
-deadline of each request (a reader model is asked once; the Apple model at
-most twice, as above, plus one request to shorten a title that is too long,
-below); the default
-is 15 seconds for `apple` (about six times its slowest measured request, so a
-hung model service holds a scan up for at most that long) and 30 for a reader
-model. For `apple` the deadline covers everything: finding the helper,
-starting it and its answer; once it has passed no helper is started. When the
+deadline of naming a document, counted from the start of naming: a reader
+model is asked once, within it; the Apple model at most twice, as above, plus
+one request to shorten a title that is too long (below), and all of these
+share the one deadline, each request getting what is left of it. A later
+request (the second attempt, the shortening request) is not made when less
+than 1 second is left; the best name so far is used instead (the long
+title's mechanical cut, or the default name). The default is 15 seconds for
+`apple` (about six times its slowest measured request) and 30 for a reader
+model, so a hung model service holds a scan up for at most that long, plus
+the moment it takes to stop the helper. For `apple` the deadline covers
+everything: finding the helper, starting it and its answer; once it has
+passed no helper is started. A request that times out after the earlier
+ones left it less than half the deadline does not count as an outage of the
+model. When the
 daemon is told to stop, a running request is abandoned at once and the helper
 killed; the job then records no name and start-up recovery publishes it under
 the default name.
@@ -1412,12 +1419,19 @@ answer must be one JSON object `{"title":"...","source":"..."}` (the source
 may be empty, `null` or left out); a code fence around it is tolerated, prose
 or another key is not. The Apple model answers two lines of plain text,
 `Title: ...` and `Source: ...` (without the labels, the first line is the
-title and the second the source); an answer in a guided-generation structure
-was refused more often by Apple's guardrails (below).
+title and the second the source; a label with nothing after it takes the
+next line; the labels of a few other languages, such as `Titre:` and
+`Quelle:`, count too, and when every line opens with one word and a colon
+and no label is known, that word is left out); an answer in a
+guided-generation structure was refused more often by Apple's guardrails
+(below).
 
 The answer is untrusted and is cleaned: control characters, zero-width
-characters and every text-direction control (including the Arabic letter
-mark) are removed, `/` and `:` and the characters that look like them
+characters, every text-direction control (including the Arabic letter
+mark), and other characters that show nothing or a blank (variation
+selectors, the combining grapheme joiner, Hangul fillers, the blank Braille
+pattern, tag characters) are removed, as are the combining overlays that
+draw a slash through a letter; `/` and `:` and the characters that look like them
 (fullwidth, small and other look-alike slashes and colons) become `-`,
 `&amp;` becomes `&`, a word holding `##` (a masked number the model copied)
 is dropped, white space is collapsed, one pair of double quotes around the
@@ -1432,7 +1446,10 @@ document is removed, letter case aside: `Scan of`, `Copy of`, `Image of`,
 `Scanned copy of` and the like), or `Scan`, `Image`, `Scanned document` and
 the like before a ` - ` or a colon, so `Copy of Deed` is `Deed`; it is
 removed only at the start of the title, and `Scan Results` or `Picture Day
-Form` keep their first word. Numbers are allowed in the name: a year, a form, chapter,
+Form` keep their first word. These steps are repeated until they change
+nothing (`Report.pdf.pdf` loses both extensions), so a cleaned name cleans to
+itself and a job's recorded name reads back unchanged after a restart.
+Numbers are allowed in the name: a year, a form, chapter,
 case or invoice number, or a name such as `7-Eleven` reaches the file name as
 the model wrote it. A title is refused if it is empty, holds `<` or `>`, or
 `&lt;` or `&gt;` (a placeholder copied, in the form the page text is sent in,
@@ -1447,25 +1464,35 @@ copied with it, a word for nothing (`Unknown`, `N/A`, `Not specified`), or
 only generic words, roles and departments (`Employer`, `Clinic`, `Customer
 Care Department`); when it is not a valid `--name`; and when it has a word
 the text the model was given does not have, because the model makes up
-senders for pages that name none (`Home Depot` for an assembly sheet). A
+senders for pages that name none (`Home Depot` for an assembly sheet). The
+text the model was given is what the Apple helper kept of the page when it
+cut it to fit. Words are compared after Unicode compatibility decomposition
+(an OCR ligature `ﬁ` is `fi`), without accents and letter case, with `&` and
+`and` the same word and a word hyphenated across a line end joined; in a
+script written without spaces (Chinese, Japanese, Thai and the like) a word
+need only be part of the page's text. A
 sender the model repeated at the end of the title (`Receipt for purchases at
 Greenleaf Market`) or at its start is left off the title.
 
-A title over 80 characters has no room for a sender beside it: the name then
-has no sender, and the title is shortened. A reader model's title is cut
-after its last whole word that fits, without a trailing `of`, `and`, `from`
-or the like. The Apple model is asked once more instead: it is sent its own
-long title (cleaned, `<` and `>` escaped, no page text) and told that it
+A title over 80 characters (67 for a document that gets ` (incomplete)`,
+whose suffix takes the rest), or over 200 bytes (67 characters of Chinese or
+Japanese, 51 emoji), has no room for a sender beside it: the name then has
+no sender, and the title is shortened. A reader model's title is cut after
+its last whole word that fits, in characters and then in bytes, without a
+trailing `of`, `and`, `from` or the like. The Apple model is asked once more
+instead, if at least 1 second of the naming deadline is left: it is sent its
+own long title (cleaned, `<` and `>` escaped, no page text) and told that it
 will be part of a file name, to rewrite it in at most 9 words and 70
-characters, to keep what matters most for identifying the document and to
-add nothing. Its answer is used if it is within 80 characters as it is,
-passes every rule above and has no word that the long title does not have
-(letter case and punctuation aside; a copied placeholder such as `<agency>`
-counts as no word); otherwise, and if that request fails in any way, the long
-title is cut, so length alone never gives the default name. A stop during
-that request ends naming as during the first. The rules are applied to a
-long title's cut before any shortening request: a title they refuse is
-refused without one.
+characters (10 under the room; fewer for characters of several bytes, so
+that the bytes fit too), to keep what matters most for identifying the
+document and to add nothing. Its answer is used if it is within the room and
+200 bytes as it is, passes every rule above and has no word that the long
+title does not have (letter case and punctuation aside; a copied placeholder
+such as `<agency>` counts as no word); otherwise, and if that request fails
+in any way or is not made, the long title is cut, so length alone never
+gives the default name. A stop during that request ends naming as during
+the first. The rules are applied to a long title's cut before any shortening
+request: a title they refuse is refused without one.
 
 The page can still steer the model. The structure of the name is safe whatever
 the page says (no path, no hidden file, no overwrite, nothing run, at most
@@ -1503,8 +1530,9 @@ call: accepted`, or `… shortening call: still too long (102 characters), cut
 mechanically`, `rejected: <rule>, cut mechanically` (the rules above, `empty
 title` or `a word that is not in the long title`) or `failed: <category>, cut
 mechanically` (with `(the model is not asked again for 10 minutes)` after an
-outage), and the sender is `dropped, N characters (the title alone is over 80
-characters)`. When the Apple model fails as a
+outage) or `not made, the naming deadline was near, cut mechanically`, and
+the sender is `dropped, N characters (the title alone is over 80
+characters)` (or `67 characters`, or `200 bytes`). When the Apple model fails as a
 service (it is unavailable, its helper is missing, broken or does not answer,
 the deadline passes, or it is rate limited), the line says why in fixed words
 (`Apple Intelligence is turned off`, `the Apple model helper is not installed
@@ -1587,10 +1615,13 @@ Notice of 2026 Annual Meeting of Members`, `REDLINE PLUMBING & DRAIN - Invoice
 for purchases`. The model does not always write a number the page has (a
 quarter and year, a chapter, a short case number).
 
-Over these 189 documents naming took 1.7 s on average (1.3 s before the
-sender became its own answer, when many sender-less documents failed fast),
-3.4 s at most; on the 45 first pages, 1.4 s against 1.2 s. No file name
-passed 103 characters.
+With the instruction that the title is about the document and not the
+scan, the same 189 documents were all named again; 25 names differ from the
+run above (5 in letter case only), and the model began no title with an
+opening such as `Scan of`. Naming took 2.2 s on average and 5.0 s at most,
+on a Mac busy with other work (the version before, run beside it on the 45
+first pages, took 1.5 to 1.9 s on average, against 2.1 s). The longest file
+name has 95 characters.
 
 ### First hardware test
 

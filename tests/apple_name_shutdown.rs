@@ -20,6 +20,7 @@ const REQUEST: Request<'static> = Request {
     text: "Acme Bank monthly statement of your savings account",
     tail: "\n</page-text>\n",
     budget: 4096,
+    deadline: None,
 };
 
 /// Whether `pid` is gone within 5 s (a killed descendant is reaped by

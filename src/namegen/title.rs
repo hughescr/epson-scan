@@ -16,7 +16,7 @@
 use serde_json::Value;
 
 use super::{Failure, sender};
-use crate::scan::name::validate_name;
+use crate::scan::name::{MAX_NAME_BYTES, fit_description, validate_name};
 use crate::tiebreak::answer::unfence;
 
 /// The longest reply that is looked at, in bytes; a longer one is invalid.
@@ -61,28 +61,55 @@ pub fn parse(reply: &str) -> Result<(String, Option<String>), Failure> {
 ///
 /// The answer is asked for as two lines, `Title: ...` and `Source: ...`.
 /// Blank lines, a `-` or `*` list mark and `**` around a line or a label are
-/// ignored. A line labelled `Title:` is the title, one labelled `Source:`,
-/// `Sender:` or `From:` the sender (any case); without labels the first line
-/// is the title and the second the sender. Any other line is ignored.
+/// ignored. A line labelled `Title:` (or a title label of another language,
+/// [`TITLE_LABELS`]) is the title, one labelled `Source:`, `Sender:` or
+/// `From:` (or [`SOURCE_LABELS`]) the sender, in any case. A label with
+/// nothing after it gives its value to the next line if that line has no
+/// label (`Title:` on a line of its own, the title below it); otherwise the
+/// value is absent. Without labels the first line is the title and the
+/// second the sender; when no label is known but every line (two or more)
+/// opens with one word and a colon, that word is taken for a label of
+/// another language and left out. Any other line is ignored.
 #[must_use]
 pub fn parse_lines(answer: &str) -> (String, Option<String>) {
-    let mut title = None;
-    let mut source = None;
+    let lines: Vec<&str> = answer
+        .lines()
+        .map(|line| {
+            line.trim()
+                .trim_start_matches(['-', '*', ' '])
+                .trim_end_matches(['*', ' '])
+        })
+        .filter(|line| !line.is_empty())
+        .collect();
+    let known = lines.iter().any(|line| labelled(line).is_some());
+    let unknown_labels =
+        !known && lines.len() >= 2 && lines.iter().all(|line| one_word_label(line).is_some());
+    let mut title: Option<&str> = None;
+    let mut source: Option<&str> = None;
     let mut plain = Vec::new();
-    for line in answer.lines() {
-        let line = line
-            .trim()
-            .trim_start_matches(['-', '*', ' '])
-            .trim_end_matches(['*', ' ']);
-        if line.is_empty() {
+    let mut waiting: Option<Label> = None;
+    for line in lines {
+        if let Some((label, rest)) = labelled(line) {
+            waiting = None;
+            if rest.is_empty() {
+                waiting = Some(label);
+            } else {
+                match label {
+                    Label::Title => title.get_or_insert(rest),
+                    Label::Source => source.get_or_insert(rest),
+                };
+            }
             continue;
         }
-        if let Some(rest) = labelled(line, &["title"]) {
-            title.get_or_insert(rest);
-        } else if let Some(rest) = labelled(line, &["source", "sender", "from"]) {
-            source.get_or_insert(rest);
+        let line = if unknown_labels {
+            one_word_label(line).unwrap_or(line)
         } else {
-            plain.push(line);
+            line
+        };
+        match waiting.take() {
+            Some(Label::Title) if title.is_none() => title = Some(line),
+            Some(Label::Source) if source.is_none() => source = Some(line),
+            _ => plain.push(line),
         }
     }
     let mut plain = plain.into_iter();
@@ -91,15 +118,61 @@ pub fn parse_lines(answer: &str) -> (String, Option<String>) {
     (title.to_owned(), source.map(str::to_owned))
 }
 
-/// What follows `label:` at the start of `line` (any case, `**` around the
-/// label allowed), trimmed.
-fn labelled<'a>(line: &'a str, labels: &[&str]) -> Option<&'a str> {
+/// Which answer a line's label names.
+#[derive(Clone, Copy)]
+enum Label {
+    Title,
+    Source,
+}
+
+/// The labels of the title line, in lower case: English and a few other
+/// languages the model answered in.
+pub const TITLE_LABELS: [&str; 8] = [
+    "title", "titre", "titel", "título", "titulo", "titolo", "tytuł", "titlu",
+];
+
+/// The labels of the source line, in lower case: English and a few other
+/// languages.
+pub const SOURCE_LABELS: [&str; 14] = [
+    "source",
+    "sender",
+    "from",
+    "quelle",
+    "absender",
+    "fuente",
+    "fonte",
+    "origine",
+    "origen",
+    "remitente",
+    "mittente",
+    "expéditeur",
+    "expediteur",
+    "afzender",
+];
+
+/// The label of `line` and what follows it, trimmed: `label:` at its start
+/// (any case, `**` around the label allowed) for a label of [`TITLE_LABELS`]
+/// or [`SOURCE_LABELS`].
+fn labelled(line: &str) -> Option<(Label, &str)> {
+    let (head, rest) = line.split_once(':')?;
+    let head = head.trim().trim_matches('*').trim().to_lowercase();
+    let rest = rest.trim().trim_start_matches('*').trim();
+    if TITLE_LABELS.contains(&head.as_str()) {
+        Some((Label::Title, rest))
+    } else if SOURCE_LABELS.contains(&head.as_str()) {
+        Some((Label::Source, rest))
+    } else {
+        None
+    }
+}
+
+/// What follows one word of letters and a colon at the start of `line`,
+/// trimmed, if anything does.
+fn one_word_label(line: &str) -> Option<&str> {
     let (head, rest) = line.split_once(':')?;
     let head = head.trim().trim_matches('*').trim();
-    labels
-        .iter()
-        .any(|label| head.eq_ignore_ascii_case(label))
-        .then(|| rest.trim().trim_start_matches('*').trim())
+    let rest = rest.trim().trim_start_matches('*').trim();
+    (!head.is_empty() && head.chars().all(char::is_alphabetic) && !rest.is_empty()).then_some(rest)
 }
 
 /// `raw`, a model's title, as the title part of a file name.
@@ -121,25 +194,31 @@ fn labelled<'a>(line: &'a str, labels: &[&str]) -> Option<&'a str> {
 /// that describes the scan rather than the document ([`LEAD_INS`]: `Scan
 /// of`, `Copy of`, `Scanned`, ...) is removed, letter case aside; a title
 /// that is nothing else ([`SCAN_WORDS`]: `Scan`, `Scanned document`, ...) is
-/// refused ([`Rule::ScanOnly`]). What is left must be non-empty, hold no `<`
-/// or `>` (a placeholder copied, or markup), and pass [`validate_name`], the
-/// validator of `--name`. Digits are allowed. A title over [`MAX_CHARS`]
-/// characters is cut ([`cut`]) rather than refused.
+/// refused ([`Rule::ScanOnly`]). These steps are repeated until they change
+/// nothing (`Acme.pdf.pdf` loses both extensions), so that a cleaned title
+/// cleans to itself and [`validate_name`] keeps it as it is: a name recorded
+/// in a job's manifest reads back unchanged. What is left must be non-empty,
+/// hold no `<` or `>` (a placeholder copied, or markup), and pass
+/// [`validate_name`], the validator of `--name`. Digits are allowed. A title
+/// over [`MAX_CHARS`] characters or [`MAX_NAME_BYTES`] bytes is cut ([`cut`],
+/// then [`fit_description`] to the bytes) rather than refused: length alone
+/// never refuses a title.
 ///
 /// # Errors
 /// [`Failure::EmptyTitle`] for nothing left, [`Failure::RejectedTitle`] with
 /// the [`Rule`] for the other refusals.
 pub fn clean(raw: &str) -> Result<String, Failure> {
-    clean_long(raw, None).map(|cleaned| cleaned.title)
+    clean_long(raw, None, MAX_CHARS).map(|cleaned| cleaned.title)
 }
 
 /// A title that [`clean_long`] accepted.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Cleaned {
-    /// The title within [`MAX_CHARS`]: as cleaned, or cut by [`cut`].
+    /// The title within the room in characters and within
+    /// [`MAX_NAME_BYTES`]: as cleaned, or cut.
     pub title: String,
-    /// The whole cleaned title, when it was over [`MAX_CHARS`] and [`cut`]
-    /// cut it to `title`.
+    /// The whole cleaned title, when it was over either limit and was cut
+    /// to `title`.
     pub long: Option<String>,
     /// An opening that describes the scan ([`LEAD_INS`]) was removed.
     pub lead_in: bool,
@@ -156,39 +235,52 @@ impl std::fmt::Debug for Cleaned {
     }
 }
 
-/// As [`clean`], and for a title over [`MAX_CHARS`] also the whole cleaned
-/// title, so that a model can be asked to shorten it. With `sender`, the
-/// sender the model named (cleaned), the title is left without it where the
-/// model repeated it at its end or start ([`without_sender`]). Every rule is
-/// applied as [`clean`] applies it: a title that [`clean`] refuses is refused
-/// here.
+/// As [`clean`] for a title of at most `room` characters (the description's
+/// room in the file name, [`MAX_CHARS`] or less with a suffix) and
+/// [`MAX_NAME_BYTES`] bytes, and for a title over either limit also the
+/// whole cleaned title, so that a model can be asked to shorten it. With
+/// `sender`, the sender the model named (cleaned), the title is left without
+/// it where the model repeated it at its end or start ([`without_sender`]).
+/// Every rule is applied as [`clean`] applies it: a title that [`clean`]
+/// refuses is refused here.
 ///
 /// # Errors
 /// As [`clean`].
-pub fn clean_long(raw: &str, sender: Option<&str>) -> Result<Cleaned, Failure> {
+pub fn clean_long(raw: &str, sender: Option<&str>, room: usize) -> Result<Cleaned, Failure> {
     let (whole, lead_in) = title_text(raw, sender)?;
-    // On the cut: a placeholder copied at the end of a long title is cut
-    // off, and the model may shorten the title without it.
-    let cut = cut(&whole, MAX_CHARS);
-    refuse_markup(&cut)?;
-    let title = check(&cut)?;
-    let long = (whole.chars().count() > MAX_CHARS).then_some(whole);
+    let over = !fits(&whole, room);
+    let title = if over {
+        // At a word boundary, in characters and then in bytes; cleaned again
+        // (which only shortens), so that the cut cleans to itself. On the
+        // cut: a placeholder copied at the end of a long title is cut off,
+        // and the model may shorten the title without it.
+        title_text(&fit_description(&cut(&whole, room), MAX_NAME_BYTES), None)?.0
+    } else {
+        whole.clone()
+    };
+    refuse_markup(&title)?;
+    let title = check(&title)?;
     Ok(Cleaned {
         title,
-        long,
+        long: over.then_some(whole),
         lead_in,
     })
 }
 
-/// As [`clean`], but a title over [`MAX_CHARS`] characters is refused
-/// ([`Rule::TooLong`]), not cut: for a model's own shortening of a title,
-/// which must fit as it is.
+/// Whether `title` is within `room` characters and [`MAX_NAME_BYTES`] bytes.
+fn fits(title: &str, room: usize) -> bool {
+    title.len() <= MAX_NAME_BYTES && title.chars().count() <= room
+}
+
+/// As [`clean`], but a title over `room` characters or [`MAX_NAME_BYTES`]
+/// bytes is refused ([`Rule::TooLong`]), not cut: for a model's own
+/// shortening of a title, which must fit as it is.
 ///
 /// # Errors
-/// As [`clean`], and [`Rule::TooLong`] for any title over [`MAX_CHARS`].
-pub fn clean_within(raw: &str) -> Result<String, Failure> {
+/// As [`clean`], and [`Rule::TooLong`] for any title over either limit.
+pub fn clean_within(raw: &str, room: usize) -> Result<String, Failure> {
     let (whole, _) = title_text(raw, None)?;
-    if whole.chars().count() > MAX_CHARS {
+    if !fits(&whole, room) {
         return Err(Failure::RejectedTitle(Rule::TooLong));
     }
     refuse_markup(&whole)?;
@@ -207,7 +299,8 @@ pub fn cleaned_chars(raw: &str) -> Option<usize> {
 /// `raw` cleaned as a title before any length rule ([`normalise`]), without
 /// an opening that describes the scan ([`after_lead_in`]) and without
 /// `sender` where the model repeated it ([`without_sender`]); and whether an
-/// opening was removed.
+/// opening was removed. Each removal is cleaned again, until nothing
+/// changes (every step only shortens the text).
 ///
 /// # Errors
 /// As [`normalise`], and [`Rule::ScanOnly`] for a title that only
@@ -215,14 +308,21 @@ pub fn cleaned_chars(raw: &str) -> Option<usize> {
 fn title_text(raw: &str, sender: Option<&str>) -> Result<(String, bool), Failure> {
     let mut text = normalise(raw)?;
     let mut lead_in = false;
-    while let Some(rest) = after_lead_in(&text) {
-        lead_in = true;
-        text = normalise(rest).map_err(|_| Failure::RejectedTitle(Rule::ScanOnly))?;
+    loop {
+        if let Some(rest) = after_lead_in(&text) {
+            lead_in = true;
+            text = normalise(rest).map_err(|_| Failure::RejectedTitle(Rule::ScanOnly))?;
+            continue;
+        }
+        if let Some(sender) = sender {
+            let without = without_sender(&text, sender);
+            if without != text {
+                text = normalise(&without)?;
+                continue;
+            }
+        }
+        return Ok((text, lead_in));
     }
-    if let Some(sender) = sender {
-        text = normalise(&without_sender(&text, sender))?;
-    }
-    Ok((text, lead_in))
 }
 
 /// Openings that describe the scan or the file rather than the document,
@@ -390,9 +490,27 @@ pub fn without_sender(title: &str, sender: &str) -> String {
     title.to_owned()
 }
 
-/// `raw` cleaned as [`clean`] describes, before any length rule; refused when
+/// `raw` cleaned as [`clean`] describes, before any length rule and the
+/// opening ([`title_text`]): [`normalise_once`] repeated until it changes
+/// nothing, so that what it returns it returns unchanged; refused when
 /// nothing is left.
 fn normalise(raw: &str) -> Result<String, Failure> {
+    let mut text = normalise_once(raw)?;
+    // After the first pass every change only shortens the text, so the
+    // passes end; the bound is a guard.
+    for _ in 0..=text.len() {
+        let again = normalise_once(&text)?;
+        if again == text {
+            return Ok(text);
+        }
+        text = again;
+    }
+    Err(Failure::RejectedTitle(Rule::Name))
+}
+
+/// One pass of the cleaning [`clean`] describes; refused when nothing is
+/// left.
+fn normalise_once(raw: &str) -> Result<String, Failure> {
     let raw = raw.replace("&amp;", "&").replace("&AMP;", "&");
     let mut text = String::with_capacity(raw.len());
     for c in raw.chars() {
@@ -403,7 +521,7 @@ fn normalise(raw: &str) -> Result<String, Failure> {
                     text.push(' ');
                 }
             }
-            c if is_invisible(c) => {}
+            c if is_invisible(c) || is_slash_overlay(c) => {}
             c => text.push(c),
         }
     }
@@ -449,13 +567,13 @@ fn check(title: &str) -> Result<String, Failure> {
 /// Which check refused a title. A category only: it never holds text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rule {
-    /// A model's shortening of a long title is over [`MAX_CHARS`]
-    /// characters ([`clean_within`]).
+    /// A model's shortening of a long title is over the room in characters
+    /// or over [`MAX_NAME_BYTES`] ([`clean_within`]).
     TooLong,
     /// `<` or `>`, or `&lt;` or `&gt;`: a placeholder copied, or markup.
     Markup,
-    /// [`validate_name`] refused it (over the name's byte limit, a leading
-    /// dot).
+    /// [`validate_name`] refused it (the cleaning leaves nothing it refuses
+    /// but for length, which a title is cut to; kept as a guard).
     Name,
     /// A model's shortening of a long title has a word the long title does
     /// not have ([`only_words_of`]).
@@ -616,22 +734,41 @@ fn without_extension(title: &str) -> &str {
         .map_or(title, |(stem, _)| stem)
 }
 
-/// Zero-width, soft-hyphen and text-direction characters: not shown, and
-/// able to make a name read as another. Every character with the Unicode
-/// `Bidi_Control` property is here (U+061C, U+200E, U+200F, U+202A to
-/// U+202E, U+2066 to U+2069).
+/// Characters that are not shown, or show as blank space without being
+/// white space, and can make a name read as another or look empty:
+/// zero-width characters, the soft hyphen, the combining grapheme joiner,
+/// variation selectors (U+FE00 to U+FE0F) and Mongolian free variation
+/// selectors (U+180B to U+180F), the Hangul fillers (U+115F, U+1160, U+3164,
+/// U+FFA0), the blank Braille pattern (U+2800), the tag characters (U+E0000
+/// to U+E007F), and every character with the Unicode `Bidi_Control`
+/// property (U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069).
 pub(super) fn is_invisible(c: char) -> bool {
     matches!(
         c,
         '\u{ad}'
+            | '\u{34f}'
             | '\u{61c}'
-            | '\u{180e}'
+            | '\u{115f}'
+            | '\u{1160}'
+            | '\u{180b}'..='\u{180f}'
             | '\u{200b}'..='\u{200f}'
             | '\u{202a}'..='\u{202e}'
             | '\u{2060}'..='\u{2064}'
             | '\u{2066}'..='\u{2069}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
             | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{e0000}'..='\u{e007f}'
     )
+}
+
+/// The combining overlays that draw a slash through the character before
+/// them (U+0337, U+0338, and the reverse solidus overlay U+20E5): removed,
+/// as a slash that looks like one would be.
+fn is_slash_overlay(c: char) -> bool {
+    matches!(c, '\u{337}' | '\u{338}' | '\u{20e5}')
 }
 
 /// `/`, `:` and the characters that look like them: a name that shows one

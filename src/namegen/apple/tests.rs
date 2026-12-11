@@ -121,6 +121,7 @@ fn the_request_type_does_not_print_the_page_text() {
         text: "SECRET page words",
         tail: "\n</page-text>\n",
         budget: 4096,
+        deadline: None,
     };
     let shown = format!("{request:?}");
     assert!(!shown.contains("SECRET"), "{shown}");
@@ -130,6 +131,7 @@ fn the_request_type_does_not_print_the_page_text() {
         context_tokens: 1,
         prompt_tokens: 1,
         cut: false,
+        kept: None,
     };
     assert!(!format!("{answer:?}").contains("SECRET"));
 }
@@ -588,10 +590,10 @@ fn every_fallback_reason_is_logged_as_a_category_with_counts_and_no_text() {
             ),
         ),
         (
-            Ok(crate::namegen::testkit::answer(&"\u{1f4c4}".repeat(60))),
+            Ok(crate::namegen::testkit::answer("Scanned document")),
             format!(
-                "rejected title: not a valid file name; sent page 1 of 1, {chars} characters, \
-                 600 tokens"
+                "rejected title: it only describes the scan; sent page 1 of 1, {chars} \
+                 characters, 600 tokens"
             ),
         ),
         (
@@ -788,7 +790,10 @@ fn a_long_title_is_sent_back_alone_to_be_shortened_and_the_answer_is_the_title()
     assert_eq!(seen.len(), 2);
     // The second request: its own instructions, the long title as the only
     // data, never the page.
-    assert_eq!(seen[1].instructions, request::shorten_task());
+    assert_eq!(
+        seen[1].instructions,
+        request::shorten_task(request::SHORTEN_TO)
+    );
     assert_eq!(seen[1].head, request::shorten_head(100));
     assert_eq!(seen[1].text, LONG_TITLE);
     assert_eq!(seen[1].tail, request::SHORTEN_TAIL);
@@ -797,7 +802,7 @@ fn a_long_title_is_sent_back_alone_to_be_shortened_and_the_answer_is_the_title()
     assert!(!seen[1].head.contains("SECRETWORD"));
     // The instructions ask for less than the limit (checked at compile time
     // below), say it is for a file name, and assume no part of the title.
-    let task = request::shorten_task();
+    let task = request::shorten_task(request::SHORTEN_TO);
     assert!(
         task.contains(&format!("at most {} characters", request::SHORTEN_TO)),
         "{task}"
@@ -929,11 +934,6 @@ fn a_long_title_that_a_rule_refuses_makes_no_shortening_request() {
             format!("Notice from &lt;bank&gt; {LONG_TITLE}"),
             Rule::Markup,
         ),
-        // Over the name's byte limit within what the cut keeps.
-        (
-            format!("{} {LONG_TITLE}", "\u{1f4c4}".repeat(55)),
-            Rule::Name,
-        ),
     ] {
         let bridge = twice(ok(&first), ok("Notice from Harbor Lantern"));
         let namer = bridge.namer();
@@ -976,6 +976,208 @@ fn a_long_title_of_the_second_attempt_is_shortened_too() {
         ),
         "{said}"
     );
+}
+
+#[test]
+fn the_sender_is_checked_against_what_the_helper_kept_of_the_page() {
+    // The helper cut the page after its first line: a sender named only
+    // below the cut was not seen by the model.
+    let page = "Harbor Lantern Savings Bank notice of new terms\nSECRETWORD Northwind \
+                Instruments Corporation sends its regards";
+    let kept = "Harbor Lantern Savings Bank notice of new terms".len();
+    let answer = |source: &str| {
+        Ok(Answer {
+            cut: true,
+            kept: Some(kept),
+            ..crate::namegen::testkit::answer(&format!("Title: Notice\nSource: {source}"))
+        })
+    };
+    let bridge = twice(answer("Northwind Instruments Corporation"), ok("Never"));
+    let namer = bridge.namer();
+    let got = namer.suggest(page).unwrap();
+    assert_eq!(got.sender, None);
+    assert_eq!(namer.sent().unwrap().sender, Some(SenderAnswer::NotOnPage));
+    let bridge = twice(answer("Harbor Lantern Savings Bank"), ok("Never"));
+    let got = bridge.namer().suggest(page).unwrap();
+    assert_eq!(got.sender.as_deref(), Some("Harbor Lantern Savings Bank"));
+    // What the helper says is used only when it is a prefix of the text.
+    let reply = crate::namegen::testkit::answer("x");
+    for (said, seen) in [
+        (None, page),
+        (Some(kept), &page[..kept]),
+        (Some(page.len()), page),
+        (Some(page.len() + 1), page),
+    ] {
+        let reply = Answer {
+            kept: said,
+            ..reply.clone()
+        };
+        assert_eq!(reply.seen(page), seen, "{said:?}");
+    }
+    // Inside a character: not a prefix.
+    let accented = "Caf\u{e9} Roma";
+    let reply = Answer {
+        kept: Some(4),
+        ..reply.clone()
+    };
+    assert_eq!(reply.seen(accented), accented);
+}
+
+#[test]
+fn naming_as_a_whole_keeps_to_one_deadline() {
+    // A 1 s deadline, and a later request needs 500 ms of it. The first
+    // attempt takes 100 ms and gives an unusable title; the second is made
+    // and given what is left, and takes 600 ms; then too little is left for
+    // the shortening request.
+    let bridge = FakeBridge::new(
+        Availability::Available {
+            context_tokens: 8192,
+        },
+        vec![ok("Notice from <bank>"), ok(LONG_TITLE), ok("Never")],
+    );
+    bridge.taking_each(vec![Duration::from_millis(100), Duration::from_millis(600)]);
+    let namer = bridge
+        .namer()
+        .within(Duration::from_secs(1))
+        .with_min_call(Duration::from_millis(500));
+    let start = Instant::now();
+    let got = namer
+        .suggest_until(&pages(&[PAGE_ONE, PAGE_TWO]), None)
+        .unwrap();
+    let took = start.elapsed();
+    // The shortening request was not made: the mechanical cut is the title.
+    assert_eq!(got.title, LONG_CUT);
+    assert_eq!(bridge.calls(), 2);
+    let seen = bridge.seen();
+    assert!(seen.iter().all(|s| s.deadline == seen[0].deadline));
+    assert!(seen[0].deadline.is_some());
+    // Both requests' deadline is the start of naming and the budget.
+    let deadline = seen[0].deadline.unwrap();
+    assert!(deadline <= start + Duration::from_secs(1) + Duration::from_millis(50));
+    assert!(took >= Duration::from_millis(700), "{took:?}");
+    let said = outcome(&namer, &got);
+    assert!(
+        said.ends_with(&format!(
+            "title: 100 to {} characters, shortening call: not made, the naming deadline was \
+             near, cut mechanically",
+            LONG_CUT.chars().count()
+        )),
+        "{said}"
+    );
+    // A request that hangs holds naming up for the deadline, once, not once
+    // a request: the second attempt is not made.
+    let bridge = FakeBridge::new(
+        Availability::Available {
+            context_tokens: 8192,
+        },
+        vec![ok("Never"), ok("Never")],
+    );
+    bridge.taking(Duration::from_secs(60));
+    let namer = bridge
+        .namer()
+        .within(Duration::from_millis(200))
+        .with_min_call(Duration::from_millis(100));
+    let start = Instant::now();
+    assert_eq!(
+        namer.suggest_until(&pages(&[PAGE_ONE, PAGE_TWO]), None),
+        Err(Failure::Timeout)
+    );
+    let took = start.elapsed();
+    // 200 ms, not the request's 60 s (with room for a loaded machine).
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert_eq!(bridge.calls(), 1);
+}
+
+#[test]
+fn a_later_request_cut_short_by_the_deadline_is_no_outage() {
+    // The first attempt gives an unusable title after 1.3 s of a 2 s
+    // deadline; the second, given what is left, less than half, runs into
+    // it. The model is not put to rest for that.
+    let bridge = FakeBridge::new(
+        Availability::Available {
+            context_tokens: 8192,
+        },
+        vec![
+            ok("Notice from <bank>"),
+            ok("Never"),
+            ok("Notice of New Terms"),
+        ],
+    );
+    bridge.taking_each(vec![Duration::from_millis(1300), Duration::from_secs(60)]);
+    let namer = bridge
+        .namer()
+        .within(Duration::from_secs(2))
+        .with_min_call(Duration::from_millis(100));
+    let first = namer.suggest_until(&pages(&[PAGE_ONE, PAGE_TWO]), None);
+    assert_eq!(first, Err(Failure::Timeout));
+    assert_eq!(bridge.calls(), 2);
+    // The next document asks the model at once.
+    let got = namer.suggest(PAGE_ONE).unwrap();
+    assert_eq!(got.title, "Notice of New Terms");
+}
+
+#[test]
+fn an_incomplete_documents_smaller_room_is_the_titles_limit() {
+    // 71 characters fit a complete document's 80 and not an incomplete
+    // one's 67: the model is asked to shorten it, and there is no sender.
+    let title = "Notice of Changes to Your Savings Account Terms and the Fees That Apply";
+    assert_eq!(title.chars().count(), 71);
+    let room = crate::scan::name::description_room(true);
+    assert_eq!(room, 67);
+    let bridge = twice(
+        ok(&format!(
+            "Title: {title}\nSource: Harbor Lantern Savings Bank"
+        )),
+        ok("Notice of Changes to Your Savings Account Terms"),
+    );
+    let namer = bridge.namer();
+    let got = namer
+        .suggest_within(&pages(&[LONG_PAGE]), None, room)
+        .unwrap();
+    assert_eq!(got.title, "Notice of Changes to Your Savings Account Terms");
+    assert_eq!(got.sender, None);
+    assert_eq!(bridge.calls(), 2);
+    assert_eq!(
+        bridge.seen()[1].instructions,
+        request::shorten_task(room - 10)
+    );
+    let said = outcome(&namer, &got);
+    assert!(
+        said.starts_with("sender: dropped, 27 characters (the title alone is over 67 characters)"),
+        "{said}"
+    );
+    // The same title in a complete document keeps its sender.
+    let bridge = twice(
+        ok(&format!(
+            "Title: {title}\nSource: Harbor Lantern Savings Bank"
+        )),
+        ok("Never"),
+    );
+    let got = bridge.namer().suggest(LONG_PAGE).unwrap();
+    assert_eq!(got.title, title);
+    assert_eq!(bridge.calls(), 1);
+}
+
+#[test]
+fn a_title_of_multi_byte_characters_is_shortened_to_fit_the_bytes() {
+    // 70 three-byte characters: within 80 characters, over 200 bytes.
+    let word = "\u{6771}\u{4eac}\u{96fb}\u{529b}\u{682a}\u{5f0f}\u{4f1a}";
+    let long = [word; 10].join(" ");
+    assert!(long.chars().count() <= 80 && long.len() > crate::scan::name::MAX_NAME_BYTES);
+    let page = format!("{long} statement of the account for this month");
+    let bridge = twice(ok(&long), ok(&[word; 3].join(" ")));
+    let namer = bridge.namer();
+    let got = namer.suggest(&page).unwrap();
+    assert_eq!(got.title, [word; 3].join(" "));
+    // Asked for few enough characters for the bytes.
+    let asked = request::shorten_to(80, &long);
+    assert!(asked * 3 <= crate::scan::name::MAX_NAME_BYTES, "{asked}");
+    assert_eq!(bridge.seen()[1].instructions, request::shorten_task(asked));
+    // A failed shortening leaves the cut to the bytes, at a word boundary.
+    let bridge = twice(ok(&long), Err(BridgeError::Failed));
+    let got = bridge.namer().suggest(&page).unwrap();
+    assert!(got.title.len() <= crate::scan::name::MAX_NAME_BYTES);
+    assert!(long.starts_with(&got.title) && !got.title.ends_with(' '));
 }
 
 #[test]
@@ -1155,7 +1357,8 @@ fn the_name_answer_is_read() {
             title: "Acme".to_owned(),
             context_tokens: 8192,
             prompt_tokens: 700,
-            cut: true
+            cut: true,
+            kept: None,
         })
     );
     for (kind, expected) in [
@@ -1229,6 +1432,7 @@ const REQUEST: Request<'static> = Request {
     text: "Acme Bank monthly statement of your savings account",
     tail: "\n</page-text>\n",
     budget: 4096,
+    deadline: None,
 };
 
 #[test]

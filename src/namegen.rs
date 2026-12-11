@@ -42,10 +42,15 @@
 //!
 //! # The request and the answer
 //!
-//! One attempt for a reader, at most two for Apple's model (see above) and
-//! one shortening request (below), each with one deadline (`--name-timeout`;
-//! by default [`APPLE_TIMEOUT`] for `apple`, [`DEFAULT_TIMEOUT`] for a
-//! reader). The fixed instructions are the system part ([`request::SYSTEM`],
+//! One attempt for a reader, with the deadline `--name-timeout`. For Apple's
+//! model at most two attempts (see above) and one shortening request
+//! (below), which share one deadline, `--name-timeout` from the start of
+//! naming: each request gets what is left of it, and a later request is not
+//! made with less than [`MIN_CALL`] (1 s) left, the best name so far being
+//! used instead (the mechanical cut of a long title, or the default name).
+//! So a hung model holds a scan up for at most `--name-timeout` (by default
+//! [`APPLE_TIMEOUT`] for `apple`, [`DEFAULT_TIMEOUT`] for a reader), plus
+//! the moments it takes to end the helper. The fixed instructions are the system part ([`request::SYSTEM`],
 //! [`request::SYSTEM_TASK`]); the page text is the user part, inside
 //! `<page-text>` tags, as data. The model is asked for two answers: the
 //! title, what the document is, which must stand on its own, and the source,
@@ -66,34 +71,43 @@
 //! one pair of angle brackets around a capitalised name, and an opening that
 //! describes the scan rather than the document (`Scan of`, `Copy of`,
 //! `Scanned`: [`title::LEAD_INS`]); a title that only describes the scan
-//! (`Scan`, `Scanned document`) is refused ([`Rule::ScanOnly`]); it cuts a title
-//! over [`title::MAX_CHARS`] (80) characters at a word boundary
-//! ([`title::cut`]); and it rejects an empty title, one with `<` or `>` (or
-//! `&lt;` or `&gt;`), and one that
+//! (`Scan`, `Scanned document`) is refused ([`Rule::ScanOnly`]). These steps
+//! are repeated until nothing changes, so a cleaned title or sender cleans
+//! to itself and reads back from a job's manifest unchanged. It cuts a title
+//! over its room (80 characters, 67 for an incomplete document:
+//! [`crate::scan::name::description_room`]) or over
+//! [`MAX_NAME_BYTES`](crate::scan::name::MAX_NAME_BYTES) (200) bytes at a
+//! word boundary ([`title::cut`]); and it rejects an empty title, one with
+//! `<` or `>` (or `&lt;` or `&gt;`), and one that
 //! [`validate_name`](crate::scan::name::validate_name) refuses, each by its
 //! [`Rule`]. Digits are allowed. The sender is cleaned the same way
 //! ([`title::clean_sender`]) and is never a reason to refuse the name: an
 //! empty answer, a placeholder or a role ([`sender::is_placeholder`]), an
-//! invalid name, or a name with a word the text sent does not have
-//! ([`sender::on_page`]: made up) counts as no sender, and the title is
-//! kept. A sender the model repeated at the end or start of the title is
-//! left off the title ([`title::without_sender`]). No Unicode normalisation
-//! is done: the crate has no such facility and takes no new dependency.
+//! invalid name, or a name with a word the text the model was given does
+//! not have ([`sender::on_page`]: made up; compared after Unicode
+//! compatibility decomposition, without accents and letter case, with
+//! line-end hyphenation joined) counts as no sender, and the title is kept.
+//! The text the model was given is what Apple's helper kept of the page
+//! when it cut it to fit ([`apple::Answer::seen`]). A sender the model
+//! repeated at the end or start of the title is left off the title
+//! ([`title::without_sender`]).
 //!
-//! The title matters more than the sender. A title over 80 characters
-//! leaves no room for a sender: the name has none, and Apple's model is
-//! asked once more, when the title passes every other rule (applied to the
-//! mechanical cut): the shortening request ([`request::shorten_task`]) sends
-//! that cleaned title alone, no page text, and asks for at most
-//! [`request::SHORTEN_TO`] characters. Its answer is the title if it is
-//! within 80 characters as it is ([`title::clean_within`]), passes the same
-//! rules and has no word the long title lacks ([`title::only_words_of`]);
-//! otherwise, and when the request fails, the title is the mechanical cut of
-//! the long title, so length alone never gives the default name. A reader's
-//! long title is cut without a second request. A stop ends naming as during
-//! any request. Within 80 characters, the sender gives way to the title when
-//! the whole name is too long ([`crate::scan::name::fit`]). The log line says
-//! what became of both and how a shortening ended ([`Sent::outcome`]).
+//! The title matters more than the sender. A title over its room in
+//! characters or bytes leaves no room for a sender: the name has none, and
+//! Apple's model is asked once more, when the title passes every other rule
+//! (applied to the mechanical cut) and time is left: the shortening request
+//! ([`request::shorten_task`]) sends that cleaned title alone, no page text,
+//! and asks for at most [`request::shorten_to`] characters (10 under the
+//! room, fewer for multi-byte characters). Its answer is the title if it is
+//! within the room and the bytes as it is ([`title::clean_within`]), passes
+//! the same rules and has no word the long title lacks
+//! ([`title::only_words_of`]); otherwise, and when the request fails or is
+//! not made, the title is the mechanical cut of the long title, so length
+//! alone never gives the default name. A reader's long title is cut without
+//! a second request. A stop ends naming as during any request. Within its
+//! room, the sender gives way to the title when the whole name is too long
+//! ([`crate::scan::name::fit`]). The log line says what became of both and
+//! how a shortening ended ([`Sent::outcome`]).
 //!
 //! # Failure and privacy
 //!
@@ -144,12 +158,18 @@ pub const MAX_TIMEOUT_SECS: u64 = 300;
 /// The default deadline of the one request to a reader model.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The default deadline of the one request to Apple's model (the default
-/// model): a healthy request took 0.7 to 2.4 s on 45 made-up first pages, so
-/// this is six times the slowest, and half the reader deadline; a hung model
-/// service holds a job up for at most this long, and then not again for
-/// [`COOL_OFF`].
+/// The default deadline of naming a document with Apple's model (the default
+/// model), all its requests together: a healthy request took 0.7 to 2.4 s on
+/// 45 made-up first pages, so this is six times the slowest, and half the
+/// reader deadline; a hung model service holds a job up for at most this
+/// long, and then not again for [`COOL_OFF`].
 pub const APPLE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// A later request to Apple's model (the second attempt, the shortening
+/// request) is not made when less than this is left of the naming deadline:
+/// a healthy request takes 0.7 s at the least. The best name so far is used
+/// instead (the mechanical cut of a long title, or the default name).
+pub const MIN_CALL: Duration = Duration::from_secs(1);
 
 /// After the Apple model failed as a service (unavailable, timed out, rate
 /// limited, its helper broken or missing), it is not asked again for this
@@ -351,6 +371,12 @@ pub struct Sent {
     /// The title opened with words that describe the scan (`Scan of`,
     /// [`title::LEAD_INS`]), which were removed.
     pub lead_in: bool,
+    /// The title's room in characters ([`crate::scan::name::description_room`]).
+    pub room: usize,
+    /// The cleaned title was over its room or
+    /// [`MAX_NAME_BYTES`](crate::scan::name::MAX_NAME_BYTES), so the name has
+    /// no sender.
+    pub long: bool,
 }
 
 /// A model's name for a document: what the document is, and who it is from
@@ -396,6 +422,9 @@ pub enum Shortened {
     /// the model now rests, [`COOL_OFF`]); the long title was cut
     /// mechanically.
     Failed(Failure, Option<u64>),
+    /// Less than [`MIN_CALL`] was left of the naming deadline: no request
+    /// was made, and the long title was cut mechanically.
+    Skipped,
 }
 
 /// A shortening request: how it ended, and the title's length in characters
@@ -431,6 +460,9 @@ impl fmt::Display for Shortening {
                     write!(f, " (the model is not asked again for {minutes} minutes)")?;
                 }
                 f.write_str(", cut mechanically")
+            }
+            Shortened::Skipped => {
+                f.write_str("not made, the naming deadline was near, cut mechanically")
             }
         }
     }
@@ -478,14 +510,20 @@ impl Sent {
             None | Some(SenderAnswer::None) => "sender: none".to_owned(),
             Some(SenderAnswer::Unusable) => "sender: unusable, left out".to_owned(),
             Some(SenderAnswer::NotOnPage) => "sender: not on the page, left out".to_owned(),
-            Some(SenderAnswer::Found(chars))
-                if self.title_chars.is_some_and(|t| t > title::MAX_CHARS) =>
-            {
-                format!(
-                    "sender: dropped, {chars} characters (the title alone is over {} \
-                     characters)",
-                    title::MAX_CHARS
-                )
+            Some(SenderAnswer::Found(chars)) if self.long => {
+                if self.title_chars.is_some_and(|t| t > self.room) {
+                    format!(
+                        "sender: dropped, {chars} characters (the title alone is over {} \
+                         characters)",
+                        self.room
+                    )
+                } else {
+                    format!(
+                        "sender: dropped, {chars} characters (the title alone is over {} \
+                         bytes)",
+                        crate::scan::name::MAX_NAME_BYTES
+                    )
+                }
             }
             Some(SenderAnswer::Found(_)) => match fitted.sender {
                 SenderFit::None => "sender: none".to_owned(),
@@ -577,6 +615,12 @@ pub struct NameModel {
     resting_until: Mutex<Option<Instant>>,
     /// The rest after a service failure: [`COOL_OFF`], shorter in tests.
     cool_off: Duration,
+    /// The deadline of naming a document with Apple's model, all its
+    /// requests together (`--name-timeout`).
+    budget: Duration,
+    /// The least time left for a later request: [`MIN_CALL`], shorter in
+    /// tests.
+    min_call: Duration,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -600,8 +644,10 @@ impl NameModel {
         Self::with(Backend::Reader(reader))
     }
 
-    /// A namer that asks Apple's on-device model through `bridge`. The
-    /// bridge's own deadline is the request's.
+    /// A namer that asks Apple's on-device model through `bridge`. Naming a
+    /// document has one deadline, [`APPLE_TIMEOUT`] unless
+    /// [`within`](Self::within) says otherwise; each request ends by it, or
+    /// by the bridge's own deadline if that comes first.
     #[must_use]
     pub fn apple(bridge: Box<dyn Bridge>) -> Self {
         Self::with(Backend::Apple(bridge))
@@ -616,7 +662,18 @@ impl NameModel {
             sent: Mutex::new(None),
             resting_until: Mutex::new(None),
             cool_off: COOL_OFF,
+            budget: APPLE_TIMEOUT,
+            min_call: MIN_CALL,
         }
+    }
+
+    /// The same namer with `budget` as the deadline of naming a document,
+    /// all its requests together (`--name-timeout`; Apple's model: a reader
+    /// is asked once, with its own deadline).
+    #[must_use]
+    pub fn within(mut self, budget: Duration) -> Self {
+        self.budget = budget;
+        self
     }
 
     /// The same namer with a rest of `cool_off` after a service failure.
@@ -624,6 +681,15 @@ impl NameModel {
     #[must_use]
     pub(crate) fn with_cool_off(mut self, cool_off: Duration) -> Self {
         self.cool_off = cool_off;
+        self
+    }
+
+    /// The same namer that makes a later request with as little as
+    /// `min_call` left of its deadline.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_min_call(mut self, min_call: Duration) -> Self {
+        self.min_call = min_call;
         self
     }
 
@@ -689,9 +755,10 @@ impl NameModel {
     ///
     /// The title stands on its own; the sender is never a reason to refuse
     /// the name ([`title::clean_sender`]). A title over [`title::MAX_CHARS`]
-    /// characters leaves no room for a sender: the name has none, and the
-    /// title is shortened (Apple's model is asked to, [`request::shorten_task`];
-    /// a reader's title is cut, [`title::cut`]).
+    /// characters or [`MAX_NAME_BYTES`](crate::scan::name::MAX_NAME_BYTES)
+    /// bytes leaves no room for a sender: the name has none, and the title
+    /// is shortened (Apple's model is asked to, [`request::shorten_task`]; a
+    /// reader's title is cut, [`title::cut`]).
     ///
     /// # Errors
     /// The [`Failure`] category; the caller names the document without a
@@ -701,9 +768,32 @@ impl NameModel {
         pages: &[String],
         stop: Option<&AtomicBool>,
     ) -> Result<Named, Failure> {
+        self.suggest_within(pages, stop, title::MAX_CHARS)
+    }
+
+    /// As [`suggest_until`](Self::suggest_until), for a title of at most
+    /// `room` characters: the description's room in the file name
+    /// ([`crate::scan::name::description_room`], smaller for an incomplete
+    /// document).
+    ///
+    /// Naming with Apple's model has one deadline, the namer's
+    /// (`--name-timeout`, [`within`](Self::within)), from the start of
+    /// naming: each request gets what is left of it, and a later request
+    /// (the second attempt, the shortening request) is not made with less
+    /// than [`MIN_CALL`] left; the best name so far is used instead (for a
+    /// long title its mechanical cut, else the default name).
+    ///
+    /// # Errors
+    /// As [`suggest_until`](Self::suggest_until).
+    pub fn suggest_within(
+        &self,
+        pages: &[String],
+        stop: Option<&AtomicBool>,
+        room: usize,
+    ) -> Result<Named, Failure> {
         *locked(&self.said) = None;
         *locked(&self.sent) = None;
-        let outcome = self.ask(pages, stop);
+        let outcome = self.ask(pages, stop, room);
         match outcome {
             Ok(_) => self.named.fetch_add(1, Ordering::Relaxed),
             Err(failure) => self.failed[failure.slot()].fetch_add(1, Ordering::Relaxed),
@@ -711,7 +801,12 @@ impl NameModel {
         outcome
     }
 
-    fn ask(&self, pages: &[String], stop: Option<&AtomicBool>) -> Result<Named, Failure> {
+    fn ask(
+        &self,
+        pages: &[String],
+        stop: Option<&AtomicBool>,
+        room: usize,
+    ) -> Result<Named, Failure> {
         match &self.backend {
             Backend::Reader(reader) => {
                 let first = pages.first().map_or("", String::as_str);
@@ -719,6 +814,7 @@ impl NameModel {
                 *locked(&self.sent) = Some(Sent {
                     of: pages.len(),
                     chars: text.chars().count(),
+                    room,
                     ..Sent::default()
                 });
                 let user = request::user_message(&text);
@@ -731,7 +827,7 @@ impl NameModel {
                     .map_err(|e| Failure::from(&e))?;
                 let (raw_title, raw_sender) = title::parse(&reply)?;
                 let (sender, cleaned) =
-                    self.clean_answer(&raw_title, raw_sender.as_deref(), &text)?;
+                    self.clean_answer(&raw_title, raw_sender.as_deref(), &text, room)?;
                 // A reader's long title is cut: no second request.
                 Ok(match cleaned.long {
                     None => Named {
@@ -749,14 +845,24 @@ impl NameModel {
                 if self.resting() {
                     return Err(Failure::Resting);
                 }
-                let bridge = bridge.as_ref();
+                let call = Call {
+                    bridge: bridge.as_ref(),
+                    deadline: Instant::now() + self.budget,
+                    stop,
+                    room,
+                };
                 let has_next = document.next.is_some();
                 if document.sparse() && has_next {
-                    return self.ask_apple(bridge, &document, true, None, stop);
+                    return self.ask_apple(&call, &document, true, None);
                 }
-                match self.ask_apple(bridge, &document, false, None, stop) {
-                    Err(failure) if has_next && retries(failure) && !self.resting() => {
-                        self.ask_apple(bridge, &document, true, Some(failure), stop)
+                match self.ask_apple(&call, &document, false, None) {
+                    Err(failure)
+                        if has_next
+                            && retries(failure)
+                            && !self.resting()
+                            && call.left() >= self.min_call =>
+                    {
+                        self.ask_apple(&call, &document, true, Some(failure))
                     }
                     first => first,
                 }
@@ -772,15 +878,15 @@ impl NameModel {
     /// One request to Apple's model: the first page of `document`, alone or,
     /// with `with_next`, followed by its next page (`after`: the first
     /// attempt's failure, for a second attempt). What was sent is recorded
-    /// for the log line, the title is cleaned against the first page, and an
-    /// outage makes the model rest.
+    /// for the log line, the sender is checked against the text the model
+    /// was given (what the helper kept of it, [`apple::Answer::seen`]), and
+    /// an outage makes the model rest.
     fn ask_apple(
         &self,
-        bridge: &dyn Bridge,
+        call: &Call<'_>,
         document: &request::Document,
         with_next: bool,
         after: Option<Failure>,
-        stop: Option<&AtomicBool>,
     ) -> Result<Named, Failure> {
         let both = document.with_next().filter(|_| with_next);
         let next = document
@@ -793,15 +899,13 @@ impl NameModel {
             next,
             of: document.of,
             chars: text.chars().count(),
-            tokens: None,
-            cut: false,
             after,
-            sender: None,
-            title_chars: None,
-            shortening: None,
-            lead_in: false,
+            room: call.room,
+            ..Sent::default()
         });
-        let answer = bridge
+        let given = call.left();
+        let answer = call
+            .bridge
             .name(
                 &apple::Request {
                     instructions: request::SYSTEM_TASK,
@@ -813,11 +917,12 @@ impl NameModel {
                     text,
                     tail: request::USER_TAIL,
                     budget: request::TOKEN_BUDGET,
+                    deadline: Some(call.deadline),
                 },
-                stop,
+                call.stop,
             )
             .map_err(|e| {
-                self.rest_after(&e);
+                self.rest_after(&e, given);
                 Failure::from(&e)
             })?;
         if let Some(sent) = locked(&self.sent).as_mut() {
@@ -825,7 +930,12 @@ impl NameModel {
             sent.cut = answer.cut;
         }
         let (raw_title, raw_sender) = title::parse_lines(&answer.title);
-        let (sender, cleaned) = self.clean_answer(&raw_title, raw_sender.as_deref(), text)?;
+        let (sender, cleaned) = self.clean_answer(
+            &raw_title,
+            raw_sender.as_deref(),
+            answer.seen(text),
+            call.room,
+        )?;
         match cleaned.long {
             None => Ok(Named {
                 title: cleaned.title,
@@ -833,15 +943,16 @@ impl NameModel {
             }),
             // The title alone is over the limit: no room for a sender.
             Some(long) => Ok(Named {
-                title: self.shorten_apple(bridge, &long, cleaned.title, stop)?,
+                title: self.shorten_apple(call, &long, cleaned.title)?,
                 sender: None,
             }),
         }
     }
 
     /// A model's raw title and sender for a request that sent `page`,
-    /// cleaned ([`title::clean_sender`], [`title::clean_long`]), with the
-    /// sender left off the end of the title if the model repeated it there
+    /// cleaned for a title of at most `room` characters
+    /// ([`title::clean_sender`], [`title::clean_long`]), with the sender left
+    /// off the end of the title if the model repeated it there
     /// ([`title::without_sender`]). What the sender came to and the title's
     /// length are recorded for the log line.
     fn clean_answer(
@@ -849,14 +960,16 @@ impl NameModel {
         raw_title: &str,
         raw_sender: Option<&str>,
         page: &str,
+        room: usize,
     ) -> Result<(Option<String>, title::Cleaned), Failure> {
         let (sender, answer) = title::clean_sender(raw_sender, page);
         if let Some(sent) = locked(&self.sent).as_mut() {
             sent.sender = Some(answer);
         }
-        let cleaned = title::clean_long(raw_title, sender.as_deref())?;
+        let cleaned = title::clean_long(raw_title, sender.as_deref(), room)?;
         if let Some(sent) = locked(&self.sent).as_mut() {
             sent.lead_in = cleaned.lead_in;
+            sent.long = cleaned.long.is_some();
             sent.title_chars = Some(
                 cleaned
                     .long
@@ -869,11 +982,15 @@ impl NameModel {
         Ok((sender, cleaned))
     }
 
-    /// After `error`, if it is an outage: the Apple model rests for
-    /// [`COOL_OFF`], and the log line will say why. Returns the minutes of
-    /// the rest, if it began.
-    fn rest_after(&self, error: &BridgeError) -> Option<u64> {
-        if !error.is_outage() {
+    /// After `error` of a request that was given `given` of the naming
+    /// deadline, if it is an outage: the Apple model rests for [`COOL_OFF`],
+    /// and the log line will say why. A timeout counts only for a request
+    /// that was given at least half the deadline: one that the earlier
+    /// requests left less is no sign that the model hangs. Returns the
+    /// minutes of the rest, if it began.
+    fn rest_after(&self, error: &BridgeError, given: Duration) -> Option<u64> {
+        let cut_short = given < self.budget / 2;
+        if !error.is_outage() || (matches!(error, BridgeError::Timeout(_)) && cut_short) {
             return None;
         }
         let minutes = self.cool_off.as_secs().div_ceil(60);
@@ -884,57 +1001,32 @@ impl NameModel {
         Some(minutes)
     }
 
-    /// The title for a model title `long` (cleaned, over
-    /// [`title::MAX_CHARS`]) that passed every other rule: Apple's model is
-    /// asked once to shorten it ([`request::shorten_task`]), with `long`
-    /// alone and no page text. Its answer is the title if it passes
-    /// [`title::clean_within`] and [`title::only_words_of`] against `long`;
-    /// otherwise, and when the request fails, `cut`, the mechanical cut of
-    /// `long` ([`title::cut`]). The request has the bridge's own deadline; an
-    /// outage makes the model rest as after any request. How it ended is
-    /// recorded for the log line ([`Sent::shortening`]).
+    /// The title for a model title `long` (cleaned, over the call's room or
+    /// [`MAX_NAME_BYTES`](crate::scan::name::MAX_NAME_BYTES)) that passed
+    /// every other rule: Apple's model is asked once to shorten it
+    /// ([`request::shorten_task`], to [`request::shorten_to`] characters),
+    /// with `long` alone and no page text. Its answer is the title if it
+    /// passes [`title::clean_within`] and [`title::only_words_of`] against
+    /// `long`; otherwise, when the request fails, and when less than
+    /// [`MIN_CALL`] is left of the naming deadline (no request is made),
+    /// `cut`, the mechanical cut of `long` ([`title::cut`]). The request has
+    /// what is left of the naming deadline; an outage makes the model rest
+    /// as after any request ([`rest_after`](Self::rest_after)). How it ended is recorded
+    /// for the log line ([`Sent::shortening`]).
     ///
     /// # Errors
     /// [`Failure::Stopped`] when the stop flag ended the request; no other.
-    fn shorten_apple(
-        &self,
-        bridge: &dyn Bridge,
-        long: &str,
-        cut: String,
-        stop: Option<&AtomicBool>,
-    ) -> Result<String, Failure> {
+    fn shorten_apple(&self, call: &Call<'_>, long: &str, cut: String) -> Result<String, Failure> {
         let text = request::prepare_title(long);
         let before = long.chars().count();
-        let outcome = match bridge.name(
-            &apple::Request {
-                instructions: &request::shorten_task(),
-                head: &request::shorten_head(before),
-                text: &text,
-                tail: request::SHORTEN_TAIL,
-                budget: request::TOKEN_BUDGET,
-            },
-            stop,
-        ) {
-            Err(BridgeError::Stopped) => return Err(Failure::Stopped),
-            Err(e) => Err(Shortened::Failed(Failure::from(&e), self.rest_after(&e))),
-            Ok(answer) => {
-                // The title only is asked for; should the model label it or
-                // add a line, the first line or the labelled title is it.
-                let (raw, _) = title::parse_lines(&answer.title);
-                match title::clean_within(&raw) {
-                    Ok(short) if !title::only_words_of(&short, long) => {
-                        Err(Shortened::Rejected(Failure::RejectedTitle(Rule::Added)))
-                    }
-                    Ok(short) => Ok(short),
-                    Err(Failure::RejectedTitle(Rule::TooLong)) => Err(Shortened::StillTooLong(
-                        title::cleaned_chars(&raw).unwrap_or_default(),
-                    )),
-                    Err(refused) => Err(Shortened::Rejected(refused)),
-                }
-            }
+        let outcome = if call.left() < self.min_call {
+            Err(Shortened::Skipped)
+        } else {
+            self.ask_shorter(call, long, &text, before)
         };
         let (title, outcome) = match outcome {
             Ok(short) => (short, Shortened::Accepted),
+            Err(Shortened::Failed(Failure::Stopped, _)) => return Err(Failure::Stopped),
             Err(how) => (cut, how),
         };
         if let Some(sent) = locked(&self.sent).as_mut() {
@@ -947,6 +1039,51 @@ impl NameModel {
         Ok(title)
     }
 
+    /// The shortening request of [`shorten_apple`](Self::shorten_apple) for
+    /// `long`, sent as `text`, of `before` characters: the shorter title, or
+    /// how the request ended without one.
+    fn ask_shorter(
+        &self,
+        call: &Call<'_>,
+        long: &str,
+        text: &str,
+        before: usize,
+    ) -> Result<String, Shortened> {
+        let given = call.left();
+        match call.bridge.name(
+            &apple::Request {
+                instructions: &request::shorten_task(request::shorten_to(call.room, long)),
+                head: &request::shorten_head(before),
+                text,
+                tail: request::SHORTEN_TAIL,
+                budget: request::TOKEN_BUDGET,
+                deadline: Some(call.deadline),
+            },
+            call.stop,
+        ) {
+            Err(BridgeError::Stopped) => Err(Shortened::Failed(Failure::Stopped, None)),
+            Err(e) => Err(Shortened::Failed(
+                Failure::from(&e),
+                self.rest_after(&e, given),
+            )),
+            Ok(answer) => {
+                // The title only is asked for; should the model label it or
+                // add a line, the first line or the labelled title is it.
+                let (raw, _) = title::parse_lines(&answer.title);
+                match title::clean_within(&raw, call.room) {
+                    Ok(short) if !title::only_words_of(&short, long) => {
+                        Err(Shortened::Rejected(Failure::RejectedTitle(Rule::Added)))
+                    }
+                    Ok(short) => Ok(short),
+                    Err(Failure::RejectedTitle(Rule::TooLong)) => Err(Shortened::StillTooLong(
+                        title::cleaned_chars(&raw).unwrap_or_default(),
+                    )),
+                    Err(refused) => Err(Shortened::Rejected(refused)),
+                }
+            }
+        }
+    }
+
     /// How many documents this namer has named.
     #[must_use]
     pub fn named(&self) -> u64 {
@@ -957,6 +1094,22 @@ impl NameModel {
     #[must_use]
     pub fn failures(&self, why: Failure) -> u64 {
         self.failed[why.slot()].load(Ordering::Relaxed)
+    }
+}
+
+/// What every request of one naming with Apple's model shares: the bridge,
+/// the naming deadline, the stop flag and the title's room in characters.
+struct Call<'a> {
+    bridge: &'a dyn Bridge,
+    deadline: Instant,
+    stop: Option<&'a AtomicBool>,
+    room: usize,
+}
+
+impl Call<'_> {
+    /// What is left of the naming deadline.
+    fn left(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
     }
 }
 
@@ -985,9 +1138,9 @@ pub fn build(
         return Ok((context == NameContext::FirstPage).then(|| {
             #[cfg(test)]
             if let Some(bridge) = testkit::installed_bridge() {
-                return NameModel::apple(bridge);
+                return NameModel::apple(bridge).within(timeout);
             }
-            NameModel::apple(Box::new(apple::ProcessBridge::beside_exe(timeout)))
+            NameModel::apple(Box::new(apple::ProcessBridge::beside_exe(timeout))).within(timeout)
         }));
     }
     // An engine reads images and has no chat; it cannot write a title. This

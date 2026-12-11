@@ -11,6 +11,11 @@
 //! `Clinic`, `Customer Care Department`: [`has_name`]). These lists come
 //! from what Apple's model wrote for made-up documents without a sender.
 
+use std::collections::HashSet;
+
+use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
+
 use super::title::DANGLING;
 
 /// The fewest characters a sender shortened by [`shorten`] may keep: a
@@ -230,24 +235,108 @@ pub fn has_name(text: &str) -> bool {
         .any(|w| !w.is_empty() && !GENERIC.contains(&w.as_str()) && !DANGLING.contains(&w.as_str()))
 }
 
-/// Whether every word of `sender` (a run of letters and digits, letter case
-/// aside) is a word of `page`, the text the model was given: a sender is
-/// copied from the page, and a name with a word the page does not have was
-/// made up (measured: `Home Depot` for an assembly sheet that names no
-/// shop) or reworded.
+/// Whether every word of `sender` (a run of letters and digits) is a word of
+/// `page`, the text the model was given: a sender is copied from the page,
+/// and a name with a word the page does not have was made up (measured:
+/// `Home Depot` for an assembly sheet that names no shop) or reworded.
+///
+/// Both are compared as [`fold`] writes them: compatibility forms joined
+/// (a ligature `ﬁ` is `fi`), accents and other combining marks left out,
+/// letter case aside, `&` the word `and`. A word the page splits at a line
+/// end with a hyphen (`Fed-` / `eral`) is a word of the page whole as well.
+/// A word in a script written without spaces between words (Chinese,
+/// Japanese, Thai, Lao, Khmer, Myanmar) need only be part of the page's
+/// text, its white space left out, since such a page has no word boundaries
+/// to compare. A sender of connecting words only (`&`, `of the`) names no
+/// one and is not on the page.
 #[must_use]
 pub fn on_page(sender: &str, page: &str) -> bool {
-    let words = |text: &str| -> Vec<String> {
-        text.split(|c: char| !c.is_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .map(str::to_lowercase)
-            .collect()
-    };
-    let page = words(page);
-    let mut sender = words(sender);
-    sender.sort_unstable();
-    sender.dedup();
-    !sender.is_empty() && sender.iter().all(|w| page.contains(w))
+    let sender = fold(sender);
+    let wanted: Vec<&str> = words(&sender).collect();
+    if wanted.iter().all(|w| DANGLING.contains(w)) {
+        return false;
+    }
+    let plain = fold(page);
+    let joined = fold(&join_hyphenated(page));
+    let known: HashSet<&str> = words(&plain).chain(words(&joined)).collect();
+    let mut spaceless: Option<String> = None;
+    wanted.iter().all(|word| {
+        known.contains(word)
+            || (word.chars().any(unspaced)
+                && spaceless
+                    .get_or_insert_with(|| plain.chars().filter(|c| !c.is_whitespace()).collect())
+                    .contains(word))
+    })
+}
+
+/// The words of `text`: its runs of letters and digits.
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+}
+
+/// `text` as [`on_page`] compares it: compatibility decomposition (NFKD:
+/// `ﬁ` is `fi`, a fullwidth letter its plain form, `é` an `e` and an
+/// accent), without combining marks, in lower case, and `&` as ` and `.
+fn fold(text: &str) -> String {
+    let mut folded = String::with_capacity(text.len());
+    for c in text.nfkd().filter(|&c| !is_combining_mark(c)) {
+        if c == '&' {
+            folded.push_str(" and ");
+        } else {
+            folded.extend(c.to_lowercase());
+        }
+    }
+    folded
+}
+
+/// `text` with a word that a hyphen splits at a line end joined
+/// (`Fed-\neral` is `Federal`): a hyphen after a letter or digit, then
+/// spaces or tabs, a line break and spaces or tabs, before a letter or digit.
+fn join_hyphenated(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut joined = String::with_capacity(text.len());
+    let mut at = 0;
+    while at < chars.len() {
+        let c = chars[at];
+        if matches!(c, '-' | '\u{2010}') && at > 0 && chars[at - 1].is_alphanumeric() {
+            let mut next = at + 1;
+            while next < chars.len() && matches!(chars[next], ' ' | '\t') {
+                next += 1;
+            }
+            if next < chars.len() && chars[next] == '\n' {
+                next += 1;
+                while next < chars.len() && matches!(chars[next], ' ' | '\t') {
+                    next += 1;
+                }
+                if next < chars.len() && chars[next].is_alphanumeric() {
+                    at = next;
+                    continue;
+                }
+            }
+        }
+        joined.push(c);
+        at += 1;
+    }
+    joined
+}
+
+/// Whether `c` is of a script written without spaces between words: Thai,
+/// Lao, Myanmar, Khmer, Hiragana, Katakana and the CJK ideographs.
+fn unspaced(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x0E00..=0x0EFF
+            | 0x1000..=0x109F
+            | 0x1780..=0x17FF
+            | 0x3040..=0x30FF
+            | 0x31F0..=0x31FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0xFF66..=0xFF9F
+            | 0x2_0000..=0x3_FFFF
+    )
 }
 
 /// `sender` within `room` characters, or `None` when what would be left of

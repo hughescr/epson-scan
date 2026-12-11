@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use super::NameModel;
 use super::apple::{Answer, Availability, Bridge, BridgeError, Request, Unavailable};
@@ -102,6 +103,8 @@ pub(crate) struct SeenApple {
     pub text: String,
     pub tail: String,
     pub budget: u64,
+    /// The request's naming deadline, if it had one.
+    pub deadline: Option<Instant>,
 }
 
 /// A fake Apple bridge: it reports a fixed availability, gives its scripted
@@ -111,6 +114,11 @@ pub(crate) struct FakeBridge {
     availability: Availability,
     answers: Mutex<VecDeque<Result<Answer, BridgeError>>>,
     seen: Mutex<Vec<SeenApple>>,
+    /// How long each request takes before it answers; a request whose
+    /// naming deadline comes first times out then, as the real one does.
+    delay: Mutex<Duration>,
+    /// How long the next requests take, in order, before `delay` applies.
+    delays: Mutex<VecDeque<Duration>>,
 }
 
 impl FakeBridge {
@@ -122,7 +130,19 @@ impl FakeBridge {
             availability,
             answers: Mutex::new(answers.into()),
             seen: Mutex::new(Vec::new()),
+            delay: Mutex::new(Duration::ZERO),
+            delays: Mutex::new(VecDeque::new()),
         })
+    }
+
+    /// Each request takes `delay` from now on.
+    pub(crate) fn taking(self: &Arc<Self>, delay: Duration) {
+        *self.delay.lock().unwrap() = delay;
+    }
+
+    /// The next requests take `delays`, in order.
+    pub(crate) fn taking_each(self: &Arc<Self>, delays: Vec<Duration>) {
+        *self.delays.lock().unwrap() = delays.into();
     }
 
     /// An available model that titles once.
@@ -174,6 +194,7 @@ pub(crate) fn answer(title: &str) -> Answer {
         context_tokens: 8192,
         prompt_tokens: 600,
         cut: false,
+        kept: None,
     }
 }
 
@@ -228,12 +249,30 @@ impl Bridge for BridgeHandle {
             text: request.text.to_owned(),
             tail: request.tail.to_owned(),
             budget: request.budget,
+            deadline: request.deadline,
         });
-        self.0
+        // Each request uses up its scripted answer, even one that times out.
+        let answer = self
+            .0
             .answers
             .lock()
             .unwrap()
             .pop_front()
-            .unwrap_or(Err(BridgeError::Failed))
+            .unwrap_or(Err(BridgeError::Failed));
+        let next = self.0.delays.lock().unwrap().pop_front();
+        let delay = next.unwrap_or_else(|| *self.0.delay.lock().unwrap());
+        if !delay.is_zero() {
+            let start = Instant::now();
+            match request.deadline {
+                Some(deadline) if deadline < start + delay => {
+                    std::thread::sleep(deadline.saturating_duration_since(start));
+                    return Err(BridgeError::Timeout(
+                        deadline.saturating_duration_since(start),
+                    ));
+                }
+                _ => std::thread::sleep(delay),
+            }
+        }
+        answer
     }
 }

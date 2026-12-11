@@ -63,6 +63,65 @@ fn a_sender_must_be_on_the_page_word_for_word() {
     assert!(!on_page("Northwind Instruments Inc", page));
     // Nothing to look for.
     assert!(!on_page("&", page));
+    assert!(!on_page("of the", page));
+}
+
+#[test]
+fn a_sender_is_compared_without_ligatures_accents_case_or_line_end_hyphens() {
+    // OCR ligatures and fullwidth letters are their plain letters.
+    assert!(on_page(
+        "Office Depot",
+        "\u{fb03}ce Depot receipt O\u{fb03}ce"
+    ));
+    assert!(on_page(
+        "ACME",
+        "\u{ff21}\u{ff23}\u{ff2d}\u{ff25} Corporation"
+    ));
+    // Accents either way.
+    assert!(on_page("Cafe Roma", "Caf\u{e9} Roma, Via Appia 4"));
+    assert!(on_page("Caf\u{e9} Roma", "CAFE ROMA receipt"));
+    assert!(on_page("Muller Werkzeug", "Mu\u{308}ller Werkzeug GmbH"));
+    // `&` and `and` are one word.
+    assert!(on_page("Hollis and Crane", "Hollis & Crane Furniture"));
+    assert!(on_page("Hollis & Crane", "Hollis and Crane Furniture"));
+    // A name split by a hyphen at a line end, and a real hyphen kept.
+    let page = "Northgate Fed-\neral Savings\nCoca-Cola Bottling";
+    assert!(on_page("Northgate Federal Savings", page));
+    assert!(on_page("Coca-Cola Bottling", page));
+    assert!(on_page("Northgate Fed", page));
+    // Still: a word the page does not have is made up.
+    assert!(!on_page("Northgate Federal Bank", page));
+    assert!(!on_page("Cafe Napoli", "Caf\u{e9} Roma"));
+    assert!(!on_page("Bank", "Bankers Trust"));
+}
+
+#[test]
+fn a_sender_in_a_script_without_spaces_need_only_be_in_the_text() {
+    // Japanese and Chinese: the name is part of a longer run.
+    let page = "\u{6771}\u{4eac}\u{96fb}\u{529b}\u{682a}\u{5f0f}\u{4f1a}\u{793e}\u{304b}\u{3089}\
+                \u{306e}\u{304a}\u{77e5}\u{3089}\u{305b}";
+    assert!(on_page("\u{6771}\u{4eac}\u{96fb}\u{529b}", page));
+    assert!(on_page(
+        "\u{6771}\u{4eac}\u{96fb}\u{529b}\u{682a}\u{5f0f}\u{4f1a}\u{793e}",
+        page
+    ));
+    // OCR may put spaces between the characters.
+    assert!(on_page(
+        "\u{6771}\u{4eac}\u{96fb}\u{529b}",
+        "\u{6771} \u{4eac} \u{96fb} \u{529b} \u{304b}\u{3089}"
+    ));
+    // Thai.
+    assert!(on_page(
+        "\u{e01}\u{e32}\u{e23}\u{e44}\u{e1f}\u{e1f}\u{e49}\u{e32}",
+        "\u{e01}\u{e32}\u{e23}\u{e44}\u{e1f}\u{e1f}\u{e49}\u{e32}\u{e19}\u{e04}\u{e23}\u{e2b}\u{e25}\u{e27}\u{e07}"
+    ));
+    // A name that is not in the text is still made up.
+    assert!(!on_page("\u{5927}\u{962a}\u{30ac}\u{30b9}", page));
+    // A Latin word gets no such allowance, even beside such a name.
+    assert!(!on_page(
+        "\u{6771}\u{4eac} Bank",
+        "\u{6771}\u{4eac}\u{96fb}\u{529b} Bankers"
+    ));
 }
 
 #[test]

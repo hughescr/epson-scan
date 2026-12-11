@@ -156,6 +156,7 @@ fn long_page(file: &std::path::Path, helper_dir: PathBuf) {
                 text: &long,
                 tail: request::USER_TAIL,
                 budget,
+                deadline: None,
             },
             None,
         );

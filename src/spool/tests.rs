@@ -719,6 +719,53 @@ fn the_manifest_holds_no_page_content_only_counts_and_kinds() {
 }
 
 #[test]
+fn a_cleaned_model_name_reads_back_from_the_manifest_as_it_was_recorded() {
+    use crate::namegen::title;
+    use crate::spool::{NameSource, RecordedName};
+    let scratch = Scratch::new("spool-clean-name");
+    let mut spool = new_spool(&scratch);
+    write_side(&mut spool, Side::A, &jpeg(5), 100);
+    let page = "Acme.pdf.pdf Bank \u{3164} Caf\u{e9} Roma \"Quoted\" invoice text";
+    for (raw_title, raw_sender) in [
+        ("Acme.pdf.pdf.pdf", "Acme.pdf.pdf"),
+        ("Invoice .pdf .PDF . .pdf", "Caf\u{e9} Roma.pdf"),
+        ("\"\"Quoted\"\".pdf", "\"Quoted\""),
+        ("<Statement.pdf>", "Bank\u{3164}"),
+        ("&amp;amp; Report.txt.pdf", "Acme.pdf.pdf"),
+    ] {
+        let base = title::clean(raw_title).unwrap();
+        let (sender, _) = title::clean_sender(Some(raw_sender), page);
+        let name = RecordedName {
+            base,
+            source: NameSource::Model,
+            sender,
+        };
+        spool.set_name(name.clone()).unwrap();
+        // The manifest reads (a manifest whose name `validate_name` would
+        // change is refused), and the name is the one recorded.
+        assert_eq!(read_manifest(&scratch).name, Some(name), "{raw_title:?}");
+    }
+}
+
+#[test]
+fn the_manifests_debug_shows_no_name() {
+    use crate::spool::{NameSource, RecordedName};
+    let scratch = Scratch::new("spool-debug");
+    let mut spool = new_spool(&scratch);
+    write_side(&mut spool, Side::A, &jpeg(5), 100);
+    spool
+        .set_name(RecordedName {
+            base: "SECRETTITLE".to_owned(),
+            source: NameSource::Model,
+            sender: Some("SECRETSENDER".to_owned()),
+        })
+        .unwrap();
+    let shown = format!("{:?}", read_manifest(&scratch));
+    assert!(!shown.contains("SECRET"), "{shown}");
+    assert!(shown.contains("base_chars: 11"), "{shown}");
+}
+
+#[test]
 fn the_recorded_name_round_trips_and_an_older_manifest_without_it_still_reads() {
     use crate::spool::{NameSource, RecordedName};
     let scratch = Scratch::new("spool-name");

@@ -33,9 +33,11 @@
 //! dropped with its separator when too little of it would be left. Only a
 //! title that does not fit alone is cut ([`title::cut`]: at a word boundary,
 //! without a dangling connecting word), and then the name has no sender. The
-//! namer keeps a title within [`DESCRIPTION_CHARS`]; what it cannot know is
-//! the suffix, which [`file_name`] makes room for this way. The name also
-//! stays within [`MAX_FILE_NAME_BYTES`], the file system's limit.
+//! namer keeps a title within [`description_room`] (the incomplete suffix
+//! taken off) and [`MAX_NAME_BYTES`]; what it cannot know is a number, which
+//! [`file_name`] makes room for this way. The name also stays within
+//! [`MAX_FILE_NAME_BYTES`], the file system's limit: the sender gives way to
+//! bytes as it gives way to characters.
 //!
 //! [`sender::shorten`]: crate::namegen::sender::shorten
 //! [`title::cut`]: crate::namegen::title::cut
@@ -98,6 +100,14 @@ pub const DESCRIPTION_CHARS: usize = MAX_DESCRIBED_CHARS - DESCRIBED_PREFIX - EX
 
 /// Between the sender and the title.
 pub const SEPARATOR: &str = " - ";
+
+/// The characters of the description in the file name of a document that is
+/// `incomplete` or not, before any number: [`DESCRIPTION_CHARS`] less the
+/// incomplete suffix (80, or 67). The namer keeps a title within it.
+#[must_use]
+pub fn description_room(incomplete: bool) -> usize {
+    DESCRIPTION_CHARS.saturating_sub(suffix(incomplete, 0).chars().count())
+}
 
 /// What became of the sender when a description was fitted ([`fit`]):
 /// counts only, never text.
@@ -167,19 +177,20 @@ impl fmt::Display for Fitted {
 /// `sender` and `title` as one description of at most `room` characters
 /// and `bytes` bytes: `<Sender> - <Title>`, or `<Title>`.
 ///
-/// The title is kept whole when it fits `room` alone; the sender then gets
-/// the characters left beside it and the separator, and is kept, shortened
-/// ([`sender::shorten`]) or dropped. A title that does not fit alone is cut
-/// at a word boundary ([`title::cut`]), and the description has no sender.
-/// Should the result pass `bytes` (multi-byte characters), the sender is
-/// dropped and the title cut to the bytes as [`fit_description`] cuts.
+/// The title is kept whole when it fits `room` and `bytes` alone; the sender
+/// then gets the characters and bytes left beside it and the separator, and
+/// is kept, shortened ([`sender::shorten`], to fewer characters until its
+/// bytes fit too) or dropped. A title that does not fit alone is cut at a
+/// word boundary, to the characters ([`title::cut`]) and then to the bytes
+/// ([`fit_description`]), and the description has no sender.
 #[must_use]
 pub fn fit(sender: Option<&str>, title: &str, room: usize, bytes: usize) -> Fitted {
     let title_before = title.chars().count();
     let sender_chars = sender.map(|s| s.chars().count());
-    let mut fitted = if title_before <= room {
+    if title_before <= room && title.len() <= bytes {
         let left = room.saturating_sub(title_before + SEPARATOR.len());
-        match sender.map(|s| (s, sender::shorten(s, left))) {
+        let left_bytes = bytes.saturating_sub(title.len() + SEPARATOR.len());
+        match sender.map(|s| (s, shorten_within(s, left, left_bytes))) {
             None => Fitted {
                 text: title.to_owned(),
                 sender: SenderFit::None,
@@ -207,25 +218,27 @@ pub fn fit(sender: Option<&str>, title: &str, room: usize, bytes: usize) -> Fitt
             },
         }
     } else {
-        let cut = title::cut(title, room);
+        let cut = fit_description(&title::cut(title, room), bytes);
         Fitted {
             title_after: cut.chars().count(),
             text: cut,
             sender: sender_chars.map_or(SenderFit::None, SenderFit::Dropped),
             title_before,
         }
-    };
-    if fitted.text.len() > bytes {
-        let title_part = match fitted.sender {
-            SenderFit::Kept(_) | SenderFit::Shortened(..) => title,
-            SenderFit::None | SenderFit::Dropped(_) => fitted.text.as_str(),
-        };
-        let cut = fit_description(title_part, bytes);
-        fitted.sender = sender_chars.map_or(SenderFit::None, SenderFit::Dropped);
-        fitted.title_after = cut.chars().count();
-        fitted.text = cut;
     }
-    fitted
+}
+
+/// `sender` within `chars` characters and `bytes` bytes ([`sender::shorten`]
+/// to ever fewer characters until the bytes fit), or `None`.
+fn shorten_within(sender: &str, chars: usize, bytes: usize) -> Option<String> {
+    let mut room = chars;
+    loop {
+        let short = sender::shorten(sender, room)?;
+        if short.len() <= bytes {
+            return Some(short);
+        }
+        room = short.chars().count().checked_sub(1)?;
+    }
 }
 
 /// `description` shortened to at most `budget` bytes at a word boundary: the

@@ -25,9 +25,11 @@
 //!
 //! # The deadline, the stop flag and shutdown
 //!
-//! Each request has one deadline (`--name-timeout`), which starts before the
-//! helper is looked for: the lookup, the spawn and the answer are all inside
-//! it, and once it has passed no helper is started. The wait for the answer
+//! Each request has one deadline: `--name-timeout` from its start, or the
+//! naming deadline of the request ([`Request::deadline`]) if that comes
+//! first. It starts before the helper is looked for: the lookup, the spawn
+//! and the answer are all inside it, and once it has passed no helper is
+//! started. The wait for the answer
 //! also watches the daemon's stop flag. Whenever the wait ends (answer,
 //! deadline, stop), the helper's process group gets SIGKILL and its leader is
 //! reaped within [`REAP_BUDGET`], after which it is left to a background
@@ -357,6 +359,10 @@ pub struct Request<'a> {
     /// The most tokens of the prompt, instructions included, as the model
     /// counts them.
     pub budget: u64,
+    /// The request ends by this time at the latest, as by its own deadline
+    /// if that comes first (naming as a whole has one deadline, of which
+    /// each request gets what is left).
+    pub deadline: Option<Instant>,
 }
 
 impl fmt::Debug for Request<'_> {
@@ -380,6 +386,19 @@ pub struct Answer {
     pub prompt_tokens: u64,
     /// The text was shortened to fit.
     pub cut: bool,
+    /// How much of the request's text the model was given, in UTF-8 bytes
+    /// from its start (all of it unless `cut`), as the helper reports it.
+    pub kept: Option<usize>,
+}
+
+impl Answer {
+    /// The part of `text`, the request's text, that the model was given: its
+    /// first [`kept`](Self::kept) bytes, or all of it when the helper did not
+    /// say or said something that is not a prefix of it.
+    #[must_use]
+    pub fn seen<'t>(&self, text: &'t str) -> &'t str {
+        self.kept.and_then(|kept| text.get(..kept)).unwrap_or(text)
+    }
 }
 
 impl fmt::Debug for Answer {
@@ -389,6 +408,7 @@ impl fmt::Debug for Answer {
             .field("context_tokens", &self.context_tokens)
             .field("prompt_tokens", &self.prompt_tokens)
             .field("cut", &self.cut)
+            .field("kept", &self.kept)
             .finish()
     }
 }
@@ -482,8 +502,13 @@ impl ProcessBridge {
         args: &[&str],
         input: &[u8],
         stop: Option<&AtomicBool>,
+        until: Option<Instant>,
     ) -> Result<Value, BridgeError> {
-        let deadline = Instant::now() + self.timeout;
+        let start = Instant::now();
+        let own = start + self.timeout;
+        let deadline = until.map_or(own, |until| until.min(own));
+        // What the request was given, for its timeout's message.
+        let allowed = deadline.saturating_duration_since(start);
         let stopped = || stop.is_some_and(|s| s.load(Ordering::SeqCst));
         let program = self.program().map_err(BridgeError::Unavailable)?;
         if stopped() {
@@ -491,7 +516,7 @@ impl ProcessBridge {
         }
         // A late start starts nothing.
         if Instant::now() >= deadline {
-            return Err(BridgeError::Timeout(self.timeout));
+            return Err(BridgeError::Timeout(allowed));
         }
         let mut command = Command::new(&program);
         command
@@ -521,7 +546,7 @@ impl ProcessBridge {
         let outcome = wait(&mut group, pipes, input, deadline, &stopped).map_err(|e| match e {
             // The program's shutdown killed the helper.
             _ if crate::reader::group::shutting_down() => BridgeError::Stopped,
-            BridgeError::Timeout(_) => BridgeError::Timeout(self.timeout),
+            BridgeError::Timeout(_) => BridgeError::Timeout(allowed),
             other => other,
         });
         group.kill_reap_within(REAP_BUDGET);
@@ -658,7 +683,7 @@ fn spawn(work: impl FnOnce() + Send + 'static) -> Result<(), BridgeError> {
 
 impl Bridge for ProcessBridge {
     fn check(&self) -> Availability {
-        match self.exchange(&["check"], b"", None) {
+        match self.exchange(&["check"], b"", None, None) {
             Ok(answer) => parse_check(&answer),
             Err(BridgeError::Unavailable(why)) => Availability::Unavailable(why),
             Err(BridgeError::Protocol(fault)) => {
@@ -685,7 +710,7 @@ impl Bridge for ProcessBridge {
         })
         .to_string();
         parse_name(
-            &self.exchange(&["name"], input.as_bytes(), stop)?,
+            &self.exchange(&["name"], input.as_bytes(), stop, request.deadline)?,
             self.timeout,
         )
     }
@@ -765,6 +790,10 @@ fn parse_name(answer: &Value, timeout: Duration) -> Result<Answer, BridgeError> 
             context_tokens: number("context"),
             prompt_tokens: number("tokens"),
             cut: answer.get("cut").and_then(Value::as_bool).unwrap_or(false),
+            kept: answer
+                .get("kept")
+                .and_then(Value::as_u64)
+                .and_then(|kept| usize::try_from(kept).ok()),
         }),
         _ => Err(BridgeError::Protocol(Fault::NoTitle)),
     }

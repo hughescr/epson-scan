@@ -26,7 +26,9 @@
 //!   (`base_name`, `name_source`: `explicit`, `model` or `default`, and for a
 //!   model's name the sender it named, `name_sender`; recorded before
 //!   anything is staged, optional so that a version 2 manifest written
-//!   before these fields existed still reads), the scanner's make and model
+//!   before these fields existed still reads; a `scand` from before
+//!   `name_sender` ignores that key, so a job it finishes is published
+//!   under the title alone, without the sender), the scanner's make and model
 //!   as it reported them (`scanner`, optional), the publish intent (the name
 //!   about to be taken and the PDF's SHA-256 and length), the published path,
 //!   and per side its index, sheet, face (`front` or `back`), byte length,
@@ -221,12 +223,22 @@ pub struct JobInfo {
 }
 
 /// The name about to be taken by the PDF, with its SHA-256 and length,
-/// recorded before it becomes visible.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// recorded before it becomes visible. `Debug` shows sizes only: the path
+/// may hold a model's name, which is document text.
+#[derive(Clone, PartialEq, Eq)]
 pub struct PublishIntent {
     pub path: PathBuf,
     pub sha256: Sha256,
     pub bytes: u64,
+}
+
+impl std::fmt::Debug for PublishIntent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PublishIntent")
+            .field("path_bytes", &self.path.as_os_str().len())
+            .field("bytes", &self.bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Where a document's base name came from.
@@ -268,12 +280,26 @@ impl NameSource {
 /// [`NameSource::Model`], `Scan` for [`NameSource::Default`]; `sender` is
 /// the sender a model named, if any (only with [`NameSource::Model`]).
 /// [`crate::scan::name::file_name`] makes the file name from them and the
-/// job's start, which the manifest also keeps.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// job's start, which the manifest also keeps. `Debug` shows sizes only: a
+/// model's title and sender are document text.
+#[derive(Clone, PartialEq, Eq)]
 pub struct RecordedName {
     pub base: String,
     pub source: NameSource,
     pub sender: Option<String>,
+}
+
+impl std::fmt::Debug for RecordedName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecordedName")
+            .field("base_chars", &self.base.chars().count())
+            .field("source", &self.source)
+            .field(
+                "sender_chars",
+                &self.sender.as_ref().map(|s| s.chars().count()),
+            )
+            .finish()
+    }
 }
 
 /// Bounds on one job. See the module documentation.
@@ -534,8 +560,10 @@ pub fn sheet_pairs(sides: &[SideRecord]) -> SheetPairs {
     out
 }
 
-/// The manifest's content.
-#[derive(Debug, Clone, PartialEq)]
+/// The manifest's content. `Debug` shows the name, the intent and the
+/// published path by their sizes only: each may hold a model's title and
+/// sender, which are document text.
+#[derive(Clone, PartialEq)]
 pub struct Manifest {
     pub job_id: String,
     pub started: DateTime<FixedOffset>,
@@ -560,6 +588,26 @@ pub struct Manifest {
     /// The published document's path, once there is one.
     pub published: Option<String>,
     pub sides: Vec<SideRecord>,
+}
+
+impl std::fmt::Debug for Manifest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Manifest")
+            .field("job_id", &self.job_id)
+            .field("started", &self.started)
+            .field("params", &self.params)
+            .field("info", &self.info)
+            .field("phase", &self.phase)
+            .field("failure", &self.failure)
+            .field("state", &self.state)
+            .field("attempts", &self.attempts)
+            .field("name", &self.name)
+            .field("scanner", &self.scanner)
+            .field("intent", &self.intent)
+            .field("published_bytes", &self.published.as_ref().map(String::len))
+            .field("sides", &self.sides)
+            .finish()
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {

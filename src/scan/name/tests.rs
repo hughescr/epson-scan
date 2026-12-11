@@ -4,9 +4,9 @@ use chrono::{DateTime, FixedOffset, Local, TimeZone, Utc};
 
 use super::{
     DESCRIPTION_CHARS, INCOMPLETE_SUFFIX, MAX_DESCRIBED_CHARS, MAX_FILE_NAME_BYTES, MAX_NAME_BYTES,
-    NameError, NameSuggester, NoSuggestion, SEPARATOR, SenderFit, base_name, date_of, file_name,
-    fit, fit_description, fit_for, local_now, pdf_file_name, suffix, suggested_description,
-    title_of, validate_name,
+    NameError, NameSuggester, NoSuggestion, SEPARATOR, SenderFit, base_name, date_of,
+    description_room, file_name, fit, fit_description, fit_for, local_now, pdf_file_name, suffix,
+    suggested_description, title_of, validate_name,
 };
 use crate::spool::{NameSource, RecordedName};
 
@@ -304,6 +304,42 @@ fn a_name_within_the_characters_still_keeps_to_the_bytes() {
         assert!(file.contains(&title));
         assert!(!file.contains(SEPARATOR));
     }
+}
+
+#[test]
+fn the_sender_gives_way_to_the_bytes_as_to_the_characters() {
+    // A title of 20 three-byte characters (60 bytes) and a sender of three
+    // words of 6 (18 bytes each): 43 characters and 125 bytes in all.
+    let title = "\u{6771}".repeat(20);
+    let word = "\u{4eac}".repeat(6);
+    let sender = format!("{word} {word} {word}");
+    // Room enough for everything.
+    let fitted = fit(Some(&sender), &title, 80, 125);
+    assert_eq!(fitted.sender, SenderFit::Kept(20));
+    // 10 bytes fewer: the sender keeps its first two words (37 bytes).
+    let fitted = fit(Some(&sender), &title, 80, 115);
+    assert_eq!(fitted.sender, SenderFit::Shortened(20, 13));
+    assert_eq!(fitted.text, format!("{word} {word} - {title}"));
+    assert!(fitted.text.len() <= 115);
+    // Too few for two words: dropped; the title stays whole.
+    let fitted = fit(Some(&sender), &title, 80, 90);
+    assert_eq!(fitted.sender, SenderFit::Dropped(20));
+    assert_eq!(fitted.text, title);
+    // A title over the bytes alone is cut to them, at a character here.
+    let fitted = fit(Some(&sender), &title, 80, 31);
+    assert_eq!(fitted.sender, SenderFit::Dropped(20));
+    assert_eq!(fitted.text, "\u{6771}".repeat(10));
+    assert_eq!(fitted.title_after, 10);
+}
+
+#[test]
+fn an_incomplete_documents_description_has_less_room() {
+    assert_eq!(description_room(false), DESCRIPTION_CHARS);
+    assert_eq!(
+        description_room(true),
+        DESCRIPTION_CHARS - INCOMPLETE_SUFFIX.len()
+    );
+    assert_eq!(description_room(true), 67);
 }
 
 #[test]

@@ -8,6 +8,7 @@ use super::{
     DEFAULT_TIMEOUT, Failure, NameContext, Rule, SenderAnswer, build, parse_timeout, request, title,
 };
 use crate::reader::{ReadError, SpecError};
+use crate::scan::name::MAX_NAME_BYTES;
 
 /// Five words or more, so the model is asked.
 const LETTER: &str = "Acme Bank\nMonthly statement of your savings account\nPage 1 of 2";
@@ -562,12 +563,43 @@ fn apples_two_lines_are_read_with_or_without_labels() {
             "Change to branch hours  \nNorthgate Federal Savings",
             pair("Change to branch hours", Some("Northgate Federal Savings")),
         ),
-        ("Title: To-do list\nSource:", pair("To-do list", Some(""))),
-        (
-            "Title: To-do list\nSource:   ",
-            pair("To-do list", Some("")),
-        ),
+        ("Title: To-do list\nSource:", pair("To-do list", None)),
+        ("Title: To-do list\nSource:   ", pair("To-do list", None)),
         ("To-do list", pair("To-do list", None)),
+        // A label with its value on the next line.
+        (
+            "Title:\nWater Bill\nSource:\nCity of Riverbend",
+            pair("Water Bill", Some("City of Riverbend")),
+        ),
+        (
+            "Title: Water Bill\nSource:\nCity of Riverbend",
+            pair("Water Bill", Some("City of Riverbend")),
+        ),
+        // An empty label before another label is no value.
+        ("Source:\nTitle: Water Bill", pair("Water Bill", None)),
+        // Labels in another language: known ones, and one word before a
+        // colon on every line.
+        (
+            "Titre: Facture d'\u{e9}lectricit\u{e9}\nQuelle: EDF",
+            pair("Facture d'\u{e9}lectricit\u{e9}", Some("EDF")),
+        ),
+        (
+            "T\u{ed}tulo: Factura\nRemitente: Iberdrola",
+            pair("Factura", Some("Iberdrola")),
+        ),
+        (
+            "Rubrik: Faktura\nAvs\u{e4}ndare: Vattenfall",
+            pair("Faktura", Some("Vattenfall")),
+        ),
+        // A title with a colon of its own keeps it.
+        (
+            "Notice: Rate Increase\nCity of Riverbend",
+            pair("Notice: Rate Increase", Some("City of Riverbend")),
+        ),
+        (
+            "Title: Notice: Rate Increase\nSource: City of Riverbend",
+            pair("Notice: Rate Increase", Some("City of Riverbend")),
+        ),
         (
             "**Title:** Receipt\n**Source:** Pecan Row Grocers\n",
             pair("Receipt", Some("Pecan Row Grocers")),
@@ -684,16 +716,57 @@ fn numbers_are_allowed_in_a_title() {
     }
 }
 
+/// The title's room in a name without a suffix.
+const ROOM: usize = title::MAX_CHARS;
+
 #[test]
 fn length_alone_never_refuses_a_title() {
     let eighty = "a".repeat(80);
     assert_eq!(title::clean(&eighty).as_deref(), Ok(eighty.as_str()));
     // One word over the limit is cut at the limit.
     for word in ["a".repeat(81), "a".repeat(300)] {
-        let cleaned = title::clean_long(&word, None).unwrap();
+        let cleaned = title::clean_long(&word, None, ROOM).unwrap();
         assert_eq!(cleaned.title, "a".repeat(80));
         assert_eq!(cleaned.long.as_deref(), Some(word.as_str()));
     }
+    // A smaller room (an incomplete document's) cuts at that.
+    let cleaned = title::clean_long(&"a".repeat(80), None, 67).unwrap();
+    assert_eq!(cleaned.title, "a".repeat(67));
+    assert!(cleaned.long.is_some());
+}
+
+#[test]
+fn a_title_over_the_byte_limit_is_cut_to_it_not_rejected() {
+    // 67 CJK characters are 201 bytes, 51 emoji 204: within 80 characters
+    // and over the 200 bytes of a name.
+    let cjk_word = "\u{6771}\u{4eac}\u{96fb}\u{529b}";
+    let cjk = format!("{} {}", cjk_word.repeat(8), cjk_word.repeat(9));
+    assert!(cjk.chars().count() <= 80 && cjk.len() > MAX_NAME_BYTES);
+    let emoji = "\u{1f4c4}".repeat(51);
+    for raw in [cjk.as_str(), emoji.as_str()] {
+        let cleaned = title::clean_long(raw, None, ROOM).unwrap();
+        assert!(
+            cleaned.title.len() <= MAX_NAME_BYTES,
+            "{}",
+            cleaned.title.len()
+        );
+        assert!(!cleaned.title.is_empty());
+        assert!(raw.starts_with(&cleaned.title));
+        // Over a limit: the model may be asked to shorten it.
+        assert_eq!(cleaned.long.as_deref(), Some(raw));
+        assert_eq!(title::clean(raw).unwrap(), cleaned.title);
+        assert_eq!(
+            title::clean_within(raw, ROOM),
+            Err(Failure::RejectedTitle(Rule::TooLong))
+        );
+    }
+    // At a word boundary when there is one; at a character when not.
+    assert_eq!(title::clean(&cjk).unwrap(), cjk_word.repeat(8));
+    assert_eq!(title::clean(&emoji).unwrap(), "\u{1f4c4}".repeat(50));
+    // The model's own name for it is used, cut the same way.
+    let model = Scripted::titling(&emoji);
+    let named = model.namer().suggest(LETTER).unwrap();
+    assert_eq!(named.title, "\u{1f4c4}".repeat(50));
 }
 
 #[test]
@@ -737,7 +810,7 @@ fn a_long_title_is_cut_at_a_word_boundary_not_rejected() {
 fn a_long_title_is_kept_whole_beside_its_cut_for_the_shortening_request() {
     let raw = "Monetary Benefit Determination from State Department of Labor, Unemployment \
                Insurance Division";
-    let cleaned = title::clean_long(raw, None).unwrap();
+    let cleaned = title::clean_long(raw, None, ROOM).unwrap();
     assert_eq!(
         cleaned.title,
         "Monetary Benefit Determination from State Department of Labor, Unemployment"
@@ -746,27 +819,34 @@ fn a_long_title_is_kept_whole_beside_its_cut_for_the_shortening_request() {
     // `Debug` shows sizes only.
     assert!(!format!("{cleaned:?}").contains("Labor"));
     // A title that fits has no long form; `clean` is the same title.
-    let fits = title::clean_long("Statement from Acme Bank", None).unwrap();
+    let fits = title::clean_long("Statement from Acme Bank", None, ROOM).unwrap();
     assert_eq!(fits.long, None);
     assert_eq!(title::clean(raw).unwrap(), cleaned.title);
     // The rules are applied as `clean` applies them, to what the cut keeps.
     assert_eq!(
-        title::clean_long(&format!("Notice from <agency>: {raw}"), None),
+        title::clean_long(&format!("Notice from <agency>: {raw}"), None, ROOM),
         Err(Failure::RejectedTitle(Rule::Markup))
     );
-    let tail = title::clean_long(&format!("{raw} from <agency>"), None).unwrap();
+    let tail = title::clean_long(&format!("{raw} from <agency>"), None, ROOM).unwrap();
     assert_eq!(tail.title, cleaned.title);
 }
 
 #[test]
 fn a_shortened_title_must_fit_as_it_is() {
     let eighty = "a".repeat(80);
-    assert_eq!(title::clean_within(&eighty).as_deref(), Ok(eighty.as_str()));
+    assert_eq!(
+        title::clean_within(&eighty, ROOM).as_deref(),
+        Ok(eighty.as_str())
+    );
+    assert_eq!(
+        title::clean_within(&eighty, 67),
+        Err(Failure::RejectedTitle(Rule::TooLong))
+    );
     let long =
         "Notice of Nonrenewal of Your Personal Automobile Insurance Policy from Pinnacle Crest";
     assert!(long.chars().count() > title::MAX_CHARS);
     assert_eq!(
-        title::clean_within(long),
+        title::clean_within(long, ROOM),
         Err(Failure::RejectedTitle(Rule::TooLong))
     );
     assert_eq!(title::cleaned_chars(long), Some(long.chars().count()));
@@ -780,14 +860,14 @@ fn a_shortened_title_must_fit_as_it_is() {
             Failure::RejectedTitle(Rule::Markup),
         ),
     ] {
-        assert_eq!(title::clean_within(raw), Err(why), "{raw:?}");
+        assert_eq!(title::clean_within(raw, ROOM), Err(why), "{raw:?}");
     }
     assert_eq!(
-        title::clean_within("Statement 2026").as_deref(),
+        title::clean_within("Statement 2026", ROOM).as_deref(),
         Ok("Statement 2026")
     );
     assert_eq!(
-        title::clean_within("Acme/Bank: Statement.pdf").as_deref(),
+        title::clean_within("Acme/Bank: Statement.pdf", ROOM).as_deref(),
         Ok("Acme-Bank- Statement")
     );
 }
@@ -898,7 +978,10 @@ fn an_opening_that_describes_the_scan_is_removed() {
         ("Scan of Deed.pdf", "Deed"),
     ] {
         assert_eq!(title::clean(raw).as_deref(), Ok(cleaned), "{raw:?}");
-        assert!(title::clean_long(raw, None).unwrap().lead_in, "{raw:?}");
+        assert!(
+            title::clean_long(raw, None, ROOM).unwrap().lead_in,
+            "{raw:?}"
+        );
     }
     // Only at the start, and only as a whole opening.
     for raw in [
@@ -912,7 +995,10 @@ fn an_opening_that_describes_the_scan_is_removed() {
         "Copyright Notice",
     ] {
         assert_eq!(title::clean(raw).as_deref(), Ok(raw), "{raw:?}");
-        assert!(!title::clean_long(raw, None).unwrap().lead_in, "{raw:?}");
+        assert!(
+            !title::clean_long(raw, None, ROOM).unwrap().lead_in,
+            "{raw:?}"
+        );
     }
 }
 
@@ -933,7 +1019,7 @@ fn a_title_that_only_describes_the_scan_is_no_title() {
         "Copy of Scanned document",
     ] {
         assert_eq!(title::clean(raw), Err(scan_only), "{raw:?}");
-        assert_eq!(title::clean_within(raw), Err(scan_only), "{raw:?}");
+        assert_eq!(title::clean_within(raw, ROOM), Err(scan_only), "{raw:?}");
     }
     // The model's answer gets the default name, and the log line says why
     // in words of its own.
@@ -963,18 +1049,195 @@ fn the_length_is_in_characters() {
 }
 
 #[test]
-fn a_title_over_the_name_limit_is_rejected() {
+fn a_title_at_the_byte_limit_is_kept_whole() {
     // 50 four-byte characters: 200 bytes, within the 80 characters and the
-    // 200 bytes of a name; 51 are 204 bytes, over the limit.
+    // 200 bytes of a name.
     let fits = "\u{1f4c4}".repeat(50);
-    assert_eq!(fits.len(), 200);
+    assert_eq!(fits.len(), MAX_NAME_BYTES);
     let model = Scripted::titling(&fits);
-    assert_eq!(model.namer().suggest(LETTER).unwrap().title, fits);
-    let over = "\u{1f4c4}".repeat(51);
-    let rejected = Failure::RejectedTitle(Rule::Name);
-    assert_eq!(title::clean(&over), Err(rejected));
-    let model = Scripted::titling(&over);
-    assert_eq!(model.namer().suggest(LETTER), Err(rejected));
+    let namer = model.namer();
+    assert_eq!(namer.suggest(LETTER).unwrap().title, fits);
+    assert!(!namer.sent().unwrap().long);
+}
+
+/// Hostile pieces of a title or a sender, joined at random by
+/// [`hostile_inputs`].
+const PIECES: [&str; 44] = [
+    "Acme",
+    "Bank",
+    "Statement",
+    " ",
+    "  ",
+    ".",
+    "..",
+    ".pdf",
+    ".PDF",
+    ".txt",
+    ".pdf.pdf",
+    "\"",
+    "\u{201c}",
+    "\u{201d}",
+    "<",
+    ">",
+    "<Acme>",
+    "&amp;",
+    "&amp;amp;",
+    "&lt;",
+    "&gt;",
+    "/",
+    ":",
+    "\u{2215}",
+    "\u{ff1a}",
+    "\u{202e}",
+    "\u{200b}",
+    "\u{0}",
+    "\t",
+    "\n",
+    "##",
+    "Scan of ",
+    "Copy of ",
+    "Scanned ",
+    "Scan - ",
+    "\u{e9}",
+    "\u{6771}\u{4eac}",
+    "\u{1f4c4}",
+    "\u{3164}",
+    "\u{2800}",
+    "\u{e0041}",
+    "\u{fe0f}",
+    "a\u{338}",
+    "-",
+];
+
+/// Inputs made of [`PIECES`], the same on every run.
+fn hostile_inputs() -> Vec<String> {
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    (0..4000)
+        .map(|_| {
+            let pieces = 1 + next() % 9;
+            let count = u64::try_from(PIECES.len()).unwrap();
+            (0..pieces)
+                .map(|_| PIECES[usize::try_from(next() % count).unwrap()])
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn cleaning_a_cleaned_title_or_sender_changes_nothing() {
+    let mut cleaned = 0;
+    for raw in hostile_inputs() {
+        if let Ok(once) = title::clean(&raw) {
+            cleaned += 1;
+            assert_eq!(title::clean(&once).as_deref(), Ok(once.as_str()), "{raw:?}");
+            // What a job's manifest requires of a recorded name.
+            assert_eq!(
+                crate::scan::name::validate_name(&once).as_deref(),
+                Ok(once.as_str()),
+                "{raw:?}"
+            );
+        }
+        // A sender, checked against a page that has every word.
+        let page = format!("{raw} {}", PIECES.join(" "));
+        if let (Some(once), _) = title::clean_sender(Some(&raw), &page) {
+            let page = format!("{page} {once}");
+            assert_eq!(
+                title::clean_sender(Some(&once), &page).0.as_deref(),
+                Some(once.as_str()),
+                "{raw:?}"
+            );
+            assert_eq!(
+                crate::scan::name::validate_name(&once).as_deref(),
+                Ok(once.as_str()),
+                "{raw:?}"
+            );
+        }
+    }
+    // The inputs reach the end of the cleaning often enough to say so.
+    assert!(cleaned > 1000, "{cleaned}");
+    for (raw, once) in [
+        ("Acme.pdf.pdf.pdf", "Acme"),
+        ("\"\"Acme\"\"", "Acme"),
+        ("<Acme.pdf>", "Acme"),
+        ("Acme. .pdf", "Acme"),
+        ("&amp;amp;Acme", "&Acme"),
+    ] {
+        assert_eq!(title::clean(raw).as_deref(), Ok(once), "{raw:?}");
+    }
+}
+
+#[test]
+fn hostile_titles_and_senders_make_a_safe_file_name() {
+    use crate::scan::name::file_name;
+    use crate::spool::{NameSource, RecordedName};
+    use chrono::TimeZone;
+    let when = chrono::FixedOffset::west_opt(8 * 3600)
+        .unwrap()
+        .with_ymd_and_hms(2026, 12, 6, 14, 30, 12)
+        .unwrap();
+    let hostile = [
+        "/etc/passwd",
+        "../../x",
+        "..",
+        "a\u{2215}b",
+        "\u{202e}fdp.exe",
+        "Bank\u{0}\u{7}\u{1b}[31m",
+        ".hidden",
+        "Tag\u{e0041}\u{e0042}s",
+        "\u{3164}\u{115f}\u{1160}\u{ffa0}",
+        "\u{2800}\u{2800}",
+        "\u{34f}\u{fe0f}\u{180b}",
+        "a\u{337}b\u{338}c",
+        "C:\\Windows",
+    ];
+    let mut checked = 0;
+    for title in hostile {
+        for sender in hostile.iter().copied().chain(["Acme Bank"]) {
+            let Ok(base) = title::clean(title) else {
+                continue;
+            };
+            let page = format!("{sender} Acme Bank");
+            let (sender, _) = title::clean_sender(Some(sender), &page);
+            let name = RecordedName {
+                base,
+                source: NameSource::Model,
+                sender,
+            };
+            for (incomplete, n) in [(false, 0), (true, 12)] {
+                let file = file_name(&name, when, incomplete, n);
+                let description = file.strip_prefix("2026-12-06 ").expect("the date");
+                assert!(!description.starts_with('.'), "{file:?}");
+                assert!(
+                    !file.chars().any(|c| matches!(c, '/' | ':' | '\u{2215}')
+                        || c.is_control()
+                        || title::is_invisible(c)
+                        || matches!(c, '\u{337}' | '\u{338}')),
+                    "{file:?}"
+                );
+                assert!(!description.trim().is_empty(), "{file:?}");
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 0);
+    // Blank once the invisible characters are gone: no title, no sender.
+    for blank in [
+        "\u{3164}\u{115f}",
+        "\u{2800}",
+        "\u{e0041}\u{fe0f}",
+        "\u{34f}",
+    ] {
+        assert_eq!(title::clean(blank), Err(Failure::EmptyTitle), "{blank:?}");
+        assert_eq!(title::clean_sender(Some(blank), blank).0, None, "{blank:?}");
+    }
+    // The overlays go; the slash itself becomes a hyphen.
+    assert_eq!(title::clean("a\u{338}b").as_deref(), Ok("ab"));
 }
 
 #[test]
