@@ -1,32 +1,39 @@
-//! The answer: one JSON object `{"title":"..."}` and a title cleaned for use
-//! in a file name. The answer is untrusted.
+//! The answer: a title and a sender, each cleaned for use in a file name.
+//! The answer is untrusted.
 //!
-//! [`parse`] is strict about the shape: one surrounding code fence is
-//! tolerated (the tiebreak answer's own rule, `unfence` in
+//! A reader model answers one JSON object `{"title":"...","source":"..."}`
+//! ([`parse`]): one surrounding code fence is tolerated (the tiebreak
+//! answer's own rule, `unfence` in
 //! [`tiebreak::answer`](crate::tiebreak::answer)); prose before or after the
-//! object, a second object, a missing or extra key, and a title that is not a
-//! string make the answer invalid. [`clean`] then turns the title into a file
-//! name part or refuses it.
+//! object, a second object, a missing title, another key, and a value that
+//! is not a string (or `null` for the source) make the answer invalid.
+//! Apple's model answers two lines of plain text, `Title: ...` and `Source:
+//! ...` ([`parse_lines`]). [`clean`] then turns the title into a file name
+//! part or refuses it, and [`clean_sender`] does the same for the sender,
+//! which is never a reason to refuse the name: a sender that cannot be used
+//! is no sender.
 
 use serde_json::Value;
 
-use super::Failure;
+use super::{Failure, sender};
 use crate::scan::name::validate_name;
 use crate::tiebreak::answer::unfence;
 
 /// The longest reply that is looked at, in bytes; a longer one is invalid.
 pub const MAX_REPLY: usize = 8 * 1024;
 
-/// The longest title, in characters, after cleaning.
-pub const MAX_CHARS: usize = 80;
+/// The longest title, in characters, after cleaning: the description's
+/// share of the file name ([`crate::scan::name::DESCRIPTION_CHARS`], 80), so
+/// that a title that fits can always be the whole description.
+pub const MAX_CHARS: usize = crate::scan::name::DESCRIPTION_CHARS;
 
-/// The cleaned title in a model's reply to a request that sent `page` (the
-/// prepared text, [`super::request::prepare`]).
+/// The title and the sender (`None`: not given) of a reader model's reply,
+/// as written: untrusted, not yet cleaned.
 ///
 /// # Errors
 /// [`Failure::InvalidAnswer`] for a reply that is not the one object asked
-/// for; otherwise as [`clean`].
-pub fn parse(reply: &str, page: &str) -> Result<String, Failure> {
+/// for.
+pub fn parse(reply: &str) -> Result<(String, Option<String>), Failure> {
     if reply.len() > MAX_REPLY {
         return Err(Failure::InvalidAnswer);
     }
@@ -34,49 +41,102 @@ pub fn parse(reply: &str, page: &str) -> Result<String, Failure> {
     let Ok(Value::Object(object)) = serde_json::from_str::<Value>(inner) else {
         return Err(Failure::InvalidAnswer);
     };
-    match (object.len(), object.get("title")) {
-        (1, Some(Value::String(title))) => clean(title, page),
-        _ => Err(Failure::InvalidAnswer),
+    if object.keys().any(|key| key != "title" && key != "source") {
+        return Err(Failure::InvalidAnswer);
     }
+    let title = match object.get("title") {
+        Some(Value::String(title)) => title.clone(),
+        _ => return Err(Failure::InvalidAnswer),
+    };
+    let source = match object.get("source") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(source)) => Some(source.clone()),
+        Some(_) => return Err(Failure::InvalidAnswer),
+    };
+    Ok((title, source))
 }
 
-/// `raw`, a model's title for a request that sent `page` (the prepared
-/// text), as the title part of a file name.
+/// The title and the sender (`None`: not given) of Apple's plain-text
+/// answer, as written: untrusted, not yet cleaned.
+///
+/// The answer is asked for as two lines, `Title: ...` and `Source: ...`.
+/// Blank lines, a `-` or `*` list mark and `**` around a line or a label are
+/// ignored. A line labelled `Title:` is the title, one labelled `Source:`,
+/// `Sender:` or `From:` the sender (any case); without labels the first line
+/// is the title and the second the sender. Any other line is ignored.
+#[must_use]
+pub fn parse_lines(answer: &str) -> (String, Option<String>) {
+    let mut title = None;
+    let mut source = None;
+    let mut plain = Vec::new();
+    for line in answer.lines() {
+        let line = line
+            .trim()
+            .trim_start_matches(['-', '*', ' '])
+            .trim_end_matches(['*', ' ']);
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = labelled(line, &["title"]) {
+            title.get_or_insert(rest);
+        } else if let Some(rest) = labelled(line, &["source", "sender", "from"]) {
+            source.get_or_insert(rest);
+        } else {
+            plain.push(line);
+        }
+    }
+    let mut plain = plain.into_iter();
+    let title = title.or_else(|| plain.next()).unwrap_or_default();
+    let source = source.or_else(|| plain.next());
+    (title.to_owned(), source.map(str::to_owned))
+}
+
+/// What follows `label:` at the start of `line` (any case, `**` around the
+/// label allowed), trimmed.
+fn labelled<'a>(line: &'a str, labels: &[&str]) -> Option<&'a str> {
+    let (head, rest) = line.split_once(':')?;
+    let head = head.trim().trim_matches('*').trim();
+    labels
+        .iter()
+        .any(|label| head.eq_ignore_ascii_case(label))
+        .then(|| rest.trim().trim_start_matches('*').trim())
+}
+
+/// `raw`, a model's title, as the title part of a file name.
 ///
 /// Control characters are dropped (a line break or tab becomes a space), as
 /// are zero-width characters and every Unicode bidirectional control
 /// (U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069); `/` and
 /// `:`, and the characters that look like them (fullwidth, small and other
-/// look-alike slashes and colons), become `-`; white space is collapsed to single
-/// spaces; one pair of double quotes around the whole title is removed;
-/// leading dots and spaces and trailing dots and spaces are
-/// stripped, as is one trailing file extension (`.pdf`, `.txt`, ...); one
-/// pair of angle brackets around the whole title, or around the whole issuer
-/// after its last ` from `, is removed when what it holds has a capital
-/// letter (a name the model wrapped in the instructions' `<sender>` style;
-/// a placeholder or a tag is lower case and stays, to be refused). What is
-/// left must be non-empty, hold no digit run (the rule of
-/// [`digits`](super::digits), the same that masks the request), no digit at
-/// all outside a form or notice identifier that the top of `page` labels as
-/// one (the rule of [`labels`](super::labels)), no `<` or `>` (a placeholder
-/// of the instructions copied, or markup), and pass [`validate_name`], the
-/// validator of `--name`. A title over [`MAX_CHARS`] characters is shortened
-/// ([`shorten`]) rather than refused.
+/// look-alike slashes and colons), become `-`; `&amp;` becomes `&` (the page
+/// text is sent with `<` and `>` escaped, and the model may echo an escape);
+/// a word that holds `##` (a number masked before it was sent) is dropped;
+/// white space is collapsed to single spaces; one pair of double quotes
+/// around the whole title is removed; leading dots and spaces and trailing
+/// dots and spaces are stripped, as is one trailing file extension (`.pdf`,
+/// `.txt`, ...); one pair of angle brackets around the whole title, or
+/// around the whole issuer after its last ` from `, is removed when what it
+/// holds has a capital letter (a name the model wrapped in brackets; a
+/// placeholder or a tag is lower case and stays, to be refused). What is
+/// left must be non-empty, hold no `<` or `>` (a placeholder copied, or
+/// markup), and pass [`validate_name`], the validator of `--name`. Digits are
+/// allowed. A title over [`MAX_CHARS`] characters is cut ([`cut`]) rather
+/// than refused.
 ///
 /// # Errors
 /// [`Failure::EmptyTitle`] for nothing left, [`Failure::RejectedTitle`] with
 /// the [`Rule`] for the other refusals.
-pub fn clean(raw: &str, page: &str) -> Result<String, Failure> {
-    clean_long(raw, page).map(|cleaned| cleaned.title)
+pub fn clean(raw: &str) -> Result<String, Failure> {
+    clean_long(raw).map(|cleaned| cleaned.title)
 }
 
 /// A title that [`clean_long`] accepted.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Cleaned {
-    /// The title within [`MAX_CHARS`]: as cleaned, or cut by [`shorten`].
+    /// The title within [`MAX_CHARS`]: as cleaned, or cut by [`cut`].
     pub title: String,
-    /// The whole cleaned title, when it was over [`MAX_CHARS`] and
-    /// [`shorten`] cut it to `title`.
+    /// The whole cleaned title, when it was over [`MAX_CHARS`] and [`cut`]
+    /// cut it to `title`.
     pub long: Option<String>,
 }
 
@@ -96,39 +156,122 @@ impl std::fmt::Debug for Cleaned {
 ///
 /// # Errors
 /// As [`clean`].
-pub fn clean_long(raw: &str, page: &str) -> Result<Cleaned, Failure> {
+pub fn clean_long(raw: &str) -> Result<Cleaned, Failure> {
     let whole = normalise(raw)?;
-    let cut = shorten(&whole).ok_or(Failure::RejectedTitle(Rule::TooLong))?;
-    let title = check(&cut, page)?;
+    // On the cut: a placeholder copied at the end of a long title is cut
+    // off, and the model may shorten the title without it.
+    let cut = cut(&whole, MAX_CHARS);
+    refuse_markup(&cut)?;
+    let title = check(&cut)?;
     let long = (whole.chars().count() > MAX_CHARS).then_some(whole);
     Ok(Cleaned { title, long })
 }
 
 /// As [`clean`], but a title over [`MAX_CHARS`] characters is refused
-/// ([`Rule::TooLong`]), not shortened: for a model's own shortening of a
-/// title, which must fit as it is.
+/// ([`Rule::TooLong`]), not cut: for a model's own shortening of a title,
+/// which must fit as it is.
 ///
 /// # Errors
 /// As [`clean`], and [`Rule::TooLong`] for any title over [`MAX_CHARS`].
-pub fn clean_within(raw: &str, page: &str) -> Result<String, Failure> {
+pub fn clean_within(raw: &str) -> Result<String, Failure> {
     let whole = normalise(raw)?;
     if whole.chars().count() > MAX_CHARS {
         return Err(Failure::RejectedTitle(Rule::TooLong));
     }
-    check(&whole, page)
+    refuse_markup(&whole)?;
+    check(&whole)
 }
 
 /// How many characters `raw` has once cleaned, before any length rule
-/// (`None` when it is empty or holds a digit run).
+/// (`None` when nothing is left).
 #[must_use]
 pub fn cleaned_chars(raw: &str) -> Option<usize> {
     normalise(raw).ok().map(|whole| whole.chars().count())
 }
 
+/// What the model's sender answer came to: a category only, never text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SenderAnswer {
+    /// The model named no sender (an empty answer or none).
+    None,
+    /// It wrote something that stands in for a name or cannot be part of a
+    /// file name ([`sender::is_placeholder`], angle brackets, an invalid
+    /// name): it counts as no sender.
+    Unusable,
+    /// It wrote a name with a word that the text it was given does not have
+    /// ([`sender::on_page`]): made up, so it counts as no sender.
+    NotOnPage,
+    /// A sender of this many characters, once cleaned.
+    Found(usize),
+}
+
+/// `raw`, a model's sender answer for a request that sent `page`, as the
+/// sender part of a file name: cleaned as [`clean`] cleans a title (no
+/// length rule: the name is fitted later, [`crate::scan::name::fit`]), and
+/// `None` with the category when it is empty, stands in for a name
+/// ([`sender::is_placeholder`]: brackets, a masked number, `Unknown`, `N/A`,
+/// a role or department with no name), is not a valid `--name`, or has a
+/// word that `page` does not have ([`sender::on_page`]). The title is never
+/// refused for its sender.
+#[must_use]
+pub fn clean_sender(raw: Option<&str>, page: &str) -> (Option<String>, SenderAnswer) {
+    let Some(raw) = raw.filter(|r| !r.trim().is_empty()) else {
+        return (None, SenderAnswer::None);
+    };
+    // Before cleaning, which takes brackets off a capitalised title: around
+    // a sender they mark a placeholder (`<Company Name>`), even a
+    // capitalised one.
+    if sender::is_placeholder(raw) {
+        return (None, SenderAnswer::Unusable);
+    }
+    let Ok(whole) = normalise(raw) else {
+        return (None, SenderAnswer::None);
+    };
+    if sender::is_placeholder(&whole) || refuse_markup(&whole).is_err() {
+        return (None, SenderAnswer::Unusable);
+    }
+    let Ok(name) = check(&whole) else {
+        return (None, SenderAnswer::Unusable);
+    };
+    if !sender::on_page(&name, page) {
+        return (None, SenderAnswer::NotOnPage);
+    }
+    let chars = name.chars().count();
+    (Some(name), SenderAnswer::Found(chars))
+}
+
+/// `title` without the sender the model repeated at its end after `from`,
+/// `at` or `by` (`Receipt for purchases at Greenleaf Market` with the sender
+/// `Greenleaf Market` becomes `Receipt for purchases`) or at its start
+/// (`Pay Station Receipt` with the sender `Pay Station` becomes `Receipt`),
+/// letter case aside; unchanged if nothing else would be left.
+#[must_use]
+pub fn without_sender(title: &str, sender: &str) -> String {
+    // Compared in lower case only where that keeps every byte offset.
+    let lower = title.to_lowercase();
+    let name = sender.to_lowercase();
+    if lower.len() != title.len() || name.len() != sender.len() {
+        return title.to_owned();
+    }
+    for joint in [" from ", " at ", " by "] {
+        let ending = format!("{joint}{name}");
+        let cut = title.len().saturating_sub(ending.len());
+        if lower.ends_with(&ending) && cut > 0 && title.is_char_boundary(cut) {
+            return title[..cut].trim_end().to_owned();
+        }
+    }
+    let opening = format!("{name} ");
+    let cut = opening.len();
+    if lower.starts_with(&opening) && lower.len() > cut && title.is_char_boundary(cut) {
+        return title[cut..].trim_start().to_owned();
+    }
+    title.to_owned()
+}
+
 /// `raw` cleaned as [`clean`] describes, before any length rule; refused when
-/// nothing is left or when it holds a digit run anywhere (a cut must not
-/// leave the head of a long number behind).
+/// nothing is left.
 fn normalise(raw: &str) -> Result<String, Failure> {
+    let raw = raw.replace("&amp;", "&").replace("&AMP;", "&");
     let mut text = String::with_capacity(raw.len());
     for c in raw.chars() {
         match c {
@@ -142,7 +285,11 @@ fn normalise(raw: &str) -> Result<String, Failure> {
             c => text.push(c),
         }
     }
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let collapsed = text
+        .split_whitespace()
+        .filter(|word| !word.contains("##"))
+        .collect::<Vec<_>>()
+        .join(" ");
     let unwrapped = unbracket(
         without_extension(
             unquote(&collapsed)
@@ -157,42 +304,33 @@ fn normalise(raw: &str) -> Result<String, Failure> {
     if whole.is_empty() {
         return Err(Failure::EmptyTitle);
     }
-    // The digit-run rule sees the whole title: a cut must not leave the head
-    // of a long number behind.
-    if super::digits::has_run(whole) {
-        return Err(Failure::RejectedTitle(Rule::DigitRun));
-    }
     Ok(whole.to_owned())
 }
 
-/// The rules for a title that fits: no `<` or `>`, no digit outside a
-/// labelled identifier of `page`, a valid `--name` (which it returns as
-/// [`validate_name`] gives it).
-fn check(title: &str, page: &str) -> Result<String, Failure> {
-    // The request writes `<` and `>` as `&lt;` and `&gt;`, and a model may
-    // copy a placeholder in that form.
-    let lower = title.to_lowercase();
-    if title.contains(['<', '>']) || lower.contains("&lt;") || lower.contains("&gt;") {
+/// Refuse `<` or `>`, or `&lt;` or `&gt;`: a placeholder of the instructions
+/// or of a form copied (the request writes `<` and `>` as `&lt;` and `&gt;`,
+/// and a model may copy that form), or markup.
+fn refuse_markup(text: &str) -> Result<(), Failure> {
+    let lower = text.to_lowercase();
+    if text.contains(['<', '>']) || lower.contains("&lt;") || lower.contains("&gt;") {
         return Err(Failure::RejectedTitle(Rule::Markup));
     }
-    if !super::labels::digits_are_labels(title, &super::labels::identifiers(page)) {
-        return Err(Failure::RejectedTitle(Rule::Digit));
-    }
+    Ok(())
+}
+
+/// The rule for a title that fits: a valid `--name` (which it returns as
+/// [`validate_name`] gives it).
+fn check(title: &str) -> Result<String, Failure> {
     validate_name(title).map_err(|_| Failure::RejectedTitle(Rule::Name))
 }
 
 /// Which check refused a title. A category only: it never holds text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rule {
-    /// Over [`MAX_CHARS`] characters even after [`shorten`] (one word that
-    /// long).
+    /// A model's shortening of a long title is over [`MAX_CHARS`]
+    /// characters ([`clean_within`]).
     TooLong,
-    /// A run of 5 or more digits ([`digits`](super::digits)).
-    DigitRun,
-    /// A digit outside a labelled identifier ([`labels`](super::labels)).
-    Digit,
-    /// `<` or `>`, or `&lt;` or `&gt;`: a placeholder of the instructions
-    /// copied, or markup.
+    /// `<` or `>`, or `&lt;` or `&gt;`: a placeholder copied, or markup.
     Markup,
     /// [`validate_name`] refused it (over the name's byte limit, a leading
     /// dot).
@@ -200,9 +338,6 @@ pub enum Rule {
     /// A model's shortening of a long title has a word the long title does
     /// not have ([`only_words_of`]).
     Added,
-    /// A model's shortening of a long title leaves out the issuer the long
-    /// title names ([`keeps_issuer`]).
-    Issuer,
 }
 
 impl Rule {
@@ -211,48 +346,22 @@ impl Rule {
     pub fn label(self) -> &'static str {
         match self {
             Self::TooLong => "too long",
-            Self::DigitRun => "a run of digits",
-            Self::Digit => "a digit that is not a labelled identifier",
             Self::Markup => "angle brackets",
             Self::Name => "not a valid file name",
             Self::Added => "a word that is not in the long title",
-            Self::Issuer => "the issuer left out",
         }
     }
 }
 
 /// Whether every word of `short` is a word of `long` (letter case aside),
 /// leaving out what `long` has between angle brackets, written as such or as
-/// `&lt;` and `&gt;` (a copied placeholder such as `<agency>` is no word of
-/// the title). A word is a run of letters and digits; punctuation and order
-/// do not count. So a model's shortening of a title can leave words out but
-/// cannot add, abbreviate or reword one.
+/// `&lt;` and `&gt;`. A word is a run of letters and digits; punctuation and
+/// order do not count. So a model's shortening of a title can leave words
+/// out but cannot add, abbreviate or reword one.
 #[must_use]
 pub fn only_words_of(short: &str, long: &str) -> bool {
     let allowed = words(&without_placeholders(long));
     words(short).iter().all(|w| allowed.contains(w))
-}
-
-/// Whether `short`, a model's shortening of `long`, still names the issuer
-/// that `long` names after its last ` from ` (the form the naming
-/// instructions ask for): it must hold at least one word of the issuer that
-/// is not a connecting word ([`DANGLING`]) and not a word of the title before
-/// ` from `. True when `long` has no ` from `, or when its issuer has no
-/// such word (a copied placeholder such as `<agency>` is none). Measured: the
-/// model, asked to shorten a letter's `<kind> from <sender>` title, left the
-/// sender out in most answers, which then said less than the cut.
-#[must_use]
-pub fn keeps_issuer(short: &str, long: &str) -> bool {
-    let long = without_placeholders(long);
-    let Some(at) = long.rfind(" from ") else {
-        return true;
-    };
-    let head = words(&long[..at]);
-    let issuer: Vec<String> = words(&long[at + " from ".len()..])
-        .into_iter()
-        .filter(|w| !DANGLING.contains(&w.as_str()) && !head.contains(w))
-        .collect();
-    issuer.is_empty() || words(short).iter().any(|w| issuer.contains(w))
 }
 
 /// `text` in lower case without what it has between angle brackets, written
@@ -283,69 +392,59 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Words that do not end a shortened title: a cut after one of them reads as
-/// cut.
-const DANGLING: [&str; 16] = [
+/// Words that do not end a shortened title or sender: a cut after one of
+/// them reads as cut.
+pub(crate) const DANGLING: [&str; 16] = [
     "a", "an", "and", "at", "by", "for", "from", "in", "of", "on", "or", "the", "to", "under",
     "with", "&",
 ];
 
-/// `title` within [`MAX_CHARS`] characters: as it is if it fits; otherwise
-/// first without the issuer's subdivision (after its last ` from `, the text
-/// from the first comma on: `Department of Labor, Unemployment Division`
-/// becomes `Department of Labor`), then if still too long cut after its last
-/// whole word that fits, without trailing connecting words ([`DANGLING`])
-/// and punctuation. `None` when no whole word fits (one word longer than the
-/// limit).
+/// `title` within `room` characters: as it is if it fits; otherwise cut
+/// after its last whole word that fits, without trailing connecting words
+/// ([`DANGLING`]: `of`, `from`, `and`, `for`, `the`, ...) and punctuation.
+/// When not even its first word fits, that word is cut at `room`
+/// characters: length alone never leaves nothing.
 #[must_use]
-pub fn shorten(title: &str) -> Option<String> {
-    let fits = |t: &str| t.chars().count() <= MAX_CHARS;
-    if fits(title) {
-        return Some(title.to_owned());
+pub fn cut(title: &str, room: usize) -> String {
+    if title.chars().count() <= room {
+        return title.to_owned();
     }
-    let mut text = title.to_owned();
-    if let Some(at) = text.rfind(" from ") {
-        let issuer_from = at + " from ".len();
-        if let Some(comma) = text[issuer_from..].find(',') {
-            text.truncate(issuer_from + comma);
-        }
+    let words = sender::cut_words(title, room);
+    if words.is_empty() {
+        title
+            .chars()
+            .take(room)
+            .collect::<String>()
+            .trim()
+            .to_owned()
+    } else {
+        words
     }
-    if fits(&text) {
-        return Some(text);
-    }
-    let mut words: Vec<&str> = Vec::new();
-    let mut count = 0;
-    for word in text.split(' ') {
-        let more = word.chars().count() + usize::from(!words.is_empty());
-        if count + more > MAX_CHARS {
-            break;
-        }
-        count += more;
-        words.push(word);
-    }
-    while let Some(last) = words.last() {
-        let bare = last.trim_end_matches([',', ';', '-', '.']);
-        if bare.is_empty() || DANGLING.contains(&bare.to_lowercase().as_str()) {
-            words.pop();
-        } else {
-            break;
-        }
-    }
-    let cut = words.join(" ");
-    let cut = cut.trim_end_matches([',', ';', '-', '.', ' ']);
-    (!cut.is_empty()).then(|| cut.to_owned())
 }
 
-/// `title` without one pair of angle brackets around all of it, or around
-/// all of the issuer after its last ` from `, when the bracketed text holds
-/// a capital letter and no other bracket.
+/// `title` without one pair of angle brackets around all of it (written as
+/// such or as `&lt;` and `&gt;`, the form the page text is sent in), or
+/// around all of the issuer after its last ` from `, when the bracketed text
+/// holds a capital letter and no other bracket.
 fn unbracket(title: &str) -> String {
     let named = |inner: &str| {
+        let lower = inner.to_lowercase();
         !inner.trim().is_empty()
             && !inner.contains(['<', '>'])
+            && !lower.contains("&lt;")
+            && !lower.contains("&gt;")
             && inner.chars().any(char::is_uppercase)
     };
-    if let Some(inner) = title.strip_prefix('<').and_then(|t| t.strip_suffix('>'))
+    let escaped = title
+        .get(..4)
+        .filter(|head| head.eq_ignore_ascii_case("&lt;"))
+        .and_then(|_| title.get(title.len().saturating_sub(4)..))
+        .filter(|tail| tail.eq_ignore_ascii_case("&gt;") && title.len() >= 8)
+        .map(|_| &title[4..title.len() - 4]);
+    if let Some(inner) = title
+        .strip_prefix('<')
+        .and_then(|t| t.strip_suffix('>'))
+        .or(escaped)
         && named(inner)
     {
         return inner.trim().to_owned();

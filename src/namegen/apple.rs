@@ -44,13 +44,14 @@
 //! prompt fits the request's token budget
 //! ([`TOKEN_BUDGET`](super::request::TOKEN_BUDGET)) and, with 256 tokens for
 //! the answer, the context window, and then
-//! asks for a plain text answer of at most 64 tokens under Apple's default
-//! guardrails, with greedy sampling (the same text gives the same name). A
-//! plain answer, not a guided-generation schema: on made-up sensitive pages
-//! the schema was refused where plain text was not, under either guardrail
-//! setting (DESIGN.md, "Model-written names"). The instructions are the
-//! system role, the page text is in the prompt. The answer goes through the
-//! same cleaning and checks as every other model's title.
+//! asks for a plain text answer of at most 96 tokens under Apple's default
+//! guardrails, with greedy sampling (the same text gives the same name): for
+//! naming, a title line and a source line. A plain answer, not a
+//! guided-generation schema: on made-up pages the schema was refused where
+//! plain text was not, under either guardrail setting, for a title alone and
+//! for a title and a source (DESIGN.md, "Model-written names"). The
+//! instructions are the system role, the page text is in the prompt. The
+//! answer goes through the same cleaning and checks as every other model's.
 //!
 //! # Failures
 //!

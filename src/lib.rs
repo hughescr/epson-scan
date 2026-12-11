@@ -18,8 +18,9 @@
 //! the sheet showing through the paper (`--bleed-through`) is in [`bleed`]. How
 //! output files are staged and published without replacing anything is in
 //! [`publish`]. The step that asks a larger hosted model to settle the words
-//! the readers disputed is in [`tiebreak`]. The model-written document title
-//! (`--name-model`, Apple's on-device model by default) is in [`namegen`]. The one-shot `scand scan` command
+//! the readers disputed is in [`tiebreak`]. The model-written document name,
+//! title and sender (`--name-model`, Apple's on-device model by default), is
+//! in [`namegen`]. The one-shot `scand scan` command
 //! (scan the feeder, spool the sides, drop blank ones, process and publish one
 //! PDF) is in [`scan`]; its job spool is in [`spool`] and its blank-side rule
 //! in [`blank`]. The background service that ties these together, `scand

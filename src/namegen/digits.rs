@@ -1,6 +1,6 @@
-//! The one rule for long digit runs, shared by the request (which masks them
-//! before page text is sent) and the title check (which rejects a title that
-//! has one).
+//! The rule for long digit runs, which the request masks before page text
+//! is sent to a name model ([`super::request::prepare`]). A title may hold
+//! digits: this rule is not applied to it.
 //!
 //! A run is [`MIN_RUN`] or more digits in a row, where two digits are in a
 //! row if nothing is between them, or only joiners: spaces of any kind (the

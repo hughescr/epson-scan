@@ -4,7 +4,9 @@
 use std::time::Duration;
 
 use super::testkit::Scripted;
-use super::{DEFAULT_TIMEOUT, Failure, NameContext, Rule, build, parse_timeout, request, title};
+use super::{
+    DEFAULT_TIMEOUT, Failure, NameContext, Rule, SenderAnswer, build, parse_timeout, request, title,
+};
 use crate::reader::{ReadError, SpecError};
 
 /// Five words or more, so the model is asked.
@@ -30,8 +32,85 @@ fn the_suggestion_is_the_cleaned_title_alone() {
     let model = Scripted::titling("Acme Bank Savings Statement");
     let name = model.namer().suggest(LETTER).unwrap();
     // No date: the file name's date comes from the scan time
-    // (`scan::name::base_name`).
-    assert_eq!(name, "Acme Bank Savings Statement");
+    // (`scan::name::file_name`).
+    assert_eq!(name.title, "Acme Bank Savings Statement");
+    assert_eq!(name.sender, None);
+}
+
+#[test]
+fn a_readers_source_is_the_sender_when_the_page_prints_it() {
+    let model = Scripted::answering(r#"{"title":"Savings Statement","source":"Acme Bank"}"#);
+    let namer = model.namer();
+    let name = namer.suggest(LETTER).unwrap();
+    assert_eq!(name.title, "Savings Statement");
+    assert_eq!(name.sender.as_deref(), Some("Acme Bank"));
+    let sent = namer.sent().unwrap();
+    assert_eq!(sent.sender, Some(SenderAnswer::Found(9)));
+    assert_eq!(sent.title_chars, Some(17));
+    // Empty, null or absent: no sender, and the title stands alone.
+    for reply in [
+        r#"{"title":"Savings Statement","source":""}"#,
+        r#"{"title":"Savings Statement","source":null}"#,
+        r#"{"title":"Savings Statement"}"#,
+    ] {
+        let model = Scripted::answering(reply);
+        let namer = model.namer();
+        let name = namer.suggest(LETTER).unwrap();
+        assert_eq!(name.sender, None, "{reply}");
+        assert_eq!(namer.sent().unwrap().sender, Some(SenderAnswer::None));
+    }
+}
+
+#[test]
+fn a_placeholder_or_made_up_sender_is_no_sender_and_the_title_is_kept() {
+    for (source, why) in [
+        ("<Company Name>", SenderAnswer::Unusable),
+        ("&lt;agency&gt;", SenderAnswer::Unusable),
+        ("Unknown", SenderAnswer::Unusable),
+        ("N/A", SenderAnswer::Unusable),
+        ("Customer Care Department", SenderAnswer::Unusable),
+        // Not a word of the page.
+        ("Home Depot", SenderAnswer::NotOnPage),
+        ("Acme Trust Bank", SenderAnswer::NotOnPage),
+    ] {
+        let reply = serde_json::json!({ "title": "Savings Statement", "source": source });
+        let model = Scripted::answering(&reply.to_string());
+        let namer = model.namer();
+        let name = namer.suggest(LETTER).unwrap();
+        assert_eq!(name.title, "Savings Statement", "{source}");
+        assert_eq!(name.sender, None, "{source}");
+        assert_eq!(namer.sent().unwrap().sender, Some(why), "{source}");
+    }
+}
+
+#[test]
+fn a_sender_repeated_at_the_end_of_the_title_is_left_off_it() {
+    let model =
+        Scripted::answering(r#"{"title":"Monthly Statement from ACME BANK","source":"Acme Bank"}"#);
+    let name = model.namer().suggest(LETTER).unwrap();
+    assert_eq!(name.title, "Monthly Statement");
+    assert_eq!(name.sender.as_deref(), Some("Acme Bank"));
+    assert_eq!(
+        title::without_sender(
+            "Receipt for purchases at Greenleaf Market",
+            "Greenleaf Market"
+        ),
+        "Receipt for purchases"
+    );
+    assert_eq!(
+        title::without_sender("PAY STATION RECEIPT", "Pay Station"),
+        "RECEIPT"
+    );
+    // Not when nothing else would be left, nor in the middle.
+    assert_eq!(title::without_sender("Acme Bank", "Acme Bank"), "Acme Bank");
+    assert_eq!(
+        title::without_sender("Acme Bankers Note", "Acme Bank"),
+        "Acme Bankers Note"
+    );
+    assert_eq!(
+        title::without_sender("Letter from Acme Bank about fees", "Acme Bank"),
+        "Letter from Acme Bank about fees"
+    );
 }
 
 #[test]
@@ -43,7 +122,7 @@ fn one_code_fence_around_the_object_is_tolerated() {
     ] {
         let model = Scripted::answering(reply);
         assert_eq!(
-            model.namer().suggest(LETTER).unwrap(),
+            model.namer().suggest(LETTER).unwrap().title,
             "Acme Bank Statement",
             "{reply:?}"
         );
@@ -61,7 +140,7 @@ fn json_escapes_in_the_title_are_decoded() {
     assert!(reply.contains('\\'));
     let model = Scripted::answering(&reply);
     assert_eq!(
-        model.namer().suggest(LETTER).unwrap(),
+        model.namer().suggest(LETTER).unwrap().title,
         "Caf\u{e9} \"Roma\" Rechnung"
     );
 }
@@ -80,8 +159,19 @@ fn the_instructions_are_in_the_system_role_only_and_no_image_is_sent() {
     assert_eq!(asked.system, request::SYSTEM);
     assert!(!asked.system.contains("SENTINELPAGE"));
     assert!(asked.text.contains("SENTINELPAGE"));
-    // The instructions say what the title is to be and how to answer.
-    for needle in ["8 words", "title", "JSON", "language", "date", "account"] {
+    // The instructions say what the title and the source are to be and how
+    // to answer.
+    for needle in [
+        "8 words",
+        "title",
+        "source",
+        "JSON",
+        "\"source\"",
+        "language",
+        "date",
+        "account",
+        "not on the page",
+    ] {
         assert!(
             request::SYSTEM.contains(needle),
             "{needle:?} is not in {:?}",
@@ -340,8 +430,12 @@ fn every_failure_has_its_category_and_is_counted() {
         ),
         (Ok("{\"title\":\"..\"}".to_owned()), Failure::EmptyTitle),
         (
-            Ok("{\"title\":\"Invoice 123456\"}".to_owned()),
-            Failure::RejectedTitle(Rule::DigitRun),
+            Ok("{\"title\":\"Receipt from <shop>\"}".to_owned()),
+            Failure::RejectedTitle(Rule::Markup),
+        ),
+        (
+            Ok("{\"title\":\"Receipt\",\"source\":5}".to_owned()),
+            Failure::InvalidAnswer,
         ),
     ];
     let model = Scripted::new(cases.iter().map(|(reply, _)| reply.clone()).collect());
@@ -399,28 +493,17 @@ fn the_failure_labels_hold_no_text() {
     assert_eq!(Failure::Timeout.to_string(), "timeout");
     // A rejected title names its rule, and every rule is counted as one
     // category.
-    let rules: Vec<String> = [
-        Rule::TooLong,
-        Rule::DigitRun,
-        Rule::Digit,
-        Rule::Markup,
-        Rule::Name,
-        Rule::Added,
-        Rule::Issuer,
-    ]
-    .iter()
-    .map(|&r| Failure::RejectedTitle(r).to_string())
-    .collect();
+    let rules: Vec<String> = [Rule::TooLong, Rule::Markup, Rule::Name, Rule::Added]
+        .iter()
+        .map(|&r| Failure::RejectedTitle(r).to_string())
+        .collect();
     assert_eq!(
         rules,
         [
             "rejected title: too long",
-            "rejected title: a run of digits",
-            "rejected title: a digit that is not a labelled identifier",
             "rejected title: angle brackets",
             "rejected title: not a valid file name",
             "rejected title: a word that is not in the long title",
-            "rejected title: the issuer left out",
         ]
     );
 }
@@ -441,9 +524,12 @@ fn prose_extra_keys_and_trailing_text_make_the_answer_invalid() {
         "null",
         "\"Acme Bank\"",
         "Acme Bank",
+        "{\"source\":\"Acme Bank\"}",
+        "{\"title\":\"Statement\",\"source\":[\"Acme\"]}",
+        "{\"title\":\"Statement\",\"sender\":\"Acme\"}",
     ] {
         assert_eq!(
-            title::parse(reply, LETTER),
+            title::parse(reply),
             Err(Failure::InvalidAnswer),
             "{reply:?}"
         );
@@ -453,7 +539,44 @@ fn prose_extra_keys_and_trailing_text_make_the_answer_invalid() {
 #[test]
 fn a_huge_reply_is_invalid() {
     let reply = format!("{{\"title\":\"{}\"}}", "a".repeat(100_000));
-    assert_eq!(title::parse(&reply, LETTER), Err(Failure::InvalidAnswer));
+    assert_eq!(title::parse(&reply), Err(Failure::InvalidAnswer));
+}
+
+#[test]
+fn apples_two_lines_are_read_with_or_without_labels() {
+    let pair = |title: &str, source: Option<&str>| (title.to_owned(), source.map(str::to_owned));
+    for (answer, expected) in [
+        (
+            "Title: Change to Branch Hours\nSource: Northgate Federal Savings",
+            pair("Change to Branch Hours", Some("Northgate Federal Savings")),
+        ),
+        // Measured forms: no labels, trailing spaces, an empty source.
+        (
+            "Change to branch hours  \nNorthgate Federal Savings",
+            pair("Change to branch hours", Some("Northgate Federal Savings")),
+        ),
+        ("Title: To-do list\nSource:", pair("To-do list", Some(""))),
+        (
+            "Title: To-do list\nSource:   ",
+            pair("To-do list", Some("")),
+        ),
+        ("To-do list", pair("To-do list", None)),
+        (
+            "**Title:** Receipt\n**Source:** Pecan Row Grocers\n",
+            pair("Receipt", Some("Pecan Row Grocers")),
+        ),
+        (
+            "\n- Source: Acme Bank\n- Title: Statement\nThanks!",
+            pair("Statement", Some("Acme Bank")),
+        ),
+        (
+            "SOURCE: Acme Bank\nStatement",
+            pair("Statement", Some("Acme Bank")),
+        ),
+        ("", pair("", None)),
+    ] {
+        assert_eq!(title::parse_lines(answer), expected, "{answer:?}");
+    }
 }
 
 #[test]
@@ -495,15 +618,23 @@ fn hostile_titles_are_cleaned() {
         ("a\u{2215}b\u{2044}c\u{29f8}d", "a-b-c-d"),
         ("a\u{fe55}b\u{2236}c\u{a789}d", "a-b-c-d"),
     ] {
-        assert_eq!(title::clean(raw, LETTER).as_deref(), Ok(cleaned), "{raw:?}");
+        assert_eq!(title::clean(raw).as_deref(), Ok(cleaned), "{raw:?}");
+    }
+    // The model may echo the page's escapes, and copy a masked number.
+    for (raw, cleaned) in [
+        (
+            "Receipt from Hollis &amp; Crane",
+            "Receipt from Hollis & Crane",
+        ),
+        ("Commercial Invoice BW-####-######", "Commercial Invoice"),
+        ("&lt;PAY STATION RECEIPT&gt;", "PAY STATION RECEIPT"),
+    ] {
+        assert_eq!(title::clean(raw).as_deref(), Ok(cleaned), "{raw:?}");
     }
 }
 
 #[test]
 fn hostile_titles_are_rejected_by_their_rule() {
-    let long = "a".repeat(300);
-    let eighty = "a".repeat(80);
-    let eighty_one = "a".repeat(81);
     let rejected = Failure::RejectedTitle;
     for (raw, why) in [
         ("", Failure::EmptyTitle),
@@ -511,27 +642,7 @@ fn hostile_titles_are_rejected_by_their_rule() {
         ("..", Failure::EmptyTitle),
         ("...", Failure::EmptyTitle),
         ("\u{0}\u{7}", Failure::EmptyTitle),
-        // One word over the limit cannot be shortened.
-        (long.as_str(), rejected(Rule::TooLong)),
-        (eighty_one.as_str(), rejected(Rule::TooLong)),
-        ("Invoice 12345", rejected(Rule::DigitRun)),
-        ("Invoice 1234567890", rejected(Rule::DigitRun)),
-        ("12345 Invoice", rejected(Rule::DigitRun)),
-        // The same digit-run rule as the request: joined runs count.
-        ("Account 1234-5678", rejected(Rule::DigitRun)),
-        ("Account 12 345", rejected(Rule::DigitRun)),
-        ("Account 12.345", rejected(Rule::DigitRun)),
-        ("Ref 12\u{202f}345", rejected(Rule::DigitRun)),
-        ("Ref 12\u{2014}345", rejected(Rule::DigitRun)),
-        // A slash becomes a hyphen before the check, so it joins.
-        ("Ref 12/345", rejected(Rule::DigitRun)),
-        // Short digits too, unless the page labels them as a form or notice
-        // identifier (this page labels none).
-        ("Invoice 1234 and 5678", rejected(Rule::Digit)),
-        ("Form 1040 for 2025", rejected(Rule::Digit)),
-        ("Statement Q1", rejected(Rule::Digit)),
-        ("Page 1 of 2", rejected(Rule::Digit)),
-        ("Receipt from 7-Eleven", rejected(Rule::Digit)),
+        ("#### ######", Failure::EmptyTitle),
         // Angle brackets: a placeholder of the instructions, copied (lower
         // case), or markup.
         ("Receipt from <shop>", rejected(Rule::Markup)),
@@ -541,25 +652,53 @@ fn hostile_titles_are_rejected_by_their_rule() {
         // The same, in the escaped form the request uses for page text.
         ("Statement from &lt;agency&gt;", rejected(Rule::Markup)),
         ("Statement from &LT;bank", rejected(Rule::Markup)),
+        ("&lt;agency&gt;", rejected(Rule::Markup)),
     ] {
-        assert_eq!(title::clean(raw, LETTER), Err(why), "{raw:?}");
+        assert_eq!(title::clean(raw), Err(why), "{raw:?}");
     }
-    assert_eq!(
-        title::clean(&eighty, LETTER).as_deref(),
-        Ok(eighty.as_str())
-    );
 }
 
 #[test]
-fn a_long_title_is_shortened_not_rejected() {
-    for (raw, shortened) in [
-        // The issuer's subdivision after a comma goes first.
+fn numbers_are_allowed_in_a_title() {
+    // A run of digits, a year, a form, a chapter, a case number, a name with
+    // a digit: all kept as the model wrote them.
+    for raw in [
+        "Invoice 4471",
+        "Invoice 123456",
+        "2026 Property Tax Bill",
+        "Form 1095-C",
+        "Order of Discharge, Chapter 7",
+        "Small Claims Summons, Case 26-SC-0417",
+        "Receipt from 7-Eleven",
+        "Q3 2026 Quarterly Account Statement",
+        "Account 1234-5678",
+    ] {
+        assert_eq!(title::clean(raw).as_deref(), Ok(raw), "{raw:?}");
+    }
+}
+
+#[test]
+fn length_alone_never_refuses_a_title() {
+    let eighty = "a".repeat(80);
+    assert_eq!(title::clean(&eighty).as_deref(), Ok(eighty.as_str()));
+    // One word over the limit is cut at the limit.
+    for word in ["a".repeat(81), "a".repeat(300)] {
+        let cleaned = title::clean_long(&word).unwrap();
+        assert_eq!(cleaned.title, "a".repeat(80));
+        assert_eq!(cleaned.long.as_deref(), Some(word.as_str()));
+    }
+}
+
+#[test]
+fn a_long_title_is_cut_at_a_word_boundary_not_rejected() {
+    for (raw, cut) in [
+        // The last whole words that fit, without a dangling word: nothing
+        // is assumed about the title's parts.
         (
             "Monetary Benefit Determination from State Department of Labor, Unemployment \
              Insurance Division",
-            "Monetary Benefit Determination from State Department of Labor",
+            "Monetary Benefit Determination from State Department of Labor, Unemployment",
         ),
-        // Then the last whole words that fit, without a dangling word.
         (
             "Notice of Nonrenewal of Your Personal Automobile Insurance Policy from Pinnacle \
              Crest Property and Casualty Insurance Company of North America",
@@ -572,77 +711,76 @@ fn a_long_title_is_shortened_not_rejected() {
         ),
     ] {
         assert!(raw.chars().count() > title::MAX_CHARS, "{raw}");
-        let cleaned = title::clean(raw, LETTER).unwrap();
-        assert_eq!(cleaned, shortened, "{raw:?}");
+        let cleaned = title::clean(raw).unwrap();
+        assert_eq!(cleaned, cut, "{raw:?}");
         assert!(cleaned.chars().count() <= title::MAX_CHARS);
     }
     // A title that fits is left alone, commas and all.
     let fits = "Statement from Acme Bank, Savings Division";
-    assert_eq!(title::clean(fits, LETTER).as_deref(), Ok(fits));
-    // A digit cut off by the shortening does not refuse the title, but a run
-    // of digits anywhere in the whole title does.
-    let tail_run = format!("{} 12345", "Statement from Acme Bank".repeat(4));
-    assert_eq!(
-        title::clean(&tail_run, LETTER),
-        Err(Failure::RejectedTitle(Rule::DigitRun))
-    );
-    assert_eq!(title::shorten(&"x".repeat(81)), None);
+    assert_eq!(title::clean(fits).as_deref(), Ok(fits));
+    // No dangling connecting word at the cut.
+    for word in ["of", "from", "and", "for", "the"] {
+        let raw = format!("{} {word} Something Long", "Word ".repeat(15).trim());
+        let cut = title::cut(&raw, 80);
+        assert_eq!(cut, "Word ".repeat(15).trim(), "{raw}");
+    }
 }
 
 #[test]
 fn a_long_title_is_kept_whole_beside_its_cut_for_the_shortening_request() {
     let raw = "Monetary Benefit Determination from State Department of Labor, Unemployment \
                Insurance Division";
-    let cleaned = title::clean_long(raw, LETTER).unwrap();
+    let cleaned = title::clean_long(raw).unwrap();
     assert_eq!(
         cleaned.title,
-        "Monetary Benefit Determination from State Department of Labor"
+        "Monetary Benefit Determination from State Department of Labor, Unemployment"
     );
     assert_eq!(cleaned.long.as_deref(), Some(raw));
     // `Debug` shows sizes only.
     assert!(!format!("{cleaned:?}").contains("Labor"));
     // A title that fits has no long form; `clean` is the same title.
-    let fits = title::clean_long("Statement from Acme Bank", LETTER).unwrap();
+    let fits = title::clean_long("Statement from Acme Bank").unwrap();
     assert_eq!(fits.long, None);
-    assert_eq!(title::clean(raw, LETTER).unwrap(), cleaned.title);
-    // The rules are applied as `clean` applies them.
+    assert_eq!(title::clean(raw).unwrap(), cleaned.title);
+    // The rules are applied as `clean` applies them, to what the cut keeps.
     assert_eq!(
-        title::clean_long(&format!("{raw} 12345"), LETTER),
-        Err(Failure::RejectedTitle(Rule::DigitRun))
+        title::clean_long(&format!("Notice from <agency>: {raw}")),
+        Err(Failure::RejectedTitle(Rule::Markup))
     );
+    let tail = title::clean_long(&format!("{raw} from <agency>")).unwrap();
+    assert_eq!(tail.title, cleaned.title);
 }
 
 #[test]
 fn a_shortened_title_must_fit_as_it_is() {
     let eighty = "a".repeat(80);
-    assert_eq!(
-        title::clean_within(&eighty, LETTER).as_deref(),
-        Ok(eighty.as_str())
-    );
+    assert_eq!(title::clean_within(&eighty).as_deref(), Ok(eighty.as_str()));
     let long =
         "Notice of Nonrenewal of Your Personal Automobile Insurance Policy from Pinnacle Crest";
     assert!(long.chars().count() > title::MAX_CHARS);
     assert_eq!(
-        title::clean_within(long, LETTER),
+        title::clean_within(long),
         Err(Failure::RejectedTitle(Rule::TooLong))
     );
     assert_eq!(title::cleaned_chars(long), Some(long.chars().count()));
     assert_eq!(title::cleaned_chars("  \"Acme\"  "), Some(4));
-    // Every other rule as for any title.
+    // Every other rule as for any title; digits are fine.
     for (raw, why) in [
         ("  ", Failure::EmptyTitle),
-        ("Invoice 12345", Failure::RejectedTitle(Rule::DigitRun)),
-        ("Statement 2026", Failure::RejectedTitle(Rule::Digit)),
         ("Receipt from <shop>", Failure::RejectedTitle(Rule::Markup)),
         (
             "Receipt from &lt;shop&gt;",
             Failure::RejectedTitle(Rule::Markup),
         ),
     ] {
-        assert_eq!(title::clean_within(raw, LETTER), Err(why), "{raw:?}");
+        assert_eq!(title::clean_within(raw), Err(why), "{raw:?}");
     }
     assert_eq!(
-        title::clean_within("Acme/Bank: Statement.pdf", LETTER).as_deref(),
+        title::clean_within("Statement 2026").as_deref(),
+        Ok("Statement 2026")
+    );
+    assert_eq!(
+        title::clean_within("Acme/Bank: Statement.pdf").as_deref(),
         Ok("Acme-Bank- Statement")
     );
 }
@@ -686,63 +824,27 @@ fn a_shortened_title_may_only_leave_words_out() {
 }
 
 #[test]
-fn a_shortened_title_keeps_the_issuer_the_long_title_names() {
-    let long = "Notice of Nonrenewal of Personal Automobile Insurance Policy from Pinnacle \
-                Crest Property and Casualty Insurance Company";
-    assert!(title::keeps_issuer(
-        "Notice of Nonrenewal from Pinnacle Crest",
-        long
-    ));
-    assert!(title::keeps_issuer("Casualty Company Nonrenewal", long));
-    assert!(title::keeps_issuer(
-        "Notice of Nonrenewal and Property",
-        long
-    ));
-    // Dropped, or kept only through words the kind of document shares with
-    // it or connecting words.
-    assert!(!title::keeps_issuer(
-        "Notice of Nonrenewal of Personal Automobile Insurance",
-        long
-    ));
-    assert!(!title::keeps_issuer(
-        "Notice of Nonrenewal of the Policy and",
-        long
-    ));
-    // No issuer to keep: no `from`, or a copied placeholder.
-    for long in [
-        "Worksheet for Estimating Deductible Home Office Expenses and Vehicle Mileage Totals",
-        "Receipt for Payment of Tuition and Registration Fees from <school>",
-        "Receipt for Payment of Tuition and Registration Fees from &lt;school&gt;",
-    ] {
-        assert!(title::keeps_issuer("Worksheet", long), "{long}");
-    }
-    // The last `from` names the issuer, in any letter case.
-    let long = "Application for Exemption From Jury Service from Riverside County Court";
-    assert!(!title::keeps_issuer(
-        "Application for Exemption From Jury Service",
-        long
-    ));
-    assert!(title::keeps_issuer(
-        "Jury Service Exemption from Riverside County",
-        long
-    ));
-}
-
-#[test]
-fn a_reader_models_long_title_is_cut_without_a_second_request() {
-    let raw = "Monetary Benefit Determination from State Department of Labor, Unemployment \
-               Insurance Division";
+fn a_reader_models_long_title_is_cut_without_a_second_request_and_without_a_sender() {
+    let raw = "Monetary Benefit Determination and Notice of Your Appeal Rights for the \
+               Unemployment Insurance Claim";
     let model = Scripted::new(vec![
-        Ok(serde_json::json!({ "title": raw }).to_string()),
+        Ok(serde_json::json!({ "title": raw, "source": "Acme Bank" }).to_string()),
         Ok(serde_json::json!({ "title": "Never" }).to_string()),
     ]);
     let namer = model.namer();
+    let name = namer.suggest(LETTER).unwrap();
+    // Cut after `the`, then without the dangling `for the`.
     assert_eq!(
-        namer.suggest(LETTER).as_deref(),
-        Ok("Monetary Benefit Determination from State Department of Labor")
+        name.title,
+        "Monetary Benefit Determination and Notice of Your Appeal Rights"
     );
+    // The title alone is over the limit: the name has no sender.
+    assert_eq!(name.sender, None);
     assert_eq!(model.calls(), 1);
-    assert_eq!(namer.sent().unwrap().shortening, None);
+    let sent = namer.sent().unwrap();
+    assert_eq!(sent.shortening, None);
+    assert_eq!(sent.sender, Some(SenderAnswer::Found(9)));
+    assert_eq!(sent.title_chars, Some(raw.chars().count()));
 }
 
 #[test]
@@ -761,7 +863,7 @@ fn angle_brackets_around_a_name_are_removed() {
             "Receipt from Corner Market",
         ),
     ] {
-        assert_eq!(title::clean(raw, LETTER).as_deref(), Ok(cleaned), "{raw:?}");
+        assert_eq!(title::clean(raw).as_deref(), Ok(cleaned), "{raw:?}");
     }
 }
 
@@ -769,7 +871,7 @@ fn angle_brackets_around_a_name_are_removed() {
 fn the_length_is_in_characters() {
     let title = "\u{e9}".repeat(80);
     assert!(title.len() > 80);
-    assert_eq!(title::clean(&title, LETTER).as_deref(), Ok(title.as_str()));
+    assert_eq!(title::clean(&title).as_deref(), Ok(title.as_str()));
 }
 
 #[test]
@@ -779,12 +881,30 @@ fn a_title_over_the_name_limit_is_rejected() {
     let fits = "\u{1f4c4}".repeat(50);
     assert_eq!(fits.len(), 200);
     let model = Scripted::titling(&fits);
-    assert_eq!(model.namer().suggest(LETTER).unwrap(), fits);
+    assert_eq!(model.namer().suggest(LETTER).unwrap().title, fits);
     let over = "\u{1f4c4}".repeat(51);
-    let rejected = Err(Failure::RejectedTitle(Rule::Name));
-    assert_eq!(title::clean(&over, LETTER), rejected);
+    let rejected = Failure::RejectedTitle(Rule::Name);
+    assert_eq!(title::clean(&over), Err(rejected));
     let model = Scripted::titling(&over);
-    assert_eq!(model.namer().suggest(LETTER), rejected);
+    assert_eq!(model.namer().suggest(LETTER), Err(rejected));
+}
+
+#[test]
+fn a_sender_that_is_not_a_valid_name_is_no_sender() {
+    let page = format!("{} Acme Bank statement words", "\u{1f4c4}".repeat(60));
+    assert_eq!(
+        title::clean_sender(Some(&"\u{1f4c4}".repeat(60)), &page),
+        (None, SenderAnswer::Unusable)
+    );
+    assert_eq!(
+        title::clean_sender(Some("  "), &page),
+        (None, SenderAnswer::None)
+    );
+    assert_eq!(title::clean_sender(None, &page), (None, SenderAnswer::None));
+    assert_eq!(
+        title::clean_sender(Some("\"Acme Bank.\""), &page),
+        (Some("Acme Bank".to_owned()), SenderAnswer::Found(9))
+    );
 }
 
 // ---- options ------------------------------------------------------------------------------------------------------------

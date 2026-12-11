@@ -19,8 +19,8 @@ use super::{
 };
 use crate::namegen::testkit::FakeBridge;
 use crate::namegen::{
-    APPLE_TIMEOUT, COOL_OFF, DEFAULT_MODEL, DEFAULT_TIMEOUT, Failure, NameContext, Rule, build,
-    default_timeout, request,
+    APPLE_TIMEOUT, COOL_OFF, DEFAULT_MODEL, DEFAULT_TIMEOUT, Failure, NameContext, Named, Rule,
+    SenderAnswer, build, default_timeout, request,
 };
 use crate::testdir::Scratch;
 
@@ -29,17 +29,56 @@ const LETTER: &str = "Acme Bank\nMonthly statement of your savings account\nPage
 
 // ---- the namer over a fake bridge ----------------------------------------------------------------------------
 
+/// The title of a name, or the failure.
+fn title(result: Result<Named, Failure>) -> Result<String, Failure> {
+    result.map(|n| n.title)
+}
+
 #[test]
 fn an_available_model_describes_the_document() {
     let bridge = FakeBridge::titling("Acme Bank Savings Statement");
     let namer = bridge.namer();
     assert_eq!(namer.label(), "apple");
     assert_eq!(
-        namer.suggest(LETTER).unwrap(),
+        title(namer.suggest(LETTER)).unwrap(),
         "Acme Bank Savings Statement"
     );
     assert_eq!(namer.named(), 1);
     assert_eq!(bridge.calls(), 1);
+}
+
+#[test]
+fn the_title_and_source_lines_are_the_title_and_the_sender() {
+    let bridge = FakeBridge::titling("Title: Savings Statement\nSource: Acme Bank");
+    let namer = bridge.namer();
+    let got = namer.suggest(LETTER).unwrap();
+    assert_eq!(got.title, "Savings Statement");
+    assert_eq!(got.sender.as_deref(), Some("Acme Bank"));
+    // `Debug` shows sizes only.
+    let shown = format!("{got:?}");
+    assert!(!shown.contains("Acme"), "{shown}");
+    let sent = namer.sent().unwrap();
+    assert_eq!(sent.sender, Some(SenderAnswer::Found(9)));
+    assert_eq!(sent.title_chars, Some(17));
+    // An empty source line, a placeholder, a made-up name: no sender, the
+    // title is kept.
+    for (answer, why) in [
+        ("Title: Savings Statement\nSource:", SenderAnswer::None),
+        ("Savings Statement", SenderAnswer::None),
+        (
+            "Title: Savings Statement\nSource: &lt;Company Name&gt;",
+            SenderAnswer::Unusable,
+        ),
+        ("Savings Statement\nNot specified", SenderAnswer::Unusable),
+        ("Savings Statement\nHome Depot", SenderAnswer::NotOnPage),
+    ] {
+        let bridge = FakeBridge::titling(answer);
+        let namer = bridge.namer();
+        let got = namer.suggest(LETTER).unwrap();
+        assert_eq!(got.title, "Savings Statement", "{answer:?}");
+        assert_eq!(got.sender, None, "{answer:?}");
+        assert_eq!(namer.sent().unwrap().sender, Some(why), "{answer:?}");
+    }
 }
 
 #[test]
@@ -51,9 +90,17 @@ fn the_request_is_the_shared_instructions_and_prepared_text() {
     let seen = bridge.seen();
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].instructions, request::SYSTEM_TASK);
-    // The same instructions as a reader gets, less the answer format.
-    assert!(request::SYSTEM.starts_with(request::SYSTEM_TASK));
+    // The same task as a reader gets, in another answer format: two lines
+    // instead of JSON.
+    let task = request::SYSTEM_TASK
+        .split_once("The title says")
+        .expect("the task")
+        .1
+        .replace("the Source line", "the source");
+    assert!(request::SYSTEM.contains(&task), "{task}");
     assert!(!request::SYSTEM_TASK.contains("JSON"));
+    assert!(request::SYSTEM_TASK.contains("\nTitle: "));
+    assert!(request::SYSTEM_TASK.contains("\nSource: "));
     // The same text and the same wrapping as every other model gets.
     let prepared = request::prepare(page).unwrap();
     assert_eq!(seen[0].text, prepared);
@@ -166,7 +213,7 @@ fn the_other_failures_have_their_categories_and_only_outages_rest() {
             assert_eq!(bridge.calls(), 1);
         } else if expected == Failure::Stopped {
             assert_eq!(namer.explain(expected), expected.label());
-            assert_eq!(namer.suggest(LETTER).as_deref(), Ok("Next"));
+            assert_eq!(title(namer.suggest(LETTER)).as_deref(), Ok("Next"));
             assert_eq!(bridge.calls(), 2);
         } else {
             // The category and how much was sent, counts only.
@@ -175,7 +222,7 @@ fn the_other_failures_have_their_categories_and_only_outages_rest() {
                 format!("{}; sent page 1 of 1, 63 characters", expected.label())
             );
             // Not an outage: the next document asks again.
-            assert_eq!(namer.suggest(LETTER).as_deref(), Ok("Next"));
+            assert_eq!(title(namer.suggest(LETTER)).as_deref(), Ok("Next"));
             assert_eq!(bridge.calls(), 2);
         }
     }
@@ -188,19 +235,19 @@ fn a_rejected_title_is_not_an_outage() {
             context_tokens: 8192,
         },
         vec![
-            Ok(crate::namegen::testkit::answer("Account 1234 5678 9012")),
+            Ok(crate::namegen::testkit::answer("Statement from <bank>")),
             Ok(crate::namegen::testkit::answer("Statement from Acme Bank")),
         ],
     );
     let namer = bridge.namer();
-    let rejected = Failure::RejectedTitle(Rule::DigitRun);
+    let rejected = Failure::RejectedTitle(Rule::Markup);
     assert_eq!(namer.suggest(LETTER), Err(rejected));
     assert_eq!(
         namer.explain(rejected),
-        "rejected title: a run of digits; sent page 1 of 1, 63 characters, 600 tokens"
+        "rejected title: angle brackets; sent page 1 of 1, 63 characters, 600 tokens"
     );
     assert_eq!(
-        namer.suggest(LETTER).as_deref(),
+        title(namer.suggest(LETTER)).as_deref(),
         Ok("Statement from Acme Bank")
     );
 }
@@ -223,7 +270,7 @@ fn after_the_rest_the_model_is_asked_again() {
     assert_eq!(bridge.calls(), 1);
     thread::sleep(Duration::from_millis(400));
     assert_eq!(
-        namer.suggest(LETTER).as_deref(),
+        title(namer.suggest(LETTER)).as_deref(),
         Ok("Statement from Acme Bank")
     );
     assert_eq!(bridge.calls(), 2);
@@ -247,7 +294,7 @@ fn garbage_titles_are_cleaned_or_refused() {
         ("Acme Bank Statement.pdf", "Acme Bank Statement"),
         ("Acme Bank Statement.PDF.", "Acme Bank Statement"),
         ("Invoice.docx", "Invoice"),
-        ("  Acme\u{0}\u{7}Bank\n\tLetter  ", "AcmeBank Letter"),
+        ("  Acme\u{0}\u{7}Bank\t\tLetter  ", "AcmeBank Letter"),
         ("Acme \u{202e}Bank\u{200b}", "Acme Bank"),
         ("../../etc/passwd", "-..-etc-passwd"),
         ("Dr. Smith Co. Ltd.", "Dr. Smith Co. Ltd"),
@@ -259,26 +306,27 @@ fn garbage_titles_are_cleaned_or_refused() {
     ];
     for (raw, expected) in clean {
         let bridge = FakeBridge::titling(raw);
-        let title = bridge.namer().suggest(LETTER).unwrap();
+        let title = bridge.namer().suggest(LETTER).unwrap().title;
         assert_eq!(title, expected, "{raw:?}");
         let name = &title;
         assert!(!title.contains(['/', ':']), "{name}");
         assert!(!title.chars().any(char::is_control), "{name}");
         assert!(!title.to_lowercase().ends_with(".pdf"), "{name}");
     }
+    // Numbers are allowed.
+    for raw in [
+        "Invoice 123456",
+        "Form 1099-INT 2025",
+        "Statement Page 1 of 2",
+    ] {
+        let bridge = FakeBridge::titling(raw);
+        assert_eq!(bridge.namer().suggest(LETTER).unwrap().title, raw);
+    }
     let refused = [
         ("", Failure::EmptyTitle),
         (" \n\t ", Failure::EmptyTitle),
         ("...", Failure::EmptyTitle),
-        (
-            "Account 1234 5678 9012",
-            Failure::RejectedTitle(Rule::DigitRun),
-        ),
-        ("Invoice 123456", Failure::RejectedTitle(Rule::DigitRun)),
-        // The letter has no form label: no digit may appear.
-        ("Form 1099-INT 2025", Failure::RejectedTitle(Rule::Digit)),
-        ("Statement Page 1 of 2", Failure::RejectedTitle(Rule::Digit)),
-        // A placeholder of the instructions, copied.
+        // A placeholder, copied.
         (
             "Schedule K-1 from <partnership>",
             Failure::RejectedTitle(Rule::Markup),
@@ -336,7 +384,7 @@ fn a_document_of_several_pages_sends_its_first_page_only() {
     let name = namer
         .suggest_until(&pages(&[PAGE_ONE, PAGE_TWO, PAGE_THREE]), None)
         .unwrap();
-    assert_eq!(name, "Notice from Harbor Lantern Savings Bank");
+    assert_eq!(name.title, "Notice from Harbor Lantern Savings Bank");
     let seen = bridge.seen();
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].text, PAGE_ONE);
@@ -392,9 +440,7 @@ fn a_sparse_first_page_is_sent_with_the_next_page_that_has_text() {
 #[test]
 fn an_unusable_title_from_the_first_page_is_asked_again_with_the_next_page() {
     for first in [
-        Ok(crate::namegen::testkit::answer(
-            "Notice 2026 from Harbor Lantern",
-        )),
+        Ok(crate::namegen::testkit::answer("Notice from &lt;bank&gt;")),
         Ok(crate::namegen::testkit::answer("  ")),
         Err(BridgeError::Failed),
     ] {
@@ -412,7 +458,7 @@ fn an_unusable_title_from_the_first_page_is_asked_again_with_the_next_page() {
         let namer = bridge.namer();
         let name = namer.suggest_until(&pages(&[PAGE_ONE, "", PAGE_THREE]), None);
         assert_eq!(
-            name.as_deref(),
+            title(name).as_deref(),
             Ok("Notice from Harbor Lantern"),
             "{first:?}"
         );
@@ -475,7 +521,7 @@ fn a_failed_second_attempt_logs_both_reasons_and_the_counts() {
             context_tokens: 8192,
         },
         vec![
-            Ok(crate::namegen::testkit::answer("Notice 2026 from PAGEONE")),
+            Ok(crate::namegen::testkit::answer("..")),
             Ok(crate::namegen::testkit::answer("<sender>")),
         ],
     );
@@ -492,8 +538,7 @@ fn a_failed_second_attempt_logs_both_reasons_and_the_counts() {
         said,
         format!(
             "rejected title: angle brackets; sent pages 1 and 2 of 2, {chars} characters, 600 \
-             tokens; second attempt, page 1 alone failed: rejected title: a digit that is not a \
-             labelled identifier"
+             tokens; second attempt, page 1 alone failed: empty title"
         )
     );
     assert!(!said.contains("PAGE"), "{said}");
@@ -529,27 +574,18 @@ fn every_fallback_reason_is_logged_as_a_category_with_counts_and_no_text() {
                 .to_owned(),
         ),
         (
-            Ok(crate::namegen::testkit::answer("SECRETWORD 12345 Notice")),
-            format!(
-                "rejected title: a run of digits; sent page 1 of 1, {chars} characters, 600 tokens"
-            ),
-        ),
-        (
-            Ok(crate::namegen::testkit::answer("SECRETWORD Notice 2026")),
-            format!(
-                "rejected title: a digit that is not a labelled identifier; sent page 1 of 1, \
-                 {chars} characters, 600 tokens"
-            ),
-        ),
-        (
             Ok(crate::namegen::testkit::answer("Notice from <secretword>")),
             format!(
                 "rejected title: angle brackets; sent page 1 of 1, {chars} characters, 600 tokens"
             ),
         ),
         (
-            Ok(crate::namegen::testkit::answer(&"SECRETWORD".repeat(9))),
-            format!("rejected title: too long; sent page 1 of 1, {chars} characters, 600 tokens"),
+            Ok(crate::namegen::testkit::answer(
+                "Notice from &lt;secretword&gt;\nSource: SECRETWORD",
+            )),
+            format!(
+                "rejected title: angle brackets; sent page 1 of 1, {chars} characters, 600 tokens"
+            ),
         ),
         (
             Ok(crate::namegen::testkit::answer(&"\u{1f4c4}".repeat(60))),
@@ -613,9 +649,21 @@ const LONG_PAGE: &str = "SECRETWORD Harbor Lantern Savings Bank notice of new te
 const LONG_TITLE: &str = "Notice of Changes to Your Savings Account Terms and Fees from \
                           SECRETWORD Harbor Lantern Savings Bank";
 
-/// [`LONG_TITLE`] cut mechanically ([`title::shorten`]).
+/// [`LONG_TITLE`] cut mechanically ([`crate::namegen::title::cut`]).
 const LONG_CUT: &str = "Notice of Changes to Your Savings Account Terms and Fees from SECRETWORD \
                         Harbor";
+
+/// What the `name: model` line says after the counts of what was sent: the
+/// sender and the title ([`crate::namegen::Sent::outcome`]), for `got`.
+fn outcome(namer: &crate::namegen::NameModel, got: &Named) -> String {
+    let recorded = crate::spool::RecordedName {
+        base: got.title.clone(),
+        source: crate::spool::NameSource::Model,
+        sender: got.sender.clone(),
+    };
+    let fitted = crate::scan::name::fit_for(&recorded, "");
+    namer.sent().unwrap().outcome(&fitted)
+}
 
 /// A bridge that answers `first` and then `second`.
 fn twice(
@@ -648,47 +696,99 @@ fn long_counts() -> String {
 
 #[test]
 fn a_title_that_fits_makes_no_shortening_request() {
-    let bridge = twice(ok("Notice from Harbor Lantern Savings Bank"), ok("Never"));
-    let namer = bridge.namer();
-    assert_eq!(
-        namer.suggest(LONG_PAGE).as_deref(),
-        Ok("Notice from Harbor Lantern Savings Bank")
+    let bridge = twice(
+        ok("Title: Notice of New Terms\nSource: Harbor Lantern Savings Bank"),
+        ok("Never"),
     );
+    let namer = bridge.namer();
+    let got = namer.suggest(LONG_PAGE).unwrap();
+    assert_eq!(got.title, "Notice of New Terms");
+    assert_eq!(got.sender.as_deref(), Some("Harbor Lantern Savings Bank"));
     assert_eq!(bridge.calls(), 1);
     assert_eq!(namer.sent().unwrap().shortening, None);
     assert_eq!(namer.sent().unwrap().to_string(), long_counts());
-    // Exactly the limit is no shortening either.
+    assert_eq!(
+        outcome(&namer, &got),
+        "sender: kept, 27 characters; title: 19 characters"
+    );
+    // Exactly the limit is no shortening either, and leaves no room for the
+    // sender.
     let eighty = "Notice ".repeat(10) + "Banks Acme";
     assert_eq!(eighty.chars().count(), crate::namegen::title::MAX_CHARS);
-    let bridge = twice(ok(&eighty), ok("Never"));
-    assert_eq!(
-        bridge.namer().suggest(LONG_PAGE).as_deref(),
-        Ok(eighty.as_str())
+    let bridge = twice(
+        ok(&format!("{eighty}\nHarbor Lantern Savings Bank")),
+        ok("Never"),
     );
+    let namer = bridge.namer();
+    let got = namer.suggest(LONG_PAGE).unwrap();
+    assert_eq!(got.title, eighty);
+    assert_eq!(got.sender.as_deref(), Some("Harbor Lantern Savings Bank"));
     assert_eq!(bridge.calls(), 1);
+    assert_eq!(
+        outcome(&namer, &got),
+        "sender: dropped, 27 characters (too little room); title: 80 characters"
+    );
+}
+
+#[test]
+fn a_long_sender_gives_way_to_the_title_by_code() {
+    // 44 + 3 + 31 fit the 80 characters.
+    let bridge = FakeBridge::titling(
+        "Title: Notice of Changes to Your Terms\nSource: Harbor Lantern Savings Bank, \
+         SECRETWORD Fees",
+    );
+    let namer = bridge.namer();
+    let got = namer.suggest(LONG_PAGE).unwrap();
+    assert_eq!(got.title, "Notice of Changes to Your Terms");
+    assert_eq!(
+        got.sender.as_deref(),
+        Some("Harbor Lantern Savings Bank, SECRETWORD Fees")
+    );
+    let said = outcome(&namer, &got);
+    assert_eq!(said, "sender: kept, 44 characters; title: 31 characters");
+    // 44 + 3 + 56 do not: the sender gets the 21 characters left, without
+    // its subdivision, then its leading words.
+    let bridge = FakeBridge::titling(
+        "Title: Notice of Changes to Your Savings Account Terms and Fees\nSource: Harbor \
+         Lantern Savings Bank, SECRETWORD Fees",
+    );
+    let namer = bridge.namer();
+    let got = namer.suggest(LONG_PAGE).unwrap();
+    let said = outcome(&namer, &got);
+    assert_eq!(
+        said,
+        "sender: shortened, 44 to 14 characters; title: 56 characters"
+    );
+    assert!(!said.to_lowercase().contains("secretword"), "{said}");
+    assert_eq!(bridge.calls(), 1, "no model call shortens a sender");
 }
 
 #[test]
 fn a_long_title_is_sent_back_alone_to_be_shortened_and_the_answer_is_the_title() {
     assert_eq!(LONG_TITLE.chars().count(), 100);
     assert_eq!(
-        crate::namegen::title::shorten(LONG_TITLE).as_deref(),
-        Some(LONG_CUT)
+        crate::namegen::title::cut(LONG_TITLE, crate::namegen::title::MAX_CHARS),
+        LONG_CUT
     );
     let bridge = twice(
-        ok(LONG_TITLE),
+        ok(&format!(
+            "Title: {LONG_TITLE}\nSource: Harbor Lantern Savings Bank"
+        )),
         ok("Notice of Changes to Savings Account Terms from SECRETWORD"),
     );
     let namer = bridge.namer();
+    let got = namer.suggest(LONG_PAGE).unwrap();
     assert_eq!(
-        namer.suggest(LONG_PAGE).as_deref(),
-        Ok("Notice of Changes to Savings Account Terms from SECRETWORD")
+        got.title,
+        "Notice of Changes to Savings Account Terms from SECRETWORD"
     );
+    // The title alone is over the limit: the name has no sender.
+    assert_eq!(got.sender, None);
     let seen = bridge.seen();
     assert_eq!(seen.len(), 2);
     // The second request: its own instructions, the long title as the only
     // data, never the page.
-    assert_eq!(seen[1].instructions, request::SHORTEN_TASK);
+    assert_eq!(seen[1].instructions, request::shorten_task());
     assert_eq!(seen[1].head, request::shorten_head(100));
     assert_eq!(seen[1].text, LONG_TITLE);
     assert_eq!(seen[1].tail, request::SHORTEN_TAIL);
@@ -696,19 +796,22 @@ fn a_long_title_is_sent_back_alone_to_be_shortened_and_the_answer_is_the_title()
     assert!(!seen[1].text.contains("fees that apply"));
     assert!(!seen[1].head.contains("SECRETWORD"));
     // The instructions ask for less than the limit (checked at compile time
-    // below), and assume no issuer.
+    // below), say it is for a file name, and assume no part of the title.
+    let task = request::shorten_task();
     assert!(
-        request::SHORTEN_TASK.contains(&format!("at most {} characters", request::SHORTEN_TO)),
-        "{}",
-        request::SHORTEN_TASK
+        task.contains(&format!("at most {} characters", request::SHORTEN_TO)),
+        "{task}"
     );
-    assert!(!request::SHORTEN_TASK.contains("sender"));
-    assert!(!request::SHORTEN_TASK.contains("issuer"));
-    let said = namer.sent().unwrap().to_string();
+    assert!(task.contains("file name"), "{task}");
+    for assumption in ["sender", "issuer", "source", "kind of document", "name of"] {
+        assert!(!task.contains(assumption), "{assumption}: {task}");
+    }
+    let said = format!("{}; {}", namer.sent().unwrap(), outcome(&namer, &got));
     assert_eq!(
         said,
         format!(
-            "{}; shortening call: accepted, 100 to 58 characters",
+            "{}; sender: dropped, 27 characters (the title alone is over 80 characters); title: \
+             100 to 58 characters, shortening call: accepted",
             long_counts()
         )
     );
@@ -725,7 +828,7 @@ fn the_long_title_cannot_close_its_tags() {
     let bridge = twice(ok(long), ok("Never"));
     let namer = bridge.namer();
     assert_eq!(
-        namer.suggest(LONG_PAGE).as_deref(),
+        title(namer.suggest(LONG_PAGE)).as_deref(),
         Ok("Application for Renewal of Residential Rental Property Business License")
     );
     let seen = bridge.seen();
@@ -743,7 +846,8 @@ fn a_shortening_that_fails_leaves_the_mechanical_cut_and_says_why() {
     let cut = LONG_CUT.chars().count();
     let fallback = |how: &str| {
         format!(
-            "{}; shortening call: {how}, cut mechanically, 100 to {cut} characters",
+            "{}; sender: none; title: 100 to {cut} characters, shortening call: {how}, cut \
+             mechanically",
             long_counts()
         )
     };
@@ -754,11 +858,7 @@ fn a_shortening_that_fails_leaves_the_mechanical_cut_and_says_why() {
         ),
         (
             ok("Notice of Changes 2026 from SECRETWORD"),
-            fallback("rejected: a digit that is not a labelled identifier"),
-        ),
-        (
-            ok("Notice 12345 from SECRETWORD"),
-            fallback("rejected: a run of digits"),
+            fallback("rejected: a word that is not in the long title"),
         ),
         (
             ok("Notice of Changes from <bank>"),
@@ -771,10 +871,6 @@ fn a_shortening_that_fails_leaves_the_mechanical_cut_and_says_why() {
         (
             ok("Notice of Changes to Savings Terms from SECRETWORD Bank Inc"),
             fallback("rejected: a word that is not in the long title"),
-        ),
-        (
-            ok("Notice of Changes to Your Savings Account Terms and Fees"),
-            fallback("rejected: the issuer left out"),
         ),
         (ok("  "), fallback("rejected: empty title")),
         (Err(BridgeError::Refused), fallback("failed: model refused")),
@@ -795,13 +891,10 @@ fn a_shortening_that_fails_leaves_the_mechanical_cut_and_says_why() {
     for (second, expected) in cases {
         let bridge = twice(ok(LONG_TITLE), second.clone());
         let namer = bridge.namer();
-        assert_eq!(
-            namer.suggest(LONG_PAGE).as_deref(),
-            Ok(LONG_CUT),
-            "{second:?}"
-        );
+        let got = namer.suggest(LONG_PAGE).unwrap();
+        assert_eq!(got.title, LONG_CUT, "{second:?}");
         assert_eq!(bridge.calls(), 2, "{second:?}");
-        let said = namer.sent().unwrap().to_string();
+        let said = format!("{}; {}", namer.sent().unwrap(), outcome(&namer, &got));
         assert_eq!(said, expected, "{second:?}");
         assert!(!said.to_lowercase().contains("secretword"), "{said}");
         assert!(!said.contains("Notice"), "{said}");
@@ -830,14 +923,17 @@ fn a_stop_during_the_shortening_request_ends_naming() {
 fn a_long_title_that_a_rule_refuses_makes_no_shortening_request() {
     let page = LONG_PAGE;
     for (first, refused) in [
-        // A digit run anywhere in the whole title.
-        (format!("{LONG_TITLE} account 1234 5678"), Rule::DigitRun),
-        // A digit the page does not label, inside what the cut keeps.
-        (format!("Notice 2026 {LONG_TITLE}"), Rule::Digit),
         // A placeholder inside what the cut keeps.
         (format!("Notice from <bank> {LONG_TITLE}"), Rule::Markup),
-        // One word over the limit: nothing to cut.
-        ("SECRETWORD".repeat(9), Rule::TooLong),
+        (
+            format!("Notice from &lt;bank&gt; {LONG_TITLE}"),
+            Rule::Markup,
+        ),
+        // Over the name's byte limit within what the cut keeps.
+        (
+            format!("{} {LONG_TITLE}", "\u{1f4c4}".repeat(55)),
+            Rule::Name,
+        ),
     ] {
         let bridge = twice(ok(&first), ok("Notice from Harbor Lantern"));
         let namer = bridge.namer();
@@ -858,23 +954,25 @@ fn a_long_title_of_the_second_attempt_is_shortened_too() {
             context_tokens: 8192,
         },
         vec![
-            ok("Notice 2026 from Harbor Lantern"),
+            ok("Notice from <bank>"),
             ok(LONG_TITLE),
             ok("Notice of Changes to Savings Account Terms from Harbor"),
         ],
     );
     let namer = bridge.namer();
-    let name = namer.suggest_until(&pages(&[PAGE_ONE, PAGE_TWO]), None);
+    let got = namer
+        .suggest_until(&pages(&[PAGE_ONE, PAGE_TWO]), None)
+        .unwrap();
     assert_eq!(
-        name.as_deref(),
-        Ok("Notice of Changes to Savings Account Terms from Harbor")
+        got.title,
+        "Notice of Changes to Savings Account Terms from Harbor"
     );
     assert_eq!(bridge.calls(), 3);
-    let said = namer.sent().unwrap().to_string();
+    let said = format!("{}; {}", namer.sent().unwrap(), outcome(&namer, &got));
     assert!(
         said.ends_with(
-            "second attempt, page 1 alone failed: rejected title: a digit that is not a \
-             labelled identifier; shortening call: accepted, 100 to 54 characters"
+            "second attempt, page 1 alone failed: rejected title: angle brackets; sender: none; \
+             title: 100 to 54 characters, shortening call: accepted"
         ),
         "{said}"
     );
@@ -946,7 +1044,7 @@ printf '{"title":"Fine","context":1,"tokens":1,"cut":false}\n'"#,
     );
     let asked =
         crate::namegen::NameModel::apple(Box::new(bridge_over(path, Duration::from_secs(20))));
-    assert_eq!(asked.suggest(LETTER).as_deref(), Ok("Fine"));
+    assert_eq!(title(asked.suggest(LETTER)).as_deref(), Ok("Fine"));
     assert_eq!(tally::get(&tally::LOOKUPS), lookups + 1);
     assert_eq!(tally::get(&tally::SPAWNS), spawns + 1);
 }

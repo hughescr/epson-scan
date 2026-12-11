@@ -1994,8 +1994,8 @@ fn every_failure_falls_back_to_the_default_name_and_logs_only_its_category() {
         (Ok("ZEBRAFISHANSWER not json".to_owned()), "invalid answer"),
         (Ok("{\"title\":\"  \"}".to_owned()), "empty title"),
         (
-            Ok("{\"title\":\"ZEBRAFISHTITLE 123456\"}".to_owned()),
-            "rejected title",
+            Ok("{\"title\":\"ZEBRAFISHTITLE from <shop>\"}".to_owned()),
+            "rejected title: angle brackets",
         ),
     ];
     for (reply, category) in cases {
@@ -2116,14 +2116,14 @@ fn an_apple_title_rejected_from_the_first_page_is_asked_again_with_the_next() {
         2100,
         Sees::Lines(vec!["ZEBRAFISHTWO usage and charges".to_owned()]),
     );
-    // A digit the page does not label refuses the first title.
+    // A copied placeholder refuses the first title.
     let bridge = FakeBridge::new(
         Availability::Available {
             context_tokens: 8192,
         },
         vec![
-            Ok(answer("Statement 2026 from ZEBRAFISH Electric")),
-            Ok(answer("Statement from Acme Electric")),
+            Ok(answer("Statement from &lt;ZEBRAFISH&gt;")),
+            Ok(answer("Title: Statement\nSource: Acme Electric")),
         ],
     );
     let namer = bridge.namer();
@@ -2133,7 +2133,7 @@ fn an_apple_title_rejected_from_the_first_page_is_asked_again_with_the_next() {
     let ran = run(spool, complete(), &s, &vision);
     assert_eq!(
         d.out_names(),
-        ["2026-12-06 Scan of Statement from Acme Electric.pdf"],
+        ["2026-12-06 Scan of Acme Electric - Statement.pdf"],
         "{}",
         ran.stderr
     );
@@ -2145,12 +2145,14 @@ fn an_apple_title_rejected_from_the_first_page_is_asked_again_with_the_next() {
     assert!(
         ran.stderr.contains(
             "name: model (sent pages 1 and 2 of 2, 125 characters, 600 tokens; second attempt, \
-             page 1 alone failed: rejected title: a digit that is not a labelled identifier)"
+             page 1 alone failed: rejected title: angle brackets; sender: kept, 13 characters; \
+             title: 9 characters)"
         ),
         "{}",
         ran.stderr
     );
     assert!(!ran.stderr.contains("ZEBRAFISH"), "{}", ran.stderr);
+    assert!(!ran.stderr.contains("Acme"), "{}", ran.stderr);
 }
 
 #[test]
@@ -2167,16 +2169,18 @@ fn an_apple_title_over_the_limit_is_shortened_by_a_second_request() {
                 .to_owned(),
         ]),
     );
-    let long = "Statement of Your Electricity Account for the Month of November from ZEBRAFISH \
-                Acme Electric Cooperative";
+    let long = "Statement of Your Electricity Account for the Month of November and the Charges \
+                of ZEBRAFISH";
     let bridge = FakeBridge::new(
         crate::namegen::apple::Availability::Available {
             context_tokens: 8192,
         },
         vec![
-            Ok(crate::namegen::testkit::answer(long)),
+            Ok(crate::namegen::testkit::answer(&format!(
+                "Title: {long}\nSource: ZEBRAFISH Acme Electric"
+            ))),
             Ok(crate::namegen::testkit::answer(
-                "Electricity Account Statement from ZEBRAFISH Acme Electric",
+                "Electricity Account Statement for November",
             )),
         ],
     );
@@ -2185,16 +2189,19 @@ fn an_apple_title_over_the_limit_is_shortened_by_a_second_request() {
     let mut s = settings(&d.out);
     s.name_model = Some(&namer);
     let ran = run(spool, complete(), &s, &vision);
+    // The title alone was over the limit: shortened, and no sender.
     assert_eq!(
         d.out_names(),
-        ["2026-12-06 Scan of Electricity Account Statement from ZEBRAFISH Acme Electric.pdf"],
+        ["2026-12-06 Scan of Electricity Account Statement for November.pdf"],
         "{}",
         ran.stderr
     );
     assert_eq!(bridge.calls(), 2);
     assert!(
-        ran.stderr
-            .contains("; shortening call: accepted, 104 to 58 characters)"),
+        ran.stderr.contains(
+            "; sender: dropped, 23 characters (the title alone is over 80 characters); title: 92 \
+             to 42 characters, shortening call: accepted)"
+        ),
         "{}",
         ran.stderr
     );
@@ -2299,6 +2306,76 @@ fn a_taken_model_name_is_numbered_and_the_other_file_is_untouched() {
 }
 
 #[test]
+fn a_readers_and_apples_sender_and_title_make_the_same_name() {
+    use crate::namegen::testkit::FakeBridge;
+    // A reader model (`claude:` and the like) answers JSON; Apple's two
+    // lines. The page prints the source, `Café Roma`.
+    let reader = Scripted::answering(r#"{"title":"Invoice","source":"Café Roma"}"#);
+    let apple = FakeBridge::titling("Title: Invoice\nSource: Caf\u{e9} Roma");
+    for namer in [reader.namer(), apple.namer()] {
+        let d = dirs();
+        let ran = run_titled(&d, &namer, &[TEXT_A], complete());
+        assert_eq!(
+            d.out_names(),
+            ["2026-12-06 Scan of Caf\u{e9} Roma - Invoice.pdf"],
+            "{}",
+            ran.stderr
+        );
+        assert!(
+            ran.stderr
+                .contains("; sender: kept, 9 characters; title: 7 characters)"),
+            "{}",
+            ran.stderr
+        );
+        assert!(!ran.stderr.contains("Roma"), "{}", ran.stderr);
+        assert!(!ran.stderr.contains("Invoice -"), "{}", ran.stderr);
+    }
+}
+
+#[test]
+fn a_taken_name_at_the_budget_gives_up_the_sender_for_its_number() {
+    // 9 + 3 + 68: the whole budget of 80, so `-1` leaves no room for the
+    // sender, which is dropped with its separator; the title stays whole.
+    let title = "Invoice for Catering Services at the Annual Members Dinner and Award";
+    assert_eq!(title.chars().count(), 68);
+    let d = dirs();
+    let taken = d
+        .out
+        .join(format!("2026-12-06 Scan of Caf\u{e9} Roma - {title}.pdf"));
+    assert_eq!(
+        taken.file_name().unwrap().to_string_lossy().chars().count(),
+        crate::scan::name::MAX_DESCRIBED_CHARS
+    );
+    fs::write(&taken, b"mine").unwrap();
+    let model = Scripted::answering(
+        &serde_json::json!({ "title": title, "source": "Caf\u{e9} Roma" }).to_string(),
+    );
+    let namer = model.namer();
+    let ran = run_titled(&d, &namer, &[TEXT_A], complete());
+    assert_eq!(fs::read(&taken).unwrap(), b"mine");
+    let path = published_path(&ran);
+    assert_eq!(
+        path,
+        d.out.join(format!("2026-12-06 Scan of {title}-1.pdf"))
+    );
+    assert!(
+        path.file_name().unwrap().to_string_lossy().chars().count()
+            <= crate::scan::name::MAX_DESCRIBED_CHARS
+    );
+    // The log line holds the fit of the first name tried, and no path holds
+    // the words.
+    assert!(
+        ran.stderr
+            .contains("; sender: kept, 9 characters; title: 68 characters)"),
+        "{}",
+        ran.stderr
+    );
+    for secret in ["Roma", "Catering"] {
+        assert!(!ran.stderr.contains(secret), "{secret}: {}", ran.stderr);
+    }
+}
+
+#[test]
 fn a_job_with_a_recorded_name_publishes_under_exactly_that_name_and_never_asks_the_model() {
     // Descriptions that end the way a numbered or incomplete file name does
     // are kept whole: the recorded description is used exactly, not
@@ -2313,6 +2390,7 @@ fn a_job_with_a_recorded_name_publishes_under_exactly_that_name_and_never_asks_t
             .set_name(RecordedName {
                 base: base.to_owned(),
                 source: NameSource::Model,
+                sender: None,
             })
             .unwrap();
         let mut s = settings(&d.out);
@@ -2347,6 +2425,7 @@ fn a_recorded_name_of_an_incomplete_job_gets_one_suffix() {
         .set_name(RecordedName {
             base: "Recorded Title".to_owned(),
             source: NameSource::Model,
+            sender: None,
         })
         .unwrap();
     let mut s = settings(&d.out);
@@ -2562,6 +2641,7 @@ fn a_job_that_did_not_publish_keeps_its_model_name_for_the_next_start() {
         Some(RecordedName {
             base: "ZEBRAFISHTITLE Statement".to_owned(),
             source: NameSource::Model,
+            sender: None,
         })
     );
     assert!(m.intent.is_none());
@@ -2717,6 +2797,7 @@ fn the_longest_description_and_every_suffix_fit_a_file_name() {
         .set_name(RecordedName {
             base: title.clone(),
             source: NameSource::Model,
+            sender: None,
         })
         .unwrap();
     let ran = run(spool, failed(Failure::Stalled), &settings(&d.out), &vision);

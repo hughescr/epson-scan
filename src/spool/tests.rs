@@ -502,6 +502,7 @@ fn worst_manifest() -> Manifest {
         name: Some(RecordedName {
             base: name,
             source: NameSource::Explicit,
+            sender: None,
         }),
         // At most 64 printable characters.
         scanner: Some("\"".repeat(64)),
@@ -705,6 +706,7 @@ fn the_manifest_holds_no_page_content_only_counts_and_kinds() {
                 "attempts",
                 "base_name",
                 "name_source",
+                "name_sender",
                 "scanner",
                 "intent",
                 "published",
@@ -727,17 +729,71 @@ fn the_recorded_name_round_trips_and_an_older_manifest_without_it_still_reads() 
         let name = RecordedName {
             base: "Minutes (2)".to_owned(),
             source,
+            sender: None,
         };
         spool.set_name(name.clone()).unwrap();
         assert_eq!(read_manifest(&scratch).name, Some(name));
     }
-    // A version 2 manifest from before the fields existed: no keys at all.
+    // A model's name with its sender.
+    let name = RecordedName {
+        base: "Notice of Annual Meeting 2026".to_owned(),
+        source: NameSource::Model,
+        sender: Some("Willow Bend Homeowners Association".to_owned()),
+    };
+    spool.set_name(name.clone()).unwrap();
+    assert_eq!(read_manifest(&scratch).name, Some(name));
+    // A version 2 manifest from before the fields existed: no keys at all;
+    // and one from before the sender: the name reads without one.
     let text = fs::read_to_string(job_dir(&scratch).join(MANIFEST_NAME)).unwrap();
     let mut doc: Value = serde_json::from_str(&text).unwrap();
+    let mut no_sender = doc.clone();
+    no_sender.as_object_mut().unwrap().remove("name_sender");
+    assert_eq!(
+        Manifest::from_json(&no_sender.to_string())
+            .unwrap()
+            .name
+            .unwrap()
+            .sender,
+        None
+    );
     let object = doc.as_object_mut().unwrap();
     object.remove("base_name");
     object.remove("name_source");
+    object.remove("name_sender");
     assert_eq!(Manifest::from_json(&doc.to_string()).unwrap().name, None);
+    // A sender without a name, with a name that is not a model's, or that is
+    // not a valid document name is not a manifest.
+    for (base, source, sender) in [
+        (Value::Null, Value::Null, Value::from("Acme")),
+        (
+            Value::from("Title"),
+            Value::from("explicit"),
+            Value::from("Acme"),
+        ),
+        (
+            Value::from("Title"),
+            Value::from("default"),
+            Value::from("Acme"),
+        ),
+        (
+            Value::from("Title"),
+            Value::from("model"),
+            Value::from("a/b"),
+        ),
+        (Value::from("Title"), Value::from("model"), Value::from(5)),
+    ] {
+        let mut bad = doc.clone();
+        bad["base_name"] = base;
+        bad["name_source"] = source;
+        bad["name_sender"] = sender;
+        assert!(
+            matches!(
+                Manifest::from_json(&bad.to_string()),
+                Err(SpoolError::Manifest(_))
+            ),
+            "{bad}"
+        );
+    }
     // One without the other, an unknown source, or a name that is not a
     // valid document name is not a manifest.
     for (base, source) in [

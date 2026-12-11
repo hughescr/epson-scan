@@ -648,17 +648,40 @@ impl Staging {
     /// [`PublishError::NotDurable`] the file *is* published at the path the
     /// error names.
     pub fn publish_numbered_with(
-        mut self,
+        self,
         dest: &Path,
         before: &mut dyn FnMut(&Path) -> io::Result<()>,
     ) -> Result<PathBuf, PublishError> {
-        self.sync(dest)?;
+        self.publish_candidates_with(
+            &mut |n| {
+                if n == 0 {
+                    dest.to_path_buf()
+                } else {
+                    numbered(dest, n)
+                }
+            },
+            before,
+        )
+    }
+
+    /// As [`publish_numbered_with`](Self::publish_numbered_with), but the
+    /// name of try `n` (0 for the first, then 1, 2, ... up to
+    /// [`MAX_NUMBERED`]) is `candidate(n)`: for a name that must give up
+    /// some of its words to make room for its number
+    /// ([`crate::scan::name::file_name`]).
+    ///
+    /// # Errors
+    /// As [`publish_numbered_with`](Self::publish_numbered_with), with
+    /// [`PublishError::NoFreeName`] naming `candidate(0)`.
+    pub fn publish_candidates_with(
+        mut self,
+        candidate: &mut dyn FnMut(u32) -> PathBuf,
+        before: &mut dyn FnMut(&Path) -> io::Result<()>,
+    ) -> Result<PathBuf, PublishError> {
+        let dest = candidate(0);
+        self.sync(&dest)?;
         for n in 0..MAX_NUMBERED {
-            let candidate = if n == 0 {
-                dest.to_path_buf()
-            } else {
-                numbered(dest, n)
-            };
+            let candidate = if n == 0 { dest.clone() } else { candidate(n) };
             match fs::symlink_metadata(&candidate) {
                 Ok(_) => continue,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -685,7 +708,7 @@ impl Staging {
                 Err(e) => return Err(e),
             }
         }
-        Err(PublishError::NoFreeName(dest.to_path_buf()))
+        Err(PublishError::NoFreeName(dest))
     }
 
     fn sync(&self, dest: &Path) -> Result<(), PublishError> {

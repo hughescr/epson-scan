@@ -964,6 +964,7 @@ fn model_name(base: &str) -> RecordedName {
     RecordedName {
         base: base.to_owned(),
         source: NameSource::Model,
+        sender: None,
     }
 }
 

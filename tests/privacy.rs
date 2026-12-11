@@ -304,11 +304,23 @@ fn the_readme_says_exactly_what_name_model_sends_and_to_whom() {
         "`--name-context none` (config key `name_context`; `first-page` is the default) turns the feature off",
         "and never in a log line",
         "a page can make the description misleading or unwanted",
+        // Numbers may be in a name: the masking limits what the model reads,
+        // not what the name may hold.
+        "Numbers are allowed in the name",
+        "runs of 5 or more digits are never shown to the model",
+        "The title and the sender are text from your document",
     ] {
         assert!(readme.contains(needed), "the README lacks: {needed}");
     }
-    // Only what the helper does is claimed, not what Apple's service does.
-    for overclaim in ["nothing leaves the Mac", "so the text stays on this Mac"] {
+    // Only what the helper does is claimed, not what Apple's service does;
+    // and no rule that keeps numbers out of a name is claimed any more.
+    for overclaim in [
+        "nothing leaves the Mac",
+        "so the text stays on this Mac",
+        "cannot reach a file name",
+        "never reaches a file name",
+        "no long number",
+    ] {
         assert!(
             !readme.contains(overclaim),
             "the README claims more than the helper can: {overclaim}"

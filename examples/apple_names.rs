@@ -6,8 +6,9 @@
 //! (U+000C) in it separates its pages. Each goes through the same path a scan
 //! takes (`NameModel::suggest_until`, the helper
 //! `target/<profile>/scand-apple-name` beside `scand`), and one line is
-//! printed for it: the pass, the seconds, the file, the name or the failure,
-//! and how much text the model was given. With `--requests OUT`, the first
+//! printed for it: the pass, the seconds, the file, the description as a
+//! file name holds it (`<Sender> - <Title>`) or the failure, and the counts
+//! of the `name:` log line. With `--requests OUT`, the first
 //! request each document makes (the JSON the helper reads) is also written to
 //! `OUT/<file>.json`. Then, for the first file only, its first page repeated
 //! far past the context window is sent straight to the bridge, once with the
@@ -23,6 +24,8 @@ use std::time::Instant;
 
 use scand::namegen::apple::{Bridge, ProcessBridge, Request};
 use scand::namegen::{self, NameModel, request};
+use scand::scan::name;
+use scand::spool::{NameSource, RecordedName};
 
 /// A document file's pages.
 fn pages_of(text: &str) -> Vec<String> {
@@ -99,9 +102,25 @@ fn main() -> ExitCode {
             let outcome = namer.suggest_until(&pages_of(&text), None);
             let seconds = clock.elapsed().as_secs_f64();
             let stem = file.file_stem().unwrap().to_string_lossy();
-            let sent = namer.sent().map(|s| s.to_string()).unwrap_or_default();
             match outcome {
-                Ok(name) => println!("pass {pass}\t{seconds:.2} s\t{stem}\t{name}\t({sent})"),
+                Ok(got) => {
+                    // The description as a file name without a suffix
+                    // holds it, and the counts of the `name:` line.
+                    let recorded = RecordedName {
+                        base: got.title,
+                        source: NameSource::Model,
+                        sender: got.sender,
+                    };
+                    let fitted = name::fit_for(&recorded, "");
+                    let counts = namer
+                        .sent()
+                        .map(|s| format!("{s}; {}", s.outcome(&fitted)))
+                        .unwrap_or_default();
+                    println!(
+                        "pass {pass}\t{seconds:.2} s\t{stem}\t{}\t({counts})",
+                        fitted.text
+                    );
+                }
                 Err(why) => {
                     failures += 1;
                     println!(

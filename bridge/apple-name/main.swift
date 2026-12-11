@@ -18,9 +18,10 @@
 //       more than `budget` tokens (the model's own count), or more than the
 //       context window less room for the answer, only `text` (the page's
 //       text) is shortened, and only from its end, so the top of the page
-//       stays. Without `budget`, the window is the only bound. The title is
-//       the model's plain text answer (greedy, at most 64 tokens); scand
-//       cleans and checks it.
+//       stays. Without `budget`, the window is the only bound. `title` is
+//       the model's plain text answer (greedy, at most 96 tokens), as the
+//       instructions ask for it (for naming, a title line and a source
+//       line); scand reads, cleans and checks it.
 //       stdout: {"title":"...","context":N,"tokens":N,"cut":false}
 //            or {"error":"<kind>"} with kind one of unavailable, context,
 //               refused, language, rate_limited, timeout, failed.
@@ -126,8 +127,12 @@ func name(_ request: [String: Any]) async -> Int32 {
     // generation (a schema with one `title` string) refused 4 of 24 requests
     // under the default guardrails and the same 4 under
     // `permissiveContentTransformations`; a plain String answer refused none
-    // under either, and its titles were as clean. So the answer is a String,
-    // and the guardrails stay the default (DESIGN.md, "Model-written names").
+    // under either, and its titles were as clean. Measured again for a title
+    // and a source on 174 made-up first pages: a `@Generable` structure of
+    // the two was refused 8 times (4 of the 12 sensitive pages, a cemetery
+    // form) and took 15% longer; two plain text lines were refused never.
+    // So the answer is a String, and the guardrails stay the default
+    // (DESIGN.md, "Model-written names").
     let model = SystemLanguageModel.default
     if let down = unavailability(model) {
         emit(["error": "unavailable", "reason": down["reason"] ?? "unknown"])
@@ -159,7 +164,7 @@ func name(_ request: [String: Any]) async -> Int32 {
             return 0
         }
         let session = LanguageModelSession(model: model, instructions: Instructions(instructions))
-        let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 64)
+        let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 96)
         let response = try await session.respond(
             to: Prompt(head + text + tail), options: options)
         emit(["title": response.content, "context": context, "tokens": tokens, "cut": cut])

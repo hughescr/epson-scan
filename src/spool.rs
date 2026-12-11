@@ -23,14 +23,15 @@
 //!   policy and keep-spool flag, the job's phase and failure kind, its state
 //!   (`open`, or the terminal `held`, `all-blank`, `published`), how many
 //!   processing attempts have not ended, the chosen base name and its source
-//!   (`base_name`, `name_source`: `explicit`, `model` or `default`; recorded
-//!   before anything is staged, optional so that a version 2 manifest written
+//!   (`base_name`, `name_source`: `explicit`, `model` or `default`, and for a
+//!   model's name the sender it named, `name_sender`; recorded before
+//!   anything is staged, optional so that a version 2 manifest written
 //!   before these fields existed still reads), the scanner's make and model
 //!   as it reported them (`scanner`, optional), the publish intent (the name
 //!   about to be taken and the PDF's SHA-256 and length), the published path,
 //!   and per side its index, sheet, face (`front` or `back`), byte length,
-//!   `complete` and `blank`. Apart from a base name and paths that a model
-//!   wrote from the first page (`name_source` `model`), it holds counts and
+//!   `complete` and `blank`. Apart from a base name, sender and paths that a
+//!   model wrote from the first page (`name_source` `model`), it holds counts and
 //!   kinds only, never text from a page. A side's file name is never stored:
 //!   it is derived from its index.
 //!
@@ -264,13 +265,15 @@ impl NameSource {
 /// a recovered job publishes under exactly this name and never asks a model
 /// again. `base` is the text the source gives: the `--name` for
 /// [`NameSource::Explicit`], the description (a model's title) for
-/// [`NameSource::Model`], `Scan` for [`NameSource::Default`];
-/// [`crate::scan::name::base_name`] makes the file name from it and the
+/// [`NameSource::Model`], `Scan` for [`NameSource::Default`]; `sender` is
+/// the sender a model named, if any (only with [`NameSource::Model`]).
+/// [`crate::scan::name::file_name`] makes the file name from them and the
 /// job's start, which the manifest also keeps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedName {
     pub base: String,
     pub source: NameSource,
+    pub sender: Option<String>,
 }
 
 /// Bounds on one job. See the module documentation.
@@ -638,6 +641,7 @@ impl Manifest {
             "attempts": self.attempts,
             "base_name": self.name.as_ref().map(|n| n.base.as_str()),
             "name_source": self.name.as_ref().map(|n| n.source.name()),
+            "name_sender": self.name.as_ref().and_then(|n| n.sender.as_deref()),
             "scanner": self.scanner,
             "intent": self.intent.as_ref().map(|i| json!({
                 "path": i.path.to_string_lossy(),
@@ -771,14 +775,32 @@ fn recorded_name_from_json(doc: &Value) -> Result<Option<RecordedName>, SpoolErr
         optional_string(doc, "base_name")?,
         optional_string(doc, "name_source")?,
     ) {
-        (None, None) => Ok(None),
+        (None, None) => {
+            if optional_string(doc, "name_sender")?.is_some() {
+                return Err(bad("name_sender comes with a base_name"));
+            }
+            Ok(None)
+        }
         (Some(base), Some(source)) => {
-            if crate::scan::name::validate_name(&base).as_deref() != Ok(base.as_str()) {
+            let valid = |name: &str| crate::scan::name::validate_name(name).as_deref() == Ok(name);
+            if !valid(&base) {
                 return Err(bad("base_name is not a valid document name"));
+            }
+            let source = NameSource::from_name(&source)?;
+            let sender = optional_string(doc, "name_sender")?;
+            match &sender {
+                Some(_) if source != NameSource::Model => {
+                    return Err(bad("name_sender comes with a model's name only"));
+                }
+                Some(sender) if !valid(sender) => {
+                    return Err(bad("name_sender is not a valid document name"));
+                }
+                _ => {}
             }
             Ok(Some(RecordedName {
                 base,
-                source: NameSource::from_name(&source)?,
+                source,
+                sender,
             }))
         }
         _ => Err(bad("base_name and name_source come together")),

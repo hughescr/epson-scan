@@ -29,7 +29,7 @@
 //! side of a duplex sheet is dropped too when it is blank apart from the
 //! other side showing through ([`crate::blank::show_through`]); `ocr` and
 //! `pixels` skip that rule. `--name-model` (Apple's on-device model
-//! by default; `none` turns it off) asks a model for the document's title; see [`crate::namegen`] for what it sends.
+//! by default; `none` turns it off) asks a model for the document's title and sender; see [`crate::namegen`] for what it sends.
 //! The order of events, and why:
 //!
 //! 1. Parse the command line (a usage error exits 2 before anything else).
@@ -179,7 +179,7 @@ pub struct Args {
     /// The configurable part of each Vision read's limit, in seconds
     /// (`--vision-timeout`).
     pub vision_timeout: u64,
-    /// The model that writes the title: `--name-model` (`apple` by default),
+    /// The model that writes the title and sender: `--name-model` (`apple` by default),
     /// unless it is `none` or `--name-context` is `none`.
     pub name_model: Option<NameModel>,
     pub name_context: NameContext,

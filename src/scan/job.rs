@@ -143,7 +143,8 @@ use chrono::{DateTime, FixedOffset};
 
 use super::acquire::Acquired;
 use super::name::{
-    NameSuggester, PLAIN, base_name, pdf_file_name, suggested_description, title_of,
+    NameSuggester, PLAIN, base_name, file_name, fit_for, pdf_file_name, suffix,
+    suggested_description, title_of,
 };
 use super::outcome::{
     Document, Failure, HIDDEN_NAME, JobResult, NoDocument, ScanEnd, SpoolFate, log_path,
@@ -321,7 +322,7 @@ pub fn finish(
         attempt_open: false,
         abandoned_before: crate::vision::watch::abandoned(),
         cleanup_ok: false,
-        hidden: None,
+        hidden: Vec::new(),
     };
     for warning in warnings {
         job.warn(warning);
@@ -405,30 +406,34 @@ struct Job<'a, 'e> {
     abandoned_before: usize,
     /// The publication is durable and recorded: the spool may go.
     cleanup_ok: bool,
-    /// The base name of a document named by the model (document text): kept
-    /// out of everything this job prints or returns as a message. See
-    /// [`Job::scrub`].
-    hidden: Option<String>,
+    /// The names of a document named by the model (document text): its base
+    /// name and every file name the publish step tried for it (a numbered
+    /// name can be shortened as well, [`file_name`]), kept out of everything
+    /// this job prints or returns as a message. Empty for any other name.
+    /// See [`Job::scrub`].
+    hidden: Vec<String>,
 }
 
 impl Job<'_, '_> {
     /// `text` with a model-written document name replaced by
     /// [`HIDDEN_NAME`]: the title is document text, and a path in a log line,
-    /// a warning or an error would carry it.
+    /// a warning or an error would carry it. The longest name is replaced
+    /// first, so that no part of a longer one is left.
     fn scrub(&self, text: &str) -> String {
-        match &self.hidden {
-            Some(name) => text.replace(name.as_str(), HIDDEN_NAME),
-            None => text.to_owned(),
-        }
+        let mut names: Vec<&String> = self.hidden.iter().collect();
+        names.sort_by_key(|name| std::cmp::Reverse(name.len()));
+        names.into_iter().fold(text.to_owned(), |text, name| {
+            text.replace(name.as_str(), HIDDEN_NAME)
+        })
     }
 
     /// The path as a message may show it: a path whose file name holds a
     /// model-written name is its directory and [`HIDDEN_NAME`]
     /// ([`log_path`]).
     fn shown(&self, path: &Path) -> String {
-        let named = self.hidden.as_deref().is_some_and(|name| {
+        let named = self.hidden.iter().any(|name| {
             path.file_name()
-                .is_some_and(|file| file.to_string_lossy().contains(name))
+                .is_some_and(|file| file.to_string_lossy().contains(name.as_str()))
         });
         if named {
             log_path(path, true)
@@ -1006,24 +1011,42 @@ impl Job<'_, '_> {
     fn make_visible(
         &mut self,
         mut staged: Staging,
-        dest: &Path,
+        name: &RecordedName,
+        started: DateTime<FixedOffset>,
+        incomplete: bool,
     ) -> Result<(std::path::PathBuf, bool), String> {
+        let out_dir = self.settings.out_dir;
+        let dest = out_dir.join(file_name(name, started, incomplete, 0));
         let (sha256, bytes) = staged.digest().map_err(|e| {
             format!(
                 "{}: cannot read the staged document back: {e}",
-                self.shown(dest)
+                self.shown(&dest)
             )
         })?;
         let spool = &mut self.spool;
-        let published = staged.publish_numbered_with(dest, &mut |candidate| {
-            spool
-                .set_intent(PublishIntent {
-                    path: candidate.to_path_buf(),
-                    sha256,
-                    bytes,
-                })
-                .map_err(io::Error::other)
-        });
+        let model_named = !self.hidden.is_empty();
+        let mut tried = Vec::new();
+        // The name for each try: a model's name gives up sender characters,
+        // then title characters, to make room for its number.
+        let published = staged.publish_candidates_with(
+            &mut |n| {
+                let file = file_name(name, started, incomplete, n);
+                if model_named {
+                    tried.push(file.clone());
+                }
+                out_dir.join(file)
+            },
+            &mut |candidate| {
+                spool
+                    .set_intent(PublishIntent {
+                        path: candidate.to_path_buf(),
+                        sha256,
+                        bytes,
+                    })
+                    .map_err(io::Error::other)
+            },
+        );
+        self.hidden.extend(tried);
         match published {
             Ok(path) => Ok((path, true)),
             Err(PublishError::NotDurable { path, source }) => {
@@ -1039,18 +1062,18 @@ impl Job<'_, '_> {
     }
 
     /// Choose the document's name ([`Job::document_name`]), record it in the
-    /// manifest if it is not there yet, and return the file's base name and
-    /// the PDF's title. A name a model wrote (now or in the run that recorded
-    /// it) is kept out of every message this job prints (see
-    /// [`Job::scrub`]).
+    /// manifest if it is not there yet, and return it with the PDF's title.
+    /// A name a model wrote (now or in the run that recorded it) is kept out
+    /// of every message this job prints (see [`Job::scrub`]).
     fn record_name(
         &mut self,
         pages: &[PreparedPage],
         suggester: &dyn NameSuggester,
         started: DateTime<FixedOffset>,
-    ) -> Result<Option<(String, String)>, String> {
+        incomplete: bool,
+    ) -> Result<Option<(RecordedName, String)>, String> {
         let naming = Instant::now();
-        let recorded = self.document_name(pages, suggester);
+        let recorded = self.document_name(pages, suggester, incomplete);
         self.say(&format!(
             "timings: naming {:.2} s",
             naming.elapsed().as_secs_f64()
@@ -1058,17 +1081,16 @@ impl Job<'_, '_> {
         let Some(recorded) = recorded else {
             return Ok(None);
         };
-        let name = base_name(recorded.source, &recorded.base, started);
-        let title = title_of(recorded.source, &recorded.base);
+        let title = title_of(&recorded);
         if recorded.source == NameSource::Model {
-            self.hidden = Some(name.clone());
+            self.hidden = vec![base_name(&recorded, started, &suffix(incomplete, 0))];
         }
         if self.spool.manifest().name.as_ref() != Some(&recorded) {
             self.spool
-                .set_name(recorded)
+                .set_name(recorded.clone())
                 .map_err(|e| format!("the manifest cannot record the name: {e}"))?;
         }
-        Ok(Some((name, title)))
+        Ok(Some((recorded, title)))
     }
 
     /// Set the file's attribute and times ([`crate::filemeta`]) on the staged
@@ -1088,20 +1110,23 @@ impl Job<'_, '_> {
     }
 
     /// The document's name as chosen, and where it came from
-    /// ([`RecordedName`]: the text and the source; the file name follows from
-    /// them and the scan time, see [`base_name`]). In order:
+    /// ([`RecordedName`]: the text, the sender and the source; the file name
+    /// follows from them and the scan time, see [`file_name`]). In order:
     ///
     /// 1. the name the job recorded in its manifest
     ///    ([`Spool::set_name`], written before anything was staged), used
     ///    exactly: no model is called again;
     /// 2. `--name`, if given: no model is called;
-    /// 3. with a name model, its title as the description; the log line says
-    ///    `name: model (<counts>)` (with how a shortening request for a long
-    ///    title ended and the title's length before and after, if one was
-    ///    made), or `name: default (<category>; <counts>)` when the model
-    ///    gave nothing usable ([`NameModel::explain`]: the category, a
-    ///    rejected title's rule, and how many pages, characters and tokens
-    ///    were sent, never text);
+    /// 3. with a name model, its title and sender as the description; the
+    ///    log line says `name: model (<counts>)`: how much text was sent,
+    ///    whether a sender was found and whether the file name (of an
+    ///    `incomplete` document or not, before any number) keeps it whole,
+    ///    shortened or not at all, the characters of sender and title before
+    ///    and after, and how a shortening call ended if one was made
+    ///    ([`crate::namegen::Sent::outcome`]); or `name: default (<category>;
+    ///    <counts>)` when the model gave nothing usable
+    ///    ([`NameModel::explain`]: the category, a rejected title's rule, and
+    ///    how many pages, characters and tokens were sent). Never text;
     /// 4. the suggester's description, if it has one, else no description
     ///    (`YYYY-MM-DD Scan`).
     ///
@@ -1112,6 +1137,7 @@ impl Job<'_, '_> {
         &mut self,
         pages: &[PreparedPage],
         suggester: &dyn NameSuggester,
+        incomplete: bool,
     ) -> Option<RecordedName> {
         let settings = self.settings;
         if let Some(recorded) = self.spool.manifest().name.clone() {
@@ -1122,20 +1148,27 @@ impl Job<'_, '_> {
             return Some(RecordedName {
                 base: explicit.to_owned(),
                 source: NameSource::Explicit,
+                sender: None,
             });
         }
         if let Some(model) = settings.name_model {
             match model.suggest_until(&page_texts(pages), settings.stop) {
-                Ok(title) => {
-                    // Counts only: how much text the model was given.
+                Ok(named) => {
+                    let recorded = RecordedName {
+                        base: named.title,
+                        source: NameSource::Model,
+                        sender: named.sender,
+                    };
+                    // Counts only: how much text the model was given and
+                    // what became of its sender and title.
                     match model.sent() {
-                        Some(sent) => self.say(&format!("name: model ({sent})")),
+                        Some(sent) => {
+                            let fitted = fit_for(&recorded, &suffix(incomplete, 0));
+                            self.say(&format!("name: model ({sent}; {})", sent.outcome(&fitted)));
+                        }
                         None => self.say("name: model"),
                     }
-                    return Some(RecordedName {
-                        base: title,
-                        source: NameSource::Model,
-                    });
+                    return Some(recorded);
                 }
                 // Stopped while the model was asked: nothing is recorded.
                 Err(NameFailure::Stopped) => return None,
@@ -1149,10 +1182,12 @@ impl Job<'_, '_> {
                 Some(description) => RecordedName {
                     base: description,
                     source: NameSource::Model,
+                    sender: None,
                 },
                 None => RecordedName {
                     base: PLAIN.to_owned(),
                     source: NameSource::Default,
+                    sender: None,
                 },
             },
         )
@@ -1213,7 +1248,7 @@ impl Job<'_, '_> {
         // The name is chosen after OCR and correction, and recorded in the
         // manifest before anything is staged or the publish intent is
         // recorded: a recovered job publishes under exactly this name.
-        let named = self.record_name(&pages, suggester, started)?;
+        let named = self.record_name(&pages, suggester, started, incomplete)?;
         // Naming can take a while (a model call): a stop that arrived during
         // it is honoured before anything is staged (the Apple model's request
         // is abandoned at once, and then no name is recorded).
@@ -1221,16 +1256,19 @@ impl Job<'_, '_> {
             self.say("stopping: processing is left for the next start");
             return Ok(NoDocument::Deferred.into());
         };
-        let dest = settings.out_dir.join(pdf_file_name(&name, incomplete));
+        let dest = settings
+            .out_dir
+            .join(file_name(&name, started, incomplete, 0));
         // The staging file is named after the job, never after the document:
         // a title must not reach the output folder before it is published.
         let neutral = settings.out_dir.join(pdf_file_name(&self.job_id(), false));
         let mut staged = Staging::create_beside(&neutral)
             .map_err(|e| format!("{}: cannot write there: {e}", self.shown(&dest)))?;
         // A message about the document names it by the label, not the path.
-        let label = settings
-            .out_dir
-            .join(pdf_file_name(&self.scrub(&name), incomplete));
+        let label = settings.out_dir.join(pdf_file_name(
+            &self.scrub(&base_name(&name, started, &suffix(incomplete, 0))),
+            incomplete,
+        ));
         write_document(
             &mut staged,
             &images,
@@ -1243,7 +1281,7 @@ impl Job<'_, '_> {
         )
         .map_err(|why| self.scrub(&why))?;
         self.set_file_metadata(&staged, started);
-        let (path, durable) = self.make_visible(staged, &dest)?;
+        let (path, durable) = self.make_visible(staged, &name, started, incomplete)?;
         self.say(&format!(
             "published {}: {} {}{} in {:.1} s",
             self.shown(&path),
@@ -1271,7 +1309,7 @@ impl Job<'_, '_> {
             path,
             pages: pages.len(),
             incomplete,
-            model_named: self.hidden.is_some(),
+            model_named: !self.hidden.is_empty(),
         })
     }
 

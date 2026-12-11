@@ -1,9 +1,12 @@
 //! Model-generated document names (`--name-model`).
 //!
 //! After OCR and correction, and before the job records its publish intent,
-//! a job may ask a language model for a short title and publish as
-//! `YYYY-MM-DD Scan of <Title>.pdf`, the date being the scan date in local
-//! time ([`crate::scan::name`]). The default model is Apple's on-device model
+//! a job may ask a language model what the document is (its title) and who
+//! it comes from (its sender), and publish as
+//! `YYYY-MM-DD Scan of <Sender> - <Title>.pdf`, or
+//! `YYYY-MM-DD Scan of <Title>.pdf` without a sender, the
+//! date being the scan date in local time ([`crate::scan::name`], which also
+//! fits the name to its length). The default model is Apple's on-device model
 //! (`apple`, see [`apple`]): its helper passes the text to the Foundation
 //! Models service on this Mac and contains no network code. With
 //! `--name-model none`, or with `--name-context none`, no request is made and
@@ -22,7 +25,8 @@
 //! * every run of 5 or more digits is masked (each digit becomes `#`), where a
 //!   run may be broken by spaces, tabs, hyphens and dots between its digits,
 //!   so an account number written `1234 5678 9012` or `1234-5678` is masked
-//!   too; shorter runs (a year, a small amount, a form number) are kept;
+//!   too; shorter runs (a year, a small amount, a form number) are kept. This
+//!   limits what the model is given; the name itself may hold any digits;
 //! * `<` and `>` are written as `&lt;` and `&gt;`, so the text cannot close
 //!   the section it is sent in;
 //! * for a reader model the text is cut to 2,000 characters at a word
@@ -42,36 +46,52 @@
 //! One attempt for a reader, at most two for Apple's model (see above) and
 //! one shortening request (below), each with one deadline (`--name-timeout`;
 //! by default [`APPLE_TIMEOUT`] for `apple`, [`DEFAULT_TIMEOUT`] for a
-//! reader). The fixed instructions are
-//! the system part, [`request::SYSTEM`]; the page text is the user part,
-//! inside `<page-text>` tags, as data. A reader's answer must be one JSON
-//! object `{"title":"..."}` (one code fence around it is tolerated, nothing
-//! else); the Apple model answers in plain text, which is the title. The
-//! answer is untrusted: [`title::clean`] strips control and direction
-//! characters, turns `/` and `:` into `-`, collapses white space, removes one
-//! pair of surrounding double quotes, strips leading dots and trailing dots
-//! and spaces and a trailing file extension such as `.pdf`, and one pair of
-//! angle brackets around a capitalised name; it shortens a title over 80
-//! characters (the issuer's subdivision after a comma first, then at a word
-//! boundary, [`title::shorten`]); and it rejects an empty title, one with a
-//! run of 5 digits, one with `<` or `>` (or `&lt;` or `&gt;`), one with any
-//! digit that is not a form or notice identifier the page labels
-//! ([`labels`]), and one that
-//! [`validate_name`](crate::scan::name::validate_name) refuses, each by its
-//! [`Rule`]. No Unicode normalisation is done: the crate has no such facility
-//! and takes no new dependency.
+//! reader). The fixed instructions are the system part ([`request::SYSTEM`],
+//! [`request::SYSTEM_TASK`]); the page text is the user part, inside
+//! `<page-text>` tags, as data. The model is asked for two answers: the
+//! title, what the document is, which must stand on its own, and the source,
+//! the person or organisation it comes from or was issued by (the sender of
+//! a letter, the shop of a receipt, the bank of a statement), left empty
+//! when the page names none. A reader's answer must be one JSON object
+//! `{"title":"...","source":"..."}` (one code fence around it is tolerated,
+//! nothing else; the source may be empty, `null` or absent); Apple's model
+//! answers two plain text lines, `Title: ...` and `Source: ...`
+//! ([`title::parse_lines`]), not a guided-generation structure, which its
+//! guardrails refused more often.
 //!
-//! Apple's model is asked once more when its title is over 80 characters and
-//! passes every other rule (applied to the mechanical cut, as above): the
-//! shortening request ([`request::SHORTEN_TASK`]) sends that cleaned title
-//! alone, no page text, and asks for at most [`request::SHORTEN_TO`]
-//! characters. Its answer is the title if it is within 80 characters as it
-//! is ([`title::clean_within`]), passes the same rules, has no word the
-//! long title lacks ([`title::only_words_of`]) and keeps the issuer the long
-//! title names after ` from ` ([`title::keeps_issuer`]); otherwise, and when
-//! the request fails, the title is the mechanical cut of the long title, so
-//! length alone never gives the default name. A stop ends naming as during
-//! any request. The log line says how it ended ([`Shortening`]).
+//! The answer is untrusted. [`title::clean`] strips control and direction
+//! characters, turns `/` and `:` into `-`, turns an echoed `&amp;` into `&`,
+//! drops a word holding a masked number (`##`), collapses white space,
+//! removes one pair of surrounding double quotes, strips leading dots and
+//! trailing dots and spaces and a trailing file extension such as `.pdf`,
+//! and one pair of angle brackets around a capitalised name; it cuts a title
+//! over [`title::MAX_CHARS`] (80) characters at a word boundary
+//! ([`title::cut`]); and it rejects an empty title, one with `<` or `>` (or
+//! `&lt;` or `&gt;`), and one that
+//! [`validate_name`](crate::scan::name::validate_name) refuses, each by its
+//! [`Rule`]. Digits are allowed. The sender is cleaned the same way
+//! ([`title::clean_sender`]) and is never a reason to refuse the name: an
+//! empty answer, a placeholder or a role ([`sender::is_placeholder`]), an
+//! invalid name, or a name with a word the text sent does not have
+//! ([`sender::on_page`]: made up) counts as no sender, and the title is
+//! kept. A sender the model repeated at the end or start of the title is
+//! left off the title ([`title::without_sender`]). No Unicode normalisation
+//! is done: the crate has no such facility and takes no new dependency.
+//!
+//! The title matters more than the sender. A title over 80 characters
+//! leaves no room for a sender: the name has none, and Apple's model is
+//! asked once more, when the title passes every other rule (applied to the
+//! mechanical cut): the shortening request ([`request::shorten_task`]) sends
+//! that cleaned title alone, no page text, and asks for at most
+//! [`request::SHORTEN_TO`] characters. Its answer is the title if it is
+//! within 80 characters as it is ([`title::clean_within`]), passes the same
+//! rules and has no word the long title lacks ([`title::only_words_of`]);
+//! otherwise, and when the request fails, the title is the mechanical cut of
+//! the long title, so length alone never gives the default name. A reader's
+//! long title is cut without a second request. A stop ends naming as during
+//! any request. Within 80 characters, the sender gives way to the title when
+//! the whole name is too long ([`crate::scan::name::fit`]). The log line says
+//! what became of both and how a shortening ended ([`Sent::outcome`]).
 //!
 //! # Failure and privacy
 //!
@@ -82,15 +102,15 @@
 //! service a fixed description of the system's state, and how much text the
 //! model was given ([`Sent`]: pages, characters, the model's token count, and
 //! the first attempt's reason after a second). After a service failure the
-//! Apple model rests for [`COOL_OFF`]. The title is document text: it may
-//! appear in the file name and in a notification, never in a log line, and
-//! the job's output replaces the file name by `<named by model>` wherever it
-//! prints a path.
+//! Apple model rests for [`COOL_OFF`]. The title and the sender are document
+//! text: they may appear in the file name and in a notification, never in a
+//! log line, and the job's output replaces the file name by `<named by
+//! model>` wherever it prints a path.
 
 pub mod apple;
 pub mod digits;
-pub mod labels;
 pub mod request;
+pub mod sender;
 pub mod title;
 
 use std::fmt;
@@ -100,8 +120,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::reader::{MultiRequest, ReadError, Reader, SpecError, SpecOptions, parse_spec};
+use crate::scan::name::{Fitted, SenderFit};
 use apple::{Bridge, BridgeError};
-pub use title::Rule;
+pub use title::{Rule, SenderAnswer};
 
 /// The name model when none is given: Apple's on-device model.
 pub const DEFAULT_MODEL: &str = apple::SPEC;
@@ -318,8 +339,40 @@ pub struct Sent {
     /// This was the second attempt, made because the first, with the first
     /// page alone, failed for this reason.
     pub after: Option<Failure>,
+    /// What the model's sender answer came to, once it answered.
+    pub sender: Option<SenderAnswer>,
+    /// The title's characters once cleaned, before any shortening, once the
+    /// model answered with a usable title.
+    pub title_chars: Option<usize>,
     /// The title was over the limit, and the model was asked to shorten it.
     pub shortening: Option<Shortening>,
+}
+
+/// A model's name for a document: what the document is, and who it is from
+/// if the model named a usable sender. Both are document text, cleaned for a
+/// file name; `Debug` shows their sizes only.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Named {
+    /// The title: what the document is. At most [`title::MAX_CHARS`]
+    /// characters.
+    pub title: String,
+    /// The sender (the person or organisation it comes from or was issued
+    /// by), not yet fitted to the file name ([`crate::scan::name::fit`]).
+    /// `None` when the model named none or the title alone is over the
+    /// limit.
+    pub sender: Option<String>,
+}
+
+impl fmt::Debug for Named {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Named")
+            .field("title_chars", &self.title.chars().count())
+            .field(
+                "sender_chars",
+                &self.sender.as_ref().map(|s| s.chars().count()),
+            )
+            .finish()
+    }
 }
 
 /// How a shortening request ended (Apple's model, for a title over
@@ -329,7 +382,7 @@ pub enum Shortened {
     /// The model's shorter title passed every rule and is the title.
     Accepted,
     /// The model's answer was still over the limit, at this many characters
-    /// once cleaned; the long title was cut mechanically ([`title::shorten`]).
+    /// once cleaned; the long title was cut mechanically ([`title::cut`]).
     StillTooLong(usize),
     /// The model's answer was refused (an empty title, or a [`Rule`]); the
     /// long title was cut mechanically.
@@ -352,30 +405,35 @@ pub struct Shortening {
     pub after: usize,
 }
 
+/// How the call ended: `shortening call: accepted`, `... still too long (N
+/// characters), cut mechanically`, `... rejected: <rule>, cut mechanically`
+/// or `... failed: <category>, cut mechanically`.
 impl fmt::Display for Shortening {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("shortening call: ")?;
         match self.outcome {
-            Shortened::Accepted => f.write_str("accepted")?,
+            Shortened::Accepted => f.write_str("accepted"),
             Shortened::StillTooLong(chars) => {
-                write!(f, "still too long ({chars} characters), cut mechanically")?;
+                write!(f, "still too long ({chars} characters), cut mechanically")
             }
             Shortened::Rejected(Failure::RejectedTitle(rule)) => {
-                write!(f, "rejected: {}, cut mechanically", rule.label())?;
+                write!(f, "rejected: {}, cut mechanically", rule.label())
             }
-            Shortened::Rejected(failure) => write!(f, "rejected: {failure}, cut mechanically")?,
+            Shortened::Rejected(failure) => write!(f, "rejected: {failure}, cut mechanically"),
             Shortened::Failed(failure, rest) => {
                 write!(f, "failed: {failure}")?;
                 if let Some(minutes) = rest {
                     write!(f, " (the model is not asked again for {minutes} minutes)")?;
                 }
-                f.write_str(", cut mechanically")?;
+                f.write_str(", cut mechanically")
             }
         }
-        write!(f, ", {} to {} characters", self.before, self.after)
     }
 }
 
+/// What the request gave the model: `sent page 1 of 6, 1690 characters, 843
+/// tokens`, `, cut to fit` if the helper cut the text, and after a second
+/// attempt `; second attempt, page 1 alone failed: <reason>`. Counts only.
 impl fmt::Display for Sent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.next {
@@ -392,10 +450,57 @@ impl fmt::Display for Sent {
         if let Some(first) = self.after {
             write!(f, "; second attempt, page 1 alone failed: {first}")?;
         }
-        if let Some(shortening) = self.shortening {
-            write!(f, "; {shortening}")?;
-        }
         Ok(())
+    }
+}
+
+impl Sent {
+    /// The counts of a name that was accepted, for the `name: model` line,
+    /// given `fitted`, the description as the file name holds it
+    /// ([`crate::scan::name::fit_for`]): whether the model named a sender
+    /// and whether it was kept, shortened or dropped, the characters of the
+    /// sender and the title before and after, and how a shortening call
+    /// ended. Never text:
+    ///
+    /// `sender: kept, 25 characters; title: 30 characters`,
+    /// `sender: shortened, 52 to 21 characters; title: 58 characters`,
+    /// `sender: dropped, 31 characters (too little room); title: 74
+    /// characters`, `sender: none; title: 96 to 61 characters, shortening
+    /// call: accepted`, `sender: unusable, left out; title: ...`.
+    #[must_use]
+    pub fn outcome(&self, fitted: &Fitted) -> String {
+        let sender = match self.sender {
+            None | Some(SenderAnswer::None) => "sender: none".to_owned(),
+            Some(SenderAnswer::Unusable) => "sender: unusable, left out".to_owned(),
+            Some(SenderAnswer::NotOnPage) => "sender: not on the page, left out".to_owned(),
+            Some(SenderAnswer::Found(chars))
+                if self.title_chars.is_some_and(|t| t > title::MAX_CHARS) =>
+            {
+                format!(
+                    "sender: dropped, {chars} characters (the title alone is over {} \
+                     characters)",
+                    title::MAX_CHARS
+                )
+            }
+            Some(SenderAnswer::Found(_)) => match fitted.sender {
+                SenderFit::None => "sender: none".to_owned(),
+                SenderFit::Kept(chars) => format!("sender: kept, {chars} characters"),
+                SenderFit::Shortened(before, after) => {
+                    format!("sender: shortened, {before} to {after} characters")
+                }
+                SenderFit::Dropped(chars) => {
+                    format!("sender: dropped, {chars} characters (too little room)")
+                }
+            },
+        };
+        let before = self.title_chars.unwrap_or(fitted.title_before);
+        let after = fitted.title_after;
+        let title = match self.shortening {
+            Some(shortening) => format!("title: {before} to {after} characters, {shortening}"),
+            None if before != after => format!("title: cut, {before} to {after} characters"),
+            None => format!("title: {after} characters"),
+        };
+        format!("{sender}; {title}")
     }
 }
 
@@ -545,20 +650,21 @@ impl NameModel {
         *locked(&self.sent)
     }
 
-    /// The description of a one-page document that reads `page_text`: see
+    /// The name of a one-page document that reads `page_text`: see
     /// [`suggest_until`](Self::suggest_until).
     ///
     /// # Errors
     /// As [`suggest_until`](Self::suggest_until).
-    pub fn suggest(&self, page_text: &str) -> Result<String, Failure> {
+    pub fn suggest(&self, page_text: &str) -> Result<Named, Failure> {
         self.suggest_until(&[page_text.to_owned()], None)
     }
 
-    /// The description of a document whose pages read `pages` (in order;
-    /// the first is the first kept page): the cleaned title, which
-    /// [`base_name`](crate::scan::name::base_name) puts after the date and
-    /// `Scan of`. The outcome is counted, and [`sent`](Self::sent) says how
-    /// much text the model was given.
+    /// The name of a document whose pages read `pages` (in order; the first
+    /// is the first kept page): the cleaned title and sender, which
+    /// [`file_name`](crate::scan::name::file_name) puts after the date and
+    /// `Scan of` as `<Sender> - <Title>`. The outcome is counted, and
+    /// [`sent`](Self::sent) says how much text the model was given and what
+    /// its answer came to.
     ///
     /// A reader model is given the first page alone, cut to 2,000
     /// characters ([`request::prepare`]), once. Apple's model is given the
@@ -571,6 +677,12 @@ impl NameModel {
     /// soon as `stop` is raised (the Apple model; a reader's own deadline
     /// holds).
     ///
+    /// The title stands on its own; the sender is never a reason to refuse
+    /// the name ([`title::clean_sender`]). A title over [`title::MAX_CHARS`]
+    /// characters leaves no room for a sender: the name has none, and the
+    /// title is shortened (Apple's model is asked to, [`request::shorten_task`];
+    /// a reader's title is cut, [`title::cut`]).
+    ///
     /// # Errors
     /// The [`Failure`] category; the caller names the document without a
     /// description.
@@ -578,7 +690,7 @@ impl NameModel {
         &self,
         pages: &[String],
         stop: Option<&AtomicBool>,
-    ) -> Result<String, Failure> {
+    ) -> Result<Named, Failure> {
         *locked(&self.said) = None;
         *locked(&self.sent) = None;
         let outcome = self.ask(pages, stop);
@@ -589,7 +701,7 @@ impl NameModel {
         outcome
     }
 
-    fn ask(&self, pages: &[String], stop: Option<&AtomicBool>) -> Result<String, Failure> {
+    fn ask(&self, pages: &[String], stop: Option<&AtomicBool>) -> Result<Named, Failure> {
         match &self.backend {
             Backend::Reader(reader) => {
                 let first = pages.first().map_or("", String::as_str);
@@ -607,7 +719,20 @@ impl NameModel {
                         text: &user,
                     })
                     .map_err(|e| Failure::from(&e))?;
-                title::parse(&reply, &text)
+                let (raw_title, raw_sender) = title::parse(&reply)?;
+                let (sender, cleaned) =
+                    self.clean_answer(&raw_title, raw_sender.as_deref(), &text)?;
+                // A reader's long title is cut: no second request.
+                Ok(match cleaned.long {
+                    None => Named {
+                        title: cleaned.title,
+                        sender,
+                    },
+                    Some(_) => Named {
+                        title: cleaned.title,
+                        sender: None,
+                    },
+                })
             }
             Backend::Apple(bridge) => {
                 let document = request::prepare_document(pages).ok_or(Failure::TooLittleText)?;
@@ -646,7 +771,7 @@ impl NameModel {
         with_next: bool,
         after: Option<Failure>,
         stop: Option<&AtomicBool>,
-    ) -> Result<String, Failure> {
+    ) -> Result<Named, Failure> {
         let both = document.with_next().filter(|_| with_next);
         let next = document
             .next
@@ -661,6 +786,8 @@ impl NameModel {
             tokens: None,
             cut: false,
             after,
+            sender: None,
+            title_chars: None,
             shortening: None,
         });
         let answer = bridge
@@ -686,11 +813,52 @@ impl NameModel {
             sent.tokens = Some(answer.prompt_tokens);
             sent.cut = answer.cut;
         }
-        let cleaned = title::clean_long(&answer.title, &document.first)?;
+        let (raw_title, raw_sender) = title::parse_lines(&answer.title);
+        let (sender, cleaned) = self.clean_answer(&raw_title, raw_sender.as_deref(), text)?;
         match cleaned.long {
-            None => Ok(cleaned.title),
-            Some(long) => self.shorten_apple(bridge, &long, cleaned.title, &document.first, stop),
+            None => Ok(Named {
+                title: cleaned.title,
+                sender,
+            }),
+            // The title alone is over the limit: no room for a sender.
+            Some(long) => Ok(Named {
+                title: self.shorten_apple(bridge, &long, cleaned.title, stop)?,
+                sender: None,
+            }),
         }
+    }
+
+    /// A model's raw title and sender for a request that sent `page`,
+    /// cleaned ([`title::clean_sender`], [`title::clean_long`]), with the
+    /// sender left off the end of the title if the model repeated it there
+    /// ([`title::without_sender`]). What the sender came to and the title's
+    /// length are recorded for the log line.
+    fn clean_answer(
+        &self,
+        raw_title: &str,
+        raw_sender: Option<&str>,
+        page: &str,
+    ) -> Result<(Option<String>, title::Cleaned), Failure> {
+        let (sender, answer) = title::clean_sender(raw_sender, page);
+        if let Some(sent) = locked(&self.sent).as_mut() {
+            sent.sender = Some(answer);
+        }
+        let raw_title = match &sender {
+            Some(sender) => title::without_sender(raw_title, sender),
+            None => raw_title.to_owned(),
+        };
+        let cleaned = title::clean_long(&raw_title)?;
+        if let Some(sent) = locked(&self.sent).as_mut() {
+            sent.title_chars = Some(
+                cleaned
+                    .long
+                    .as_ref()
+                    .unwrap_or(&cleaned.title)
+                    .chars()
+                    .count(),
+            );
+        }
+        Ok((sender, cleaned))
     }
 
     /// After `error`, if it is an outage: the Apple model rests for
@@ -710,14 +878,13 @@ impl NameModel {
 
     /// The title for a model title `long` (cleaned, over
     /// [`title::MAX_CHARS`]) that passed every other rule: Apple's model is
-    /// asked once to shorten it ([`request::SHORTEN_TASK`]), with `long`
+    /// asked once to shorten it ([`request::shorten_task`]), with `long`
     /// alone and no page text. Its answer is the title if it passes
-    /// [`title::clean_within`] against `page`, [`title::only_words_of`] and
-    /// [`title::keeps_issuer`] against `long`; otherwise, and when the
-    /// request fails, `cut`, the mechanical shortening of `long`. The
-    /// request has the bridge's own deadline; an outage makes the model rest
-    /// as after any request. How it ended is recorded for the log line
-    /// ([`Sent::shortening`]).
+    /// [`title::clean_within`] and [`title::only_words_of`] against `long`;
+    /// otherwise, and when the request fails, `cut`, the mechanical cut of
+    /// `long` ([`title::cut`]). The request has the bridge's own deadline; an
+    /// outage makes the model rest as after any request. How it ended is
+    /// recorded for the log line ([`Sent::shortening`]).
     ///
     /// # Errors
     /// [`Failure::Stopped`] when the stop flag ended the request; no other.
@@ -726,14 +893,13 @@ impl NameModel {
         bridge: &dyn Bridge,
         long: &str,
         cut: String,
-        page: &str,
         stop: Option<&AtomicBool>,
     ) -> Result<String, Failure> {
         let text = request::prepare_title(long);
         let before = long.chars().count();
         let outcome = match bridge.name(
             &apple::Request {
-                instructions: request::SHORTEN_TASK,
+                instructions: &request::shorten_task(),
                 head: &request::shorten_head(before),
                 text: &text,
                 tail: request::SHORTEN_TAIL,
@@ -743,19 +909,21 @@ impl NameModel {
         ) {
             Err(BridgeError::Stopped) => return Err(Failure::Stopped),
             Err(e) => Err(Shortened::Failed(Failure::from(&e), self.rest_after(&e))),
-            Ok(answer) => match title::clean_within(&answer.title, page) {
-                Ok(short) if !title::only_words_of(&short, long) => {
-                    Err(Shortened::Rejected(Failure::RejectedTitle(Rule::Added)))
+            Ok(answer) => {
+                // The title only is asked for; should the model label it or
+                // add a line, the first line or the labelled title is it.
+                let (raw, _) = title::parse_lines(&answer.title);
+                match title::clean_within(&raw) {
+                    Ok(short) if !title::only_words_of(&short, long) => {
+                        Err(Shortened::Rejected(Failure::RejectedTitle(Rule::Added)))
+                    }
+                    Ok(short) => Ok(short),
+                    Err(Failure::RejectedTitle(Rule::TooLong)) => Err(Shortened::StillTooLong(
+                        title::cleaned_chars(&raw).unwrap_or_default(),
+                    )),
+                    Err(refused) => Err(Shortened::Rejected(refused)),
                 }
-                Ok(short) if !title::keeps_issuer(&short, long) => {
-                    Err(Shortened::Rejected(Failure::RejectedTitle(Rule::Issuer)))
-                }
-                Ok(short) => Ok(short),
-                Err(Failure::RejectedTitle(Rule::TooLong)) => Err(Shortened::StillTooLong(
-                    title::cleaned_chars(&answer.title).unwrap_or_default(),
-                )),
-                Err(refused) => Err(Shortened::Rejected(refused)),
-            },
+            }
         };
         let (title, outcome) = match outcome {
             Ok(short) => (short, Shortened::Accepted),
