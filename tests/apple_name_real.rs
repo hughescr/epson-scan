@@ -160,3 +160,52 @@ fn the_apple_model_names_a_six_page_letter_from_its_first_page() {
     assert!(!name.contains(['/', ':', '<', '>']), "{name}");
     assert_eq!(sent.of, 6);
 }
+
+/// A made-up hospital letter with a two-line subject heading and a long
+/// sender: the model's first title for it is well over 80 characters.
+const LONG_HEADING_LETTER: &str = "St. Brendan Regional Medical Center Patient Financial Services\n\
+PO Box 4410\nCapital City, ST 00000\nDecember 1, 2026\nJORDAN A SAMPLE\n\
+1427 W ELMWOOD AVE APT 2\nRIVERTON, ST 00000-1234\n\
+Notice of Eligibility for Financial Assistance Under Our\nCharity Care Policy\n\
+Dear Jordan Sample,\nWe reviewed your application and you qualify for a discount on the \
+bill for your recent visit. Please read this letter carefully and keep it with your important \
+records. If you have questions, call the number at the top of this letter Monday through \
+Friday. The enclosed pages explain the details, the choices available to you, and the dates \
+that apply.\nSincerely,\nPatient Financial Services";
+
+#[test]
+#[ignore = "needs Apple Intelligence and a process the model service answers"]
+fn the_apple_model_shortens_its_own_long_title() {
+    let dir = Path::new(env!("CARGO_BIN_EXE_scand"))
+        .parent()
+        .expect("scand's directory")
+        .canonicalize()
+        .expect("scand's directory exists");
+    let bridge = ProcessBridge::in_dir(dir.clone(), namegen::APPLE_TIMEOUT);
+    if let Availability::Unavailable(
+        why @ (Unavailable::DeviceNotEligible
+        | Unavailable::AppleIntelligenceNotEnabled
+        | Unavailable::ModelNotReady),
+    ) = bridge.check()
+    {
+        eprintln!("skipped: Apple Intelligence is unavailable on this machine: {why}");
+        return;
+    }
+    let namer = NameModel::apple(Box::new(bridge));
+    let clock = Instant::now();
+    let name = namer
+        .suggest(LONG_HEADING_LETTER)
+        .unwrap_or_else(|why| panic!("long heading: no name ({})", namer.explain(why)));
+    let took = clock.elapsed();
+    let sent = namer.sent().expect("a request was made");
+    eprintln!("long heading: {name} ({:.2} s; {sent})", took.as_secs_f64());
+    // The first title was too long, so the model was asked to shorten it;
+    // whichever way that ended, the document is named within the limit.
+    let shortening = sent.shortening.expect("a shortening request was made");
+    assert!(shortening.before > 80, "{sent}");
+    assert_eq!(shortening.after, name.chars().count());
+    assert!(name.chars().count() <= 80, "{name}");
+    assert!(!name.contains(['/', ':', '<', '>']), "{name}");
+    // Two requests, each within the deadline.
+    assert!(took < 2 * namegen::APPLE_TIMEOUT, "{took:?}");
+}

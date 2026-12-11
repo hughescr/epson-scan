@@ -67,6 +67,68 @@ pub fn parse(reply: &str, page: &str) -> Result<String, Failure> {
 /// [`Failure::EmptyTitle`] for nothing left, [`Failure::RejectedTitle`] with
 /// the [`Rule`] for the other refusals.
 pub fn clean(raw: &str, page: &str) -> Result<String, Failure> {
+    clean_long(raw, page).map(|cleaned| cleaned.title)
+}
+
+/// A title that [`clean_long`] accepted.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Cleaned {
+    /// The title within [`MAX_CHARS`]: as cleaned, or cut by [`shorten`].
+    pub title: String,
+    /// The whole cleaned title, when it was over [`MAX_CHARS`] and
+    /// [`shorten`] cut it to `title`.
+    pub long: Option<String>,
+}
+
+/// Sizes only: both fields are document text.
+impl std::fmt::Debug for Cleaned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cleaned")
+            .field("title_chars", &self.title.chars().count())
+            .field("long_chars", &self.long.as_ref().map(|l| l.chars().count()))
+            .finish()
+    }
+}
+
+/// As [`clean`], and for a title over [`MAX_CHARS`] also the whole cleaned
+/// title, so that a model can be asked to shorten it. Every rule is applied
+/// as [`clean`] applies it: a title that [`clean`] refuses is refused here.
+///
+/// # Errors
+/// As [`clean`].
+pub fn clean_long(raw: &str, page: &str) -> Result<Cleaned, Failure> {
+    let whole = normalise(raw)?;
+    let cut = shorten(&whole).ok_or(Failure::RejectedTitle(Rule::TooLong))?;
+    let title = check(&cut, page)?;
+    let long = (whole.chars().count() > MAX_CHARS).then_some(whole);
+    Ok(Cleaned { title, long })
+}
+
+/// As [`clean`], but a title over [`MAX_CHARS`] characters is refused
+/// ([`Rule::TooLong`]), not shortened: for a model's own shortening of a
+/// title, which must fit as it is.
+///
+/// # Errors
+/// As [`clean`], and [`Rule::TooLong`] for any title over [`MAX_CHARS`].
+pub fn clean_within(raw: &str, page: &str) -> Result<String, Failure> {
+    let whole = normalise(raw)?;
+    if whole.chars().count() > MAX_CHARS {
+        return Err(Failure::RejectedTitle(Rule::TooLong));
+    }
+    check(&whole, page)
+}
+
+/// How many characters `raw` has once cleaned, before any length rule
+/// (`None` when it is empty or holds a digit run).
+#[must_use]
+pub fn cleaned_chars(raw: &str) -> Option<usize> {
+    normalise(raw).ok().map(|whole| whole.chars().count())
+}
+
+/// `raw` cleaned as [`clean`] describes, before any length rule; refused when
+/// nothing is left or when it holds a digit run anywhere (a cut must not
+/// leave the head of a long number behind).
+fn normalise(raw: &str) -> Result<String, Failure> {
     let mut text = String::with_capacity(raw.len());
     for c in raw.chars() {
         match c {
@@ -100,14 +162,23 @@ pub fn clean(raw: &str, page: &str) -> Result<String, Failure> {
     if super::digits::has_run(whole) {
         return Err(Failure::RejectedTitle(Rule::DigitRun));
     }
-    let title = shorten(whole).ok_or(Failure::RejectedTitle(Rule::TooLong))?;
-    if title.contains(['<', '>']) {
+    Ok(whole.to_owned())
+}
+
+/// The rules for a title that fits: no `<` or `>`, no digit outside a
+/// labelled identifier of `page`, a valid `--name` (which it returns as
+/// [`validate_name`] gives it).
+fn check(title: &str, page: &str) -> Result<String, Failure> {
+    // The request writes `<` and `>` as `&lt;` and `&gt;`, and a model may
+    // copy a placeholder in that form.
+    let lower = title.to_lowercase();
+    if title.contains(['<', '>']) || lower.contains("&lt;") || lower.contains("&gt;") {
         return Err(Failure::RejectedTitle(Rule::Markup));
     }
-    if !super::labels::digits_are_labels(&title, &super::labels::identifiers(page)) {
+    if !super::labels::digits_are_labels(title, &super::labels::identifiers(page)) {
         return Err(Failure::RejectedTitle(Rule::Digit));
     }
-    validate_name(&title).map_err(|_| Failure::RejectedTitle(Rule::Name))
+    validate_name(title).map_err(|_| Failure::RejectedTitle(Rule::Name))
 }
 
 /// Which check refused a title. A category only: it never holds text.
@@ -120,11 +191,18 @@ pub enum Rule {
     DigitRun,
     /// A digit outside a labelled identifier ([`labels`](super::labels)).
     Digit,
-    /// `<` or `>`: a placeholder of the instructions copied, or markup.
+    /// `<` or `>`, or `&lt;` or `&gt;`: a placeholder of the instructions
+    /// copied, or markup.
     Markup,
     /// [`validate_name`] refused it (over the name's byte limit, a leading
     /// dot).
     Name,
+    /// A model's shortening of a long title has a word the long title does
+    /// not have ([`only_words_of`]).
+    Added,
+    /// A model's shortening of a long title leaves out the issuer the long
+    /// title names ([`keeps_issuer`]).
+    Issuer,
 }
 
 impl Rule {
@@ -137,8 +215,72 @@ impl Rule {
             Self::Digit => "a digit that is not a labelled identifier",
             Self::Markup => "angle brackets",
             Self::Name => "not a valid file name",
+            Self::Added => "a word that is not in the long title",
+            Self::Issuer => "the issuer left out",
         }
     }
+}
+
+/// Whether every word of `short` is a word of `long` (letter case aside),
+/// leaving out what `long` has between angle brackets, written as such or as
+/// `&lt;` and `&gt;` (a copied placeholder such as `<agency>` is no word of
+/// the title). A word is a run of letters and digits; punctuation and order
+/// do not count. So a model's shortening of a title can leave words out but
+/// cannot add, abbreviate or reword one.
+#[must_use]
+pub fn only_words_of(short: &str, long: &str) -> bool {
+    let allowed = words(&without_placeholders(long));
+    words(short).iter().all(|w| allowed.contains(w))
+}
+
+/// Whether `short`, a model's shortening of `long`, still names the issuer
+/// that `long` names after its last ` from ` (the form the naming
+/// instructions ask for): it must hold at least one word of the issuer that
+/// is not a connecting word ([`DANGLING`]) and not a word of the title before
+/// ` from `. True when `long` has no ` from `, or when its issuer has no
+/// such word (a copied placeholder such as `<agency>` is none). Measured: the
+/// model, asked to shorten a letter's `<kind> from <sender>` title, left the
+/// sender out in most answers, which then said less than the cut.
+#[must_use]
+pub fn keeps_issuer(short: &str, long: &str) -> bool {
+    let long = without_placeholders(long);
+    let Some(at) = long.rfind(" from ") else {
+        return true;
+    };
+    let head = words(&long[..at]);
+    let issuer: Vec<String> = words(&long[at + " from ".len()..])
+        .into_iter()
+        .filter(|w| !DANGLING.contains(&w.as_str()) && !head.contains(w))
+        .collect();
+    issuer.is_empty() || words(short).iter().any(|w| issuer.contains(w))
+}
+
+/// `text` in lower case without what it has between angle brackets, written
+/// as such or as `&lt;` and `&gt;`.
+fn without_placeholders(text: &str) -> String {
+    let text = text
+        .to_lowercase()
+        .replace("&lt;", "<")
+        .replace("&gt;", ">");
+    let mut kept = String::with_capacity(text.len());
+    let mut depth = 0_usize;
+    for c in text.chars() {
+        match c {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            c if depth == 0 => kept.push(c),
+            _ => {}
+        }
+    }
+    kept
+}
+
+/// The words of `text` in lower case: its runs of letters and digits.
+fn words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect()
 }
 
 /// Words that do not end a shortened title: a cut after one of them reads as

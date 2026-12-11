@@ -2154,6 +2154,59 @@ fn an_apple_title_rejected_from_the_first_page_is_asked_again_with_the_next() {
 }
 
 #[test]
+fn an_apple_title_over_the_limit_is_shortened_by_a_second_request() {
+    use crate::namegen::testkit::FakeBridge;
+    let d = dirs();
+    let vision = FakeVision::new();
+    vision.sees(
+        TEXT_A,
+        900,
+        360,
+        Sees::Lines(vec![
+            "ZEBRAFISH Acme Electric statement of your account for the month of November"
+                .to_owned(),
+        ]),
+    );
+    let long = "Statement of Your Electricity Account for the Month of November from ZEBRAFISH \
+                Acme Electric Cooperative";
+    let bridge = FakeBridge::new(
+        crate::namegen::apple::Availability::Available {
+            context_tokens: 8192,
+        },
+        vec![
+            Ok(crate::namegen::testkit::answer(long)),
+            Ok(crate::namegen::testkit::answer(
+                "Electricity Account Statement from ZEBRAFISH Acme Electric",
+            )),
+        ],
+    );
+    let namer = bridge.namer();
+    let spool = spool_with(&d.scratch, &[TEXT_A], false);
+    let mut s = settings(&d.out);
+    s.name_model = Some(&namer);
+    let ran = run(spool, complete(), &s, &vision);
+    assert_eq!(
+        d.out_names(),
+        ["2026-12-06 Scan of Electricity Account Statement from ZEBRAFISH Acme Electric.pdf"],
+        "{}",
+        ran.stderr
+    );
+    assert_eq!(bridge.calls(), 2);
+    assert!(
+        ran.stderr
+            .contains("; shortening call: accepted, 104 to 58 characters)"),
+        "{}",
+        ran.stderr
+    );
+    assert!(
+        ran.stderr.contains("name: model (sent page 1 of 1, "),
+        "{}",
+        ran.stderr
+    );
+    assert!(!ran.stderr.contains("ZEBRAFISH"), "{}", ran.stderr);
+}
+
+#[test]
 fn an_explicit_name_wins_and_no_model_is_called() {
     let d = dirs();
     let vision = FakeVision::standard();

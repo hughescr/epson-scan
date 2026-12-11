@@ -405,6 +405,8 @@ fn the_failure_labels_hold_no_text() {
         Rule::Digit,
         Rule::Markup,
         Rule::Name,
+        Rule::Added,
+        Rule::Issuer,
     ]
     .iter()
     .map(|&r| Failure::RejectedTitle(r).to_string())
@@ -417,6 +419,8 @@ fn the_failure_labels_hold_no_text() {
             "rejected title: a digit that is not a labelled identifier",
             "rejected title: angle brackets",
             "rejected title: not a valid file name",
+            "rejected title: a word that is not in the long title",
+            "rejected title: the issuer left out",
         ]
     );
 }
@@ -534,6 +538,9 @@ fn hostile_titles_are_rejected_by_their_rule() {
         ("<sender>", rejected(Rule::Markup)),
         ("Invoice <b>Acme</b>", rejected(Rule::Markup)),
         ("<Letter> from Acme Bank", rejected(Rule::Markup)),
+        // The same, in the escaped form the request uses for page text.
+        ("Statement from &lt;agency&gt;", rejected(Rule::Markup)),
+        ("Statement from &LT;bank", rejected(Rule::Markup)),
     ] {
         assert_eq!(title::clean(raw, LETTER), Err(why), "{raw:?}");
     }
@@ -580,6 +587,162 @@ fn a_long_title_is_shortened_not_rejected() {
         Err(Failure::RejectedTitle(Rule::DigitRun))
     );
     assert_eq!(title::shorten(&"x".repeat(81)), None);
+}
+
+#[test]
+fn a_long_title_is_kept_whole_beside_its_cut_for_the_shortening_request() {
+    let raw = "Monetary Benefit Determination from State Department of Labor, Unemployment \
+               Insurance Division";
+    let cleaned = title::clean_long(raw, LETTER).unwrap();
+    assert_eq!(
+        cleaned.title,
+        "Monetary Benefit Determination from State Department of Labor"
+    );
+    assert_eq!(cleaned.long.as_deref(), Some(raw));
+    // `Debug` shows sizes only.
+    assert!(!format!("{cleaned:?}").contains("Labor"));
+    // A title that fits has no long form; `clean` is the same title.
+    let fits = title::clean_long("Statement from Acme Bank", LETTER).unwrap();
+    assert_eq!(fits.long, None);
+    assert_eq!(title::clean(raw, LETTER).unwrap(), cleaned.title);
+    // The rules are applied as `clean` applies them.
+    assert_eq!(
+        title::clean_long(&format!("{raw} 12345"), LETTER),
+        Err(Failure::RejectedTitle(Rule::DigitRun))
+    );
+}
+
+#[test]
+fn a_shortened_title_must_fit_as_it_is() {
+    let eighty = "a".repeat(80);
+    assert_eq!(
+        title::clean_within(&eighty, LETTER).as_deref(),
+        Ok(eighty.as_str())
+    );
+    let long =
+        "Notice of Nonrenewal of Your Personal Automobile Insurance Policy from Pinnacle Crest";
+    assert!(long.chars().count() > title::MAX_CHARS);
+    assert_eq!(
+        title::clean_within(long, LETTER),
+        Err(Failure::RejectedTitle(Rule::TooLong))
+    );
+    assert_eq!(title::cleaned_chars(long), Some(long.chars().count()));
+    assert_eq!(title::cleaned_chars("  \"Acme\"  "), Some(4));
+    // Every other rule as for any title.
+    for (raw, why) in [
+        ("  ", Failure::EmptyTitle),
+        ("Invoice 12345", Failure::RejectedTitle(Rule::DigitRun)),
+        ("Statement 2026", Failure::RejectedTitle(Rule::Digit)),
+        ("Receipt from <shop>", Failure::RejectedTitle(Rule::Markup)),
+        (
+            "Receipt from &lt;shop&gt;",
+            Failure::RejectedTitle(Rule::Markup),
+        ),
+    ] {
+        assert_eq!(title::clean_within(raw, LETTER), Err(why), "{raw:?}");
+    }
+    assert_eq!(
+        title::clean_within("Acme/Bank: Statement.pdf", LETTER).as_deref(),
+        Ok("Acme-Bank- Statement")
+    );
+}
+
+#[test]
+fn a_shortened_title_may_only_leave_words_out() {
+    let long = "Notice of Nonrenewal of Your Personal Automobile Insurance Policy from \
+                Pinnacle Crest Property and Casualty Insurance Company";
+    for short in [
+        "Notice of Nonrenewal from Pinnacle Crest",
+        "notice of nonrenewal - pinnacle crest",
+        "Pinnacle Crest: Notice of Nonrenewal",
+        "Automobile Insurance Policy Nonrenewal",
+    ] {
+        assert!(title::only_words_of(short, long), "{short}");
+    }
+    for short in [
+        // Abbreviated, reworded or added.
+        "Notice of Nonrenewal from Pinnacle Crest Auto",
+        "Nonrenewal Notice - Pinnacle Crest Insurance Co",
+        "Notice of Nonrenewal from John",
+        "Notice of Nonrenewals",
+    ] {
+        assert!(!title::only_words_of(short, long), "{short}");
+    }
+    // A copied placeholder is no word of the title, in either form.
+    let placeholder = "Application for Renewal of Business License from <agency>";
+    assert!(!title::only_words_of(
+        "Business License Renewal from Agency",
+        placeholder
+    ));
+    let escaped = "Application for Renewal of Business License from &lt;agency&gt;";
+    assert!(!title::only_words_of(
+        "Business License Renewal from Agency",
+        escaped
+    ));
+    assert!(title::only_words_of(
+        "Application for Business License Renewal",
+        escaped
+    ));
+}
+
+#[test]
+fn a_shortened_title_keeps_the_issuer_the_long_title_names() {
+    let long = "Notice of Nonrenewal of Personal Automobile Insurance Policy from Pinnacle \
+                Crest Property and Casualty Insurance Company";
+    assert!(title::keeps_issuer(
+        "Notice of Nonrenewal from Pinnacle Crest",
+        long
+    ));
+    assert!(title::keeps_issuer("Casualty Company Nonrenewal", long));
+    assert!(title::keeps_issuer(
+        "Notice of Nonrenewal and Property",
+        long
+    ));
+    // Dropped, or kept only through words the kind of document shares with
+    // it or connecting words.
+    assert!(!title::keeps_issuer(
+        "Notice of Nonrenewal of Personal Automobile Insurance",
+        long
+    ));
+    assert!(!title::keeps_issuer(
+        "Notice of Nonrenewal of the Policy and",
+        long
+    ));
+    // No issuer to keep: no `from`, or a copied placeholder.
+    for long in [
+        "Worksheet for Estimating Deductible Home Office Expenses and Vehicle Mileage Totals",
+        "Receipt for Payment of Tuition and Registration Fees from <school>",
+        "Receipt for Payment of Tuition and Registration Fees from &lt;school&gt;",
+    ] {
+        assert!(title::keeps_issuer("Worksheet", long), "{long}");
+    }
+    // The last `from` names the issuer, in any letter case.
+    let long = "Application for Exemption From Jury Service from Riverside County Court";
+    assert!(!title::keeps_issuer(
+        "Application for Exemption From Jury Service",
+        long
+    ));
+    assert!(title::keeps_issuer(
+        "Jury Service Exemption from Riverside County",
+        long
+    ));
+}
+
+#[test]
+fn a_reader_models_long_title_is_cut_without_a_second_request() {
+    let raw = "Monetary Benefit Determination from State Department of Labor, Unemployment \
+               Insurance Division";
+    let model = Scripted::new(vec![
+        Ok(serde_json::json!({ "title": raw }).to_string()),
+        Ok(serde_json::json!({ "title": "Never" }).to_string()),
+    ]);
+    let namer = model.namer();
+    assert_eq!(
+        namer.suggest(LETTER).as_deref(),
+        Ok("Monetary Benefit Determination from State Department of Labor")
+    );
+    assert_eq!(model.calls(), 1);
+    assert_eq!(namer.sent().unwrap().shortening, None);
 }
 
 #[test]

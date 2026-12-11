@@ -1096,10 +1096,12 @@ impl Job<'_, '_> {
     ///    exactly: no model is called again;
     /// 2. `--name`, if given: no model is called;
     /// 3. with a name model, its title as the description; the log line says
-    ///    `name: model (<counts>)`, or `name: default (<category>; <counts>)`
-    ///    when the model gave nothing usable ([`NameModel::explain`]: the
-    ///    category, a rejected title's rule, and how many pages, characters
-    ///    and tokens were sent, never text);
+    ///    `name: model (<counts>)` (with how a shortening request for a long
+    ///    title ended and the title's length before and after, if one was
+    ///    made), or `name: default (<category>; <counts>)` when the model
+    ///    gave nothing usable ([`NameModel::explain`]: the category, a
+    ///    rejected title's rule, and how many pages, characters and tokens
+    ///    were sent, never text);
     /// 4. the suggester's description, if it has one, else no description
     ///    (`YYYY-MM-DD Scan`).
     ///

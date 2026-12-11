@@ -1344,7 +1344,8 @@ is asked and nothing is sent. `--name-context none` (config key
 `name_context`; `first-page` is the default) turns the feature off as well.
 `--name-timeout SECS` (config `name_timeout_seconds`, 5 to 300) is the
 deadline of each request (a reader model is asked once; the Apple model at
-most twice, as above); the default
+most twice, as above, plus one request to shorten a title that is too long,
+below); the default
 is 15 seconds for `apple` (about six times its slowest measured request, so a
 hung model service holds a scan up for at most that long) and 30 for a reader
 model. For `apple` the deadline covers everything: finding the helper,
@@ -1379,17 +1380,33 @@ pair of angle brackets around the whole title, or around the whole issuer
 after its last ` from `, is removed when what they hold has a capital letter
 (`<Letter from Evergreen Mutual>` becomes `Letter from Evergreen Mutual`; a
 lower-case placeholder such as `<sender>` stays and is refused). A title over
-80 characters is shortened, not refused: first the issuer's subdivision after
-a comma goes (`from State Department of Labor, Unemployment Insurance
-Division` becomes `from State Department of Labor`), then the title is cut
-after its last whole word that fits, without a trailing `of`, `and`, `from` or
-the like. A letter with a long subject heading makes the model write
-`<heading> from <full sender>`, which often passes 80 characters. A title is
-refused if it is empty, holds a run of 5 or more digits (by the same rule as
-the masking above, so `Account 1234-5678` is refused; this is checked before
-any shortening), holds `<` or `>` (an example's placeholder copied, or
-markup), is not a valid `--name` (over 200 bytes, say), or holds any digit
-that is not part of a form or notice identifier the page labels as one.
+80 characters is shortened, not refused. A letter with a long subject heading
+makes the model write `<heading> from <full sender>`, and a form with a long
+heading makes it copy the heading, which often passes 80 characters. The
+mechanical cut: first the issuer's subdivision after a comma goes (`from State
+Department of Labor, Unemployment Insurance Division` becomes `from State
+Department of Labor`), then the title is cut after its last whole word that
+fits, without a trailing `of`, `and`, `from` or the like. A reader model's
+title is cut that way. The Apple model is asked once more instead: it is sent
+its own long title (cleaned, `<` and `>` escaped, no page text) and asked to
+rewrite it in at most 9 words and 70 characters, keeping what identifies the
+document and using only words of the title. Its answer is used if it is
+within 80 characters as it is, passes every rule below, has no word that the
+long title does not have (letter case and punctuation aside; a copied
+placeholder such as `<agency>` counts as no word), and, when the long title
+names who it is from after its last ` from `, keeps at least one word of that
+name that is not also in the kind of document (the model left the sender out
+of every letter's title it shortened); otherwise, and if that
+request fails in any way, the long title is cut mechanically, so length alone
+never gives the default name. A stop during that request ends naming as
+during the first. A title is refused if it is empty, holds a run of 5 or more
+digits (by the same rule as the masking above, so `Account 1234-5678` is
+refused; this is checked on the whole title before any shortening), holds `<`
+or `>`, or `&lt;` or `&gt;` (an example's placeholder copied, in the form the
+page text is sent in, or markup), is not a valid `--name` (over 200 bytes,
+say), or holds any digit that is not part of a form or notice identifier the
+page labels as one. These rules are applied to a long title's mechanical cut
+before any shortening request: a title they refuse is refused without one.
 
 That last rule decides which numbers a title may carry. The top of the text
 that was sent (its first 30 lines and at most 1,200 characters) is searched for
@@ -1425,7 +1442,14 @@ brackets` or `not a valid file name`), and a request that reached the model
 adds how much it was given, counts only: `sent page 1 of 6, 1690 characters,
 843 tokens`, `, cut to fit` if the helper cut it, and after a second attempt
 `; second attempt, page 1 alone failed: <reason>`. A success is `name: model
-(` and the same counts `)`. When the Apple model fails as a
+(` and the same counts `)`; after a shortening request the counts end with how
+it went and the title's length before and after: `; shortening call: accepted,
+117 to 52 characters`, or `; shortening call: still too long (102
+characters), cut mechanically, 131 to 73 characters`, `rejected: <rule>, cut
+mechanically, …` (the rules above, `empty title`, `a word that is not in the
+long title` or `the issuer left out`) or `failed: <category>, cut
+mechanically, …` (with `(the model is not asked again for 10 minutes)` after
+an outage). When the Apple model fails as a
 service (it is unavailable, its helper is missing, broken or does not answer,
 the deadline passes, or it is rate limited), the line says why in fixed words
 (`Apple Intelligence is turned off`, `the Apple model helper is not installed
@@ -1483,6 +1507,20 @@ label allows. Shortened titles look like `Notice of Nonrenewal of Personal
 Automobile Insurance Policy from Pinnacle Crest`. A weak spot: when a letter
 is signed by a department (`Customer Care Department`), the model sometimes
 names that as the sender.
+
+The shortening request was measured on those letters and on 12 made-up forms,
+receipts and applications with no clear sender whose first title passed 80
+characters: 26 requests (2 ordinary letters, 12 long-heading letters, the 12
+others), each adding about 0.5 to 1.3 s to the document (at worst it adds one
+more deadline). For every letter the model's shorter title left the sender out
+(`Notice of Special Assessment` for `Notice of Special Assessment from
+Whispering Pines at Cedar Hollow Homeowners Association, Inc`), so the cut was
+used and the letters' names are as they were. Of the other 12, 7 took the
+model's title (`Receipt for Tuition, Registration Fees and Materials` rather
+than the cut `Receipt for Payment of Tuition, Registration Fees and Materials
+for the Evening`), 3 answers were still too long and 2 left out the issuer,
+and those 5 were cut. The 45 first pages above make no such request and are
+named as before.
 
 ### First hardware test
 

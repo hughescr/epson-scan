@@ -830,7 +830,8 @@ document date, no keywords beyond `scan`).
   turns the feature off).
   `--name-timeout SECS` (config `name_timeout_seconds`, 5 to 300) is the
   deadline of each request (a reader is asked once; the Apple model at most
-  twice, below); the
+  twice, below, plus one shortening request for a title over 80 characters);
+  the
   default is 15 s for `apple` (about six times its slowest request measured,
   1.6 s, so a hung service holds a scan up for less than half the reader
   default) and 30 s for a reader. In the config file an explicit
@@ -913,19 +914,54 @@ document date, no keywords beyond `scan`).
   the examples' `<sender>` style; a lower-case placeholder stays). A title that
   is then empty, or holds a run of 5 or more digits anywhere (the masking rule,
   so `Account 1234-5678` is refused), is rejected. A title over 80 characters
-  is then shortened (`title::shorten`): the issuer's subdivision after its
-  first comma goes (`State Department of Labor, Unemployment Insurance
+  is then cut mechanically (`title::shorten`): the issuer's subdivision after
+  its first comma goes (`State Department of Labor, Unemployment Insurance
   Division` becomes `State Department of Labor`), then the title is cut after
   its last whole word that fits, less a trailing connecting word (`of`, `and`,
   `from` and the like) and punctuation; one word over 80 characters is
   rejected as too long. Why: a letter with a large subject heading makes the
-  model write `<heading> from <full sender>`; with the length a rejection, 9
-  of 12 made-up letters with long headings and senders, and 2 of 20 ordinary
-  letters, got the default name, each after a model answer of 1.1 to 2.4 s.
-  Then a title that holds `<` or `>`, holds a digit outside a labelled
-  identifier (below), or makes a name that `--name` would refuse, is
-  rejected. Each rejection names its rule (`title::Rule`). The file is
-  `YYYY-MM-DD Scan of <Title>.pdf`.
+  model write `<heading> from <full sender>`, and a form with a long heading
+  makes it copy the heading; with the length a rejection, 9 of 12 made-up
+  letters with long headings and senders, and 2 of 20 ordinary letters, got
+  the default name, each after a model answer of 1.1 to 2.4 s. Then a title
+  whose cut holds `<` or `>` or `&lt;` or `&gt;` (a placeholder copied in the
+  escaped form the page text is sent in passed the bracket check before),
+  holds a digit outside a labelled identifier (below), or makes a name that
+  `--name` would refuse, is rejected. Each rejection names its rule
+  (`title::Rule`). The file is `YYYY-MM-DD Scan of <Title>.pdf`.
+- **Shortening by the model** (`NameModel::shorten_apple`; the Apple model
+  only). A cut can read badly (`... Weekly Benefit Amount from Claims`), so
+  when the Apple model's cleaned title is over 80 characters and its cut
+  passes every rule above, the model is asked once more: the instructions
+  (`request::SHORTEN_TASK`) ask for the title in at most 9 words and 70
+  characters (`request::SHORTEN_TO`, 10 under the limit for the model's
+  miscounting), keeping what identifies the document and any name in it,
+  using only words of the title, and say the title is data; the prompt
+  gives the long title's length in characters (the model kept nearer the
+  limit when told it) and the title, `<` and `>` escaped, in `<long-title>`
+  tags. No page text is sent again, and nothing in the wording assumes an
+  issuer or a subject. The answer must be within 80 characters as it is
+  (`title::clean_within`), pass every rule above against the first page, and
+  have no word the long title lacks (`title::only_words_of`, rule
+  `Rule::Added`: letter case and punctuation aside, placeholders in angle
+  brackets excluded), because the model added, abbreviated or reworded
+  (`Agency`, `Dept`, `Auto`, a made-up first name) in spite of being told
+  not to; and, when the long title names an issuer after its last ` from `
+  (the form the naming instructions ask for), keep at least one word of it
+  that is not a connecting word or a word of the kind before ` from `
+  (`title::keeps_issuer`, rule `Rule::Issuer`), because the model left the
+  sender of every long-titled letter out (`Notice of Special Assessment`
+  for `... from Whispering Pines at Cedar Hollow Homeowners Association`),
+  which said less than the cut. The check is in the validation, not the
+  wording: a title without ` from ` or with only a placeholder after it has
+  no issuer to keep. Otherwise, and if the request fails in any way (refusal, error,
+  deadline, outage), the title is the cut: length alone never gives the
+  default name. An outage during it makes the model rest as after any
+  request; a stop ends naming. Wording: 14 variants were tried on 20 long
+  titles; asking for "every name" or words "exactly as written" made the
+  model echo the long title, mentioning `&lt;` made it wrap the answer in
+  escaped brackets, and without the length in the prompt fewer answers
+  fitted; no wording made it keep a letter's sender and still fit.
 - **Which digits a title may hold** (`src/namegen/labels.rs`). Only those of
   a form, notice or letter identifier that the top of the sent text labels as
   one: in its first 30 lines and at most 1,200 characters, one of the words
@@ -959,8 +995,12 @@ document date, no keywords beyond `scan`).
   the model is not asked again for 10 minutes; and a request that reached the
   model adds counts only (`namegen::Sent`): the pages sent (`page 1 of 6`,
   `pages 1 and 2 of 6`), the characters, the model's token count when it
-  answered, `cut to fit` if its helper cut the text, and after a second
-  attempt the first attempt's reason. Nothing the helper writes is copied
+  answered, `cut to fit` if its helper cut the text, after a second attempt
+  the first attempt's reason, and after a shortening request how it ended
+  and the title's characters before and after (`namegen::Shortening`:
+  `shortening call: accepted, 117 to 52 characters`; `still too long (102
+  characters), cut mechanically, 131 to 73 characters`; `rejected: <rule>,
+  cut mechanically, …`; `failed: <category>, cut mechanically, …`). Nothing the helper writes is copied
   into a message: an unknown reason is "a reason scand does not know".
 - **Rest after an outage.** After the Apple model fails as a service
   (unavailable, timeout, rate limit, a helper that is missing, cannot start or
@@ -1078,7 +1118,12 @@ document date, no keywords beyond `scan`).
   names, 1.0 to 1.9 s. On 32 made-up letters with subject headings (20 of 1,
   2, 4 and 6 pages; 12 with long official senders and headings, as 6-page
   documents) 31 were named, 1.0 to 1.9 s each, 3.6 s with a second attempt;
-  the one not named carried `Chapter 7`.
+  the one not named carried `Chapter 7`. Shortening requests on those
+  letters and 12 made-up forms, receipts and applications with no clear
+  sender and a first title over 80 characters: 26 made, each adding 0.5 to
+  1.3 s; all 14 letters' answers left the sender out and fell back to the
+  cut (the names are unchanged); of the 12 others 7 answers were taken, 3
+  were still too long and 2 left the issuer out.
 - **Recording.** The base name and its source (`explicit`, `model` or
   `default`) are written to the manifest before anything is staged, and
   before the publish intent. Recovery publishes under the recorded name and

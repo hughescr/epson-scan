@@ -39,9 +39,10 @@
 //!
 //! # The request and the answer
 //!
-//! One attempt for a reader, at most two for Apple's model (see above), each
-//! with one deadline (`--name-timeout`; by default [`APPLE_TIMEOUT`] for
-//! `apple`, [`DEFAULT_TIMEOUT`] for a reader). The fixed instructions are
+//! One attempt for a reader, at most two for Apple's model (see above) and
+//! one shortening request (below), each with one deadline (`--name-timeout`;
+//! by default [`APPLE_TIMEOUT`] for `apple`, [`DEFAULT_TIMEOUT`] for a
+//! reader). The fixed instructions are
 //! the system part, [`request::SYSTEM`]; the page text is the user part,
 //! inside `<page-text>` tags, as data. A reader's answer must be one JSON
 //! object `{"title":"..."}` (one code fence around it is tolerated, nothing
@@ -53,11 +54,24 @@
 //! angle brackets around a capitalised name; it shortens a title over 80
 //! characters (the issuer's subdivision after a comma first, then at a word
 //! boundary, [`title::shorten`]); and it rejects an empty title, one with a
-//! run of 5 digits, one with `<` or `>`, one with any digit that is not a
-//! form or notice identifier the page labels ([`labels`]), and one that
+//! run of 5 digits, one with `<` or `>` (or `&lt;` or `&gt;`), one with any
+//! digit that is not a form or notice identifier the page labels
+//! ([`labels`]), and one that
 //! [`validate_name`](crate::scan::name::validate_name) refuses, each by its
 //! [`Rule`]. No Unicode normalisation is done: the crate has no such facility
 //! and takes no new dependency.
+//!
+//! Apple's model is asked once more when its title is over 80 characters and
+//! passes every other rule (applied to the mechanical cut, as above): the
+//! shortening request ([`request::SHORTEN_TASK`]) sends that cleaned title
+//! alone, no page text, and asks for at most [`request::SHORTEN_TO`]
+//! characters. Its answer is the title if it is within 80 characters as it
+//! is ([`title::clean_within`]), passes the same rules, has no word the
+//! long title lacks ([`title::only_words_of`]) and keeps the issuer the long
+//! title names after ` from ` ([`title::keeps_issuer`]); otherwise, and when
+//! the request fails, the title is the mechanical cut of the long title, so
+//! length alone never gives the default name. A stop ends naming as during
+//! any request. The log line says how it ended ([`Shortening`]).
 //!
 //! # Failure and privacy
 //!
@@ -304,6 +318,62 @@ pub struct Sent {
     /// This was the second attempt, made because the first, with the first
     /// page alone, failed for this reason.
     pub after: Option<Failure>,
+    /// The title was over the limit, and the model was asked to shorten it.
+    pub shortening: Option<Shortening>,
+}
+
+/// How a shortening request ended (Apple's model, for a title over
+/// [`title::MAX_CHARS`]): a category only, never text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shortened {
+    /// The model's shorter title passed every rule and is the title.
+    Accepted,
+    /// The model's answer was still over the limit, at this many characters
+    /// once cleaned; the long title was cut mechanically ([`title::shorten`]).
+    StillTooLong(usize),
+    /// The model's answer was refused (an empty title, or a [`Rule`]); the
+    /// long title was cut mechanically.
+    Rejected(Failure),
+    /// The request failed (the category, and after an outage the minutes
+    /// the model now rests, [`COOL_OFF`]); the long title was cut
+    /// mechanically.
+    Failed(Failure, Option<u64>),
+}
+
+/// A shortening request: how it ended, and the title's length in characters
+/// before (the model's long title) and after (the title used).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shortening {
+    /// How the request ended.
+    pub outcome: Shortened,
+    /// The long title's characters.
+    pub before: usize,
+    /// The final title's characters.
+    pub after: usize,
+}
+
+impl fmt::Display for Shortening {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("shortening call: ")?;
+        match self.outcome {
+            Shortened::Accepted => f.write_str("accepted")?,
+            Shortened::StillTooLong(chars) => {
+                write!(f, "still too long ({chars} characters), cut mechanically")?;
+            }
+            Shortened::Rejected(Failure::RejectedTitle(rule)) => {
+                write!(f, "rejected: {}, cut mechanically", rule.label())?;
+            }
+            Shortened::Rejected(failure) => write!(f, "rejected: {failure}, cut mechanically")?,
+            Shortened::Failed(failure, rest) => {
+                write!(f, "failed: {failure}")?;
+                if let Some(minutes) = rest {
+                    write!(f, " (the model is not asked again for {minutes} minutes)")?;
+                }
+                f.write_str(", cut mechanically")?;
+            }
+        }
+        write!(f, ", {} to {} characters", self.before, self.after)
+    }
 }
 
 impl fmt::Display for Sent {
@@ -321,6 +391,9 @@ impl fmt::Display for Sent {
         }
         if let Some(first) = self.after {
             write!(f, "; second attempt, page 1 alone failed: {first}")?;
+        }
+        if let Some(shortening) = self.shortening {
+            write!(f, "; {shortening}")?;
         }
         Ok(())
     }
@@ -588,6 +661,7 @@ impl NameModel {
             tokens: None,
             cut: false,
             after,
+            shortening: None,
         });
         let answer = bridge
             .name(
@@ -605,20 +679,96 @@ impl NameModel {
                 stop,
             )
             .map_err(|e| {
-                if e.is_outage() {
-                    *locked(&self.resting_until) = Some(Instant::now() + self.cool_off);
-                    *locked(&self.said) = Some(format!(
-                        "{e}; the model is not asked again for {} minutes",
-                        self.cool_off.as_secs().div_ceil(60)
-                    ));
-                }
+                self.rest_after(&e);
                 Failure::from(&e)
             })?;
         if let Some(sent) = locked(&self.sent).as_mut() {
             sent.tokens = Some(answer.prompt_tokens);
             sent.cut = answer.cut;
         }
-        title::clean(&answer.title, &document.first)
+        let cleaned = title::clean_long(&answer.title, &document.first)?;
+        match cleaned.long {
+            None => Ok(cleaned.title),
+            Some(long) => self.shorten_apple(bridge, &long, cleaned.title, &document.first, stop),
+        }
+    }
+
+    /// After `error`, if it is an outage: the Apple model rests for
+    /// [`COOL_OFF`], and the log line will say why. Returns the minutes of
+    /// the rest, if it began.
+    fn rest_after(&self, error: &BridgeError) -> Option<u64> {
+        if !error.is_outage() {
+            return None;
+        }
+        let minutes = self.cool_off.as_secs().div_ceil(60);
+        *locked(&self.resting_until) = Some(Instant::now() + self.cool_off);
+        *locked(&self.said) = Some(format!(
+            "{error}; the model is not asked again for {minutes} minutes"
+        ));
+        Some(minutes)
+    }
+
+    /// The title for a model title `long` (cleaned, over
+    /// [`title::MAX_CHARS`]) that passed every other rule: Apple's model is
+    /// asked once to shorten it ([`request::SHORTEN_TASK`]), with `long`
+    /// alone and no page text. Its answer is the title if it passes
+    /// [`title::clean_within`] against `page`, [`title::only_words_of`] and
+    /// [`title::keeps_issuer`] against `long`; otherwise, and when the
+    /// request fails, `cut`, the mechanical shortening of `long`. The
+    /// request has the bridge's own deadline; an outage makes the model rest
+    /// as after any request. How it ended is recorded for the log line
+    /// ([`Sent::shortening`]).
+    ///
+    /// # Errors
+    /// [`Failure::Stopped`] when the stop flag ended the request; no other.
+    fn shorten_apple(
+        &self,
+        bridge: &dyn Bridge,
+        long: &str,
+        cut: String,
+        page: &str,
+        stop: Option<&AtomicBool>,
+    ) -> Result<String, Failure> {
+        let text = request::prepare_title(long);
+        let before = long.chars().count();
+        let outcome = match bridge.name(
+            &apple::Request {
+                instructions: request::SHORTEN_TASK,
+                head: &request::shorten_head(before),
+                text: &text,
+                tail: request::SHORTEN_TAIL,
+                budget: request::TOKEN_BUDGET,
+            },
+            stop,
+        ) {
+            Err(BridgeError::Stopped) => return Err(Failure::Stopped),
+            Err(e) => Err(Shortened::Failed(Failure::from(&e), self.rest_after(&e))),
+            Ok(answer) => match title::clean_within(&answer.title, page) {
+                Ok(short) if !title::only_words_of(&short, long) => {
+                    Err(Shortened::Rejected(Failure::RejectedTitle(Rule::Added)))
+                }
+                Ok(short) if !title::keeps_issuer(&short, long) => {
+                    Err(Shortened::Rejected(Failure::RejectedTitle(Rule::Issuer)))
+                }
+                Ok(short) => Ok(short),
+                Err(Failure::RejectedTitle(Rule::TooLong)) => Err(Shortened::StillTooLong(
+                    title::cleaned_chars(&answer.title).unwrap_or_default(),
+                )),
+                Err(refused) => Err(Shortened::Rejected(refused)),
+            },
+        };
+        let (title, outcome) = match outcome {
+            Ok(short) => (short, Shortened::Accepted),
+            Err(how) => (cut, how),
+        };
+        if let Some(sent) = locked(&self.sent).as_mut() {
+            sent.shortening = Some(Shortening {
+                outcome,
+                before,
+                after: title.chars().count(),
+            });
+        }
+        Ok(title)
     }
 
     /// How many documents this namer has named.
