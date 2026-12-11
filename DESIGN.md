@@ -56,7 +56,7 @@ on the answer.
 | 0 | Spikes: trigger (Start button, feeder "loaded" value); sign-in of the hosted model from a LaunchAgent | Each spike answered and written into this document |
 | 1 | End to end without text correction: daemon, trigger, ESC/I-2 scan (port of the prototype driver), spool, blank-side drop, Vision OCR, plain PDF (page JPEG plus invisible text placed from Vision word boxes), file name (the scan's date, with a model-written description when enabled), Desktop save, notification | A loaded feeder plus power-on yields a named, searchable PDF on the Desktop. **This stage alone meets the goal.** |
 | 2 | Text correction: blind local readers, votes, disputes, guardrail; a hosted model breaks the ties | Ground-truth CER tests show the merge never scores worse than Vision |
-| 3 | Layered PDF (MRC) and image-region detection | Only if Stage 1 file size or look proves inadequate |
+| 3 | Layered PDF pages (MRC) with picture regions, a fidelity guard and a reading check | Built: a 6-page synthetic letter is 0.44 MB instead of 31 MB; a page the guard or Vision's reading finds unfaithful is repaired or stored recompressed or as received (see Page pictures) |
 | 4 | Handwriting and rotated text; resolution experiments | Per the experiments below |
 
 The current OCR evidence is one test page (a typed letter) and synthetic
@@ -73,7 +73,10 @@ Built, with tests:
 - layout, that is blocks and reading order (`src/layout.rs`);
 - the correction core (`src/correct.rs`);
 - dispute tiebreaking (`src/tiebreak/`);
-- the PDF writer (`src/pdf.rs`);
+- the PDF writer (`src/pdf.rs`), and the page pictures it stores: layered
+  pages, a re-encoded JPEG or JPEG 2000, or the scan as received, with the
+  fidelity guard and the reading check
+  (`src/pageimage.rs`, `src/pageimage/`; `--pdf-images`);
 - `scand process` (`src/pipeline.rs`), which runs Vision, layout, readers,
   correction, tiebreaking and the PDF writer on page JPEGs;
 - `scand scan` (`src/scan/`, `src/spool.rs`, `src/blank.rs`): one job from the
@@ -3612,8 +3615,9 @@ is on (same readings, faster decode). Each server calls its library entry point
 
 ### Plain PDF (Stage 1, built)
 
-Per page: the scanner's JPEG fills the page, embedded as-is (DCT stream, no
-re-encode). The text is invisible (PDF text rendering mode 3) and written one
+Per page: a picture fills the page (with `--pdf-images original`, the
+scanner's JPEG embedded as-is, DCT stream, no re-encode; by default the
+layered picture described under Page pictures below). The text is invisible (PDF text rendering mode 3) and written one
 text object per line. All words of a line share one baseline and one font
 size; each word has its own horizontal scaling, so it spans exactly its box
 width; and a real space character spans the gap between two words. Search
@@ -3637,44 +3641,963 @@ pieces or confuses neighbouring lines. So:
 - Fragments of one printed row are merged into one line only within a block.
 - Lines are written block by block, in layout order.
 
-### PDF page layout: mixed raster content (MRC, Stage 3)
+### Page pictures (`--pdf-images`, built)
 
-MRC splits a page into layers, each compressed the way that suits it. Layers,
-bottom to top:
+The scanner's JPEG is about 5 MB a side at 300 dpi, so a PDF that embeds it
+is about 5 MB a page. `--pdf-images` (config `pdf_images`) chooses how each
+page's picture is stored; the readers read the scan as received whatever the
+level, and the text layer is the same (`src/pageimage.rs`).
 
-1. **Background:** the page at low resolution (about 100–150 dpi), JPEG. Holds
-   paper tone, logos, light shading. Text pixels are painted over with the
-   surrounding paper colour first ("inpainting"), so text does not appear twice
-   as a blurry ghost.
-2. **Image regions:** each detected photo or logo cut from the full-resolution
-   scan and placed as its own JPEG (higher quality, ~300 dpi) at its exact spot.
-3. **Text stencil:** a 1-bit mask of ink pixels at full resolution, lossless
-   (CCITT G4 or **lossless** JBIG2; never lossy JBIG2, whose symbol reuse can
-   silently swap digits). Filled with the text colour; for coloured text
-   (stamps, signatures) use one stencil per colour or a small low-res colour
-   layer behind the stencil (full three-layer MRC).
-4. **Invisible OCR text** from Vision (Stage 1) or the Vision + readers merge
-   (Stage 2).
+| Level | Picture | Synthetic page (31 measured pages) |
+|---|---|---|
+| `layered` (default) | mixed raster content, below | 70 kB mean with the guard alone (text pages 12 to 123 kB, a photo page 289 kB); with the reading check 29 of 31 pages stay layered |
+| `recompressed` | one image at scan resolution, JPEG at `ImageIO` quality 0.5 or JPEG 2000 where smaller at that fidelity; grey unless the page has meaningful colour | 0.4 to 0.7 MB |
+| `original` | the scanner's JPEG as received | 5.1 MB |
 
-Finding ink pixels: adaptive thresholding (e.g. Sauvola), applied only inside
-Vision's text boxes so photos and logos are never binarised.
+`original` writes the PDF byte for byte as before the levels existed (checked
+against `main`'s `scand process` on the six-page letter: identical apart from
+the random document `/ID` and the creation dates, which differ between any
+two runs).
 
-Open question: which Rust encoder produces the G4 or lossless JBIG2 data;
-`pdf-writer` only writes the stream.
+**Layered page.** Bottom to top (`PdfWriter::add_layered_page`):
 
-### Image-region detection (experiments to run)
+1. **Background:** the page at 100 dpi, JPEG quality 0.5 or JPEG 2000 at
+   that fidelity (below), grey unless the page has meaningful colour (One
+   colour treatment a page, below). Each cell is the average of the pixels that are neither
+   ink, nor within one pixel of ink (the soft rim of a stroke), nor in a
+   picture region; a cell with none is filled from the cells around it
+   (halved until every cell has a value, then filled back down). So the text
+   is painted out with the paper around it and does not show twice. The
+   background keeps the paper tone, shading, highlighter, show-through,
+   pencil-faint marks and anything not recognised as ink. Its cells are
+   whole 3 x 3 squares of page pixels from the top left; the last row and
+   column reach past the page, and the image is drawn at that size so the
+   page clips it (stretched over the page instead, a cell would drift by up
+   to two pixels at the far edge). `/Interpolate true`.
+2. **Pictures:** photos and detailed logos, each cut from the scan at full
+   resolution as its own image (JPEG quality 0.5 or JPEG 2000 at that
+   fidelity, grey or colour as the page is) and placed exactly. A picture is a group of 16-pixel cells
+   outside the text boxes where at least 60 % of the pixels are off the paper
+   (24 levels of luminance or colourfulness), at least 40 % are mid-tones,
+   and the luminance varies (standard deviation at least 10), at least 4
+   cells on each axis, grown by a cell; overlapping groups merge. A flat tint
+   (highlighter, a stain), a pen stroke or a line of handwriting is not a
+   picture. Nothing in a picture is ever binarised. Vision's saliency request
+   was not needed: on the 25 original measured pages this rule found the
+   photo, the two logos and a barcode (kept as a picture, which is fine), and
+   nothing else. Pictures are also made by repair (below).
+3. **Inks:** the ink pixels at full resolution, split by colour into at most
+   eight inks (and up to four more for ruled lines, below), each a flat
+   colour painted through a mask (`--pdf-edges`, below, Ink edges): by
+   default (`sharp`) a 1-bit stencil at scan resolution, CCITT Group 4
+   (`/ImageMask`); with `soft` (or `soft2`) a soft mask, each pixel's share
+   of the ink measured on the scan in 16 (or 4) levels, Flate, over the
+   rectangle the ink reaches (an image of one pixel of the ink's colour with
+   an `/SMask` of that rectangle's size, drawn over the rectangle), so
+   strokes keep the scan's soft edges and thin grey strokes their own tone.
+   Black text, a red stamp, a blue signature and grey-blue letterhead each
+   keep their colour, and no two inks paint the same pixel.
+4. The invisible text layer, unchanged.
 
-1. Vision saliency request (objectness-based) on the full page → candidate boxes.
-2. Drop candidates that mostly overlap Vision text boxes (and, where available,
-   Vision document-layout tables, lists, barcodes).
-3. Keep what is left only if it has real tonal or colour variation (rejects
-   coffee stains, shadows, fold lines).
-4. Fallback rule if saliency misses things: regions outside text boxes with many
-   mid-tone or coloured pixels count as images.
+**JPEG 2000.** The background, each picture region and the recompressed
+page are coded twice: as JPEG at their quality (0.5), then as JPEG 2000
+(`ImageIO`, `JPXDecode`), which is kept when it is smaller and at least as
+faithful (the mean squared error of its luminance against the pixels coded
+no larger than the JPEG's); otherwise, or when `ImageIO` cannot write it, the
+JPEG is kept, image by image. `ImageIO`'s JPEG 2000 quality sets a size, not
+a fidelity (0.37 bytes a pixel per unit of quality, grey or colour, whatever
+the content), so the first try is 0.8 of the JPEG's size, then 1.2 times
+larger, three tries at most. Measured first on images alone (luminance PSNR
+and 8 x 8 SSIM matched): a 100 dpi background 18 to 24 % smaller (44.3 kB
+JPEG, 36.2 kB JPEG 2000 at equal PSNR 46.1 dB), a 1950 x 1250 photo about 10
+% smaller, a 600 x 220 logo no smaller, a whole page 24 % (grey) to 43 % (colour) smaller; JPEG 2000
+takes 10 to 30 times as long to write (0.04 s for a background, 0.3 to 0.5
+s for a page). On the 31 measured pages, as stored: the layered pictures are
+5 to 21 % smaller (letter 65.7 to 60.0 kB, highlighter 83.9 to 66.0 kB,
+digits 86.3 to 69.9 kB; 2.40 to 2.19 MB in all), grey recompressed pages
+about 22 % (721 to 561 kB) and colour ones about 5 % (the search stops at
+three tries near the JPEG's size); every page passes the guard as before
+(the worst tile SSIM of a recompressed page drops from 0.97 to 0.94, inside
+the bound). Encoding takes 0.05 to 0.1 s more for a layered page and 0.5 to
+1.6 s more for a recompressed one. `ImageIO` writes the JP2 file format
+(signature, file type and header boxes, then the codestream; PDF needs that
+format or a bare codestream, and the writer checks the signature box and the
+image header against the size and kind it claims), with an enumerated
+colour specification (method 1: 16 sRGB for colour, 17 greyscale for grey;
+no ICC profile, and `ImageIO`'s JPEGs carry none either). The PDF gives
+`/ColorSpace /DeviceRGB` or `/DeviceGray` as well, which takes precedence;
+the writer refuses a JP2 file whose colour specification is not the
+enumerated space of its components (a profile a viewer might prefer), and
+the encoder then keeps the JPEG. `CoreGraphics` decodes such a file as sRGB
+or Generic Gray Gamma 2.2 and its PDF renderer draws it exactly as `ImageIO`
+decodes it (no pixel differs, grey and colour), into a device RGB, sRGB or
+Display P3 context alike, and so does the test that compares a written
+layered page with the guard's composition; Quick Look's thumbnails show the
+pages. `JPXDecode` is a PDF 1.5 filter: a document with such an
+image has `/Version /1.5` in its catalog (the header stays 1.4, so a
+document of scans as received is byte for byte as before). Not tested here:
+Chrome (pdfium decodes JPEG 2000 with its bundled OpenJPEG), Firefox (pdf.js
+decodes it, with OpenJPEG built to WebAssembly in current versions), Acrobat
+(reads `JPXDecode` since Acrobat 6, PDF 1.5). PDF/A-1 does not allow
+`JPXDecode` (PDF/A-2 does); these documents do not claim PDF/A.
 
-Test pages: a letter with a logo, a page with a photo, a coloured form, a page
-with a stamp or signature. Measure: regions found vs. drawn by hand, false hits,
-and final PDF size vs. the all-JPEG version.
+**One colour treatment a page.** The background and every picture region
+of a layered page are all colour images when the page has meaningful colour
+(at least 16 of its 4 x 4 cells with a blue or red difference from their
+luminance over 16; the rule of the recompressed page), and all grey
+otherwise; the PDF writer refuses a layered page that mixes the two. They
+were decided image by image, and a real page showed why that is wrong:
+coloured in a few places, so its background was a colour image of its
+tinted paper, while its 15 picture regions (around text and the other
+side's show-through, where repair places them) held no colour of their own
+and were grey images. A viewer
+drew each of them as a rectangle of neutral grey on the tinted paper, a
+patch like highlighter on a page whose paper is one tone. The guard passed
+it: the tint was under its tile colour bound (14) and is not a mark. On a
+synthetic colour page of paper 236/232/222 with repair regions (the test
+below), the paper in the repair regions was drawn 231.9/231.2/229.4 for the
+scan's 236.0/232.0/221.0, 4.1 levels less red and 8.4 more blue, while the
+background's paper was drawn within 0.2 of the scan; by `CoreGraphics` into
+device RGB, sRGB and Display P3 alike, and by `sips` (Display P3:
+236.3/233.2/223.2 around, 231.7 neutral inside). Now every region's paper
+is drawn within 0.4 of the scan's on that page, on a page of cool paper
+226/231/240, and with either edge. A grey page loses its paper's tint
+everywhere alike (236/232/221 drawn 231 grey: within the tile bounds, and
+no patch). Neither the JPEG 2000 files (they carry no profile) nor the grey
+tone curve (Generic Gray Gamma 2.2 against sRGB: under one level on paper)
+had a part in it.
+
+Its size, with the guard alone and sharp edges, against the per-image
+decision: the 31 measured pages 2.19 to 2.17 MB, the 66 degraded pages
+2.64 MB either way, the 18 code and ruled-table pages (Ink edges) 1.09 to
+1.07 MB, the 11 fringed statement and digit-column pages (Colour at the
+scale of a stroke) 2.25 to 2.30 MB, the six-page letter 0.45 to 0.44 MB;
+with the reading check the 31 pages are 3.06 MB (Measurements), the 66
+6.11 MB, the 18 1.80 MB and the 11 7.03 MB. A colour page with many picture regions grows (its
+pictures are colour now): the W-2 by 15 %, the 5 pt page by 13 %, the
+digit-column pages by 5 to 6 %. A text page with no colour shrinks by about
+2.7 kB (4 to 7 %): its background was a colour image (enough of its 100 dpi
+cells, with the ink taken out, passed the colour test that the page's own
+4 x 4 cells do not; letter pages 2 to 6 among them), and is grey now,
+so its paper's light tint is drawn neutral grey (241/238/230 drawn 237
+grey, evenly over the page).
+
+**Black-and-white pages.** A page with no colour whose luminance has a dark
+peak (at most 80) and a light peak (at least 200) and few pixels between
+them (no more than 0.8 times as many as are dark: the JPEG's ringing at the
+edges) was scanned in black and white and stored as a JPEG. It is tried
+first as one stencil of every pixel darker than halfway between the peaks,
+in the dark peak's grey, over a background of one pixel of the light peak's
+grey stretched over the page: dither patterns, one-pixel dots and broken
+pen strokes are kept pixel for pixel. The guard decides as for any page;
+when it fails, the page is built layered as usual. Two synthetic pages
+scanned this way (a letter page and a W-2 form, each with a dithered grey
+field, broken one-pixel strokes and dots, stored as grey JPEGs at quality
+0.6, 574 and 474 kB) are 79 and 70 kB this way; before, the layered page
+lost 49 and 12 marks and failed, and the recompressed page was larger than
+the scan. 21 of the 66 degraded `tools/synth` pages (below) take this form.
+
+**Repair.** After the guard (below) a layered page that fails is not given
+up at once: each place the guard found wanting (a failing tile, the box
+around a lost, added, thinned or recoloured mark, a group of changed
+pixels in a word box), grown by 12 pixels, becomes a picture region cut from
+the scan, with no ink drawn over it, and the page is built and checked again,
+at most three times, while the regions number at most 64 and cover at most
+35 % of the page (the places are joined on a 16-pixel grid, so this is linear
+in the page whatever their number). The guard is the same on every round: a
+repaired page passes only where its pictures are faithful. On the 31
+measured pages, repair is what makes the highlighter, stamp, 5 pt, W-2,
+digits and marks pages pass (9 to 48 regions; on the W-2, 48 regions add
+about 40 kB).
+
+**Ink.** Sauvola's adaptive threshold (window 31 px, `k` 0.2, from running
+column sums, linear in the pixels) inside Vision's word boxes, grown by 15 %
+of the word height sideways and 30 % up and down: a pixel is ink when it is
+under the threshold and 16 levels darker than its window, or darker than half
+the paper (the inside of large letters). Outside the boxes a pixel is ink
+only when it is under the threshold and 48 levels darker than its window:
+pen strokes, signatures, handwriting, ruled lines and table borders go into
+the inks; pencil-faint marks (15 to 40 levels) stay in the background and
+stay visible there; dust and specks that pass the threshold are ink too (a
+speck filter that left them to the blurred background lost real thin marks
+on real pages; as ink they cost a few bytes each). A straight run
+across or down the page of at least 60 pixels (5 mm) of pixels that pass the
+test inside the boxes is ink too: a thin ruled line under a table's bold
+header, whose window the letters darken, was otherwise ink only where it
+passed under a word box and background between. Measured against leaving
+everything outside the boxes to the background (with 1-bit stencils):
+
+| Page | Ink outside the boxes in | Bytes | Non-text ink contrast, scan / drawn | Guard |
+|---|---|---|---|---|
+| table (ruled) | background | 80 kB | 159 / 120 | pass |
+| table (ruled) | stencil (built) | 69 kB | 159 / 149 | pass |
+| hand (pen notes, signatures) | background | 64 kB | 176 / 157 | pass |
+| hand | stencil (built) | 62 kB | 176 / 178 | pass |
+| W-2 form (rules, boxes) | background | 83 kB | 192 / 160 | fails, 1 group lost |
+| W-2 form | stencil (built) | 71 kB | 192 / 199 | pass |
+
+**Ink colour.** Each cell of 6 x 6 pixels (50 dpi) averages its ink pixels,
+each weighing the square of its darkness, so the colour is the strokes'
+cores' and not their pale rims'. A palette of at most eight ink colours is
+taken from the cells well covered by ink (a quarter or more; distance: colour
+differences in full, luminance at a third; colours within 24 are one), every
+cell gets the nearest palette colour (a thinly covered cell the colour of its
+best-covered neighbour), and a cell outvoted more than two to one in the 5 x
+5 cells around it by a lighter or darker shade of the same hue takes that
+shade. Each ink pixel takes its cell's colour, except in a cell where inks of
+different hues meet (black text crossing a red stamp): there each pixel takes
+whichever of the inks of the cells around it is nearest to its own colour
+(its 3 x 3 ink neighbours, weighed the same way), so the crossing is drawn
+pixel by pixel. On the synthetic page of the tests, under the stamp, fewer
+than 1 in 200 clearly red or clearly black pixels are drawn in the other
+ink. An ink colour the palette lacks (a ninth colour) is drawn in its nearest
+neighbour, and the guard's mark colour check sends the page down a level.
+
+**Ruled lines keep their colour** (`lines_keep_their_colour`). The cells
+gave a thin rule the colour of the text next to it: a 2 to 5 pixel rule
+under a table's header shares its 6-pixel cells with the header's letters,
+so a mid-grey rule was outvoted by the black of the letters (same hue), and
+a gold or brown rule, never a well covered cell of its own, took the
+nearest palette colour or the black of its neighbour cells, in pieces where
+the letters were; with the line half background, half stencil (above). On
+synthetic ruled tables (rules of 2 to 5 pixels in brown, two golds, blue,
+red and mid-grey under and between rows of black text, 3 or 10 pixels below
+the letters) the mid-grey rule under the header's bold letters was drawn in
+the text's ink (luminance 54 for the scan's 152) in pieces 12 to 24 pixels
+long, which the guard rejected (marks added, thinned). Now every run of ink
+pixels at least 60 pixels long across or down the page is a line pixel; each
+8-connected group of them has its own colour, the mean of its core (the
+pixels within 0.7 of the darkness at which its darkest quarter begins, so
+neither its pale rim nor the letters touching it count), which takes the
+nearest palette ink only within 12 (half the palette's merge distance: the
+palette's colours are cell averages, and those of a thin line's cells are
+part letter, which a soft mask draws in the line's tone but duller), else a
+new ink (up to four beyond the eight). A line pixel keeps the ink it had
+when its own colour is nearer to that one (a black letter crossing a red
+rule stays black). On those pages at JPEG quality 95 (4:4:4) every rule is
+drawn whole in its colour and the guard passes (before: fails on marks
+added and thinned). At quality 35 with halved colour resolution (4:2:0)
+the pages still fail the word-box colour measure: the scan's colour bleeds
+a pixel or two past the rules' edges into the black digits beside them,
+which the drawing does not copy (see What the layered page does poorly).
+
+**Ink edges** (`src/pageimage/edge.rs`). Real pages rejected by the reading
+check (20 of 58 with 1-bit stencils only) were dense with 15 to 18 character codes of
+capitals and digits in light grey sans-serif print of 9 to 10 pt; their
+crops showed every character present and legible, drawn as a hard-edged
+1-bit stencil filled with one flat grey: stair-stepped edges, strokes a
+little heavier and darker than the scan's soft grey ones. Synthetic pages
+reproduce it: 14 pages of tables and lists of such codes (Avenir, a light
+sans-serif, at 8, 9 and 10 pt; black, and grey of luminance 110 and 130 on
+paper 240; the look-alikes 0/O, 1/I, 5/S, 8/B, 2/Z, 6/G favoured), with the
+scanner model above, saved as JPEG quality 95 4:4:4 and 35 4:2:0. With
+1-bit stencils only, every one passes the guard and fails the reading check, with 4 to
+19 digit words read differently (162 in all); Vision reading the scan
+saved as PNG changes 0 or 1 (8 pages pass), as JPEG 0.9 0 to 4 (3 pages
+pass). Each candidate on those 14 pages, encoded once without repair
+(`page_diag`'s encoding; the guard and Vision as a run has them); stroke
+weight is measured inside the word boxes against the scan (darkness in all,
+and the area darker than halfway between each box's paper and its darkest
+pixels); "codes read exactly" counts the codes whose text Vision reads
+character for character (the generator's own list; on the scan as PNG 694 of
+1088, as JPEG 0.9 695):
+
+| Edge | kB a page (inks) | Encode s | Guard | Digit words read differently | Codes read exactly | Darkness / area against the scan |
+|---|---|---|---|---|---|---|
+| 1-bit stencil | 59.0 (41.2) | 0.52 | 14 | 162 | 663 | −4.7 % / +14.2 % |
+| stencil, colour the mean of its pixels | 59.0 | 0.53 | 14 | 158 | – | −15.1 % / +14.2 % |
+| stencil, Sauvola `k` 0.1 | 59.7 | 0.54 | 14 | 160 | 666 | +3.7 % / +27.6 % |
+| stencil, Sauvola `k` 0.3 | 59.1 | 0.53 | 8 | 183 | 677 | −12.9 % / +0.1 % |
+| stencil at 600 dpi (Catmull-Rom 2x of the luminance, thresholded there) | 95.0 (78.1) | 0.61 | 14 | 121 | 678 | −5.7 % / +5.3 % |
+| 600 dpi, colour the mean | 95.0 | 0.64 | 14 | 119 | – | −16.3 % / +5.2 % |
+| 600 dpi, Sauvola `k` 0.3 | 97.8 | 0.63 | 11 | 129 | 665 | −14.7 % / −7.6 % |
+| soft mask, 2 bits | 154.6 | 0.68 | 14 | 125 | 695 | −1.8 % / −2.5 % |
+| **soft mask, 4 bits (built)** | 289.2 (271.4) | 0.71 | 14 | 87 | 685 | −3.0 % / −0.5 % |
+| soft mask, 8 bits | 625.4 | 0.85 | 14 | 98 | – | −5.8 % / +0.1 % |
+
+Compared character for character, no page passed the reading check with
+any of them: the bound allows no digit word read differently, and Vision's
+reading of these codes is on a knife edge (it reads only 64 % of them
+exactly even on the scan). With look-alike folding (Reading check, below)
+the soft mask passes on 11 of the 14 pages (8 digit words read differently
+in all) and the 1-bit stencil on 3 (34). The differences are mostly
+Vision's choice among wrong readings changing: with
+the soft mask, 87 digit words read differently but 9 fewer codes read
+exactly (0.8 % of them). The soft mask halves the differences, keeps the
+strokes' weight and tone (the stencil makes every stroke 14 % larger at
+half darkness), and draws what the scan shows. What remains is the paper:
+on the same 14 pages, the scan's own pixels within 0, 2 and 5 pixels of the
+ink over the drawn background give 95, 66 and 43 digit words read
+differently; the drawing with the scan's own paper grain added back, 39;
+with made-up grain of the same strength, 85. Vision responds to the
+particular grain near the letters, which no smaller page keeps; so the
+reading check on such pages measures Vision's instability as much as the
+page. Rejected: the 600 dpi stencil (bytes +60 %, differences −25 %, still
+stair-stepped at quarter pixels and 5 % heavier); thresholds that change
+the weight (`k` 0.3 thins the strokes to the scan's area but breaks thin
+ones: the guard fails 6 pages); colour as the mean of the stencil's pixels
+(lighter, no fewer differences); 2-bit masks (half the bytes, the 600 dpi
+stencil's differences); 8-bit masks (twice the bytes, no better). A
+threshold at the local midpoint between ink and paper was not built: with
+the soft mask the threshold only chooses which pixels carry a share, and
+the area is the scan's already.
+
+The cost is size: a text page's soft masks are 4 to 5 times its stencils
+(the six-page letter is 1.79 MB instead of 0.44 MB; with 2-bit masks 0.98
+MB), a mean of 238 kB a page with the guard alone on the 31 measured pages
+instead of 70 kB. Encoding takes about 0.2 s more a page; the peak memory of
+a page grows by about 10 MB. Encoded once without repair (an earlier form of
+the masks, whose colour was the palette's), the soft mask passed the guard
+on 28 of the 31 pages and 56 of the 66 (the stencil 24 and 48: repair is
+needed less often) and the reading check on 25 and 41 (stencil 23 and 38;
+Vision on the scan as PNG 29 and 55), with 6 and 122 digit words read
+differently (stencil 14 and 166). As a run stores them with the stencils
+(Measurements, below, the reading check as it is now): on the 31 pages 29
+are layered, on the 66 pages 52; of the 14 code pages 12 are layered (two on
+an inconclusive reading), one is recompressed (three digit words not read
+on the layered page, more than the reading check allows) and one keeps its
+scan (not smaller than it), and the four ruled-table pages are layered: the
+18 pages take 1.80 MB (48.3 MB of scans). The soft masks were measured as a
+run stores them only under the earlier reading check (fewer layered pages
+than the stencils on the 31 and more on the 66; on the 14 code pages the 7
+at quality 95 layered and the 7 at quality 35 kept as their smaller scans;
+4.75 MB for the 18 pages).
+
+**The edge is a setting** (`--pdf-edges`, config `pdf_edges`): `sharp`
+(the default, the owner's choice after comparing both on real pages:
+easier to read and smaller) the 1-bit Group 4 stencils at scan resolution
+(each ink a page-sized stencil filled with its colour), `soft` the 4-bit
+soft masks, `soft2` 2-bit soft masks (the same masks in 4 levels). A page
+scanned in black and white keeps its one stencil under every setting. The
+guard, repair and the reading check are the same for all; the per-document
+summary line names the edge used. With one colour treatment a page (Page
+pictures) the soft settings draw the paper in one tone as `sharp` does (the
+region test below covers `sharp` and `soft`).
+
+How the soft mask is made: each ink pixel, and each pixel next to one
+(outside picture regions; it takes the ink of its darkest ink neighbour),
+gets `(B − L) / (B − I)`, where `L` is its luminance on the scan, `B` the
+background's at that pixel as drawn (the coded background, interpolated)
+and `I` the ink's; under 0.12 is none and over 0.88 all (sensor grain), the
+rest in 16 levels. The ink's colour is moved on from the paper through its
+palette colour to the tone of its darkest 5 % of pixels (at most 1.25 times
+as far), so a stroke's darkest pixels are reached and a pixel's share of
+the ink gives it its colour too (a gold line stays gold, not darker and
+duller). An ink barely darker than the background (under 8 levels) is
+painted whole where it is. The mask covers only the rectangle its ink
+reaches. Coding: 4-bit samples packed as a PDF image's and Flate at best
+compression; PNG predictors (Up, Sub) and 8-bit samples were 10 to 30 %
+larger on four pages. Black-and-white pages keep the 1-bit Group 4 stencil
+(dither and dots pixel for pixel).
+
+**Lossless 1-bit coding** (black-and-white pages). Group 4, written by hand in
+`src/pageimage/g4.rs` (T.4 tables, T.6 coding, EOFB). Its bytes are
+identical to libtiff's Group 4 coder (`magick … -compress Group4`, strip
+bytes compared) on two vectors kept in the tests (short runs in every mode;
+a 6000-pixel-wide bitmap with runs of 64 and more, 1728 and more and past
+2560 in both colours), and on seven full-size stencils measured once. A test
+writes a layered page (inks, a background whose cells reach past the page),
+once with 1-bit stencils and once with soft masks, and draws it with
+`CoreGraphics`' PDF renderer (the one under PDFKit, Preview and Quick Look)
+into sRGB, colour-managed as a viewer draws: it must match `scand`'s own
+composition within an RMSE of 4 levels (it is within 0.15 with either), so
+a wrong matrix, `/Decode`, `/BlackIs1`, `/Columns`, a soft mask's rectangle
+or depth, or a blend other than the viewer's fails it. A second test draws
+colour pages of warm (236/232/222) and cool (226/231/240) tinted paper and
+a grey page, each with a photo found as a picture, picture regions made by
+repair over the show-through and the margin, JPEG 2000 and JPEG images,
+with either edge, and compares region by region (the background's paper,
+the photo region's, the repaired regions', the ink, the photo) the mean
+colour drawn with the scan's and the composition's: drawn within 1.5 of
+the composition, within the guard's tile tone and colour bounds of the
+scan, and the paper drawn alike in every region (each region's change from
+the scan within 2 levels of the background's); at the old per-image
+colour decision it fails (the repaired regions' paper drawn −4.1, −0.8,
++8.4 off the scan, the background's 0.1, 0.0, 0.1). Every mask is decoded
+again before the page is used and must equal the mask. Measured on the stencils of the synthetic pages (one
+stencil a page, before the split by colour; the soft masks are larger, see
+Ink edges):
+
+| Page | Group 4 | Flate | Flate, PNG Up | JBIG2 generic (estimate) |
+|---|---|---|---|---|
+| letter | 33.9 kB | 57.4 kB | 62.5 kB | 25.7 kB |
+| small print (6.5 to 7 pt) | 91.1 kB | 129.4 kB | 138.5 kB | 64.7 kB |
+| table | 27.5 kB | 47.3 kB | 50.0 kB | 20.2 kB |
+| W-2 form | 34.5 kB | 54.0 kB | 58.5 kB | 26.6 kB |
+| blank | 0.4 kB | 1.1 kB | 4.2 kB | 0.04 kB |
+
+The JBIG2 column is the ideal code length of an adaptive model over the
+16-pixel template-0 context (computed once for this table); a real MQ coder lands
+a few per cent above it. Lossless JBIG2 would make stencils about a quarter
+smaller, 7 to 26 kB a page, about a tenth of a layered page. That is not
+enough to write and prove a second coder now (open question below). Flate is
+worse than Group 4 on every page. No lossy JBIG2: its symbol reuse can swap
+digits.
+
+**Fidelity guard** (`src/pageimage/guard.rs`). Every page is decoded back
+from the exact files that go into the PDF (the JPEGs through `ImageIO`, the
+soft masks inflated, a stencil through the Group 4 decoder) and drawn at
+scan resolution as a viewer draws it (the background with bilinear
+interpolation over the pixels it covers, pictures at their place, each
+ink's colour blended over them by each pixel's share in its mask). Measures on
+the drawing and the scan halved (2 x 2 averages, so sensor grain is not
+counted as detail):
+
+- **tile structure:** SSIM of the luminance in every tile of 32 x 32 halved
+  pixels (5.4 mm); the worst tile must reach 0.5;
+- **tile tone and colour:** a tile's mean luminance may move at most 16
+  levels and its mean colour differences (blue and red less luminance) at
+  most 14;
+- **marks:** every 8-connected group of at least 3 halved pixels 30 levels
+  darker than the mean of the 25 x 25 halved pixels around it, on the scan
+  and on the drawing. No mark of the scan may keep less than half its
+  darkness in all (lost), nor a mark of the drawing have less than half of
+  it in the scan (added: ink where there is none); in a mark of 12 pixels or
+  more, at most half the pixels may keep less than half their darkness with
+  no pixel of the other image within one halved pixel keeping it (thinned
+  or thickened); and a mark's colour, weighed by its darkness, may move at
+  most 30.
+
+Measures inside every word box of the text layer (grown as the ink finder
+grows it), at full resolution, against the mean of the 31 x 31 window around
+each pixel on each image (`src/pageimage/guard.rs`, `word_boxes`): a pixel of
+the scan 12 or more levels darker than its window (or lighter: white text on
+a dark ground), and at least half as dark as the darkest pixel within two
+pixels (a stroke's core, not its rim), is **lost** when no pixel of the
+drawing within one pixel keeps half of it; a pixel of the drawing is
+**gained** the same way where the scan has under 6; a pixel whose colour
+(blue and red differences from its window's, as the mean over the 7 x 7
+pixels around it: the scale of a stroke, below) is 24 or more from its
+window's is **recoloured** when no pixel of the other image within one
+pixel is within half that distance of its colour. Groups of such pixels (8-connected, 6 or more) are measured in
+squares of the word's height, since a stroke grows with both the text's
+height and its weight: a box fails when a group of lost or gained darkness or
+lightness exceeds 0.015 of the height squared (24 pixels in a 40-pixel 10 pt
+box, 6 in a 20-pixel 5 pt box) or a recoloured group 0.03. Faint marks
+(yellow or pastel text, faded thermal print, light grey) are judged here at
+a delta of 12 where the halved marks need 30.
+
+The bounds were measured (on drawings with 1-bit stencils, which miss the
+scan's soft edges; the bounds are unchanged with the soft masks): faithful
+drawings of the 31 pages reach at most
+0.015 (lost darkness, the digits page), 0.014 (gained lightness, small print
+and the W-2) and 0.017 (colour, where JPEG's halved colour resolution bleeds
+inside a highlighter's picture region); the damage below gives 0.024 and up
+for the measure that catches it, and colour damage 0.16 and up. Marks thinned
+reach 0.46 on a faithful page (bound 0.5); a mark's colour 18.4 (bound 30)
+against 44 and up for recoloured marks.
+
+**Colour at the scale of a stroke** (`guard::registered`, `Settings::fringe`,
+3 pixels at 300 dpi, scaled with the resolution). Real fresh colour scans of
+plain black text failed the word-box colour measure at 0.30 to 0.51 (bound
+0.03) and once the mark colour: the scanner's lens draws red and blue a
+fraction of a pixel to either side of a black stroke's green (orange on one
+side, blue on the other; JPEG's halved colour spreads it), while the layered
+page draws the glyph in clean neutral ink, the better picture. So before
+any colour measure the scan's red and blue are moved back onto its green:
+in each square of 192 pixels, the least-squares fit of `C − G = a + b G +
+c Gx + d Gy` (`Gx`, `Gy` the green's gradient; `a` takes the paper's tint,
+`b` an ink's own colour, which lies on both sides of a stroke alike and not
+along the gradient) gives each plane's shift `(−c, −d)`, at most 3 pixels
+either way (a square without edges fits none: the gradient terms are damped
+by one level squared a pixel); the shift is interpolated between the
+squares' centres and each plane sampled bilinearly. The luminance measures
+keep the scan as it is. The word boxes then compare colour as means over 7
+x 7 pixels, where what JPEG left of a fringe cancels. Measured on synthetic
+fresh scans (`ImageMagick`: a statement page of black Arial 9 to 18 pt,
+bold, rules and a table; red shifted by +s and blue by −s pixels, then
+paper, scanner blur, noise, JPEG): word-box colour / mark colour, before
+(pixel by pixel) → now:
+
+| Page | Before | Now |
+|---|---|---|
+| s 0.5 across, JPEG 95 4:4:4 | 0.146 / 11.8 (fails) | 0.000 / 13.2 |
+| s 1.0 across, JPEG 90 4:2:0 | 0.287 / 28.4 (fails) | 0.019 / 23.2 |
+| s 0.75 down, JPEG 90 4:2:0 | 0.490 / 23.0 (fails) | 0.002 / 20.8 |
+| s 0.75 both ways, JPEG 95 4:2:0 | 0.556 / 21.7 (fails) | 0.021 / 18.7 |
+
+The seven digit-column pages (below), fringed by 0.5 pixel across, went
+from 0.21 to 0.57 to 0.000.
+
+With the planes moved but compared pixel by pixel these pages still reached
+0.017 to 0.37; with means alone (no moving), 0.02 to 0.35: the two together
+are needed. Colour damage stays far outside: on the damaged pages (below)
+red marks drawn black reach 0.56 (before 0.23) and mark colour 100, the
+stamp's red marks drawn black 0.30 and 107, yellow text removed 0.14 to
+0.74, coloured rules drawn in the text's ink 0.89 to 0.93 and 94 to 107;
+the faithful pages reach at most 0.029 (the stamp page, as before) and mark
+colour 27.3. The moved copy of the scan takes 4 bytes a pixel more while a
+page is checked.
+
+**Reading check** (`src/pageimage/verify.rs`). The pixel guard measures
+distance; the reading check measures what matters in an archive. Every
+picture that passed the guard is drawn, written as a PNG (a recompressed page
+is its JPEG or JPEG 2000 file) and read by Vision, all pages of a run in one
+batch (in batches of at most 256 MB of files, the files handed over, not
+copied, and dropped before anything is encoded again), under the daemon's
+stop flag. Each word of the text layer that Vision found (its box; the text
+layer's text and Vision's own reading of the scan, which a reader may have
+corrected; built from the places the text layer holds, in linear time) is
+matched with the drawing's words whose boxes overlap it by a third of the
+smaller box: one reads the same, or several side by side read the same
+together, or one reads the same as several words of the scan side by side. A
+word read differently with a digit in it fails the page, and so does a digit
+word not read at its place whose string the drawing lacks while the drawing
+has a digit string the scan lacks that no word read differently at its place
+accounts for (read differently with its box elsewhere: `N of them away from
+their place` in the message); more than 2 digit words not read at all fail
+it too; other words may miss up to 2 a page or 4 % of its words (a word gone
+from the drawing is a change the pixel guard sees). The pages that fall back
+are encoded again together, on the encoder's threads, the stop flag checked
+before each. When Vision reads none of a batch's drawings (two or more, or
+the run's first), it is down: the check stops, and every page left keeps the
+picture the guard accepted, said on its own line and counted in the summary
+(`N not read back`). A recompressed page is read like a layered one, though
+no reading changes its picture, because one Vision cannot read keeps the
+scan (below).
+Vision does not read the same picture twice alike: reading each scan again
+as a PNG, it changed digit words on 10 of the 66 degraded pages (36 words)
+and on 1 of the 31 measured pages (2 words on the W-2), and missed up to 2.6
+% of the words of an undegraded page. A layered page that fails is built
+again once with the words not read the same as picture regions and read
+again; then it is stored recompressed and read again; when that fails too,
+the better read of the two is stored (below): the reading check never sends
+a page to the scan.
+
+**Words found near their place** (`verify::readings`, `verify::near`). Real
+pages with columns of short digit tokens (dates NN/NN, amounts) had digit
+words "read differently" with an edit distance of 4 or 5 of 5 characters, a
+wholly different string at the place, while Vision's reading of the scan
+as PNG read them the same and the crops showed them drawn cleanly. If
+Vision put a word's box on the drawing in the next row or column, matching
+by place pairs it with the wrong token. So a word of the scan not read the
+same at its place is then looked for among the drawing's words near it,
+its centre at most 2.5 of its heights up or down (its line or the next one,
+at a line pitch up to 2.5 heights) and the gap between the boxes at most 3
+of its widths across (a word at least two heights wide), among the words of
+the drawing that no word of the scan read the same at its place, each of
+them taken for one word of the scan at most (the most words found, nearest
+first: augmenting paths). So a dropped token is still missing by count, and
+a token changed into another class of characters is still read
+differently. The reading's counts say how many words were found only near
+their place, and compare the digit words of the scan and of the drawing as
+two multisets of folded strings wherever they are (missing, extra).
+
+Synthetic digit-column pages (`ImageMagick`: a ledger of nine columns of
+dates NN/NN, 4-digit references, quantities, prices and amounts in Arial 8
+and 9 pt and Avenir 7 to 10 pt, rows 1.2 to 1.6 times the type size apart,
+a light grey grid, fringed by 0.5 pixel, JPEG 92 4:2:0; seven pages, 3,723
+digit words): Vision put a box in the next row once (one word found near
+its place). What reproduced the real pattern instead was Vision reading a
+block of digit-only tokens as text turned 180 degrees, on the scan of one
+page ("1773" as "ELLI", "1447" as "LEtL", read so on its PNG too) and on the
+drawing of others ("7020" as "OZOL", "19/01" as "10/61": 4 of 5
+characters, while the scan and its PNG read them right): of the 101 digit
+words read differently on the seven drawings, 38 (on four pages) are
+within a character of the scan's reading turned upside down (27 of 67 on
+the worst page). `page_diag` counts these words, so real pages can tell the two
+causes apart; the check itself does not accept turned readings. (These
+pages also fail the guard on dark lost: their 1-pixel grid, 44 levels under
+the paper, goes into the background and is lost where it crosses a word
+box.)
+
+**When both pictures fail the reading check.** When the layered page fails
+the reading check the recompressed page usually fails it too, and such a
+page kept its 2 to 5 MB scan for Vision's instability rather than its own:
+on 58 real pages every page kept as scanned got there so, its recompressed
+page typically with 1 to 3 digit words read differently, and Vision's own
+re-reading of a JPEG 0.9 copy of the scan differs from its reading of the
+scan by as many on many of them. A plain re-compression that passes the
+pixel guard cannot be expected to read every digit word alike, so the
+reading check only chooses between the two pictures; it never sends a page
+to the scan. Each layered picture that passed the guard and was read keeps
+its verdict, word by word (the best read of the first try and the repaired
+one: fewest digit words read differently, then fewest words missed). When
+the recompressed picture then fails the reading check too:
+
+- when it reads no word better than the layered one (every word the layered
+  picture does not read the same, it does not either, and every digit word
+  the layered picture reads differently, it reads differently too; the words
+  are compared, not their counts, so two pictures that misread different
+  words are not alike), the layered picture is stored (an inconclusive
+  reading), and stderr says `reading check inconclusive: the plain
+  re-compression reads no better (layered: N digit words read differently,
+  M words missed; recompressed: N', M')`;
+- otherwise the recompressed picture is stored, and stderr says `reading
+  check: both forms differ from the scan's reading; the plain
+  re-compression reads better (layered: N digit words read differently, M
+  words missed; recompressed: N', M')`, or, when no layered picture was
+  read (it failed the guard or Vision could not read it), `reading check:
+  the plain re-compression differs from the scan's reading and no layered
+  form was read (recompressed: N' digit words read differently, M' words
+  missed)`.
+
+The summary line counts both kinds. The pixel guard still stands over
+whatever is stored: a layered page failing it never takes the first path,
+and a recompressed page that fails it, or that Vision cannot read, leaves
+the scan. On the damaged pages no damage would be stored layered by
+either path (the `inconclusive` and `stored` columns of `guard_damage`:
+the damage the reading check alone catches reads worse than the
+recompressed page, so the recompressed page is stored).
+
+**Look-alike folding** (`verify::fold`). Before two readings of a word are
+compared, characters that print alike are folded into one class each, so a
+substitution within a class is not a difference. Measured first: Vision's
+reading of each synthetic page's scan against its reading of the same scan
+saved as PNG and as JPEG 0.9 (Vision's own instability; the differing
+stretches of each word aligned by edit distance, counted by characters
+only). On the 14 code-dense pages 27 of the 29 differing stretches are
+substitutions within the classes below (0/O 9, 1/I 6, `|` for `I` 4, `Q`
+for `0` or `O` 4, 2/Z 3, l/I 1), the other two a bullet read as digits and `f` read as `t`;
+on the 31 measured pages 2 of 86 (the rest are letters of words without
+digits misread: `n`/`r`, `t`/`f`, `i`/`t`, letters more or less); on the 66
+degraded pages 12 of 300 (`.`/`,` 4, 1/I, 0/O, Q/D, 8/B, 1/!, l/i; the rest
+real misreadings of degraded print: `S`/`B` 5, `8`/`0`, `8`/`5`, `6`/`0`,
+`$`/`8`, digits lost or added, which stay differences). On the drawings
+Vision also writes a Latin `T`, `Y`, `P`, `K`, `e` as the Cyrillic letter of
+the same glyph. The classes are those seen plus the obvious print
+look-alikes, kept conservative:
+
+| Class | Members |
+|---|---|
+| zero | `0 O o D Q` |
+| one | `1 I l \| ! i` |
+| five | `5 S s` |
+| eight | `8 B` |
+| two | `2 Z z` |
+| six | `6 G b` |
+| nine | `9 g q` |
+| pairs | `rn` = `m`, `vv` = `w` (`VV` = `W`), `cl` (`cI`, `c\|`) = `d` |
+| case of the same shape | `c C`, `v V`, `w W`, `x X` (o, s, z above) |
+| punctuation | `.` `,` and `-` `–` `—` in a word without a digit (in a word with one they are a decimal point, a separator or a minus sign, and each is itself); `'` `` ` `` `‘` `’` |
+| Cyrillic and Greek letters of a Latin glyph | each is that Latin letter (`Т` = `T`, `У` = `Y`, `Κ` = `K`, `о` = `o`, ...) |
+
+Anything else is a difference: a substitution across classes (8 and 3, 1
+and 7, 6 and 0, 5 and 6), a character more or less, two characters swapped,
+the case of a letter whose capital has another shape. Measured with the
+checks as a run has them (guard bounds, no digit word read differently), on
+the 14 code pages, strict / folded: the scan as PNG passes on 8 / 14 pages
+(6 / 0 digit words read differently in all), as JPEG 0.9 on 3 / 14 (20 / 0);
+drawn with soft masks 0 / 11 (89 / 8), with 1-bit stencils 0 / 3 (162 / 34);
+codes read as the generator wrote them, of 1088: on the scan 692 exactly,
+1068 folded; on the soft drawing 695 / 1077, the stencil drawing 663 /
+1047. On the 31 measured pages the soft drawing passes on 24 / 25 (the scan
+as PNG 29 / 29), on the 66 degraded pages 43 / 44 (PNG 56 / 56): there
+Vision's differences are real misreadings, which folding leaves alone. A
+second run of the code pages gave 9 of 14 folded for the soft drawing (3 for
+the stencils): the outcome moves with Vision's reading.
+
+What the reading check catches that the pixel guard (as first built) did
+not: on the faded thermal receipt of the digits page, Vision read "093861" as
+"093361" and "500G" as "500€" on the drawing; on the 5 pt page, "$50.00" as
+"$30.00" and "84150-0418" as "84130-0918". The guard's word-box measure in
+squares of the word's height was added after these and now catches the
+receipt as well (the page is repaired and reads the same); the 5 pt page
+still reads differently after repair, and its recompressed page no better,
+so it is kept layered on an inconclusive reading. Its cost: Vision
+reads every stored page once more, a PNG of the drawing is written, and a
+failed page is built again: with the check, the 31 measured pages took 43.7 s
+of wall time instead of 9.2 s (1.4 s a page instead of 0.30 s), the 66
+degraded pages 90.0 s instead of 20.0 s.
+
+A page that fails the pixel guard is stored at the next level (one that
+fails the reading check goes no lower than recompressed, above); so is a
+page whose picture
+would not be smaller than the scan as received, that the PDF writer would
+refuse (its own checks, made before anything is written), or whose encoder
+panicked (the panic is caught in the encoding thread, and so is one in the
+reading check's weighing of a page; the page keeps its scan). When the
+daemon's stop flag is set, the pages not yet stored keep their scans. If the
+writer still refuses a stored picture it writes the scan for that page
+instead, so one picture never fails a document, and says so (`page N: the
+PDF writer refused the L picture; wrote the scan as received`, the page's
+report marked, and a count). One line on stderr per fallback and per page
+stored although both pictures failed the reading check, numbers and names
+of measures only, and one line per document, `page pictures: N layered with
+E edges (M black and white; K on an inconclusive reading check), N
+recompressed (K on a failed reading check), N kept original; A MB -> B MB in
+S s; N not read back (Vision read none of the drawings); fallbacks: guard N,
+vision N, failed N, larger N, memory N, stopped N` (E is the `--pdf-edges`
+setting, said when a layered page other than a black-and-white one drew its
+inks with it; the parts with a count of 0 are left out).
+
+**Damaged pages** (`examples/guard_damage.rs`). Layered pages damaged on
+purpose; each must be rejected. Which check rejects it (both checks on the
+digits page, which has every feature; the same cases on the invoice, the
+stamp, the highlighter, the pencil and the black-and-white form pages agree):
+
+| Damage | Pixel guard | Reading check |
+|---|---|---|
+| a digit's counter filled | rejects (dark gained 0.05 to 0.08, light lost) | no change read |
+| an "8" thinned to a "3" | rejects (light gained 0.024 to 0.10) | a digit read differently |
+| an amount's decimal point removed | rejects (marks lost) | a digit word read differently |
+| an amount's comma's tail removed (a full stop left) | does not reject | a digit word read differently (`,` and `.` are not one class in a word with a digit) |
+| a minus sign removed (bank statement and utility bill pages) | rejects (marks lost, dark lost) | a digit word read differently |
+| a word deleted from the ink masks | rejects (everything) | word not read |
+| a word moved 4 pixels | rejects (marks lost and added, box groups) | no change read |
+| red marks drawn black | rejects (mark colour 103, colour 0.28) | no change read |
+| a line of yellow text removed | rejects (colour, tile, marks) | words not read |
+| a faded receipt blurred as a 100 dpi background | rejects (marks lost, dark lost 0.048) | digits read differently |
+| a 9 pt reverse-video line blurred the same way | rejects (marks lost, dark gained) | no change read |
+| a 15 pt bold reverse-video heading blurred the same way | rejects with sharp edges (light gained); **not rejected** with soft masks (it stays legible; Vision reads it the same) | no change read |
+| every ink mask inverted | rejects (everything) | nothing read |
+| the background moved 4 pixels | rejects where the background holds marks (digits, pencil, highlighter, stamp) | no change read |
+
+On the invoice, whose background is paper tone only, and the black-and-white
+form, whose background is one flat tone, moving the background changes
+nothing the guard sees (nor a reader). With the soft masks every case the
+pixel guard rejected with the stencils it still rejects, on all six pages;
+the undamaged digits page now passes the reading check (with the stencils
+Vision read it differently, so every damage to it counted as caught by the
+reading check too, the 15 pt heading included). With look-alike folding
+(Reading check) each of the 40 damage cases on the six pages is caught by
+the same check or checks as without it: the "8" thinned to a "3" is still a
+digit read differently on the digits, stamp and black-and-white form pages
+(and the pixel guard's on all of them). With colour compared at the scale
+of a stroke, words found near their place and the inconclusive reading,
+every case caught before is still caught, by the pixel guard wherever it
+caught it before (the stamp page's cases count as caught by the pixel guard
+alone when Vision happens to read its undamaged drawing the same); none
+would be kept on an inconclusive reading (each damage that the reading
+check alone catches reads worse than the page recompressed). The four
+ruled-table pages (`rules_*`, below) add 40 cases, among them the coloured
+rules drawn in the text's black ink (word-box colour 0.89 to 0.93, mark
+colour 94 to 107) and the mid-grey rule drawn in it (marks added and
+thickened); all are caught but the background moved 4 pixels on the three
+whose background is paper only. With the reading check choosing between
+the layered and the recompressed page (never the scan), each of the 80
+cases on the ten pages is caught by the same check or checks as before,
+and every caught case would be stored recompressed (the `stored` column).
+With sharp edges and one colour treatment a page, every case caught with
+the soft masks is still caught by the same checks, and the pixel guard
+catches three more: the 15 pt heading (light gained) and the background
+moved on two of the ruled-table pages (light lost and colour, marks
+lost); only the background moved on the invoice and on one ruled-table
+page, both paper only, is caught by neither and would be stored layered
+(78 of the 80 caught; Vision happened to read the undamaged digits and
+black-and-white form drawings differently in that run, so their cases
+count as caught by the reading check too). With the punctuation of amounts
+kept, moved digit words counted as read differently, the inconclusive
+reading weighed word by word, and the encoder's work done once a page,
+each of the 80 cases is caught by the same checks and stored as before,
+and the ten new ones are caught: an amount's decimal point removed (seven
+pages) by both checks, its comma's tail removed (three pages: the digits,
+the invoice and the black-and-white form) by the reading check alone, which
+reads a full stop where the scan has a comma (folded together, as before,
+the drawing would read the same and nothing would catch it); each would be
+stored recompressed. No page of the set has a negative amount; on seven
+more `tools/synth` pages (bank statement, paystub, EOB, utility bill, W-2,
+dense table, 5 pt print) the decimal point is caught on all seven (by both
+checks, or the reading check alone on the 5 pt page), the comma's tail on
+all seven (by the reading check, and on the EOB the pixel guard too), and a
+minus sign removed, on the two pages that have one, by both checks; of
+their other cases only the background moved, on these paper-only pages, is
+caught by neither (on the 5 pt page, whose undamaged drawing is kept on an
+inconclusive reading, it would be stored layered).
+
+**Measurements** (`examples/pdf_images.rs`, `PIPELINE=1`: the encoder as a
+run uses it). 31 synthetic pages, 300 dpi 2550 x 3300, paper tone and
+texture, scanner blur, sensor noise, JPEG quality 95 4:4:4 (4.7 to 5.5 MB
+each) unless said: 17 made with ImageMagick (a letter with a colour logo and
+a blue signature and its five text pages; 6.5 to 7 pt print; a red stamp
+over text with a logo; highlighter in three colours over text; a photo;
+coloured text; a ruled table; handwriting, an ellipse and two signatures in
+blue and black; pencil-faint marks 15 to 40 levels under the paper; a page
+skewed 1.6°; a blank page with two specks; show-through of a mirrored page),
+8 clean pages of `tools/synth` through the same scanner model (invoice, bank
+statement, paystub, W-2, utility bill, EOB, a dense table, 5 pt print), and
+6 for the marks of real paper: amounts and dates with a reverse-video
+heading and line, a thin red pen check and underline, a line of yellow text
+and a faded thermal receipt (`digits`); 220 dust specks, two punch holes, a
+dark edge shadow, a fold line, three lines of light grey text and a halftone
+logo (`marks`, and the same as a quality 35 4:2:0 JPEG of 0.3 MB,
+`marks_lowq`); a darker band of paper under a faint broken line (`band`);
+and two pages scanned in black and white (above). Bytes of the page picture
+(sharp edges, the default) with the pixel guard alone, then as stored with
+the reading check, and the reading check's counts (words not read the same
+/ words; digit words read differently + not read / digit words):
+
+| Page | Guard alone | Seconds | Stored with the reading check | Bytes | Reading |
+|---|---|---|---|---|---|
+| letter (logo, signature) | 60.0 kB | 0.88 | layered | 60.0 kB | 0/287, 0+0/9 |
+| letter pages 2 to 6 | 61.9 to 66.3 kB | 0.90 to 0.93 | layered | 61.9 to 66.3 kB | 1/2055, 0+1/7 |
+| small print | 109.2 kB | 1.30 | layered | 109.2 kB | 7/1409, 0+0/18 |
+| stamp over text | 78.3 kB | 1.70 | layered | 78.3 kB | 4/304, 0+0/1 |
+| highlighter | 66.0 kB | 0.91 | layered | 66.0 kB | 0/341 |
+| photo | 288.7 kB | 1.28 | layered | 288.7 kB | 0/187 |
+| coloured text | 59.4 kB | 0.93 | layered | 59.4 kB | 0/296, 0+0/1 |
+| ruled table | 43.4 kB | 0.68 | layered | 43.4 kB | 0/179, 0+0/63 |
+| handwriting, signatures | 50.5 kB | 0.83 | layered | 50.5 kB | 0/252, 0+0/1 |
+| pencil marks | 58.2 kB | 0.88 | layered | 58.2 kB | 2/364, 0+0/1 |
+| skewed 1.6° | 68.0 kB | 0.93 | layered | 68.0 kB | 0/391 |
+| blank | 11.7 kB | 0.48 | layered | 11.7 kB | 0/0 |
+| show-through | 49.7 kB | 1.04 | recompressed on a failed reading check (the mirrored words of the other side are not read on the drawing, after repair, nor on the recompressed page, which reads three of the other words the layered page misses) | 462.6 kB | 140/312, 4+0/4 |
+| invoice, EOB, utility | 46.0 to 51.8 kB | 0.70 to 0.76 | layered | 46.0 to 51.8 kB | 2/719, 0+1/167 |
+| bank statement | 45.6 kB | 2.02 | layered on an inconclusive reading (a digit word read differently, after repair; the recompressed page reads the same word differently) | 49.0 kB | 1/171, 1+0/61 |
+| paystub | 40.5 kB | 0.65 | layered, after repaired words | 43.3 kB | 0/156, 0+0/49 |
+| dense table | 28.6 kB | 0.59 | recompressed on a failed reading check (a digit word read differently on the layered page, after repair; the recompressed page reads another one differently) | 437.8 kB | 1/121, 1+0/54 |
+| 5 pt print | 45.7 kB | 1.10 | layered on an inconclusive reading (a digit word read differently; the recompressed page reads no better) | 45.7 kB | 2/108, 1+0/25 |
+| W-2 | 113.0 kB | 2.23 | layered on an inconclusive reading (a digit word read differently, after repair; the recompressed page reads no better) | 123.5 kB | 2/439, 1+0/59 |
+| digits | 66.1 kB | 1.98 | layered, after repaired words | 65.6 kB | 0/175, 0+0/27 |
+| marks / marks_lowq | 107.5 / 106.6 kB | 1.79 / 1.80 | layered / layered | 107.5 / 106.6 kB | 11/389, 8/389 |
+| band | 58.4 kB | 0.85 | layered | 58.4 kB | 2/354 |
+| black and white: letter / form | 79.0 / 69.9 kB | 0.68 / 1.40 | layered / layered, after repaired words | 79.0 / 121.6 kB | 1/393, 3/438 |
+
+With the guard alone all 31 pages are layered, 2.17 MB in all; with the
+reading check 29 are layered (3 on an inconclusive reading) and 2
+recompressed on a failed reading check, 3.06 MB in 25.0 s (35.2 s before
+the guard's scan side was made once a page and the failed pages encoded
+again in parallel): the show-through page and the dense table are stored
+recompressed although both their pictures fail the reading check, because
+the recompressed page reads a word the layered one misses (weighed by
+counts, the show-through page was kept layered on an inconclusive
+reading); the bank statement is now layered on an inconclusive reading,
+its two pictures misreading the same digit word.
+Seconds are one page's encoding on one of four threads (a shared Apple
+silicon Mac under load), the guard, repairs and JPEG 2000 search included.
+The reading check's outcome on a page varies from run to run as Vision's
+reading does.
+
+The six pages of real-paper marks, with the old guard (before this one): the
+digits, marks and marks_lowq pages failed the old guard (11, 14 and 20
+marks lost) and the black-and-white pages failed it (49 and 12 marks lost);
+only band passed. Now all six are layered. The band page does not reproduce
+what real pages showed (marks 34 to 41 levels dark along a line, lost to the
+blurred background): four variants of it (a continuous or broken line, 2 to
+5 pixels, 35 to 65 levels) passed the old guard as well, because the old
+encoder put the line into the stencil.
+
+On 66 pages of the degraded `tools/synth` set (one variant per page family,
+older 0.3 to 1 MB JPEGs): with the guard alone all 66 are layered, 2.64 MB
+in all; with the reading check 52 are layered (13 black and white, 5 on an
+inconclusive reading), 14 recompressed (12 on a failed reading check) and
+none kept original, 6.11 MB in 54.3 s (the build before the changes above,
+run just before on the same machine: 58 layered (9 inconclusive), 8
+recompressed (7), 5.17 MB in 78.0 s). Every fallback there is the reading
+check's (64 times). The six pages that went from layered to recompressed
+are five where the recompressed page, failing too, reads some word the
+layered page misses (four dot-matrix or 5 pt pages with 4 to 23 digit words
+read differently on the layered page and as many or more on the
+recompressed one, and a restaurant receipt with one each, different words),
+and one whose recompressed page now passes; seven pages count a digit word
+read differently away from its place in some reading. The inconclusive
+reading keeps layered the pages whose two pictures are misread on the same
+words; no page keeps its scan. Vision is unsteady on these pages: reading each
+scan again as a PNG changed digit words on 10 of them (36 words; up to 8 on
+one dot-matrix page) and missed up to 30 % of the words of a dot-matrix
+page, so many of these fallbacks are Vision's noise and some are real (dot
+matrix and 5 pt print read differently on the drawing more often than on the
+re-read scan). With the old guard, 14 of the 66 failed it and none was
+read back.
+
+**Compressed text layer.** A page's content stream (the drawing of its
+picture and its invisible text, about 41 kB a page of hex strings) is
+compressed with Flate (`flate2`, its pure-Rust `miniz_oxide` backend, best
+compression) in every document where a page picture is re-encoded; a
+document whose pages all keep their scans is written exactly as before
+(byte for byte apart from the random `/ID` and the dates, checked on the
+six-page letter against the writer before this change). PDFKit
+(`tools/pdf-text-check.swift`) extracts the same text from the compressed
+layered and recompressed letters as from the original, page for page.
+
+**Six-page letter** (the letter and its five text pages, 31.1 MB of JPEGs),
+as the measurement tool writes it (the pixel guard alone):
+
+| Level | Size |
+|---|---|
+| `layered` (1-bit stencils, the default) | 0.44 MB |
+| `layered` with 4-bit soft masks | 1.79 MB |
+| `layered` with 2-bit soft masks | 0.98 MB |
+| `recompressed` | 3.59 MB |
+| `original` | 31.3 MB |
+
+(JPEG 2000 and the compressed text layer included; without them the
+stencils' letter was 0.69 MB and the recompressed one 4.64 MB.)
+
+**Time.** Pages are encoded in parallel on at most four threads, no more
+than `--workers` or the cores, and no more than fit in 1 GiB at about 20
+bytes a pixel (a 300 dpi page takes about 170 MB at its peak, so four at 300
+dpi, one at 600 dpi; the soft masks add about 10 MB, each ink's mask checked
+against its coded form and dropped before the layers are decoded). The same
+1 GiB bounds the threads that draw the pages for the reading check and those
+that encode again the pages that fail it; it does not count the drawn pages
+handed to Vision (at most 256 MB of files a call) nor Vision's own memory. A
+page that alone would need more than 1 GiB (above about 53 megapixels, a
+letter page past about 750 dpi) is not encoded and keeps its scan (`fallbacks:
+memory`). The guard's side of the scan (its colour registered, its halved
+planes and marks, each word box's darkness and colour offsets) is computed
+once a page and used by every check of it (the black-and-white candidate,
+each round of repair, the recompressed page); a word box's part is kept when
+the boxes' regions take no more than the registered scan would (4 bytes a
+pixel), else recomputed for each check from it. The 31 pages took
+25.0 s of wall time with the reading check (0.8 s a page: the drawn pages
+written as PNGs and read by Vision, failed pages built again in parallel,
+recompressed with the JPEG 2000 search, and read again), the 66 degraded
+pages 54.3 s (78.0 s with the scan side made at every check and the failed
+pages encoded again one by one), the 18 code and ruled-table pages 19.1 s,
+the 11 fringed pages 22.0 s, the six-page letter 3.6 s; with the guard alone
+the 66 pages' encoding takes 49.8 s of thread time instead of 57.9 s (the
+scan side once a page gives the same reports bit for bit; the one bilinear
+stretch moves a few bytes of a background here and there). A layered page takes 0.5 to 2.2 s to encode
+on one of four threads, the guard and repair included (soft masks about 0.2
+s more).
+
+**Viewers.** Tests draw written layered pages with `CoreGraphics`' PDF
+renderer and compare them with `scand`'s own composition and, region by
+region, with the scan (above). The guard's composition decodes the images
+through `ImageIO` into device RGB as the renderer does, and on the test
+pages each region's mean colour is drawn within 0.2 of it, so the run does
+not draw its pages through the renderer as well: that costs about 0.1 s
+and 34 MB a 300 dpi page (`page_diag --encode` does it for one page, from
+the PDF bytes), and the case it caught here (grey and colour images of one
+page) the PDF writer now refuses. PDFKit
+drew the earlier single-mask layered pages within 0.0004 to 0.0074 RMSE
+(0..1) of the composition, and Quick Look's thumbnail of the layered letter
+was within 0.018 RMSE of its thumbnail of the original letter.
+`tools/pdf-text-check.swift` reports the same words, positions and line
+selections on the six-page letter at every level, and `lopdf` reads a
+layered page's text and images (`tests/pdf_roundtrip.rs`). Not tested:
+Chrome's and Acrobat's renderers; the constructs used (`DCTDecode`,
+`CCITTFaxDecode` with `/K -1`, stencil masks filled with a colour,
+`/Interpolate`, an image drawn past the `MediaBox`) are PDF 1.3, an image's
+`/SMask` (a soft mask image of another size than its image, 4 bits a
+sample, `FlateDecode`) PDF 1.4, and `JPXDecode` PDF 1.5 (above).
+`CoreGraphics` draws the soft-masked inks as `scand` composes them (within
+0.15 RMSE of 255 levels on the test page).
+
+**What the layered page does poorly.** Size: with `--pdf-edges soft` a
+text page is 0.2 to 0.3 MB (0.5 MB of small print), four times the 1-bit
+stencils of the default, and a page scanned as a small, low-quality JPEG
+(0.2 to 0.3 MB) can no longer get smaller and keeps its scan. A grey page
+draws its paper's light tint as neutral grey, everywhere alike (within the
+guard's tile bounds). On pages dense
+with codes Vision changes its reading of some characters for any change of
+the pixels, even of the paper's grain (Ink edges); with look-alike folding
+most such pages pass with soft masks, and a page whose recompressed form
+reads no better is kept layered on an inconclusive reading; so the reading
+check no longer tells a page whose inks changed a digit from one Vision
+misreads on both pictures alike, and only the pixel guard stands between
+them. Vision also reads blocks of digit-only tokens as text turned 180
+degrees now and then (Words found near their place). Faint pencil (kept,
+about a quarter fainter and softer at 100 dpi, unless a straight run of it
+is ink); grey text next to black text of the same hue may take the black
+(the palette merges inks within 24; ruled lines are kept apart); at halved
+colour resolution (4:2:0 JPEG) a coloured rule's colour bleeds into the
+black letters next to it in the scan, which the drawing does not copy, so
+such a page needs repair; 5 pt print and dot-matrix print read differently
+often, on the recompressed page as well, and such pages are now mostly kept
+layered on an inconclusive reading; a light grey 1-pixel grid (about 44
+levels under the paper) goes into the background and fails the guard's
+dark-lost measure where it crosses a word box; with `--pdf-edges soft`, a
+15 pt bold reverse-video heading blurred to 100 dpi would pass the guard (it
+stays legible; with the default stencils the guard rejects it, light
+gained). Photos are stored at full resolution and quality 0.5, so a photo
+page is about 0.4 MB. The checks are validated at 300 dpi only: their sizes
+in pixels scale with the resolution (the guard's tiles, windows, smallest
+marks and clusters, the repair grid, the colour cells), but their one-pixel
+tolerances (a stroke may be a pixel off; the 3 x 3 and 5 x 5 neighbourhoods
+of the word-box measures and of the inks' colours) do not, and no page at
+another resolution was measured.
 
 ## Handwriting and rotated text (Stage 4)
 
@@ -3699,9 +4622,11 @@ crops are upright rectangles. Required changes:
    stronger model, and record per-word confidence in the report.
 4. **PDF text at the right angle.** Check that selection and search highlights
    follow diagonal ink with the writer's rotated lines.
-5. **Keep handwriting as image, not stencil.** 1-bit thresholding loses faint
-   pencil and coloured ink; put handwriting regions in the image layer
-   (greyscale or colour, ~300 dpi) and keep the OCR text over them.
+5. **Handwriting in the page picture.** The layered page (Page pictures,
+   below) puts pen strokes outside Vision's boxes in its stencil, with their
+   colour, and pencil-faint ones in its 100 dpi background; a page whose
+   marks the guard finds lost is stored recompressed. Handwriting read as
+   text keeps its OCR text over it like any other word.
 6. **Strongly rotated text.** On whole synthetic pages Vision read text tilted
    by 15° as well as level text, and text tilted by 45° not at all (0 to 4
    characters a page; Page orientation, above). For notes beyond some angle,
@@ -3711,9 +4636,10 @@ crops are upright rectangles. Required changes:
 
 ## Resolution experiments (Stage 4)
 
-Scan once at the highest useful resolution and downsample each PDF layer
-separately (stencil ~300 dpi, photos ~150–200 dpi, background ~100 dpi).
-Test pages: typed letter, tiny print (receipt or footnotes), diagonal handwritten
+The layered page already stores each layer at its own resolution (stencil
+and pictures at scan resolution, background 100 dpi, ink colour 50 dpi; Page
+pictures, below). Open: whether scanning at 600 dpi and keeping the stencil
+at 600 dpi is worth its size. Test pages: typed letter, tiny print (receipt or footnotes), diagonal handwritten
 note in pen and in pencil. Scan each at 300 and 600 dpi; compare OCR error rate
 per method, scan time per side, and final PDF size. Expected default: 300 dpi;
 600 dpi only if handwriting or sub-6-pt print measurably improves.
@@ -3848,7 +4774,13 @@ first needs them:
   than the 180° probe; only synthetic pages have been measured.
 - Local Network permission and notifications for a launchd-started binary
   (see macOS permissions).
-- A G4 or JBIG2 encoder (Stage 3).
+- The fidelity guard's bounds and the layered page's numbers rest on
+  synthetic pages only (see Page pictures). Real pages failed the earlier
+  guard mostly on faint marks outside the word boxes; how often they fall
+  back now, and how often the reading check sends them down for Vision's own
+  noise, is not measured.
+- Whether a lossless JBIG2 generic-region coder (about a quarter smaller
+  stencils than Group 4, estimated) is worth writing; see Page pictures.
 - Sign-in of the hosted models from a LaunchAgent (see Language-model
   access).
 - Jam behaviour: a partial PDF marked incomplete (the default today), or hold

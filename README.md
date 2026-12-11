@@ -22,10 +22,16 @@ the session (format in `src/esci2/transcript.rs`) for the fake-scanner tests.
 ## PDF writer
 
 `scand::pdf::PdfWriter` streams a multi-page PDF to any `io::Write`, one
-`add_page` call per scanned side: the scanner JPEG is embedded as-is
-(`DCTDecode`) and the OCR text becomes invisible text (render mode 3) in an
-embedded glyphless font, so search and selection work in any language. Module
-docs in `src/pdf.rs`; the font is documented in `src/pdf/font.rs`.
+call per scanned side: `add_page` embeds the scanner's JPEG as-is
+(`DCTDecode`), `add_picture_page` a re-encoded page picture (JPEG or JPEG
+2000, `JPXDecode`), `add_layered_page` draws a layered page
+(background, picture regions, and the ink, one flat colour per ink through a
+1-bit CCITT Group 4 stencil, the default and every black-and-white page, or
+through a soft mask, `/SMask`, with `--pdf-edges soft` or `soft2`; see
+**Page pictures** below), and the OCR text becomes invisible text
+(render mode 3) in an embedded glyphless font, so search and selection work in
+any language. Module docs in `src/pdf.rs`; the font is documented in
+`src/pdf/font.rs`; the page pictures in `src/pageimage.rs`.
 
 The text layer is built from lines, not loose words (`Page::lines`, each a
 `Line` with its words in reading order, a baseline and a text height). All the
@@ -59,6 +65,7 @@ scand process --out FILE.pdf [--reader SPEC]... [--workers N] [--dpi N] \
     [--orientation auto|off|0|90|180|270] [--allow-damaged-vision] \
     [--recover-missed | --no-recover-missed] [--vision-timeout SECS] \
     [--duplex] [--bleed-through remove|keep] \
+    [--pdf-images layered|recompressed|original] [--pdf-edges sharp|soft|soft2] \
     [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none] \
     [--tiebreak-omissions] PAGE.jpg...
 ```
@@ -550,6 +557,134 @@ is kept whole; the shift search assumes the sheet lies still to within 0.2
 inch; the thresholds were set on one scanner's noise and one real sheet; a
 faint exact mirror copy of the other side's print is removed (see above).
 
+### Page pictures (`--pdf-images`)
+
+How each page's picture is stored under its text layer. The readers always
+read the scan as received, and the text layer is the same at every level;
+only the picture changes.
+
+- `layered` (the default): a mixed raster content page. A background at
+  100 dpi (the ink is painted over with the paper around it first), each
+  photo or detailed logo cut from the scan at full resolution as its own image,
+  and on top the ink at full resolution, one flat colour per ink (at most
+  eight, and up to four more for ruled lines, which keep their own colour)
+  painted through a 1-bit stencil at scan resolution (CCITT Group 4), so
+  black text, a red stamp and a blue signature each keep their colour, pixel
+  for pixel where they cross (`--pdf-edges`, below). Places the guard
+  (below) finds unfaithful are cut from the scan as picture regions too and
+  the page is checked again. A page scanned in black and white (two levels,
+  no colour) is one 1-bit stencil (CCITT Group 4, lossless) over a flat
+  paper tone. The background and picture regions are JPEG 2000 where that
+  is smaller at the JPEG's fidelity, else JPEG; all of them grey, or all
+  colour when the page has meaningful colour, so a viewer draws the paper
+  in one tone under the pictures and around them. Sizes are in DESIGN.md
+  (Page pictures).
+- `recompressed`: one image of the page at scan resolution (JPEG 2000 where
+  smaller at the JPEG's fidelity, else JPEG), grey when the page has no
+  meaningful colour (0.4 to 0.7 MB a page).
+- `original`: the scanner's JPEG as received, as `scand` always did.
+
+`--pdf-edges` (config `pdf_edges`) chooses how the ink of a layered page
+draws the edges of strokes: `sharp` (the default) through 1-bit stencils at
+scan resolution, CCITT Group 4 (hard edges, easy to read, smallest); `soft`
+through 4-bit soft masks that keep each pixel's share of the ink as the scan
+has it (16 levels: the strokes' soft edges, weight and tone; a text page
+about four times the size with `sharp`); `soft2` through 2-bit soft masks
+(4 levels, about half the bytes of `soft`). A page scanned in black and
+white keeps its one stencil whatever the setting. Sizes are in DESIGN.md
+(Ink edges).
+
+Every page is drawn back from the files that go into the PDF and checked
+twice. The fidelity guard compares the drawing with the scan: structure,
+tone and colour of every 5 mm tile; every mark (a group of dark pixels) lost,
+added, thinned, thickened or recoloured; and, inside every word box at full
+resolution, every stroke lost or gained, light on dark too, and every
+stroke recoloured. Colour is compared at the scale of a stroke, with the
+scan's red and blue first moved back onto its green: a scanner's lens draws
+them a fraction of a pixel to either side of a black stroke (orange on one
+side, blue on the other), which is no colour of the ink. The reading check
+has Vision read the drawing: a word with a digit read differently fails the
+page (also when Vision put its box elsewhere: an amount unread at its place
+whose digits the drawing lacks, while the drawing has digits the scan
+lacks, counts as read differently), more than two words with a digit not
+read at all fail it, and other words may differ only as much as Vision
+differs reading the same scan twice. Characters that print alike count as
+the same (0 O o D Q, 1 I l i, 5 S s, 8 B, `rn` and `m`, and the like: the
+classes are in DESIGN.md, Reading check): Vision swaps them reading the
+same scan twice; any other change of a character, one more or less, or two
+swapped is read differently. `,` and `.`, and the hyphen and dashes, count
+as the same only in a word without a digit: in an amount they are a decimal
+point, a separator or a minus sign. A word read the same in the next line
+or column of the drawing (Vision put its box there) reads the same, as long
+as no other word of the scan reads as that word. A layered page that fails
+is stored recompressed (after one more try with the misread words as
+picture regions). The reading check only chooses between the layered and
+the recompressed page; it never sends a page to the scan, because Vision
+does not read even a plain re-compression of the scan exactly as it reads
+the scan. When the recompressed page fails the reading check too, the
+layered page is stored if the recompressed page reads no word better (every
+word the layered page misses it misses too, and every digit word the
+layered page reads differently it reads differently too: the disagreement
+is Vision's), else the recompressed page. When Vision reads none of the
+drawings (it is down), the check stops and every page keeps the picture the
+pixel guard accepted. The scan as received is kept when the recompressed
+page fails the pixel guard or cannot be made or read back, and for a page
+whose picture would not be smaller than the scan, that the PDF writer would
+not take, that alone needs more than the encoder's 1 GiB of working memory,
+or whose encoder failed. stderr says so, numbers only:
+
+```
+OUT.pdf: page 3: layered failed the reading check (2 of 411 words not read the same (0 read the same only near their place); of 38 with digits, 1 read differently and 0 not read; digit strings missing 1, extra 1); stored recompressed
+OUT.pdf: page 5: reading check inconclusive: the plain re-compression reads no better (layered: 1 digit words read differently, 2 words missed; recompressed: 1, 3); stored layered
+OUT.pdf: page 6: reading check: both forms differ from the scan's reading; the plain re-compression reads better (layered: 3 digit words read differently, 1 words missed; recompressed: 1, 0); stored recompressed
+page pictures: 4 layered with sharp edges (1 black and white; 1 on an inconclusive reading check), 2 recompressed (1 on a failed reading check), 0 kept original; 30.20 MB -> 1.60 MB in 4.1 s; fallbacks: vision 7
+```
+
+`scand process --out OUT.pdf PAGE.jpg... 2>&1 | grep -E ': page [0-9]+: |^page pictures:'`
+prints only these lines (and, when they happen, a page not read back because
+Vision read none of the drawings, and a picture the PDF writer still refused,
+which gets the scan). Pages are encoded in parallel (at most four at
+once, no more than `--workers` or the processor count, and no more than fit
+in 1 GiB of working memory at about 20 bytes a pixel: one at a time at 600
+dpi); the same limit holds the threads that draw the pages for the reading
+check and encode again the pages that fail it, and the drawn pages go to
+Vision in batches of at most 256 MB of files (Vision's own memory is not
+counted). When the daemon is asked to stop, the pages not yet stored keep
+their scans. The measurements, what the guard
+checks and what the layered page does poorly are in DESIGN.md (PDF output,
+Page pictures). The config key is `pdf_images`.
+
+`cargo run --release --example pdf_images -- OUTDIR PAGE.jpg...` measures the
+levels on page images: bytes, time, the guard's measures per page and level,
+with `VISION=1` the reading check's counts, with `PIPELINE=1` the encoder as
+a run uses it (fallbacks and reasons), with `EDGE=sharp|soft|soft2` the ink
+edges of `--pdf-edges`, and with `PAGE.ink.png` beside a
+synthetic page the contrast of its dark, faint and coloured marks before and
+after; it writes `OUTDIR/LEVEL.pdf`. `cargo run --release --example
+guard_damage -- PAGE.jpg...` damages layered pages on purpose (a digit's
+counter filled, an 8 thinned to a 3, an amount's decimal point, a comma's
+tail or a minus sign removed, a word deleted or moved, a colour changed,
+faint or reverse-video text blurred, the ink masks inverted, the
+background moved, on ruled-table pages the rules drawn in the text's ink)
+and prints which check rejects each, whether the inconclusive-reading rule
+would keep it all the same, and what the encoder would store (a damaged
+page must never be stored layered). `cargo run --release
+--example page_diag -- --dpi 300 --out DIR PAGE.jpg` diagnoses one page:
+it encodes it layered once without repair, writes the guard's measures and
+every place outside a bound (the colour measures also pixel by pixel on the
+scan as it is, for comparison), the reading check's counts against Vision's
+own re-reading of the scan (as PNG and as JPEG 0.9: words read the same at
+their place and only near it, the digit strings missing and extra, words
+whose reading turned upside down is the scan's), and crops. It never writes
+or prints the page's words as text, but it writes pictures of the page into
+`DIR` (the crops, and with `--full` or `--encode` the whole page), which show
+them: `DIR` holds page content. With `--encode` it also stores the
+page as a run does (repair, fallbacks, the reading check), draws the stored
+page back through `CoreGraphics` from the PDF bytes as a viewer does, and
+writes `scan.png`, `composed.png` and `rendered.png` and the mean paper
+colour of each kind of region (background, picture regions, repair
+regions, ink) in the three (`regions.tsv`); `--edges` sets the ink edges.
+
 ### Privacy
 
 The scans are private mail, so the program's own messages hold none of their
@@ -1026,6 +1161,7 @@ scand scan HOST [--port 1865] [--dpi 300] [--out-dir DIR] [--spool-dir DIR] \
     [--show-text] [--strict] [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none] \
     [--tiebreak-omissions] [--orientation auto|off|0|90|180|270] [--allow-damaged-vision] \
     [--recover-missed | --no-recover-missed] [--bleed-through remove|keep] \
+    [--pdf-images layered|recompressed|original] [--pdf-edges sharp|soft|soft2] \
     [--vision-timeout SECS] \
     [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS]
 ```
@@ -1662,7 +1798,7 @@ scand daemon [--config FILE] [--print-config] [--observe-only] [--duration SECS]
     --allow-remote-readers, --name-model, --name-context, --name-timeout,
     --keep-spool, --on-failure, --blank-check, --blank-threshold, --strict,
     --allow-damaged-vision, --recover-missed | --no-recover-missed, --bleed-through,
-    --vision-timeout]
+    --pdf-images, --pdf-edges, --vision-timeout]
 ```
 
 The daemon is the whole job of "put paper in the scanner and turn it on". It
@@ -1838,7 +1974,9 @@ The keys are `readers`, `tiebreaks`, `tiebreak_context`, `tiebreak_omissions`
 `allow_damaged_vision`, `recover_missed` (default `true`; `false` is
 `--no-recover-missed`), `bleed_through`
 (`remove`, the default, or `keep`: see **Bleed-through of the other side**),
-`vision_timeout_seconds`
+`pdf_images` (`layered`, the default, `recompressed` or `original`: see
+**Page pictures**), `pdf_edges` (`sharp`, the default, `soft` or `soft2`:
+see **Page pictures**), `vision_timeout_seconds`
 (10 to 3600, default 120: see "When Vision does not answer"), `scanner_address`,
 `escl_port`, `esci2_port`, `scanner_fingerprint`, `scanner_name`, `pin_file`,
 `shutdown_wait_seconds`, `max_side_mib`, `max_job_mib`, `max_sides`,
