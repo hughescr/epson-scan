@@ -1591,7 +1591,7 @@ Desktop file is touched, and the spool and transcript kept for inspection:
 
 ```sh
 mkdir -p ~/scand-test-out
-scand scan 192.0.2.220 --record ~/scand-test.transcript --keep-spool \
+scand scan 192.0.2.10 --record ~/scand-test.transcript --keep-spool \
     --out-dir ~/scand-test-out --reader lmstudio:MODEL
 ```
 

@@ -34,7 +34,7 @@ use crate::spool::{JobParams, MANIFEST_NAME, Manifest, Phase, Spool};
 use crate::testdir::{Scratch, mode};
 use crate::trigger::{Event, Feeder, ScannerAfterJob};
 
-const HOST: &str = "192.0.2.220";
+const HOST: &str = "192.0.2.10";
 const DEFAULT_NAME: &str = "2026-12-06 Scan";
 
 fn started() -> DateTime<FixedOffset> {

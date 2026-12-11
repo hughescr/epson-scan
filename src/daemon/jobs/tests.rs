@@ -30,7 +30,7 @@ use crate::trigger::{Event, Feeder, ScannerAfterJob};
 
 fn target() -> JobTarget {
     JobTarget {
-        addr: "192.0.2.220:1865".parse().unwrap(),
+        addr: "192.0.2.10:1865".parse().unwrap(),
     }
 }
 
@@ -288,7 +288,7 @@ fn a_job_scans_the_feeder_and_publishes_one_pdf() {
     let env = Env::new();
     let stop = AtomicBool::new(false);
     let ran = run(&env, &stop, Some(two_sides()));
-    assert_eq!(ran.connects, ["192.0.2.220:1865".parse().unwrap()]);
+    assert_eq!(ran.connects, ["192.0.2.10:1865".parse().unwrap()]);
     let result = done(ran.end);
     assert!(result.is_finished(), "{result:?}");
     let name = "2026-12-06 Scan.pdf";

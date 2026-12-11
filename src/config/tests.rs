@@ -267,7 +267,7 @@ fn the_file_sets_every_documented_option() {
             "strict": true,
             "recover_missed": true,
             "bleed_through": "remove",
-            "scanner_address": "192.0.2.220",
+            "scanner_address": "192.0.2.10",
             "escl_port": 8443,
             "esci2_port": 1866,
             "scanner_fingerprint": "AB:CD:ef:01:23:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef:01:23:45:67:89:ab:cd:ef:01:23:45:67:89",
@@ -310,7 +310,7 @@ fn the_file_sets_every_documented_option() {
         c.job_settings().unwrap().bleed_through,
         crate::bleed::Setting::Remove
     );
-    assert_eq!(c.scanner_address, Some("192.0.2.220".parse().unwrap()));
+    assert_eq!(c.scanner_address, Some("192.0.2.10".parse().unwrap()));
     assert_eq!(
         c.scanner_fingerprint.map(|f| crate::escl::pin::to_hex(&f)),
         Some("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789".to_owned())
@@ -559,7 +559,7 @@ fn every_daemon_flag_parses() {
         "--duration",
         "15",
         "--scanner-address",
-        "192.0.2.220",
+        "192.0.2.10",
         "--scanner-fingerprint",
         "00",
         "--escl-port",
@@ -618,7 +618,7 @@ fn every_daemon_flag_parses() {
     assert!(a.print_config && a.observe_only);
     assert_eq!(a.duration, Some(Duration::from_secs(15)));
     let f = &a.flags;
-    assert_eq!(f.scanner_address.as_deref(), Some("192.0.2.220"));
+    assert_eq!(f.scanner_address.as_deref(), Some("192.0.2.10"));
     assert_eq!(f.scanner_fingerprint.as_deref(), Some("00"));
     assert_eq!((f.escl_port, f.esci2_port), (Some(8443), Some(1866)));
     assert_eq!(f.settle_seconds, Some(3.0));

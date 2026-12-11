@@ -30,8 +30,8 @@ fn error(list: &[&str]) -> String {
 
 #[test]
 fn the_host_alone_gets_every_default() {
-    let a = parse(&["192.0.2.220"]).unwrap();
-    assert_eq!(a.host, "192.0.2.220");
+    let a = parse(&["192.0.2.10"]).unwrap();
+    assert_eq!(a.host, "192.0.2.10");
     assert_eq!(a.port, DEFAULT_PORT);
     assert_eq!(DEFAULT_PORT, 1865);
     assert_eq!(a.dpi, DEFAULT_DPI);

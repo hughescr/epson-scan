@@ -44,7 +44,7 @@ pub(crate) const LOADED: Reading = Reading::Adf("ScannerAdfLoaded");
 pub(crate) const FAIL: Reading = Reading::Fail;
 
 pub(crate) fn endpoint() -> Endpoint {
-    endpoint_at("192.0.2.220:443")
+    endpoint_at("192.0.2.10:443")
 }
 
 pub(crate) fn endpoint_at(addr: &str) -> Endpoint {

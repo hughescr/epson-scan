@@ -298,11 +298,11 @@ fn the_host_header_is_the_numeric_address_and_the_default_port_is_left_out() {
         .unwrap()
     };
     assert!(
-        text("192.0.2.220:443").contains("\r\nHost: 192.0.2.220\r\n"),
+        text("192.0.2.10:443").contains("\r\nHost: 192.0.2.10\r\n"),
         "{}",
-        text("192.0.2.220:443")
+        text("192.0.2.10:443")
     );
-    assert!(text("192.0.2.220:8443").contains("\r\nHost: 192.0.2.220:8443\r\n"));
+    assert!(text("192.0.2.10:8443").contains("\r\nHost: 192.0.2.10:8443\r\n"));
     assert!(text("[fd00::5]:443").contains("\r\nHost: [fd00::5]\r\n"));
     // The interface of a link-local address is not part of the header.
     assert!(text("[fe80::1%1]:8443").contains("\r\nHost: [fe80::1]:8443\r\n"));

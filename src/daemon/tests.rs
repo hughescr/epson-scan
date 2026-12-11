@@ -114,7 +114,7 @@ fn power_on_with_paper_waits_the_settle_delay_then_runs_one_job() {
     assert_eq!(run.start_times(), [s(5)]);
     assert_eq!(run.time_of(JobFinished(Present(Empty))), s(15));
     // Exactly one job, aimed at the scanner's ESC/I-2 port.
-    assert_eq!(run.started[0].1.addr, "192.0.2.220:1865".parse().unwrap());
+    assert_eq!(run.started[0].1.addr, "192.0.2.10:1865".parse().unwrap());
     assert_eq!(run.outcome.state, Waiting);
     assert_eq!(run.outcome.shutdown, Shutdown::NoJob);
     // The finished document is announced.
@@ -796,7 +796,7 @@ fn the_first_pin_is_logged_once_on_an_enrolled_line_with_fingerprint_and_address
         .collect();
     assert_eq!(enrolled.len(), 1, "{:?}", run.lines);
     assert!(enrolled[0].contains(&hex), "{enrolled:?}");
-    assert!(enrolled[0].contains("192.0.2.220:443"), "{enrolled:?}");
+    assert!(enrolled[0].contains("192.0.2.10:443"), "{enrolled:?}");
     assert!(enrolled[0].contains("delete the pin file"), "{enrolled:?}");
 }
 
@@ -814,7 +814,7 @@ fn observe_only_prints_the_certificate_fingerprint_once() {
 
 #[test]
 fn a_job_goes_to_the_verified_address_on_the_esci2_port_not_to_a_new_unverified_one() {
-    // The scanner is verified at .220 and reads Loaded, then an announcement
+    // The scanner is verified at .10 and reads Loaded, then an announcement
     // moves it to .99 just before the settle delay ends, and before .99 can
     // be polled (forced polls are a second apart). The machine still holds
     // the Loaded reading, so it asks for a job: none may start, at either
