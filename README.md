@@ -1165,7 +1165,7 @@ published with `Staging::publish_candidates_with`, so a name that exists
 becomes `NAME-1.pdf`, then `NAME-2.pdf`, and so on (an existing `-1` is
 skipped, never replaced; each try is an atomic create, so two writers cannot
 take the same name). The number goes after the whole name: a partial document
-that clashes is `NAME (incomplete)-1.pdf`. The name is `YYYY-MM-DD Scan of
+that clashes is `NAME (incomplete)-1.pdf`. The name is `YYYY-MM-DD
 <description>.pdf`, the date being the local calendar day on which the scan
 was made (the job's start, also for a job a restart finishes), and the
 description the model's sender and title, `<Sender> - <Title>`, or the title
@@ -1174,9 +1174,9 @@ alone (see **Document names from a model** below); without a description
 out, gave a title that was rejected, or the page has too little text) it is
 `YYYY-MM-DD Scan.pdf`. `--name NAME` is used as given, with no date. A
 partial document gets ` (incomplete)` added. A file name with a description
-has at most 103 characters, the incomplete suffix, the number and `.pdf`
+has at most 95 characters, the incomplete suffix, the number and `.pdf`
 included: the sender gives way first, then the end of the title, never the
-date or `Scan of` (below). Every file name stays within 255 bytes. The path of the published PDF is the
+date (below). Every file name stays within 255 bytes. The path of the published PDF is the
 only line on stdout. Before the PDF becomes visible, the name it will take
 and the SHA-256 and length of the staged file are recorded in the manifest
 (the publish intent), so a restart can tell whether that name holds this
@@ -1190,7 +1190,7 @@ directory.
 
 **The document's own metadata.** What the PDF says about itself, in its
 document information dictionary and in an uncompressed XMP packet that agrees
-with it: `Title` (`dc:title`) is the description alone (no date, no `Scan of`;
+with it: `Title` (`dc:title`) is the description alone (no date;
 `<Sender> - <Title>` with the sender whole even when the file name shortened
 or dropped it), `Scan` without one, or the name given with `--name`; `CreationDate` and
 `ModDate` (`xmp:CreateDate`, `xmp:ModifyDate`) are the scan time with the local
@@ -1260,10 +1260,9 @@ instead (see below).
 ### Document names from a model (`--name-model`)
 
 On by default, with Apple's on-device language model: a document is published
-as `YYYY-MM-DD Scan of Sender - Title.pdf` (`2026-12-10 Scan of Northgate
-Federal Savings - Change to branch hours.pdf`), or `YYYY-MM-DD Scan of
-Title.pdf` when the name has no sender, the date being the day of the scan in
-local time. The title says what the document is; the sender is who it comes
+as `YYYY-MM-DD Sender - Title.pdf` (`2026-12-10 Northgate Federal Savings -
+Change to branch hours.pdf`), or `YYYY-MM-DD Title.pdf` when the name has no
+sender, the date being the day of the scan in local time. The title says what the document is; the sender is who it comes
 from. `scand`'s helper passes the first page's text to Apple's on-device
 Foundation Models service and contains no network code (what that service
 does is Apple's). With `--name-model none` (config
@@ -1282,11 +1281,10 @@ the description. Otherwise the document has none and is `YYYY-MM-DD Scan.pdf`.
 The ` (incomplete)` suffix and the numbering of a name that is taken (`-1`,
 `-2`) work as under **Publishing**, within the length below.
 
-**The length of the name.** The whole file name has at most 103 characters:
-`YYYY-MM-DD Scan of ` (19), the description, ` (incomplete)` and the number
-if any, and `.pdf` (4); so the description has 80 characters when there is
-no suffix. 103 is the longest model-written name before the sender became
-its own part, so no name grows longer. The title matters more than the
+**The length of the name.** The whole file name has at most 95 characters:
+`YYYY-MM-DD ` (11), the description, ` (incomplete)` and the number if any,
+and `.pdf` (4); so the description has 80 characters when there is no
+suffix, and every suffix takes its room from the description. The title matters more than the
 sender, which can most often be inferred from it, so when the whole is too
 long the sender gives way first: the title is kept whole, and the sender gets
 the characters left beside it, without a subdivision after a comma
@@ -1301,7 +1299,7 @@ then the name has no sender (below). When a number is added because the name
 is taken, the name is fitted again with it: the sender gives up characters
 first, then the title its last words (at a word boundary, without a dangling
 `of`, `from`, `and`, `for` or `the`), so `-2` or `-12` never makes the name
-longer than 103 characters.
+longer than 95 characters.
 
 **The Apple model** (`apple`) is the Foundation Models framework's on-device
 model (`SystemLanguageModel.default`), which needs a Mac with Apple
@@ -1393,7 +1391,9 @@ The request. The fixed instructions are the system part. They ask for two
 answers. The title says what the document is, on its own, in at most 8 words:
 the most specific kind of document the page states (`Disconnection Notice`
 rather than `Notice`, `Form 1099-INT` rather than `Tax Form`), with its
-subject when the page gives one, without the source's name; an official form,
+subject when the page gives one, without the source's name; it names the
+document, never the scan or the file (not `Scan of`, `Image of`, `Copy of`,
+`Photo of`, `Scanned document`, `PDF of` or the like); an official form,
 notice or letter with its printed identifier (`Notice CP2000`, `Letter
 5071C`, `Form W-2`); a page of purchases with prices and a total is a
 receipt, not a shopping list; an invoice or bill asks for payment. The source
@@ -1426,12 +1426,19 @@ trailing file extension (`.pdf`, `.txt`, `.docx` and a few more) is dropped,
 and one pair of angle brackets (or `&lt;` and `&gt;`) around the whole title,
 or around the whole issuer after its last ` from `, is removed when what they
 hold has a capital letter (a lower-case placeholder such as `<sender>` stays
-and is refused). Numbers are allowed in the name: a year, a form, chapter,
+and is refused). An opening that describes the scan rather than the
+document is removed, letter case aside: `Scan of`, `Copy of`, `Image of`,
+`Photo of`, `Photograph of`, `Picture of`, `PDF of`, `Scanned` (and
+`Scanned copy of` and the like), or `Scan`, `Image`, `Scanned document` and
+the like before a ` - ` or a colon, so `Copy of Deed` is `Deed`; it is
+removed only at the start of the title, and `Scan Results` or `Picture Day
+Form` keep their first word. Numbers are allowed in the name: a year, a form, chapter,
 case or invoice number, or a name such as `7-Eleven` reaches the file name as
 the model wrote it. A title is refused if it is empty, holds `<` or `>`, or
 `&lt;` or `&gt;` (a placeholder copied, in the form the page text is sent in,
-or markup), or is not a valid `--name` (over 200 bytes, say); then the
-document gets the default name.
+or markup), only describes the scan (`Scan`, `Scanned document`, `Copy of`:
+nothing left once its opening is removed), or is not a valid `--name`; then
+the document gets the default name.
 
 The sender is never a reason to refuse the name. It counts as no sender, and
 the title is kept, when the model left it empty; when it stands in for a
@@ -1462,7 +1469,7 @@ refused without one.
 
 The page can still steer the model. The structure of the name is safe whatever
 the page says (no path, no hidden file, no overwrite, nothing run, at most
-103 characters in all), but its words are the model's reading of text that
+95 characters in all), but its words are the model's reading of text that
 anyone who sends you paper controls: a page can make the description
 misleading or unwanted, and the sender is checked only against the page's
 own words (a made-up page that told the model to name it `URGENT Wire
@@ -1479,7 +1486,8 @@ the same, and the log says `name: default (` and one of `too little text`,
 `timeout`, `model error`, `invalid answer`, `empty title`, `rejected title`,
 `model unavailable`, `model refused`, `text too long for the model` or `model
 not asked after a recent failure`; a rejected title adds its rule (`angle
-brackets` or `not a valid file name`), and a request that reached the model
+brackets`, `it only describes the scan` or `not a valid file name`), and a
+request that reached the model
 adds how much it was given, counts only: `sent page 1 of 6, 1690 characters,
 843 tokens`, `, cut to fit` if the helper cut it, and after a second attempt
 `; second attempt, page 1 alone failed: <reason>`. A success is `name: model
@@ -1487,8 +1495,9 @@ adds how much it was given, counts only: `sent page 1 of 6, 1690 characters,
 the title's length, counts only: `; sender: kept, 25 characters; title: 22
 characters)`, `; sender: shortened, 58 to 25 characters; …`, `; sender:
 dropped, 47 characters (too little room); …`, `; sender: none; …`, `;
-sender: unusable, left out; …` or `; sender: not on the page, left out; …`.
-After a shortening request the title's part says how it went, with the
+sender: unusable, left out; …` or `; sender: not on the page, left out; …`;
+the title's part ends `, scan lead-in removed` when an opening such as `Scan
+of` was removed. After a shortening request the title's part says how it went, with the
 title's length before and after: `title: 117 to 52 characters, shortening
 call: accepted`, or `… shortening call: still too long (102 characters), cut
 mechanically`, `rejected: <rule>, cut mechanically` (the rules above, `empty

@@ -1011,10 +1011,7 @@ fn a_recovered_job_publishes_under_its_recorded_name_exactly() {
     // The date is the original scan time's, not today's.
     assert_eq!(
         env.out_names(),
-        [format!(
-            "{} Scan of Minutes-1.pdf",
-            at(12).format("%Y-%m-%d")
-        )]
+        [format!("{} Minutes-1.pdf", at(12).format("%Y-%m-%d"))]
     );
     assert!(matches!(
         report.recovered[0].result.document,

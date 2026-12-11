@@ -3,9 +3,8 @@
 //! After OCR and correction, and before the job records its publish intent,
 //! a job may ask a language model what the document is (its title) and who
 //! it comes from (its sender), and publish as
-//! `YYYY-MM-DD Scan of <Sender> - <Title>.pdf`, or
-//! `YYYY-MM-DD Scan of <Title>.pdf` without a sender, the
-//! date being the scan date in local time ([`crate::scan::name`], which also
+//! `YYYY-MM-DD <Sender> - <Title>.pdf`, or `YYYY-MM-DD <Title>.pdf` without
+//! a sender, the date being the scan date in local time ([`crate::scan::name`], which also
 //! fits the name to its length). The default model is Apple's on-device model
 //! (`apple`, see [`apple`]): its helper passes the text to the Foundation
 //! Models service on this Mac and contains no network code. With
@@ -64,7 +63,10 @@
 //! drops a word holding a masked number (`##`), collapses white space,
 //! removes one pair of surrounding double quotes, strips leading dots and
 //! trailing dots and spaces and a trailing file extension such as `.pdf`,
-//! and one pair of angle brackets around a capitalised name; it cuts a title
+//! one pair of angle brackets around a capitalised name, and an opening that
+//! describes the scan rather than the document (`Scan of`, `Copy of`,
+//! `Scanned`: [`title::LEAD_INS`]); a title that only describes the scan
+//! (`Scan`, `Scanned document`) is refused ([`Rule::ScanOnly`]); it cuts a title
 //! over [`title::MAX_CHARS`] (80) characters at a word boundary
 //! ([`title::cut`]); and it rejects an empty title, one with `<` or `>` (or
 //! `&lt;` or `&gt;`), and one that
@@ -346,6 +348,9 @@ pub struct Sent {
     pub title_chars: Option<usize>,
     /// The title was over the limit, and the model was asked to shorten it.
     pub shortening: Option<Shortening>,
+    /// The title opened with words that describe the scan (`Scan of`,
+    /// [`title::LEAD_INS`]), which were removed.
+    pub lead_in: bool,
 }
 
 /// A model's name for a document: what the document is, and who it is from
@@ -500,7 +505,12 @@ impl Sent {
             None if before != after => format!("title: cut, {before} to {after} characters"),
             None => format!("title: {after} characters"),
         };
-        format!("{sender}; {title}")
+        let lead_in = if self.lead_in {
+            ", scan lead-in removed"
+        } else {
+            ""
+        };
+        format!("{sender}; {title}{lead_in}")
     }
 }
 
@@ -661,8 +671,8 @@ impl NameModel {
 
     /// The name of a document whose pages read `pages` (in order; the first
     /// is the first kept page): the cleaned title and sender, which
-    /// [`file_name`](crate::scan::name::file_name) puts after the date and
-    /// `Scan of` as `<Sender> - <Title>`. The outcome is counted, and
+    /// [`file_name`](crate::scan::name::file_name) puts after the date as
+    /// `<Sender> - <Title>`. The outcome is counted, and
     /// [`sent`](Self::sent) says how much text the model was given and what
     /// its answer came to.
     ///
@@ -789,6 +799,7 @@ impl NameModel {
             sender: None,
             title_chars: None,
             shortening: None,
+            lead_in: false,
         });
         let answer = bridge
             .name(
@@ -843,12 +854,9 @@ impl NameModel {
         if let Some(sent) = locked(&self.sent).as_mut() {
             sent.sender = Some(answer);
         }
-        let raw_title = match &sender {
-            Some(sender) => title::without_sender(raw_title, sender),
-            None => raw_title.to_owned(),
-        };
-        let cleaned = title::clean_long(&raw_title)?;
+        let cleaned = title::clean_long(raw_title, sender.as_deref())?;
         if let Some(sent) = locked(&self.sent).as_mut() {
+            sent.lead_in = cleaned.lead_in;
             sent.title_chars = Some(
                 cleaned
                     .long

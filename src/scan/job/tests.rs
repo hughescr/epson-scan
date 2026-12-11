@@ -1579,10 +1579,7 @@ fn the_incomplete_suffix_follows_a_given_or_suggested_name() {
         &vision,
         &Fixed,
     );
-    assert_eq!(
-        d.out_names(),
-        ["2026-12-06 Scan of Electric bill (incomplete).pdf"]
-    );
+    assert_eq!(d.out_names(), ["2026-12-06 Electric bill (incomplete).pdf"]);
 }
 
 #[test]
@@ -1804,7 +1801,7 @@ fn the_suggester_gets_the_first_kept_pages_text_and_its_name_is_used() {
     // The blank first side is dropped; the first kept page is TEXT_A.
     let spool = spool_with(&d.scratch, &[BLANK, TEXT_A], false);
     let ran = run_named(spool, complete(), &settings(&d.out), &vision, &suggester);
-    assert_eq!(d.out_names(), ["2026-12-06 Scan of Electric bill.pdf"]);
+    assert_eq!(d.out_names(), ["2026-12-06 Electric bill.pdf"]);
     let seen = suggester.seen.borrow();
     assert_eq!(seen.len(), 1);
     assert!(seen[0].contains("Total amount due"), "{:?}", seen[0]);
@@ -1933,7 +1930,7 @@ fn a_model_title_names_the_file_with_the_scan_date() {
     let namer = model.namer();
     let ran = run_titled(&d, &namer, &[TEXT_A], complete());
     // The scan date is 2026-12-06 14:30 local, whatever the UTC date.
-    assert_eq!(d.out_names(), ["2026-12-06 Scan of Acme Electric Bill.pdf"]);
+    assert_eq!(d.out_names(), ["2026-12-06 Acme Electric Bill.pdf"]);
     assert!(matches!(
         ran.result.document,
         Document::Published {
@@ -1976,7 +1973,7 @@ fn the_model_gets_the_first_kept_pages_text_only() {
     // The account number is masked, the date and the word kept.
     assert!(seen[0].text.contains("#### #### ####"), "{}", seen[0].text);
     assert!(seen[0].text.contains("12/31/2026"), "{}", seen[0].text);
-    assert_eq!(d.out_names(), ["2026-12-06 Scan of Bank Statement.pdf"]);
+    assert_eq!(d.out_names(), ["2026-12-06 Bank Statement.pdf"]);
 }
 
 #[test]
@@ -2027,7 +2024,7 @@ fn the_apple_model_names_the_file() {
     let bridge = FakeBridge::titling("Acme Electric Bill");
     let namer = bridge.namer();
     let ran = run_titled(&d, &namer, &[TEXT_A], complete());
-    assert_eq!(d.out_names(), ["2026-12-06 Scan of Acme Electric Bill.pdf"]);
+    assert_eq!(d.out_names(), ["2026-12-06 Acme Electric Bill.pdf"]);
     assert_eq!(bridge.calls(), 1);
     assert!(ran.stderr.contains("name: model"), "{}", ran.stderr);
 }
@@ -2133,7 +2130,7 @@ fn an_apple_title_rejected_from_the_first_page_is_asked_again_with_the_next() {
     let ran = run(spool, complete(), &s, &vision);
     assert_eq!(
         d.out_names(),
-        ["2026-12-06 Scan of Acme Electric - Statement.pdf"],
+        ["2026-12-06 Acme Electric - Statement.pdf"],
         "{}",
         ran.stderr
     );
@@ -2192,7 +2189,7 @@ fn an_apple_title_over_the_limit_is_shortened_by_a_second_request() {
     // The title alone was over the limit: shortened, and no sender.
     assert_eq!(
         d.out_names(),
-        ["2026-12-06 Scan of Electricity Account Statement for November.pdf"],
+        ["2026-12-06 Electricity Account Statement for November.pdf"],
         "{}",
         ran.stderr
     );
@@ -2276,7 +2273,7 @@ fn the_incomplete_suffix_follows_a_model_title() {
     let ran = run(spool, failed(Failure::Stalled), &s, &vision);
     assert_eq!(
         d.out_names(),
-        ["2026-12-06 Scan of Acme Electric Bill (incomplete).pdf"]
+        ["2026-12-06 Acme Electric Bill (incomplete).pdf"]
     );
     assert!(matches!(
         ran.result.document,
@@ -2290,7 +2287,7 @@ fn the_incomplete_suffix_follows_a_model_title() {
 #[test]
 fn a_taken_model_name_is_numbered_and_the_other_file_is_untouched() {
     let d = dirs();
-    let taken = d.out.join("2026-12-06 Scan of Acme Electric Bill.pdf");
+    let taken = d.out.join("2026-12-06 Acme Electric Bill.pdf");
     fs::write(&taken, b"mine").unwrap();
     let model = Scripted::titling("Acme Electric Bill");
     let namer = model.namer();
@@ -2299,10 +2296,7 @@ fn a_taken_model_name_is_numbered_and_the_other_file_is_untouched() {
     let Document::Published { path, .. } = ran.result.document else {
         panic!()
     };
-    assert_eq!(
-        path,
-        d.out.join("2026-12-06 Scan of Acme Electric Bill-1.pdf")
-    );
+    assert_eq!(path, d.out.join("2026-12-06 Acme Electric Bill-1.pdf"));
 }
 
 #[test]
@@ -2317,7 +2311,7 @@ fn a_readers_and_apples_sender_and_title_make_the_same_name() {
         let ran = run_titled(&d, &namer, &[TEXT_A], complete());
         assert_eq!(
             d.out_names(),
-            ["2026-12-06 Scan of Caf\u{e9} Roma - Invoice.pdf"],
+            ["2026-12-06 Caf\u{e9} Roma - Invoice.pdf"],
             "{}",
             ran.stderr
         );
@@ -2341,7 +2335,7 @@ fn a_taken_name_at_the_budget_gives_up_the_sender_for_its_number() {
     let d = dirs();
     let taken = d
         .out
-        .join(format!("2026-12-06 Scan of Caf\u{e9} Roma - {title}.pdf"));
+        .join(format!("2026-12-06 Caf\u{e9} Roma - {title}.pdf"));
     assert_eq!(
         taken.file_name().unwrap().to_string_lossy().chars().count(),
         crate::scan::name::MAX_DESCRIBED_CHARS
@@ -2354,10 +2348,7 @@ fn a_taken_name_at_the_budget_gives_up_the_sender_for_its_number() {
     let ran = run_titled(&d, &namer, &[TEXT_A], complete());
     assert_eq!(fs::read(&taken).unwrap(), b"mine");
     let path = published_path(&ran);
-    assert_eq!(
-        path,
-        d.out.join(format!("2026-12-06 Scan of {title}-1.pdf"))
-    );
+    assert_eq!(path, d.out.join(format!("2026-12-06 {title}-1.pdf")));
     assert!(
         path.file_name().unwrap().to_string_lossy().chars().count()
             <= crate::scan::name::MAX_DESCRIBED_CHARS
@@ -2397,11 +2388,7 @@ fn a_job_with_a_recorded_name_publishes_under_exactly_that_name_and_never_asks_t
         s.name_model = Some(&namer);
         let ran = run(spool, complete(), &s, &vision);
         assert_eq!(model.calls(), 0, "{base}");
-        assert_eq!(
-            d.out_names(),
-            [format!("2026-12-06 Scan of {base}.pdf")],
-            "{base}"
-        );
+        assert_eq!(d.out_names(), [format!("2026-12-06 {base}.pdf")], "{base}");
         assert!(ran.stderr.contains("name: recorded"), "{}", ran.stderr);
         assert!(!ran.stderr.contains(base), "{base}: {}", ran.stderr);
         assert!(matches!(
@@ -2434,7 +2421,7 @@ fn a_recorded_name_of_an_incomplete_job_gets_one_suffix() {
     assert_eq!(model.calls(), 0);
     assert_eq!(
         d.out_names(),
-        ["2026-12-06 Scan of Recorded Title (incomplete).pdf"]
+        ["2026-12-06 Recorded Title (incomplete).pdf"]
     );
 }
 
@@ -2561,11 +2548,7 @@ fn the_title_is_in_the_file_name_but_in_no_log_line() {
         let spool = spool_with(&d.scratch, &[TEXT_A], false);
         match scenario {
             "taken" => {
-                fs::write(
-                    d.out.join(format!("2026-12-06 Scan of {TITLE}.pdf")),
-                    b"mine",
-                )
-                .unwrap();
+                fs::write(d.out.join(format!("2026-12-06 {TITLE}.pdf")), b"mine").unwrap();
             }
             "unwritable" => {
                 fs::set_permissions(&d.out, fs::Permissions::from_mode(0o500)).unwrap();
@@ -2701,13 +2684,13 @@ fn the_name_is_dated_with_the_scan_time_whenever_the_job_is_finished() {
         .unwrap();
     let d = dirs();
     let ran = run_scanned_at(&d, late, Some("Letter"), None, None, complete());
-    assert_eq!(d.out_names(), ["2026-12-06 Scan of Letter.pdf"]);
+    assert_eq!(d.out_names(), ["2026-12-06 Letter.pdf"]);
     drop(ran);
     // Three seconds later is the next day.
     let early = late + chrono::TimeDelta::seconds(5);
     let d = dirs();
     let _ = run_scanned_at(&d, early, Some("Letter"), None, None, complete());
-    assert_eq!(d.out_names(), ["2026-12-07 Scan of Letter.pdf"]);
+    assert_eq!(d.out_names(), ["2026-12-07 Letter.pdf"]);
     // And the same without a description.
     let d = dirs();
     let _ = run_scanned_at(&d, late, None, None, None, complete());
@@ -2749,11 +2732,7 @@ fn dirs_reusing(d: &Dirs) -> Dirs {
 #[test]
 fn the_number_of_an_incomplete_document_follows_its_suffix() {
     let d = dirs();
-    fs::write(
-        d.out.join("2026-12-06 Scan of Letter (incomplete).pdf"),
-        b"x",
-    )
-    .unwrap();
+    fs::write(d.out.join("2026-12-06 Letter (incomplete).pdf"), b"x").unwrap();
     let ran = run_scanned_at(
         &d,
         started(),
@@ -2764,7 +2743,7 @@ fn the_number_of_an_incomplete_document_follows_its_suffix() {
     );
     assert_eq!(
         published_path(&ran),
-        d.out.join("2026-12-06 Scan of Letter (incomplete)-1.pdf")
+        d.out.join("2026-12-06 Letter (incomplete)-1.pdf")
     );
 }
 
@@ -2804,7 +2783,7 @@ fn the_longest_description_and_every_suffix_fit_a_file_name() {
     let first = published_path(&ran);
     let name = first.file_name().unwrap().to_string_lossy().into_owned();
     assert!(name.len() <= 255, "{}", name.len());
-    assert!(name.starts_with("2026-12-06 Scan of "), "{name}");
+    assert!(name.starts_with("2026-12-06 "), "{name}");
     assert!(
         name.ends_with(&format!("{title} (incomplete).pdf")),
         "{name}"
@@ -2824,7 +2803,7 @@ fn a_scanned_document_carries_its_title_dates_and_the_scanners_name() {
     );
     let path = published_path(&ran);
     let pdf = fs::read(&path).unwrap();
-    // The title is the description alone: no date, no "Scan of".
+    // The title is the description alone: no date.
     assert_eq!(
         pdf_info(&pdf, "Title").as_deref(),
         Some("Acme Electric Bill")

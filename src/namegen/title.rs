@@ -117,17 +117,20 @@ fn labelled<'a>(line: &'a str, labels: &[&str]) -> Option<&'a str> {
 /// `.txt`, ...); one pair of angle brackets around the whole title, or
 /// around the whole issuer after its last ` from `, is removed when what it
 /// holds has a capital letter (a name the model wrapped in brackets; a
-/// placeholder or a tag is lower case and stays, to be refused). What is
-/// left must be non-empty, hold no `<` or `>` (a placeholder copied, or
-/// markup), and pass [`validate_name`], the validator of `--name`. Digits are
-/// allowed. A title over [`MAX_CHARS`] characters is cut ([`cut`]) rather
-/// than refused.
+/// placeholder or a tag is lower case and stays, to be refused). An opening
+/// that describes the scan rather than the document ([`LEAD_INS`]: `Scan
+/// of`, `Copy of`, `Scanned`, ...) is removed, letter case aside; a title
+/// that is nothing else ([`SCAN_WORDS`]: `Scan`, `Scanned document`, ...) is
+/// refused ([`Rule::ScanOnly`]). What is left must be non-empty, hold no `<`
+/// or `>` (a placeholder copied, or markup), and pass [`validate_name`], the
+/// validator of `--name`. Digits are allowed. A title over [`MAX_CHARS`]
+/// characters is cut ([`cut`]) rather than refused.
 ///
 /// # Errors
 /// [`Failure::EmptyTitle`] for nothing left, [`Failure::RejectedTitle`] with
 /// the [`Rule`] for the other refusals.
 pub fn clean(raw: &str) -> Result<String, Failure> {
-    clean_long(raw).map(|cleaned| cleaned.title)
+    clean_long(raw, None).map(|cleaned| cleaned.title)
 }
 
 /// A title that [`clean_long`] accepted.
@@ -138,6 +141,8 @@ pub struct Cleaned {
     /// The whole cleaned title, when it was over [`MAX_CHARS`] and [`cut`]
     /// cut it to `title`.
     pub long: Option<String>,
+    /// An opening that describes the scan ([`LEAD_INS`]) was removed.
+    pub lead_in: bool,
 }
 
 /// Sizes only: both fields are document text.
@@ -146,25 +151,33 @@ impl std::fmt::Debug for Cleaned {
         f.debug_struct("Cleaned")
             .field("title_chars", &self.title.chars().count())
             .field("long_chars", &self.long.as_ref().map(|l| l.chars().count()))
+            .field("lead_in", &self.lead_in)
             .finish()
     }
 }
 
 /// As [`clean`], and for a title over [`MAX_CHARS`] also the whole cleaned
-/// title, so that a model can be asked to shorten it. Every rule is applied
-/// as [`clean`] applies it: a title that [`clean`] refuses is refused here.
+/// title, so that a model can be asked to shorten it. With `sender`, the
+/// sender the model named (cleaned), the title is left without it where the
+/// model repeated it at its end or start ([`without_sender`]). Every rule is
+/// applied as [`clean`] applies it: a title that [`clean`] refuses is refused
+/// here.
 ///
 /// # Errors
 /// As [`clean`].
-pub fn clean_long(raw: &str) -> Result<Cleaned, Failure> {
-    let whole = normalise(raw)?;
+pub fn clean_long(raw: &str, sender: Option<&str>) -> Result<Cleaned, Failure> {
+    let (whole, lead_in) = title_text(raw, sender)?;
     // On the cut: a placeholder copied at the end of a long title is cut
     // off, and the model may shorten the title without it.
     let cut = cut(&whole, MAX_CHARS);
     refuse_markup(&cut)?;
     let title = check(&cut)?;
     let long = (whole.chars().count() > MAX_CHARS).then_some(whole);
-    Ok(Cleaned { title, long })
+    Ok(Cleaned {
+        title,
+        long,
+        lead_in,
+    })
 }
 
 /// As [`clean`], but a title over [`MAX_CHARS`] characters is refused
@@ -174,7 +187,7 @@ pub fn clean_long(raw: &str) -> Result<Cleaned, Failure> {
 /// # Errors
 /// As [`clean`], and [`Rule::TooLong`] for any title over [`MAX_CHARS`].
 pub fn clean_within(raw: &str) -> Result<String, Failure> {
-    let whole = normalise(raw)?;
+    let (whole, _) = title_text(raw, None)?;
     if whole.chars().count() > MAX_CHARS {
         return Err(Failure::RejectedTitle(Rule::TooLong));
     }
@@ -186,7 +199,116 @@ pub fn clean_within(raw: &str) -> Result<String, Failure> {
 /// (`None` when nothing is left).
 #[must_use]
 pub fn cleaned_chars(raw: &str) -> Option<usize> {
-    normalise(raw).ok().map(|whole| whole.chars().count())
+    title_text(raw, None)
+        .ok()
+        .map(|(whole, _)| whole.chars().count())
+}
+
+/// `raw` cleaned as a title before any length rule ([`normalise`]), without
+/// an opening that describes the scan ([`after_lead_in`]) and without
+/// `sender` where the model repeated it ([`without_sender`]); and whether an
+/// opening was removed.
+///
+/// # Errors
+/// As [`normalise`], and [`Rule::ScanOnly`] for a title that only
+/// describes the scan.
+fn title_text(raw: &str, sender: Option<&str>) -> Result<(String, bool), Failure> {
+    let mut text = normalise(raw)?;
+    let mut lead_in = false;
+    while let Some(rest) = after_lead_in(&text) {
+        lead_in = true;
+        text = normalise(rest).map_err(|_| Failure::RejectedTitle(Rule::ScanOnly))?;
+    }
+    if let Some(sender) = sender {
+        text = normalise(&without_sender(&text, sender))?;
+    }
+    Ok((text, lead_in))
+}
+
+/// Openings that describe the scan or the file rather than the document,
+/// in lower case: removed from the start of a title ([`after_lead_in`]).
+pub const LEAD_INS: [&str; 17] = [
+    "scanned document of",
+    "scanned version of",
+    "scanned image of",
+    "scanned copy of",
+    "scanned page of",
+    "photograph of",
+    "an image of",
+    "picture of",
+    "a scan of",
+    "a copy of",
+    "a photo of",
+    "image of",
+    "photo of",
+    "scan of",
+    "copy of",
+    "pdf of",
+    "scanned",
+];
+
+/// Words that name the scan or the file and nothing else, in lower case: a
+/// title that is only one of them says nothing of the document
+/// ([`Rule::ScanOnly`]), and one of them before a separator (`Scan - `,
+/// `Image: `) is removed as an opening ([`after_lead_in`]).
+pub const SCAN_WORDS: [&str; 14] = [
+    "scanned document",
+    "scanned image",
+    "scanned copy",
+    "scanned page",
+    "scanned file",
+    "document scan",
+    "photograph",
+    "picture",
+    "scanned",
+    "image",
+    "photo",
+    "copy",
+    "scan",
+    "pdf",
+];
+
+/// What follows an opening of `title` that describes the scan, letter case
+/// aside: one of [`LEAD_INS`] followed by a space or the end, or one of
+/// [`SCAN_WORDS`] followed by a separate `-` (a `:` once cleaned) or the
+/// end, with the separator and spaces after it; the longest opening wins.
+/// An empty result means that the title was only the opening. `None` when
+/// the title opens otherwise (`Scan Results`, `Picture Day Form` and
+/// `PDF-417 Label` keep their first word).
+#[must_use]
+pub fn after_lead_in(title: &str) -> Option<&str> {
+    // ASCII lower case keeps every byte offset.
+    let lower = title.to_ascii_lowercase();
+    let rest_after = |opening: &str| {
+        lower
+            .strip_prefix(opening)
+            .filter(|rest| rest.is_empty() || rest.starts_with([' ', '-']))
+            .map(|_| &title[opening.len()..])
+    };
+    let longest = |list: &[&'static str]| -> Option<(&'static str, &str)> {
+        list.iter()
+            .filter_map(|opening| rest_after(opening).map(|rest| (*opening, rest)))
+            .max_by_key(|(opening, _)| opening.len())
+    };
+    let lead = longest(&LEAD_INS).filter(|(_, rest)| rest.is_empty() || rest.starts_with(' '));
+    let word = longest(&SCAN_WORDS).filter(|(_, rest)| {
+        let rest = rest.trim_start_matches(' ');
+        rest.is_empty()
+            || rest
+                .strip_prefix('-')
+                .is_some_and(|after| after.is_empty() || after.starts_with(' '))
+    });
+    let (_, rest) = match (lead, word) {
+        (Some(a), Some(b)) => {
+            if b.0.len() >= a.0.len() {
+                b
+            } else {
+                a
+            }
+        }
+        (a, b) => a.or(b)?,
+    };
+    Some(rest.trim_start_matches([' ', '-']))
 }
 
 /// What the model's sender answer came to: a category only, never text.
@@ -338,6 +460,9 @@ pub enum Rule {
     /// A model's shortening of a long title has a word the long title does
     /// not have ([`only_words_of`]).
     Added,
+    /// The title only describes the scan or the file (`Scan`, `Scanned
+    /// document`, `Copy of`): [`SCAN_WORDS`], [`LEAD_INS`].
+    ScanOnly,
 }
 
 impl Rule {
@@ -349,6 +474,7 @@ impl Rule {
             Self::Markup => "angle brackets",
             Self::Name => "not a valid file name",
             Self::Added => "a word that is not in the long title",
+            Self::ScanOnly => "it only describes the scan",
         }
     }
 }

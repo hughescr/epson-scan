@@ -56,7 +56,9 @@ macro_rules! task {
             "The title says what the document is, on its own, in at most 8 words: the most \
 specific kind of document the page states, such as \"Disconnection Notice\" rather than \
 \"Notice\", \"Form 1099-INT\" rather than \"Tax Form\" or \"Credit Card Statement\" rather than \
-\"Statement\", with its subject when the page gives one. Do not put the source's name in the \
+\"Statement\", with its subject when the page gives one. The title names the document, never \
+the scan or the file: do not begin it with or include \"Scan of\", \"Image of\", \"Copy of\", \
+\"Photo of\", \"Scanned document\", \"PDF of\" or the like. Do not put the source's name in the \
 title. For an official form, notice or letter, \
 put the identifier printed on it in the title, such as \"Notice CP2000\", \"Letter 5071C\" or \
 \"Form W-2\". A page of purchases with prices and a total, paid at a shop, restaurant or \

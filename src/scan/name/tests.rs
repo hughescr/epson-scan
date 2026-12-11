@@ -42,16 +42,13 @@ fn model(title: &str, sender: Option<&str>) -> RecordedName {
 }
 
 #[test]
-fn a_described_document_is_dated_scan_of_the_description() {
+fn a_described_document_is_the_date_and_the_description() {
     let when = at(-8, 2026, 12, 6, 14, 30, 12);
     let name = model("Acme Bank Statement", None);
-    assert_eq!(
-        base_name(&name, when, ""),
-        "2026-12-06 Scan of Acme Bank Statement"
-    );
+    assert_eq!(base_name(&name, when, ""), "2026-12-06 Acme Bank Statement");
     assert_eq!(
         file_name(&name, when, false, 0),
-        "2026-12-06 Scan of Acme Bank Statement.pdf"
+        "2026-12-06 Acme Bank Statement.pdf"
     );
 }
 
@@ -62,11 +59,11 @@ fn a_sender_goes_before_the_title_after_a_hyphen() {
     assert_eq!(SEPARATOR, " - ");
     assert_eq!(
         file_name(&name, when, false, 0),
-        "2026-12-06 Scan of Acme Bank - Savings Statement.pdf"
+        "2026-12-06 Acme Bank - Savings Statement.pdf"
     );
     assert_eq!(
         file_name(&name, when, true, 0),
-        "2026-12-06 Scan of Acme Bank - Savings Statement (incomplete).pdf"
+        "2026-12-06 Acme Bank - Savings Statement (incomplete).pdf"
     );
     // The PDF's title has both, without the date.
     assert_eq!(title_of(&name), "Acme Bank - Savings Statement");
@@ -74,7 +71,7 @@ fn a_sender_goes_before_the_title_after_a_hyphen() {
     let name = model("Form 1095-C 2025", Some("7-Eleven Store 3392"));
     assert_eq!(
         file_name(&name, when, false, 0),
-        "2026-12-06 Scan of 7-Eleven Store 3392 - Form 1095-C 2025.pdf"
+        "2026-12-06 7-Eleven Store 3392 - Form 1095-C 2025.pdf"
     );
 }
 
@@ -127,12 +124,12 @@ fn a_scan_just_before_midnight_keeps_its_day_whenever_it_is_processed() {
     let scanned = at(-8, 2026, 12, 6, 23, 59, 58);
     assert_eq!(
         base_name(&model("Letter", None), scanned, ""),
-        "2026-12-06 Scan of Letter"
+        "2026-12-06 Letter"
     );
     let after = at(-8, 2026, 12, 7, 0, 0, 3);
     assert_eq!(
         base_name(&model("Letter", None), after, ""),
-        "2026-12-07 Scan of Letter"
+        "2026-12-07 Letter"
     );
 }
 
@@ -145,9 +142,9 @@ fn the_title_is_the_description_alone() {
 
 #[test]
 fn one_budget_holds_the_whole_described_name() {
-    // `YYYY-MM-DD Scan of ` and `.pdf` around the description.
-    assert_eq!(MAX_DESCRIBED_CHARS, 103);
-    assert_eq!(DESCRIPTION_CHARS, MAX_DESCRIBED_CHARS - 19 - 4);
+    // `YYYY-MM-DD ` and `.pdf` around the description.
+    assert_eq!(MAX_DESCRIBED_CHARS, 95);
+    assert_eq!(DESCRIPTION_CHARS, MAX_DESCRIBED_CHARS - 11 - 4);
     assert_eq!(DESCRIPTION_CHARS, 80);
     assert_eq!(crate::namegen::title::MAX_CHARS, DESCRIPTION_CHARS);
     assert_eq!(suffix(false, 0), "");
@@ -168,10 +165,7 @@ fn a_name_exactly_at_the_budget_is_kept_whole() {
     let when = at(-8, 2026, 12, 6, 14, 30, 12);
     let name = model(TITLE_50, Some(SENDER_27));
     let file = file_name(&name, when, false, 0);
-    assert_eq!(
-        file,
-        format!("2026-12-06 Scan of {SENDER_27} - {TITLE_50}.pdf")
-    );
+    assert_eq!(file, format!("2026-12-06 {SENDER_27} - {TITLE_50}.pdf"));
     assert_eq!(file.chars().count(), MAX_DESCRIBED_CHARS);
     assert_eq!(fit_for(&name, "").sender, SenderFit::Kept(27));
 }
@@ -184,7 +178,7 @@ fn a_number_takes_its_room_from_the_sender_first() {
     let file = file_name(&name, when, false, 2);
     assert_eq!(
         file,
-        format!("2026-12-06 Scan of Willow Bend Homeowners - {TITLE_50}-2.pdf")
+        format!("2026-12-06 Willow Bend Homeowners - {TITLE_50}-2.pdf")
     );
     assert!(file.chars().count() <= MAX_DESCRIBED_CHARS);
     assert_eq!(fit_for(&name, "-2").sender, SenderFit::Shortened(27, 22));
@@ -192,14 +186,14 @@ fn a_number_takes_its_room_from_the_sender_first() {
     let file = file_name(&name, when, false, 12);
     assert_eq!(
         file,
-        format!("2026-12-06 Scan of Willow Bend Homeowners - {TITLE_50}-12.pdf")
+        format!("2026-12-06 Willow Bend Homeowners - {TITLE_50}-12.pdf")
     );
     assert!(file.chars().count() <= MAX_DESCRIBED_CHARS);
     // The incomplete suffix and a number: less again.
     let file = file_name(&name, when, true, 12);
     assert_eq!(
         file,
-        format!("2026-12-06 Scan of Willow Bend - {TITLE_50} (incomplete)-12.pdf")
+        format!("2026-12-06 Willow Bend - {TITLE_50} (incomplete)-12.pdf")
     );
     assert!(file.chars().count() <= MAX_DESCRIBED_CHARS);
     // Every number the publish step may try.
@@ -221,13 +215,13 @@ fn then_the_title_gives_up_its_tail_and_the_sender_goes() {
     assert_eq!(title.chars().count(), 80);
     let name = model(title, Some(SENDER_27));
     let file = file_name(&name, when, false, 0);
-    assert_eq!(file, format!("2026-12-06 Scan of {title}.pdf"));
+    assert_eq!(file, format!("2026-12-06 {title}.pdf"));
     assert_eq!(file.chars().count(), MAX_DESCRIBED_CHARS);
     assert_eq!(fit_for(&name, "").sender, SenderFit::Dropped(27));
     let file = file_name(&name, when, false, 2);
     assert_eq!(
         file,
-        "2026-12-06 Scan of Notice of Proposed Rate Increase for Water and Sewer Service and \
+        "2026-12-06 Notice of Proposed Rate Increase for Water and Sewer Service and \
          Public-2.pdf"
     );
     assert!(file.chars().count() <= MAX_DESCRIBED_CHARS);
@@ -236,7 +230,7 @@ fn then_the_title_gives_up_its_tail_and_the_sender_goes() {
     let file = file_name(&name, when, true, 0);
     assert_eq!(
         file,
-        "2026-12-06 Scan of Notice of Proposed Rate Increase for Water and Sewer Service \
+        "2026-12-06 Notice of Proposed Rate Increase for Water and Sewer Service \
          (incomplete).pdf"
     );
     let fitted = fit_for(&name, INCOMPLETE_SUFFIX);
@@ -341,12 +335,12 @@ fn a_single_word_over_the_budget_is_cut_at_a_character() {
 }
 
 #[test]
-fn the_date_and_scan_of_are_never_shortened() {
+fn the_date_is_never_shortened() {
     let when = at(-8, 2026, 12, 6, 14, 30, 12);
     // One endless word: it is cut, the prefix stays.
     let name = model(&"x".repeat(1000), None);
     let file = file_name(&name, when, true, 9999);
-    assert!(file.starts_with("2026-12-06 Scan of x"), "{file}");
+    assert!(file.starts_with("2026-12-06 x"), "{file}");
     assert_eq!(file.chars().count(), MAX_DESCRIBED_CHARS);
     assert!(file.ends_with("x (incomplete)-9999.pdf"), "{file}");
 }

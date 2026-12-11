@@ -1,8 +1,8 @@
 //! The published document's name.
 //!
-//! The file is `YYYY-MM-DD Scan of <description>.pdf`, the date being the
-//! local calendar day of the job's scan time (the job's start; for a job
-//! recovered after a restart, the original start, which the manifest keeps).
+//! The file is `YYYY-MM-DD <description>.pdf`, the date being the local
+//! calendar day of the job's scan time (the job's start; for a job recovered
+//! after a restart, the original start, which the manifest keeps).
 //! Where the document's base name comes from, in order:
 //!
 //! * for a job that already recorded its name in the manifest
@@ -26,8 +26,8 @@
 //! # The length of a described name
 //!
 //! A file name with a description has at most [`MAX_DESCRIBED_CHARS`]
-//! characters, every suffix and `.pdf` included; the date and `Scan of` are
-//! never shortened. The title matters more than the sender, so when the
+//! characters, every suffix and `.pdf` included; the date is never
+//! shortened. The title matters more than the sender, so when the
 //! whole does not fit ([`fit`]) the sender gives way first: it is shortened
 //! by [`sender::shorten`] to the characters left beside the title, or
 //! dropped with its separator when too little of it would be left. Only a
@@ -49,9 +49,6 @@ use crate::spool::{NameSource, RecordedName};
 
 /// Appended to the name of a document built from a failed scan's sides.
 pub const INCOMPLETE_SUFFIX: &str = " (incomplete)";
-
-/// The words between the date and the description.
-pub const SCAN_OF: &str = "Scan of";
 
 /// What the title of a document without a description is, and the word of
 /// its file name after the date.
@@ -83,17 +80,16 @@ pub fn date_of(scan_time: DateTime<FixedOffset>) -> String {
 /// The file name's own prefix, `YYYY-MM-DD `.
 const DATE_BYTES: usize = "YYYY-MM-DD ".len();
 
-/// What comes before a description: `YYYY-MM-DD Scan of ` (ASCII, so its
-/// characters are its bytes).
-const DESCRIBED_PREFIX: usize = DATE_BYTES + SCAN_OF.len() + 1;
+/// What comes before a description: the date and a space, `YYYY-MM-DD `
+/// (ASCII, so its characters are its bytes).
+const DESCRIBED_PREFIX: usize = DATE_BYTES;
 
-/// The most characters of a file name with a description, `YYYY-MM-DD Scan
-/// of ` (19), the description, the incomplete suffix and number if any, and
-/// `.pdf` (4) together: 103. That is the longest model-named file name
-/// before the sender became its own part (a title of at most 80 characters
-/// after the prefix), so no name grows longer, and it now holds every suffix
-/// as well. Every other limit of a described name is derived from it.
-pub const MAX_DESCRIBED_CHARS: usize = 103;
+/// The most characters of a file name with a description, `YYYY-MM-DD ` (11),
+/// the description, the incomplete suffix and number if any, and `.pdf` (4)
+/// together: 95, so that a description of 80 characters fills a name with no
+/// suffix, and every suffix takes its room from the description. Every other
+/// limit of a described name is derived from it.
+pub const MAX_DESCRIBED_CHARS: usize = 95;
 
 /// The most characters of the description (`<Sender> - <Title>`, or the
 /// title alone) in a file name with no suffix: 80. The namer keeps a title
@@ -274,9 +270,8 @@ pub fn fit_for(name: &RecordedName, suffix: &str) -> Fitted {
 /// [`file_name`] adds them) and `.pdf`:
 ///
 /// * [`NameSource::Explicit`]: `name.base`, as given;
-/// * [`NameSource::Model`]: `YYYY-MM-DD Scan of <description>`, the
-///   description fitted to [`MAX_DESCRIBED_CHARS`] with the suffix
-///   ([`fit_for`]);
+/// * [`NameSource::Model`]: `YYYY-MM-DD <description>`, the description
+///   fitted to [`MAX_DESCRIBED_CHARS`] with the suffix ([`fit_for`]);
 /// * [`NameSource::Default`]: `YYYY-MM-DD Scan`.
 #[must_use]
 pub fn base_name(name: &RecordedName, scan_time: DateTime<FixedOffset>, suffix: &str) -> String {
@@ -287,7 +282,7 @@ pub fn base_name(name: &RecordedName, scan_time: DateTime<FixedOffset>, suffix: 
             if fitted.text.is_empty() {
                 format!("{} {PLAIN}", date_of(scan_time))
             } else {
-                format!("{} {SCAN_OF} {}", date_of(scan_time), fitted.text)
+                format!("{} {}", date_of(scan_time), fitted.text)
             }
         }
         NameSource::Default => format!("{} {PLAIN}", date_of(scan_time)),

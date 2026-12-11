@@ -37,7 +37,7 @@
 //! again, so recovery of a job whose name was chosen keeps it); `--name` (no
 //! model is called); unless `--name-model none`, the model's title as the
 //! description ([`crate::namegen`]); else no description. The file is
-//! `YYYY-MM-DD Scan of <description>.pdf`, or `YYYY-MM-DD Scan.pdf` without
+//! `YYYY-MM-DD <description>.pdf`, or `YYYY-MM-DD Scan.pdf` without
 //! one, or the given name as it is ([`crate::scan::name`]); the date is the
 //! day of the job's scan time (`started`, which a recovered job takes from
 //! its manifest), never the day it is processed. The log says `name: model`,

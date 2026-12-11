@@ -736,7 +736,7 @@ failure before a publish.
 
 ## Filename
 
-A published document is `YYYY-MM-DD Scan of <description>.pdf`. The date is
+A published document is `YYYY-MM-DD <description>.pdf`. The date is
 the local calendar day on which the scan was made: the job's start, kept in
 its manifest, so a job a restart finishes keeps the day it was scanned and a
 scan finished after midnight keeps the day before. The description is a
@@ -747,8 +747,10 @@ off). "Sender - Title" is shorter than "Title from Sender", and the hyphen
 between spaces breaks the two visibly. Whenever the model cannot name the
 document (off, unavailable, failed, refused, timed out, a rejected title, too
 little text, text too long for the model) there is no description and the
-file is `YYYY-MM-DD Scan.pdf` (the default name). A `--name` is used as given:
-no date and no `Scan of`.
+file is `YYYY-MM-DD Scan.pdf` (the default name). A `--name` is used as given,
+with no date. The name says what the document is, not that it was scanned:
+the model is told so, and an opening such as `Scan of` that it writes anyway
+is removed from its title (Model-written names, below).
 
 ### Order
 
@@ -766,7 +768,7 @@ applies:
 
 A document built from a failed scan gets ` (incomplete)` after its name. A
 name that exists gets `-1`, then `-2`, …, between the whole name and `.pdf`
-(`2026-12-06 Scan of Letter (incomplete)-1.pdf`); a number that is taken, a
+(`2026-12-06 Letter (incomplete)-1.pdf`); a number that is taken, a
 `-1` included, is skipped, and each try is the atomic no-replace rename of
 Document flow, so a concurrent writer is never overwritten. A `--name` and
 the default name keep to the file system's 255 bytes with the incomplete
@@ -776,11 +778,10 @@ suffix, the highest number (`-9999`) and `.pdf`. The marked extension point
 ### The length of a described name
 
 One budget holds the whole file name of a described document:
-`MAX_DESCRIBED_CHARS`, 103 characters, for `YYYY-MM-DD Scan of ` (19), the
-description, the incomplete suffix and number if any, and `.pdf` (4). 103 is
-the longest such name before the sender became its own part (a title of at
-most 80 characters after the prefix), so no name grows longer; every suffix
-now counts as well. Every other limit is derived from it: the description
+`MAX_DESCRIBED_CHARS`, 95 characters, for `YYYY-MM-DD ` (11), the
+description, the incomplete suffix and number if any, and `.pdf` (4), so
+that every suffix takes its room from the description. Every other limit is
+derived from it: the description
 has 80 characters without a suffix (`DESCRIPTION_CHARS`), the namer's title
 limit is the same 80, and the model's shortening is asked for 70.
 
@@ -822,7 +823,7 @@ model's description (no author, no document date, no keywords beyond
 `scan`).
 
 - **Document information dictionary** (`src/pdf/meta.rs`): `Title` is the
-  description alone (no date, no `Scan of`; `<Sender> - <Title>` with the
+  description alone (no date; `<Sender> - <Title>` with the
   sender whole, or the title), `Scan` when there is none, the
   given name with `--name`; `CreationDate` and `ModDate` are the scan time in
   PDF date format with the local UTC offset (`D:20261206143012-08'00'`);
@@ -919,7 +920,9 @@ model's description (no author, no document date, no keywords beyond
   answers. The title says what the document is, on its own, in at most 8
   words: the most specific kind the page states (`Disconnection Notice`, not
   `Notice`; `Form 1099-INT`, not `Tax Form`), with its subject when the page
-  gives one, without the source's name; an official form, notice or letter
+  gives one, without the source's name, naming the document and never the
+  scan or the file (not `Scan of`, `Image of`, `Copy of`, `Photo of`,
+  `Scanned document`, `PDF of` or the like); an official form, notice or letter
   gets its printed identifier (`Notice CP2000`, `Letter 5071C`, `Form W-2`);
   a page of purchases with prices and a total is a receipt, not a shopping
   list; an invoice or bill asks for payment. The source is the person or
@@ -976,7 +979,16 @@ model's description (no author, no document date, no keywords beyond
   extension (`.pdf`, `.txt`, `.docx` and a few more) are stripped; one pair
   of angle brackets (`<…>` or `&lt;…&gt;`) around the whole title, or around
   the whole issuer after its last ` from `, is removed when what it holds
-  has a capital letter (a lower-case placeholder stays). Digits are allowed:
+  has a capital letter (a lower-case placeholder stays). An opening that
+  describes the scan rather than the document is removed from the start of
+  the title, letter case aside (`title::after_lead_in`): `Scan of`, `Copy
+  of`, `Image of`, `Photo of`, `PDF of`, `Scanned` and a few more
+  (`title::LEAD_INS`), or `Scan`, `Image`, `Scanned document` and the like
+  (`title::SCAN_WORDS`) before a ` - ` or a colon, so `Copy of Deed` is
+  `Deed`, while `Scan Results` and `Picture Day Form` keep their first word.
+  A title that is nothing but such words (`Scan`, `Scanned document`, `Copy
+  of`) is rejected (`Rule::ScanOnly`): it says nothing of the document, and
+  the default name says the same. Digits are allowed:
   a year, a form, a chapter, a case or invoice number, a name with a digit
   (`7-Eleven`) reach the file name as the model wrote them. A title that is
   then empty, or whose part within 80 characters holds `<` or `>` or `&lt;`
@@ -1210,7 +1222,7 @@ model's description (no author, no document date, no keywords beyond
   delimited and escaped, and checking the answer, reduces the risk that a page
   steers the model; it does not remove it. The structure of a name is safe
   whatever the page says: no path, no hidden file, no overwrite (the
-  no-replace rename), nothing executed, at most 103 characters in all. Its
+  no-replace rename), nothing executed, at most 95 characters in all. Its
   words are not: a page, written by whoever sent the paper, can make the
   description misleading or unwanted, and a sender is checked only against
   the words of the page, which that sender wrote (the made-up page that asked

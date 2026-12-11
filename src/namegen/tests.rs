@@ -493,10 +493,16 @@ fn the_failure_labels_hold_no_text() {
     assert_eq!(Failure::Timeout.to_string(), "timeout");
     // A rejected title names its rule, and every rule is counted as one
     // category.
-    let rules: Vec<String> = [Rule::TooLong, Rule::Markup, Rule::Name, Rule::Added]
-        .iter()
-        .map(|&r| Failure::RejectedTitle(r).to_string())
-        .collect();
+    let rules: Vec<String> = [
+        Rule::TooLong,
+        Rule::Markup,
+        Rule::Name,
+        Rule::Added,
+        Rule::ScanOnly,
+    ]
+    .iter()
+    .map(|&r| Failure::RejectedTitle(r).to_string())
+    .collect();
     assert_eq!(
         rules,
         [
@@ -504,6 +510,7 @@ fn the_failure_labels_hold_no_text() {
             "rejected title: angle brackets",
             "rejected title: not a valid file name",
             "rejected title: a word that is not in the long title",
+            "rejected title: it only describes the scan",
         ]
     );
 }
@@ -683,7 +690,7 @@ fn length_alone_never_refuses_a_title() {
     assert_eq!(title::clean(&eighty).as_deref(), Ok(eighty.as_str()));
     // One word over the limit is cut at the limit.
     for word in ["a".repeat(81), "a".repeat(300)] {
-        let cleaned = title::clean_long(&word).unwrap();
+        let cleaned = title::clean_long(&word, None).unwrap();
         assert_eq!(cleaned.title, "a".repeat(80));
         assert_eq!(cleaned.long.as_deref(), Some(word.as_str()));
     }
@@ -730,7 +737,7 @@ fn a_long_title_is_cut_at_a_word_boundary_not_rejected() {
 fn a_long_title_is_kept_whole_beside_its_cut_for_the_shortening_request() {
     let raw = "Monetary Benefit Determination from State Department of Labor, Unemployment \
                Insurance Division";
-    let cleaned = title::clean_long(raw).unwrap();
+    let cleaned = title::clean_long(raw, None).unwrap();
     assert_eq!(
         cleaned.title,
         "Monetary Benefit Determination from State Department of Labor, Unemployment"
@@ -739,15 +746,15 @@ fn a_long_title_is_kept_whole_beside_its_cut_for_the_shortening_request() {
     // `Debug` shows sizes only.
     assert!(!format!("{cleaned:?}").contains("Labor"));
     // A title that fits has no long form; `clean` is the same title.
-    let fits = title::clean_long("Statement from Acme Bank").unwrap();
+    let fits = title::clean_long("Statement from Acme Bank", None).unwrap();
     assert_eq!(fits.long, None);
     assert_eq!(title::clean(raw).unwrap(), cleaned.title);
     // The rules are applied as `clean` applies them, to what the cut keeps.
     assert_eq!(
-        title::clean_long(&format!("Notice from <agency>: {raw}")),
+        title::clean_long(&format!("Notice from <agency>: {raw}"), None),
         Err(Failure::RejectedTitle(Rule::Markup))
     );
-    let tail = title::clean_long(&format!("{raw} from <agency>")).unwrap();
+    let tail = title::clean_long(&format!("{raw} from <agency>"), None).unwrap();
     assert_eq!(tail.title, cleaned.title);
 }
 
@@ -864,6 +871,87 @@ fn angle_brackets_around_a_name_are_removed() {
         ),
     ] {
         assert_eq!(title::clean(raw).as_deref(), Ok(cleaned), "{raw:?}");
+    }
+}
+
+#[test]
+fn an_opening_that_describes_the_scan_is_removed() {
+    for (raw, cleaned) in [
+        ("Scan of Electric Bill", "Electric Bill"),
+        ("SCAN OF Electric Bill", "Electric Bill"),
+        ("Copy of Deed", "Deed"),
+        (
+            "Image of Receipt from Corner Market",
+            "Receipt from Corner Market",
+        ),
+        ("Photo of Parking Permit", "Parking Permit"),
+        ("PDF of Lease Agreement", "Lease Agreement"),
+        ("Scanned Receipt", "Receipt"),
+        ("Scanned copy of Birth Certificate", "Birth Certificate"),
+        ("Scanned document: Water Bill", "Water Bill"),
+        ("Scan - Water Bill", "Water Bill"),
+        ("A scan of the Lease", "the Lease"),
+        // Several, and what cleaning does to what is left.
+        ("Scan of Copy of Deed", "Deed"),
+        ("\"Scan of Deed\"", "Deed"),
+        ("Scan of .hidden Deed", "hidden Deed"),
+        ("Scan of Deed.pdf", "Deed"),
+    ] {
+        assert_eq!(title::clean(raw).as_deref(), Ok(cleaned), "{raw:?}");
+        assert!(title::clean_long(raw, None).unwrap().lead_in, "{raw:?}");
+    }
+    // Only at the start, and only as a whole opening.
+    for raw in [
+        "Scan Results",
+        "Scanner Manual",
+        "Picture Day Form",
+        "PDF-417 Label",
+        "Imagery License",
+        "Request for a Copy of Records",
+        "MRI Scan of Left Knee",
+        "Copyright Notice",
+    ] {
+        assert_eq!(title::clean(raw).as_deref(), Ok(raw), "{raw:?}");
+        assert!(!title::clean_long(raw, None).unwrap().lead_in, "{raw:?}");
+    }
+}
+
+#[test]
+fn a_title_that_only_describes_the_scan_is_no_title() {
+    let scan_only = Failure::RejectedTitle(Rule::ScanOnly);
+    for raw in [
+        "Scan",
+        "scan",
+        "Scanned",
+        "Scanned Document",
+        "Scan of",
+        "Copy of",
+        "Image",
+        "PDF",
+        "Scan of Scan",
+        "Scan of ...",
+        "Copy of Scanned document",
+    ] {
+        assert_eq!(title::clean(raw), Err(scan_only), "{raw:?}");
+        assert_eq!(title::clean_within(raw), Err(scan_only), "{raw:?}");
+    }
+    // The model's answer gets the default name, and the log line says why
+    // in words of its own.
+    let model = Scripted::titling("Scanned document");
+    let namer = model.namer();
+    assert_eq!(namer.suggest(LETTER), Err(scan_only));
+    assert_eq!(
+        namer.explain(scan_only),
+        "rejected title: it only describes the scan; sent page 1 of 1, 63 characters"
+    );
+}
+
+#[test]
+fn the_instructions_say_the_title_names_the_document_not_the_scan() {
+    for instructions in [request::SYSTEM, request::SYSTEM_TASK] {
+        for needle in ["never the scan", "\"Scan of\"", "\"Copy of\"", "\"PDF of\""] {
+            assert!(instructions.contains(needle), "{needle}");
+        }
     }
 }
 

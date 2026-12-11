@@ -1325,10 +1325,7 @@ fn without_a_name_model_flag_the_apple_model_names_the_document() {
     let ran = go(&env, &[], complete(&[TEXT_A]), &vision);
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert_eq!(bridge.calls(), 1);
-    assert_eq!(
-        env.out_names(),
-        [format!("{DEFAULT_NAME} of Statement from Acme Bank.pdf")]
-    );
+    assert_eq!(env.out_names(), ["2026-12-06 Statement from Acme Bank.pdf"]);
     assert!(ran.stderr.contains("name: model"), "{}", ran.stderr);
     assert!(!ran.stderr.contains("Acme"), "{}", ran.stderr);
 }
