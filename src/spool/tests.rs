@@ -10,9 +10,10 @@ use chrono::{DateTime, FixedOffset, TimeZone};
 use serde_json::Value;
 
 use super::{
-    Cleanup, JobInfo, JobParams, JobState, LimitError, MANIFEST_NAME, MAX_MANIFEST_BYTES,
-    MAX_PIXELS, MAX_SIDE_PIXELS, Manifest, Origin, Phase, PublishIntent, SheetPairs, SideRecord,
-    Spool, SpoolError, SpoolLimits, check_frame, sheet_pairs,
+    Cleanup, JobInfo, JobParams, JobState, LimitError, MANIFEST_NAME, MAX_HEADER_JSON_BYTES,
+    MAX_MANIFEST_BYTES, MAX_PIXELS, MAX_SIDE_INDEX, MAX_SIDE_JSON_BYTES, MAX_SIDE_PIXELS, Manifest,
+    NameSource, Origin, Phase, PublishIntent, RecordedName, SheetPairs, SideRecord, Spool,
+    SpoolError, SpoolLimits, check_frame, sheet_pairs,
 };
 use crate::esci2::session::ScanSink;
 use crate::esci2::token::{ImageFormat, PageEnd, PageStart, ParaParams, Side};
@@ -364,9 +365,219 @@ fn the_manifest_records_the_job_its_destination_policy_and_every_side() {
         assert_eq!(side.get("file"), None, "no file name is stored");
         assert_eq!(side["bytes"], bytes);
         assert_eq!(side["complete"], true);
+        // `blank` is always written (a scand from before `show_through`
+        // requires it); `show_through` only when set.
         assert_eq!(side["blank"], false);
+        assert_eq!(side.get("show_through"), None, "false is left out");
     }
     assert_eq!(&Manifest::from_json(&text).unwrap(), spool.manifest());
+    // A manifest written before the show-through flag existed has no such
+    // key, and reads as without it; an explicit `false` reads the same.
+    let mut explicit: Value = serde_json::from_str(&text).unwrap();
+    for side in explicit["sides"].as_array_mut().unwrap() {
+        side["show_through"] = false.into();
+    }
+    assert_eq!(
+        &Manifest::from_json(&explicit.to_string()).unwrap(),
+        spool.manifest()
+    );
+}
+
+#[test]
+fn show_through_is_written_only_for_the_sides_dropped_for_it_and_round_trips() {
+    let scratch = Scratch::new("spool-show-through-json");
+    let mut spool = new_spool(&scratch);
+    for _ in 0..3 {
+        write_side(&mut spool, Side::A, &jpeg(5), 100);
+    }
+    spool.mark_dropped(&[1], &[2]).unwrap();
+    let text = fs::read_to_string(job_dir(&scratch).join(MANIFEST_NAME)).unwrap();
+    let json: Value = serde_json::from_str(&text).unwrap();
+    let sides = json["sides"].as_array().unwrap();
+    let blank: Vec<&Value> = sides.iter().map(|s| &s["blank"]).collect();
+    assert!(blank == [true, true, false], "blank flags differ");
+    let written: Vec<bool> = sides
+        .iter()
+        .map(|s| s.get("show_through").is_some())
+        .collect();
+    assert_eq!(written, [false, true, false]);
+    assert_eq!(sides[1]["show_through"], true);
+    assert_eq!(&Manifest::from_json(&text).unwrap(), spool.manifest());
+}
+
+#[test]
+fn a_new_attempt_replaces_the_drop_flags_of_a_crashed_one() {
+    let scratch = Scratch::new("spool-drop-flags-crash");
+    let mut spool = new_spool(&scratch);
+    for _ in 0..4 {
+        write_side(&mut spool, Side::A, &jpeg(5), 100);
+    }
+    // Attempt 1 marks side 2 as blank and side 3 as show-through, then the
+    // process dies: the attempt is never ended.
+    spool.begin_attempt().unwrap();
+    spool.mark_dropped(&[2], &[3]).unwrap();
+    drop(spool);
+    let after_crash = read_manifest(&scratch);
+    assert_eq!(after_crash.attempts, 1);
+    let blank: Vec<bool> = after_crash.sides.iter().map(|s| s.blank).collect();
+    let through: Vec<bool> = after_crash.sides.iter().map(|s| s.show_through).collect();
+    assert_eq!(blank, [false, true, true, false]);
+    assert_eq!(through, [false, false, true, false]);
+
+    // Recovery reopens the job; attempt 2 reaches another verdict: side 2
+    // is show-through now, side 3 nothing, side 4 blank only.
+    let mut spool = open(&scratch).unwrap();
+    spool.begin_attempt().unwrap();
+    spool.mark_dropped(&[4], &[2]).unwrap();
+    drop(spool);
+    let on_disk = read_manifest(&scratch);
+    assert_eq!(on_disk.attempts, 2);
+    let blank: Vec<bool> = on_disk.sides.iter().map(|s| s.blank).collect();
+    let through: Vec<bool> = on_disk.sides.iter().map(|s| s.show_through).collect();
+    assert_eq!(blank, [false, true, false, true], "blank flags");
+    assert_eq!(through, [false, true, false, false], "show-through flags");
+
+    // An attempt that drops nothing clears every flag.
+    let mut spool = open(&scratch).unwrap();
+    spool.begin_attempt().unwrap();
+    spool.mark_dropped(&[], &[]).unwrap();
+    drop(spool);
+    let cleared = read_manifest(&scratch);
+    assert!(cleared.sides.iter().all(|s| !s.blank && !s.show_through));
+}
+
+/// The most the escaped text of a header string can take: a control
+/// character is written as six bytes (`\u0001`).
+fn escaped_worst(bytes: usize) -> String {
+    "\u{1}".repeat(bytes)
+}
+
+/// The largest manifest the spool can hold: [`MAX_SIDE_INDEX`] sides with
+/// every field at its largest, every header string at the most the spool
+/// accepts (or, where nothing bounds it, a generous length).
+fn worst_manifest() -> Manifest {
+    // A path of the longest length Linux allows (4,096 bytes in all),
+    // every byte one that takes six bytes escaped.
+    let out_dir = PathBuf::from(format!("/{}", escaped_worst(4095)));
+    // A file name of 255 bytes in it.
+    let file = escaped_worst(255);
+    let name = "\"".repeat(crate::scan::name::MAX_NAME_BYTES);
+    assert_eq!(
+        crate::scan::name::validate_name(&name).as_deref(),
+        Ok(name.as_str()),
+        "the longest name is a valid name"
+    );
+    let sides = (1..=MAX_SIDE_INDEX)
+        .map(|index| SideRecord {
+            index,
+            sheet: u32::MAX,
+            face: Side::B,
+            bytes: u64::MAX,
+            complete: true,
+            blank: true,
+            show_through: true,
+        })
+        .collect();
+    Manifest {
+        job_id: file.clone(),
+        started: started(),
+        params: JobParams {
+            dpi: u32::MAX,
+            jpeg_quality: Some(u16::MAX),
+            block_size: u32::MAX,
+            area: [u32::MAX; 4],
+        },
+        info: JobInfo {
+            origin: Origin::Daemon,
+            out_dir: out_dir.clone(),
+            name: Some(name.clone()),
+            on_failure: OnFailure::PublishPartial,
+            keep_spool: true,
+        },
+        phase: Phase::Scanning,
+        // A kind is a few words; nothing bounds the text, so a long one.
+        failure: Some("\"".repeat(1024)),
+        state: JobState::AllBlank,
+        attempts: u32::MAX,
+        name: Some(RecordedName {
+            base: name,
+            source: NameSource::Explicit,
+        }),
+        // At most 64 printable characters.
+        scanner: Some("\"".repeat(64)),
+        intent: Some(PublishIntent {
+            path: out_dir.join(&file),
+            sha256: [0xFF; 32],
+            bytes: u64::MAX,
+        }),
+        published: Some(out_dir.join(&file).display().to_string()),
+        sides,
+    }
+}
+
+#[test]
+fn the_largest_manifest_a_job_can_have_is_written_and_read_back_within_the_bound() {
+    let manifest = worst_manifest();
+    assert_eq!(manifest.sides.len(), MAX_SIDE_INDEX);
+    let text = manifest.to_json();
+    // The sides and the rest, each within its part of the bound.
+    let size_with = |sides: usize| {
+        let mut m = manifest.clone();
+        m.sides.truncate(sides);
+        m.to_json().len() as u64
+    };
+    let per_side = size_with(2) - size_with(1);
+    let header = size_with(0);
+    assert!(
+        per_side <= MAX_SIDE_JSON_BYTES,
+        "a side takes {per_side} bytes, the part allows {MAX_SIDE_JSON_BYTES}"
+    );
+    assert!(header <= MAX_HEADER_JSON_BYTES, "the header takes {header}");
+    let len = text.len() as u64;
+    assert!(len <= MAX_MANIFEST_BYTES, "the manifest takes {len}");
+    // A margin: at least a twentieth of the bound unused.
+    assert!(
+        len * 20 <= MAX_MANIFEST_BYTES * 19,
+        "{len} bytes of {MAX_MANIFEST_BYTES} leaves too little margin"
+    );
+
+    // Through the writer and the reader `Spool::open` uses.
+    let scratch = Scratch::new("spool-worst-manifest");
+    let mut spool = new_spool(&scratch);
+    spool.manifest = manifest.clone();
+    spool.write_manifest().unwrap();
+    drop(spool);
+    let on_disk = fs::metadata(job_dir(&scratch).join(MANIFEST_NAME))
+        .unwrap()
+        .len();
+    assert_eq!(on_disk, len);
+    let read = super::load_manifest(&job_dir(&scratch)).unwrap();
+    assert!(
+        read == manifest,
+        "the manifest differs after the round trip"
+    );
+}
+
+#[test]
+fn a_manifest_over_the_bound_is_refused_at_the_write_and_the_old_one_stays() {
+    let scratch = Scratch::new("spool-manifest-too-big");
+    let mut spool = new_spool(&scratch);
+    write_side(&mut spool, Side::A, &jpeg(5), 100);
+    let before = fs::read(job_dir(&scratch).join(MANIFEST_NAME)).unwrap();
+    let huge = "x".repeat(usize::try_from(MAX_MANIFEST_BYTES).unwrap());
+    let error = spool
+        .set_phase(Phase::Failed, Some(huge))
+        .expect_err("refused");
+    assert!(matches!(error, SpoolError::Manifest(_)));
+    assert_eq!(
+        fs::read(job_dir(&scratch).join(MANIFEST_NAME)).unwrap(),
+        before,
+        "the manifest on disk is the old one"
+    );
+    assert!(
+        !job_dir(&scratch).join("manifest.json.new").exists(),
+        "no temporary is left"
+    );
 }
 
 #[test]
@@ -390,7 +601,7 @@ fn phase_state_attempts_intent_blank_flags_and_published_path_are_persisted() {
     spool
         .set_phase(Phase::Failed, Some("paper jam".to_owned()))
         .unwrap();
-    spool.mark_blank(&[2]).unwrap();
+    spool.mark_dropped(&[2], &[3]).unwrap();
     spool.begin_attempt().unwrap();
     let intent = PublishIntent {
         path: scratch.path("out").join("x.pdf"),
@@ -408,7 +619,9 @@ fn phase_state_attempts_intent_blank_flags_and_published_path_are_persisted() {
     assert_eq!(manifest.intent, Some(intent));
     assert_eq!(manifest.state, JobState::Published);
     let blank: Vec<bool> = manifest.sides.iter().map(|s| s.blank).collect();
-    assert_eq!(blank, [false, true, false]);
+    assert_eq!(blank, [false, true, true]);
+    let show_through: Vec<bool> = manifest.sides.iter().map(|s| s.show_through).collect();
+    assert_eq!(show_through, [false, false, true]);
     assert_eq!(
         scratch.names_in(&job_dir(&scratch)),
         [
@@ -1181,6 +1394,7 @@ fn records(sides: &[(u32, Side)]) -> Vec<SideRecord> {
             bytes: 100,
             complete: true,
             blank: false,
+            show_through: false,
         })
         .collect()
 }

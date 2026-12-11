@@ -146,13 +146,13 @@ fn glyph(c: char) -> [u8; 7] {
 }
 
 /// Alpha mask of a framed stamp word, `g` pixels per font dot.
-struct Mask {
-    w: usize,
-    h: usize,
-    a: Vec<f32>,
+pub(crate) struct Mask {
+    pub(crate) w: usize,
+    pub(crate) h: usize,
+    pub(crate) a: Vec<f32>,
 }
 
-fn stamp_mask(text: &str, g: usize) -> Mask {
+pub(crate) fn stamp_mask(text: &str, g: usize) -> Mask {
     let n = text.chars().count();
     let pad = 3 * g;
     let (tw, th) = (n * 6 * g - g, 7 * g);

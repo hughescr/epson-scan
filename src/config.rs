@@ -24,7 +24,7 @@
 //! | `name_model` | `--name-model`: `apple` (Apple's on-device model), `none` (off) or a reader spec for the model that writes document titles (see [`crate::namegen`]); an explicit `null` means `none` | `apple` |
 //! | `name_context` | `first-page` or `none` (`none` turns it off) | `first-page` |
 //! | `name_timeout_seconds` | the deadline of the one title request, 5 to 300 | 15 for `apple`, 30 for a reader model |
-//! | `blank_check`, `blank_threshold`, `on_failure`, `keep_spool`, `strict` | as the flags | `ocr`, 0.0001, `publish-partial`, false, false |
+//! | `blank_check`, `blank_threshold`, `on_failure`, `keep_spool`, `strict` | as the flags (`blank_check` is `show-through`, `ocr` or `pixels`) | `show-through`, 0.0001, `publish-partial`, false, false |
 //! | `allow_damaged_vision` | `--allow-damaged-vision`: process jobs with a Vision model that stays damaged after the repairs (with a warning) instead of refusing them (see [`crate::vision::health`]) | false |
 //! | `recover_missed` | `--recover-missed` / `--no-recover-missed`: add the words Vision missed, read twice by a second Vision pass and gated (see [`crate::missed`]) | true ([`crate::missed::ON_BY_DEFAULT`]) |
 //! | `bleed_through` | `--bleed-through`: `remove` takes out the words that are the other side of the sheet showing through the paper, faint and mirrored; `keep` leaves every word (see [`crate::bleed`]) | `remove` ([`crate::bleed::DEFAULT_SETTING`]) |
@@ -797,9 +797,8 @@ impl Config {
             Some(text) => text.parse().map_err(|e: String| bad("name_context", e))?,
         };
         let blank_check = match raw.blank_check.as_deref() {
-            None | Some("ocr") => BlankCheck::Ocr,
-            Some("pixels") => BlankCheck::Pixels,
-            Some(_) => return Err(bad("blank_check", "must be \"ocr\" or \"pixels\"")),
+            None => BlankCheck::default(),
+            Some(text) => BlankCheck::parse(text).map_err(|e| bad("blank_check", e))?,
         };
         let blank_threshold = raw.blank_threshold.unwrap_or(MAX_DARK_FRACTION);
         if !(blank_threshold.is_finite() && (0.0..=MAX_THRESHOLD).contains(&blank_threshold)) {
@@ -1112,10 +1111,7 @@ impl Config {
             "name_model": self.name_model,
             "name_context": self.name_context.to_string(),
             "name_timeout_seconds": self.name_timeout.as_secs(),
-            "blank_check": match self.blank_check {
-                BlankCheck::Ocr => "ocr",
-                BlankCheck::Pixels => "pixels",
-            },
+            "blank_check": self.blank_check.name(),
             "blank_threshold": self.blank_threshold,
             "on_failure": match self.on_failure {
                 OnFailure::PublishPartial => "publish-partial",

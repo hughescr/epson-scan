@@ -5,7 +5,9 @@
 //! shadow), the paper is light and almost no pixel is clearly darker than the
 //! paper. Whenever the evidence is not plain the side is kept. Whether a
 //! candidate is really dropped is decided by the caller (`scand scan`
-//! confirms candidates with Vision by default, see [`crate::scan`]).
+//! confirms candidates with Vision, see [`crate::scan`]). A side whose only
+//! "text" is the other side of its sheet showing through is judged by
+//! [`show_through`].
 //!
 //! # The rule
 //!
@@ -45,6 +47,8 @@
 //! since a photograph has no words.
 
 use crate::imageio::GrayImage;
+
+pub mod show_through;
 
 /// The longer side, in pixels, of the thumbnail the detector looks at.
 pub const THUMB_SIDE: u32 = 1400;

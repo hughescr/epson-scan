@@ -69,6 +69,7 @@ fn result(scan: ScanEnd, scanner: ScannerStatus, document: Document, sides: usiz
         scanner,
         sides_scanned: sides,
         blank_dropped: Vec::new(),
+        show_through_dropped: Vec::new(),
         document,
         spool: SpoolFate::Removed,
         warnings: Vec::new(),

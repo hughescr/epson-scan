@@ -21,6 +21,7 @@ fn records(n: usize) -> Vec<SideRecord> {
             bytes: 8,
             complete: true,
             blank: false,
+            show_through: false,
         })
         .collect()
 }

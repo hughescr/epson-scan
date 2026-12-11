@@ -292,6 +292,7 @@ fn a_job_the_program_died_in_the_middle_of_becomes_an_incomplete_document() {
             bytes: 2000,
             complete: false,
             blank: false,
+            show_through: false,
         });
     });
     fs::write(dir.join("side-0004.jpg.part"), &TEXT_B[..2000]).unwrap();

@@ -841,8 +841,14 @@ pub(crate) fn summarise(result: &JobResult) -> String {
             "processing left for the next start".to_owned()
         }
     };
+    // Sides dropped as blank apart from show-through are counted apart, and
+    // only when there are any.
+    let show_through = match result.show_through_dropped.len() {
+        0 => String::new(),
+        n => format!(", {n} show-through only"),
+    };
     format!(
-        "job {}: scan {scan}, {} sides, {} blank, {document}",
+        "job {}: scan {scan}, {} sides, {} blank{show_through}, {document}",
         result.job_id,
         result.sides_scanned,
         result.blank_dropped.len()

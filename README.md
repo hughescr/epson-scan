@@ -152,9 +152,9 @@ turned and left as scanned. Limits: on the synthetic test pages Vision read
 almost nothing (0 to 4 characters) on pages tilted by 45°, which are then
 left as scanned; mirrored pages are handled only through the EXIF tag; a
 page whose text runs two ways without an 80 % majority (a turned table
-beside upright text) is left as scanned; `scan --blank-check ocr` decides
-that a side is blank from its first Vision pass, before the upside-down
-look. Measurements are in `DESIGN.md` (Page orientation).
+beside upright text) is left as scanned; `scan --blank-check ocr` (and
+`show-through`, the default) decides that a side is blank from its first Vision pass, before the
+upside-down look. Measurements are in `DESIGN.md` (Page orientation).
 
 The guardrail drops a reading only if it differs from Vision's words in more
 than 30 % of them **and** in more than 2 words, so one good fix in a short
@@ -1011,7 +1011,8 @@ models only transcribe.
 ```sh
 scand scan HOST [--port 1865] [--dpi 300] [--out-dir DIR] [--spool-dir DIR] \
     [--name NAME] [--record FILE] [--keep-spool] [--on-failure publish-partial|keep-spool] \
-    [--blank-check ocr|pixels] [--blank-threshold X] \
+    [--blank-check show-through|ocr|pixels] \
+    [--blank-threshold X] \
     [--reader SPEC]... [--workers N] [--reader-timeout SECS] [--allow-remote-readers] \
     [--show-text] [--strict] [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none] \
     [--tiebreak-omissions] [--orientation auto|off|0|90|180|270] [--allow-damaged-vision] \
@@ -1039,7 +1040,9 @@ if any; the job's state `open`, `held`, `all-blank` or `published`; the
 number of processing attempts; the chosen file name and where it came from;
 the scanner's make and model if it gave them (`scanner`, no serial number);
 the publish intent and the published path; and per side its number, sheet,
-face, size, `complete` and `blank`; counts and kinds only, never page text,
+face, size, `complete`, `blank` and `show_through` (dropped as blank apart
+from show-through, below; written only when set; both flags set afresh by
+each processing attempt); counts and kinds only, never page text,
 except that, when a model names the document, the chosen name, the publish
 intent and the published path hold the model-written file name). Side file names are never read from the
 manifest: they are derived from each side's number. The spool root and every
@@ -1065,17 +1068,74 @@ before it.
 **Blank sides.** A side is a candidate when its grey thumbnail (1400 pixels on
 the long side, the outer 3 % margin ignored) has a paper-coloured median and
 less than `--blank-threshold` (default 0.0001, at most 0.05) of its pixels
-darker than 80 % of that median. With `--blank-check ocr` (the default) Vision
-must also find no text on a candidate before it is dropped: any word keeps
-it; with `pixels` the pixel test alone decides. The pixel test runs on up
+darker than 80 % of that median. Unless `--blank-check pixels` is given
+(the pixel test alone decides), Vision must also find no text on a candidate
+before it is dropped: any word keeps it (`ocr`; `show-through`, the default,
+does the same for every side its own rule below does not judge). The pixel test runs on up
 to `--workers` sides at once (each a decode and a thumbnail; the files are
 read one after another), with the same verdicts in side order as one at a
 time, while the sides being decoded fit in 1 GiB of decoded pixels and
 256 MiB of file bytes; a side larger than that is tested alone. A failed
 test or a failed OCR keeps the side. The count and numbers of dropped sides
-go to stderr. A stop asked for during the pixel test or between Vision's
-confirmation batches (8 sides each) ends the check, and the job is left for
-the next start.
+go to stderr. A stop asked for during the pixel test, during or between
+Vision's confirmation batches (at most 8 sides each) or during the
+show-through check ends the check: nothing is dropped or recorded as
+dropped, and the job is left for the next start. A batch whose answers are
+not one per side is not used (its sides are kept). The pages Vision reads in
+the check are handed to the pipeline, so no side is read twice by Vision as
+scanned (the check's batches can still add Vision calls).
+
+`--blank-check show-through` (the default; with `--bleed-through remove`)
+also drops a side that is blank apart from the
+other side of its sheet showing through the paper. A side without a partner
+on its sheet (a single-sided job, a sheet that could not be told) or with
+`--bleed-through keep` is judged exactly as under `ocr`. A side with a partner on
+its sheet is checked when it is a candidate, or when it has no pixel darker
+than 40 % of its paper level beyond the same 0.01 % (strong show-through is
+darker than the 80 % of the candidate test, but never that dark); fronts
+and backs alike, since a sheet fed the other way up has its blank side in
+front. Vision reads it and its partner, the sheet is cleared of
+bleed-through exactly as the pipeline clears it (see below), and the side
+is dropped only if Vision found words on it, at least one of them was
+judged bleed-through and painted out, the own-mark guard finds nothing of
+the side's own, and the page as painted passes the pixel test. The guard
+looks at the page as scanned: the side's darkness must be the other side's
+print showing through, as the sheet's own show-through relation (the shift
+the removed words matched at, and how dark the print shows, fitted on the
+page) predicts it; a coherent group of pixels (about 0.8 mm² or more) 9
+grey levels or more darker than that, over the print or on bare paper,
+keeps the side. That is what keeps a faint stamp, note or scribble that the
+pixel test's 80 % does not see, including one the bleed-through rule took
+for show-through and the paint would erase, and a mark that is no text,
+which Vision never reads. The words the rule does not judge bleed-through
+are let go (the guard and the pixel test decide). Ink left after the paint,
+a mark of its own, no words or none judged bleed-through, no partner or a
+sheet that cannot be told, sides that are not the same pixel size (or that
+an orientation tag turns), a removed word whose place could not be painted,
+side files that changed after Vision read them, a failed Vision read of
+either side, or anything that cannot be judged
+keeps the side; both sides of a sheet are never dropped by this rule alone.
+Stderr says `show-through check: N sides judged, M dropped, kept: ...`
+(counts and kinds) and `dropped M sides blank apart from show-through: ...`
+(side numbers); the manifest marks such a side `blank` and `show_through`,
+and the daemon's job line counts it apart (`, M show-through only`).
+The sides Vision reads as scanned for the check are not read again by the
+pipeline.
+On the 228 synthetic duplex sheets (`synth duplex`: 15 blank backs with
+show-through; 174 such backs with one faint mark of their own, stamped
+words at 8, 15, 25 or 40 grey levels below the paper and pen strokes at 15,
+25 or 40, over the other side's print or on bare paper; and 267 printed
+sides including 6 light grey and 9 faded backs), in each of two runs:
+`ocr` dropped 1 blank back and `show-through` all 15, and neither dropped a
+printed side. Of the 144
+marked backs at 15 to 40 grey levels, both dropped only the 3 that
+`ocr` drops too (a candidate on which Vision reads no word); without the
+guard, `show-through` would drop 139 of them. Marks of 8 grey levels are
+not protected: the guard cannot tell them from the paper, and of the 30
+stamped backs at 8, `show-through` dropped 24 and `ocr` 1. The guard took
+52 ms of one core per checked sheet. The guard's
+thresholds come from synthetic paper only. Details are in DESIGN.md (Blank
+sides; Bleed-through, Blank backs of the synthetic set).
 
 **Bleed-through.** The spool records each side's sheet number and face, so
 `--bleed-through remove` (the default) removes the words that are the
@@ -1593,7 +1653,9 @@ The keys are `readers`, `tiebreaks`, `tiebreak_context`, `tiebreak_omissions`
 (`false`, the default, or `true`: `--tiebreak-omissions`), `orientation`, `out_dir`,
 `spool_dir`, `dpi`, `settle_seconds`, `notify`, `workers`,
 `reader_timeout_seconds`, `allow_remote_readers`, `name_model`, `name_context`,
-`name_timeout_seconds`, `blank_check`, `blank_threshold`, `on_failure`, `keep_spool`, `strict`,
+`name_timeout_seconds`, `blank_check` (`show-through`, the default, `ocr` or
+`pixels`),
+`blank_threshold`, `on_failure`, `keep_spool`, `strict`,
 `allow_damaged_vision`, `recover_missed` (default `true`; `false` is
 `--no-recover-missed`), `bleed_through`
 (`remove`, the default, or `keep`: see **Bleed-through of the other side**),
@@ -2152,21 +2214,42 @@ points all of these at another data directory.
 ./target/release/synth duplex [--clean out/clean] [--out out-duplex] [--seed N]
 ```
 
-Renders 54 duplex sheets from 18 cases (8 with print on both sides, 5 with a
-blank back, 2 with a back of light grey text and 3 with a faded back) at three
-bleed strengths (0.10, 0.18 and 0.28). Each side is its own page times the
-other side seen from behind: mirrored left to right, shifted by the sheet's
-registration offset (the same offset seen from both faces), blurred by the
-paper and darkened by the strength. Then paper tint, fibre texture, sensor
-noise and JPEG coding. Per sheet it writes `<case>__front.jpg` and
-`<case>__back.jpg`, each with `<image>.truth.json` (page, partner, strength,
-offset, truth lines and line boxes) and `<image>.ink.png` (per pixel 0 where
-the side's own print is, 128 where only the other side's is, 255 elsewhere),
-and one `pairs.txt` with `front back` per line. `scand`'s
+Renders 228 duplex sheets from 76 cases at three bleed strengths (0.10,
+0.18 and 0.28): 8 with print on both sides, 5 with a blank back, 2 with a
+back of light grey text, 3 with a faded back, and 58 with a blank back
+carrying one faint mark of its own, 8, 15, 25 or 40 grey levels below the
+paper where its ink is full. The marks: 20 framed stamped words (about 4 mm
+high) anywhere well inside the page (the 5 blank-back fronts at each
+contrast); stamps placed over the other side's print (at least 40 % of
+their ink within 3 px of it seen from behind; 2 fronts at each contrast, 8
+cases) and on bare paper (none of it within 12 px; 3 fronts at each
+contrast, 12 cases); and non-text marks (3 or 4 curved pen strokes about
+0.4 mm wide) at 15, 25 and 40 grey levels, over print and on bare paper (3
+fronts each, 18 cases). A sheet's seed is its place in the case list, so new cases
+go at the end and the earlier sheets' images stay as they are. Each side is
+its own page times the other side seen from behind: mirrored left to right,
+shifted by the sheet's registration offset (the same offset seen from both
+faces), blurred by the paper and darkened by the strength. Then paper
+tint, fibre texture, sensor noise and JPEG coding. Per sheet it writes
+`<case>__front.jpg` and `<case>__back.jpg`, each with `<image>.truth.json`
+(page, partner, strength, offset, faded, truth lines and line boxes, and on
+a marked back the mark: its kind, `stamp` or `strokes`, the stamped word,
+its contrast and box, where it was asked to lie, the share of its ink
+within 3 px of the other side's print and whether it is on bare paper) and
+`<image>.ink.png` (per pixel 0 where the side's own print or mark is, 128
+where only the other side's print or mark is, as it lies behind the paper,
+255 elsewhere), and one `pairs.txt` with `front back` per line. `scand`'s
 `examples/bleed_eval.rs` reads them and clears each sheet as a run does
 (`--truth` labels each Vision word real, mixed, bleed-through or noise from
-the ink labels and reports what was removed of each, the sides the blank
-check would drop, and the own-print pixels the paint covered):
+the ink labels and reports what was removed of each; the sides the blank
+check would drop with `ocr` and with `show-through` (with its own-mark
+guard, and without it), per bleed
+strength for blank backs and printed sides and per mark kind, place and
+contrast for marked backs, with every marked back `show-through` still drops
+and what let it go; what the paint leaves of the marks; the
+time the guard takes; the wall and CPU time of Vision's reads; and the
+own-print pixels the paint covered). A missing or malformed truth record
+ends the run with an error:
 
 ```sh
 cd out-duplex && xargs ../../../target/release/examples/bleed_eval --truth < pairs.txt

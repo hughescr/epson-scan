@@ -42,7 +42,7 @@ fn the_host_alone_gets_every_default() {
     assert_eq!(a.record, None);
     assert!(!a.keep_spool);
     assert_eq!(a.on_failure, OnFailure::PublishPartial);
-    assert_eq!(a.blank_check, BlankCheck::Ocr);
+    assert_eq!(a.blank_check, BlankCheck::ShowThrough);
     assert!((a.blank_threshold - crate::blank::MAX_DARK_FRACTION).abs() < f64::EPSILON);
     assert!(a.readers.is_empty() && a.tiebreaks.is_empty());
     assert_eq!(a.workers, DEFAULT_WORKERS);
@@ -271,7 +271,21 @@ fn blank_check_and_on_failure_take_their_words_only() {
             .blank_check,
         BlankCheck::Pixels
     );
-    assert!(error(&["h", "--blank-check", "vision"]).contains("--blank-check"));
+    assert_eq!(
+        parse(&["h", "--blank-check", "show-through"])
+            .unwrap()
+            .blank_check,
+        BlankCheck::ShowThrough
+    );
+    assert!(error(&["h", "--blank-check", "vision"]).contains("ocr, pixels or show-through"));
+    // The removed modes are unknown values like any other.
+    for removed in ["show-through-strict", "show-through-reread"] {
+        let message = error(&["h", "--blank-check", removed]);
+        assert!(
+            message.contains("ocr, pixels or show-through") && message.contains(removed),
+            "{message}"
+        );
+    }
     assert_eq!(
         parse(&["h", "--on-failure", "publish-partial"])
             .unwrap()

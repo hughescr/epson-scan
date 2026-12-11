@@ -299,6 +299,30 @@ impl Raster {
         Self { px, ..self.clone() }
     }
 
+    /// The raster's width, in its own pixels.
+    #[must_use]
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    /// The raster's height, in its own pixels.
+    #[must_use]
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    /// The raster's grey levels, row by row.
+    #[must_use]
+    pub fn pixels(&self) -> &[u8] {
+        &self.px
+    }
+
+    /// File pixels per raster pixel.
+    #[must_use]
+    pub fn factor(&self) -> usize {
+        self.factor
+    }
+
     /// The raster's own resolution, dots per inch.
     #[allow(clippy::cast_precision_loss)]
     fn working_dpi(&self) -> f64 {
@@ -1121,6 +1145,21 @@ pub fn judge(
             },
         )
         .collect()
+}
+
+/// A word's contrast on `raster` as the rule measures it (the spread of its
+/// patch, its box in the frame `frame` grown by `margin` x its height,
+/// between the 5th and 95th percentile of grey: about the paper level less
+/// the level of its ink), in grey levels; `None` for a word whose patch is
+/// not on the raster.
+#[must_use]
+pub fn word_contrast(
+    word: &vision::Word,
+    frame: Frame,
+    raster: &Raster,
+    margin: f64,
+) -> Option<f64> {
+    patch_of(word, frame, raster, margin).map(|p| contrast(pixels(raster, p)))
 }
 
 /// How much the two sides' widths, and their heights, may differ, as a

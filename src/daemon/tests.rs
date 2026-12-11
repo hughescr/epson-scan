@@ -894,6 +894,21 @@ fn the_next_poll_is_measured_from_the_end_of_a_slow_poll() {
 // ---- shutdown (item 13) ---------------------------------------------------------------------------------
 
 #[test]
+fn the_job_line_counts_the_sides_dropped_as_show_through_apart() {
+    let mut result = scanned_ok();
+    let line = super::summarise(&result);
+    assert!(line.contains(", 0 blank, published"), "{line}");
+    assert!(!line.contains("show-through"), "{line}");
+    result.blank_dropped = vec![2];
+    result.show_through_dropped = vec![4, 6];
+    let line = super::summarise(&result);
+    assert!(
+        line.contains(", 1 blank, 2 show-through only, published"),
+        "{line}"
+    );
+}
+
+#[test]
 fn a_stop_that_arrives_just_before_a_job_would_start_starts_no_job() {
     // Polls every second; the settle delay ends at 5 s, in the same pass of
     // the loop as the poll during which the stop arrives.

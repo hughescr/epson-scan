@@ -304,7 +304,9 @@ fn judge_pair<B: AsRef<[u8]>>(
         page: vision,
         turn: recognition.orientation(page).turn,
     };
-    sheet([input(p, front), input(q, back)], settings, limits).map(Some)
+    sheet([input(p, front), input(q, back)], settings, limits)
+        .0
+        .map(Some)
 }
 
 /// Both sides of one sheet judged, each against the other, and cleared, as
@@ -312,20 +314,37 @@ fn judge_pair<B: AsRef<[u8]>>(
 /// no budget, no stop flag, nothing held.
 #[must_use]
 pub fn clear_sheet(sides: [SideInput<'_>; 2], settings: &Settings<'_>) -> [SideResult; 2] {
+    sheet(sides, settings, None).0
+}
+
+/// [`clear_sheet`], with the two sides' working rasters (front, back; each
+/// in its file's frame, not mirrored) when both were made: what the blank
+/// check's own-mark guard measures against
+/// ([`crate::blank::show_through`]).
+#[must_use]
+pub fn clear_sheet_with_rasters(
+    sides: [SideInput<'_>; 2],
+    settings: &Settings<'_>,
+) -> ([SideResult; 2], Option<[Raster; 2]>) {
     sheet(sides, settings, None)
 }
 
 /// Both sides of one sheet judged, each against the other (each decoded
 /// once, in its file's frame, to grey, and reduced to the working raster),
-/// then each side cleared ([`clear_side`]).
+/// then each side cleared ([`clear_side`]); with the rasters, when both were
+/// made.
 fn sheet(
     sides: [SideInput<'_>; 2],
     settings: &Settings<'_>,
     limits: Option<&Limits<'_>>,
-) -> [SideResult; 2] {
+) -> ([SideResult; 2], Option<[Raster; 2]>) {
     let started = Instant::now();
-    let not_checked =
-        |why: &str| sides.map(|s| SideResult::not_checked(s.page, why, started.elapsed()));
+    let not_checked = |why: &str| {
+        (
+            sides.map(|s| SideResult::not_checked(s.page, why, started.elapsed())),
+            None,
+        )
+    };
     if limits.is_some_and(Limits::stopped) {
         return not_checked("stopped");
     }
@@ -363,7 +382,7 @@ fn sheet(
     let mirrored = [own.mirrored(), other.mirrored()];
     let rasters = [&own, &other];
     let mut k = 0;
-    sides.map(|side| {
+    let results = sides.map(|side| {
         let started = Instant::now();
         let (own, other) = (rasters[k], &mirrored[1 - k]);
         k += 1;
@@ -380,7 +399,8 @@ fn sheet(
             limits,
             judged + started.elapsed(),
         )
-    })
+    });
+    (results, Some([own, other]))
 }
 
 /// One side's grey pixels in its file's frame, reduced to the working

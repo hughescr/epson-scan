@@ -508,7 +508,14 @@ One job is one directory, `<job-id>`, created fresh and owner-only under
   `default`), recorded before anything is staged; the publish intent (the name
   about to be taken, and the PDF's SHA-256 and length); the published path once
   there is one; and per side its number, sheet, face (front or back), size,
-  `complete` and `blank`. It holds counts and kinds only, never page text, with
+  `complete`, `blank` and `show_through` (dropped as blank apart from
+  show-through; written only when set, and read as `false` where it is
+  absent). Each processing attempt sets both drop flags of every side from
+  its own verdicts, so a flag an attempt that died or was deferred left
+  does not outlive a verdict that changed. The manifest is read with a
+  bound (`MAX_MANIFEST_BYTES`, 2,370,848 bytes) that covers 9,999 sides with
+  every field at its widest, and a write that would pass it is refused, so
+  every job the spool can hold can be reopened. It holds counts and kinds only, never page text, with
   one exception: a model-written file name, which appears in the base name, the
   publish intent and the published path. A side's file name is never stored: it
   is derived from the side's number.
@@ -534,10 +541,21 @@ ignores a band of 3 % at every edge (the shadow the scanner leaves). A side is
 a blank candidate when the median level of the rest is at least 160 (so paper,
 not a dark page or a photograph) and fewer than 0.01 % of its pixels (a
 `--blank-threshold` of 0.0001, at most 0.05) are darker than 80 % of that
-median. By default a candidate is dropped only if Vision also finds no text on
-it: any word keeps it, whatever the bleed-through setting (a side whose only
-words are judged bleed-through is kept, its words removed in the pipeline);
-with `--blank-check pixels` the pixel rule alone decides. The pixel rule
+median. `--blank-check` says what else it takes to drop a side:
+
+- `show-through` (the default): as `ocr`, and a side that is blank apart
+  from the other side of its sheet showing through is dropped too, whatever
+  Vision read on it that the bleed-through rule cannot confirm, unless the
+  own-mark guard finds darkness on it that the show-through does not account
+  for (see "Blank apart from show-through" below). A side the rule cannot
+  judge (no partner on its sheet, as in a single-sided job or on an unpaired
+  sheet, or `--bleed-through keep`) is judged exactly as under `ocr`.
+- `ocr`: Vision also finds no text on the candidate. Any word keeps it (a
+  side whose only words are bleed-through is kept, its words removed in the
+  pipeline).
+- `pixels`: the pixel rule alone decides.
+
+The pixel rule
 judges the sides on up to `--workers` threads (the job reads each side's file
 in turn and hands it over), and the verdicts are used in side order, so the
 result and the warnings are those of a check one side at a time. Each side
@@ -548,12 +566,112 @@ within 1 GiB, and their encoded bytes within 256 MiB; a side over either
 limit goes alone (`scan/job/judging.rs`). Eight turned 300 dpi letter sides
 (67 MB each) all fit, so ordinary jobs are judged fully in parallel at the
 default `--workers`; a turned side at the spool's 250-megapixel limit is
-judged alone. A stop during the check reads no more sides, drops none and
-warns of none (the job is left for the next start). A side that
+judged alone. With `ocr` and `pixels` the rule decides only whether a side
+is a candidate; `show-through` (with `--bleed-through remove`) also asks it
+for the faint sides (below) and keeps the SHA-256 of the bytes it judged. A stop during the
+check (the pixel rule, Vision's reads, the show-through check) reads no
+more sides, drops none, records none as dropped and warns of none (the job
+is left for the next start). A side that
 cannot be judged, or a failed Vision call, keeps the side. The constants are
 chosen from the geometry of a legal-size page at 300 dpi and are not yet tuned
 on real blank sides. A full-page flat tint looks blank to the rule and Vision
 does not catch it either.
+
+Vision reads the sides the check needs in batches of 8, and its pages go to
+the pipeline (`scan/job/reuse.rs`, keyed by the SHA-256 of the side's
+bytes, each handed over once and then released): a kept side the check
+read is not read again as scanned (only a page the orientation step turns
+is read again, as for any page), so the check adds no page read to a job;
+with `ocr` a kept candidate is read once, not twice. It can add Vision
+calls: the check's batches are calls of their own, and the pipeline asks
+about the sides the check did not read in runs as they lie (a run of 4 or
+more next to each other, or all of them, is passed as it is) and copies
+the scattered ones into calls of at most 8. A batch whose answers are not
+one per side is not used at all (its sides are kept), though a timeout in
+it still ends the job. The
+daemon's jobs and its start-up recovery read with Vision under the stop
+flag (`vision::recognize_pages_until`): a stop sends no more pages, and a
+job stopped that way is deferred, not failed.
+
+**Blank apart from show-through** (`--blank-check show-through`, the
+default, `src/blank/show_through.rs`). A blank back whose only "text" is the other
+side showing through does not belong in the PDF, but `ocr` keeps it as soon
+as Vision reads one word of the show-through, and strong show-through is no
+candidate at all. With
+`--bleed-through remove`, a side is checked when it has a partner (the other
+face of its sheet, paired by `spool::sheet_pairs` as for the bleed-through
+step) and is either a candidate or passes the pixel rule with a dark ratio
+of 0.4 in place of 0.8 (`SHOW_THROUGH_DARK_RATIO`). Fronts and backs are
+checked alike: a sheet fed the other way up has its blank face in front.
+The bleed-through rule
+takes a word for show-through only when its contrast is at most half of the
+print behind it, and print is at most black, so show-through at most halves
+the paper level; at bleed strength 0.28 the synthetic show-through stays
+above three quarters of the paper level, so it fails the 0.8 test but passes
+0.4, and black print fails 0.4. Vision reads the side and its partner. The
+sheet is judged only when its two sides can be laid over each other
+exactly (`judgeable`): the same pixel size, each of Vision's pages that
+size, and no orientation tag that turns or mirrors either side (the
+pipeline's bleed-through step tolerates sizes 2 % apart, as it only
+paints). The side files are read again for the check, and the sheet is not
+judged unless both are the bytes Vision read and the pixel rule judged
+(their SHA-256). The sheet is cleared exactly as the pipeline clears it
+(`sheets::clear_sheet`: the bleed-through rule, the paint of the removed
+words and of the show-through, and the check that every removed word's
+place was painted); and the side is dropped only when Vision found at
+least one word on it, the rule judged at least one of them bleed-through
+and removed it, every word the rule removed had its place painted (one
+that could not be painted, which the step keeps, keeps the side unjudged),
+the own-mark guard finds no mark of the side's own on the page as scanned,
+and the page as painted passes the pixel rule at the job's threshold.
+
+The guard (`blank/show_through/guard.rs`) asks that the darkness of the
+page as scanned be the other side's print showing through, as the sheet's
+own show-through relation predicts it. The relation is measured on the
+working rasters the bleed-through step made (150 dpi): the shift at which
+the side's removed words matched the other side, and the strength (the
+median of the side's darkness over the print's, on the pixels with print
+of 60 grey levels or more behind them, for the blur, none or the 1 2 1
+kernel once or twice, that leaves the least darkness unexplained near the
+print). Each pixel's prediction is that strength times the darkest blurred
+print within one working pixel (a registration a pixel off is no mark);
+what the pixel is darker than that, averaged over its 3 x 3 neighbourhood,
+is left unexplained, inside the area the paint changes and outside it (on
+bare paper the prediction is nothing, so the same test sees marks lighter
+than the pixel rule's 80 %). A coherent group of 28 working pixels or more
+(about 0.8 mm²) left unexplained by 9 grey levels or more keeps the side
+(`darkness show-through does not account for`); a relation that cannot be
+measured (no consistent shift, fewer than 400 pixels with print behind
+them) keeps it unjudged. The band the pixel rule ignores at the edges is
+ignored here too. How the level and size were chosen, and what they
+protect, is measured in "Bleed-through of the other side", Blank backs of
+the synthetic set.
+
+A word the rule does not judge bleed-through does not count (`check_side`):
+the guard and the painted page decide. Everything else keeps the side: a
+mark of its own, ink left after the paint, no words or no word judged
+bleed-through (nothing places the other side behind it), no partner or a
+sheet that cannot be told, a failed or missing Vision read of either side,
+Vision answers that do not match their pages one for one, sides that cannot
+be laid over each other, side files that changed, a paint that cannot be
+made. A side whose partner is dropped as blank is kept, and when both sides
+of a sheet qualify both are kept: this rule alone never takes a whole
+sheet. A side the rule cannot judge is judged exactly as under `ocr`: with
+no partner (a single-sided job, which pairs nothing, or a sheet that cannot
+be told) or with `--bleed-through keep` the show-through step is not run,
+no side is read as a partner, and a candidate is dropped only if Vision
+finds no word on it (`scan/job/tests.rs`, the same drops, document and
+Vision calls under both). The sheets are checked one after another, with
+the stop flag looked at before each and after the last (a stop drops
+nothing and records nothing as dropped). A sheet whose side is kept is
+cleared again by the pipeline.
+Stderr gets `show-through check: N
+sides judged, M dropped, kept: ...` (counts and kinds) and `dropped M sides
+blank apart from show-through: ...` (side numbers). The manifest marks such
+a side `blank` and `show_through`, the job's result lists it apart
+(`show_through_dropped`), and the daemon's job line adds `, M show-through
+only`. The measurements are in "Bleed-through of the other side" (Blank
+backs of the synthetic set).
 
 ### `scand scan` (built)
 
@@ -1310,7 +1428,8 @@ forced turn). The superseded call still runs; its hint cell is closed when
 Vision answers, and the call as shown gets a cell of its own with the
 hint. A tagged or turned page is sent as shown, made by
 decoding it again; its working bytes (8 bytes a pixel) are reserved from
-the run's crop budget while it is made. `scan --blank-check ocr` confirms a
+the run's crop budget while it is made. `scan --blank-check ocr` (and
+`show-through`, the default) confirms a
 blank side with its first Vision pass, before the upside-down look: a side
 the pixel rule calls blank whose few marks Vision reads only the right way
 up is dropped.
@@ -2314,12 +2433,11 @@ or heights differ by more than 2 %, or that were scanned at different
 resolutions, are not compared (the sizes are read from the files' headers
 before anything is decoded).
 
-**What the rule cannot tell.** Faint print on one side that is an exact,
-proportionally fainter mirror copy of the other side's print at the mirrored
-place (a lighter reprint of the other side, mirrored and aligned) passes all
-four conditions: its pixels are a straight-line function of the other
-side's, as bleed-through is. It is removed. Nothing in the pixels of one
-sheet separates the two.
+**The rule's theoretical boundary.** Print whose pixels are a straight-line
+function of the other side's, at the mirrored place, is what bleed-through
+is, so the rule would also remove a lighter, mirrored and exactly aligned
+reprint of the other side's print. No real document holds one; it marks the
+edge of what pixels alone can say, not a case to guard against.
 
 **No partner, no judgement.** A side whose other side is not in the run (a
 `scand process` run without `--duplex`, the odd last image, a side whose
@@ -2410,15 +2528,21 @@ page summary has a `bleed-through:` line of counts (words removed of
 Vision's, lines removed whole, layout blocks before and after, time).
 
 **Blank sides.** With `--blank-check ocr`, any word Vision finds on a
-pixel-rule candidate keeps it, with either setting. Dropping a side because
-its words were judged bleed-through would put a whole page at stake on the
-rule (and on the sheet pairing); a kept side only keeps its garbage words
-out of the text layer through the pipeline.
+pixel-rule candidate keeps it, with either setting: a kept side only keeps
+its garbage words out of the text layer through the pipeline.
+`--blank-check show-through` (the default) puts the page at stake on the
+rule and on the sheet pairing: it drops a side on which the rule judges
+words bleed-through, whose page as scanned holds no darkness the
+show-through does not account for (the own-mark guard), and that is blank
+once the show-through is painted out (see Blank sides, "Blank apart from
+show-through"; measured below).
 
-**How the thresholds were set.** `synth duplex` (README) renders 54 invented
-sheets (108 sides: print on both faces, blank backs, light grey text backs,
-faded backs at 0.3 contrast) at bleed strengths 0.10, 0.18 and 0.28, and
-labels every pixel by where its ink comes from. `examples/bleed_eval.rs`
+**How the thresholds were set.** `synth duplex` (README) renders invented
+sheets (print on both faces, blank backs, light grey text backs, faded backs
+at 0.3 contrast; its first 54 sheets, 108 sides, are the set the rule was
+tuned on, and its 174 sheets with a faintly marked blank back are for the
+blank check) at bleed strengths 0.10, 0.18 and 0.28, and labels
+every pixel by where its ink comes from. `examples/bleed_eval.rs`
 clears each sheet through `sheets::clear_sheet`, the run's own code (the
 same size and resolution gates, the same rule, the same paint and its check),
 labels each Vision word by the ink in its box (`mixed`: at least 8 pixels of
@@ -2435,7 +2559,8 @@ so the limit is 20. With that guard the correlation limit could fall to 0.45
 leftover's spread alone still let 5 mixed words through (their own print a
 small part of the patch); the group-size limit keeps them (see the rule).
 
-**Measured.**
+**Measured** (synthetic rows: the 54 sheets without marked backs; the
+marked backs are under Blank backs of the synthetic set below).
 
 | | words | removed | kept |
 |---|---|---|---|
@@ -2495,21 +2620,155 @@ to 2.95 %, every other group unchanged.
 
 Blank backs of the synthetic set (5 documents x 3 strengths): at strength
 0.28 none is a pixel-rule candidate (the bleed-through is darker than 80 % of
-the paper), so each is kept, with its bleed-through words removed in the
-pipeline. Of the 10 candidates at 0.10 and 0.18, `--blank-check pixels`
-drops all 10 and `ocr` drops 1 (the one on which Vision found no words);
-the others are kept, and with `remove` their bleed-through words are
-removed in the pipeline.
+the paper). Of the 10 candidates at 0.10 and 0.18, `--blank-check pixels`
+drops all 10 and `ocr` drops 1 (the one on which Vision found no words).
+`examples/bleed_eval.rs --truth` puts every sheet through
+`--blank-check show-through` as `scand scan` does (default thresholds, the
+own-mark guard included), and through `show-through` without the guard, to
+show what it does. The drop counts below are "total (dropped as blank +
+dropped as show-through only)":
+
+| strength | blank backs | dropped, `ocr` | `show-through` | `show-through`, no guard |
+|---|---|---|---|---|
+| 0.10 | 5 | 1 | 5 (1 + 4) | 5 (1 + 4) |
+| 0.18 | 5 | 0 | 5 (0 + 5) | 5 (0 + 5) |
+| 0.28 | 5 | 0 | 5 (0 + 5) | 5 (0 + 5) |
+
+`show-through` drops all 15 blank backs, and the guard keeps none of them.
+The words on them that the rule does not judge bleed-through (1 to 10 on a
+back: show-through words whose correlation is under 0.45, whose match is not
+distinct (repetitive print behind), or whose leftover is over 20 grey
+levels, and, on a few, words Vision read on bare paper, nothing behind them)
+do not keep a back: a blank back holds 30 to 330 show-through words, so even
+a 1 to 3 % miss rate would keep most of them. Printed sides: 267 (89 a
+strength: the 93 of the first 54 sheets, among them the 6 light grey and 9
+faded backs, and the 174 fronts of the marked sheets); none is dropped by
+`ocr` or `show-through`, with or without the guard. The grey backs have ink
+darker than 40 % of the paper and are never checked; the faded ones are
+checked and kept for ink of their own.
+
+The risk case: 174 blank backs with show-through and one faint mark of
+their own (58 cases x 3 strengths): framed stamped words (about 4 mm high)
+8, 15, 25 or 40 grey levels below the paper, anywhere, over the other
+side's print or on bare paper, and non-text marks (3 or 4 curved pen
+strokes) at 15, 25 and 40, over print or on bare paper. A mark lies "over
+print" when at least a fifth of its ink is within 3 px of the other side's
+print seen from behind, on "bare paper" when none is within 12 px, and
+"near print" otherwise. Drops (total (blank + show-through only)), and why
+the guarded `show-through` keeps the rest:
+
+| mark | place | contrast | backs | mark read by Vision | `ocr` | `show-through` | `show-through`, no guard | kept by `show-through`, why |
+|---|---|---|---|---|---|---|---|---|
+| strokes | over print | 15 | 9 | 6 | 1 | 1 (1 + 0) | 9 (1 + 8) | 8 guard |
+| strokes | over print | 25 | 9 | 5 | 0 | 0 | 8 (0 + 8) | 9 guard |
+| strokes | over print | 40 | 9 | 5 | 0 | 0 | 9 (0 + 9) | 9 guard |
+| strokes | bare paper | 15 | 9 | 0 | 0 | 0 | 9 (0 + 9) | 9 guard |
+| strokes | bare paper | 25 | 9 | 0 | 0 | 0 | 8 (0 + 8) | 9 guard |
+| strokes | bare paper | 40 | 9 | 0 | 0 | 0 | 9 (0 + 9) | 9 guard |
+| stamp | over print | 8 | 13 | 5 | 1 | 11 (1 + 10) | 13 (1 + 12) | 2 guard |
+| stamp | over print | 15 | 14 | 9 | 1 | 1 (1 + 0) | 14 (1 + 13) | 13 guard |
+| stamp | over print | 25 | 10 | 8 | 0 | 0 | 10 (0 + 10) | 10 guard |
+| stamp | over print | 40 | 9 | 7 | 0 | 0 | 6 (0 + 6) | 9 guard |
+| stamp | near print | 8 | 5 | 3 | 0 | 3 (0 + 3) | 5 (0 + 5) | 2 guard |
+| stamp | near print | 15 | 3 | 2 | 0 | 0 | 3 (0 + 3) | 3 guard |
+| stamp | near print | 25 | 3 | 2 | 1 | 1 (1 + 0) | 3 (1 + 2) | 2 guard |
+| stamp | near print | 40 | 3 | 3 | 0 | 0 | 3 (0 + 3) | 3 guard |
+| stamp | bare paper | 8 | 12 | 5 | 0 | 10 (0 + 10) | 12 (0 + 12) | 2 guard |
+| stamp | bare paper | 15 | 13 | 8 | 0 | 0 | 13 (0 + 13) | 13 guard |
+| stamp | bare paper | 25 | 17 | 15 | 0 | 0 | 17 (0 + 17) | 17 guard |
+| stamp | bare paper | 40 | 18 | 17 | 0 | 0 | 18 (0 + 18) | 18 guard |
+
+With the guard, `show-through` drops no back whose mark is 15 grey levels
+or more as show-through: of those 144 backs it drops 3, and all three are
+dropped by the plain blank check too (a pixel-rule candidate on which
+Vision reads no word: a stamp of 15 and one of 25 and strokes of 15, each
+at strength 0.10 on the dense page; `ocr` drops them alike). At 8 grey
+levels the guard does not separate a mark from the paper: of the 30 stamped
+backs, `show-through` drops 24 (1 by the plain blank check) and `ocr` 1; the
+guard's largest group on each of those dropped as show-through is 3 to 27
+working pixels at 9 grey levels, where blank backs reach 24. Without the
+guard, `show-through` drops 169 of the 174 marked backs.
+
+Where a stamp lies over the other side's print, the bleed-through rule can
+judge its words bleed-through and remove them, as their own ink is fainter
+than its leftover limits (20 grey levels of spread, groups darker than 32):
+142 words with ink of their own are removed on the 228 sheets, all on
+marked backs (none on the first 54 sheets). What the paint does to the
+marks:
+
+| mark | place | contrast | backs | painted | with words of the mark removed as show-through (words) |
+|---|---|---|---|---|---|
+| strokes | over print | 15 | 9 | 8 | 6 (30) |
+| strokes | over print | 25 | 9 | 9 | 4 (8) |
+| strokes | over print | 40 | 9 | 9 | 0 |
+| strokes | bare paper | 15 | 9 | 9 | 0 |
+| strokes | bare paper | 25 | 9 | 9 | 0 |
+| strokes | bare paper | 40 | 9 | 9 | 0 |
+| stamp | over print | 8 | 13 | 12 | 5 (38) |
+| stamp | over print | 15 | 14 | 13 | 8 (51) |
+| stamp | over print | 25 | 10 | 10 | 2 (4) |
+| stamp | over print | 40 | 9 | 9 | 0 |
+| stamp | near print | 8 | 5 | 5 | 3 (10) |
+| stamp | near print | 15 | 3 | 3 | 1 (1) |
+| stamp | near print | 25 | 3 | 2 | 0 |
+| stamp | near print | 40 | 3 | 3 | 0 |
+| stamp | bare paper | 8 | 12 | 12 | 0 |
+| stamp | bare paper | 15 | 13 | 13 | 0 |
+| stamp | bare paper | 25 | 17 | 17 | 0 |
+| stamp | bare paper | 40 | 18 | 18 | 0 |
+
+The guard looks at the page as scanned, before the paint, so the paint does
+not hide a mark from it.
+
+How the guard's level and size were chosen: the bleed-through step was run
+on every sheet once, keeping per side the shift and the painted runs, and
+the guard's groups measured at levels of 6 to 15 grey levels on the 14
+blank backs and 165 marked backs that `show-through` drops without the
+guard. Per level, the largest group on a blank back, and the smallest on a
+back with a mark of 15 grey levels or more (and the range on those of 8):
+
+| level (grey levels) | 6 | 7 | 8 | 9 | 10 | 12 | 15 |
+|---|---|---|---|---|---|---|---|
+| largest group, blank backs | 80 | 55 | 33 | 24 | 18 | 6 | 0 |
+| smallest group, marks of 15 to 40 | 45 | 40 | 37 | 33 | 25 | 14 | 1 |
+| groups, marks of 8 | 25 to 155 | 16 to 106 | 8 to 83 | 3 to 65 | 0 to 45 | 0 to 16 | 0 |
+
+The level is the one with the widest gap between the two (9 grey levels:
+24 against 33 working pixels), and the size is in the middle of that gap,
+rounded down (towards keeping): 28. At every level the marks of 8 grey
+levels overlap the blank backs: a mark that faint is not protected. The
+fitted strength is within 0.03 of the sheet's true strength on all 14
+blank backs, and a little under it (0.079 to 0.096 at 0.10, 0.154 to 0.179
+at 0.18, 0.259 to 0.273 at 0.28).
+
+Cost, on a quiet machine: the check (both sides of each sheet decoded,
+judged and painted) took 142 s for the 193 sheets it cleared. The guard
+measured 193 sides in 10.1 s, 52 ms each on one core, against 0.74 s a
+sheet for the whole check as the driver makes it.
 
 **Known limits.** A word that Vision ran together from real print and
-bleed-through is kept whole. A faint exact mirror copy of the other side's
-print is removed (see the rule). The thresholds were set on synthetic noise
+bleed-through is kept whole. The thresholds were set on synthetic noise
 and one real sheet from one scanner. The orientation step judges a page
 before its bleed-through is removed. OvisOCR2 can still run away on a
 painted page (1 of 12 in the sample above). The show-through paint also
 removes faint real marks that Vision did not read and that lie over the
 other side's print; they were not in the text layer anyway, but the readers
-no longer see them.
+no longer see them. A faint stamp or note of a side's own that lies over
+the other side's print can be judged bleed-through and removed (stamps and
+strokes of 8 to 25 grey levels on the synthetic set). `show-through` does
+not protect a mark of the side's own fainter than about 9 grey levels, or smaller than about 0.8 mm² at that level: at 8 grey levels the
+guard keeps 6 of the 30 stamped backs, as it would keep paper noise of that
+size, and `show-through` drops the other 24. The guard's level and size
+come from synthetic paper (one tint, fibre texture and sensor noise, one
+blur model of show-through); real paper with blotches, uneven lighting or
+show-through that is not a linear blur of the print may keep more blank
+backs (the guard keeps whatever it cannot account for), and a real mark
+fainter or smaller than the synthetic ones is not covered by these
+measurements. A mark the plain blank check drops (a pixel-rule candidate on
+which Vision reads no word) is dropped by `ocr` and `show-through` alike:
+the guard is not asked there. `show-through` keeps a back on which Vision
+reads no word, or none the rule confirms, even when the show-through fails
+the pixel rule (nothing places the other side behind it).
 
 ## Language-model access
 
@@ -3327,6 +3586,9 @@ first needs them:
   q50–75, not yet measured natively; native q10 is not OCR-tested.
 - Blank-side ink threshold (default 0.0001 of the pixels), tuned on real
   blank sides.
+- How the own-mark guard's thresholds behave on real blank backs and real
+  faint marks: they rest on synthetic paper only (see Bleed-through, Blank
+  backs of the synthetic set).
 - eSCL `AdfState` values for loaded, jam and open cover on this device. Only
   `ScannerAdfEmpty` has been seen.
 - Whether the daemon's pinned certificate handshake works against the real

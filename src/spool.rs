@@ -78,6 +78,7 @@
 //! ([`LimitError`]), so the session stops the scan cleanly and releases the
 //! scanner; the sides completed before stay.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, Read, Write};
@@ -114,8 +115,41 @@ pub const MANIFEST_NAME: &str = "manifest.json";
 /// The manifest format version.
 pub const MANIFEST_VERSION: u32 = 2;
 
-/// The largest manifest read.
-pub const MAX_MANIFEST_BYTES: u64 = 1 << 20;
+/// The largest manifest read ([`Spool::open`]) and the largest written (a
+/// manifest write refuses to write more), so that no job the spool can hold
+/// is unreadable: [`MAX_SIDE_INDEX`] sides at the most
+/// bytes one side's record can take ([`MAX_SIDE_JSON_BYTES`]) plus the most
+/// the rest of the manifest can take ([`MAX_HEADER_JSON_BYTES`]).
+///
+/// Derived, not a round number, because the manifest is pretty-printed and a
+/// side's record takes about 150 to 190 bytes: a job of 9,999 sides (the
+/// configurable most) is 1.4 MB with realistic values and 2.0 MB with every
+/// value at its widest. Both parts are bounded
+/// by what the spool accepts, and a test builds the worst manifest (9,999
+/// sides with every field at its widest, every header string at its longest)
+/// and holds it to this bound with a margin. The writer's refusal is the
+/// backstop for what no type bounds (the `failure` text, and `out_dir` and
+/// the published path, which only the file system's path length bounds): an
+/// over-long manifest is an error at the write, never a job that cannot be
+/// reopened.
+pub const MAX_MANIFEST_BYTES: u64 =
+    MAX_SIDE_INDEX as u64 * MAX_SIDE_JSON_BYTES + MAX_HEADER_JSON_BYTES;
+
+/// The most bytes one side's record takes in the manifest, pretty-printed:
+/// the index at most four digits, the sheet and the byte count at their
+/// types' widest (a `u32` and a `u64`, wider than any configured limit
+/// allows), the back face, and every flag set. Measured at 189 bytes; this
+/// leaves 35 more.
+pub const MAX_SIDE_JSON_BYTES: u64 = 224;
+
+/// The most bytes everything but the sides takes in the manifest: the output
+/// directory, the intent's path and the published path (each at most a path
+/// of 4,096 bytes, and a control character takes six bytes escaped), the job
+/// id (a file name, 255 bytes), the names (at most
+/// [`crate::scan::name::MAX_NAME_BYTES`]), the scanner's label (64
+/// characters), the failure kind and the fixed fields. Measured at 82,070
+/// bytes for the worst of these; this leaves 49,002 more.
+pub const MAX_HEADER_JSON_BYTES: u64 = 128 << 10;
 
 /// The highest side index a file name can carry (`side-9999.jpg`).
 pub const MAX_SIDE_INDEX: usize = 9999;
@@ -407,6 +441,10 @@ pub struct SideRecord {
     pub complete: bool,
     /// The side was dropped as blank.
     pub blank: bool,
+    /// It was dropped as blank apart from the other side of its sheet
+    /// showing through (`blank` is set too). Absent from a manifest written
+    /// before the field existed, and read there as `false`.
+    pub show_through: bool,
 }
 
 /// The file name of side `index` (`side-0001.jpg`).
@@ -548,14 +586,22 @@ impl Manifest {
             .sides
             .iter()
             .map(|s| {
-                json!({
+                let mut side = json!({
                     "index": s.index,
                     "sheet": s.sheet,
                     "face": match s.face { Side::A => "front", Side::B => "back" },
                     "bytes": s.bytes,
                     "complete": s.complete,
+                    // Always written: a scand from before `show_through`
+                    // requires it.
                     "blank": s.blank,
-                })
+                });
+                // Written only when set, to keep the record small (the
+                // reader takes an absent flag as false).
+                if s.show_through {
+                    side["show_through"] = Value::Bool(true);
+                }
+                side
             })
             .collect();
         let doc = json!({
@@ -739,6 +785,23 @@ fn recorded_name_from_json(doc: &Value) -> Result<Option<RecordedName>, SpoolErr
     }
 }
 
+/// Read and parse the manifest of the job directory `dir`: a regular file
+/// (not a symlink) of at most [`MAX_MANIFEST_BYTES`], valid.
+fn load_manifest(dir: &Path) -> Result<Manifest, SpoolError> {
+    let manifest_path = dir.join(MANIFEST_NAME);
+    let text = match read_regular_nofollow(&manifest_path, MAX_MANIFEST_BYTES) {
+        Ok(bytes) => String::from_utf8(bytes).map_err(|_| bad("not UTF-8"))?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(SpoolError::NoManifest(dir.to_path_buf()));
+        }
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+            return Err(bad(&e.to_string()));
+        }
+        Err(e) => return Err(io_error(&manifest_path, e)),
+    };
+    Manifest::from_json(&text)
+}
+
 fn bad(why: &str) -> SpoolError {
     SpoolError::Manifest(why.to_owned())
 }
@@ -782,6 +845,10 @@ fn side_from_json(v: &Value) -> Result<SideRecord, SpoolError> {
         bytes: number(v, "bytes")?,
         complete: flag("complete")?,
         blank: flag("blank")?,
+        show_through: match v.get("show_through") {
+            None => false,
+            Some(_) => flag("show_through")?,
+        },
     })
 }
 
@@ -1181,18 +1248,7 @@ impl Spool {
     pub fn open(dir: &Path, limits: SpoolLimits) -> Result<Self, SpoolError> {
         check_private_dir(dir, current_uid()).map_err(|e| io_error(dir, e))?;
         let lock = lock_dir(dir)?;
-        let manifest_path = dir.join(MANIFEST_NAME);
-        let text = match read_regular_nofollow(&manifest_path, MAX_MANIFEST_BYTES) {
-            Ok(bytes) => String::from_utf8(bytes).map_err(|_| bad("not UTF-8"))?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Err(SpoolError::NoManifest(dir.to_path_buf()));
-            }
-            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                return Err(bad(&e.to_string()));
-            }
-            Err(e) => return Err(io_error(&manifest_path, e)),
-        };
-        let mut manifest = Manifest::from_json(&text)?;
+        let mut manifest = load_manifest(dir)?;
         if dir.file_name().and_then(|n| n.to_str()) != Some(manifest.job_id.as_str()) {
             return Err(inconsistent(
                 dir,
@@ -1231,14 +1287,24 @@ impl Spool {
 
     /// Rewrite the manifest atomically: a new file beside it, flushed to
     /// disk, renamed over it, and the directory flushed.
+    ///
+    /// A manifest larger than [`MAX_MANIFEST_BYTES`] is refused (the old
+    /// manifest stays): [`Spool::open`] could not read it back.
     fn write_manifest(&self) -> Result<(), SpoolError> {
         let temp = self.dir.join(MANIFEST_TEMP);
         let target = self.dir.join(MANIFEST_NAME);
+        let text = self.manifest.to_json();
+        if text.len() as u64 > MAX_MANIFEST_BYTES {
+            return Err(bad(&format!(
+                "the manifest would be {} bytes, over the {MAX_MANIFEST_BYTES}-byte limit",
+                text.len()
+            )));
+        }
         // A leftover of a crash would make the exclusive create fail.
         let _ = fs::remove_file(&temp);
         let mut file = create_private_file(&temp).map_err(|e| io_error(&temp, e))?;
         let written = file
-            .write_all(self.manifest.to_json().as_bytes())
+            .write_all(text.as_bytes())
             .and_then(|()| file.sync_all())
             .and_then(|()| fault::hit(Point::ManifestStaged));
         drop(file);
@@ -1347,16 +1413,26 @@ impl Spool {
         self.write_manifest()
     }
 
-    /// Record that these sides (by index) were dropped as blank and write the
-    /// manifest.
+    /// Record which sides this processing attempt dropped, and write the
+    /// manifest once: the sides `blank` (by index) as blank, the sides
+    /// `show_through` as blank apart from show-through (they need not be in
+    /// `blank` too). Both flags of every side are set from these lists alone,
+    /// so a side in neither gets neither: a flag an earlier attempt left (it
+    /// died, or the job was deferred, before the job ended) does not outlive
+    /// a verdict that changed.
     ///
     /// # Errors
     /// The manifest write's error.
-    pub fn mark_blank(&mut self, indices: &[usize]) -> Result<(), SpoolError> {
+    pub fn mark_dropped(
+        &mut self,
+        blank: &[usize],
+        show_through: &[usize],
+    ) -> Result<(), SpoolError> {
+        let blank: HashSet<usize> = blank.iter().copied().collect();
+        let show_through: HashSet<usize> = show_through.iter().copied().collect();
         for side in &mut self.manifest.sides {
-            if indices.contains(&side.index) {
-                side.blank = true;
-            }
+            side.show_through = show_through.contains(&side.index);
+            side.blank = side.show_through || blank.contains(&side.index);
         }
         self.write_manifest()
     }
@@ -1513,8 +1589,11 @@ impl Spool {
     /// The limits that apply before a side may start: the side count, the
     /// deadline, the free space.
     fn check_start(&mut self) -> Result<(), LimitError> {
-        if self.manifest.sides.len() >= self.limits.sides {
-            return Err(LimitError::Sides(self.limits.sides));
+        // No more than a file name (and the reader) can carry, whatever the
+        // configured limit.
+        let most = self.limits.sides.min(MAX_SIDE_INDEX);
+        if self.manifest.sides.len() >= most {
+            return Err(LimitError::Sides(most));
         }
         self.check_deadline()?;
         self.check_free_space()
@@ -1685,6 +1764,7 @@ impl ScanSink for Spool {
             bytes: 0,
             complete: false,
             blank: false,
+            show_through: false,
         });
         self.open[slot(side)] = Some(OpenSide {
             record: index - 1,

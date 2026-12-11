@@ -4,7 +4,8 @@
 //! scand scan <host> [--port 1865] [--dpi 300] [--out-dir DIR] [--spool-dir DIR]
 //!            [--name NAME] [--record FILE] [--keep-spool]
 //!            [--on-failure publish-partial|keep-spool]
-//!            [--blank-threshold X] [--blank-check ocr|pixels]
+//!            [--blank-threshold X]
+//!            [--blank-check show-through|ocr|pixels]
 //!            [--reader SPEC]... [--workers N] [--reader-timeout SECS]
 //!            [--allow-remote-readers] [--show-text] [--strict]
 //!            [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]
@@ -23,7 +24,11 @@
 //! Vision time limit and privacy options are those of `scand process`
 //! (see [`crate::pipeline::cli`]); the scan knows which sides are the two
 //! faces of one sheet ([`crate::spool::sheet_pairs`]), so
-//! `--bleed-through remove` (the default) needs no `--duplex`. `--name-model` (Apple's on-device model
+//! `--bleed-through remove` (the default) needs no `--duplex`. `--blank-check`
+//! is `show-through` by default: a blank side is dropped as under `ocr`, and a
+//! side of a duplex sheet is dropped too when it is blank apart from the
+//! other side showing through ([`crate::blank::show_through`]); `ocr` and
+//! `pixels` skip that rule. `--name-model` (Apple's on-device model
 //! by default; `none` turns it off) asks a model for the document's title; see [`crate::namegen`] for what it sends.
 //! The order of events, and why:
 //!
@@ -122,7 +127,8 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 const USAGE: &str = "usage: scand scan <host> [--port 1865] [--dpi 300] [--out-dir DIR] [--spool-dir DIR]\n  \
 [--name NAME] [--record FILE] [--keep-spool] [--on-failure publish-partial|keep-spool]\n  \
-[--blank-threshold X] [--blank-check ocr|pixels]\n  \
+[--blank-threshold X]\n  \
+[--blank-check show-through|ocr|pixels]\n  \
 [--reader SPEC]... [--workers N] [--reader-timeout SECS] [--allow-remote-readers]\n  \
 [--show-text] [--strict] [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]\n  \
 [--tiebreak-omissions] [--orientation auto|off|0|90|180|270] [--allow-damaged-vision]\n  \
@@ -465,11 +471,8 @@ fn parse_threshold(text: &str) -> Result<f64, String> {
 }
 
 fn parse_blank_check(text: &str) -> Result<BlankCheck, String> {
-    match text {
-        "ocr" => Ok(BlankCheck::Ocr),
-        "pixels" => Ok(BlankCheck::Pixels),
-        _ => Err(format!("--blank-check is ocr or pixels, got {text:?}")),
-    }
+    BlankCheck::parse(text)
+        .map_err(|_| format!("--blank-check is ocr, pixels or show-through, got {text:?}"))
 }
 
 fn parse_on_failure(text: &str) -> Result<OnFailure, String> {

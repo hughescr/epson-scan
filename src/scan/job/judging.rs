@@ -153,8 +153,8 @@ pub(super) const STOPPED: &str = "not judged: the job is stopping";
 /// What [`judge_sides_with`] gives: one verdict per side in side order, and
 /// the most decode memory and encoded bytes the admitted sides held at once.
 #[derive(Debug)]
-pub(super) struct Judged {
-    pub verdicts: Vec<Result<bool, String>>,
+pub(super) struct Judged<T> {
+    pub verdicts: Vec<Result<T, String>>,
     #[cfg_attr(not(test), allow(dead_code))] // the tests' measure
     pub peak_decode: u64,
     #[cfg_attr(not(test), allow(dead_code))] // the tests' measure
@@ -163,6 +163,9 @@ pub(super) struct Judged {
 
 /// One side handed to a judging thread: its position, bytes and weights.
 type Admitted = (usize, Vec<u8>, u64, u64);
+
+/// A side's position and its verdict.
+type Verdict<T> = (usize, Result<T, String>);
 
 /// `judge` on every side of `sides`, one verdict per side in their order, or
 /// why a side could not be judged. The sides are read (`read`) and weighed
@@ -173,15 +176,15 @@ type Admitted = (usize, Vec<u8>, u64, u64);
 /// cannot be judged (its admission is given back). Once `stop` is set no
 /// more side is read or admitted, and every side not judged gets
 /// [`STOPPED`]; the sides being judged finish.
-pub(super) fn judge_sides_with(
+pub(super) fn judge_sides_with<T: Send>(
     sides: &[SideRecord],
     read: &mut dyn FnMut(&SideRecord) -> Result<Vec<u8>, String>,
-    judge: &(dyn Fn(&[u8]) -> Result<bool, String> + Sync),
+    judge: &(dyn Fn(&[u8]) -> Result<T, String> + Sync),
     weigh: &dyn Fn(&[u8]) -> u64,
     budgets: Budgets,
     workers: usize,
     stop: Option<&AtomicBool>,
-) -> Judged {
+) -> Judged<T> {
     let workers = workers
         .clamp(1, crate::pipeline::cli::MAX_WORKERS)
         .min(sides.len());
@@ -189,7 +192,7 @@ pub(super) fn judge_sides_with(
         catch_unwind(AssertUnwindSafe(|| judge(bytes)))
             .unwrap_or_else(|_| Err("the blank check panicked".to_owned()))
     };
-    let mut verdicts: Vec<Option<Result<bool, String>>> = vec![None; sides.len()];
+    let mut verdicts: Vec<Option<Result<T, String>>> = sides.iter().map(|_| None).collect();
     let admission = Admission {
         budgets,
         held: Mutex::new(Held::default()),
@@ -199,7 +202,7 @@ pub(super) fn judge_sides_with(
     let waiting = Mutex::new(waiting);
     let here = std::thread::scope(|scope| {
         let judge_next = || {
-            let mut mine = Vec::new();
+            let mut mine: Vec<Verdict<T>> = Vec::new();
             loop {
                 let next = waiting
                     .lock()
@@ -225,7 +228,7 @@ pub(super) fn judge_sides_with(
                 })
                 .collect()
         };
-        let mut here = Vec::new();
+        let mut here: Vec<Verdict<T>> = Vec::new();
         for (n, side) in sides.iter().enumerate() {
             if stopping(stop) {
                 break;

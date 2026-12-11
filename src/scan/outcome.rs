@@ -284,6 +284,9 @@ pub struct JobResult {
     pub sides_scanned: usize,
     /// Indices (from 1) of the sides dropped as blank.
     pub blank_dropped: Vec<usize>,
+    /// Indices (from 1) of the sides dropped as blank apart from the other
+    /// side of their sheet showing through (`--blank-check show-through`).
+    pub show_through_dropped: Vec<usize>,
     pub document: Document,
     pub spool: SpoolFate,
     /// Things worth saying that did not change the outcome (an incomplete

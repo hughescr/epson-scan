@@ -124,6 +124,9 @@ pub(crate) enum Sees {
 /// An image's bytes, its pixel size, and what the recogniser does with it.
 type Known = (Vec<u8>, usize, usize, Sees);
 
+/// A hook run at the start of each call with its number (from 1).
+type Hook = Box<dyn Fn(usize) + Send + Sync>;
+
 /// A recogniser that looks images up by their bytes and counts every image
 /// it is asked about; an image it does not know has no text.
 pub(crate) struct FakeVision {
@@ -131,8 +134,13 @@ pub(crate) struct FakeVision {
     asked: AtomicUsize,
     batches: AtomicUsize,
     asked_about: Mutex<Vec<Vec<u8>>>,
-    /// Set on every call: a stop asked for while Vision reads.
-    stop: Option<Arc<AtomicBool>>,
+    /// Set on every call (`None` call number) or on one call: a stop asked
+    /// for while Vision reads.
+    stop: Option<(Arc<AtomicBool>, Option<usize>)>,
+    /// The call (from 1) that answers one page too few.
+    short: Option<usize>,
+    /// Run at the start of every call.
+    hook: Option<Hook>,
 }
 
 impl FakeVision {
@@ -143,13 +151,42 @@ impl FakeVision {
             batches: AtomicUsize::new(0),
             asked_about: Mutex::new(Vec::new()),
             stop: None,
+            short: None,
+            hook: None,
         }
     }
 
     /// The recogniser, setting `stop` whenever it is called.
     pub(crate) fn stopping(self, stop: &Arc<AtomicBool>) -> Self {
         Self {
-            stop: Some(Arc::clone(stop)),
+            stop: Some((Arc::clone(stop), None)),
+            ..self
+        }
+    }
+
+    /// The recogniser, setting `stop` during its call number `call` (from
+    /// 1) only.
+    pub(crate) fn stopping_on_call(self, stop: &Arc<AtomicBool>, call: usize) -> Self {
+        Self {
+            stop: Some((Arc::clone(stop), Some(call))),
+            ..self
+        }
+    }
+
+    /// The recogniser, answering one page too few on its call number
+    /// `call` (from 1).
+    pub(crate) fn short_on_call(self, call: usize) -> Self {
+        Self {
+            short: Some(call),
+            ..self
+        }
+    }
+
+    /// The recogniser, running `hook` with the call's number (from 1) at the
+    /// start of every call.
+    pub(crate) fn with_hook(self, hook: impl Fn(usize) + Send + Sync + 'static) -> Self {
+        Self {
+            hook: Some(Box::new(hook)),
             ..self
         }
     }
@@ -200,19 +237,28 @@ impl FakeVision {
     }
 
     pub(crate) fn recognize(&self, images: &[Vec<u8>]) -> Vec<Result<vision::Page, VisionError>> {
-        self.batches.fetch_add(1, Ordering::SeqCst);
+        let call = self.batches.fetch_add(1, Ordering::SeqCst) + 1;
         self.asked.fetch_add(images.len(), Ordering::SeqCst);
-        if let Some(stop) = &self.stop {
+        if let Some(hook) = &self.hook {
+            hook(call);
+        }
+        if let Some((stop, on)) = &self.stop
+            && on.is_none_or(|on| on == call)
+        {
             stop.store(true, Ordering::SeqCst);
         }
         let known = self.known.lock().unwrap();
         let mut asked_about = self.asked_about.lock().unwrap();
-        images
+        let mut answers: Vec<Result<vision::Page, VisionError>> = images
             .iter()
             .map(|image| {
                 asked_about.push(image.clone());
-                match known.iter().find(|(bytes, ..)| bytes == image) {
-                    Some((_, w, h, Sees::Lines(lines))) => {
+                let found = known
+                    .iter()
+                    .find(|(bytes, ..)| bytes == image)
+                    .map(|(_, w, h, sees)| (w, h, sees));
+                match found {
+                    Some((w, h, Sees::Lines(lines))) => {
                         let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
                         Ok(vision_page(
                             u32::try_from(*w).unwrap(),
@@ -220,17 +266,21 @@ impl FakeVision {
                             &lines,
                         ))
                     }
-                    Some((_, _, _, Sees::Fails)) => {
+                    Some((_, _, Sees::Fails)) => {
                         Err(VisionError::Request("scripted failure".to_owned()))
                     }
-                    Some((_, _, _, Sees::TimesOut)) => Err(VisionError::TimedOut {
+                    Some((_, _, Sees::TimesOut)) => Err(VisionError::TimedOut {
                         limit: std::time::Duration::from_secs(162),
                         read: vision::ReadKind::Page,
                     }),
                     None => Ok(vision_page(1275, 2100, &[])),
                 }
             })
-            .collect()
+            .collect();
+        if self.short == Some(call) {
+            answers.pop();
+        }
+        answers
     }
 }
 

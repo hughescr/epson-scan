@@ -35,6 +35,7 @@ fn result(scan: ScanEnd, document: Document, scanner: ScannerStatus) -> JobResul
         scanner,
         sides_scanned: 0,
         blank_dropped: Vec::new(),
+        show_through_dropped: Vec::new(),
         document,
         spool: SpoolFate::Removed,
         warnings: Vec::new(),

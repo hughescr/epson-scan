@@ -67,13 +67,28 @@
 //! on a downscaled gray copy, on up to [`Settings::workers`] threads within a
 //! decode-memory admission limit (`judging`; the verdicts are used in side
 //! order). A side flagged blank is dropped only if it is
-//! also confirmed: with `--blank-check ocr` (the default) Vision must find no
-//! text on it at all, and a Vision failure keeps the side; with
-//! `--blank-check pixels` the pixel rule alone decides. Any word Vision finds
-//! keeps the side, whatever the bleed-through setting. A side that cannot be
-//! decoded is kept. Only side indices are reported, never anything read from
-//! a page. A stop asked for during the pixel rule or between the
-//! confirmation batches ends the check (the job is then deferred).
+//! also confirmed: with `--blank-check pixels` the pixel rule alone decides;
+//! otherwise Vision must find no text on it at all (`ocr`, and `show-through`
+//! for every side the show-through rule does not judge), and a Vision failure
+//! keeps the side. With `--blank-check show-through` (the default) and
+//! `--bleed-through remove` a side with a partner on its sheet (a front as
+//! much as a back) that is a candidate, or has no ink darker than
+//! show-through can be, is also dropped when the bleed-through rule confirms
+//! words on it as the partner showing through, the own-mark guard finds no
+//! darkness on it that the show-through does not account for, and nothing
+//! else is left once the show-through is painted out; any word not confirmed
+//! is let go ([`crate::blank::show_through`]). Its partner is read by Vision
+//! too, and the sheet is cleared as the pipeline clears it. A side without a
+//! partner (a single-sided job, an unpaired sheet) or with `--bleed-through
+//! keep` is judged exactly as under `ocr`. A side that cannot be decoded or
+//! judged is kept, and so is a sheet whose side files are no longer the
+//! bytes Vision read and the pixel rule judged, or whose Vision answers do
+//! not match its pages one for one. Only side indices, counts and kinds are
+//! reported, never anything read from a page. A stop asked for during the
+//! pixel rule, during or between the Vision reads or before a sheet's
+//! show-through check ends the check: nothing is dropped or recorded as
+//! dropped, and the job is deferred. The pages Vision read as scanned in the
+//! check go to the pipeline (`reuse`): no side is read twice as scanned.
 //!
 //! With `--bleed-through remove`, the kept sides go to the page pipeline
 //! with the two faces of each sheet paired for the bleed-through step
@@ -118,6 +133,7 @@
 //! there ends processing cleanly: nothing is published, the spool is kept
 //! and the job stays open for the next start ([`NoDocument::Deferred`]).
 
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -132,7 +148,7 @@ use super::name::{
 use super::outcome::{
     Document, Failure, HIDDEN_NAME, JobResult, NoDocument, ScanEnd, SpoolFate, log_path,
 };
-use crate::blank::{self, THUMB_SIDE};
+use crate::blank::{self, THUMB_SIDE, show_through};
 use crate::bleed;
 use crate::filemeta::{self, FileMeta};
 use crate::imageio::DecodedImage;
@@ -147,8 +163,9 @@ use crate::spool::{
     Cleanup, JobState, NameSource, PublishIntent, RecordedName, SideRecord, Spool, check_side_file,
 };
 use crate::tiebreak::Context;
+use crate::vision;
 
-/// How many blank candidates are confirmed in one call to Vision: bounds the
+/// How many sides the blank check reads in one call to Vision: bounds the
 /// memory the confirmation holds (a side is about 4 MB).
 const CONFIRM_BATCH: usize = 8;
 
@@ -166,10 +183,80 @@ pub enum OnFailure {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BlankCheck {
     /// Vision must find no text on it.
-    #[default]
     Ocr,
     /// The pixel rule alone.
     Pixels,
+    /// As [`BlankCheck::Ocr`], and a side on which the bleed-through rule
+    /// confirms the other side of its sheet showing through and that is
+    /// blank once the show-through is painted out, whatever its other words,
+    /// is dropped too ([`crate::blank::show_through`]; only with
+    /// `--bleed-through remove`, and only for a side with a partner on its
+    /// sheet: any other side is judged as under [`BlankCheck::Ocr`]).
+    #[default]
+    ShowThrough,
+}
+
+impl BlankCheck {
+    /// `ocr`, `pixels` or `show-through`.
+    ///
+    /// # Errors
+    /// A message for any other text.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        match text {
+            "ocr" => Ok(Self::Ocr),
+            "pixels" => Ok(Self::Pixels),
+            "show-through" => Ok(Self::ShowThrough),
+            other => Err(format!(
+                "must be \"ocr\", \"pixels\" or \"show-through\", got {other:?}"
+            )),
+        }
+    }
+
+    /// The word for it on the command line and in the configuration.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ocr => "ocr",
+            Self::Pixels => "pixels",
+            Self::ShowThrough => "show-through",
+        }
+    }
+}
+
+/// What the pixel rule says of a side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pixels {
+    /// A blank candidate ([`crate::blank::assess`]).
+    Blank,
+    /// Not one, but no ink darker than show-through can be
+    /// ([`show_through::may_be_show_through`]).
+    Faint,
+    /// Ink of its own.
+    Ink,
+}
+
+/// What the blank check decided.
+#[derive(Default)]
+struct Checked {
+    /// Sides dropped as blank, by index.
+    blank: Vec<usize>,
+    /// Sides dropped as blank apart from show-through, by index.
+    show_through: Vec<usize>,
+    /// Vision's pages of the kept sides it read, for the pipeline.
+    read: reuse::Read,
+}
+
+/// What the blank check found before the show-through check.
+#[derive(Clone, Copy)]
+struct Found<'a> {
+    /// The sides to judge for show-through, by index (each has a partner).
+    judged: &'a [usize],
+    /// Vision's pages, by side index, with the digest of the bytes read.
+    pages: &'a HashMap<usize, (reuse::Digest, vision::Page)>,
+    /// The digest of the bytes the pixel rule judged, by side index.
+    judged_bytes: &'a HashMap<usize, reuse::Digest>,
+    /// The sides already dropped as blank.
+    blank: &'a [usize],
 }
 
 /// Everything [`finish`] needs besides the scan.
@@ -256,11 +343,11 @@ pub fn finish(
         ));
     }
 
-    let (document, blank_dropped) = if sides_scanned == 0 {
-        (NoDocument::NothingScanned.into(), Vec::new())
+    let (document, dropped) = if sides_scanned == 0 {
+        (NoDocument::NothingScanned.into(), Dropped::default())
     } else if incomplete && settings.on_failure == OnFailure::KeepSpool {
         job.say("--on-failure keep-spool: nothing is published");
-        (NoDocument::KeptByPolicy.into(), Vec::new())
+        (NoDocument::KeptByPolicy.into(), Dropped::default())
     } else {
         job.process(incomplete, recognize, suggester, started, clock)
     };
@@ -272,7 +359,8 @@ pub fn finish(
         scan: end,
         scanner,
         sides_scanned,
-        blank_dropped,
+        blank_dropped: dropped.blank,
+        show_through_dropped: dropped.show_through,
         document,
         spool,
         warnings,
@@ -287,6 +375,21 @@ impl From<NoDocument> for Document {
 
 fn plural<'a>(n: usize, one: &'a str, many: &'a str) -> &'a str {
     if n == 1 { one } else { many }
+}
+
+/// The sides the blank check dropped, by index, and why.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Dropped {
+    /// Blank: no ink, no words.
+    blank: Vec<usize>,
+    /// Blank apart from the other side of the sheet showing through.
+    show_through: Vec<usize>,
+}
+
+impl Dropped {
+    fn contains(&self, index: usize) -> bool {
+        self.blank.contains(&index) || self.show_through.contains(&index)
+    }
 }
 
 /// The state of one `finish`.
@@ -374,7 +477,7 @@ impl Job<'_, '_> {
     }
 
     /// Blank detection, the page pipeline and publishing. Returns what became
-    /// of the document and the indices of the sides dropped as blank.
+    /// of the document and the indices of the sides dropped, and why.
     fn process(
         &mut self,
         incomplete: bool,
@@ -382,19 +485,19 @@ impl Job<'_, '_> {
         suggester: &dyn NameSuggester,
         started: DateTime<FixedOffset>,
         clock: Instant,
-    ) -> (Document, Vec<usize>) {
+    ) -> (Document, Dropped) {
         if self.stopping() {
             self.say("stopping: processing is left for the next start");
-            return (NoDocument::Deferred.into(), Vec::new());
+            return (NoDocument::Deferred.into(), Dropped::default());
         }
         if let Err(why) = self.check_sides() {
             self.say(&format!("could not publish: {why}"));
-            return (NoDocument::Failed(why).into(), Vec::new());
+            return (NoDocument::Failed(why).into(), Dropped::default());
         }
         if let Err(e) = self.spool.begin_attempt() {
             let why = format!("the manifest cannot count the attempt: {e}");
             self.say(&format!("could not publish: {why}"));
-            return (NoDocument::Failed(why).into(), Vec::new());
+            return (NoDocument::Failed(why).into(), Dropped::default());
         }
         self.attempt_open = true;
         let checking = Instant::now();
@@ -403,41 +506,76 @@ impl Job<'_, '_> {
             "timings: blank check {:.2} s",
             checking.elapsed().as_secs_f64()
         ));
-        let blank = match checked {
-            Ok(blank) => blank,
+        let Checked {
+            blank,
+            show_through,
+            read,
+        } = match checked {
+            Ok(checked) => checked,
             Err(why) => {
                 self.say(&format!("could not publish: {why}"));
-                return (NoDocument::VisionTimeout(why).into(), Vec::new());
+                return (NoDocument::VisionTimeout(why).into(), Dropped::default());
             }
         };
-        if let Err(e) = self.spool.mark_blank(&blank) {
-            self.warn(format!("the manifest could not be updated: {e}"));
-        }
+        // A stop asked for during the check: what it found may be partial,
+        // so nothing is dropped or recorded; the next start checks again.
         if self.stopping() {
             self.say("stopping: processing is left for the next start");
-            return (NoDocument::Deferred.into(), blank);
+            return (NoDocument::Deferred.into(), Dropped::default());
         }
-        if !blank.is_empty() {
-            let list: Vec<String> = blank.iter().map(ToString::to_string).collect();
+        let dropped = Dropped {
+            blank,
+            show_through,
+        };
+        if let Err(e) = self
+            .spool
+            .mark_dropped(&dropped.blank, &dropped.show_through)
+        {
+            self.warn(format!("the manifest could not be updated: {e}"));
+        }
+        let list = |sides: &[usize]| {
+            sides
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        if !dropped.blank.is_empty() {
+            let n = dropped.blank.len();
             self.say(&format!(
-                "dropped {} blank {}: {}",
-                blank.len(),
-                plural(blank.len(), "side", "sides"),
-                list.join(", ")
+                "dropped {n} blank {}: {}",
+                plural(n, "side", "sides"),
+                list(&dropped.blank)
+            ));
+        }
+        if !dropped.show_through.is_empty() {
+            let n = dropped.show_through.len();
+            self.say(&format!(
+                "dropped {n} {} blank apart from show-through: {}",
+                plural(n, "side", "sides"),
+                list(&dropped.show_through)
             ));
         }
         let kept: Vec<SideRecord> = self
             .spool
             .completed()
-            .filter(|s| !blank.contains(&s.index))
+            .filter(|s| !dropped.contains(s.index))
             .cloned()
             .collect();
         if kept.is_empty() {
             self.say("every side was blank; nothing is published");
-            return (NoDocument::AllBlank.into(), blank);
+            return (NoDocument::AllBlank.into(), dropped);
         }
-        let document = match self.publish(&kept, incomplete, recognize, suggester, started, clock) {
+        // The pipeline's Vision pass takes the pages the blank check read.
+        let reuse = |images: &[Vec<u8>]| read.recognize(images, recognize);
+        let document = match self.publish(&kept, incomplete, &reuse, suggester, started, clock) {
             Ok(document) => document,
+            // A stop asked for during the pipeline: Vision leaves the pages
+            // it did not read with an error, which is no failure of the job.
+            Err(_) if self.stopping() => {
+                self.say("stopping: processing is left for the next start");
+                NoDocument::Deferred.into()
+            }
             Err(RunError {
                 message,
                 vision_timeout,
@@ -450,91 +588,386 @@ impl Job<'_, '_> {
                 }
             }
         };
-        (document, blank)
+        (document, dropped)
     }
 
-    /// The indices of the sides to drop: those the pixel rule calls blank and,
-    /// with `--blank-check ocr`, that Vision finds no text on. A side that
-    /// cannot be judged is kept.
+    /// The sides to drop: those the pixel rule calls blank and, except with
+    /// `--blank-check pixels`, that Vision finds no text on; with
+    /// `--blank-check show-through` (and `--bleed-through remove`) also
+    /// those that are blank apart from the other side of the sheet showing
+    /// through ([`Job::show_through_drops`]). A side that cannot be judged
+    /// is kept. Vision's pages of the kept sides it read go to the
+    /// pipeline.
     ///
     /// # Errors
     /// The message of a side whose Vision read did not answer in time (its
     /// reader may still be stuck: the job fails, see `vision::watch`).
-    fn drop_blank_sides(&mut self, recognize: Recognize<'_>) -> Result<Vec<usize>, String> {
+    fn drop_blank_sides(&mut self, recognize: Recognize<'_>) -> Result<Checked, String> {
         if self.settings.blank_threshold <= 0.0 {
-            return Ok(Vec::new());
+            return Ok(Checked::default());
         }
         let params = blank::Params {
             max_dark_fraction: self.settings.blank_threshold,
             ..blank::Params::default()
         };
         let sides: Vec<SideRecord> = self.spool.completed().cloned().collect();
+        // `show-through` (with `--bleed-through remove`) also asks the pixel
+        // rule which sides may be blank apart from show-through; `ocr` and
+        // `pixels` ask it only for blank candidates.
+        let show_through = self.settings.blank_check == BlankCheck::ShowThrough
+            && self.settings.bleed_through == bleed::Setting::Remove;
         let verdicts = judge_sides(
             &self.spool,
             &sides,
             &params,
+            show_through,
             self.settings.workers,
             self.settings.stop,
         );
         // A stop asked for during the check: the job is deferred (the
         // caller sees the flag), nothing is dropped and nothing is warned.
         if self.stopping() {
-            return Ok(Vec::new());
+            return Ok(Checked::default());
         }
+        let (candidates, faint, judged_bytes) = self.sort_verdicts(&sides, verdicts);
+        if self.settings.blank_check == BlankCheck::Pixels {
+            return Ok(Checked {
+                blank: candidates,
+                ..Checked::default()
+            });
+        }
+        // The sheets, and the sides that may be blank apart from
+        // show-through (a candidate or a faint side with a partner). Without
+        // the show-through rule nothing is paired, and every side is judged
+        // as under `ocr`.
+        let sheets = if show_through {
+            crate::spool::sheet_pairs(&self.spool.manifest().sides).pairs
+        } else {
+            Vec::new()
+        };
+        let partner = |index: usize| {
+            sheets.iter().find_map(|&(front, back)| {
+                (front == index)
+                    .then_some(back)
+                    .or_else(|| (back == index).then_some(front))
+            })
+        };
+        let judged: Vec<usize> = candidates
+            .iter()
+            .chain(&faint)
+            .copied()
+            .filter(|&i| partner(i).is_some())
+            .collect();
+        // Vision reads the candidates, the faint sides to judge and their
+        // partners: the partners are read here for the bleed-through rule,
+        // and the pipeline takes the pages of the kept ones.
+        let mut wanted: Vec<usize> = candidates
+            .iter()
+            .chain(&judged)
+            .copied()
+            .chain(judged.iter().filter_map(|&i| partner(i)))
+            .collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        let pages = self.read_with_vision(&sides, &wanted, &candidates, &judged, recognize)?;
+        let blank: Vec<usize> = candidates
+            .iter()
+            .copied()
+            .filter(|i| pages.get(i).is_some_and(|(_, page)| page.lines.is_empty()))
+            .collect();
+        // A stop asked for while Vision read: the job is deferred (the
+        // caller sees the flag), nothing more is judged.
+        let dropped = if show_through && !self.stopping() && !judged.is_empty() {
+            let found = Found {
+                judged: &judged,
+                pages: &pages,
+                judged_bytes: &judged_bytes,
+                blank: &blank,
+            };
+            self.show_through_drops(&sides, &sheets, &found, &params)
+        } else {
+            Vec::new()
+        };
+        let read = pages
+            .into_iter()
+            .filter(|(i, _)| !blank.contains(i) && !dropped.contains(i))
+            .map(|(_, read)| read)
+            .collect();
+        Ok(Checked {
+            blank,
+            show_through: dropped,
+            read,
+        })
+    }
+
+    /// The pixel rule's `verdicts` on `sides` (one each, in order) sorted:
+    /// the blank candidates and the faint sides, by index, and the digests
+    /// of the bytes judged (the show-through rule), which the show-through
+    /// check binds its verdict to. A side that could not be judged is said
+    /// and kept.
+    fn sort_verdicts(
+        &mut self,
+        sides: &[SideRecord],
+        verdicts: Vec<Result<(Pixels, Option<reuse::Digest>), String>>,
+    ) -> (Vec<usize>, Vec<usize>, HashMap<usize, reuse::Digest>) {
         let mut candidates = Vec::new();
-        for (side, judged) in sides.into_iter().zip(verdicts) {
+        let mut faint = Vec::new();
+        let mut judged_bytes: HashMap<usize, reuse::Digest> = HashMap::new();
+        for (side, judged) in sides.iter().zip(verdicts) {
             match judged {
-                Ok(true) => candidates.push(side),
-                Ok(false) => {}
+                Ok((pixels, digest)) => {
+                    if let Some(digest) = digest {
+                        judged_bytes.insert(side.index, digest);
+                    }
+                    match pixels {
+                        Pixels::Blank => candidates.push(side.index),
+                        Pixels::Faint => faint.push(side.index),
+                        Pixels::Ink => {}
+                    }
+                }
                 Err(why) => self.warn(format!(
                     "side {}: the blank check could not run ({why}); the side is kept",
                     side.index
                 )),
             }
         }
-        if self.settings.blank_check == BlankCheck::Pixels {
-            return Ok(candidates.into_iter().map(|side| side.index).collect());
-        }
-        let mut dropped = Vec::new();
-        for batch in candidates.chunks(CONFIRM_BATCH) {
-            // A stop asked for while Vision confirmed the last batch: the
-            // job is deferred (the caller sees the flag), nothing more is
-            // read.
+        (candidates, faint, judged_bytes)
+    }
+
+    /// Vision's page of each side of `wanted` (by index, in batches of
+    /// [`CONFIRM_BATCH`]), with the digest of the bytes it read, for the
+    /// sides it read; a side it could not read is left out, and said if it
+    /// is one of `candidates` (blank candidates) or `faint` (sides to judge
+    /// for show-through). A stop asked for between batches reads no more.
+    ///
+    /// # Errors
+    /// The message of a side whose Vision read did not answer in time.
+    fn read_with_vision(
+        &mut self,
+        sides: &[SideRecord],
+        wanted: &[usize],
+        candidates: &[usize],
+        faint: &[usize],
+        recognize: Recognize<'_>,
+    ) -> Result<HashMap<usize, (reuse::Digest, vision::Page)>, String> {
+        let mut pages = HashMap::new();
+        for batch in wanted.chunks(CONFIRM_BATCH) {
+            // A stop asked for while Vision read the last batch: the job is
+            // deferred (the caller sees the flag), nothing more is read.
             if self.stopping() {
                 break;
             }
             let mut images = Vec::with_capacity(batch.len());
             let mut readable = Vec::with_capacity(batch.len());
-            for side in batch {
+            for side in batch
+                .iter()
+                .filter_map(|&i| sides.iter().find(|s| s.index == i))
+            {
                 match self.spool.read_side(side) {
                     Ok(bytes) => {
                         images.push(bytes);
                         readable.push(side.index);
                     }
-                    Err(e) => self.warn(format!("side {}: {e}; the side is kept", side.index)),
+                    Err(e) if candidates.contains(&side.index) || faint.contains(&side.index) => {
+                        self.warn(format!("side {}: {e}; the side is kept", side.index));
+                    }
+                    // A partner only: the pipeline reads it again.
+                    Err(_) => {}
                 }
             }
             if images.is_empty() {
                 continue;
             }
-            let pages = recognize(&images);
-            for (index, page) in readable.into_iter().zip(pages) {
+            let read = recognize(&images);
+            // A stop asked for while Vision read: the caller sees the flag
+            // and uses none of it (a stopped read leaves pages unread).
+            if self.stopping() {
+                break;
+            }
+            // One answer per side, or none of them is used: which answer is
+            // whose cannot be told. A reported timeout still ends the job.
+            if read.len() != images.len() {
+                if let Some(e) = read
+                    .iter()
+                    .filter_map(|r| r.as_ref().err())
+                    .find(|e| e.is_timeout())
+                {
+                    let batch: Vec<String> = readable.iter().map(ToString::to_string).collect();
+                    return Err(format!(
+                        "one of sides {}: {}",
+                        batch.join(", "),
+                        e.clone().as_read(crate::vision::ReadKind::BlankCheck)
+                    ));
+                }
+                self.warn(format!(
+                    "Vision answered {} times for {} sides; {} kept",
+                    read.len(),
+                    images.len(),
+                    plural(images.len(), "the side is", "the sides are")
+                ));
+                continue;
+            }
+            for ((index, bytes), page) in readable.into_iter().zip(&images).zip(read) {
                 match page {
-                    Ok(page) if page.lines.is_empty() => dropped.push(index),
-                    Ok(_) => {}
+                    Ok(page) => {
+                        pages.insert(index, (reuse::digest(bytes), page));
+                    }
                     Err(e) if e.is_timeout() => {
                         return Err(format!(
                             "side {index}: {}",
                             e.as_read(crate::vision::ReadKind::BlankCheck)
                         ));
                     }
-                    Err(_) => self.warn(format!(
+                    Err(_) if candidates.contains(&index) => self.warn(format!(
                         "side {index}: Vision could not confirm the blank side; the side is kept"
                     )),
+                    Err(_) if faint.contains(&index) => self.warn(format!(
+                        "side {index}: Vision could not read the side for the show-through \
+                         check; the side is kept"
+                    )),
+                    Err(_) => {}
                 }
             }
         }
-        Ok(dropped)
+        Ok(pages)
+    }
+
+    /// The sides of `found.judged` (by index; each has a partner in
+    /// `sheets`) that are blank apart from show-through
+    /// ([`show_through`]): each sheet that holds one is cleared as the
+    /// pipeline clears it and the side judged; [`show_through::drops`] keeps
+    /// a sheet whole. A side that cannot be judged is kept; a stop asked for
+    /// before a sheet or during the check judges no more and drops nothing.
+    /// The counts and kinds of what was found go to stderr.
+    fn show_through_drops(
+        &mut self,
+        sides: &[SideRecord],
+        sheets: &[(usize, usize)],
+        found_so_far: &Found<'_>,
+        params: &blank::Params,
+    ) -> Vec<usize> {
+        let Found { judged, blank, .. } = *found_so_far;
+        let mut found: Vec<show_through::Judged> = Vec::new();
+        for &(front, back) in sheets {
+            let wanted: Vec<usize> = [front, back]
+                .into_iter()
+                .filter(|i| judged.contains(i) && !blank.contains(i))
+                .collect();
+            if wanted.is_empty() {
+                continue;
+            }
+            if self.stopping() {
+                return Vec::new();
+            }
+            let checks = self.check_sheet(sides, [front, back], &wanted, found_so_far, params);
+            for (k, (side, check)) in [front, back].into_iter().zip(checks).enumerate() {
+                if wanted.contains(&side) {
+                    found.push(show_through::Judged {
+                        side,
+                        partner: [front, back][1 - k],
+                        check,
+                    });
+                }
+            }
+        }
+        // A stop asked for during the check: nothing is dropped.
+        if self.stopping() {
+            return Vec::new();
+        }
+        let dropped = show_through::drops(&found, blank);
+        let mut kinds: Vec<(&str, usize)> = Vec::new();
+        for j in found.iter().filter(|j| !dropped.contains(&j.side)) {
+            let why = j
+                .check
+                .kept_because()
+                .unwrap_or("its other side is clean too or dropped");
+            match kinds.iter_mut().find(|(k, _)| *k == why) {
+                Some((_, n)) => *n += 1,
+                None => kinds.push((why, 1)),
+            }
+        }
+        let kept: Vec<String> = kinds.iter().map(|(why, n)| format!("{n} {why}")).collect();
+        self.say(&format!(
+            "show-through check: {} {} judged, {} dropped{}",
+            found.len(),
+            plural(found.len(), "side", "sides"),
+            dropped.len(),
+            if kept.is_empty() {
+                String::new()
+            } else {
+                format!(", kept: {}", kept.join("; "))
+            }
+        ));
+        dropped
+    }
+
+    /// The checks of a sheet's two sides (`sheet`: front, back, by index),
+    /// of which those in `wanted` are wanted ([`show_through::check_sheet`]);
+    /// a side without words is [`show_through::Check::NoWords`] and a sheet
+    /// that cannot be read, whose two pages Vision did not both read, or
+    /// whose side files are no longer the bytes Vision read and the pixel
+    /// rule judged (`found`'s digests) is not judged.
+    fn check_sheet(
+        &mut self,
+        sides: &[SideRecord],
+        sheet: [usize; 2],
+        wanted: &[usize],
+        found: &Found<'_>,
+        params: &blank::Params,
+    ) -> [show_through::Check; 2] {
+        let not_judged = |why: &str| sheet.map(|_| show_through::Check::NotJudged(why.to_owned()));
+        let [Some((front_read, front)), Some((back_read, back))] =
+            sheet.map(|i| found.pages.get(&i))
+        else {
+            return not_judged("Vision did not read both sides");
+        };
+        let words = |page: &vision::Page| page.lines.iter().map(|l| l.words.len()).sum::<usize>();
+        let worded = [front, back].map(|page| words(page) > 0);
+        if !sheet
+            .iter()
+            .zip(worded)
+            .any(|(i, worded)| worded && wanted.contains(i))
+        {
+            return sheet.map(|_| show_through::Check::NoWords);
+        }
+        let mut files = Vec::with_capacity(2);
+        for index in sheet {
+            let read = sides
+                .iter()
+                .find(|s| s.index == index)
+                .ok_or_else(|| "no such side".to_owned())
+                .and_then(|side| self.spool.read_side(side).map_err(|e| e.to_string()));
+            match read {
+                Ok(bytes) => files.push(bytes),
+                Err(_) => return not_judged("a side could not be read"),
+            }
+        }
+        // The verdict is of the bytes Vision read and the pixel rule judged,
+        // or of nothing.
+        let read_as = [front_read, back_read];
+        let same = files
+            .iter()
+            .zip(sheet)
+            .zip(read_as)
+            .all(|((bytes, index), read)| {
+                let now = reuse::digest(bytes);
+                now == *read
+                    && found
+                        .judged_bytes
+                        .get(&index)
+                        .is_none_or(|judged| *judged == now)
+            });
+        if !same {
+            return not_judged("a side changed since it was read");
+        }
+        // A side without words is `NoWords` here too (nothing of it is
+        // judged).
+        show_through::check_sheet(
+            [&files[0], &files[1]],
+            [front, back],
+            self.settings.dpi,
+            params,
+        )
     }
 
     /// The pairing of the kept sides (`kept`, in run order) for the
@@ -913,18 +1346,19 @@ impl Job<'_, '_> {
 /// from `spool` here, one after another, and judged (a decode and a
 /// thumbnail each) on up to `workers` threads, each once its decode memory
 /// fits the admission limit ([`judging`]). Once `stop` is set no more side
-/// is read, and the sides not judged say so.
+/// is read, and the sides not judged say so. `show_through` as [`judge`].
 fn judge_sides(
     spool: &Spool,
     sides: &[SideRecord],
     params: &blank::Params,
+    show_through: bool,
     workers: usize,
     stop: Option<&AtomicBool>,
-) -> Vec<Result<bool, String>> {
+) -> Vec<Result<(Pixels, Option<reuse::Digest>), String>> {
     judging::judge_sides_with(
         sides,
         &mut |side| spool.read_side(side).map_err(|e| e.to_string()),
-        &|bytes| judge(bytes, params),
+        &|bytes| judge(bytes, params, show_through),
         &judging::decode_weight,
         judging::Budgets::DEFAULT,
         workers,
@@ -933,13 +1367,28 @@ fn judge_sides(
     .verdicts
 }
 
-/// Whether the pixel rule calls the side (its JPEG bytes) a blank candidate.
-fn judge(bytes: &[u8], params: &blank::Params) -> Result<bool, String> {
+/// What the pixel rule says of the side (its JPEG bytes): a blank candidate
+/// or not. With `show_through` (the show-through rule is on) also whether a side
+/// that is not one has no ink darker than show-through can be (one decode
+/// and one thumbnail serve both), and the digest of the bytes judged, which
+/// the show-through check binds its verdict to.
+fn judge(
+    bytes: &[u8],
+    params: &blank::Params,
+    show_through: bool,
+) -> Result<(Pixels, Option<reuse::Digest>), String> {
     let image = DecodedImage::decode(bytes).map_err(|e| e.to_string())?;
     let thumb = image
         .thumbnail_gray(THUMB_SIDE)
         .map_err(|e| e.to_string())?;
-    Ok(blank::assess(&thumb, params).is_blank())
+    let pixels = if blank::assess(&thumb, params).is_blank() {
+        Pixels::Blank
+    } else if show_through && show_through::may_be_show_through(&thumb, params) {
+        Pixels::Faint
+    } else {
+        Pixels::Ink
+    };
+    Ok((pixels, show_through.then(|| reuse::digest(bytes))))
 }
 
 /// The text of the first page, line by line: Vision's words as corrected,
@@ -962,5 +1411,6 @@ fn first_page_text(pages: &[PreparedPage]) -> String {
 }
 
 mod judging;
+mod reuse;
 #[cfg(test)]
 mod tests;

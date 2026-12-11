@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use chrono::{DateTime, FixedOffset, TimeZone};
 
 use super::{BlankCheck, CONFIRM_BATCH, OnFailure, Settings, finish};
+use crate::blank::show_through;
 use crate::esci2::session::ScanSink;
 use crate::esci2::token::{DeviceError, ImageFormat, PageEnd, PageStart, ParaParams, Side};
 use crate::namegen::NameModel;
@@ -48,6 +49,18 @@ fn jam() -> Failure {
 /// and, if `torn`, one more side that was cut off. The manifest says what the
 /// scan's end would have made it say.
 fn spool_with(scratch: &Scratch, sides: &[&[u8]], torn: bool) -> Spool {
+    spool_of(scratch, sides, torn, true)
+}
+
+/// [`spool_with`] of a single-sided job: every side is the front of a sheet
+/// of its own.
+fn simplex_spool(scratch: &Scratch, sides: &[&[u8]]) -> Spool {
+    spool_of(scratch, sides, false, false)
+}
+
+/// [`spool_with`] with sides alternately of the two faces if `duplex`, else
+/// all of the first.
+fn spool_of(scratch: &Scratch, sides: &[&[u8]], torn: bool, duplex: bool) -> Spool {
     let mut spool = Spool::create(
         &scratch.path("spool"),
         "job-1",
@@ -70,7 +83,11 @@ fn spool_with(scratch: &Scratch, sides: &[&[u8]], torn: bool) -> Spool {
         height: 1550,
     };
     for (i, bytes) in sides.iter().enumerate() {
-        let side = if i % 2 == 0 { Side::A } else { Side::B };
+        let side = if i % 2 == 0 || !duplex {
+            Side::A
+        } else {
+            Side::B
+        };
         spool.side_started(side, start).unwrap();
         spool.data(side, bytes).unwrap();
         spool.side_ended(side, end).unwrap();
@@ -419,16 +436,52 @@ fn text_found_on_a_blank_candidate_keeps_it() {
 /// it, faint and mirrored, where the fake Vision reads three words on the
 /// back: the front's and the back's images (grey JPEGs, 900 x 600).
 fn sheet_with_show_through() -> (Vec<u8>, Vec<u8>) {
+    sheet_showing_through(0.15)
+}
+
+/// [`sheet_with_show_through`] with the front's print showing through at
+/// `strength` (its share of the print's darkness).
+fn sheet_showing_through(strength: f64) -> (Vec<u8>, Vec<u8>) {
+    sheet_with_own_marks(strength, 0)
+}
+
+/// [`sheet_showing_through`] with faint strokes of the back's own, `mark`
+/// grey levels below the paper, where the fake Vision reads a second line of
+/// two words on it (`vision_page`: line 2 at y 100, words 100 x 30 px at x
+/// 20 and 130), where nothing is behind the paper; none for a `mark` of 0.
+fn sheet_with_own_marks(strength: f64, mark: u8) -> (Vec<u8>, Vec<u8>) {
+    sheet_built(strength, mark, false)
+}
+
+/// [`sheet_with_own_marks`], and with `checker` the front's print behind the
+/// back's second line too (two words, so the fake Vision page's second line
+/// shows through), and a band of paper around the back's first line (up to
+/// 12 px outside its words' boxes) whose pixels alternate 15 grey levels
+/// above and below the paper: no reliable paper colour borders the first
+/// line's place, so the paint leaves its words while it paints the second
+/// line's, and the band's 2 x 2 means (the working raster) are plain paper.
+fn sheet_built(strength: f64, mark: u8, checker: bool) -> (Vec<u8>, Vec<u8>) {
     const W: usize = 900;
     const H: usize = 600;
     const PAPER: u8 = 240;
-    // Front pixel (x, y) is behind back pixel (W - 1 - x - DX, y - DY).
-    const DX: usize = 5;
-    const DY: usize = 3;
+    // Front pixel (x, y) is behind back pixel (W - 1 - x - DX, y - DY). Even
+    // shifts keep each 2 x 2 block of the working raster (150 dpi from 300)
+    // behind one block of the other side.
+    const DX: usize = 6;
+    const DY: usize = 4;
     let mut front = vec![PAPER; W * H];
-    // The back's words (`vision_page`): line 1, 100 x 30 px, 110 px apart.
-    for (i, seed) in [7_usize, 11, 13].into_iter().enumerate() {
-        let (bx, by) = (20 + 110 * i, 40);
+    // The back's words (`vision_page`): line 1, 100 x 30 px, 110 px apart;
+    // with `checker` line 2 (40 px lower) too.
+    let mut behind: Vec<(usize, usize, usize)> = [7_usize, 11, 13]
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| (i, 40, seed))
+        .collect();
+    if checker {
+        behind.extend([(0, 100, 17), (1, 100, 19)]);
+    }
+    for (i, by, seed) in behind {
+        let bx = 20 + 110 * i;
         let (fx, fy) = (W - 1 - (bx + 99) - DX, by + DY);
         let mut at = fx;
         let mut k = seed;
@@ -449,7 +502,34 @@ fn sheet_with_show_through() -> (Vec<u8>, Vec<u8>) {
             let ink = f64::from(PAPER - front[(y + DY) * W + (W - 1 - x - DX)].min(PAPER));
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             {
-                back[y * W + x] = (f64::from(PAPER) - 0.15 * ink).round() as u8;
+                back[y * W + x] = (f64::from(PAPER) - strength * ink).round() as u8;
+            }
+        }
+    }
+    if mark > 0 {
+        // Letter-like strokes, 4 px wide and 20 px tall, in both words.
+        for x0 in [20, 130] {
+            for x in (x0 + 10..x0 + 90).step_by(10) {
+                for row in 105..125 {
+                    back[row * W + x..row * W + x + 4].fill(PAPER - mark);
+                }
+            }
+        }
+    }
+    if checker {
+        // The first line's words are x 20 to 120, 130 to 230 and 240 to
+        // 340, y 40 to 70.
+        for y in 28..82 {
+            for x in 8..352 {
+                let in_word = (40 - 1..70 + 1).contains(&y)
+                    && (0..3).any(|i| (20 + 110 * i - 1..20 + 110 * i + 101).contains(&x));
+                if !in_word {
+                    back[y * W + x] = if (x + y) % 2 == 0 {
+                        PAPER + 15
+                    } else {
+                        PAPER - 15
+                    };
+                }
             }
         }
     }
@@ -460,7 +540,7 @@ fn sheet_with_show_through() -> (Vec<u8>, Vec<u8>) {
             .unwrap();
         crate::imageio::DecodedImage::decode(&png)
             .unwrap()
-            .jpeg(0.95)
+            .jpeg(if checker { 1.0 } else { 0.95 })
             .unwrap()
     };
     (jpeg(front), jpeg(back))
@@ -491,6 +571,656 @@ fn a_blank_candidate_with_any_words_is_kept_whatever_they_are() {
             ran.stderr
         );
     }
+}
+
+// ---- blank apart from show-through (`--blank-check show-through`) -------------------------------
+
+/// The fake Vision of a show-through sheet: one word on the front, three on
+/// the back where the front shows through.
+fn show_through_vision(front: &[u8], back: &[u8]) -> FakeVision {
+    show_through_vision_seeing(
+        front,
+        Sees::Lines(vec!["front".to_owned()]),
+        back,
+        Sees::Lines(vec!["through the paper".to_owned()]),
+    )
+}
+
+/// The fake Vision of a show-through sheet that sees `on_front` on the
+/// front and `on_back` on the back.
+fn show_through_vision_seeing(
+    front: &[u8],
+    on_front: Sees,
+    back: &[u8],
+    on_back: Sees,
+) -> FakeVision {
+    let vision = FakeVision::standard();
+    vision.sees(front, 900, 600, on_front);
+    vision.sees(back, 900, 600, on_back);
+    vision
+}
+
+/// `--blank-check show-through`, orientation off (so Vision is asked about
+/// each side as scanned only) and the spool kept, to read its manifest.
+fn show_through_settings(out: &Path) -> Settings<'_> {
+    let mut s = settings(out);
+    s.blank_check = BlankCheck::ShowThrough;
+    s.orientation = crate::orient::Setting::Off;
+    s.keep_spool = true;
+    s
+}
+
+#[test]
+fn show_through_mode_drops_a_back_whose_only_words_are_the_front_showing_through() {
+    let (front, back) = sheet_with_show_through();
+    let vision = show_through_vision(&front, &back);
+    let d = dirs();
+    let spool = spool_with(&d.scratch, &[&front, &back], false);
+    let ran = run(spool, complete(), &show_through_settings(&d.out), &vision);
+    assert_eq!(ran.result.show_through_dropped, [2], "{}", ran.stderr);
+    assert!(ran.result.blank_dropped.is_empty());
+    let Document::Published { pages, .. } = &ran.result.document else {
+        panic!("{:?}\n{}", ran.result.document, ran.stderr)
+    };
+    assert_eq!(*pages, 1);
+    assert_eq!(ran.result.exit_code(), 0);
+    assert!(
+        ran.stderr
+            .contains("show-through check: 1 side judged, 1 dropped\n"),
+        "{}",
+        ran.stderr
+    );
+    assert!(
+        ran.stderr
+            .contains("dropped 1 side blank apart from show-through: 2"),
+        "{}",
+        ran.stderr
+    );
+    // Each side read by Vision once: both in the blank check (the back as a
+    // candidate, the front as its partner), neither again in the pipeline.
+    assert_eq!(vision.images_asked(), 2);
+    assert_eq!(vision.calls(), 1);
+    // The manifest says the side was dropped, and why.
+    let SpoolFate::Kept(dir) = &ran.result.spool else {
+        panic!("{:?}", ran.result.spool)
+    };
+    let sides = manifest_in(dir).sides;
+    assert!(!sides[0].blank && !sides[0].show_through);
+    assert!(sides[1].blank && sides[1].show_through);
+}
+
+#[test]
+fn strong_show_through_that_the_pixel_rule_keeps_is_dropped_only_in_show_through_mode() {
+    // At 0.3 the show-through is darker than 80 % of the paper: not a
+    // candidate of the pixel rule, so `ocr` never asks Vision about it in
+    // the blank check, and keeps it.
+    let (front, back) = sheet_showing_through(0.3);
+    let vision = show_through_vision(&front, &back);
+    let d = dirs();
+    let mut ocr = show_through_settings(&d.out);
+    ocr.blank_check = BlankCheck::Ocr;
+    let ran = run(
+        spool_with(&d.scratch, &[&front, &back], false),
+        complete(),
+        &ocr,
+        &vision,
+    );
+    assert!(ran.result.blank_dropped.is_empty(), "{}", ran.stderr);
+    assert!(ran.result.show_through_dropped.is_empty());
+    assert_eq!(vision.calls(), 1, "the pages only");
+
+    let vision = show_through_vision(&front, &back);
+    let d = dirs();
+    let ran = run(
+        spool_with(&d.scratch, &[&front, &back], false),
+        complete(),
+        &show_through_settings(&d.out),
+        &vision,
+    );
+    assert_eq!(ran.result.show_through_dropped, [2], "{}", ran.stderr);
+    assert_eq!(vision.images_asked(), 2);
+}
+
+/// The run of a show-through sheet whose back has a second line of two
+/// words where nothing is behind the paper (not show-through), with own
+/// strokes `mark` grey levels below the paper there (none for 0).
+fn run_with_a_second_line(mark: u8) -> Ran {
+    let (front, back) = sheet_with_own_marks(0.15, mark);
+    let vision = show_through_vision_seeing(
+        &front,
+        Sees::Lines(vec!["front".to_owned()]),
+        &back,
+        Sees::Lines(vec!["through the paper".to_owned(), "a note".to_owned()]),
+    );
+    let d = dirs();
+    let s = show_through_settings(&d.out);
+    let spool = spool_with(&d.scratch, &[&front, &back], false);
+    run(spool, complete(), &s, &vision)
+}
+
+#[test]
+fn show_through_mode_words_not_confirmed_do_not_keep_the_side_on_their_own() {
+    // Bare paper under the unconfirmed words, or strokes 5 grey levels
+    // below it, under the guard's level: the guard finds nothing, the
+    // painted page passes the pixel rule, and the side goes (a mark this
+    // faint is not protected).
+    for mark in [0, 5] {
+        let ran = run_with_a_second_line(mark);
+        assert_eq!(
+            ran.result.show_through_dropped,
+            [2],
+            "{mark}: {}",
+            ran.stderr
+        );
+        assert!(
+            ran.stderr
+                .contains("show-through check: 1 side judged, 1 dropped\n"),
+            "{}",
+            ran.stderr
+        );
+    }
+}
+
+#[test]
+fn the_guard_keeps_a_side_whose_own_faint_strokes_the_pixel_rule_passes() {
+    // Strokes 40 grey levels below the paper where nothing is behind it:
+    // lighter than the pixel rule's 80 % of the paper, so the painted page
+    // passes it; the guard sees darkness that the front showing through
+    // does not account for, before the pixel rule (one Vision call: the
+    // sides as scanned).
+    let ran = run_with_a_second_line(40);
+    assert!(ran.result.show_through_dropped.is_empty(), "{}", ran.stderr);
+    assert!(ran.result.blank_dropped.is_empty());
+    assert!(
+        ran.stderr.contains(
+            "show-through check: 1 side judged, 0 dropped, kept: 1 darkness show-through does \
+             not account for"
+        ),
+        "{}",
+        ran.stderr
+    );
+    let Document::Published { pages, .. } = ran.result.document else {
+        panic!()
+    };
+    assert_eq!(pages, 2);
+}
+
+#[test]
+fn show_through_mode_strokes_the_pixel_rule_sees_keep_the_side_through_the_guard_first() {
+    // Strokes 70 grey levels below the paper: darker than 80 % of it, so
+    // the pixel rule would keep the side too; the guard, which comes first,
+    // keeps it.
+    let ran = run_with_a_second_line(70);
+    assert!(ran.result.show_through_dropped.is_empty(), "{}", ran.stderr);
+    assert!(ran.result.blank_dropped.is_empty());
+    assert!(
+        ran.stderr.contains(
+            "show-through check: 1 side judged, 0 dropped, kept: 1 darkness show-through does \
+             not account for"
+        ),
+        "{}",
+        ran.stderr
+    );
+}
+
+/// A spool of `sheets` show-through sheets (front, then back), and a fake
+/// Vision that reads the front's word and the backs' show-through words.
+fn show_through_sheets(scratch: &Scratch, sheets: usize) -> (Spool, FakeVision) {
+    let (front, back) = sheet_with_show_through();
+    let vision = show_through_vision(&front, &back);
+    let sides: Vec<&[u8]> = (0..sheets).flat_map(|_| [&front[..], &back[..]]).collect();
+    (spool_with(scratch, &sides, false), vision)
+}
+
+#[test]
+fn sheets_across_a_batch_boundary_are_each_judged_and_dropped() {
+    // Ten sheets: twenty sides, read in batches of CONFIRM_BATCH; every
+    // back is dropped, on both sides of the boundaries, and every front
+    // kept.
+    let d = dirs();
+    let (spool, vision) = show_through_sheets(&d.scratch, 10);
+    let ran = run(spool, complete(), &show_through_settings(&d.out), &vision);
+    assert_eq!(
+        ran.result.show_through_dropped,
+        [2, 4, 6, 8, 10, 12, 14, 16, 18, 20],
+        "{}",
+        ran.stderr
+    );
+    assert!(
+        ran.stderr
+            .contains("show-through check: 10 sides judged, 10 dropped\n"),
+        "{}",
+        ran.stderr
+    );
+    assert!(vision.calls() >= 20_usize.div_ceil(CONFIRM_BATCH));
+    let Document::Published { pages, .. } = ran.result.document else {
+        panic!("{}", ran.stderr)
+    };
+    assert_eq!(pages, 10);
+}
+
+#[test]
+fn a_stop_during_the_last_read_of_the_check_drops_and_records_nothing() {
+    let d = dirs();
+    let (spool, vision) = show_through_sheets(&d.scratch, 10);
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    // The last of the three batches of the check.
+    let vision = vision.stopping_on_call(&stop, 3);
+    let mut s = show_through_settings(&d.out);
+    s.stop = Some(&*stop);
+    let ran = run(spool, complete(), &s, &vision);
+    assert!(stop.load(Ordering::SeqCst));
+    assert_eq!(vision.calls(), 3);
+    assert_eq!(
+        ran.result.document,
+        Document::NotPublished(NoDocument::Deferred)
+    );
+    assert!(ran.result.show_through_dropped.is_empty(), "{}", ran.stderr);
+    assert!(ran.result.blank_dropped.is_empty());
+    assert!(!ran.stderr.contains("show-through check"), "{}", ran.stderr);
+    let SpoolFate::Kept(dir) = &ran.result.spool else {
+        panic!("{:?}", ran.result.spool)
+    };
+    assert!(
+        manifest_in(dir)
+            .sides
+            .iter()
+            .all(|s| !s.blank && !s.show_through)
+    );
+}
+
+#[test]
+fn a_recogniser_that_answers_too_few_keeps_the_whole_batch() {
+    // The sides as scanned: one answer short for two sides. Neither page is
+    // used; the side is kept, and the pipeline reads both again.
+    let (front, back) = sheet_with_show_through();
+    let vision = show_through_vision(&front, &back).short_on_call(1);
+    let d = dirs();
+    let ran = run(
+        spool_with(&d.scratch, &[&front, &back], false),
+        complete(),
+        &show_through_settings(&d.out),
+        &vision,
+    );
+    assert!(ran.result.show_through_dropped.is_empty(), "{}", ran.stderr);
+    assert!(ran.result.blank_dropped.is_empty());
+    assert!(
+        ran.result
+            .warnings
+            .iter()
+            .any(|w| w == "Vision answered 1 times for 2 sides; the sides are kept"),
+        "{:?}",
+        ran.result.warnings
+    );
+    assert!(
+        ran.stderr
+            .contains("show-through check: 1 side judged, 0 dropped, kept: 1 could not be judged"),
+        "{}",
+        ran.stderr
+    );
+    assert_eq!(vision.calls(), 2, "the pipeline read both sides");
+    // A short answer that holds a timeout still ends the job with it.
+    let (front, back) = sheet_with_show_through();
+    let vision = show_through_vision_seeing(
+        &front,
+        Sees::TimesOut,
+        &back,
+        Sees::Lines(vec!["through the paper".to_owned()]),
+    )
+    .short_on_call(1);
+    let d = dirs();
+    let ran = run(
+        spool_with(&d.scratch, &[&front, &back], false),
+        complete(),
+        &show_through_settings(&d.out),
+        &vision,
+    );
+    let Document::NotPublished(NoDocument::VisionTimeout(why)) = &ran.result.document else {
+        panic!("{:?}\n{}", ran.result.document, ran.stderr);
+    };
+    assert_eq!(
+        why,
+        "one of sides 1, 2: Vision did not answer within 162 s (blank-side check; tried twice)"
+    );
+}
+
+#[test]
+fn a_side_file_that_changed_since_vision_read_it_is_not_judged() {
+    // While Vision reads the sides as scanned, the back's file changes (one
+    // byte of its image data, its size kept): the show-through check reads
+    // other bytes than Vision and the pixel rule did, and keeps the side.
+    let (front, back) = sheet_with_show_through();
+    let d = dirs();
+    let spool = spool_with(&d.scratch, &[&front, &back], false);
+    let file = spool.dir().join("side-0002.jpg");
+    let vision = show_through_vision(&front, &back).with_hook(move |call| {
+        if call == 1 {
+            let mut bytes = fs::read(&file).unwrap();
+            let middle = bytes.len() / 2;
+            bytes[middle] ^= 0x01;
+            fs::write(&file, bytes).unwrap();
+        }
+    });
+    let ran = run(spool, complete(), &show_through_settings(&d.out), &vision);
+    assert!(ran.result.show_through_dropped.is_empty(), "{}", ran.stderr);
+    assert!(
+        ran.stderr
+            .contains("show-through check: 1 side judged, 0 dropped, kept: 1 could not be judged"),
+        "{}",
+        ran.stderr
+    );
+}
+
+#[test]
+fn a_removed_word_whose_place_could_not_all_be_painted_keeps_the_side() {
+    // A band of alternating pixels around the back's first line: its place
+    // has no reliable paper colour, so the paint leaves it and the step
+    // keeps its three words. The second line's two words are removed and
+    // painted, and the page as painted would pass; the side is not judged.
+    let (front, back) = sheet_built(0.15, 0, true);
+    let pages = [
+        crate::scan::testkit::vision_page(900, 600, &["front"]),
+        crate::scan::testkit::vision_page(900, 600, &["through the paper", "a note"]),
+    ];
+    let cleared = show_through::clear([&front, &back], [&pages[0], &pages[1]], 300.0);
+    let partly = &cleared.results[1];
+    assert_eq!(partly.removed, [false, false, false, true, true]);
+    assert_eq!(partly.report.kept_unpainted, 3);
+    assert!(partly.painted.is_some());
+    let params = crate::blank::Params::default();
+    let [_, check] =
+        show_through::check_sheet([&front, &back], [&pages[0], &pages[1]], 300.0, &params);
+    assert!(
+        matches!(&check, show_through::Check::NotJudged(why) if why.contains("not all painted")),
+        "{check:?}"
+    );
+    // So does the job.
+    let vision = show_through_vision_seeing(
+        &front,
+        Sees::Lines(vec!["front".to_owned()]),
+        &back,
+        Sees::Lines(vec!["through the paper".to_owned(), "a note".to_owned()]),
+    );
+    let d = dirs();
+    let ran = run(
+        spool_with(&d.scratch, &[&front, &back], false),
+        complete(),
+        &show_through_settings(&d.out),
+        &vision,
+    );
+    assert!(ran.result.show_through_dropped.is_empty(), "{}", ran.stderr);
+}
+
+#[test]
+fn a_sheet_fed_the_other_way_up_has_its_front_judged_as_a_back_would_be() {
+    // The show-through side scanned as the front, the printed one as the
+    // back: blank apart from show-through, the front is dropped; with own
+    // strokes 40 grey levels deep where nothing is behind it, the guard
+    // keeps it.
+    let (printed, through) = sheet_with_own_marks(0.15, 0);
+    let vision = show_through_vision(&printed, &through);
+    let d = dirs();
+    let spool = spool_with(&d.scratch, &[&through, &printed], false);
+    let ran = run(spool, complete(), &show_through_settings(&d.out), &vision);
+    assert_eq!(ran.result.show_through_dropped, [1], "{}", ran.stderr);
+
+    let (printed, marked) = sheet_with_own_marks(0.15, 40);
+    let vision = show_through_vision_seeing(
+        &printed,
+        Sees::Lines(vec!["front".to_owned()]),
+        &marked,
+        Sees::Lines(vec!["through the paper".to_owned(), "a note".to_owned()]),
+    );
+    let d = dirs();
+    let spool = spool_with(&d.scratch, &[&marked, &printed], false);
+    let ran = run(spool, complete(), &show_through_settings(&d.out), &vision);
+    assert!(ran.result.show_through_dropped.is_empty(), "{}", ran.stderr);
+    assert!(
+        ran.stderr.contains(
+            "show-through check: 1 side judged, 0 dropped, kept: 1 darkness show-through does \
+             not account for"
+        ),
+        "{}",
+        ran.stderr
+    );
+}
+
+#[test]
+fn a_new_attempt_records_its_own_drops_and_clears_an_earlier_attempts() {
+    // The first attempt drops the back as show-through and records it, then
+    // cannot publish (the output folder is read-only): the spool stays. The
+    // next attempt on the same spool (as start-up recovery makes it) keeps
+    // the bleed-through, so nothing is show-through and the back, on which
+    // Vision reads words, is kept: its flags go.
+    let (front, back) = sheet_with_show_through();
+    let d = dirs();
+    let spool = spool_with(&d.scratch, &[&front, &back], false);
+    let dir = spool.dir().to_path_buf();
+    fs::set_permissions(&d.out, fs::Permissions::from_mode(0o500)).unwrap();
+    let ran = run(
+        spool,
+        complete(),
+        &show_through_settings(&d.out),
+        &show_through_vision(&front, &back),
+    );
+    fs::set_permissions(&d.out, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(ran.result.show_through_dropped, [2], "{}", ran.stderr);
+    assert!(matches!(
+        ran.result.document,
+        Document::NotPublished(NoDocument::Failed(_))
+    ));
+    let flags = |m: &Manifest| -> Vec<(bool, bool)> {
+        m.sides.iter().map(|s| (s.blank, s.show_through)).collect()
+    };
+    assert_eq!(flags(&manifest_in(&dir)), [(false, false), (true, true)]);
+
+    let spool = Spool::open(&dir, crate::spool::test_limits()).unwrap();
+    let mut s = show_through_settings(&d.out);
+    s.bleed_through = crate::bleed::Setting::Keep;
+    let ran = run(spool, complete(), &s, &show_through_vision(&front, &back));
+    assert!(ran.result.show_through_dropped.is_empty(), "{}", ran.stderr);
+    assert!(ran.result.blank_dropped.is_empty());
+    let Document::Published { pages, .. } = ran.result.document else {
+        panic!("{:?}\n{}", ran.result.document, ran.stderr)
+    };
+    assert_eq!(pages, 2);
+    assert_eq!(flags(&manifest_in(&dir)), [(false, false), (false, false)]);
+}
+
+#[test]
+fn a_side_without_a_partner_is_not_judged_and_is_kept() {
+    // The back alone, as the front of a sheet of its own.
+    let (_, back) = sheet_with_show_through();
+    let vision = show_through_vision(&[], &back);
+    let d = dirs();
+    let spool = spool_with(&d.scratch, &[TEXT_A, TEXT_B, &back], false);
+    let ran = run(spool, complete(), &show_through_settings(&d.out), &vision);
+    assert!(ran.result.show_through_dropped.is_empty(), "{}", ran.stderr);
+    assert!(ran.result.blank_dropped.is_empty());
+    assert!(!ran.stderr.contains("show-through check"), "{}", ran.stderr);
+}
+
+#[test]
+fn a_sheet_that_cannot_be_told_is_not_judged_and_is_kept() {
+    let (front, back) = sheet_with_show_through();
+    let vision = show_through_vision(&front, &back);
+    let d = dirs();
+    let spool = spool_with(&d.scratch, &[&front, &back], false);
+    // The manifest says the back is the front of a second sheet: no sheet
+    // pairs.
+    let dir = spool.dir().to_path_buf();
+    drop(spool);
+    let mut manifest = manifest_in(&dir);
+    manifest.sides[1].sheet = 2;
+    manifest.sides[1].face = Side::A;
+    fs::write(dir.join(MANIFEST_NAME), manifest.to_json()).unwrap();
+    let spool = Spool::open(&dir, crate::spool::test_limits()).unwrap();
+    let ran = run(spool, complete(), &show_through_settings(&d.out), &vision);
+    assert!(ran.result.show_through_dropped.is_empty(), "{}", ran.stderr);
+    assert!(ran.result.blank_dropped.is_empty());
+    assert!(!ran.stderr.contains("show-through check"), "{}", ran.stderr);
+}
+
+#[test]
+fn a_failed_vision_read_of_either_side_keeps_the_side() {
+    let (front, back) = sheet_with_show_through();
+    // The partner cannot be read: the side is not judged.
+    let back_words = || Sees::Lines(vec!["through the paper".to_owned()]);
+    let vision = show_through_vision_seeing(&front, Sees::Fails, &back, back_words());
+    let d = dirs();
+    let spool = spool_with(&d.scratch, &[&front, &back], false);
+    let ran = run(spool, complete(), &show_through_settings(&d.out), &vision);
+    assert!(ran.result.show_through_dropped.is_empty(), "{}", ran.stderr);
+    assert!(
+        ran.stderr
+            .contains("show-through check: 1 side judged, 0 dropped, kept: 1 could not be judged"),
+        "{}",
+        ran.stderr
+    );
+    // The side itself cannot be read: it is kept, and said so.
+    let vision = show_through_vision_seeing(
+        &front,
+        Sees::Lines(vec!["front".to_owned()]),
+        &back,
+        Sees::Fails,
+    );
+    let d = dirs();
+    let spool = spool_with(&d.scratch, &[&front, &back], false);
+    let ran = run(spool, complete(), &show_through_settings(&d.out), &vision);
+    assert!(ran.result.show_through_dropped.is_empty(), "{}", ran.stderr);
+    assert!(ran.result.blank_dropped.is_empty());
+    assert!(
+        ran.result
+            .warnings
+            .iter()
+            .any(|w| w == "side 2: Vision could not confirm the blank side; the side is kept"),
+        "{:?}",
+        ran.result.warnings
+    );
+}
+
+#[test]
+fn with_bleed_through_kept_show_through_mode_drops_no_show_through() {
+    let (front, back) = sheet_with_show_through();
+    let vision = show_through_vision(&front, &back);
+    let d = dirs();
+    let mut s = show_through_settings(&d.out);
+    s.bleed_through = crate::bleed::Setting::Keep;
+    let ran = run(
+        spool_with(&d.scratch, &[&front, &back], false),
+        complete(),
+        &s,
+        &vision,
+    );
+    assert!(ran.result.show_through_dropped.is_empty(), "{}", ran.stderr);
+    assert!(ran.result.blank_dropped.is_empty());
+    assert!(!ran.stderr.contains("show-through check"), "{}", ran.stderr);
+    // As `ocr`: the candidate is read in the blank check, and not again.
+    assert_eq!(vision.images_asked(), 2);
+    assert!(vision.was_asked_about(&front));
+}
+
+/// What the blank check did in a run: the sides dropped as blank and as
+/// show-through, the pages of the document, and what Vision was asked.
+fn blank_check_outcome(
+    ran: &Ran,
+    vision: &FakeVision,
+) -> (Vec<usize>, Vec<usize>, usize, usize, usize) {
+    let Document::Published { pages, .. } = ran.result.document else {
+        panic!("{:?}\n{}", ran.result.document, ran.stderr)
+    };
+    assert!(
+        !ran.stderr.contains("show-through check"),
+        "no side was judged: {}",
+        ran.stderr
+    );
+    (
+        ran.result.blank_dropped.clone(),
+        ran.result.show_through_dropped.clone(),
+        pages,
+        vision.calls(),
+        vision.images_asked(),
+    )
+}
+
+/// A job the show-through rule cannot judge: its sides, whether it is
+/// duplex, its `--bleed-through`, and the sides it drops as blank.
+type UnjudgedJob<'a> = (&'a [&'a [u8]], bool, crate::bleed::Setting, &'a [usize]);
+
+#[test]
+fn a_side_the_show_through_rule_cannot_judge_is_judged_exactly_as_under_ocr() {
+    use crate::bleed::Setting::{Keep, Remove};
+    // `show-through` needs a partner on the sheet and `--bleed-through
+    // remove`. Without them a pixel-blank side is dropped only if Vision
+    // finds no word on it (never kept for other reasons, never dropped for
+    // show-through), as under `ocr`: the same sides dropped, the same
+    // document, the same Vision calls.
+    let (front, back) = sheet_with_show_through();
+    let words = |vision: &FakeVision| {
+        vision.sees(&front, 900, 600, Sees::Lines(vec!["front".to_owned()]));
+        vision.sees(
+            &back,
+            900,
+            600,
+            Sees::Lines(vec!["through the paper".to_owned()]),
+        );
+    };
+    let cases: [UnjudgedJob; 6] = [
+        // A single-sided job: every side its sheet's only face.
+        (&[TEXT_A, BLANK, &back], false, Remove, &[2]),
+        (&[&front, &back, BLANK], false, Remove, &[3]),
+        // An unpaired side after a sheet of two pages.
+        (&[TEXT_A, TEXT_B, BLANK], true, Remove, &[3]),
+        (&[TEXT_A, TEXT_B, &back], true, Remove, &[]),
+        // `--bleed-through keep`: sheets are not paired.
+        (&[&front, &back], true, Keep, &[]),
+        (&[TEXT_A, BLANK], true, Keep, &[2]),
+    ];
+    for (k, (sides, duplex, bleed_through, dropped)) in cases.into_iter().enumerate() {
+        let mut outcomes = Vec::new();
+        for mode in [BlankCheck::ShowThrough, BlankCheck::Ocr] {
+            let d = dirs();
+            let vision = FakeVision::standard();
+            words(&vision);
+            let spool = if duplex {
+                spool_with(&d.scratch, sides, false)
+            } else {
+                simplex_spool(&d.scratch, sides)
+            };
+            let mut s = show_through_settings(&d.out);
+            s.blank_check = mode;
+            s.bleed_through = bleed_through;
+            let ran = run(spool, complete(), &s, &vision);
+            let outcome = blank_check_outcome(&ran, &vision);
+            assert_eq!(outcome.0, dropped, "case {k}, {mode:?}: {}", ran.stderr);
+            assert!(outcome.1.is_empty(), "case {k}, {mode:?}: {}", ran.stderr);
+            outcomes.push(outcome);
+        }
+        assert_eq!(outcomes[0], outcomes[1], "case {k}");
+    }
+}
+
+#[test]
+fn a_stop_during_the_blank_check_drops_nothing_as_show_through() {
+    let (front, back) = sheet_with_show_through();
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let vision = show_through_vision(&front, &back).stopping(&stop);
+    let d = dirs();
+    let mut s = show_through_settings(&d.out);
+    s.stop = Some(&*stop);
+    let ran = run(
+        spool_with(&d.scratch, &[&front, &back], false),
+        complete(),
+        &s,
+        &vision,
+    );
+    assert!(stop.load(Ordering::SeqCst));
+    assert!(ran.result.show_through_dropped.is_empty(), "{}", ran.stderr);
+    assert_eq!(
+        ran.result.document,
+        Document::NotPublished(NoDocument::Deferred)
+    );
+    assert!(!ran.stderr.contains("show-through check"), "{}", ran.stderr);
 }
 
 #[test]
@@ -2015,17 +2745,35 @@ fn the_pixel_rule_judges_sides_in_parallel_with_the_verdicts_of_one_thread_in_or
         max_dark_fraction: crate::blank::MAX_DARK_FRACTION,
         ..crate::blank::Params::default()
     };
-    let serial = super::judge_sides(&spool, &records, &params, 1, None);
-    assert_eq!(serial.len(), 12);
-    assert!(serial[2].is_err(), "{serial:?}");
-    assert!(serial.contains(&Ok(true)), "{serial:?}");
-    assert!(serial.contains(&Ok(false)), "{serial:?}");
-    for workers in [0, 2, 3, 8, 64] {
-        assert_eq!(
-            super::judge_sides(&spool, &records, &params, workers, None),
-            serial,
-            "{workers} workers"
-        );
+    for show_through in [false, true] {
+        let serial = super::judge_sides(&spool, &records, &params, show_through, 1, None);
+        assert_eq!(serial.len(), 12);
+        assert!(serial[2].is_err(), "{serial:?}");
+        let pixels: Vec<super::Pixels> = serial
+            .iter()
+            .filter_map(|v| v.as_ref().ok().map(|(p, _)| *p))
+            .collect();
+        assert!(pixels.contains(&super::Pixels::Blank), "{pixels:?}");
+        assert!(pixels.contains(&super::Pixels::Ink), "{pixels:?}");
+        // `ocr` and `pixels` ask the pixel rule only for candidates: no
+        // faint sides, no digests.
+        let digests = serial
+            .iter()
+            .filter(|v| v.as_ref().is_ok_and(|(_, d)| d.is_some()))
+            .count();
+        if show_through {
+            assert_eq!(digests, 11);
+        } else {
+            assert!(!pixels.contains(&super::Pixels::Faint));
+            assert_eq!(digests, 0);
+        }
+        for workers in [0, 2, 3, 8, 64] {
+            assert!(
+                super::judge_sides(&spool, &records, &params, show_through, workers, None)
+                    == serial,
+                "{workers} workers"
+            );
+        }
     }
 }
 

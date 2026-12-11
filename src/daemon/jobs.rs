@@ -44,7 +44,7 @@ use crate::bleed;
 use crate::esci2::session::{ScanLimits, sleep_idle};
 use crate::namegen::NameModel;
 use crate::orient;
-use crate::pipeline::cli::{Recognize, vision_recognize};
+use crate::pipeline::cli::{Recognize, vision_recognize_until};
 use crate::reader::Reader;
 use crate::scan::acquire::{Acquired, acquire, scan_params};
 use crate::scan::cli::{check_out_dir, connect_addr, create_spool};
@@ -222,6 +222,7 @@ fn not_started(why: String) -> JobResult {
         },
         sides_scanned: 0,
         blank_dropped: Vec::new(),
+        show_through_dropped: Vec::new(),
         document: Document::NotPublished(NoDocument::NothingScanned),
         spool: SpoolFate::Removed,
         warnings: Vec::new(),
@@ -369,6 +370,8 @@ pub fn real_job(settings: Arc<JobSettings>, stop: Arc<AtomicBool>, log: Arc<dyn 
             return JobEnd::Done(Box::new(not_started(damaged.to_string())));
         }
         let mut idle = sleep_idle;
+        // Vision stops reading when the daemon is asked to stop.
+        let recognize = |images: &[Vec<u8>]| vision_recognize_until(images, &stop);
         run_job(
             &settings,
             &stop,
@@ -376,7 +379,7 @@ pub fn real_job(settings: Arc<JobSettings>, stop: Arc<AtomicBool>, log: Arc<dyn 
             JobHooks {
                 connect: connect_addr,
                 scanner_name: &scanner_name::lookup_addr,
-                recognize: &vision_recognize,
+                recognize: &recognize,
                 now: &local_now,
                 idle: &mut idle,
                 free_space: None,

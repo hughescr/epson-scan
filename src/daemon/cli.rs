@@ -18,7 +18,8 @@
 //!              [--ovis-spec | --no-ovis-spec]
 //!              [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS]
 //!              [--keep-spool] [--on-failure publish-partial|keep-spool]
-//!              [--blank-check ocr|pixels] [--blank-threshold X] [--strict]
+//!              [--blank-check show-through|ocr|pixels]
+//!              [--blank-threshold X] [--strict]
 //! scand install-agent [--dry-run] [--config FILE]
 //! scand uninstall-agent
 //! ```
@@ -80,7 +81,7 @@ use crate::discover::mdns::MdnsDiscovery;
 use crate::discover::{Discovery, Endpoint, StaticHost};
 use crate::escl::https::HttpsStatusClient;
 use crate::notify::{Fanout, LogNotifier, MacNotifier, Notice, Notifier};
-use crate::pipeline::cli::vision_recognize;
+use crate::pipeline::cli::vision_recognize_until;
 use crate::scan::cli::check_out_dir;
 use crate::scan::name::local_now;
 use crate::vision::{self, health};
@@ -104,7 +105,9 @@ const DAEMON_USAGE: &str = "usage: scand daemon [--config FILE] [--print-config]
 [--paddle-min-pixels N] [--paddle-strip-lines N] [--paddle-request-items N]\n  \
 [--ovis-glyph-px N] [--ovis-compact] [--ovis-spec | --no-ovis-spec]\n  \
 [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS] [--keep-spool]\n  \
-[--on-failure publish-partial|keep-spool] [--blank-check ocr|pixels] [--blank-threshold X] [--strict]\n  \
+[--on-failure publish-partial|keep-spool]\n  \
+[--blank-check show-through|ocr|pixels]\n  \
+[--blank-threshold X] [--strict]\n  \
 [--allow-damaged-vision] [--recover-missed | --no-recover-missed] [--bleed-through remove|keep]\n  \
 [--vision-timeout SECS]";
 
@@ -474,10 +477,12 @@ fn run_recovery(
         .name("scand-recovery".to_owned())
         .spawn(move || {
             let mut notifier = make_notifier(notify, &worker_log);
+            // Vision stops reading when the daemon is asked to stop.
+            let recognize = |images: &[Vec<u8>]| vision_recognize_until(images, &worker_stop);
             recover(
                 &spool_dir,
                 &worker_settings,
-                &vision_recognize,
+                &recognize,
                 &worker_stop,
                 &mut notifier,
                 &*worker_log,

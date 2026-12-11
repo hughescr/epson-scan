@@ -1,5 +1,6 @@
 //! Measurement driver for the bleed-through step ([`scand::bleed`],
-//! [`scand::pipeline::sheets`]).
+//! [`scand::pipeline::sheets`]) and the show-through blank check
+//! ([`scand::blank::show_through`]).
 //!
 //! ```text
 //! bleed_eval [--dpi N] [--truth] [--no-paint] [--features FILE.tsv]
@@ -13,39 +14,70 @@
 //! only: Vision's words, the words judged bleed-through, the words removed,
 //! and the time taken. Nothing read from a page is printed, so it may be run
 //! on private scans. `--no-paint` clears as a run with no reader does
-//! (nothing painted).
+//! (nothing painted); the show-through check, which always paints, is then
+//! not measured. A pair with a side Vision could not read is skipped; the
+//! failed reads and the skipped pairs are counted apart.
 //!
 //! With `--truth`, each image has an `IMAGE.ink.png` beside it (written by
-//! `synth duplex`: per pixel 0 where the side's own print is, 128 where only
-//! the other side's is, 255 elsewhere). Each Vision word is labelled by the
-//! ink in its box: `mixed` if it holds at least 8 pixels of its own print
-//! and at least 8 of the other side's, `real` if it holds at least 8 of its
-//! own print, `bleed` if at least 8 of the other side's, else `noise`. A
-//! removed `real` or `mixed` word is a real loss. The table gives each class
-//! in total, removed and left. Two outcome measures follow: page survival
-//! (the sides the blank check of `scand scan` would drop, with
-//! `--blank-check ocr`: a pixel-rule candidate on which Vision found no
-//! words; and how many of those hold print of their own) and the readers'
-//! view after the paint (the side's own print pixels that were painted, and
-//! the `real` and `mixed` words that lost any of them; the other side's
-//! show-through pixels that were painted, of all of them).
+//! `synth duplex`: per pixel 0 where the side's own print or mark is, 128
+//! where only the other side's print or mark is, 255 elsewhere) and an
+//! `IMAGE.truth.json`; a missing or malformed one ends the run with an
+//! error. Each Vision word is labelled by the ink in its box: `mixed` if it
+//! holds at least 8 pixels of its own print and at least 8 of the other
+//! side's, `real` if it holds at least 8 of its own print, `bleed` if at
+//! least 8 of the other side's, else `noise`. A removed `real` or `mixed`
+//! word is a real loss. The table gives each class in total, removed and
+//! left. Two outcome measures follow: page survival (the sides the blank
+//! check of `scand scan` would drop, with `--blank-check ocr`: a pixel-rule
+//! candidate on which Vision found no words; and how many of those hold
+//! print of their own) and the readers' view after the paint (the side's own
+//! print pixels that were painted, and the `real` and `mixed` words that
+//! lost any of them; the other side's show-through pixels that were
+//! painted, of all of them).
+//!
+//! Every sheet is also put through the blank check of `--blank-check
+//! show-through` as `scand scan` does it ([`show_through`]: the pixel rule
+//! and its pre-check, Vision's words, the sheet gate
+//! [`show_through::judgeable`], the sheet cleared once by
+//! [`show_through::clear`], each side decided by [`show_through::check_side`]
+//! with its own-mark guard ([`show_through::Cleared::own_marks`]) and the
+//! pixel rule on the painted page, and the sheet guards of
+//! [`show_through::drops`]), with the default thresholds; and, to show what
+//! the guard does, `show-through` without it. The time the guard takes
+//! (single-threaded; nothing else runs meanwhile) and the wall and CPU time
+//! (`ps`) of Vision's reads are printed. With `--truth`, from
+//! `IMAGE.truth.json`:
+//!
+//! - per bleed strength, the blank backs (no print of their own) and the
+//!   printed sides, how many of each each mode drops, and why the blank
+//!   backs that `show-through` keeps are kept;
+//! - per mark (a stamped word, or pen strokes that are no text), where it
+//!   lies against the other side's print (over it, near it, on bare paper)
+//!   and its contrast, the marked backs (blank paper with one faint mark of
+//!   their own, `synth duplex`): how many Vision read a word of the mark on,
+//!   and how many each mode drops; then every marked back `show-through`
+//!   with the guard still drops, and what let it go (the plain blank check,
+//!   or the guard's largest group and the checks after it);
+//! - what the paint did to the marks.
 //!
 //! `--features FILE` writes one row per judged word: its label and the
 //! rule's measurements (no text, no boxes).
 //!
 //! `BLEED_NCC`, `BLEED_PEAK`, `BLEED_RATIO`, `BLEED_SOURCE`, `BLEED_SEARCH`,
 //! `BLEED_MARGIN`, `BLEED_REST`, `BLEED_BLOB_LEVEL` and `BLEED_BLOB`
-//! override the rule's thresholds.
+//! override the rule's thresholds for the step's own measurement; the
+//! show-through check uses the defaults, as `scand` does.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use scand::blank;
+use scand::blank::{self, show_through};
 use scand::bleed::Params;
 use scand::imageio::{DecodedImage, PixelRect};
 use scand::layout;
@@ -62,17 +94,479 @@ fn param(name: &str, default: f64) -> f64 {
 }
 
 /// Whether the blank check's pixel rule makes the image a blank candidate,
-/// as `scand scan` judges it (default threshold).
-fn blank_candidate(bytes: &[u8]) -> Result<bool, String> {
+/// and whether it may be blank apart from show-through, as `scand scan`
+/// judges it (default threshold).
+fn pixel_verdict(bytes: &[u8]) -> Result<(bool, bool), String> {
     let image = DecodedImage::decode(bytes).map_err(|e| e.to_string())?;
     let thumb = image
         .thumbnail_gray(blank::THUMB_SIDE)
         .map_err(|e| e.to_string())?;
-    Ok(blank::assess(&thumb, &blank::Params::default()).is_blank())
+    let params = blank::Params::default();
+    Ok((
+        blank::assess(&thumb, &params).is_blank(),
+        show_through::may_be_show_through(&thumb, &params),
+    ))
 }
 
-/// The ink labels of an image (`IMAGE.ink.png`: 0 own print, 128 the other
-/// side's, 255 none).
+/// What `synth duplex` wrote beside an image (`IMAGE.truth.json`).
+struct Truth {
+    /// The bleed strength, as text.
+    strength: String,
+    /// What the side is.
+    kind: Kind,
+}
+
+/// What a side of the synthetic set is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Blank paper.
+    Blank,
+    /// Blank paper with one faint mark of its own.
+    Marked(Mark),
+    /// A printed page: plain, faded to 0.3 contrast, or light grey text.
+    Printed,
+    Faded,
+    Grey,
+}
+
+/// A mark of a back's own.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Mark {
+    /// A stamped word (text), or pen strokes (no text).
+    text: bool,
+    /// Where it lies against the other side's print.
+    place: Place,
+    /// Grey levels below the paper where its ink is full.
+    contrast: u64,
+}
+
+/// Where a mark lies against the other side's print seen from behind.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Place {
+    /// At least a fifth of its ink within 3 px of that print.
+    OverPrint,
+    /// Some of its ink within 12 px of it, under a fifth within 3 px.
+    Near,
+    /// None of its ink within 12 px of it.
+    Bare,
+}
+
+impl Mark {
+    fn kind(self) -> &'static str {
+        if self.text { "stamp" } else { "strokes" }
+    }
+
+    fn place(self) -> &'static str {
+        match self.place {
+            Place::OverPrint => "over print",
+            Place::Near => "near print",
+            Place::Bare => "bare paper",
+        }
+    }
+}
+
+impl Truth {
+    /// The truth record of the image at `path`.
+    ///
+    /// # Errors
+    /// A missing, unreadable or malformed record, or one without a field
+    /// the tables need.
+    fn read(path: &Path) -> Result<Self, String> {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".truth.json");
+        let name = PathBuf::from(name);
+        let shown = name.display();
+        let text = fs::read_to_string(&name).map_err(|e| format!("{shown}: {e}"))?;
+        let v: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| format!("{shown}: {e}"))?;
+        let strength = v
+            .get("strength")
+            .and_then(serde_json::Value::as_f64)
+            .ok_or_else(|| format!("{shown}: no strength"))?;
+        let page = match v.get("page") {
+            Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(p)) => Some(p.as_str()),
+            _ => return Err(format!("{shown}: no page")),
+        };
+        let faded = v
+            .get("faded")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or_else(|| format!("{shown}: no faded"))?;
+        let kind = match v.get("marks") {
+            Some(serde_json::Value::Null) => match page {
+                None => Kind::Blank,
+                Some("grey_text") => Kind::Grey,
+                Some(_) if faded => Kind::Faded,
+                Some(_) => Kind::Printed,
+            },
+            Some(m) => {
+                let field = |key: &str| {
+                    m.get(key).ok_or_else(|| {
+                        format!("{shown}: marks without {key} (regenerate with `synth duplex`)")
+                    })
+                };
+                let contrast = field("contrast")?
+                    .as_u64()
+                    .ok_or_else(|| format!("{shown}: marks.contrast"))?;
+                let text = match field("kind")?.as_str() {
+                    Some("stamp") => true,
+                    Some("strokes") => false,
+                    _ => return Err(format!("{shown}: marks.kind")),
+                };
+                let over = field("over_print")?
+                    .as_f64()
+                    .ok_or_else(|| format!("{shown}: marks.over_print"))?;
+                let bare = field("bare")?
+                    .as_bool()
+                    .ok_or_else(|| format!("{shown}: marks.bare"))?;
+                let place = if bare {
+                    Place::Bare
+                } else if over >= 0.2 {
+                    Place::OverPrint
+                } else {
+                    Place::Near
+                };
+                if page.is_some() {
+                    return Err(format!("{shown}: a marked side with a page"));
+                }
+                Kind::Marked(Mark {
+                    text,
+                    place,
+                    contrast,
+                })
+            }
+            None => return Err(format!("{shown}: no marks")),
+        };
+        Ok(Self {
+            strength: format!("{strength:.2}"),
+            kind,
+        })
+    }
+}
+
+/// The blank-check modes measured on the show-through check: `show-through`
+/// with the own-mark guard as `scand` has it, and without it.
+const MODES: [&str; 2] = ["show-through", "show-through, no guard"];
+
+/// Whether each mode of [`MODES`] has the guard.
+const GUARDED: [bool; 2] = [true, false];
+
+/// What the guard found on one side.
+struct Guard {
+    /// Its verdict: a mark of the side's own, none, or why it could not be
+    /// measured.
+    marks: Result<bool, String>,
+    /// The largest groups at the guard's level, with the strength fitted,
+    /// when it was measured.
+    measured: Option<(show_through::guard::Groups, f32)>,
+}
+
+/// What the show-through modes do with one sheet's two sides (front, back).
+struct Modes {
+    /// Per mode of [`MODES`], per side: `Some(true)` dropped as blank (the
+    /// pixel rule, no words), `Some(false)` dropped as blank apart from
+    /// show-through, `None` kept.
+    out: [[Option<bool>; 2]; 2],
+    /// Per mode, per side: the check, if the side was judged.
+    checks: [[Option<show_through::Check>; 2]; 2],
+    /// The sides dropped as blank (the pixel rule, no words).
+    plain: Vec<usize>,
+    /// The sheet as [`show_through::clear`] cleared it, if it was cleared.
+    cleared: Option<show_through::Cleared>,
+    /// Per side, the guard, if a mode asked it.
+    guard: [Option<Guard>; 2],
+}
+
+impl Modes {
+    /// Mode `m`'s drops from its checks ([`show_through::drops`]).
+    fn decide(&mut self, m: usize) {
+        let judged: Vec<show_through::Judged> = (0..2)
+            .filter_map(|k| {
+                self.checks[m][k].clone().map(|check| show_through::Judged {
+                    side: k,
+                    partner: 1 - k,
+                    check,
+                })
+            })
+            .collect();
+        let dropped = show_through::drops(&judged, &self.plain);
+        for (k, slot) in self.out[m].iter_mut().enumerate() {
+            *slot = if self.plain.contains(&k) {
+                Some(true)
+            } else if dropped.contains(&k) {
+                Some(false)
+            } else {
+                None
+            };
+        }
+    }
+
+    /// The painted page of side `k`, if the sheet was cleared and the side
+    /// painted.
+    fn painted(&self, k: usize) -> Option<&[u8]> {
+        self.cleared
+            .as_ref()
+            .and_then(|c| c.results[k].painted.as_ref())
+            .map(|p| &p.bytes[..])
+    }
+
+    /// What let side `k` go under mode `m`, if it is dropped (no page text).
+    fn how_dropped(&self, m: usize, k: usize) -> Option<String> {
+        if self.out[m][k]? {
+            return Some("the plain blank check (a pixel-rule candidate, no words)".to_owned());
+        }
+        let mut how = String::new();
+        if let Some(Guard {
+            measured: Some((groups, strength)),
+            ..
+        }) = &self.guard[k]
+        {
+            let _ = write!(
+                how,
+                "guard: largest group {} px painted, {} px unpainted at {} grey levels \
+                 (under {}; strength {strength:.2}); ",
+                groups.painted,
+                groups.unpainted,
+                show_through::GUARD_LEVEL,
+                show_through::GUARD_GROUP
+            );
+        }
+        how.push_str("the painted page passes the pixel rule");
+        Some(how)
+    }
+}
+
+/// The guard of side `k` of `cleared`, measured once into `slot` (its time
+/// added to `time`).
+fn guard_of<'a>(
+    slot: &'a mut Option<Guard>,
+    cleared: &show_through::Cleared,
+    k: usize,
+    params: &blank::Params,
+    time: &mut Duration,
+) -> &'a Guard {
+    slot.get_or_insert_with(|| {
+        // What `Cleared::own_marks` does, once, with the groups kept.
+        let at = Instant::now();
+        let residual = cleared.residual(k, params);
+        let marks = residual
+            .as_ref()
+            .map(show_through::holds_marks)
+            .map_err(Clone::clone);
+        *time += at.elapsed();
+        let measured = residual
+            .ok()
+            .map(|r| (r.largest(show_through::GUARD_LEVEL), r.relation.strength));
+        Guard { marks, measured }
+    })
+}
+
+/// What the show-through modes do with one sheet: the sheet gated and
+/// cleared once, each side decided under each mode. The guard's time is
+/// added to `guard_time`.
+fn show_through_modes(
+    images: [&[u8]; 2],
+    pages: [&vision::Page; 2],
+    dpi: f64,
+    guard_time: &mut Duration,
+) -> Modes {
+    let params = blank::Params::default();
+    let words = pages.map(|p| p.lines.iter().map(|l| l.words.len()).sum::<usize>());
+    let pixels = images.map(|bytes| pixel_verdict(bytes).unwrap_or((false, false)));
+    let plain: Vec<usize> = (0..2).filter(|&k| pixels[k].0 && words[k] == 0).collect();
+    let wanted: Vec<usize> = (0..2)
+        .filter(|&k| (pixels[k].0 || pixels[k].1) && !plain.contains(&k))
+        .collect();
+    let gate = show_through::judgeable(images, pages);
+    let cleared = (gate.is_ok() && wanted.iter().any(|&k| words[k] > 0))
+        .then(|| show_through::clear(images, pages, dpi));
+    let mut modes = Modes {
+        out: [[None; 2]; 2],
+        checks: Default::default(),
+        plain,
+        cleared: None,
+        guard: [None, None],
+    };
+    let mut passes: [Option<Result<bool, String>>; 2] = [None, None];
+    for (m, guarded) in GUARDED.into_iter().enumerate() {
+        for &k in &wanted {
+            let check = match (&gate, &cleared) {
+                (Err(why), _) => show_through::Check::NotJudged(why.clone()),
+                (Ok(()), Some(cleared)) if words[k] > 0 => {
+                    let guard = &mut modes.guard[k];
+                    let pass = &mut passes[k];
+                    show_through::check_side(
+                        &cleared.results[k],
+                        || {
+                            if guarded {
+                                guard_of(guard, cleared, k, &params, guard_time)
+                                    .marks
+                                    .clone()
+                            } else {
+                                Ok(false)
+                            }
+                        },
+                        |bytes| {
+                            pass.get_or_insert_with(|| {
+                                show_through::passes_pixel_rule(bytes, &params)
+                            })
+                            .clone()
+                        },
+                    )
+                }
+                _ => show_through::Check::NoWords,
+            };
+            modes.checks[m][k] = Some(check);
+        }
+    }
+    modes.cleared = cleared;
+    for m in 0..MODES.len() {
+        modes.decide(m);
+    }
+    modes
+}
+
+/// The CPU time this process has used so far (`ps`), if it could be read.
+fn process_cpu() -> Option<Duration> {
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-o", "time=", "-p", &std::process::id().to_string()])
+        .output()
+        .ok()?;
+    let text = String::from_utf8(out.stdout).ok()?;
+    let mut seconds = 0.0;
+    for part in text.trim().split(':') {
+        seconds = seconds * 60.0 + part.parse::<f64>().ok()?;
+    }
+    Some(Duration::from_secs_f64(seconds))
+}
+
+/// The time Vision took to read pages: how many, wall, CPU (`None` once a
+/// reading of the CPU time failed).
+struct Timing {
+    pages: usize,
+    wall: Duration,
+    cpu: Option<Duration>,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            pages: 0,
+            wall: Duration::ZERO,
+            cpu: Some(Duration::ZERO),
+        }
+    }
+}
+
+impl Timing {
+    fn add(&mut self, pages: usize, wall: Duration, cpu: Option<Duration>) {
+        self.pages += pages;
+        self.wall += wall;
+        self.cpu = self.cpu.zip(cpu).map(|(a, b)| a + b);
+    }
+
+    /// Wall and CPU seconds in all and per `per` (a count of `what`).
+    fn line(&self, per: usize, what: &str) -> String {
+        #[allow(clippy::cast_precision_loss)]
+        let per_f = per.max(1) as f64;
+        let cpu = self.cpu.map_or_else(
+            || "CPU not measured".to_owned(),
+            |c| {
+                format!(
+                    "CPU {:.1} s ({:.2} s per {what})",
+                    c.as_secs_f64(),
+                    c.as_secs_f64() / per_f
+                )
+            },
+        );
+        format!(
+            "{} pages; wall {:.1} s ({:.2} s per {what}); {cpu}",
+            self.pages,
+            self.wall.as_secs_f64(),
+            self.wall.as_secs_f64() / per_f
+        )
+    }
+}
+
+/// Per bleed strength (or per mark): the sides, and what each blank-check
+/// mode drops of them.
+#[derive(Default)]
+struct Survival {
+    sides: usize,
+    /// Dropped by `ocr`.
+    ocr: usize,
+    /// Per mode of [`MODES`]: dropped as blank, as blank apart from
+    /// show-through.
+    dropped: [[usize; 2]; 2],
+    /// Why the sides that `show-through` keeps are kept, by kind.
+    kept: BTreeMap<&'static str, usize>,
+    /// Marked backs: those on which Vision read a word over the mark.
+    read: usize,
+}
+
+impl Survival {
+    fn add(&mut self, ocr: bool, modes: &Modes, side: usize) {
+        self.sides += 1;
+        self.ocr += usize::from(ocr);
+        for (m, counts) in self.dropped.iter_mut().enumerate() {
+            match modes.out[m][side] {
+                Some(true) => counts[0] += 1,
+                Some(false) => counts[1] += 1,
+                None => {}
+            }
+        }
+        if modes.out[0][side].is_none() {
+            let why = modes.checks[0][side]
+                .as_ref()
+                .map_or(Some("not a candidate"), show_through::Check::kept_because)
+                .unwrap_or("its partner is clean too");
+            *self.kept.entry(why).or_default() += 1;
+        }
+    }
+
+    /// A mode's drops as `total (blank + show-through only)`.
+    fn cell(&self, m: usize) -> String {
+        let [plain, through] = self.dropped[m];
+        format!("{} ({plain} + {through})", plain + through)
+    }
+
+    /// Every mode's cell.
+    fn cells(&self) -> String {
+        (0..MODES.len())
+            .map(|m| self.cell(m))
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
+
+    /// Why the sides `show-through` keeps are kept.
+    fn kept(&self) -> String {
+        if self.kept.is_empty() {
+            return "-".to_owned();
+        }
+        let kept: Vec<String> = self
+            .kept
+            .iter()
+            .map(|(why, n)| format!("{n} {why}"))
+            .collect();
+        kept.join(", ")
+    }
+}
+
+/// Per mark, what the paint did to the marks of the marked backs.
+#[derive(Default)]
+struct Marks {
+    backs: usize,
+    /// Backs whose page the show-through check painted (from the paint's
+    /// result).
+    painted: usize,
+    /// Backs on which the bleed-through rule removed words of the mark
+    /// (words with ink of their own), and how many words.
+    removed_backs: usize,
+    removed_words: usize,
+}
+
+/// The ink labels of an image (`IMAGE.ink.png`: 0 own print or mark, 128
+/// the other side's, 255 none).
 struct Ink {
     px: Vec<u8>,
     width: usize,
@@ -192,6 +686,96 @@ impl Ink {
     }
 }
 
+/// What the show-through tables gather (`--truth`).
+#[derive(Default)]
+struct Tables {
+    /// Per bleed strength.
+    blank_backs: BTreeMap<String, Survival>,
+    printed_sides: BTreeMap<String, Survival>,
+    /// Per mark.
+    marked_backs: BTreeMap<Mark, Survival>,
+    marks: BTreeMap<Mark, Marks>,
+    /// Every marked back a mode with the guard drops: the image's name, the
+    /// mark, the mode, what let it go.
+    let_go: Vec<(String, Mark, &'static str, String)>,
+}
+
+/// The show-through tables (`--truth`). Counts only.
+fn print_tables(t: &Tables) {
+    let modes: Vec<String> = MODES.iter().map(|m| format!("dropped, {m}")).collect();
+    let rule = |n: usize| format!("|{}", "---|".repeat(n));
+    println!(
+        "| strength | blank backs | dropped, ocr | {} | blank backs {} keeps, why |",
+        modes.join(" | "),
+        MODES[0],
+    );
+    println!("{}", rule(4 + MODES.len()));
+    for (strength, s) in &t.blank_backs {
+        println!(
+            "| {strength} | {} | {} | {} | {} |",
+            s.sides,
+            s.ocr,
+            s.cells(),
+            s.kept()
+        );
+    }
+    println!(
+        "| strength | printed sides | dropped, ocr | {} |",
+        modes.join(" | ")
+    );
+    println!("{}", rule(3 + MODES.len()));
+    for (strength, s) in &t.printed_sides {
+        println!("| {strength} | {} | {} | {} |", s.sides, s.ocr, s.cells());
+    }
+    println!(
+        "| mark | place | contrast | marked backs | mark read by Vision | dropped, ocr | {} | {} keeps, why |",
+        modes.join(" | "),
+        MODES[0],
+    );
+    println!("{}", rule(7 + MODES.len()));
+    for (mark, s) in &t.marked_backs {
+        println!(
+            "| {} | {} | {} | {} | {} | {} | {} | {} |",
+            mark.kind(),
+            mark.place(),
+            mark.contrast,
+            s.sides,
+            s.read,
+            s.ocr,
+            s.cells(),
+            s.kept()
+        );
+    }
+    println!("marked backs the guarded mode drops, and what let each go:");
+    if t.let_go.is_empty() {
+        println!("- none");
+    }
+    for (name, mark, mode, how) in &t.let_go {
+        println!(
+            "- {name} ({}, {}, {}): {mode}: {how}",
+            mark.kind(),
+            mark.place(),
+            mark.contrast
+        );
+    }
+    println!(
+        "| mark | place | contrast | marked backs | painted | with words of the mark removed as show-through (words) |"
+    );
+    println!("{}", rule(6));
+    for (mark, s) in &t.marks {
+        println!(
+            "| {} | {} | {} | {} | {} | {} ({}) |",
+            mark.kind(),
+            mark.place(),
+            mark.contrast,
+            s.backs,
+            s.painted,
+            s.removed_backs,
+            s.removed_words
+        );
+    }
+}
+
 const REAL: usize = 0;
 const MIXED: usize = 1;
 const BLEED: usize = 2;
@@ -239,6 +823,24 @@ fn main() -> ExitCode {
             .unwrap_or(defaults.max_blob),
     };
     let paths: Vec<PathBuf> = args.iter().map(PathBuf::from).collect();
+    // The truth records first: a bad one ends the run before Vision. The
+    // ink labels are read side by side (a full-size image each), and a bad
+    // one ends the run there.
+    let labels: Vec<Option<Truth>> = if with_truth {
+        let mut labels = Vec::with_capacity(paths.len());
+        for path in &paths {
+            match Truth::read(path) {
+                Ok(truth) => labels.push(Some(truth)),
+                Err(e) => {
+                    eprintln!("--truth: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        labels
+    } else {
+        paths.iter().map(|_| None).collect()
+    };
     let images: Vec<Vec<u8>> = match paths.iter().map(fs::read).collect() {
         Ok(images) => images,
         Err(e) => {
@@ -246,11 +848,18 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let cpu_at = process_cpu();
     let read_at = Instant::now();
     let pages = vision::recognize_pages(
         &images,
         &vision::Options::default(),
         vision::DEFAULT_WORKERS,
+    );
+    let mut first_read = Timing::default();
+    first_read.add(
+        images.len(),
+        read_at.elapsed(),
+        cpu_at.zip(process_cpu()).map(|(a, b)| b.saturating_sub(a)),
     );
     eprintln!(
         "vision: {} images in {:.2} s",
@@ -279,18 +888,42 @@ fn main() -> ExitCode {
     let mut paint_totals = [0_usize; 4];
     let (mut real_touched, mut real_words) = (0, 0);
     let mut lost_own_max = 0;
-    for pair in 0..paths.len() / 2 {
+    // The show-through modes: per mode, sides dropped as blank, as
+    // show-through only; the time the check and the guard took; the tables.
+    let mut show_through_dropped = [[0_usize; 2]; 2];
+    let mut show_through_time = Duration::ZERO;
+    let mut guard_time = Duration::ZERO;
+    let mut tables = Tables::default();
+    let mut checked_sheets = 0;
+    let mut guarded_sides = 0;
+    // A pair is measured only if Vision read both its sides.
+    let failed_reads = pages.iter().filter(|p| p.is_err()).count();
+    let both_read: Vec<usize> = (0..paths.len() / 2)
+        .filter(|&pair| pages[2 * pair].is_ok() && pages[2 * pair + 1].is_ok())
+        .collect();
+    let skipped_pairs = paths.len() / 2 - both_read.len();
+    let page = |i: usize| pages[i].as_ref().expect("read");
+    if !paint {
+        println!("--no-paint: the show-through check, which always paints, is not measured");
+    }
+    for &pair in &both_read {
         let (a, b) = (2 * pair, 2 * pair + 1);
-        let page = |i: usize| {
-            let page = pages[i].as_ref().ok();
-            if page.is_none() {
-                eprintln!("{}: vision failed", paths[i].display());
-            }
-            page
-        };
-        let (Some(front), Some(back)) = (page(a), page(b)) else {
-            continue;
-        };
+        let modes = paint.then(|| {
+            let checked_at = Instant::now();
+            let modes = show_through_modes(
+                [&images[a], &images[b]],
+                [page(a), page(b)],
+                dpi,
+                &mut guard_time,
+            );
+            show_through_time += checked_at.elapsed();
+            modes
+        });
+        if let Some(modes) = &modes {
+            checked_sheets += usize::from(modes.cleared.is_some());
+            guarded_sides += modes.guard.iter().filter(|g| g.is_some()).count();
+        }
+        let (front, back) = (page(a), page(b));
         let input = |i: usize, p| SideInput {
             file: &images[i],
             shown: &images[i],
@@ -319,17 +952,27 @@ fn main() -> ExitCode {
             if report.skipped.is_some() {
                 line.push_str(", skipped");
             }
-            let candidate = blank_candidate(&images[own]).unwrap_or(false);
+            let candidate = pixel_verdict(&images[own]).is_ok_and(|(blank, _)| blank);
             let dropped = candidate && words.is_empty();
             sides_dropped += usize::from(dropped);
-            if with_truth {
+            if let Some(modes) = &modes {
+                for (m, counts) in show_through_dropped.iter_mut().enumerate() {
+                    match modes.out[m][side] {
+                        Some(true) => counts[0] += 1,
+                        Some(false) => counts[1] += 1,
+                        None => {}
+                    }
+                }
+            }
+            if let Some(truth) = &labels[own] {
                 let ink = match Ink::read(&paths[own]) {
-                    Ok(l) => l,
+                    Ok(ink) => ink,
                     Err(e) => {
-                        eprintln!("{e}");
+                        eprintln!("--truth: {e}");
                         return ExitCode::FAILURE;
                     }
                 };
+                let ink = &ink;
                 let painted = result.painted.as_ref().map_or(&[][..], |p| &p.painted[..]);
                 let mut c = [[0_usize; 2]; 4];
                 for (k, w) in words.iter().enumerate() {
@@ -389,9 +1032,72 @@ fn main() -> ExitCode {
                     "; painted own px {}, other px {} of {}",
                     totals[1], totals[3], totals[2]
                 );
+                if let Some(modes) = &modes {
+                    let labels: Vec<usize> = words.iter().map(|w| ink.label(w)).collect();
+                    let own_ink = |l: usize| l == REAL || l == MIXED;
+                    let survival = match truth.kind {
+                        Kind::Blank => tables
+                            .blank_backs
+                            .entry(truth.strength.clone())
+                            .or_default(),
+                        Kind::Marked(mark) => tables.marked_backs.entry(mark).or_default(),
+                        Kind::Printed | Kind::Faded | Kind::Grey => tables
+                            .printed_sides
+                            .entry(truth.strength.clone())
+                            .or_default(),
+                    };
+                    survival.add(dropped, modes, side);
+                    // A marked back's mark read: a word with ink of its own.
+                    survival.read += usize::from(labels.iter().any(|&l| own_ink(l)));
+                    let cleared = modes.cleared.as_ref().map(|c| &c.results[side]);
+                    let confirmed = |k: usize| {
+                        cleared.is_some_and(|r| r.removed.get(k).copied().unwrap_or(false))
+                    };
+                    if let Kind::Marked(mark) = truth.kind {
+                        let s = tables.marks.entry(mark).or_default();
+                        s.backs += 1;
+                        s.painted += usize::from(modes.painted(side).is_some());
+                        let removed = (0..words.len())
+                            .filter(|&k| own_ink(labels[k]) && confirmed(k))
+                            .count();
+                        if removed > 0 {
+                            s.removed_backs += 1;
+                            s.removed_words += removed;
+                        }
+                        let name = paths[own]
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        for m in (0..MODES.len()).filter(|&m| GUARDED[m]) {
+                            if let Some(how) = modes.how_dropped(m, side) {
+                                tables.let_go.push((name.clone(), mark, MODES[m], how));
+                            }
+                        }
+                    }
+                }
             }
             if dropped {
                 line.push_str("; blank check drops it");
+            }
+            if let Some(modes) = &modes {
+                for (m, mode) in MODES.iter().enumerate() {
+                    match (modes.out[m][side], &modes.checks[m][side]) {
+                        (Some(true), _) => {
+                            let _ = write!(line, "; {mode} drops it as blank");
+                        }
+                        (Some(false), _) => {
+                            let _ = write!(line, "; {mode} drops it as show-through only");
+                        }
+                        (None, Some(check)) => {
+                            let _ = write!(
+                                line,
+                                "; {mode} keeps it ({})",
+                                check.kept_because().unwrap_or("its partner is clean too")
+                            );
+                        }
+                        (None, None) => {}
+                    }
+                }
             }
             let _ = std::io::stdout().write_all(
                 format!("{line}; {:.0} ms (sheet)\n", elapsed.as_secs_f64() * 1000.0).as_bytes(),
@@ -403,9 +1109,38 @@ fn main() -> ExitCode {
          kept unpainted {kept_unpainted}, sides skipped {skipped_sides}"
     );
     println!(
+        "Vision: {failed_reads} failed reads of {} images; {skipped_pairs} pairs of {} skipped (a side not read)",
+        paths.len(),
+        paths.len() / 2
+    );
+    println!(
         "page survival: sides the blank check drops {sides_dropped}, with print of their own {dropped_with_print}"
     );
+    if paint {
+        for (mode, counts) in MODES.iter().zip(show_through_dropped) {
+            println!(
+                "{mode}: sides dropped as blank {}, as show-through only {}",
+                counts[0], counts[1]
+            );
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let per = |n: usize| guard_time.as_secs_f64() * 1000.0 / n.max(1) as f64;
+        println!(
+            "the show-through check: {:.1} s; {checked_sheets} sheets cleared by it; the guard: {guarded_sides} sides, {:.2} s ({:.0} ms per checked sheet, {:.0} ms per side)",
+            show_through_time.as_secs_f64(),
+            guard_time.as_secs_f64(),
+            per(checked_sheets),
+            per(guarded_sides)
+        );
+    }
+    println!(
+        "Vision, pages as scanned: {}",
+        first_read.line(first_read.pages, "page")
+    );
     if with_truth {
+        if paint {
+            print_tables(&tables);
+        }
         println!("| class | total | removed | left |");
         println!("|---|---|---|---|");
         for (name, row) in CLASSES.iter().zip(table) {

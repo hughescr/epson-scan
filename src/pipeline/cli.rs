@@ -787,6 +787,23 @@ pub(crate) fn vision_recognize(
     vision::recognize_pages(images, &vision::Options::default(), vision::DEFAULT_WORKERS)
 }
 
+/// The real recogniser under a stop flag ([`vision::recognize_pages_until`]):
+/// once `stop` is set no page is sent to Vision, the wait for the reads in
+/// flight ends soon, and the pages not read get an error. The daemon's jobs
+/// and its start-up recovery read with it; a caller that sees the flag uses
+/// none of the results.
+pub(crate) fn vision_recognize_until(
+    images: &[Vec<u8>],
+    stop: &std::sync::atomic::AtomicBool,
+) -> Vec<Result<vision::Page, vision::VisionError>> {
+    vision::recognize_pages_until(
+        images,
+        &vision::Options::default(),
+        vision::DEFAULT_WORKERS,
+        Some(stop),
+    )
+}
+
 /// Run `scand process` with the arguments after `process`, reporting on `err`.
 /// Returns the exit status.
 pub fn run(args: &[OsString], err: &mut dyn Write) -> u8 {

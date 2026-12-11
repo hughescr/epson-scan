@@ -132,6 +132,29 @@ fn value_error(text: &str) -> (String, String) {
     }
 }
 
+#[test]
+fn a_blank_check_that_is_not_ocr_pixels_or_show_through_is_an_unknown_value() {
+    // In the file and on the command line alike; the removed
+    // `show-through-strict` and `show-through-reread` are such words.
+    for word in ["show-through-strict", "show-through-reread", "eyes"] {
+        let (key, why) = value_error(&format!(r#"{{"blank_check": "{word}"}}"#));
+        assert_eq!(key, "blank_check");
+        assert!(
+            why.contains(r#"must be "ocr", "pixels" or "show-through""#) && why.contains(word),
+            "{word}: {why}"
+        );
+        let dir = Scratch::new("cfg-bad-flag");
+        let home = home(&dir);
+        match load(&flags(&["--blank-check", word]), Some(&home)) {
+            Err(ConfigError::Value { key, why }) => {
+                assert_eq!(key, "blank_check");
+                assert!(why.contains(word), "{word}: {why}");
+            }
+            other => panic!("{word}: expected a value error, got {other:?}"),
+        }
+    }
+}
+
 // ---- defaults --------------------------------------------------------------------------------------
 
 #[test]
@@ -171,7 +194,7 @@ fn with_no_file_and_no_flags_the_defaults_are_the_scan_defaults_below_home() {
     assert_eq!(c.name_context, NameContext::FirstPage);
     assert_eq!(c.name_timeout, Duration::from_secs(15));
     assert_eq!(c.vision_timeout, Duration::from_secs(120));
-    assert_eq!(c.blank_check, BlankCheck::Ocr);
+    assert_eq!(c.blank_check, BlankCheck::ShowThrough);
     assert_eq!(c.orientation, crate::orient::Setting::Auto);
     assert!((c.blank_threshold - 0.0001).abs() < f64::EPSILON);
     assert_eq!(c.on_failure, OnFailure::PublishPartial);
@@ -400,6 +423,8 @@ fn values_of_the_wrong_type_or_range_name_their_key() {
         ),
         (r#"{"reader_timeout_seconds": 1}"#, "reader_timeout_seconds"),
         (r#"{"blank_check": "eyes"}"#, "blank_check"),
+        (r#"{"blank_check": "show-through-strict"}"#, "blank_check"),
+        (r#"{"blank_check": "show-through-reread"}"#, "blank_check"),
         (r#"{"orientation": "45"}"#, "orientation"),
         (r#"{"orientation": "upright"}"#, "orientation"),
         (r#"{"orientation": 90}"#, "orientation"),
@@ -482,6 +507,9 @@ fn flags_override_the_file_and_the_file_overrides_the_defaults() {
         c.orientation,
         crate::orient::Setting::Force(crate::orient::Turn::Cw270)
     );
+    let c = load(&flags(&["--blank-check", "ocr"]), Some(&home)).unwrap();
+    assert_eq!(c.blank_check, BlankCheck::Ocr);
+    assert_eq!(c.job_settings().unwrap().blank_check, BlankCheck::Ocr);
     // Untouched settings keep the file's, then the defaults.
     let c = load(&flags(&["--dpi", "300"]), Some(&home)).unwrap();
     assert_eq!(c.readers, ["lmstudio:a", "lmstudio:b"]);

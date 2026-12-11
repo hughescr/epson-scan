@@ -34,8 +34,10 @@ USAGE
                                                      rules; --update rewrites it after pages.tsv, stages.tsv or
                                                      emphasis.txt changed (keeps every entry that is still valid)
   synth duplex   [--clean DIR] [--out DIR] [--seed N]
-                                                     duplex sheets with bleed-through both ways (and blank or faded
-                                                     backs) for scand's bleed-through rule; default --out out-duplex
+                                                     duplex sheets with bleed-through both ways (and blank, faded or
+                                                     faintly marked blank backs: stamps and pen strokes, over the
+                                                     other side's print or on bare paper) for scand's bleed-through
+                                                     rule and blank check; default --out out-duplex
   synth stages   [--json]                            stage list with parameter ranges per severity
   synth check-pages [--clean DIR]                    do the line boxes cover the ink
   synth replay MANIFEST [--clean DIR] --to FILE      rebuild a variant's image from its manifest alone
