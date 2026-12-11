@@ -537,3 +537,77 @@ fn each_page_embeds_its_jpeg_untouched() {
         assert_eq!(images[0].content, jpeg, "page {page_no} image bytes");
     }
 }
+
+/// A layered page ([`scand::pageimage::Layers`]) on the 40 x 30 fixture
+/// size: the grey fixture as background (two page pixels a pixel) and as a
+/// picture (a page's images are all grey or all colour), an ink bar.
+fn layered_build() -> Vec<u8> {
+    use scand::pageimage::{Codec, Image, Ink, Layers, Mask, Picture, g4, raster::Bitmap};
+    let jpeg = |bytes: &[u8], width, height, grey| Image {
+        bytes: bytes.to_vec(),
+        width,
+        height,
+        grey,
+        codec: Codec::Jpeg,
+    };
+    let mut bits = Bitmap::new(40, 30);
+    bits.set_run(4, 2, 30);
+    let layers = Layers {
+        width: 40,
+        height: 30,
+        background: jpeg(GRAY, 24, 16, true),
+        background_scale: 2,
+        pictures: vec![Picture {
+            x: 0,
+            y: 0,
+            image: jpeg(GRAY, 24, 16, true),
+        }],
+        inks: vec![Ink {
+            colour: [200, 30, 40],
+            mask: Mask::Stencil {
+                g4: g4::encode(&bits),
+            },
+        }],
+        bitonal: false,
+    };
+    let mut w = PdfWriter::new(Vec::new()).unwrap();
+    w.add_layered_page(&layers, 72.0, &page_one_lines())
+        .unwrap();
+    w.finish().unwrap()
+}
+
+#[test]
+fn a_layered_page_reads_back_with_its_layers_and_the_same_text_layer() {
+    let pdf = layered_build();
+    let doc = Document::load_mem(&pdf).unwrap();
+    let worst = check_page(&doc, 1, &page_one_lines(), 72.0);
+    assert!(worst <= TOLERANCE_PT, "max error {worst} pt");
+    let page_id = doc.get_pages()[&1];
+    // Background, picture and the ink's stencil mask.
+    let resources = doc.get_page_resources(page_id).unwrap();
+    let x_objects = resources
+        .0
+        .unwrap()
+        .get(b"XObject")
+        .unwrap()
+        .as_dict()
+        .unwrap();
+    let names: Vec<&[u8]> = x_objects.iter().map(|(k, _)| k.as_slice()).collect();
+    assert_eq!(names, [&b"Bg"[..], b"P0", b"I0"]);
+    let mask_id = x_objects.get(b"I0").unwrap().as_reference().unwrap();
+    let mask = doc.get_object(mask_id).unwrap().as_stream().unwrap();
+    assert!(mask.dict.get(b"ImageMask").unwrap().as_bool().unwrap());
+    assert_eq!(
+        mask.dict.get(b"Filter").unwrap().as_name().unwrap(),
+        b"CCITTFaxDecode"
+    );
+    let bits = scand::pageimage::g4::decode(&mask.content, 40, 30).unwrap();
+    assert_eq!(bits.count(), 28);
+    assert_eq!(doc.extract_text(&[1]).unwrap(), lopdf_text_of_plain());
+}
+
+/// lopdf's text of the first page of [`build`], for comparison.
+fn lopdf_text_of_plain() -> String {
+    let doc = Document::load_mem(&build()).unwrap();
+    doc.extract_text(&[1]).unwrap()
+}

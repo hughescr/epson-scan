@@ -908,6 +908,7 @@ fn a8_words_the_text_layer_lacks_are_counted_per_page() {
         words_written,
         words_skipped: 0,
         added_written: 0,
+        picture_replaced: false,
     };
     // The writer saw only the kept line: 2 of 5 words are missing.
     let found = omissions(std::slice::from_ref(&prepared), &[report(3, 0)]);

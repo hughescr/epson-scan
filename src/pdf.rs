@@ -70,6 +70,7 @@ use meta::Metadata;
 use text::Codec;
 
 use crate::orient::{self, Orientation};
+use crate::pageimage;
 
 /// One recognised word.
 #[derive(Debug, Clone, PartialEq)]
@@ -213,6 +214,11 @@ pub struct PageReport {
     /// Of [`words_written`](Self::words_written), the added words
     /// ([`Word::added`]), each in its own `/ScandAdded` marked content.
     pub added_written: usize,
+    /// The page's stored picture (re-encoded or layered) was refused, and
+    /// the scan as received was written in its place
+    /// ([`crate::pipeline::write_pdf_stored`]); always `false` from the
+    /// writer itself.
+    pub picture_replaced: bool,
 }
 
 /// Why a page or document could not be written.
@@ -228,6 +234,21 @@ pub enum PdfError {
     UnsupportedPrecision(u8),
     /// The JPEG has other than 1 (grey) or 3 (colour) components.
     UnsupportedComponents(u8),
+    /// A JPEG 2000 picture is not a JP2 file with an image header and the
+    /// enumerated colour space of its components.
+    InvalidJpx,
+    /// A layered page's background and pictures are not all grey or all
+    /// colour: a viewer would draw the same paper in two tones.
+    MixedColourSpaces,
+    /// A re-encoded picture's file is not the size its page says it is:
+    /// the file's width and height, then the size said.
+    PictureSize((u32, u32), (u32, u32)),
+    /// A layered page has no size, a picture region outside the page, or
+    /// a background that does not cover the page.
+    LayersOutsidePage,
+    /// An ink of a layered page has no mask data, a soft mask of a depth
+    /// PDF does not have, or a soft mask outside the page.
+    BadInkMask,
     /// The resolution is zero, negative or not finite.
     InvalidDpi(f64),
     /// The document has no pages, or too many object numbers were used.
@@ -253,11 +274,54 @@ impl fmt::Display for PdfError {
                 f,
                 "JPEG has {n} colour components; only 1 (grey) or 3 (colour) can be embedded"
             ),
+            Self::InvalidJpx => write!(
+                f,
+                "picture is not a JPEG 2000 (JP2) file in the enumerated sRGB or greyscale space"
+            ),
+            Self::MixedColourSpaces => write!(
+                f,
+                "a layered page's background and pictures are not all grey or all colour"
+            ),
+            Self::PictureSize((fw, fh), (w, h)) => write!(
+                f,
+                "a page picture's file is {fw} x {fh} pixels, not the {w} x {h} it is said to be"
+            ),
+            Self::LayersOutsidePage => write!(
+                f,
+                "a layered page has no size, a picture outside the page, or a background that \
+                 does not cover it"
+            ),
+            Self::BadInkMask => write!(
+                f,
+                "an ink of a layered page has no mask data, a mask depth other than 1, 2, 4 or \
+                 8 bits, or a mask outside the page"
+            ),
             Self::InvalidDpi(d) => write!(f, "invalid resolution {d} dpi"),
             Self::NoPages => write!(f, "a PDF needs at least one page"),
             Self::TooManyPages => write!(f, "too many pages for one PDF"),
             Self::Io(e) => write!(f, "writing the PDF failed: {e}"),
         }
+    }
+}
+
+impl PdfError {
+    /// Whether this is a validation error: the page was refused before any
+    /// byte of it was written, so the document can go on.
+    #[must_use]
+    pub fn is_validation(&self) -> bool {
+        matches!(
+            self,
+            Self::Jpeg(_)
+                | Self::UnsupportedProcess(_)
+                | Self::UnsupportedPrecision(_)
+                | Self::UnsupportedComponents(_)
+                | Self::InvalidJpx
+                | Self::MixedColourSpaces
+                | Self::PictureSize(..)
+                | Self::LayersOutsidePage
+                | Self::BadInkMask
+                | Self::InvalidDpi(_)
+        )
     }
 }
 
@@ -303,6 +367,12 @@ pub struct PdfWriter<W: Write> {
     glyphs: Vec<u8>,
     /// What the document says about itself (see [`meta`]).
     metadata: Metadata,
+    /// A JPEG 2000 image was written: the catalog says the document is PDF
+    /// 1.5 (`JPXDecode` is a 1.5 filter; the header stays 1.4 so that a
+    /// document of scans as received is as before).
+    pdf_1_5: bool,
+    /// Compress content streams ([`with_compressed_content`](Self::with_compressed_content)).
+    compress_content: bool,
 }
 
 // Object numbers of the parts that do not depend on the page count. Pages
@@ -334,6 +404,8 @@ impl<W: Write> PdfWriter<W> {
             content: Vec::new(),
             glyphs: Vec::new(),
             metadata: Metadata::untitled_now(),
+            pdf_1_5: false,
+            compress_content: false,
         };
         // The comment line of high-bit bytes marks the file as binary.
         writer.put(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n")?;
@@ -347,6 +419,33 @@ impl<W: Write> PdfWriter<W> {
     pub fn with_metadata(mut self, metadata: Metadata) -> Self {
         self.metadata = metadata;
         self
+    }
+
+    /// Compress each page's content stream (the drawing of its picture and
+    /// its invisible text) with Flate. Off by default: a document of scans
+    /// as received is written as it always was.
+    #[must_use]
+    pub fn with_compressed_content(mut self, compress: bool) -> Self {
+        self.compress_content = compress;
+        self
+    }
+
+    /// Write a page's content stream, compressed if asked.
+    fn put_content(&mut self, id: Ref) -> io::Result<()> {
+        let content = std::mem::take(&mut self.content);
+        let written = if self.compress_content {
+            let mut z = flate2::write::ZlibEncoder::new(
+                Vec::with_capacity(content.len() / 4),
+                flate2::Compression::best(),
+            );
+            z.write_all(&content)
+                .and_then(|()| z.finish())
+                .and_then(|packed| self.put_stream(id, " /Filter /FlateDecode", &packed))
+        } else {
+            self.put_stream(id, "", &content)
+        };
+        self.content = content;
+        written
     }
 
     fn put(&mut self, bytes: &[u8]) -> io::Result<()> {
@@ -433,10 +532,7 @@ impl<W: Write> PdfWriter<W> {
             resources.fonts().pair(Name(b"F0"), FONT);
         }
         self.put_object(page_ref, &chunk)?;
-        let content = std::mem::take(&mut self.content);
-        let written = self.put_stream(content_ref, "", &content);
-        self.content = content;
-        written?;
+        self.put_content(content_ref)?;
         let dict = format!(
             " /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace {color_space} /BitsPerComponent 8 /Filter /DCTDecode",
             info.width, info.height
@@ -453,7 +549,214 @@ impl<W: Write> PdfWriter<W> {
             words_written: counts.words_written,
             words_skipped: counts.words_skipped,
             added_written: counts.added_written,
+            picture_replaced: false,
         })
+    }
+
+    /// Write one page whose picture is `image` ([`pageimage::Image`], a JPEG
+    /// or a JPEG 2000 file of the page as shown, so no orientation is
+    /// applied), filling the page at `dpi`, then the invisible text of
+    /// `lines` exactly as [`add_page`](Self::add_page) writes it.
+    ///
+    /// # Errors
+    /// As [`add_page`](Self::add_page); an image that is not what it claims
+    /// is a validation error ([`check_image`]) and nothing is written.
+    pub fn add_picture_page(
+        &mut self,
+        image: &pageimage::Image,
+        dpi: f64,
+        lines: &[Line],
+    ) -> Result<PageReport, PdfError> {
+        if !(dpi.is_finite() && dpi > 0.0) {
+            return Err(PdfError::InvalidDpi(dpi));
+        }
+        let space = check_image(image)?;
+        self.pdf_1_5 |= image.codec == pageimage::Codec::Jpx;
+        let page_id = self.next_id;
+        let last_id = page_id.checked_add(2).ok_or(PdfError::TooManyPages)?;
+        let (page_ref, content_ref, image_ref) =
+            (Ref::new(page_id), Ref::new(page_id + 1), Ref::new(last_id));
+        let (width_pt, height_pt) = layout::page_size(image.width, image.height, dpi);
+        self.content.clear();
+        self.content.extend_from_slice(b"q\n");
+        for (n, value) in [width_pt, 0.0, 0.0, height_pt, 0.0, 0.0]
+            .into_iter()
+            .enumerate()
+        {
+            if n > 0 {
+                self.content.push(b' ');
+            }
+            push_num(&mut self.content, value);
+        }
+        self.content.extend_from_slice(b" cm\n/Im0 Do\nQ\n");
+        let counts = self.append_text(lines, dpi, height_pt);
+
+        let mut chunk = Chunk::new();
+        {
+            let mut p = chunk.page(page_ref);
+            p.media_box(Rect::new(0.0, 0.0, to_f32(width_pt), to_f32(height_pt)));
+            p.parent(PAGE_TREE);
+            p.contents(content_ref);
+            let mut resources = p.resources();
+            resources.x_objects().pair(Name(b"Im0"), image_ref);
+            resources.fonts().pair(Name(b"F0"), FONT);
+        }
+        self.put_object(page_ref, &chunk)?;
+        self.put_content(content_ref)?;
+        self.put_stream(image_ref, &image_dict(image, space, ""), &image.bytes)?;
+
+        self.page_refs.push(page_ref);
+        self.next_id = last_id.checked_add(1).ok_or(PdfError::TooManyPages)?;
+        Ok(PageReport {
+            width_pt,
+            height_pt,
+            lines_written: counts.lines_written,
+            lines_skipped: counts.lines_skipped,
+            words_written: counts.words_written,
+            words_skipped: counts.words_skipped,
+            added_written: counts.added_written,
+            picture_replaced: false,
+        })
+    }
+
+    /// Write a layered page ([`pageimage::Layers`]): the background over the
+    /// page (each of its pixels over `background_scale` page pixels from the
+    /// top left; the page clips what reaches past it), each picture region at
+    /// its place, each ink's stencil (an image mask, CCITT Group 4) filled
+    /// with its colour, then the invisible text of `lines` exactly as
+    /// [`add_page`](Self::add_page) writes it. The page is the layers' size
+    /// at `dpi`; their pixels are the page as shown, so no orientation is
+    /// applied.
+    ///
+    /// # Errors
+    /// As [`add_page`](Self::add_page): a layer that is not a JPEG of the
+    /// kind the PDF can embed, of the size it claims, a picture outside the
+    /// page or a background that does not cover it, is a validation error and
+    /// nothing is written ([`check_layers`]).
+    pub fn add_layered_page(
+        &mut self,
+        layers: &pageimage::Layers,
+        dpi: f64,
+        lines: &[Line],
+    ) -> Result<PageReport, PdfError> {
+        if !(dpi.is_finite() && dpi > 0.0) {
+            return Err(PdfError::InvalidDpi(dpi));
+        }
+        let spaces = LayerSpaces::of(layers)?;
+        self.pdf_1_5 |= std::iter::once(&layers.background)
+            .chain(layers.pictures.iter().map(|p| &p.image))
+            .any(|i| i.codec == pageimage::Codec::Jpx);
+        let images = 1 + layers.pictures.len() + layers.inks.len() + soft_masks(layers);
+        let count = i32::try_from(images + 2).map_err(|_| PdfError::TooManyPages)?;
+        let page_id = self.next_id;
+        let last_id = page_id
+            .checked_add(count - 1)
+            .ok_or(PdfError::TooManyPages)?;
+        let page_ref = Ref::new(page_id);
+        let content_ref = Ref::new(page_id + 1);
+        let image_ref = |n: usize| Ref::new(page_id + 2 + i32::try_from(n).unwrap_or(0));
+
+        let (width_pt, height_pt) = layout::page_size(layers.width, layers.height, dpi);
+        self.content.clear();
+        push_layer_draws(&mut self.content, layers, 72.0 / dpi, (width_pt, height_pt));
+        let counts = self.append_text(lines, dpi, height_pt);
+
+        // Page object: the images are numbered after the content stream,
+        // background, pictures, then the inks' stencils.
+        let mut chunk = Chunk::new();
+        {
+            let mut p = chunk.page(page_ref);
+            p.media_box(Rect::new(0.0, 0.0, to_f32(width_pt), to_f32(height_pt)));
+            p.parent(PAGE_TREE);
+            p.contents(content_ref);
+            let mut resources = p.resources();
+            {
+                let mut x_objects = resources.x_objects();
+                x_objects.pair(Name(b"Bg"), image_ref(0));
+                for n in 0..layers.pictures.len() {
+                    x_objects.pair(Name(format!("P{n}").as_bytes()), image_ref(1 + n));
+                }
+                for n in 0..layers.inks.len() {
+                    let at = 1 + layers.pictures.len() + n;
+                    x_objects.pair(Name(format!("I{n}").as_bytes()), image_ref(at));
+                }
+            }
+            resources.fonts().pair(Name(b"F0"), FONT);
+        }
+        self.put_object(page_ref, &chunk)?;
+        self.put_content(content_ref)?;
+        self.put_layer_images(layers, &spaces, image_ref(0))?;
+
+        self.page_refs.push(page_ref);
+        self.next_id = last_id.checked_add(1).ok_or(PdfError::TooManyPages)?;
+        Ok(PageReport {
+            width_pt,
+            height_pt,
+            lines_written: counts.lines_written,
+            lines_skipped: counts.lines_skipped,
+            words_written: counts.words_written,
+            words_skipped: counts.words_skipped,
+            added_written: counts.added_written,
+            picture_replaced: false,
+        })
+    }
+
+    /// The image objects of a layered page, numbered from `first`:
+    /// background, pictures, then the inks' stencils.
+    fn put_layer_images(
+        &mut self,
+        layers: &pageimage::Layers,
+        spaces: &LayerSpaces,
+        first: Ref,
+    ) -> io::Result<()> {
+        let image_ref = |n: usize| Ref::new(first.get() + i32::try_from(n).unwrap_or(0));
+        let dict = image_dict(&layers.background, spaces.background, " /Interpolate true");
+        self.put_stream(image_ref(0), &dict, &layers.background.bytes)?;
+        for (n, (p, space)) in layers.pictures.iter().zip(&spaces.pictures).enumerate() {
+            let dict = image_dict(&p.image, space, "");
+            self.put_stream(image_ref(1 + n), &dict, &p.image.bytes)?;
+        }
+        // A stencil mask paints the current fill colour where its bit is 0
+        // (`/Decode [0 1]`, the default), and Group 4's black pixels decode
+        // to 0 (`/BlackIs1 false`, the default): the ink's pixels. A soft
+        // ink is one pixel of its colour with a soft mask the size of its
+        // rectangle (an image and its soft mask are both mapped to the unit
+        // square, so their sizes may differ); the soft masks follow the
+        // inks.
+        let mut next_mask = 1 + layers.pictures.len() + layers.inks.len();
+        for (n, ink) in layers.inks.iter().enumerate() {
+            let at = image_ref(1 + layers.pictures.len() + n);
+            match &ink.mask {
+                pageimage::Mask::Stencil { g4 } => {
+                    let dict = format!(
+                        " /Type /XObject /Subtype /Image /Width {w} /Height {h} /ImageMask true /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns {w} /Rows {h} >>",
+                        w = layers.width,
+                        h = layers.height
+                    );
+                    self.put_stream(at, &dict, g4)?;
+                }
+                pageimage::Mask::Soft {
+                    flate,
+                    bits,
+                    width,
+                    height,
+                    ..
+                } => {
+                    let mask = image_ref(next_mask);
+                    next_mask += 1;
+                    let dict = format!(
+                        " /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask {} 0 R",
+                        mask.get()
+                    );
+                    self.put_stream(at, &dict, &ink.colour)?;
+                    let dict = format!(
+                        " /Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /DeviceGray /BitsPerComponent {bits} /Filter /FlateDecode",
+                    );
+                    self.put_stream(mask, &dict, flate)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Fill `self.content` with the page's content stream: the image, then
@@ -471,9 +774,16 @@ impl<W: Write> PdfWriter<W> {
             push_num(buf, value);
         }
         buf.extend_from_slice(b" cm\n/Im0 Do\nQ\n");
+        self.append_text(page.lines, page.dpi, height_pt)
+    }
+
+    /// Append to `self.content` one text object of invisible text per line
+    /// of `lines` (pixels at `dpi`, on a page `height_pt` high).
+    fn append_text(&mut self, lines: &[Line], dpi: f64, height_pt: f64) -> Counts {
+        let buf = &mut self.content;
         let mut counts = Counts::default();
-        for line in page.lines {
-            let frame = layout::LineFrame::new(line.baseline, line.height, page.dpi, height_pt);
+        for line in lines {
+            let frame = layout::LineFrame::new(line.baseline, line.height, dpi, height_pt);
             let placed = frame.map(|f| (f, line.words.iter().filter_map(word_extent).count()));
             let Some((frame, usable)) = placed.filter(|(_, usable)| *usable > 0) else {
                 counts.lines_skipped += 1;
@@ -578,6 +888,9 @@ impl<W: Write> PdfWriter<W> {
                 .pair(Name(b"Type"), Name(b"Catalog"))
                 .pair(Name(b"Pages"), PAGE_TREE)
                 .pair(Name(b"Metadata"), xmp_ref);
+            if self.pdf_1_5 {
+                catalog.pair(Name(b"Version"), Name(b"1.5"));
+            }
             if let Some(lang) = &self.metadata.lang {
                 catalog.pair(Name(b"Lang"), TextStr(lang));
             }
@@ -696,6 +1009,282 @@ struct Counts {
     words_written: usize,
     words_skipped: usize,
     added_written: usize,
+}
+
+/// The colour spaces of a layered page's JPEGs, once each is known to be
+/// one the PDF can embed as it claims to be.
+struct LayerSpaces {
+    background: &'static str,
+    pictures: Vec<&'static str>,
+}
+
+/// Whether the writer takes `image` as a page or layer image as it claims
+/// to be, and the colour space it is written in: a JPEG frame the PDF reads,
+/// or a JP2 file ([`jp2_header`]) whose colour specification is the
+/// enumerated sRGB or greyscale space of its components (no ICC profile a
+/// viewer could prefer to the `/ColorSpace` given), of 8 bits, the size and
+/// kind it says.
+///
+/// # Errors
+/// The validation error [`PdfWriter::add_picture_page`] or
+/// [`PdfWriter::add_layered_page`] would return.
+pub fn check_image(image: &pageimage::Image) -> Result<&'static str, PdfError> {
+    let (width, height, components, precision) = match image.codec {
+        pageimage::Codec::Jpeg => {
+            let info = jpeg::parse_header(&image.bytes)?;
+            if let Process::Other(marker) = info.process {
+                return Err(PdfError::UnsupportedProcess(marker));
+            }
+            (info.width, info.height, info.components, info.precision)
+        }
+        pageimage::Codec::Jpx => {
+            let header = jp2_header(&image.bytes).ok_or(PdfError::InvalidJpx)?;
+            let space = match header.2 {
+                1 => JP2_GREYSCALE,
+                _ => JP2_SRGB,
+            };
+            if header.4 != Some(space) {
+                return Err(PdfError::InvalidJpx);
+            }
+            (header.0, header.1, header.2, header.3)
+        }
+    };
+    if precision != 8 {
+        return Err(PdfError::UnsupportedPrecision(precision));
+    }
+    if (width, height) != (image.width, image.height) {
+        return Err(PdfError::PictureSize(
+            (width, height),
+            (image.width, image.height),
+        ));
+    }
+    match (components, image.grey) {
+        (1, true) => Ok("/DeviceGray"),
+        (3, false) => Ok("/DeviceRGB"),
+        (n, _) => Err(PdfError::UnsupportedComponents(n)),
+    }
+}
+
+/// The enumerated colour space of sRGB in a JP2 colour specification box.
+const JP2_SRGB: u32 = 16;
+/// The enumerated greyscale space.
+const JP2_GREYSCALE: u32 = 17;
+
+/// The width, height, components and bits a component of a JP2 file (the
+/// JPEG 2000 file format PDF's `JPXDecode` reads, not a bare codestream):
+/// its signature box first, then its header box's image header; and the
+/// enumerated colour space of the header box's first colour specification
+/// (`None` when it is an ICC profile or there is none). `None` for anything
+/// else.
+fn jp2_header(bytes: &[u8]) -> Option<(u32, u32, u8, u8, Option<u32>)> {
+    const SIGNATURE: [u8; 12] = [0, 0, 0, 12, b'j', b'P', b' ', b' ', 0x0D, 0x0A, 0x87, 0x0A];
+    if bytes.get(..12)? != SIGNATURE {
+        return None;
+    }
+    let be32 = |b: &[u8], at: usize| -> Option<u32> {
+        Some(u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?))
+    };
+    // The top-level boxes, then the header's.
+    let mut at = 12;
+    while at + 8 <= bytes.len() {
+        let length = be32(bytes, at)? as usize;
+        let kind = bytes.get(at + 4..at + 8)?;
+        if length < 8 {
+            return None;
+        }
+        if kind == b"jp2h" {
+            let header = bytes.get(at + 8..at + length)?;
+            let mut inner = 0;
+            let mut image = None;
+            let mut space = None;
+            let mut colours = 0;
+            while inner + 8 <= header.len() {
+                let size = be32(header, inner)? as usize;
+                if size < 8 {
+                    return None;
+                }
+                let kind = header.get(inner + 4..inner + 8)?;
+                let body = header.get(inner + 8..inner + size)?;
+                if kind == b"ihdr" && image.is_none() {
+                    let body = body.get(..14)?;
+                    let height = be32(body, 0)?;
+                    let width = be32(body, 4)?;
+                    let components = u8::try_from(u16::from_be_bytes([body[8], body[9]])).ok()?;
+                    // Bits less one; the top bit is the sign.
+                    let bits = (body[10] & 0x7F) + 1;
+                    image = Some((width, height, components, bits));
+                } else if kind == b"colr" {
+                    // Method 1 (enumerated) then its space; the first box
+                    // is the one a reader uses.
+                    if colours == 0 && body.first() == Some(&1) {
+                        space = be32(body, 3);
+                    }
+                    colours += 1;
+                }
+                inner += size;
+            }
+            let (width, height, components, bits) = image?;
+            return Some((width, height, components, bits, space));
+        }
+        at += length;
+    }
+    None
+}
+
+/// The dictionary entries of a picture image: its size, colour space
+/// `space`, eight bits a component and its filter, then `extra`.
+fn image_dict(image: &pageimage::Image, space: &str, extra: &str) -> String {
+    let filter = match image.codec {
+        pageimage::Codec::Jpeg => "/DCTDecode",
+        pageimage::Codec::Jpx => "/JPXDecode",
+    };
+    format!(
+        " /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace {space} /BitsPerComponent 8 /Filter {filter}{extra}",
+        image.width, image.height
+    )
+}
+
+/// Whether [`PdfWriter::add_layered_page`] takes `layers`: every image as
+/// [`check_image`] says, the background and every picture in one colour
+/// space, every picture inside the page, a background that covers the page,
+/// and inks with stencil data.
+///
+/// # Errors
+/// The validation error [`PdfWriter::add_layered_page`] would return.
+pub fn check_layers(layers: &pageimage::Layers) -> Result<(), PdfError> {
+    LayerSpaces::of(layers).map(|_| ())
+}
+
+impl LayerSpaces {
+    /// See [`check_layers`].
+    fn of(layers: &pageimage::Layers) -> Result<Self, PdfError> {
+        let background = check_image(&layers.background)?;
+        let (cover_w, cover_h) = layers.background_cover();
+        if cover_w < u64::from(layers.width) || cover_h < u64::from(layers.height) {
+            return Err(PdfError::LayersOutsidePage);
+        }
+        let mut pictures = Vec::with_capacity(layers.pictures.len());
+        for p in &layers.pictures {
+            let inside = u64::from(p.x) + u64::from(p.image.width) <= u64::from(layers.width)
+                && u64::from(p.y) + u64::from(p.image.height) <= u64::from(layers.height);
+            if !inside {
+                return Err(PdfError::LayersOutsidePage);
+            }
+            let space = check_image(&p.image)?;
+            if space != background {
+                return Err(PdfError::MixedColourSpaces);
+            }
+            pictures.push(space);
+        }
+        let bad_mask = |m: &pageimage::Mask| match m {
+            pageimage::Mask::Stencil { g4 } => g4.is_empty(),
+            pageimage::Mask::Soft {
+                flate,
+                bits,
+                x,
+                y,
+                width,
+                height,
+            } => {
+                flate.is_empty()
+                    || !matches!(bits, 1 | 2 | 4 | 8)
+                    || *width == 0
+                    || *height == 0
+                    || u64::from(*x) + u64::from(*width) > u64::from(layers.width)
+                    || u64::from(*y) + u64::from(*height) > u64::from(layers.height)
+            }
+        };
+        if layers.width == 0 || layers.height == 0 {
+            return Err(PdfError::LayersOutsidePage);
+        }
+        if layers.inks.iter().any(|i| bad_mask(&i.mask)) {
+            return Err(PdfError::BadInkMask);
+        }
+        Ok(Self {
+            background,
+            pictures,
+        })
+    }
+}
+
+/// The soft masks of a layered page: one object each, after the inks.
+fn soft_masks(layers: &pageimage::Layers) -> usize {
+    layers
+        .inks
+        .iter()
+        .filter(|i| matches!(i.mask, pageimage::Mask::Soft { .. }))
+        .count()
+}
+
+/// Append the drawing of a layered page's images to `buf`: the background
+/// from the top left over the page pixels it covers (the `MediaBox` clips the
+/// rest), each picture at its place (`scale` points a pixel), each ink's
+/// stencil over the whole page (`size` in points) in its colour.
+fn push_layer_draws(
+    buf: &mut Vec<u8>,
+    layers: &pageimage::Layers,
+    scale: f64,
+    (width_pt, height_pt): (f64, f64),
+) {
+    let draw = |buf: &mut Vec<u8>, name: &str, matrix: [f64; 6]| {
+        for (n, value) in matrix.iter().enumerate() {
+            if n > 0 {
+                buf.push(b' ');
+            }
+            push_num(buf, *value);
+        }
+        let _ = write!(buf, " cm\n/{name} Do\nQ\n");
+    };
+    #[allow(clippy::cast_precision_loss)] // page pixels, far below 2^52
+    let (cover_w, cover_h) = {
+        let (w, h) = layers.background_cover();
+        (w as f64 * scale, h as f64 * scale)
+    };
+    buf.extend_from_slice(b"q\n");
+    draw(
+        buf,
+        "Bg",
+        [cover_w, 0.0, 0.0, cover_h, 0.0, height_pt - cover_h],
+    );
+    for (n, p) in layers.pictures.iter().enumerate() {
+        let w = f64::from(p.image.width) * scale;
+        let h = f64::from(p.image.height) * scale;
+        let x = f64::from(p.x) * scale;
+        let y = height_pt - f64::from(p.y) * scale - h;
+        buf.extend_from_slice(b"q\n");
+        draw(buf, &format!("P{n}"), [w, 0.0, 0.0, h, x, y]);
+    }
+    for (n, ink) in layers.inks.iter().enumerate() {
+        buf.extend_from_slice(b"q\n");
+        match &ink.mask {
+            pageimage::Mask::Stencil { .. } => {
+                for c in ink.colour {
+                    push_fixed(buf, f64::from(c) / 255.0, 4);
+                    buf.push(b' ');
+                }
+                buf.extend_from_slice(b"rg\n");
+                draw(
+                    buf,
+                    &format!("I{n}"),
+                    [width_pt, 0.0, 0.0, height_pt, 0.0, 0.0],
+                );
+            }
+            // A soft ink carries its colour; it is drawn over its rectangle.
+            pageimage::Mask::Soft {
+                x,
+                y,
+                width,
+                height,
+                ..
+            } => {
+                let w = f64::from(*width) * scale;
+                let h = f64::from(*height) * scale;
+                let left = f64::from(*x) * scale;
+                let bottom = height_pt - f64::from(*y) * scale - h;
+                draw(buf, &format!("I{n}"), [w, 0.0, 0.0, h, left, bottom]);
+            }
+        }
+    }
 }
 
 /// The horizontal extent `(left, right)` of a word that can be placed: it has
@@ -1321,6 +1910,262 @@ mod tests {
             Err(PdfError::UnsupportedComponents(4))
         ));
         assert_eq!(w.out.len(), before, "nothing written for rejected pages");
+    }
+
+    /// A 40 x 30 layered page from the fixtures: the grey fixture (24 x 16)
+    /// as the background at two page pixels a pixel and again as a picture
+    /// at (0, 0), and two inks, a red bar and a black one.
+    fn layers() -> pageimage::Layers {
+        let jpeg = |bytes: &[u8], width, height, grey| pageimage::Image {
+            bytes: bytes.to_vec(),
+            width,
+            height,
+            grey,
+            codec: pageimage::Codec::Jpeg,
+        };
+        let mut red = pageimage::raster::Bitmap::new(40, 30);
+        red.set_run(10, 5, 35);
+        let mut black = pageimage::raster::Bitmap::new(40, 30);
+        black.set_run(20, 5, 35);
+        pageimage::Layers {
+            width: 40,
+            height: 30,
+            background: jpeg(GRAY, 24, 16, true),
+            background_scale: 2,
+            pictures: vec![pageimage::Picture {
+                x: 0,
+                y: 0,
+                image: jpeg(GRAY, 24, 16, true),
+            }],
+            inks: vec![
+                pageimage::Ink {
+                    colour: [204, 0, 51],
+                    mask: pageimage::Mask::Stencil {
+                        g4: pageimage::g4::encode(&red),
+                    },
+                },
+                pageimage::Ink {
+                    colour: [0, 0, 0],
+                    mask: pageimage::Mask::Stencil {
+                        g4: pageimage::g4::encode(&black),
+                    },
+                },
+            ],
+            bitonal: false,
+        }
+    }
+
+    #[test]
+    fn a_soft_ink_is_one_pixel_of_its_colour_with_a_soft_mask_over_its_rectangle() {
+        let mut layers = layers();
+        // The black ink as a 4-bit soft mask of 20 x 3 pixels from (5, 19).
+        let mut c = pageimage::edge::Coverage::new(5, 19, 20, 3, 4);
+        c.values.fill(15);
+        layers.inks[1].mask = pageimage::encode_mask(&pageimage::guard::Cover::Soft(c));
+        let mut w = PdfWriter::new(Vec::new()).unwrap();
+        w.add_layered_page(&layers, 72.0, &[]).unwrap();
+        let pdf = w.finish().unwrap();
+        let text = String::from_utf8_lossy(&pdf);
+        // Drawn over its rectangle: 20 x 3 points, its bottom 30 - 19 - 3
+        // = 8 points up; no fill colour (the image carries it).
+        assert!(
+            text.contains("/I0 Do\nQ\nq\n20 0 0 3 5 8 cm\n/I1 Do\nQ\n"),
+            "{text}"
+        );
+        // Page 9, content 10, background 11, picture 12, inks 13 and 14,
+        // the soft mask 15.
+        assert!(text.contains(
+            "14 0 obj\n<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 15 0 R /Length 3 >>\nstream\n\0\0\0\nendstream"
+        ), "{text}");
+        assert!(
+            text.contains(
+                "15 0 obj\n<< /Type /XObject /Subtype /Image /Width 20 /Height 3 /ColorSpace /DeviceGray /BitsPerComponent 4 /Filter /FlateDecode"
+            ),
+            "{text}"
+        );
+        let offsets = xref_offsets(&pdf);
+        for (i, &off) in offsets.iter().enumerate() {
+            assert!(pdf[off..].starts_with(format!("{} 0 obj", i + 1).as_bytes()));
+        }
+        // A rectangle outside the page, or a depth a PDF image cannot have,
+        // is refused before anything is written.
+        let mut outside = layers.clone();
+        if let pageimage::Mask::Soft { x, .. } = &mut outside.inks[1].mask {
+            *x = 21;
+        }
+        assert!(matches!(check_layers(&outside), Err(PdfError::BadInkMask)));
+        let mut depth = layers.clone();
+        if let pageimage::Mask::Soft { bits, .. } = &mut depth.inks[1].mask {
+            *bits = 3;
+        }
+        assert!(matches!(check_layers(&depth), Err(PdfError::BadInkMask)));
+        assert!(check_layers(&layers).is_ok());
+    }
+
+    #[test]
+    fn a_layered_page_draws_background_pictures_and_inks_then_the_same_text() {
+        let lines = [level_line(
+            &[("Hello", 10.0, 12.0), ("world", 24.0, 12.0)],
+            8.0,
+            6.0,
+        )];
+        let mut w = PdfWriter::new(Vec::new()).unwrap();
+        let report = w.add_layered_page(&layers(), 72.0, &lines).unwrap();
+        assert_eq!((report.width_pt, report.height_pt), (40.0, 30.0));
+        assert_eq!((report.lines_written, report.words_written), (1, 2));
+        let pdf = w.finish().unwrap();
+        let text = String::from_utf8_lossy(&pdf);
+        // The background covers 48 x 32 page pixels from the top left: it
+        // reaches 2 points below the page, which clips it.
+        assert!(
+            text.contains(
+                "q\n48 0 0 32 0 -2 cm\n/Bg Do\nQ\nq\n24 0 0 16 0 14 cm\n/P0 Do\nQ\n\
+                 q\n0.8 0 0.2 rg\n40 0 0 30 0 0 cm\n/I0 Do\nQ\n\
+                 q\n0 0 0 rg\n40 0 0 30 0 0 cm\n/I1 Do\nQ\nBT\n"
+            ),
+            "{text}"
+        );
+        assert_eq!(
+            count(&pdf, b"/ImageMask true /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns 40 /Rows 30 >>"),
+            2
+        );
+        assert!(
+            text.contains(
+                "/ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /DCTDecode /Interpolate true"
+            ),
+            "{text}"
+        );
+        let offsets = xref_offsets(&pdf);
+        for (i, &off) in offsets.iter().enumerate() {
+            assert!(pdf[off..].starts_with(format!("{} 0 obj", i + 1).as_bytes()));
+        }
+        // Page 9, content 10, background 11, picture 12, inks 13 and 14.
+        assert!(text.contains("/I0 13 0 R"), "{text}");
+        assert!(text.contains("/I1 14 0 R"), "{text}");
+        assert_eq!(count(&pdf, b"/Subtype /Image"), 4);
+        // The text layer is the one add_page writes.
+        let plain = pdf_with(&lines, 72.0);
+        assert_eq!(shown_text(&pdf), shown_text(&plain));
+        assert_eq!(runs(&pdf), runs(&plain));
+    }
+
+    #[test]
+    fn a_layered_page_without_ink_has_no_mask_and_bad_layers_write_nothing() {
+        let mut bare = layers();
+        bare.inks.clear();
+        bare.pictures.clear();
+        let mut w = PdfWriter::new(Vec::new()).unwrap();
+        w.add_layered_page(&bare, 72.0, &[]).unwrap();
+        let before = w.out.len();
+        let mut outside = layers();
+        outside.pictures[0].x = 17;
+        assert!(matches!(
+            w.add_layered_page(&outside, 72.0, &[]),
+            Err(PdfError::LayersOutsidePage)
+        ));
+        let mut wrong_kind = layers();
+        wrong_kind.background.grey = false;
+        assert!(matches!(
+            w.add_layered_page(&wrong_kind, 72.0, &[]),
+            Err(PdfError::UnsupportedComponents(1))
+        ));
+        // A colour picture on a grey background: two tones of one paper.
+        let mut mixed = layers();
+        mixed.pictures[0].image = pageimage::Image {
+            bytes: BASELINE.to_vec(),
+            width: 40,
+            height: 30,
+            grey: false,
+            codec: pageimage::Codec::Jpeg,
+        };
+        assert!(matches!(
+            w.add_layered_page(&mixed, 72.0, &[]),
+            Err(PdfError::MixedColourSpaces)
+        ));
+        let mut wrong_size = layers();
+        wrong_size.background.width = 25;
+        let refused = w.add_layered_page(&wrong_size, 72.0, &[]);
+        assert!(
+            matches!(refused, Err(PdfError::PictureSize(_, (25, _)))),
+            "{refused:?}"
+        );
+        let mut short = layers();
+        short.background_scale = 1;
+        assert!(
+            matches!(
+                w.add_layered_page(&short, 72.0, &[]),
+                Err(PdfError::LayersOutsidePage)
+            ),
+            "does not cover the page"
+        );
+        let mut empty_ink = layers();
+        empty_ink.inks[1].mask = pageimage::Mask::Stencil { g4: Vec::new() };
+        assert!(matches!(
+            w.add_layered_page(&empty_ink, 72.0, &[]),
+            Err(PdfError::BadInkMask)
+        ));
+        let mut no_size = layers();
+        no_size.width = 0;
+        assert!(matches!(
+            check_layers(&no_size),
+            Err(PdfError::LayersOutsidePage)
+        ));
+        assert!(
+            PdfError::PictureSize((40, 30), (25, 30))
+                .to_string()
+                .contains("40 x 30 pixels, not the 25 x 30")
+        );
+        assert!(check_layers(&layers()).is_ok());
+        assert!(check_layers(&short).is_err());
+        assert!(matches!(
+            w.add_layered_page(&layers(), 0.0, &[]),
+            Err(PdfError::InvalidDpi(_))
+        ));
+        assert_eq!(w.out.len(), before, "nothing written for rejected pages");
+        let pdf = w.finish().unwrap();
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(!text.contains("/ImageMask"), "{text}");
+        assert!(!text.contains("/I0"), "{text}");
+    }
+
+    #[test]
+    fn compressed_content_inflates_to_the_same_stream_and_is_off_by_default() {
+        let lines = [level_line(
+            &[("Hello", 10.0, 12.0), ("world", 24.0, 12.0)],
+            8.0,
+            6.0,
+        )];
+        let plain = pdf_with(&lines, 72.0);
+        let mut w = PdfWriter::new(Vec::new())
+            .unwrap()
+            .with_compressed_content(true);
+        w.add_page(&Page {
+            jpeg: BASELINE,
+            dpi: 72.0,
+            lines: &lines,
+        })
+        .unwrap();
+        let packed = w.finish().unwrap();
+        // Object 10 is the page's content stream (page 9, image 11).
+        let stream = |pdf: &[u8]| -> (bool, Vec<u8>) {
+            let at = find(pdf, b"10 0 obj\n<<").unwrap();
+            let dict = at..at + find(&pdf[at..], b"stream\n").unwrap();
+            let flate = find(&pdf[dict.clone()], b"/FlateDecode").is_some();
+            let start = dict.end + b"stream\n".len();
+            let end = start + find(&pdf[start..], b"\nendstream").unwrap();
+            (flate, pdf[start..end].to_vec())
+        };
+        let (plain_flate, plain_content) = stream(&plain);
+        let (packed_flate, packed_content) = stream(&packed);
+        assert!(!plain_flate && packed_flate);
+        let mut inflated = Vec::new();
+        std::io::Read::read_to_end(
+            &mut flate2::read::ZlibDecoder::new(&packed_content[..]),
+            &mut inflated,
+        )
+        .unwrap();
+        assert!(inflated == plain_content, "inflated content differs");
+        assert!(packed_content.len() < plain_content.len());
     }
 
     #[test]

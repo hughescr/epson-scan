@@ -15,7 +15,9 @@
 //! searchable PDF, and the `scand process` command, are in [`pipeline`]; the
 //! optional stage that adds words Vision missed (`--recover-missed`) is in
 //! [`missed`], and the rule that removes the words that are the other side of
-//! the sheet showing through the paper (`--bleed-through`) is in [`bleed`]. How
+//! the sheet showing through the paper (`--bleed-through`) is in [`bleed`].
+//! How each page's picture is stored in the PDF (layered, re-encoded or as
+//! scanned, with the fidelity guard) is in [`pageimage`]. How
 //! output files are staged and published without replacing anything is in
 //! [`publish`]. The step that asks a larger hosted model to settle the words
 //! the readers disputed is in [`tiebreak`]. The model-written document name,
@@ -50,6 +52,7 @@ pub mod missed;
 pub mod namegen;
 pub mod notify;
 pub mod orient;
+pub mod pageimage;
 pub mod pdf;
 pub mod pipeline;
 pub mod publish;
