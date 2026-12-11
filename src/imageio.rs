@@ -49,8 +49,9 @@ use objc2_core_foundation::{
 };
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGBitmapContextGetBytesPerRow,
-    CGBitmapContextGetData, CGColorSpace, CGColorSpaceModel, CGContext, CGImage, CGImageAlphaInfo,
-    CGInterpolationQuality,
+    CGBitmapContextGetData, CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGColorSpaceModel,
+    CGContext, CGDataProvider, CGImage, CGImageAlphaInfo, CGInterpolationQuality, CGPDFBox,
+    CGPDFDocument, CGPDFPage,
 };
 use objc2_image_io::{
     CGImageDestination, CGImageSource, kCGImageDestinationLossyCompressionQuality,
@@ -269,15 +270,8 @@ impl CropPixels {
     /// [`ImageError::BadRect`] if `part` is empty or not inside the crop,
     /// [`ImageError::Encode`] if `CoreGraphics` fails.
     pub fn png_of(&self, part: PixelRect) -> Result<Vec<u8>, ImageError> {
-        let mut copy = self.part(part)?;
-        encode_pixels(
-            &mut copy,
-            part,
-            self.channels,
-            &self.space,
-            "public.png",
-            None,
-        )
+        let copy = self.part(part)?;
+        encode_pixels(&copy, part, self.channels, &self.space, "public.png", None)
     }
 
     /// All the pixels as a PNG file, encoded from the buffer itself (no
@@ -288,7 +282,7 @@ impl CropPixels {
     pub fn png(&mut self) -> Result<Vec<u8>, ImageError> {
         let rect = self.rect;
         encode_pixels(
-            &mut self.pixels,
+            &self.pixels,
             rect,
             self.channels,
             &self.space,
@@ -306,7 +300,7 @@ impl CropPixels {
     pub fn jpeg(&mut self, quality: f64) -> Result<Vec<u8>, ImageError> {
         let rect = self.rect;
         encode_pixels(
-            &mut self.pixels,
+            &self.pixels,
             rect,
             self.channels,
             &self.space,
@@ -344,10 +338,79 @@ impl CropPixels {
     }
 }
 
+/// `pixels` (`width` x `height`, `channels` bytes a pixel: 1 for device
+/// grey, 4 for device RGB with an unused fourth byte; rows with no padding)
+/// encoded as a JPEG file at `quality` (0 to 1), with no orientation tag:
+/// the re-encoded page pictures of a PDF ([`crate::pageimage`]). The buffer
+/// is read where it is, for the call.
+///
+/// # Errors
+/// [`ImageError::Encode`] if the size does not match the buffer, `channels`
+/// is not 1 or 4, or `CoreGraphics` fails.
+pub fn jpeg_of_pixels(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    channels: usize,
+    quality: f64,
+) -> Result<Vec<u8>, ImageError> {
+    let space = match channels {
+        1 => CGColorSpace::new_device_gray(),
+        4 => CGColorSpace::new_device_rgb(),
+        _ => None,
+    }
+    .ok_or(ImageError::Encode)?;
+    let rect = PixelRect {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    };
+    encode_pixels(pixels, rect, channels, &space, "public.jpeg", Some(quality))
+}
+
+/// [`jpeg_of_pixels`], as a JPEG 2000 file (`ImageIO` writes the JP2
+/// format: signature, file type and header boxes with an enumerated colour
+/// specification, sRGB or greyscale, then the codestream). The quality, 0
+/// to 1, sets the size more than the fidelity: about 0.37 times it in bytes
+/// a pixel.
+///
+/// # Errors
+/// As [`jpeg_of_pixels`].
+pub fn jpx_of_pixels(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    channels: usize,
+    quality: f64,
+) -> Result<Vec<u8>, ImageError> {
+    let space = match channels {
+        1 => CGColorSpace::new_device_gray(),
+        4 => CGColorSpace::new_device_rgb(),
+        _ => None,
+    }
+    .ok_or(ImageError::Encode)?;
+    let rect = PixelRect {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    };
+    encode_pixels(
+        pixels,
+        rect,
+        channels,
+        &space,
+        "public.jpeg-2000",
+        Some(quality),
+    )
+}
+
 /// `pixels` (exactly `rect`'s pixels, `channels` bytes each, rows with no
-/// padding, in `space`) encoded as one file of type `uti` at `quality`.
+/// padding, in `space`) encoded as one file of type `uti` at `quality`,
+/// read where they are (no copy is made).
 fn encode_pixels(
-    pixels: &mut [u8],
+    pixels: &[u8],
     rect: PixelRect,
     channels: usize,
     space: &CGColorSpace,
@@ -365,29 +428,114 @@ fn encode_pixels(
     } else {
         CGImageAlphaInfo::NoneSkipLast
     };
-    // SAFETY: `pixels` holds `columns * rows * channels` bytes (checked
-    // above), 8 bits per component and `columns * channels` bytes a row, as
-    // passed; the context and the image made from it are the only users of
-    // the buffer, which is neither moved nor changed until the file is
-    // encoded (the borrow lasts the call); the bitmap info is one that an
-    // 8-bit gray or RGB space supports.
+    // SAFETY: `pixels` is a live buffer of `pixels.len()` bytes for the
+    // whole call; the provider made over it (with no release callback: the
+    // bytes are borrowed, not owned) and the image made from the provider
+    // are both dropped before this function returns, and `encode` has
+    // written the whole file before it returns, so nothing reads the bytes
+    // after the borrow ends; `CoreGraphics` only reads through a data
+    // provider, so the shared borrow is not written through.
+    let provider = unsafe {
+        CGDataProvider::with_data(
+            std::ptr::null_mut(),
+            pixels.as_ptr().cast(),
+            pixels.len(),
+            None,
+        )
+    }
+    .ok_or(ImageError::Encode)?;
+    // SAFETY: no decode array (a null pointer is allowed); the provider
+    // holds `rows * row_bytes` bytes (checked above), 8 bits per component,
+    // `channels` components a pixel (the fourth of four skipped), in an
+    // 8-bit gray or RGB space that supports that bitmap info.
+    let image = unsafe {
+        CGImage::new(
+            columns,
+            rows,
+            8,
+            8 * channels,
+            row_bytes,
+            Some(space),
+            CGBitmapInfo(info.0),
+            Some(&provider),
+            std::ptr::null(),
+            false,
+            CGColorRenderingIntent::RenderingIntentDefault,
+        )
+    }
+    .ok_or(ImageError::Encode)?;
+    let encoded = encode(&image, uti, quality);
+    drop(image);
+    drop(provider);
+    encoded
+}
+
+/// Page `index` (from 0) of the PDF file `pdf`, drawn by `CoreGraphics`'
+/// PDF renderer (the one under `PDFKit`, Preview and Quick Look) on white at
+/// `scale` pixels a point, with high-quality image interpolation, as 8-bit
+/// colour in sRGB: colour-managed as a viewer draws into its window, so
+/// `DeviceGray` and `DeviceRGB` images go through the profiles `CoreGraphics`
+/// gives them (Generic Gray Gamma 2.2 and sRGB), as do JPEG 2000 files'
+/// colour specifications. For checking that a written page draws as the page
+/// picture encoder assumes ([`crate::pageimage`]).
+///
+/// # Errors
+/// [`ImageError::Undecodable`] if the bytes are not a PDF with that page,
+/// [`ImageError::BadScale`] if the drawing would be empty or larger than
+/// [`MAX_SCALED_SIDE`] on a side, [`ImageError::Encode`] if `CoreGraphics`
+/// fails.
+pub fn render_pdf_page(pdf: &[u8], index: usize, scale: f64) -> Result<RgbaImage, ImageError> {
+    let data = CFData::from_bytes(pdf);
+    let provider = CGDataProvider::with_cf_data(Some(&data)).ok_or(ImageError::Undecodable)?;
+    let document = CGPDFDocument::with_provider(Some(&provider)).ok_or(ImageError::Undecodable)?;
+    let page = CGPDFDocument::page(Some(&document), index + 1).ok_or(ImageError::Undecodable)?;
+    let media = CGPDFPage::box_rect(Some(&page), CGPDFBox::MediaBox);
+    let side = |points: f64| -> Result<u32, ImageError> {
+        let pixels = (points * scale).round();
+        if !(pixels >= 1.0 && pixels <= f64::from(MAX_SCALED_SIDE)) {
+            return Err(ImageError::BadScale(0));
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let p = pixels as u32;
+        Ok(p)
+    };
+    let (width, height) = (side(media.size.width)?, side(media.size.height)?);
+    let (columns, rows) = (width as usize, height as usize);
+    let mut pixels = vec![255_u8; columns * rows * 4];
+    // SAFETY: the documented `CoreGraphics` constant, a live `CFString`.
+    let space = CGColorSpace::with_name(Some(unsafe { objc2_core_graphics::kCGColorSpaceSRGB }))
+        .ok_or(ImageError::Encode)?;
+    // SAFETY: `pixels` holds `columns * rows * 4` bytes, 8 bits of three
+    // colour components and one skipped byte per pixel and `columns * 4`
+    // bytes a row, as passed; the context is the only user of the buffer,
+    // which is neither moved nor read until the context is dropped below;
+    // `kCGImageAlphaNoneSkipLast` is a format an 8-bit RGB space supports.
     let context = unsafe {
         CGBitmapContextCreate(
             pixels.as_mut_ptr().cast(),
             columns,
             rows,
             8,
-            row_bytes,
-            Some(space),
-            info.0,
+            columns * 4,
+            Some(&space),
+            CGImageAlphaInfo::NoneSkipLast.0,
         )
     }
     .ok_or(ImageError::Encode)?;
-    let image = CGBitmapContextCreateImage(Some(&context)).ok_or(ImageError::Encode)?;
+    CGContext::set_rgb_fill_color(Some(&context), 1.0, 1.0, 1.0, 1.0);
+    CGContext::fill_rect(
+        Some(&context),
+        CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(f64::from(width), f64::from(height)),
+        ),
+    );
+    CGContext::set_interpolation_quality(Some(&context), CGInterpolationQuality::High);
+    CGContext::scale_ctm(Some(&context), scale, scale);
+    CGContext::translate_ctm(Some(&context), -media.origin.x, -media.origin.y);
+    CGContext::draw_pdf_page(Some(&context), Some(&page));
     drop(context);
-    let encoded = encode(&image, uti, quality);
-    drop(image);
-    encoded
+    RgbaImage::new(width, height, pixels).ok_or(ImageError::Encode)
 }
 
 /// How a page is reshaped for a reader ([`crate::pipeline::compact`]): the
@@ -540,6 +688,12 @@ impl RgbaImage {
     #[must_use]
     pub fn pixels(&self) -> &[u8] {
         &self.pixels
+    }
+
+    /// The pixels, given up.
+    #[must_use]
+    pub fn into_pixels(self) -> Vec<u8> {
+        self.pixels
     }
 
     /// The brightness of every pixel, `(299 r + 587 g + 114 b) / 1000`
