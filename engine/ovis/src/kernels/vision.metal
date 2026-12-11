@@ -16,15 +16,32 @@ inline float wload(device const float* w, uint i) { return w[i]; }
 inline float4 wload4(device const ushort* w, uint i) { return bf4(*(device const ushort4*)(w + i)); }
 inline float4 wload4(device const float* w, uint i) { return *(device const float4*)(w + i); }
 
-// erf with |error| < 1.2e-7 (Numerical Recipes erfc Chebyshev fit).
-inline float erf_f(float x) {
-    float z = fabs(x);
-    float t = 1.0f / (1.0f + 0.5f * z);
-    float r = t * exp(-z * z - 1.26551223f + t * (1.00002368f + t * (0.37409196f + t * (0.09678418f +
-              t * (-0.18628806f + t * (0.27886807f + t * (-1.13520398f + t * (1.48851587f +
-              t * (-0.82215223f + t * 0.17087277f)))))))));
-    float e = 1.0f - r;
-    return x >= 0.0f ? e : -e;
+// erf with ~1 ulp error. Polynomial from Norbert Juffa's faithfully rounded
+// erff (https://stackoverflow.com/a/35148199, CC BY-SA 4.0), the one MLX's
+// mlx/backend/metal/kernels/erf.h (MIT) uses; MLX ends the |a| > 0.9277 branch
+// with -expm1f(r), this with 1 - exp(r), as engine/paddle's kernels.metal does.
+inline float erf_f(float a) {
+    float t = fabs(a), s = a * a, r, u;
+    if (t > 0.927734375f) {
+        r = fma(-1.72853470e-5f, t, 3.83197126e-4f);
+        u = fma(-3.88396438e-3f, t, 2.42546219e-2f);
+        r = fma(r, s, u);
+        r = fma(r, t, -1.06777877e-1f);
+        r = fma(r, t, -6.34846687e-1f);
+        r = fma(r, t, -1.28717512e-1f);
+        r = fma(r, t, -t);
+        r = 1.0f - exp(r);
+        r = copysign(r, a);
+    } else {
+        r = -5.96761703e-4f;
+        r = fma(r, s, 4.99119423e-3f);
+        r = fma(r, s, -2.67681349e-2f);
+        r = fma(r, s, 1.12819925e-1f);
+        r = fma(r, s, -3.76125336e-1f);
+        r = fma(r, s, 1.28379166e-1f);
+        r = fma(r, a, a);
+    }
+    return r;
 }
 
 inline float gelu_tanh(float x) {
