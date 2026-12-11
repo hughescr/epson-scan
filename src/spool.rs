@@ -1078,15 +1078,30 @@ impl OpenSide {
     }
 }
 
+/// `O_CLOFORK` of Darwin's `<sys/fcntl.h>`: the descriptor is not copied into
+/// a child that `fork` makes. Neither rustix nor libc names it.
+const O_CLOFORK: u32 = 0x0800_0000;
+
 /// Open the job directory (never through a symlink) and take its exclusive
 /// lock without waiting.
+///
+/// The descriptor is close-on-fork as well as close-on-exec. A `flock`
+/// belongs to the open file, not to the process, so a copy of the descriptor
+/// would hold the lock for as long as it is open: a child that another
+/// thread forks while the spool lives (a spawn with a `pre_exec` hook goes
+/// through `fork`, `exec` closing the copy only later) would keep the job
+/// "in use" after the spool is dropped, and a recovery that looked in that
+/// moment would leave the job alone. Close-on-fork keeps the lock this
+/// process's alone; `O_CLOFORK` is set by the `open` itself, so no fork in
+/// between can copy the descriptor first.
 fn lock_dir(dir: &Path) -> Result<File, SpoolError> {
     let fd = rustix::fs::open(
         dir,
         rustix::fs::OFlags::RDONLY
             | rustix::fs::OFlags::DIRECTORY
             | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::CLOEXEC,
+            | rustix::fs::OFlags::CLOEXEC
+            | rustix::fs::OFlags::from_bits_retain(O_CLOFORK),
         rustix::fs::Mode::empty(),
     )
     .map_err(|e| io_error(dir, e.into()))?;
@@ -1205,7 +1220,9 @@ pub struct Spool {
     /// The job directory, held open with an exclusive `flock` for as long as
     /// the spool lives: it says "a job is running here" to a start-up
     /// recovery in another process, and the system drops it when the process
-    /// dies, so a crashed job's spool is never mistaken for a live one.
+    /// dies, so a crashed job's spool is never mistaken for a live one. It
+    /// is close-on-fork, so no child holds the lock past the spool
+    /// ([`lock_dir`]).
     #[allow(dead_code)] // never read: it is held, and dropping it unlocks
     lock: Option<File>,
 }

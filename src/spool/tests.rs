@@ -1246,6 +1246,46 @@ fn a_job_directory_in_use_cannot_be_opened_until_its_spool_is_dropped() {
     assert!(open(&scratch).is_ok());
 }
 
+/// A child that another thread forks while the spool lives (a spawn with a
+/// `pre_exec` hook goes through `fork`) gets no copy of the lock: once the
+/// spool is dropped the job opens, though the child has not reached `exec`.
+#[test]
+#[allow(unsafe_code)]
+fn a_child_forked_while_the_spool_lives_does_not_keep_its_lock() {
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, BorrowedFd};
+    use std::os::unix::process::CommandExt;
+
+    let scratch = Scratch::new("spool-fork");
+    let spool = new_spool(&scratch);
+    // The child says it was forked, then waits for the gate before `exec`.
+    let (mut forked_read, forked_write) = io::pipe().unwrap();
+    let (gate_read, mut gate_write) = io::pipe().unwrap();
+    let (forked, gate) = (forked_write.as_raw_fd(), gate_read.as_raw_fd());
+    let mut command = std::process::Command::new("/usr/bin/true");
+    // SAFETY: the hook runs in the child between `fork` and `exec`: it makes
+    // one `write` and one `read` (async-signal-safe), allocates nothing, and
+    // the two descriptors stay open in the child until `exec`.
+    unsafe {
+        command.pre_exec(move || {
+            let mut byte = [0_u8; 1];
+            let _ = rustix::io::write(BorrowedFd::borrow_raw(forked), &byte);
+            let _ = rustix::io::read(BorrowedFd::borrow_raw(gate), &mut byte);
+            Ok(())
+        });
+    }
+    // `spawn` returns only after the `exec`, so it runs on a thread of its own.
+    let spawner = std::thread::spawn(move || command.status());
+    let mut byte = [0_u8; 1];
+    forked_read.read_exact(&mut byte).unwrap();
+    drop(spool);
+    let reopened = open(&scratch);
+    gate_write.write_all(&byte).unwrap();
+    assert!(spawner.join().unwrap().unwrap().success());
+    drop((forked_write, gate_read));
+    assert!(reopened.is_ok(), "{:?}", reopened.err());
+}
+
 #[test]
 fn a_missing_manifest_is_told_apart_from_an_unreadable_one_and_nothing_changes() {
     let scratch = Scratch::new("spool-open-bad");
