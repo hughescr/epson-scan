@@ -25,12 +25,17 @@
 //!
 //! # The length of a described name
 //!
-//! A file name with a description has at most [`MAX_DESCRIBED_CHARS`]
-//! characters, every suffix and `.pdf` included; the date is never
-//! shortened. The title matters more than the sender, so when the
-//! whole does not fit ([`fit`]) the sender gives way first: it is shortened
-//! by [`sender::shorten`] to the characters left beside the title, or
-//! dropped with its separator when too little of it would be left. Only a
+//! The namer aims a description at [`DESCRIPTION_TARGET`] (30) characters,
+//! short enough to read whole in a directory listing, and keeps it within
+//! [`DESCRIPTION_SOFT`] (45, [`soft_room`]): a longer title is shortened to
+//! it, and the sender is in the name only when `<Sender> - <Title>` stays
+//! within it ([`crate::namegen`]). Those are the namer's limits. The file
+//! name's own limit is wider: a file name with a description has at most
+//! [`MAX_DESCRIBED_CHARS`] characters, every suffix and `.pdf` included; the
+//! date is never shortened. The title matters more than the sender, so when
+//! the whole does not fit ([`fit`]) the sender gives way first: it is
+//! shortened by [`sender::shorten`] to the characters left beside the title,
+//! or dropped with its separator when too little of it would be left. Only a
 //! title that does not fit alone is cut ([`title::cut`]: at a word boundary,
 //! without a dangling connecting word), and then the name has no sender. The
 //! namer keeps a title within [`description_room`] (the incomplete suffix
@@ -90,13 +95,29 @@ const DESCRIBED_PREFIX: usize = DATE_BYTES;
 /// the description, the incomplete suffix and number if any, and `.pdf` (4)
 /// together: 95, so that a description of 80 characters fills a name with no
 /// suffix, and every suffix takes its room from the description. Every other
-/// limit of a described name is derived from it.
+/// limit of the file name is derived from it; the namer keeps to fewer
+/// ([`DESCRIPTION_SOFT`]).
 pub const MAX_DESCRIBED_CHARS: usize = 95;
 
 /// The most characters of the description (`<Sender> - <Title>`, or the
-/// title alone) in a file name with no suffix: 80. The namer keeps a title
-/// within this ([`crate::namegen::title::MAX_CHARS`]).
+/// title alone) in a file name with no suffix: 80. A title that the file
+/// name holds is within this ([`crate::namegen::title::MAX_CHARS`]); the
+/// namer's own limit is [`DESCRIPTION_SOFT`].
 pub const DESCRIPTION_CHARS: usize = MAX_DESCRIBED_CHARS - DESCRIBED_PREFIX - EXTENSION.len();
+
+/// The length the namer aims a description at, in characters: short enough
+/// to read whole in a typical directory listing. The model is asked for a
+/// title of about this length ([`crate::namegen::request`]), and a title
+/// that it shortens is asked for in at most this many characters.
+pub const DESCRIPTION_TARGET: usize = 30;
+
+/// The most characters the namer lets a description have
+/// ([`soft_room`]): a longer title is shortened to it, and the sender is
+/// left in the name only when `<Sender> - <Title>` stays within it
+/// ([`crate::namegen::sender::place`]). Above [`DESCRIPTION_TARGET`], so a
+/// title a little over the target is kept as it is; [`DESCRIPTION_CHARS`]
+/// stays the limit of the file name itself.
+pub const DESCRIPTION_SOFT: usize = 45;
 
 /// Between the sender and the title.
 pub const SEPARATOR: &str = " - ";
@@ -107,6 +128,14 @@ pub const SEPARATOR: &str = " - ";
 #[must_use]
 pub fn description_room(incomplete: bool) -> usize {
     DESCRIPTION_CHARS.saturating_sub(suffix(incomplete, 0).chars().count())
+}
+
+/// The characters the namer lets a description have in a file name whose
+/// description has `room` ([`description_room`]): [`DESCRIPTION_SOFT`], or
+/// `room` when that is smaller.
+#[must_use]
+pub fn soft_room(room: usize) -> usize {
+    DESCRIPTION_SOFT.min(room)
 }
 
 /// What became of the sender when a description was fitted ([`fit`]):

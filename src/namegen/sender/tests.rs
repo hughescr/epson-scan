@@ -1,4 +1,6 @@
-use super::{MIN_CHARS, cut_words, has_name, is_placeholder, on_page, shorten};
+use super::{
+    MIN_CHARS, Placed, cut_words, has_name, is_placeholder, on_page, place, short_form, shorten,
+};
 
 #[test]
 fn what_the_model_wrote_for_no_sender_is_a_placeholder() {
@@ -231,4 +233,84 @@ fn a_cut_keeps_whole_words_without_a_dangling_word() {
     );
     assert_eq!(cut_words("Report, Annual", 8), "Report");
     assert_eq!(cut_words("Supercalifragilistic", 5), "");
+}
+
+#[test]
+fn a_short_form_drops_legal_forms_only() {
+    for (sender, short) in [
+        (
+            "Brightline Staffing Partners LLC",
+            "Brightline Staffing Partners",
+        ),
+        ("Northfield Pattern Works, Inc.", "Northfield Pattern Works"),
+        (
+            "Willamette Valley Orthopedic Associates, P.C.",
+            "Willamette Valley Orthopedic Associates",
+        ),
+        ("Ashby, Kerrigan & Doyle LLP", "Ashby, Kerrigan & Doyle"),
+        ("Brandt Werkzeug GmbH", "Brandt Werkzeug"),
+        ("Ridgeback Fabrication Ltd.", "Ridgeback Fabrication"),
+        (
+            "Fernhollow Orchards Partners LP",
+            "Fernhollow Orchards Partners",
+        ),
+        ("Harbor Bank, N.A.", "Harbor Bank"),
+        ("Smith & Co. Holdings Pty Ltd", "Smith & Co. Holdings"),
+    ] {
+        assert_eq!(short_form(sender).as_deref(), Some(short), "{sender}");
+    }
+    // No legal form, or nothing that names anyone without it: none. A
+    // department, a subdivision or a word such as `Company` stays.
+    for sender in [
+        "Department of Labor and Industries",
+        "Texas Department of Motor Vehicles",
+        "Superior Court of California, County of Sonoma",
+        "Granite Shield Mutual Insurance Company",
+        "Federal Deposit Insurance Corporation",
+        "Bank Inc",
+        "LLC",
+        "Inc. Magazine Subscriptions",
+    ] {
+        assert_eq!(short_form(sender), None, "{sender}");
+    }
+}
+
+#[test]
+fn the_sender_is_placed_beside_the_final_title_or_left_out() {
+    let sender = "Brightline Staffing Partners LLC";
+    assert_eq!(sender.chars().count(), 32);
+    // 10 + 3 + 32 = 45: whole.
+    assert_eq!(
+        place(sender, "Offer 2025", 45),
+        (Some(sender.to_owned()), Placed::Whole)
+    );
+    // 11 + 3 + 32 = 46, 11 + 3 + 28 = 42: its short form.
+    assert_eq!(
+        place(sender, "Job Offer 2", 45),
+        (
+            Some("Brightline Staffing Partners".to_owned()),
+            Placed::ShortForm(32, 28)
+        )
+    );
+    // 15 + 3 + 28 = 46: left out; the title is never cut for a sender.
+    assert_eq!(
+        place(sender, "Offer of Employ", 45),
+        (None, Placed::LeftOut(32))
+    );
+    assert_eq!(
+        place("Department of Labor and Industries", "Claim Decision", 45),
+        (None, Placed::LeftOut(34))
+    );
+    // Characters, not bytes.
+    assert_eq!(
+        place(
+            "\u{6771}\u{4eac}\u{96fb}\u{529b}",
+            "\u{8acb}\u{6c42}\u{66f8}",
+            10
+        ),
+        (
+            Some("\u{6771}\u{4eac}\u{96fb}\u{529b}".to_owned()),
+            Placed::Whole
+        )
+    );
 }

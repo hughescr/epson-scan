@@ -286,6 +286,18 @@ pub fn clean_within(raw: &str, room: usize) -> Result<String, Failure> {
     check(&whole)
 }
 
+/// As [`clean_long`] without a sender, for a model's shortening of a
+/// title: a title over `room` characters or [`MAX_NAME_BYTES`] bytes is cut
+/// at a word boundary ([`cut`]), not refused, and `<` or `>` anywhere in it
+/// refuses it, also in the part the cut leaves out.
+///
+/// # Errors
+/// As [`clean`], and [`Rule::Markup`] for angle brackets anywhere.
+pub fn clean_shorter(raw: &str, room: usize) -> Result<Cleaned, Failure> {
+    refuse_markup(&title_text(raw, None)?.0)?;
+    clean_long(raw, None, room)
+}
+
 /// How many characters `raw` has once cleaned, before any length rule
 /// (`None` when nothing is left).
 #[must_use]
@@ -562,8 +574,9 @@ fn check(title: &str) -> Result<String, Failure> {
 /// Which check refused a title. A category only: it never holds text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rule {
-    /// A model's shortening of a long title is over the room in characters
-    /// or over [`MAX_NAME_BYTES`] ([`clean_within`]).
+    /// A title is over the room in characters or over [`MAX_NAME_BYTES`]
+    /// where it must fit as it is ([`clean_within`]; the namer cuts a
+    /// shortening that is still too long instead, [`clean_shorter`]).
     TooLong,
     /// `<` or `>`, or `&lt;` or `&gt;`: a placeholder copied, or markup.
     Markup,

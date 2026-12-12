@@ -2278,7 +2278,8 @@ fn an_apple_title_over_the_limit_is_shortened_by_a_second_request() {
     let mut s = settings(&d.out);
     s.name_model = Some(&namer);
     let ran = run(spool, complete(), &s, &vision);
-    // The title alone was over the limit: shortened, and no sender.
+    // The title was over the limit: shortened, and the sender does not fit
+    // beside the shorter title.
     assert_eq!(
         d.out_names(),
         ["2026-12-06 Electricity Account Statement for November.pdf"],
@@ -2288,7 +2289,7 @@ fn an_apple_title_over_the_limit_is_shortened_by_a_second_request() {
     assert_eq!(bridge.calls(), 2);
     assert!(
         ran.stderr.contains(
-            "; sender: dropped, 23 characters (the title alone is over 80 characters); title: 92 \
+            "; sender: left out, 23 characters (over 45 characters beside the title); title: 92 \
              to 42 characters, shortening call: accepted)"
         ),
         "{}",
@@ -2419,18 +2420,18 @@ fn a_readers_and_apples_sender_and_title_make_the_same_name() {
 }
 
 #[test]
-fn a_taken_name_at_the_budget_gives_up_the_sender_for_its_number() {
-    // 9 + 3 + 68: the whole budget of 80, so `-1` leaves no room for the
-    // sender, which is dropped with its separator; the title stays whole.
-    let title = "Invoice for Catering Services at the Annual Members Dinner and Award";
-    assert_eq!(title.chars().count(), 68);
+fn a_taken_name_at_the_namers_limit_keeps_its_sender_beside_its_number() {
+    // 9 + 3 + 33: the namer's whole 45 characters, well within the file
+    // name's 80, so `-1` takes nothing from the sender or the title.
+    let title = "Invoice for Catering Services Tab";
+    assert_eq!(title.chars().count(), 33);
     let d = dirs();
     let taken = d
         .out
         .join(format!("2026-12-06 Caf\u{e9} Roma - {title}.pdf"));
     assert_eq!(
         taken.file_name().unwrap().to_string_lossy().chars().count(),
-        crate::scan::name::MAX_DESCRIBED_CHARS
+        11 + crate::scan::name::DESCRIPTION_SOFT + 4
     );
     fs::write(&taken, b"mine").unwrap();
     let model = Scripted::answering(
@@ -2440,16 +2441,16 @@ fn a_taken_name_at_the_budget_gives_up_the_sender_for_its_number() {
     let ran = run_titled(&d, &namer, &[TEXT_A], complete());
     assert_eq!(fs::read(&taken).unwrap(), b"mine");
     let path = published_path(&ran);
-    assert_eq!(path, d.out.join(format!("2026-12-06 {title}-1.pdf")));
-    assert!(
-        path.file_name().unwrap().to_string_lossy().chars().count()
-            <= crate::scan::name::MAX_DESCRIBED_CHARS
+    assert_eq!(
+        path,
+        d.out
+            .join(format!("2026-12-06 Caf\u{e9} Roma - {title}-1.pdf"))
     );
     // The log line holds the fit of the first name tried, and no path holds
     // the words.
     assert!(
         ran.stderr
-            .contains("; sender: kept, 9 characters; title: 68 characters)"),
+            .contains("; sender: kept, 9 characters; title: 33 characters)"),
         "{}",
         ran.stderr
     );

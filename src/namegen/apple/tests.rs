@@ -339,7 +339,7 @@ fn garbage_titles_are_cleaned_or_refused() {
         // Too long: shortened at a word boundary.
         (
             &"Long title ".repeat(20),
-            "Long title Long title Long title Long title Long title Long title Long title",
+            "Long title Long title Long title Long title",
         ),
     ];
     for (raw, expected) in clean {
@@ -687,9 +687,12 @@ const LONG_PAGE: &str = "SECRETWORD Harbor Lantern Savings Bank notice of new te
 const LONG_TITLE: &str = "Notice of Changes to Your Savings Account Terms and Fees from \
                           SECRETWORD Harbor Lantern Savings Bank";
 
-/// [`LONG_TITLE`] cut mechanically ([`crate::namegen::title::cut`]).
-const LONG_CUT: &str = "Notice of Changes to Your Savings Account Terms and Fees from SECRETWORD \
-                        Harbor";
+/// [`LONG_TITLE`] cut mechanically ([`crate::namegen::title::cut`]) to
+/// [`ROOM`].
+const LONG_CUT: &str = "Notice of Changes to Your Savings Account";
+
+/// The description's room in a name without a suffix: the soft ceiling.
+const ROOM: usize = crate::scan::name::DESCRIPTION_SOFT;
 
 /// What the `name: model` line says after the counts of what was sent: the
 /// sender and the title ([`crate::namegen::Sent::outcome`]), for `got`.
@@ -716,8 +719,10 @@ fn twice(
     )
 }
 
-// The shortening request asks for less than a title may have.
-const _: () = assert!(request::SHORTEN_TO < crate::namegen::title::MAX_CHARS);
+// The shortening request asks for the target, less than a shorter title may
+// have.
+const _: () = assert!(request::SHORTEN_TO == crate::scan::name::DESCRIPTION_TARGET);
+const _: () = assert!(request::SHORTEN_TO < ROOM);
 
 #[allow(clippy::unnecessary_wraps)] // a scripted answer, as the fake bridge takes it
 fn ok(title: &str) -> Result<Answer, BridgeError> {
@@ -734,93 +739,100 @@ fn long_counts() -> String {
 
 #[test]
 fn a_title_that_fits_makes_no_shortening_request() {
+    // 19 + 3 + 19 are within the 45 characters: the sender is kept.
     let bridge = twice(
-        ok("Title: Notice of New Terms\nSource: Harbor Lantern Savings Bank"),
+        ok("Title: Notice of New Terms\nSource: Harbor Lantern Bank"),
         ok("Never"),
     );
     let namer = text_namer(&bridge);
     let got = namer.suggest(LONG_PAGE).unwrap();
     assert_eq!(got.title, "Notice of New Terms");
-    assert_eq!(got.sender.as_deref(), Some("Harbor Lantern Savings Bank"));
+    assert_eq!(got.sender.as_deref(), Some("Harbor Lantern Bank"));
     assert_eq!(bridge.calls(), 1);
     assert_eq!(namer.sent().unwrap().shortening, None);
     assert_eq!(namer.sent().unwrap().to_string(), long_counts());
     assert_eq!(
         outcome(&namer, &got),
-        "sender: kept, 27 characters; title: 19 characters"
+        "sender: kept, 19 characters; title: 19 characters"
     );
     // Exactly the limit is no shortening either, and leaves no room for the
     // sender.
-    let eighty = "Notice ".repeat(10) + "Banks Acme";
-    assert_eq!(eighty.chars().count(), crate::namegen::title::MAX_CHARS);
+    let limit = "Notice ".repeat(5) + "Banks Acme";
+    assert_eq!(limit.chars().count(), ROOM);
     let bridge = twice(
-        ok(&format!("{eighty}\nHarbor Lantern Savings Bank")),
+        ok(&format!("{limit}\nHarbor Lantern Savings Bank")),
         ok("Never"),
     );
     let namer = bridge.namer();
     let got = namer.suggest(LONG_PAGE).unwrap();
-    assert_eq!(got.title, eighty);
-    assert_eq!(got.sender.as_deref(), Some("Harbor Lantern Savings Bank"));
+    assert_eq!(got.title, limit);
+    assert_eq!(got.sender, None);
     assert_eq!(bridge.calls(), 1);
     assert_eq!(
         outcome(&namer, &got),
-        "sender: dropped, 27 characters (too little room); title: 80 characters"
+        "sender: left out, 27 characters (over 45 characters beside the title); title: 45 \
+         characters"
     );
 }
 
 #[test]
-fn a_long_sender_gives_way_to_the_title_by_code() {
-    // 44 + 3 + 31 fit the 80 characters.
-    let bridge = FakeBridge::titling(
-        "Title: Notice of Changes to Your Terms\nSource: Harbor Lantern Savings Bank, \
-         SECRETWORD Fees",
-    );
-    let namer = bridge.namer();
-    let got = namer.suggest(LONG_PAGE).unwrap();
-    assert_eq!(got.title, "Notice of Changes to Your Terms");
+fn the_sender_is_kept_whole_in_its_short_form_or_left_out_by_code() {
+    let page = "SECRETWORD Harbor Lantern Savings Bank LLC notice of new terms and the fees \
+                that apply";
+    let named = |title: &str| {
+        let bridge = FakeBridge::titling(&format!(
+            "Title: {title}\nSource: Harbor Lantern Savings Bank LLC"
+        ));
+        let namer = bridge.namer();
+        let got = namer.suggest(page).unwrap();
+        assert_eq!(bridge.calls(), 1, "no model call shortens a sender");
+        let said = outcome(&namer, &got);
+        assert!(!said.to_lowercase().contains("secretword"), "{said}");
+        (got.sender, said)
+    };
+    // 9 + 3 + 31: within the 45 characters.
     assert_eq!(
-        got.sender.as_deref(),
-        Some("Harbor Lantern Savings Bank, SECRETWORD Fees")
+        named("New Terms"),
+        (
+            Some("Harbor Lantern Savings Bank LLC".to_owned()),
+            "sender: kept, 31 characters; title: 9 characters".to_owned()
+        )
     );
-    let said = outcome(&namer, &got);
-    assert_eq!(said, "sender: kept, 44 characters; title: 31 characters");
-    // 44 + 3 + 56 do not: the sender gets the 21 characters left, without
-    // its subdivision, then its leading words.
-    let bridge = FakeBridge::titling(
-        "Title: Notice of Changes to Your Savings Account Terms and Fees\nSource: Harbor \
-         Lantern Savings Bank, SECRETWORD Fees",
-    );
-    let namer = bridge.namer();
-    let got = namer.suggest(LONG_PAGE).unwrap();
-    let said = outcome(&namer, &got);
+    // 15 + 3 + 31 are not, 15 + 3 + 27 are: the short form, without `LLC`.
     assert_eq!(
-        said,
-        "sender: shortened, 44 to 14 characters; title: 56 characters"
+        named("Notice of Terms"),
+        (
+            Some("Harbor Lantern Savings Bank".to_owned()),
+            "sender: short form, 31 to 27 characters; title: 15 characters".to_owned()
+        )
     );
-    assert!(!said.to_lowercase().contains("secretword"), "{said}");
-    assert_eq!(bridge.calls(), 1, "no model call shortens a sender");
+    // Not even the short form fits beside 19 characters: the title wins.
+    assert_eq!(
+        named("Notice of New Terms"),
+        (
+            None,
+            "sender: left out, 31 characters (over 45 characters beside the title); title: 19 \
+             characters"
+                .to_owned()
+        )
+    );
 }
 
 #[test]
 fn a_long_title_is_sent_back_alone_to_be_shortened_and_the_answer_is_the_title() {
     assert_eq!(LONG_TITLE.chars().count(), 100);
-    assert_eq!(
-        crate::namegen::title::cut(LONG_TITLE, crate::namegen::title::MAX_CHARS),
-        LONG_CUT
-    );
+    assert_eq!(crate::namegen::title::cut(LONG_TITLE, ROOM), LONG_CUT);
     let bridge = twice(
         ok(&format!(
             "Title: {LONG_TITLE}\nSource: Harbor Lantern Savings Bank"
         )),
-        ok("Notice of Changes to Savings Account Terms from SECRETWORD"),
+        ok("Savings Account Terms from SECRETWORD"),
     );
     let namer = text_namer(&bridge);
     let got = namer.suggest(LONG_PAGE).unwrap();
-    assert_eq!(
-        got.title,
-        "Notice of Changes to Savings Account Terms from SECRETWORD"
-    );
-    // The title alone is over the limit: the name has no sender.
+    // Over the 30 asked for, within the 45 a shorter title may have.
+    assert_eq!(got.title, "Savings Account Terms from SECRETWORD");
+    // The sender does not fit beside the shorter title: the name has none.
     assert_eq!(got.sender, None);
     let seen = bridge.seen();
     assert_eq!(seen.len(), 2);
@@ -851,13 +863,28 @@ fn a_long_title_is_sent_back_alone_to_be_shortened_and_the_answer_is_the_title()
     assert_eq!(
         said,
         format!(
-            "{}; sender: dropped, 27 characters (the title alone is over 80 characters); title: \
-             100 to 58 characters, shortening call: accepted",
+            "{}; sender: left out, 27 characters (over 45 characters beside the title); title: \
+             100 to 37 characters, shortening call: accepted",
             long_counts()
         )
     );
     assert!(!said.to_lowercase().contains("secretword"), "{said}");
     assert_eq!(namer.named(), 1);
+    // The sender is placed beside the final title: one that fits beside the
+    // shorter title stays.
+    let bridge = twice(
+        ok(&format!("Title: {LONG_TITLE}\nSource: Harbor Lantern Bank")),
+        ok("Savings Account Terms"),
+    );
+    let namer = text_namer(&bridge);
+    let got = namer.suggest(LONG_PAGE).unwrap();
+    assert_eq!(got.title, "Savings Account Terms");
+    assert_eq!(got.sender.as_deref(), Some("Harbor Lantern Bank"));
+    assert!(
+        outcome(&namer, &got).starts_with("sender: kept, 19 characters; title: 100 to 21"),
+        "{}",
+        outcome(&namer, &got)
+    );
 }
 
 #[test]
@@ -870,7 +897,7 @@ fn the_long_title_cannot_close_its_tags() {
     let namer = bridge.namer();
     assert_eq!(
         title(namer.suggest(LONG_PAGE)).as_deref(),
-        Ok("Application for Renewal of Residential Rental Property Business License")
+        Ok("Application for Renewal of Residential Rental")
     );
     let seen = bridge.seen();
     assert_eq!(seen.len(), 2);
@@ -895,7 +922,11 @@ fn a_shortening_that_fails_leaves_the_mechanical_cut_and_says_why() {
     let cases: Vec<(Result<Answer, BridgeError>, String)> = vec![
         (
             ok(&format!("{LONG_TITLE} again")),
-            fallback("still too long (106 characters)"),
+            fallback("rejected: a word that is not in the long title"),
+        ),
+        (
+            ok(&format!("{LONG_TITLE} from &lt;bank&gt;")),
+            fallback("rejected: angle brackets"),
         ),
         (
             ok("Notice of Changes 2026 from SECRETWORD"),
@@ -910,7 +941,7 @@ fn a_shortening_that_fails_leaves_the_mechanical_cut_and_says_why() {
             fallback("rejected: angle brackets"),
         ),
         (
-            ok("Notice of Changes to Savings Terms from SECRETWORD Bank Inc"),
+            ok("Savings Terms from SECRETWORD Bank Inc"),
             fallback("rejected: a word that is not in the long title"),
         ),
         (ok("  "), fallback("rejected: empty title")),
@@ -948,6 +979,29 @@ fn a_shortening_that_fails_leaves_the_mechanical_cut_and_says_why() {
             assert_eq!(bridge.calls(), 2);
         }
     }
+}
+
+#[test]
+fn a_shorter_title_still_too_long_is_cut_rather_than_the_long_one() {
+    // 58 characters, over the 45: the answer leads with the words the model
+    // kept, so it is cut at a word boundary, without the dangling `from`.
+    let answer = "Savings Account Terms and Fees from SECRETWORD Harbor Bank";
+    assert_eq!(answer.chars().count(), 58);
+    let bridge = twice(ok(LONG_TITLE), ok(answer));
+    let namer = text_namer(&bridge);
+    let got = namer.suggest(LONG_PAGE).unwrap();
+    assert_eq!(got.title, "Savings Account Terms and Fees");
+    assert_ne!(got.title, LONG_CUT);
+    let said = format!("{}; {}", namer.sent().unwrap(), outcome(&namer, &got));
+    assert_eq!(
+        said,
+        format!(
+            "{}; sender: none; title: 100 to 30 characters, shortening call: still too long (58 \
+             characters), answer cut",
+            long_counts()
+        )
+    );
+    assert!(!said.to_lowercase().contains("secretword"), "{said}");
 }
 
 #[test]
@@ -992,23 +1046,20 @@ fn a_long_title_of_the_second_attempt_is_shortened_too() {
         vec![
             ok("Notice from <bank>"),
             ok(LONG_TITLE),
-            ok("Notice of Changes to Savings Account Terms from Harbor"),
+            ok("Savings Account Terms from Harbor"),
         ],
     );
     let namer = bridge.namer();
     let got = namer
         .suggest_until(&pages(&[PAGE_ONE, PAGE_TWO]), None)
         .unwrap();
-    assert_eq!(
-        got.title,
-        "Notice of Changes to Savings Account Terms from Harbor"
-    );
+    assert_eq!(got.title, "Savings Account Terms from Harbor");
     assert_eq!(bridge.calls(), 3);
     let said = format!("{}; {}", namer.sent().unwrap(), outcome(&namer, &got));
     assert!(
         said.ends_with(
             "second attempt, page 1 alone failed: rejected title: angle brackets; sender: none; \
-             title: 100 to 54 characters, shortening call: accepted"
+             title: 100 to 33 characters, shortening call: accepted"
         ),
         "{said}"
     );
@@ -1153,45 +1204,43 @@ fn a_later_request_cut_short_by_the_deadline_is_no_outage() {
 }
 
 #[test]
-fn an_incomplete_documents_smaller_room_is_the_titles_limit() {
-    // 71 characters fit a complete document's 80 and not an incomplete
-    // one's 67: the model is asked to shorten it, and there is no sender.
-    let title = "Notice of Changes to Your Savings Account Terms and the Fees That Apply";
-    assert_eq!(title.chars().count(), 71);
+fn the_soft_room_holds_unless_the_file_names_room_is_smaller() {
+    // An incomplete document's 67 characters are more than the 45: the same
+    // shortening as for a complete one.
+    let title = "Notice of Changes to Your Savings Account Terms";
+    assert_eq!(title.chars().count(), 47);
     let room = crate::scan::name::description_room(true);
     assert_eq!(room, 67);
     let bridge = twice(
-        ok(&format!(
-            "Title: {title}\nSource: Harbor Lantern Savings Bank"
-        )),
-        ok("Notice of Changes to Your Savings Account Terms"),
+        ok(&format!("Title: {title}\nSource: Harbor Lantern Bank")),
+        ok("Savings Account Terms"),
     );
     let namer = bridge.namer();
     let got = namer
         .suggest_within(&pages(&[LONG_PAGE]), None, room)
         .unwrap();
-    assert_eq!(got.title, "Notice of Changes to Your Savings Account Terms");
-    assert_eq!(got.sender, None);
+    assert_eq!(got.title, "Savings Account Terms");
+    assert_eq!(got.sender.as_deref(), Some("Harbor Lantern Bank"));
     assert_eq!(bridge.calls(), 2);
     assert_eq!(
         bridge.seen()[1].instructions,
-        request::shorten_task(room - 10)
+        request::shorten_task(request::SHORTEN_TO)
     );
-    let said = outcome(&namer, &got);
-    assert!(
-        said.starts_with("sender: dropped, 27 characters (the title alone is over 67 characters)"),
-        "{said}"
-    );
-    // The same title in a complete document keeps its sender.
+    assert_eq!(namer.sent().unwrap().room, ROOM);
+    // A smaller room is the limit: of the title, of the shortening request
+    // and of the sender beside the title.
     let bridge = twice(
-        ok(&format!(
-            "Title: {title}\nSource: Harbor Lantern Savings Bank"
-        )),
+        ok(&format!("Title: {title}\nSource: Harbor Lantern Bank")),
         ok("Never"),
     );
-    let got = bridge.namer().suggest(LONG_PAGE).unwrap();
-    assert_eq!(got.title, title);
-    assert_eq!(bridge.calls(), 1);
+    let namer = bridge.namer();
+    let got = namer
+        .suggest_within(&pages(&[LONG_PAGE]), None, 20)
+        .unwrap();
+    assert_eq!(got.title, "Notice of Changes");
+    assert_eq!(got.sender, None);
+    assert_eq!(bridge.seen()[1].instructions, request::shorten_task(20));
+    assert_eq!(namer.sent().unwrap().room, 20);
 }
 
 #[test]

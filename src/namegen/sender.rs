@@ -194,6 +194,86 @@ const TRAILING: [&str; 30] = [
     "and",
 ];
 
+/// Legal forms of an organisation, in lower case without the punctuation
+/// around them: [`short_form`] drops them from the end of a sender
+/// (`Brightline Staffing Partners LLC` is `Brightline Staffing Partners`).
+/// Words that are part of a name as often as they are a legal form
+/// (`Company`, `Corporation`, `Co`) are not among them.
+const LEGAL: [&str; 19] = [
+    "ag",
+    "corp",
+    "gmbh",
+    "inc",
+    "incorporated",
+    "l.l.c",
+    "l.p",
+    "limited",
+    "llc",
+    "llp",
+    "lp",
+    "ltd",
+    "n.a",
+    "p.c",
+    "pc",
+    "plc",
+    "pllc",
+    "pty",
+    "s.a",
+];
+
+/// `sender` without the legal forms at its end ([`LEGAL`]: `Inc.`, `LLC`,
+/// `Ltd`, `GmbH`, ...) and the comma or `&` before them, while a word that
+/// names someone remains ([`has_name`]); `None` when it has none to drop.
+/// Nothing else of the name changes: a sender such as `Department of Labor
+/// and Industries` has no short form.
+#[must_use]
+pub fn short_form(sender: &str) -> Option<String> {
+    let mut words: Vec<&str> = sender.split_whitespace().collect();
+    let whole = words.len();
+    while words.len() > 1
+        && LEGAL.contains(&bare(words[words.len() - 1]).as_str())
+        && has_name(&words[..words.len() - 1].join(" "))
+    {
+        words.pop();
+    }
+    (words.len() < whole).then(|| trim_dangling(&words))
+}
+
+/// What became of a sender beside the final title ([`place`]): a category
+/// and counts only, never text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placed {
+    /// `<Sender> - <Title>` is within the room: the sender is kept whole.
+    Whole,
+    /// The sender is too long, its short form ([`short_form`]) is not: the
+    /// short form, from the first count of characters to the second.
+    ShortForm(usize, usize),
+    /// Neither fits beside the title: the name has no sender (it had this
+    /// many characters).
+    LeftOut(usize),
+}
+
+/// The sender of a name whose final title is `title`, for a description of
+/// at most `room` characters ([`crate::scan::name::soft_room`]): `sender`
+/// when `<Sender> - <Title>` is within `room`, else its short form
+/// ([`short_form`]) when that is, else none. The title always wins.
+#[must_use]
+pub fn place(sender: &str, title: &str, room: usize) -> (Option<String>, Placed) {
+    let beside = title.chars().count() + crate::scan::name::SEPARATOR.len();
+    let fits = |s: &str| beside + s.chars().count() <= room;
+    let chars = sender.chars().count();
+    if fits(sender) {
+        return (Some(sender.to_owned()), Placed::Whole);
+    }
+    match short_form(sender).filter(|short| !short.is_empty() && fits(short)) {
+        Some(short) => {
+            let after = short.chars().count();
+            (Some(short), Placed::ShortForm(chars, after))
+        }
+        None => (None, Placed::LeftOut(chars)),
+    }
+}
+
 /// `word` in lower case without the punctuation around it.
 fn bare(word: &str) -> String {
     word.trim_matches(|c: char| !c.is_alphanumeric() && c != '&')

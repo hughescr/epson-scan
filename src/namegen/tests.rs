@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use super::testkit::Scripted;
 use super::{
-    DEFAULT_TIMEOUT, Failure, NameContext, Rule, SenderAnswer, build, parse_timeout, request, title,
+    DEFAULT_TIMEOUT, Failure, NameContext, Rule, SenderAnswer, build, parse_timeout, request,
+    sender, title,
 };
 use crate::reader::{ReadError, SpecError};
 use crate::scan::name::MAX_NAME_BYTES;
@@ -163,7 +164,7 @@ fn the_instructions_are_in_the_system_role_only_and_no_image_is_sent() {
     // The instructions say what the title and the source are to be and how
     // to answer.
     for needle in [
-        "8 words",
+        "at most 4 words",
         "title",
         "source",
         "JSON",
@@ -187,7 +188,7 @@ fn the_instructions_are_in_the_system_role_only_and_no_image_is_sent() {
         request::SYSTEM
     );
     // The user part holds none of the instructions.
-    assert!(!asked.text.contains("8 words"));
+    assert!(!asked.text.contains("4 words"));
 }
 
 #[test]
@@ -746,10 +747,14 @@ fn a_title_over_the_byte_limit_is_cut_to_it_not_rejected() {
     // At a word boundary when there is one; at a character when not.
     assert_eq!(title::clean(&cjk).unwrap(), cjk_word.repeat(8));
     assert_eq!(title::clean(&emoji).unwrap(), "\u{1f4c4}".repeat(50));
-    // The model's own name for it is used, cut the same way.
+    // The model's own name for it is used, cut to the description's soft
+    // room, which is within the bytes.
     let model = Scripted::titling(&emoji);
     let named = model.namer().suggest(LETTER).unwrap();
-    assert_eq!(named.title, "\u{1f4c4}".repeat(50));
+    assert_eq!(
+        named.title,
+        "\u{1f4c4}".repeat(crate::scan::name::DESCRIPTION_SOFT)
+    );
 }
 
 #[test]
@@ -903,17 +908,15 @@ fn a_reader_models_long_title_is_cut_without_a_second_request_and_without_a_send
     ]);
     let namer = model.namer();
     let name = namer.suggest(LETTER).unwrap();
-    // Cut after `the`, then without the dangling `for the`.
-    assert_eq!(
-        name.title,
-        "Monetary Benefit Determination and Notice of Your Appeal Rights"
-    );
-    // The title alone is over the limit: the name has no sender.
+    // Cut to the 45 characters after `of`, then without the dangling `of`.
+    assert_eq!(name.title, "Monetary Benefit Determination and Notice");
+    // The cut leaves no room for the sender beside it: the name has none.
     assert_eq!(name.sender, None);
     assert_eq!(model.calls(), 1);
     let sent = namer.sent().unwrap();
     assert_eq!(sent.shortening, None);
     assert_eq!(sent.sender, Some(SenderAnswer::Found(9)));
+    assert_eq!(sent.placed, Some(sender::Placed::LeftOut(9)));
     assert_eq!(sent.title_chars, Some(raw.chars().count()));
 }
 
@@ -1037,9 +1040,14 @@ fn a_title_at_the_byte_limit_is_kept_whole() {
     // 200 bytes of a name.
     let fits = "\u{1f4c4}".repeat(50);
     assert_eq!(fits.len(), MAX_NAME_BYTES);
-    let model = Scripted::titling(&fits);
+    let cleaned = title::clean_long(&fits, None, ROOM).unwrap();
+    assert_eq!(cleaned.title, fits);
+    assert_eq!(cleaned.long, None);
+    // A namer's title within its soft room is kept whole too.
+    let soft = "\u{1f4c4}".repeat(crate::scan::name::DESCRIPTION_SOFT);
+    let model = Scripted::titling(&soft);
     let namer = model.namer();
-    assert_eq!(namer.suggest(LETTER).unwrap().title, fits);
+    assert_eq!(namer.suggest(LETTER).unwrap().title, soft);
     assert!(!namer.sent().unwrap().long);
 }
 

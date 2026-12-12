@@ -52,8 +52,9 @@
 //! `picture: not used (<reason>), text only`, `picture: unconfirmed, the
 //! request failed`, `-` in text mode), the shortening call (`no`, `skipped`
 //! near the deadline, `yes` when its title was used, `yes, still too long,
-//! cut`, `yes, refused, cut` or `yes, failed, cut` when the long title was
-//! cut instead; with the picture followed by what became of it), the wall
+//! cut` when its title was cut to the room, `yes, refused, cut` or `yes,
+//! failed, cut` when the long title was cut instead; with the picture
+//! followed by what became of it), the wall
 //! seconds of naming without the shortening call and of the shortening
 //! call, what the model's sender answer came to (`none`, `unusable`, `not
 //! on page` when a word of it is not in the page text and it was left out,

@@ -86,7 +86,7 @@
 //! (`Scan`, `Scanned document`) is refused ([`Rule::ScanOnly`]). These steps
 //! are repeated until nothing changes, so a cleaned title or sender cleans
 //! to itself and reads back from a job's manifest unchanged. It cuts a title
-//! over its room (80 characters, 67 for an incomplete document:
+//! over its room (45 characters, [`crate::scan::name::soft_room`] of
 //! [`crate::scan::name::description_room`]) or over
 //! [`MAX_NAME_BYTES`](crate::scan::name::MAX_NAME_BYTES) (200) bytes at a
 //! word boundary ([`title::cut`]); and it rejects an empty title, one with
@@ -104,22 +104,28 @@
 //! repeated at the end or start of the title is left off the title
 //! ([`title::without_sender`]).
 //!
-//! The title matters more than the sender. A title over its room in
-//! characters or bytes leaves no room for a sender: the name has none, and
-//! Apple's model is asked once more, when the title passes every other rule
-//! (applied to the mechanical cut) and time is left: the shortening request
-//! ([`request::shorten_task`]) sends that cleaned title alone, no page text,
-//! and asks for at most [`request::shorten_to`] characters (10 under the
-//! room, fewer for multi-byte characters). Its answer is the title if it is
-//! within the room and the bytes as it is ([`title::clean_within`]), passes
-//! the same rules and has no word the long title lacks
-//! ([`title::only_words_of`]); otherwise, and when the request fails or is
+//! The name is aimed at [`DESCRIPTION_TARGET`](crate::scan::name::DESCRIPTION_TARGET)
+//! (30) characters, and the title matters more than the sender. The model
+//! is asked for a short title. A title over its room (45 characters) in
+//! characters or bytes is shortened: Apple's model is asked once more, when
+//! the title passes every other rule (applied to the mechanical cut) and
+//! time is left: the shortening request ([`request::shorten_task`]) sends
+//! that cleaned title alone, no page text, and asks for at most
+//! [`request::shorten_to`] characters (the target, fewer for multi-byte
+//! characters). Its answer is the title if it passes the same rules and has
+//! no word the long title lacks ([`title::only_words_of`]), cut at a word
+//! boundary when it is still over the room or the bytes
+//! ([`title::clean_shorter`]); otherwise, and when the request fails or is
 //! not made, the title is the mechanical cut of the long title, so length
-//! alone never gives the default name. A reader's long title is cut without
-//! a second request. A stop ends naming as during any request. Within its
-//! room, the sender gives way to the title when the whole name is too long
-//! ([`crate::scan::name::fit`]). The log line says what became of both and
-//! how a shortening ended ([`Sent::outcome`]).
+//! alone never gives the default name. A reader's
+//! long title is cut without a second request. A stop ends naming as during
+//! any request. Then, with the title final, the sender is placed beside it
+//! ([`sender::place`]): whole when `<Sender> - <Title>` is within the room,
+//! else in its short form without a legal form such as `LLC` or `Inc.`
+//! ([`sender::short_form`]) when that is, else not at all. The file name
+//! fits the whole again to its own wider limit, with a number if the name
+//! is taken ([`crate::scan::name::fit`]). The log line says what became of
+//! both and how a shortening ended ([`Sent::outcome`]).
 //!
 //! # Failure and privacy
 //!
@@ -149,7 +155,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::reader::{MultiRequest, ReadError, Reader, SpecError, SpecOptions, parse_spec};
-use crate::scan::name::{Fitted, SenderFit};
+use crate::scan::name::{Fitted, SenderFit, soft_room};
 use apple::{Bridge, BridgeError};
 pub use request::InputMode;
 pub use title::{Rule, SenderAnswer};
@@ -385,12 +391,17 @@ pub struct Sent {
     /// The title opened with words that describe the scan (`Scan of`,
     /// [`title::LEAD_INS`]), which were removed.
     pub lead_in: bool,
-    /// The title's room in characters ([`crate::scan::name::description_room`]).
+    /// The description's room in characters, the title's and the sender's
+    /// together ([`crate::scan::name::soft_room`] of
+    /// [`crate::scan::name::description_room`]).
     pub room: usize,
     /// The cleaned title was over its room or
-    /// [`MAX_NAME_BYTES`](crate::scan::name::MAX_NAME_BYTES), so the name has
-    /// no sender.
+    /// [`MAX_NAME_BYTES`](crate::scan::name::MAX_NAME_BYTES), so it was
+    /// shortened.
     pub long: bool,
+    /// What became of a usable sender beside the final title
+    /// ([`sender::place`]).
+    pub placed: Option<sender::Placed>,
     /// What became of the page's picture in the naming request, when the
     /// naming input is [`InputMode::ImageText`]; `None` with text input.
     pub image: Option<ImageUse>,
@@ -534,13 +545,15 @@ impl fmt::Display for ImageUse {
 /// file name; `Debug` shows their sizes only.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Named {
-    /// The title: what the document is. At most [`title::MAX_CHARS`]
-    /// characters.
+    /// The title: what the document is. At most the description's soft
+    /// room ([`crate::scan::name::soft_room`]) in characters.
     pub title: String,
     /// The sender (the person or organisation it comes from or was issued
-    /// by), not yet fitted to the file name ([`crate::scan::name::fit`]).
-    /// `None` when the model named none or the title alone is over the
-    /// limit.
+    /// by), whole or in its short form ([`sender::place`]): the sender, the
+    /// separator and the title are within the soft room. Not yet fitted to
+    /// the file name
+    /// ([`crate::scan::name::fit`]). `None` when the model named no usable
+    /// sender or it does not fit beside the title.
     pub sender: Option<String>,
 }
 
@@ -556,14 +569,16 @@ impl fmt::Debug for Named {
     }
 }
 
-/// How a shortening request ended (Apple's model, for a title over
-/// [`title::MAX_CHARS`]): a category only, never text.
+/// How a shortening request ended (Apple's model, for a title over the
+/// description's soft room, [`crate::scan::name::soft_room`]): a category
+/// only, never text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shortened {
     /// The model's shorter title passed every rule and is the title.
     Accepted,
     /// The model's answer was still over the limit, at this many characters
-    /// once cleaned; the long title was cut mechanically ([`title::cut`]).
+    /// once cleaned, and passed every other rule: the answer was cut at a
+    /// word boundary ([`title::cut`]) and is the title.
     StillTooLong(usize),
     /// The model's answer was refused (an empty title, or a [`Rule`]); the
     /// long title was cut mechanically.
@@ -596,7 +611,7 @@ pub struct Shortening {
 }
 
 /// How the call ended: `shortening call: accepted`, `... still too long (N
-/// characters), cut mechanically`, `... rejected: <rule>, cut mechanically`
+/// characters), answer cut`, `... rejected: <rule>, cut mechanically`
 /// or `... failed: <category>, cut mechanically`; with image input, then
 /// what became of the picture (`(picture: sent)`, [`ImageUse`]).
 impl fmt::Display for Shortening {
@@ -615,7 +630,7 @@ impl Shortening {
         match self.outcome {
             Shortened::Accepted => f.write_str("accepted"),
             Shortened::StillTooLong(chars) => {
-                write!(f, "still too long ({chars} characters), cut mechanically")
+                write!(f, "still too long ({chars} characters), answer cut")
             }
             Shortened::Rejected(Failure::RejectedTitle(rule)) => {
                 write!(f, "rejected: {}, cut mechanically", rule.label())
@@ -667,45 +682,32 @@ impl Sent {
     /// The counts of a name that was accepted, for the `name: model` line,
     /// given `fitted`, the description as the file name holds it
     /// ([`crate::scan::name::fit_for`]): whether the model named a sender
-    /// and whether it was kept, shortened or dropped, the characters of the
-    /// sender and the title before and after, and how a shortening call
-    /// ended. Never text:
+    /// and whether it was kept, used in its short form, left out beside the
+    /// title or shortened or dropped to fit the file name, the characters
+    /// of the sender and the title before and after, and how a shortening
+    /// call ended. Never text:
     ///
-    /// `sender: kept, 25 characters; title: 30 characters`,
-    /// `sender: shortened, 52 to 21 characters; title: 58 characters`,
-    /// `sender: dropped, 31 characters (too little room); title: 74
-    /// characters`, `sender: none; title: 96 to 61 characters, shortening
-    /// call: accepted`, `sender: unusable, left out; title: ...`.
+    /// `sender: kept, 25 characters; title: 18 characters`,
+    /// `sender: short form, 32 to 28 characters; title: 14 characters`,
+    /// `sender: left out, 31 characters (over 45 characters beside the
+    /// title); title: 22 characters`, `sender: none; title: 96 to 28
+    /// characters, shortening call: accepted`, `sender: unusable, left out;
+    /// title: ...`.
     #[must_use]
     pub fn outcome(&self, fitted: &Fitted) -> String {
         let sender = match self.sender {
             None | Some(SenderAnswer::None) => "sender: none".to_owned(),
             Some(SenderAnswer::Unusable) => "sender: unusable, left out".to_owned(),
             Some(SenderAnswer::NotOnPage) => "sender: not on the page, left out".to_owned(),
-            Some(SenderAnswer::Found(chars)) if self.long => {
-                if self.title_chars.is_some_and(|t| t > self.room) {
-                    format!(
-                        "sender: dropped, {chars} characters (the title alone is over {} \
-                         characters)",
-                        self.room
-                    )
-                } else {
-                    format!(
-                        "sender: dropped, {chars} characters (the title alone is over {} \
-                         bytes)",
-                        crate::scan::name::MAX_NAME_BYTES
-                    )
+            Some(SenderAnswer::Found(_)) => match (self.placed, fitted.sender) {
+                (Some(sender::Placed::LeftOut(chars)), _) => format!(
+                    "sender: left out, {chars} characters (over {} characters beside the title)",
+                    self.room
+                ),
+                (Some(sender::Placed::ShortForm(before, after)), SenderFit::Kept(_)) => {
+                    format!("sender: short form, {before} to {after} characters")
                 }
-            }
-            Some(SenderAnswer::Found(_)) => match fitted.sender {
-                SenderFit::None => "sender: none".to_owned(),
-                SenderFit::Kept(chars) => format!("sender: kept, {chars} characters"),
-                SenderFit::Shortened(before, after) => {
-                    format!("sender: shortened, {before} to {after} characters")
-                }
-                SenderFit::Dropped(chars) => {
-                    format!("sender: dropped, {chars} characters (too little room)")
-                }
+                (_, fit) => Self::fitted_sender(fit),
             },
         };
         let before = self.title_chars.unwrap_or(fitted.title_before);
@@ -721,6 +723,20 @@ impl Sent {
             ""
         };
         format!("{sender}; {title}{lead_in}")
+    }
+
+    /// What the file name made of a sender the namer kept ([`SenderFit`]).
+    fn fitted_sender(fit: SenderFit) -> String {
+        match fit {
+            SenderFit::None => "sender: none".to_owned(),
+            SenderFit::Kept(chars) => format!("sender: kept, {chars} characters"),
+            SenderFit::Shortened(before, after) => {
+                format!("sender: shortened, {before} to {after} characters")
+            }
+            SenderFit::Dropped(chars) => {
+                format!("sender: dropped, {chars} characters (too little room)")
+            }
+        }
     }
 }
 
@@ -972,11 +988,13 @@ impl NameModel {
     /// holds).
     ///
     /// The title stands on its own; the sender is never a reason to refuse
-    /// the name ([`title::clean_sender`]). A title over [`title::MAX_CHARS`]
-    /// characters or [`MAX_NAME_BYTES`](crate::scan::name::MAX_NAME_BYTES)
-    /// bytes leaves no room for a sender: the name has none, and the title
-    /// is shortened (Apple's model is asked to, [`request::shorten_task`]; a
-    /// reader's title is cut, [`title::cut`]).
+    /// the name ([`title::clean_sender`]). A title over the description's
+    /// soft room ([`crate::scan::name::DESCRIPTION_SOFT`], 45 characters) or
+    /// [`MAX_NAME_BYTES`](crate::scan::name::MAX_NAME_BYTES) bytes is
+    /// shortened (Apple's model is asked to, [`request::shorten_task`]; a
+    /// reader's title is cut, [`title::cut`]). The sender is then placed
+    /// beside the final title within the same room, whole, in its short
+    /// form, or not at all ([`sender::place`]).
     ///
     /// # Errors
     /// The [`Failure`] category; the caller names the document without a
@@ -989,10 +1007,11 @@ impl NameModel {
         self.suggest_within(pages, stop, title::MAX_CHARS)
     }
 
-    /// As [`suggest_until`](Self::suggest_until), for a title of at most
-    /// `room` characters: the description's room in the file name
+    /// As [`suggest_until`](Self::suggest_until), for a description in a
+    /// file name with `room` characters for it
     /// ([`crate::scan::name::description_room`], smaller for an incomplete
-    /// document).
+    /// document): the title and the sender beside it keep within its soft
+    /// room ([`crate::scan::name::soft_room`]), which is smaller still.
     ///
     /// Naming with Apple's model has one deadline, the namer's
     /// (`--name-timeout`, [`within`](Self::within)), from the start of
@@ -1047,6 +1066,7 @@ impl NameModel {
         stop: Option<&AtomicBool>,
         room: usize,
     ) -> Result<Named, Failure> {
+        let room = soft_room(room);
         match &self.backend {
             Backend::Reader(reader) => {
                 let first = pages.first().map_or("", String::as_str);
@@ -1069,16 +1089,7 @@ impl NameModel {
                 let (sender, cleaned) =
                     self.clean_answer(&raw_title, raw_sender.as_deref(), &text, room)?;
                 // A reader's long title is cut: no second request.
-                Ok(match cleaned.long {
-                    None => Named {
-                        title: cleaned.title,
-                        sender,
-                    },
-                    Some(_) => Named {
-                        title: cleaned.title,
-                        sender: None,
-                    },
-                })
+                Ok(self.with_sender(cleaned.title, sender, room))
             }
             Backend::Apple(bridge) => {
                 let document = request::prepare_document(pages).ok_or(Failure::TooLittleText)?;
@@ -1191,17 +1202,26 @@ impl NameModel {
             answer.seen(text),
             call.room,
         )?;
-        match cleaned.long {
-            None => Ok(Named {
-                title: cleaned.title,
-                sender,
-            }),
-            // The title alone is over the limit: no room for a sender.
-            Some(long) => Ok(Named {
-                title: self.shorten_apple(call, &long, cleaned.title)?,
-                sender: None,
-            }),
-        }
+        let title = match cleaned.long {
+            None => cleaned.title,
+            Some(long) => self.shorten_apple(call, &long, cleaned.title)?,
+        };
+        Ok(self.with_sender(title, sender, call.room))
+    }
+
+    /// The name of the final `title` with `sender`, the model's usable
+    /// sender, placed beside it within `room` characters ([`sender::place`]:
+    /// whole, in its short form, or left out); what became of it is
+    /// recorded for the log line.
+    fn with_sender(&self, title: String, sender: Option<String>, room: usize) -> Named {
+        let sender = sender.and_then(|sender| {
+            let (kept, placed) = sender::place(&sender, &title, room);
+            if let Some(sent) = locked(&self.sent).as_mut() {
+                sent.placed = Some(placed);
+            }
+            kept
+        });
+        Named { title, sender }
     }
 
     /// One request to Apple's model with input `mode`: `text_only`, or with
@@ -1319,8 +1339,9 @@ impl NameModel {
     /// every other rule: Apple's model is asked once to shorten it
     /// ([`request::shorten_task`], to [`request::shorten_to`] characters),
     /// with `long` alone and no page text. Its answer is the title if it
-    /// passes [`title::clean_within`] and [`title::only_words_of`] against
-    /// `long`; otherwise, when the request fails, and when less than
+    /// passes [`title::clean_shorter`] (cut at a word boundary if it is
+    /// still over the room) and [`title::only_words_of`] against `long`;
+    /// otherwise, when the request fails, and when less than
     /// [`MIN_CALL`] is left of the naming deadline (no request is made),
     /// `cut`, the mechanical cut of `long` ([`title::cut`]). The request has
     /// what is left of the naming deadline; an outage makes the model rest
@@ -1339,7 +1360,7 @@ impl NameModel {
             self.ask_shorter(call, long, &text, before)
         };
         let (title, outcome) = match outcome {
-            Ok(short) => (short, Shortened::Accepted),
+            Ok(short) => short,
             Err(Shortened::Failed(Failure::Stopped, _)) => return Err(Failure::Stopped),
             Err(how) => (cut, how),
         };
@@ -1370,7 +1391,7 @@ impl NameModel {
         long: &str,
         text: &str,
         before: usize,
-    ) -> (Result<String, Shortened>, Option<ImageUse>) {
+    ) -> (Result<(String, Shortened), Shortened>, Option<ImageUse>) {
         let most = request::shorten_to(call.room, long);
         let instructions = request::shorten_task(most);
         let head = request::shorten_head(before);
@@ -1404,14 +1425,26 @@ impl NameModel {
                 // The title only is asked for; should the model label it or
                 // add a line, the first line or the labelled title is it.
                 let (raw, _) = title::parse_lines(&answer.title);
-                match title::clean_within(&raw, call.room) {
-                    Ok(short) if !title::only_words_of(&short, long) => {
+                match title::clean_shorter(&raw, call.room) {
+                    Ok(short)
+                        if !title::only_words_of(
+                            short.long.as_deref().unwrap_or(&short.title),
+                            long,
+                        ) =>
+                    {
                         Err(Shortened::Rejected(Failure::RejectedTitle(Rule::Added)))
                     }
-                    Ok(short) => Ok(short),
-                    Err(Failure::RejectedTitle(Rule::TooLong)) => Err(Shortened::StillTooLong(
-                        title::cleaned_chars(&raw).unwrap_or_default(),
-                    )),
+                    Ok(title::Cleaned {
+                        title, long: None, ..
+                    }) => Ok((title, Shortened::Accepted)),
+                    // Still too long: the answer, which leads with the
+                    // words the model kept, is cut rather than the long
+                    // title.
+                    Ok(title::Cleaned {
+                        title,
+                        long: Some(whole),
+                        ..
+                    }) => Ok((title, Shortened::StillTooLong(whole.chars().count()))),
                     Err(refused) => Err(Shortened::Rejected(refused)),
                 }
             }
@@ -1433,7 +1466,8 @@ impl NameModel {
 }
 
 /// What every request of one naming with Apple's model shares: the bridge,
-/// the naming deadline, the stop flag, the title's room in characters and
+/// the naming deadline, the stop flag, the description's soft room in
+/// characters ([`crate::scan::name::soft_room`]) and
 /// the page's picture.
 struct Call<'a> {
     bridge: &'a dyn Bridge,

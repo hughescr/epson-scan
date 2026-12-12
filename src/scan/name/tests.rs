@@ -3,10 +3,11 @@ use std::cell::Cell;
 use chrono::{DateTime, FixedOffset, Local, TimeZone, Utc};
 
 use super::{
-    DESCRIPTION_CHARS, INCOMPLETE_SUFFIX, MAX_DESCRIBED_CHARS, MAX_FILE_NAME_BYTES, MAX_NAME_BYTES,
-    NameError, NameSuggester, NoSuggestion, SEPARATOR, SenderFit, base_name, date_of,
-    description_room, file_name, fit, fit_description, fit_for, local_now, pdf_file_name, suffix,
-    suggested_description, title_of, validate_name,
+    DESCRIPTION_CHARS, DESCRIPTION_SOFT, DESCRIPTION_TARGET, INCOMPLETE_SUFFIX,
+    MAX_DESCRIBED_CHARS, MAX_FILE_NAME_BYTES, MAX_NAME_BYTES, NameError, NameSuggester,
+    NoSuggestion, SEPARATOR, SenderFit, base_name, date_of, description_room, file_name, fit,
+    fit_description, fit_for, local_now, pdf_file_name, soft_room, suffix, suggested_description,
+    title_of, validate_name,
 };
 use crate::spool::{NameSource, RecordedName};
 
@@ -340,6 +341,22 @@ fn an_incomplete_documents_description_has_less_room() {
         DESCRIPTION_CHARS - INCOMPLETE_SUFFIX.len()
     );
     assert_eq!(description_room(true), 67);
+}
+
+// The target is under the namer's limit, which is under the file name's
+// room with or without a suffix.
+const _: () = assert!(DESCRIPTION_TARGET < DESCRIPTION_SOFT);
+const _: () = assert!(DESCRIPTION_SOFT < DESCRIPTION_CHARS - INCOMPLETE_SUFFIX.len());
+
+#[test]
+fn the_namer_aims_short_within_the_file_names_room() {
+    assert_eq!(DESCRIPTION_TARGET, 30);
+    assert_eq!(DESCRIPTION_SOFT, 45);
+    // Both rooms of a file name are more than the soft room; a smaller one
+    // is the limit.
+    assert_eq!(soft_room(description_room(false)), DESCRIPTION_SOFT);
+    assert_eq!(soft_room(description_room(true)), DESCRIPTION_SOFT);
+    assert_eq!(soft_room(20), 20);
 }
 
 #[test]

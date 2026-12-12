@@ -79,22 +79,27 @@ fn the_apple_model_names_made_up_documents() {
         let file = described(&got);
         eprintln!("{what}: {file} ({:.2} s)", took.as_secs_f64());
         assert!(took < Duration::from_secs(15), "{what}: {took:?}");
-        // Each page prints its issuer at the top: a sender, from the page.
-        let sender = got
-            .sender
-            .as_deref()
-            .unwrap_or_else(|| panic!("{what}: no sender"));
-        assert!(
-            text.to_lowercase().contains(&sender.to_lowercase()),
-            "{what}: {sender}"
-        );
-        for part in [got.title.as_str(), sender] {
+        // Each page prints its issuer at the top: a sender, if there is
+        // room for it beside the title, is from the page.
+        if let Some(sender) = got.sender.as_deref() {
+            assert!(
+                text.to_lowercase().contains(&sender.to_lowercase()),
+                "{what}: {sender}"
+            );
+        }
+        for part in [Some(got.title.as_str()), got.sender.as_deref()]
+            .into_iter()
+            .flatten()
+        {
             assert!(!part.trim().is_empty(), "{what}");
             assert!(!part.contains(['/', ':', '<', '>']), "{what}: {part}");
             assert!(!part.chars().any(char::is_control), "{what}: {part}");
             assert!(!part.to_lowercase().ends_with(".pdf"), "{what}: {part}");
         }
-        assert!(got.title.chars().count() <= 80, "{what}: {file}");
+        assert!(
+            description(&got).chars().count() <= name::DESCRIPTION_SOFT,
+            "{what}: {file}"
+        );
         assert!(
             file.chars().count() <= name::MAX_DESCRIBED_CHARS,
             "{what}: {file}"
@@ -115,6 +120,15 @@ fn described(got: &namegen::Named) -> String {
         .and_then(|utc| chrono::TimeZone::with_ymd_and_hms(&utc, 2026, 12, 10, 12, 0, 0).single())
         .expect("a time");
     name::file_name(&recorded, when, false, 0)
+}
+
+/// The description of a document named `got`: `<Sender> - <Title>`, or the
+/// title.
+fn description(got: &namegen::Named) -> String {
+    match &got.sender {
+        Some(sender) => format!("{sender}{}{}", name::SEPARATOR, got.title),
+        None => got.title.clone(),
+    }
 }
 
 /// A made-up 6-page letter (both sides of 3 sheets) with a large subject
@@ -188,15 +202,18 @@ fn the_apple_model_names_a_six_page_letter_from_its_first_page() {
         took.as_secs_f64()
     );
     assert!(took < Duration::from_secs(15), "{took:?}");
-    assert!(got.title.chars().count() <= 80, "{file}");
+    assert!(
+        description(&got).chars().count() <= name::DESCRIPTION_SOFT,
+        "{file}"
+    );
     assert!(file.chars().count() <= name::MAX_DESCRIBED_CHARS, "{file}");
     assert!(!got.title.contains(['/', ':', '<', '>']), "{file}");
     assert_eq!(sent.of, 6);
 }
 
 /// A made-up hospital letter with a three-line subject heading and a long
-/// sender: the model's first title for it, its heading, is over 80
-/// characters alone.
+/// sender: the model's first title for it, its heading, is over the 45
+/// characters of a description alone.
 const LONG_HEADING_LETTER: &str = "St. Brendan Regional Medical Center Patient Financial Services\n\
 PO Box 4410\nCapital City, ST 00000\nDecember 1, 2026\nJORDAN A SAMPLE\n\
 1427 W ELMWOOD AVE APT 2\nRIVERTON, ST 00000-1234\n\
@@ -237,12 +254,14 @@ fn the_apple_model_shortens_its_own_long_title() {
     eprintln!("long heading: {file} ({:.2} s; {sent})", took.as_secs_f64());
     // The first title was too long, so the model was asked to shorten it;
     // whichever way that ended, the document is named within the limit,
-    // and has no sender.
+    // the sender only if it fits beside the title.
     let shortening = sent.shortening.expect("a shortening request was made");
-    assert!(shortening.before > 80, "{sent}");
+    assert!(shortening.before > name::DESCRIPTION_SOFT, "{sent}");
     assert_eq!(shortening.after, got.title.chars().count());
-    assert!(got.title.chars().count() <= 80, "{file}");
-    assert_eq!(got.sender, None, "{file}");
+    assert!(
+        description(&got).chars().count() <= name::DESCRIPTION_SOFT,
+        "{file}"
+    );
     assert!(!got.title.contains(['/', ':', '<', '>']), "{file}");
     // Two requests, each within the deadline.
     assert!(took < 2 * namegen::APPLE_TIMEOUT, "{took:?}");
