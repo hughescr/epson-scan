@@ -208,6 +208,7 @@ fn with_no_file_and_no_flags_the_defaults_are_the_scan_defaults_below_home() {
     assert_eq!((c.escl_port, c.esci2_port), (443, 1865));
     assert_eq!(c.scanner_name, "ES-C320W");
     assert_eq!(c.shutdown_wait, Duration::from_secs(600));
+    assert_eq!(c.idle_unload, Duration::from_secs(60));
     assert_eq!(c.limits, crate::spool::SpoolLimits::default());
     assert_eq!(c.limits.side_bytes, 64 << 20);
     assert_eq!(c.limits.job_bytes, 4 << 30);
@@ -243,6 +244,7 @@ fn without_a_home_the_defaults_that_need_one_are_an_error_and_explicit_paths_are
 // ---- the file ----------------------------------------------------------------------------------------
 
 #[test]
+#[allow(clippy::too_many_lines)] // one flat table of options
 fn the_file_sets_every_documented_option() {
     let dir = Scratch::new("cfg-file");
     let home = home(&dir);
@@ -282,6 +284,7 @@ fn the_file_sets_every_documented_option() {
             "scanner_name": "Scanner",
             "pin_file": "/Users/Shared/pin.json",
             "shutdown_wait_seconds": 30,
+            "idle_unload_seconds": 0,
             "max_side_mib": 32,
             "max_job_mib": 1024,
             "max_sides": 100,
@@ -344,6 +347,7 @@ fn the_file_sets_every_documented_option() {
     assert_eq!(c.scanner_name, "Scanner");
     assert_eq!(c.pin_file, PathBuf::from("/Users/Shared/pin.json"));
     assert_eq!(c.shutdown_wait, Duration::from_secs(30));
+    assert_eq!(c.idle_unload, Duration::ZERO);
 }
 
 #[test]
@@ -386,6 +390,7 @@ fn text_that_is_not_one_json_object_is_an_error() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // one flat table of values
 fn values_of_the_wrong_type_or_range_name_their_key() {
     for (text, key) in [
         (r#"{"dpi": "300"}"#, "dpi"),
@@ -468,6 +473,8 @@ fn values_of_the_wrong_type_or_range_name_their_key() {
         (r#"{"scanner_fingerprint": "abc"}"#, "scanner_fingerprint"),
         (r#"{"scanner_fingerprint": "zz"}"#, "scanner_fingerprint"),
         (r#"{"shutdown_wait_seconds": 601}"#, "shutdown_wait_seconds"),
+        (r#"{"idle_unload_seconds": 3601}"#, "idle_unload_seconds"),
+        (r#"{"idle_unload_seconds": -1}"#, "idle_unload_seconds"),
         (r#"{"max_side_mib": 0}"#, "max_side_mib"),
         (r#"{"max_job_mib": 0}"#, "max_job_mib"),
         (r#"{"max_sides": 0}"#, "max_sides"),
@@ -667,6 +674,10 @@ fn every_daemon_flag_parses() {
         "/pin",
         "--shutdown-wait",
         "20",
+        "--idle-unload",
+        "15",
+        "--log-file",
+        "/l/scand.log",
         "--dpi",
         "200",
         "--out-dir",
@@ -713,6 +724,7 @@ fn every_daemon_flag_parses() {
     assert_eq!(a.config, Some(PathBuf::from("/c.json")));
     assert!(a.print_config && a.observe_only);
     assert_eq!(a.duration, Some(Duration::from_secs(15)));
+    assert_eq!(a.log_file, Some(PathBuf::from("/l/scand.log")));
     let f = &a.flags;
     assert_eq!(f.scanner_address.as_deref(), Some("192.0.2.10"));
     assert_eq!(f.scanner_fingerprint.as_deref(), Some("00"));
@@ -742,6 +754,7 @@ fn every_daemon_flag_parses() {
     assert_eq!(f.pdf_edges.as_deref(), Some("soft2"));
     assert_eq!(f.vision_timeout_seconds, Some(600));
     assert_eq!(f.shutdown_wait_seconds, Some(20));
+    assert_eq!(f.idle_unload_seconds, Some(15));
     // With no flags nothing is set.
     assert_eq!(flags(&[]).flags, Raw::default());
 }
@@ -862,6 +875,7 @@ fn the_printed_configuration_is_json_in_the_files_own_format_and_loads_back_the_
         "scanner_name",
         "pin_file",
         "shutdown_wait_seconds",
+        "idle_unload_seconds",
         "max_side_mib",
         "max_job_mib",
         "max_sides",
@@ -884,7 +898,8 @@ fn the_printed_configuration_is_json_in_the_files_own_format_and_loads_back_the_
     ] {
         assert!(object.contains_key(key), "{key} missing from {text}");
     }
-    assert_eq!(object.len(), 50, "{text}");
+    assert_eq!(object.len(), 51, "{text}");
+    assert_eq!(object["idle_unload_seconds"], serde_json::json!(60));
     assert_eq!(
         object["ovis_spec"],
         serde_json::json!(crate::reader::engine::DEFAULT_OVIS_SPEC)

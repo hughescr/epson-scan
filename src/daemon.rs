@@ -5,9 +5,14 @@
 //!   is injected: a [`Clock`], a [`Discovery`] source, a [`StatusSource`], a
 //!   [`JobRunner`], a [`Notifier`] and a [`Log`]. Tests drive it with a
 //!   virtual clock and scripted timelines (the test-only `testkit` module).
-//! * [`jobs`]: the real [`JobRunner`] (one job on its own thread; one at a
-//!   time is structural) and the job body.
-//! * [`recover`]: start-up recovery of spools an earlier run left behind.
+//! * [`process_jobs`]: the real [`JobRunner`]: each job runs in the job
+//!   worker process ([`worker`], one job at a time), which loads what jobs
+//!   need while a scan runs and ends once it has been idle for
+//!   `idle_unload_seconds`, so that the daemon itself holds no model.
+//! * [`jobs`]: the job body, and the observe-only runner.
+//! * [`recover`]: start-up recovery of spools an earlier run left behind
+//!   (run by the start-up worker).
+//! * [`logfile`]: the log file's rotation.
 //! * [`cli`]: the command line (`daemon`, `install-agent`, `uninstall-agent`).
 //!
 //! # Observations become events
@@ -52,9 +57,12 @@
 
 pub mod cli;
 pub mod jobs;
+pub mod logfile;
+pub mod process_jobs;
 pub mod recover;
 #[cfg(test)]
 pub(crate) mod testkit;
+pub mod worker;
 
 use std::collections::HashSet;
 use std::fmt;
@@ -130,8 +138,8 @@ pub struct JobTarget {
     pub addr: SocketAddr,
 }
 
-/// How a job thread ended.
-#[derive(Debug)]
+/// How a job ended.
+#[derive(Debug, PartialEq)]
 pub enum JobEnd {
     /// The job ran to an outcome.
     Done(Box<JobResult>),
@@ -163,6 +171,12 @@ pub trait JobRunner {
     fn is_busy(&self) -> bool;
     /// Wait up to `bound` for the running job to end.
     fn wait(&mut self, bound: Duration) -> Option<JobEnd>;
+    /// Called on every pass of the loop with the loop's time, before the
+    /// job's end is looked for: the job worker is released here once it has
+    /// been idle long enough ([`process_jobs`]). The default does nothing.
+    fn tick(&mut self, now: Duration) {
+        let _ = now;
+    }
 }
 
 /// The loop's timing.
@@ -437,6 +451,8 @@ impl<'a> Daemon<'a> {
         for event in self.parts.discovery.poll() {
             self.on_discovery(event);
         }
+        let now = self.parts.clock.now();
+        self.parts.jobs.tick(now);
         if let Some(end) = self.parts.jobs.try_result() {
             self.on_job_end(end);
         }

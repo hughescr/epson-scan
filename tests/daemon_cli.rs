@@ -255,6 +255,63 @@ fn read_all(mut pipe: impl Read) -> String {
     text
 }
 
+/// `scand worker` as the daemon runs it: it says hello, runs the job it is
+/// sent (here one whose scanner does not answer, so nothing is loaded and
+/// Vision is never asked), answers with the job's end on one line, waits
+/// for the next, and ends when its input closes.
+#[test]
+fn the_job_worker_runs_a_job_line_and_ends_when_its_input_closes() {
+    use std::io::BufRead;
+    let home = Home::new("worker");
+    let out_dir = home.path("out");
+    fs::create_dir(&out_dir).unwrap();
+    let spool = home.path("spool");
+    let mut child = scand(
+        &home,
+        &[
+            "worker",
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--spool-dir",
+            spool.to_str().unwrap(),
+            "--name-model",
+            "none",
+        ],
+    )
+    .stdin(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let hello: serde_json::Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+    assert_eq!(hello["type"], "hello");
+    assert_eq!(hello["protocol"], 1);
+    let port = closed_port();
+    writeln!(stdin, r#"{{"type":"job","addr":"127.0.0.1:{port}"}}"#).unwrap();
+    let end: serde_json::Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+    assert_eq!(end["type"], "end", "{end}");
+    assert_eq!(
+        end["result"]["scan"]["failed"]["kind"], "unreachable",
+        "{end}"
+    );
+    assert_eq!(end["restart"], serde_json::Value::Null);
+    // The worker lives on for the next job until its input closes.
+    thread::sleep(Duration::from_millis(300));
+    assert!(child.try_wait().unwrap().is_none(), "it ended on its own");
+    drop(stdin);
+    let status = wait_for(&mut child, Duration::from_secs(5)).unwrap_or_else(|| {
+        let _ = child.kill();
+        panic!("the worker did not end when its input closed");
+    });
+    assert_eq!(status.code(), Some(0));
+    let log = read_all(child.stderr.take().unwrap());
+    assert!(log.contains("connecting to the scanner"), "{log}");
+    assert!(
+        !log.contains("ahead of the pages"),
+        "nothing was loaded: {log}"
+    );
+}
+
 #[test]
 fn sigterm_and_sigint_stop_the_daemon_cleanly() {
     for (name, signal) in [

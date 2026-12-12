@@ -354,5 +354,7 @@ impl JobResult {
     }
 }
 
+pub mod wire;
+
 #[cfg(test)]
 mod tests;

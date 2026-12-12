@@ -5,14 +5,13 @@ use std::cell::RefCell;
 use std::fs;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset, TimeZone};
 
-use super::{JobFn, JobHooks, JobSettings, ObserveJobs, ThreadJobs, run_job};
+use super::{JobHooks, JobSettings, ObserveJobs, lost_end, run_job};
 use crate::blank::MAX_DARK_FRACTION;
 use crate::daemon::{JobEnd, JobRunner, JobTarget, Log, StartError};
 use crate::esci2::testutil::{
@@ -41,65 +40,11 @@ fn done(end: JobEnd) -> JobResult {
     }
 }
 
-// ---- ThreadJobs ---------------------------------------------------------------------------------------
-
-fn finished_result() -> JobResult {
-    crate::daemon::testkit::scanned_ok()
-}
+// ---- a job that gave no result of its own ---------------------------------------------------------------
 
 #[test]
-fn a_second_job_cannot_start_while_one_runs() {
-    let (release, gate) = mpsc::channel::<()>();
-    let gate = Arc::new(Mutex::new(gate));
-    let job: JobFn = Arc::new(move |_| {
-        gate.lock().unwrap().recv().unwrap();
-        JobEnd::Done(Box::new(finished_result()))
-    });
-    let mut jobs = ThreadJobs::new(job);
-    assert!(!jobs.is_busy());
-    jobs.start(&target()).unwrap();
-    assert!(jobs.is_busy());
-    assert_eq!(jobs.start(&target()), Err(StartError::Busy));
-    assert!(jobs.try_result().is_none(), "still running");
-    assert!(jobs.is_busy());
-    // A wait that runs out leaves the job running.
-    assert!(jobs.wait(Duration::from_millis(50)).is_none());
-    assert!(jobs.is_busy());
-    release.send(()).unwrap();
-    let end = jobs.wait(Duration::from_secs(5)).expect("the job ends");
-    assert_eq!(done(end), finished_result());
-    assert!(!jobs.is_busy());
-    assert!(jobs.try_result().is_none(), "a result is handed over once");
-}
-
-#[test]
-fn a_finished_job_frees_the_slot_for_the_next() {
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let seen = calls.clone();
-    let job: JobFn = Arc::new(move |t: &JobTarget| {
-        seen.lock().unwrap().push(*t);
-        JobEnd::Done(Box::new(finished_result()))
-    });
-    let mut jobs = ThreadJobs::new(job);
-    for _ in 0..3 {
-        jobs.start(&target()).unwrap();
-        let end = loop {
-            if let Some(end) = jobs.try_result() {
-                break end;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        };
-        assert!(matches!(end, JobEnd::Done(_)));
-    }
-    assert_eq!(calls.lock().unwrap().len(), 3);
-}
-
-#[test]
-fn a_job_thread_that_panics_is_a_failed_job_not_a_stuck_one() {
-    let job: JobFn = Arc::new(|_| panic!("boom"));
-    let mut jobs = ThreadJobs::new(job);
-    jobs.start(&target()).unwrap();
-    let result = done(jobs.wait(Duration::from_secs(5)).expect("an end"));
+fn a_lost_job_is_a_failed_job_whose_scanner_state_is_unknown() {
+    let result = done(lost_end("internal error: the job panicked"));
     assert!(matches!(result.scan, ScanEnd::Failed(Failure::Protocol(_))));
     assert!(!result.is_finished());
     // The scanner's state is unknown: the trigger takes the caller's poll.
@@ -108,7 +53,6 @@ fn a_job_thread_that_panics_is_a_failed_job_not_a_stuck_one() {
         result.trigger_event(ScannerAfterJob::Present(Feeder::Loaded)),
         Event::JobFailed(ScannerAfterJob::Present(Feeder::Loaded))
     );
-    assert!(!jobs.is_busy());
 }
 
 // ---- observe-only -----------------------------------------------------------------------------------------
@@ -147,6 +91,8 @@ impl Log for Lines {
 struct Env {
     scratch: Scratch,
     settings: JobSettings,
+    /// `before_pages` sets the stop flag (Vision's model was refused).
+    halt_at_gate: std::cell::Cell<bool>,
 }
 
 impl Env {
@@ -180,7 +126,11 @@ impl Env {
                 ..SpoolLimits::default()
             },
         };
-        Self { scratch, settings }
+        Self {
+            scratch,
+            settings,
+            halt_at_gate: std::cell::Cell::new(false),
+        }
     }
 
     fn out_names(&self) -> Vec<String> {
@@ -210,6 +160,10 @@ struct Ran {
     connects: Vec<SocketAddr>,
     /// The addresses the scanner-name lookup was asked for.
     named: Vec<SocketAddr>,
+    /// How often the job said the scan starts (`scan_starts`).
+    warmed: usize,
+    /// How often the job stopped before its pages (`before_pages`).
+    gated: usize,
 }
 
 fn run(env: &Env, stop: &AtomicBool, steps: Option<Vec<crate::esci2::testutil::Step>>) -> Ran {
@@ -246,6 +200,15 @@ fn run_named(
     let recognize = |images: &[Vec<u8>]| vision.recognize(images);
     let now = started;
     let mut idle = || {};
+    let warmed = std::cell::Cell::new(0);
+    let mut scan_starts = || warmed.set(warmed.get() + 1);
+    let gated = std::cell::Cell::new(0);
+    let mut before_pages = || {
+        gated.set(gated.get() + 1);
+        if env.halt_at_gate.get() {
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    };
     let end = run_job(
         &env.settings,
         stop,
@@ -267,6 +230,8 @@ fn run_named(
             now: &now,
             idle: &mut idle,
             free_space: free_space.take(),
+            scan_starts: &mut scan_starts,
+            before_pages: &mut before_pages,
         },
         &log,
     );
@@ -276,6 +241,8 @@ fn run_named(
         handle: handle.into_inner(),
         connects: connects.into_inner(),
         named: named.into_inner(),
+        warmed: warmed.get(),
+        gated: gated.get(),
     }
 }
 
@@ -325,6 +292,50 @@ fn a_job_scans_the_feeder_and_publishes_one_pdf() {
             "{line}"
         );
     }
+    assert_eq!(ran.warmed, 1, "loading began once, when the scan began");
+    assert_eq!(ran.gated, 1, "the worker's gate ran once, after the scan");
+}
+
+#[test]
+fn a_job_that_cannot_reach_the_scanner_loads_nothing() {
+    let env = Env::new();
+    let stop = AtomicBool::new(false);
+    let ran = run(&env, &stop, None);
+    assert!(matches!(
+        done(ran.end).scan,
+        ScanEnd::Failed(Failure::Unreachable(_))
+    ));
+    assert_eq!((ran.warmed, ran.gated), (0, 0));
+}
+
+#[test]
+fn a_model_refused_after_the_scan_leaves_the_pages_in_the_spool_as_a_job_result() {
+    let env = Env::new();
+    env.halt_at_gate.set(true);
+    let stop = AtomicBool::new(false);
+    let ran = run(&env, &stop, Some(two_sides()));
+    assert_eq!(ran.gated, 1);
+    // A result the state machine hears (not the shutdown's interruption),
+    // with nothing published and the pages kept for start-up recovery.
+    let result = done(ran.end);
+    assert_eq!(result.scan, ScanEnd::Complete);
+    assert_eq!(
+        result.document,
+        Document::NotPublished(crate::scan::outcome::NoDocument::Deferred)
+    );
+    assert!(env.out_names().is_empty());
+    assert_eq!(env.spools().len(), 1, "the pages wait in the spool");
+    assert_released(ran.handle.as_ref().unwrap());
+}
+
+#[test]
+fn a_job_that_scanned_nothing_does_not_wait_for_vision() {
+    let env = Env::new();
+    let stop = AtomicBool::new(false);
+    let steps = [open_steps(), stat_paper_empty(), fin_steps()].concat();
+    let ran = run(&env, &stop, Some(steps));
+    assert_eq!(done(ran.end).scan, ScanEnd::EmptyFeeder);
+    assert_eq!(ran.gated, 0);
 }
 
 /// The published file's `kMDItemWhereFroms` attribute, if it has one.

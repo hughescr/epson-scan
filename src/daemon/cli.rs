@@ -7,7 +7,8 @@
 //!              [--escl-port N] [--esci2-port N] [--settle SECS]
 //!              [--appear-settle SECS] [--notify | --no-notify]
 //!              [--scanner-name TEXT] [--pin-file FILE]
-//!              [--shutdown-wait SECS] [--dpi N] [--out-dir DIR] [--spool-dir DIR]
+//!              [--shutdown-wait SECS] [--idle-unload SECS] [--log-file FILE]
+//!              [--dpi N] [--out-dir DIR] [--spool-dir DIR]
 //!              [--reader SPEC]... [--tiebreak SPEC]... [--tiebreak-context LEVEL]
 //!              [--tiebreak-omissions] [--orientation auto|off|0|90|180|270]
 //!              [--recover-missed | --no-recover-missed] [--bleed-through remove|keep]
@@ -41,19 +42,35 @@
 //! at once (exit status 1): the scanner is then left to time out its lock,
 //! and the spool is still recovered at the next start.
 //!
-//! # A Vision read that hangs
+//! # Jobs run in the job worker
+//!
+//! The daemon itself never loads Apple Vision or an engine: its jobs, the
+//! Vision self-check and start-up recovery run in the job worker
+//! ([`super::worker`], [`super::process_jobs`]), a `scand worker` process
+//! that the daemon starts at its own start and again when a job comes after
+//! the last one was released, and ends once it has been idle for
+//! `idle_unload_seconds` (`--idle-unload`).
+//!
+//! # A job that needs a fresh process
 //!
 //! Every Vision read has a time limit ([`crate::vision::watch`]); a read past
-//! it leaves a thread stuck inside Vision that nothing can end. Once a job
-//! (or start-up recovery) that abandoned such a thread has been reported,
-//! the daemon executes itself again ([`health::restart_keeping_repairs`],
-//! the self-check's restart), so that no stuck thread and its memory live
-//! on. A job that failed that way is a failed job like any other: it is
-//! notified, its pages stay in the spool, and start-up recovery of the new
-//! process finishes them; it counts as an attempt that ended the program,
-//! so a job that does it twice is quarantined. The restart waits while paper
-//! a failed job left in the feeder is still there (the machine is
-//! `Blocked`), and is never made once a stop was asked for.
+//! it leaves a thread stuck inside Vision that nothing can end. A worker that
+//! abandoned such a thread, whose Vision model failed its check during a
+//! job, or that ended during a job, makes the daemon execute itself again
+//! once that job has been reported ([`health::restart_keeping_repairs`], the
+//! self-check's restart): the new daemon's start-up worker checks and
+//! repairs the model and finishes the job from the spool. A job that failed
+//! that way is a failed job like any other: it is notified, its pages stay
+//! in the spool, and it counts as an attempt that ended the program, so a
+//! job that does it twice is quarantined. The restart waits while paper a
+//! failed job left in the feeder is still there (the machine is `Blocked`),
+//! and is never made once a stop was asked for.
+//!
+//! # The log
+//!
+//! One line per event on standard error, which the agent points at
+//! `~/Library/Logs/scand/scand.log` and names with `--log-file`; the daemon
+//! rotates that file by size ([`super::logfile`]).
 //!
 //! # Exit status
 //!
@@ -75,16 +92,15 @@ use chrono::SecondsFormat;
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::flag;
 
-use super::jobs::{JobSettings, LineLog, ObserveJobs, ThreadJobs, real_job};
-use super::recover::recover;
+use super::jobs::ObserveJobs;
+use super::process_jobs::{ChildLaunch, ProcessJobs, Startup};
 use super::{Clock, Daemon, Log, Parts, Shutdown};
 use crate::agent;
 use crate::config::{Config, ConfigError, DaemonArgs, Raw, load, parse_flags};
 use crate::discover::mdns::MdnsDiscovery;
 use crate::discover::{Discovery, Endpoint, StaticHost};
 use crate::escl::https::HttpsStatusClient;
-use crate::notify::{Fanout, LogNotifier, MacNotifier, Notice, Notifier};
-use crate::pipeline::cli::vision_recognize_until;
+use crate::notify::{Fanout, LogNotifier, MacNotifier};
 use crate::scan::cli::check_out_dir;
 use crate::scan::name::local_now;
 use crate::vision::{self, health};
@@ -100,7 +116,8 @@ const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 const DAEMON_USAGE: &str = "usage: scand daemon [--config FILE] [--print-config] [--observe-only] [--duration SECS]\n  \
 [--scanner-address IP] [--scanner-fingerprint HEX] [--escl-port N] [--esci2-port N]\n  \
 [--settle SECS] [--appear-settle SECS] [--notify | --no-notify]\n  \
-[--scanner-name TEXT] [--pin-file FILE] [--shutdown-wait SECS] [--dpi N] [--out-dir DIR]\n  \
+[--scanner-name TEXT] [--pin-file FILE] [--shutdown-wait SECS] [--idle-unload SECS]\n  \
+[--log-file FILE] [--dpi N] [--out-dir DIR]\n  \
 [--spool-dir DIR] [--reader SPEC]... [--tiebreak SPEC]... [--tiebreak-context LEVEL]\n  \
 [--tiebreak-omissions] [--orientation auto|off|0|90|180|270]\n  \
 [--workers N] [--reader-timeout SECS] [--allow-remote-readers]\n  \
@@ -128,16 +145,29 @@ pub struct Env {
 
 /// The log: one line per message, with a local time stamp, on a writer. The
 /// daemon's is standard error (launchd points standard error at the log
-/// file); tests give it a buffer.
+/// file, which the daemon rotates: [`super::logfile`]); tests give it a
+/// buffer.
 pub(crate) struct WriterLog<W> {
     out: std::sync::Mutex<W>,
+    /// The log file to rotate after each line, if this is the daemon's.
+    rotate: Option<PathBuf>,
+    rotate_failed: AtomicBool,
 }
 
 impl<W: Write + Send> WriterLog<W> {
     pub(crate) fn new(out: W) -> Self {
         Self {
             out: std::sync::Mutex::new(out),
+            rotate: None,
+            rotate_failed: AtomicBool::new(false),
         }
+    }
+
+    /// Rotate `path` after each line when it is the file written to and is
+    /// full ([`super::logfile::rotate_own`]).
+    pub(crate) fn rotating(mut self, path: Option<PathBuf>) -> Self {
+        self.rotate = path;
+        self
     }
 
     /// The writer back (tests read what was logged).
@@ -157,6 +187,16 @@ impl<W: Write + Send> Log for WriterLog<W> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _ = writeln!(out, "{stamp} {}", log_safe(text));
+        if let Some(path) = &self.rotate {
+            let _ = out.flush();
+            // Under the lock: no line is half in the old file. A failure is
+            // said once.
+            if let Err(e) = super::logfile::rotate_own(path, super::logfile::MAX_LOG_BYTES)
+                && !self.rotate_failed.swap(true, Ordering::Relaxed)
+            {
+                let _ = writeln!(out, "{stamp} the log could not be rotated: {e}");
+            }
+        }
     }
 }
 
@@ -224,7 +264,7 @@ pub fn run_daemon(args: &[OsString], env: &Env, out: &mut dyn Write, err: &mut d
         let _ = out.write_all(config.to_json().as_bytes());
         return 0;
     }
-    serve(&parsed, &config, err)
+    serve(&parsed, &config, env, args, err)
 }
 
 /// The scanner source: the fixed `scanner_address`, or a Bonjour browser.
@@ -250,15 +290,14 @@ fn start_discovery(config: &Config, err: &mut dyn Write) -> Option<Box<dyn Disco
 }
 
 /// Everything after the configuration is known: the daemon itself.
-fn serve(args: &DaemonArgs, config: &Config, err: &mut dyn Write) -> u8 {
+fn serve(
+    args: &DaemonArgs,
+    config: &Config,
+    env: &Env,
+    flags: &[OsString],
+    err: &mut dyn Write,
+) -> u8 {
     let observe_only = args.observe_only;
-    let settings = match config.job_settings() {
-        Ok(settings) => Arc::new(settings),
-        Err(e) => {
-            let _ = writeln!(err, "scand daemon: {e}");
-            return EXIT_USAGE;
-        }
-    };
     // What can be checked before anything starts: a Desktop permission
     // prompt comes now, at the first start, not after the first scan.
     if !observe_only && let Err(message) = check_out_dir(&config.out_dir) {
@@ -271,42 +310,43 @@ fn serve(args: &DaemonArgs, config: &Config, err: &mut dyn Write) -> u8 {
         let _ = writeln!(err, "scand daemon: cannot install the signal handlers: {e}");
         return EXIT_FAILED;
     }
-    let log = Arc::new(WriterLog::new(io::stderr()));
+    let log = Arc::new(WriterLog::new(io::stderr()).rotating(args.log_file.clone()));
     let dyn_log: Arc<dyn Log> = log.clone();
     log.line(&format!(
         "scand {} daemon starting (process {})",
         env!("CARGO_PKG_VERSION"),
         std::process::id()
     ));
-
-    // Vision's compiled model is checked (and repaired by a restart) before
-    // anything is read with it. A restart is never made once a stop was
-    // asked for (it would be lost with the process image).
+    // A restart is never made once a stop was asked for (it would be lost
+    // with the process image).
     health::refuse_restart_when(Arc::clone(&stop));
-    vision::watch::set_timeout_seconds(config.vision_timeout.as_secs());
-    let vision_refused = !observe_only
-        && !vision_check_at_start(config.allow_damaged_vision, config.notify, &dyn_log);
 
-    // Pages an earlier run left in the spool are finished before anything
-    // else, so that nothing scanned is ever lost: on a worker thread, before
-    // discovery starts, under the same stop policy as a job (it stops between
-    // jobs and at phase boundaries; a stop waits for it at most
-    // `shutdown_wait_seconds`). Not with a damaged Vision model: the spool
-    // stays for the next start.
-    if vision_refused {
-        log.line("start-up recovery skipped: any interrupted job stays in the spool");
-    } else if !observe_only
-        && run_recovery(&settings, config, &stop, &dyn_log) == RecoveryEnd::Abandoned
-    {
-        log.line("stopped with start-up recovery still running");
+    // Jobs run in the job worker ([`super::worker`]). The first one starts
+    // now: it checks Vision's model (repairing it by restarting itself) and
+    // finishes the pages an earlier run left in the spool, before discovery
+    // starts, under the same stop policy as a job (a stop waits for it at
+    // most `shutdown_wait_seconds`); then it stays for jobs until it has
+    // been idle for `idle_unload_seconds`.
+    let mut process_jobs = ProcessJobs::new(
+        Box::new(ChildLaunch {
+            exe: env.exe.clone(),
+            args: flags.to_vec(),
+        }),
+        config.idle_unload,
+        Box::new(health::fingerprint),
+        Arc::clone(&dyn_log),
+    );
+    let restart = process_jobs.restart_reason();
+    if !observe_only && !start_up(&mut process_jobs, config, &stop, &*dyn_log) {
         return 0;
     }
     if stop.load(Ordering::SeqCst) {
         log.line("stopped");
         return 0;
     }
-    if vision_reads_abandoned() {
-        return restart_after_hang(&stop, &*dyn_log);
+    if let Some(why) = taken(&restart) {
+        drop(process_jobs);
+        return restart_daemon(&why, &stop, &*dyn_log);
     }
 
     let Some(mut discovery) = start_discovery(config, err) else {
@@ -317,11 +357,12 @@ fn serve(args: &DaemonArgs, config: &Config, err: &mut dyn Write) -> u8 {
     let mut notifier = make_notifier(config.notify, &dyn_log);
 
     let mut observe_jobs = ObserveJobs::default();
-    let mut thread_jobs = ThreadJobs::new(real_job(
-        Arc::clone(&settings),
-        Arc::clone(&stop),
-        Arc::clone(&dyn_log),
-    ));
+    let restart_due = || {
+        restart
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    };
     let mut clock = RealClock {
         start: Instant::now(),
         limit: args.duration,
@@ -336,7 +377,7 @@ fn serve(args: &DaemonArgs, config: &Config, err: &mut dyn Write) -> u8 {
                 jobs: if observe_only {
                     &mut observe_jobs
                 } else {
-                    &mut thread_jobs
+                    &mut process_jobs
                 },
                 notifier: &mut notifier,
                 log: &*log,
@@ -346,9 +387,12 @@ fn serve(args: &DaemonArgs, config: &Config, err: &mut dyn Write) -> u8 {
         );
         daemon.set_observe_only(observe_only);
         daemon.set_esci2_port(config.esci2_port);
-        daemon.set_restart_when(&vision_reads_abandoned);
+        daemon.set_restart_when(&restart_due);
         daemon.run()
     };
+    // The worker's input closes: an idle one ends now, one still running a
+    // job (the wait for it ran out) after the job.
+    drop(process_jobs);
     match outcome.shutdown {
         Shutdown::NoJob | Shutdown::JobFinished => log.line("stopped"),
         Shutdown::JobInterrupted(spool) => log.line(&format!(
@@ -356,36 +400,56 @@ fn serve(args: &DaemonArgs, config: &Config, err: &mut dyn Write) -> u8 {
             spool.display()
         )),
         Shutdown::WaitExpired => log.line("stopped with a scan still running"),
-        Shutdown::Restart => return restart_after_hang(&stop, &*dyn_log),
+        Shutdown::Restart => {
+            let why = taken(&restart).unwrap_or_default();
+            return restart_daemon(&why, &stop, &*dyn_log);
+        }
     }
     0
 }
 
-/// Whether this process abandoned a Vision read ([`vision::watch`]): its
-/// thread may still be stuck inside Vision.
-fn vision_reads_abandoned() -> bool {
-    vision::watch::abandoned() > 0
+/// Run the start-up worker ([`ProcessJobs::startup`]) and log how it
+/// ended; `false` when a stop came and the wait for it ran out (the daemon
+/// ends).
+fn start_up(jobs: &mut ProcessJobs, config: &Config, stop: &AtomicBool, log: &dyn Log) -> bool {
+    match jobs.startup(stop, config.shutdown_wait) {
+        Startup::Ready { .. } => {}
+        Startup::Lost(how) => log.line(&format!(
+            "the start-up worker ended before it was done ({how}); the next job starts a new \
+             worker, and the next start of the daemon finishes the spool"
+        )),
+        Startup::Failed(kind) => log.line(&format!(
+            "the start-up worker could not be started ({kind}); the next job tries again"
+        )),
+        Startup::Abandoned => {
+            log.line("stopped with start-up recovery still running");
+            return false;
+        }
+    }
+    true
 }
 
-/// Execute the daemon again after a Vision read was abandoned, so that the
-/// stuck thread and its memory do not live on (the self-check's restart:
-/// engine servers stopped, output flushed, same arguments). Returns only if
+/// The reason in `slot`, taken.
+fn taken(slot: &std::sync::Mutex<Option<String>>) -> Option<String> {
+    slot.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+}
+
+/// Execute the daemon again because a job worker needs it (`why`): it
+/// abandoned a Vision read, its model failed its check during a job, or it
+/// ended during a job. The new daemon's start-up worker checks (and repairs)
+/// Vision's model and finishes what the job left in the spool (the
+/// self-check's restart: output flushed, same arguments). Returns only if
 /// that fails: then the daemon ends with [`vision::EXIT_VISION_TIMEOUT`],
 /// and launchd starts it again; or 0 if a stop was asked for meanwhile.
-fn restart_after_hang(stop: &AtomicBool, log: &dyn Log) -> u8 {
+fn restart_daemon(why: &str, stop: &AtomicBool, log: &dyn Log) -> u8 {
     if stop.load(Ordering::SeqCst) {
         log.line("stopped");
         return 0;
     }
     log.line(&format!(
-        "{} Vision {} did not answer in time and cannot be ended; restarting the daemon so that \
-         no stuck thread lives on (start-up recovery then finishes any job left in the spool)",
-        vision::watch::abandoned(),
-        if vision::watch::abandoned() == 1 {
-            "read"
-        } else {
-            "reads"
-        }
+        "restarting the daemon: {why} (start-up recovery then finishes any job left in the spool)"
     ));
     let e = health::restart_keeping_repairs();
     if stop.load(Ordering::SeqCst) {
@@ -399,54 +463,8 @@ fn restart_after_hang(stop: &AtomicBool, log: &dyn Log) -> u8 {
     vision::EXIT_VISION_TIMEOUT
 }
 
-/// The Vision self-check at start ([`health::startup`]: a damaged model is
-/// repaired by removing this program's model cache and restarting the
-/// daemon). A model that stays damaged does not stop the daemon (the agent
-/// would only be started again): it is logged and notified, and every job is
-/// refused before it scans (see [`super::jobs::real_job`]) until the model
-/// cache changes. Returns `false` in that case.
-fn vision_check_at_start(allow_damaged: bool, notify: bool, log: &Arc<dyn Log>) -> bool {
-    if allow_damaged {
-        health::set_on_damage(health::OnDamage::Continue);
-    }
-    let result = {
-        let mut lines = LineLog::new(&**log);
-        health::startup(&mut lines)
-    };
-    match result {
-        Ok(report) => {
-            let verdict = match &report.status {
-                health::Status::Sound => "sound".to_owned(),
-                health::Status::Unavailable(why) => {
-                    format!("could not run ({why}); reading anyway, as configured")
-                }
-                health::Status::Damaged => {
-                    "FAILED; reading with it anyway, as configured".to_owned()
-                }
-                health::Status::Hung => {
-                    "did not finish; reading with it anyway, as configured".to_owned()
-                }
-            };
-            log.line(&format!(
-                "vision self-check: {verdict}, in {:.2} s",
-                report.elapsed.as_secs_f64()
-            ));
-            true
-        }
-        Err(damaged) => {
-            log.line(&format!(
-                "vision self-check: {damaged} Every job is refused, before it scans, until \
-                 the model cache changes (`scand doctor --repair`); paper left in the feeder by \
-                 a refused job is scanned only after the feeder was emptied and loaded again."
-            ));
-            make_notifier(notify, log).notify(&Notice::VisionDamaged);
-            false
-        }
-    }
-}
-
 /// The notifiers: the log, and the Notification Centre when enabled.
-fn make_notifier(notify: bool, log: &Arc<dyn Log>) -> Fanout {
+pub(super) fn make_notifier(notify: bool, log: &Arc<dyn Log>) -> Fanout {
     let mut notifier = Fanout(vec![Box::new(LogNotifier::new(Arc::clone(log)))]);
     if notify {
         notifier.0.push(Box::new(MacNotifier::new(
@@ -457,70 +475,8 @@ fn make_notifier(notify: bool, log: &Arc<dyn Log>) -> Fanout {
     notifier
 }
 
-/// How start-up recovery ended.
-#[derive(Debug, PartialEq, Eq)]
-enum RecoveryEnd {
-    Finished,
-    /// A stop came and the wait for recovery ran out.
-    Abandoned,
-}
-
-/// Run start-up recovery on its own thread; wait for it, and after a stop
-/// wait at most the shutdown wait.
-fn run_recovery(
-    settings: &Arc<JobSettings>,
-    config: &Config,
-    stop: &Arc<AtomicBool>,
-    log: &Arc<dyn Log>,
-) -> RecoveryEnd {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let spool_dir = config.spool_dir.clone();
-    let notify = config.notify;
-    let (worker_settings, worker_stop, worker_log) =
-        (Arc::clone(settings), Arc::clone(stop), Arc::clone(log));
-    let spawned = std::thread::Builder::new()
-        .name("scand-recovery".to_owned())
-        .spawn(move || {
-            let mut notifier = make_notifier(notify, &worker_log);
-            // Vision stops reading when the daemon is asked to stop.
-            let recognize = |images: &[Vec<u8>]| vision_recognize_until(images, &worker_stop);
-            recover(
-                &spool_dir,
-                &worker_settings,
-                &recognize,
-                &worker_stop,
-                &mut notifier,
-                &*worker_log,
-            );
-            let _ = tx.send(());
-        });
-    if let Err(e) = spawned {
-        log.line(&format!(
-            "start-up recovery could not start ({}); the spool is left for the next start",
-            e.kind()
-        ));
-        return RecoveryEnd::Finished;
-    }
-    loop {
-        match rx.recv_timeout(super::TICK) {
-            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                return RecoveryEnd::Finished;
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-        }
-        if stop.load(Ordering::SeqCst) {
-            return match rx.recv_timeout(config.shutdown_wait) {
-                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    RecoveryEnd::Finished
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => RecoveryEnd::Abandoned,
-            };
-        }
-    }
-}
-
 /// `SIGTERM` and `SIGINT` set `stop`; a second one ends the process.
-fn register_signals(stop: &Arc<AtomicBool>) -> io::Result<()> {
+pub(super) fn register_signals(stop: &Arc<AtomicBool>) -> io::Result<()> {
     for signal in [SIGTERM, SIGINT] {
         // Registered first, so that it sees the flag the next registration
         // sets: the first signal only sets the flag, the second exits.
@@ -591,6 +547,7 @@ pub fn run_install(args: &[OsString], env: &Env, out: &mut dyn Write, err: &mut 
         print_config: false,
         observe_only: false,
         duration: None,
+        log_file: None,
         flags: Raw::default(),
     };
     let checked = match load(&check, env.home.as_deref()) {

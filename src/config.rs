@@ -40,6 +40,7 @@
 //! | `scanner_name` | the Bonjour instance name must contain this | `ES-C320W` |
 //! | `pin_file` | where the eSCL certificate pin is kept | `~/Library/Application Support/scand/escl-pin.json` |
 //! | `shutdown_wait_seconds` | how long a stop waits for a running job (at most 600) | 600 |
+//! | `idle_unload_seconds` | `--idle-unload`: how long after the last job the job worker, and with it Apple Vision's model and the engine servers, stays loaded, 0 to 3600 (see [`crate::daemon::process_jobs`]) | 60 |
 //! | `max_side_mib` | the largest side, in MiB | 64 |
 //! | `max_job_mib` | the largest job (all its sides), in MiB | 4096 |
 //! | `max_sides` | the most sides in one job (at most 9999) | 400 |
@@ -126,6 +127,12 @@ const DEFAULT_SCANNER_NAME: &str = "ES-C320W";
 const DEFAULT_SHUTDOWN_SECONDS: u64 = 600;
 /// The longest stop wait accepted.
 pub const MAX_SHUTDOWN_SECONDS: u64 = 600;
+/// How long the job worker (Vision's model, the engine servers) stays after
+/// the last job, in seconds: loading takes a few seconds and happens while
+/// the next job's scan runs, so this can be short.
+pub const DEFAULT_IDLE_UNLOAD_SECONDS: u64 = 60;
+/// The longest idle time accepted (an hour).
+pub const MAX_IDLE_UNLOAD_SECONDS: u64 = 3600;
 /// The largest config file read.
 pub const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 /// The largest value accepted for a MiB limit (1 TiB).
@@ -215,6 +222,7 @@ pub struct Raw {
     pub scanner_name: Option<String>,
     pub pin_file: Option<PathBuf>,
     pub shutdown_wait_seconds: Option<u64>,
+    pub idle_unload_seconds: Option<u64>,
     pub max_side_mib: Option<u64>,
     pub max_job_mib: Option<u64>,
     pub max_sides: Option<u64>,
@@ -232,7 +240,7 @@ pub struct Raw {
 }
 
 /// Every key the file knows, in the order the printed form lists them.
-const KNOWN_KEYS: [&str; 50] = [
+const KNOWN_KEYS: [&str; 51] = [
     "readers",
     "tiebreaks",
     "tiebreak_context",
@@ -269,6 +277,7 @@ const KNOWN_KEYS: [&str; 50] = [
     "scanner_name",
     "pin_file",
     "shutdown_wait_seconds",
+    "idle_unload_seconds",
     "max_side_mib",
     "max_job_mib",
     "max_sides",
@@ -397,6 +406,7 @@ impl Raw {
                 "scanner_name" => raw.scanner_name = Some(as_string(key, v)?),
                 "pin_file" => raw.pin_file = Some(PathBuf::from(as_string(key, v)?)),
                 "shutdown_wait_seconds" => raw.shutdown_wait_seconds = Some(as_uint(key, v)?),
+                "idle_unload_seconds" => raw.idle_unload_seconds = Some(as_uint(key, v)?),
                 "max_side_mib" => raw.max_side_mib = Some(as_uint(key, v)?),
                 "max_job_mib" => raw.max_job_mib = Some(as_uint(key, v)?),
                 "max_sides" => raw.max_sides = Some(as_uint(key, v)?),
@@ -457,6 +467,7 @@ impl Raw {
             scanner_name: over.scanner_name.or(self.scanner_name),
             pin_file: over.pin_file.or(self.pin_file),
             shutdown_wait_seconds: over.shutdown_wait_seconds.or(self.shutdown_wait_seconds),
+            idle_unload_seconds: over.idle_unload_seconds.or(self.idle_unload_seconds),
             max_side_mib: over.max_side_mib.or(self.max_side_mib),
             max_job_mib: over.max_job_mib.or(self.max_job_mib),
             max_sides: over.max_sides.or(self.max_sides),
@@ -484,6 +495,9 @@ pub struct DaemonArgs {
     pub observe_only: bool,
     /// `--duration SECS`: stop by itself after this long.
     pub duration: Option<Duration>,
+    /// `--log-file FILE`: the file the daemon's standard error goes to (the
+    /// agent sets it up), which the daemon rotates by size.
+    pub log_file: Option<PathBuf>,
     /// The settings the flags gave.
     pub flags: Raw,
 }
@@ -500,6 +514,7 @@ pub fn parse_flags(args: &[OsString]) -> Result<DaemonArgs, ConfigError> {
         print_config: false,
         observe_only: false,
         duration: None,
+        log_file: None,
         flags: Raw::default(),
     };
     let (mut notify, mut no_notify) = (false, false);
@@ -566,6 +581,8 @@ pub fn parse_flags(args: &[OsString]) -> Result<DaemonArgs, ConfigError> {
             "--scanner-name" => once(&mut f.scanner_name, option, value()?)?,
             "--pin-file" => once(&mut f.pin_file, option, PathBuf::from(value()?))?,
             "--shutdown-wait" => once(&mut f.shutdown_wait_seconds, option, whole(&value()?)?)?,
+            "--idle-unload" => once(&mut f.idle_unload_seconds, option, whole(&value()?)?)?,
+            "--log-file" => once(&mut out.log_file, option, PathBuf::from(value()?))?,
             "--dpi" => {
                 let dpi = u32::try_from(whole(&value()?)?)
                     .map_err(|_| flag(format!("{option} is not a resolution")))?;
@@ -711,6 +728,8 @@ pub struct Config {
     pub scanner_name: String,
     pub pin_file: PathBuf,
     pub shutdown_wait: Duration,
+    /// How long the job worker stays after the last job.
+    pub idle_unload: Duration,
     pub limits: SpoolLimits,
     /// The directory of the engine server programs; `None`: beside `scand`.
     pub engine_dir: Option<PathBuf>,
@@ -969,6 +988,15 @@ impl Config {
                 format!("must be from 1 to {MAX_SHUTDOWN_SECONDS}"),
             ));
         }
+        let idle_unload_seconds = raw
+            .idle_unload_seconds
+            .unwrap_or(DEFAULT_IDLE_UNLOAD_SECONDS);
+        if idle_unload_seconds > MAX_IDLE_UNLOAD_SECONDS {
+            return Err(bad(
+                "idle_unload_seconds",
+                format!("must be from 0 to {MAX_IDLE_UNLOAD_SECONDS}"),
+            ));
+        }
         let engine_dir = match raw.engine_dir {
             Some(path) if !path.is_absolute() => {
                 return Err(bad("engine_dir", "must be an absolute path"));
@@ -1078,6 +1106,7 @@ impl Config {
             scanner_name,
             pin_file,
             shutdown_wait: Duration::from_secs(shutdown_seconds),
+            idle_unload: Duration::from_secs(idle_unload_seconds),
             limits,
             engine_dir,
             paddle_max_dpi,
@@ -1201,6 +1230,7 @@ impl Config {
             "scanner_name": self.scanner_name,
             "pin_file": path(&self.pin_file),
             "shutdown_wait_seconds": self.shutdown_wait.as_secs(),
+            "idle_unload_seconds": self.idle_unload.as_secs(),
             "max_side_mib": self.limits.side_bytes >> 20,
             "max_job_mib": self.limits.job_bytes >> 20,
             "max_sides": self.limits.sides,

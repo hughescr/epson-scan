@@ -1,9 +1,6 @@
-//! The real job runner: one job on its own thread, and the job's body.
-//!
-//! One job at a time is structural: [`ThreadJobs`] owns its one running slot,
-//! and [`ThreadJobs::start`] refuses ([`StartError::Busy`]) while the slot is
-//! taken. The state machine's `Scanning` state prevents a second start as
-//! well; this is the second lock.
+//! The job's body ([`run_job`], and [`real_job`] as the job worker runs it)
+//! and the observe-only runner. The daemon runs jobs in its job worker
+//! process ([`super::worker`]).
 //!
 //! # Stopping
 //!
@@ -31,10 +28,7 @@ use std::io::{self, Read, Write};
 use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
-use std::thread::{Builder, JoinHandle};
 use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset};
@@ -170,6 +164,16 @@ pub struct JobHooks<'a, C> {
     pub idle: &'a mut dyn FnMut(),
     /// How the spool's free space is measured (`None`: the filesystem's).
     pub free_space: Option<FreeSpace>,
+    /// Called once the scanner has accepted the connection, just before the
+    /// scan: the job worker starts loading what the pages will need here
+    /// ([`super::worker`]), while the scanner feeds the first sheet.
+    pub scan_starts: &'a mut dyn FnMut(),
+    /// Called once the scan is on disk, when it left sides to process and
+    /// before they are processed: the job worker waits here for Apple
+    /// Vision's check (begun when the scan began) and, if the model may not
+    /// be used, sets the stop flag, so that processing leaves the pages in
+    /// the spool ([`super::worker`]).
+    pub before_pages: &'a mut dyn FnMut(),
 }
 
 /// Lines written to a writer become log lines (`finish` reports its progress
@@ -284,6 +288,8 @@ where
         recognize,
         idle,
         free_space,
+        scan_starts,
+        before_pages,
         ..
     } = hooks;
     if let Some(probe) = free_space {
@@ -316,7 +322,10 @@ where
                 warnings: Vec::new(),
             }
         }
-        Ok(io) => acquire(io, &mut spool, &para, ScanLimits::default(), &mut *idle),
+        Ok(io) => {
+            scan_starts();
+            acquire(io, &mut spool, &para, ScanLimits::default(), &mut *idle)
+        }
     };
 
     // Told to stop while the scan ran: the scan is done and the scanner is
@@ -329,6 +338,9 @@ where
             dir.display()
         ));
         return JobEnd::Interrupted { spool: dir };
+    }
+    if spool.completed().count() > 0 {
+        before_pages();
     }
 
     // The scanner is released. Only now, and only for a job with something to
@@ -362,31 +374,26 @@ where
     done(result)
 }
 
-/// The function a job thread runs.
-pub type JobFn = Arc<dyn Fn(&JobTarget) -> JobEnd + Send + Sync>;
-
-/// The production job: the real scanner connection, Apple Vision and the
-/// system clock.
-#[must_use]
-pub fn real_job(settings: Arc<JobSettings>, stop: Arc<AtomicBool>, log: Arc<dyn Log>) -> JobFn {
-    Arc::new(move |target| {
-        // Before the scan, never during one: if the executable or Vision's
-        // model cache changed since the last check, check again (a failed
-        // check restarts the daemon, which repairs); a model that failed its
-        // check refuses the job, and the paper stays in the feeder.
-        let gate = {
-            let mut lines = LineLog::new(&*log);
-            crate::vision::health::before_job(&mut lines)
-        };
-        if let Err(damaged) = gate {
-            return JobEnd::Done(Box::new(not_started(damaged.to_string())));
-        }
+/// The production job, as the job worker runs it ([`super::worker`]): the
+/// real scanner connection, Apple Vision under the stop flag, and the system
+/// clock; `scan_starts` and `before_pages` as in [`JobHooks`]. A panic inside the job is a
+/// failed job, not a lost worker: the scanner's state is then unknown, and
+/// the daemon looks.
+pub fn real_job(
+    settings: &JobSettings,
+    stop: &AtomicBool,
+    target: &JobTarget,
+    scan_starts: &mut dyn FnMut(),
+    before_pages: &mut dyn FnMut(),
+    log: &dyn Log,
+) -> JobEnd {
+    catch_unwind(AssertUnwindSafe(|| {
         let mut idle = sleep_idle;
         // Vision stops reading when the daemon is asked to stop.
-        let recognize = |images: &[Vec<u8>]| vision_recognize_until(images, &stop);
+        let recognize = |images: &[Vec<u8>]| vision_recognize_until(images, stop);
         run_job(
-            &settings,
-            &stop,
+            settings,
+            stop,
             target,
             JobHooks {
                 connect: connect_addr,
@@ -395,97 +402,31 @@ pub fn real_job(settings: Arc<JobSettings>, stop: Arc<AtomicBool>, log: Arc<dyn 
                 now: &local_now,
                 idle: &mut idle,
                 free_space: None,
+                scan_starts,
+                before_pages,
             },
-            &*log,
+            log,
         )
-    })
+    }))
+    .unwrap_or_else(|_| lost_end("internal error: the job panicked"))
 }
 
-struct Running {
-    rx: Receiver<JobEnd>,
-    handle: JoinHandle<()>,
+/// The end of a job that gave no result of its own (it panicked, or its
+/// worker ended during it): a failed job whose scanner state is unknown, so
+/// the daemon polls before it decides.
+#[must_use]
+pub fn lost_end(why: &str) -> JobEnd {
+    JobEnd::Done(Box::new(JobResult {
+        scan: ScanEnd::Failed(Failure::Protocol(why.to_owned())),
+        ..not_started(String::new())
+    }))
 }
 
-/// Runs [`JobFn`]s on threads, one at a time.
-pub struct ThreadJobs {
-    job: JobFn,
-    running: Option<Running>,
-}
-
-impl ThreadJobs {
-    #[must_use]
-    pub fn new(job: JobFn) -> Self {
-        Self { job, running: None }
-    }
-
-    /// The end of a job whose thread ended without sending one.
-    fn lost_end() -> JobEnd {
-        JobEnd::Done(Box::new(JobResult {
-            scan: ScanEnd::Failed(Failure::Protocol(
-                "internal error: the job thread ended without a result".to_owned(),
-            )),
-            ..not_started(String::new())
-        }))
-    }
-
-    /// Collect a finished job: join its thread and free the slot.
-    fn take(&mut self, end: Option<JobEnd>) -> JobEnd {
-        if let Some(running) = self.running.take() {
-            let _ = running.handle.join();
-        }
-        end.unwrap_or_else(Self::lost_end)
-    }
-}
-
-impl JobRunner for ThreadJobs {
-    fn start(&mut self, target: &JobTarget) -> Result<(), StartError> {
-        if self.running.is_some() {
-            return Err(StartError::Busy);
-        }
-        let (tx, rx) = mpsc::channel();
-        let job = Arc::clone(&self.job);
-        let target = *target;
-        let handle = Builder::new()
-            .name("scand-job".to_owned())
-            .spawn(move || {
-                let end = catch_unwind(AssertUnwindSafe(|| job(&target))).unwrap_or_else(|_| {
-                    JobEnd::Done(Box::new(JobResult {
-                        scan: ScanEnd::Failed(Failure::Protocol(
-                            "internal error: the job thread panicked".to_owned(),
-                        )),
-                        // Whatever the scanner was doing is unknown: the
-                        // caller must look.
-                        ..not_started(String::new())
-                    }))
-                });
-                let _ = tx.send(end);
-            })
-            .map_err(|e| StartError::Spawn(e.kind()))?;
-        self.running = Some(Running { rx, handle });
-        Ok(())
-    }
-
-    fn try_result(&mut self) -> Option<JobEnd> {
-        let received = self.running.as_ref()?.rx.try_recv();
-        match received {
-            Ok(end) => Some(self.take(Some(end))),
-            Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(self.take(None)),
-        }
-    }
-
-    fn is_busy(&self) -> bool {
-        self.running.is_some()
-    }
-
-    fn wait(&mut self, bound: Duration) -> Option<JobEnd> {
-        let received = self.running.as_ref()?.rx.recv_timeout(bound);
-        match received {
-            Ok(end) => Some(self.take(Some(end))),
-            Err(RecvTimeoutError::Timeout) => None,
-            Err(RecvTimeoutError::Disconnected) => Some(self.take(None)),
-        }
-    }
+/// A job refused before the scanner was contacted (the paper stays in the
+/// feeder).
+#[must_use]
+pub fn refused_end(why: String) -> JobEnd {
+    JobEnd::Done(Box::new(not_started(why)))
 }
 
 /// `--observe-only`: a job that is "started" and ends at once with the

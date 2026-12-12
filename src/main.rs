@@ -54,13 +54,14 @@ fn install_panic_hook(show_text: bool) {
     }));
 }
 
-/// The background-service commands (`daemon`, `install-agent`,
-/// `uninstall-agent`); `None` for any other command.
+/// The background-service commands (`daemon`, its job `worker`,
+/// `install-agent`, `uninstall-agent`); `None` for any other command.
 fn agent_command(args: &[OsString]) -> Option<u8> {
     let command = args.first()?.to_str()?;
     let run: fn(&[OsString], &daemon::cli::Env, &mut dyn io::Write, &mut dyn io::Write) -> u8 =
         match command {
             "daemon" => daemon::cli::run_daemon,
+            daemon::worker::COMMAND => daemon::worker::run,
             "install-agent" => daemon::cli::run_install,
             "uninstall-agent" => daemon::cli::run_uninstall,
             _ => return None,

@@ -53,10 +53,12 @@ ureq = { version = "3", default-features = false }
 # publish step never overwrites), the engine servers' process groups
 # (`waitid` with `WNOWAIT`, so a group is never signalled after its leader
 # is reaped), and `poll` on an engine server's stdin, which is written
-# without blocking so that a batch's one deadline also covers the write.
-# Only the `fs`, `process` and `event` modules (feature flags of the same
-# crate; no further dependency).
-rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process", "event"] }
+# without blocking so that a batch's one deadline also covers the write;
+# and `dup2` onto standard output and error, so that the daemon's log file
+# is rotated without a lost line (src/daemon/logfile.rs).
+# Only the `fs`, `process`, `event` and `stdio` modules (feature flags of the
+# same crate; no further dependency).
+rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process", "event", "stdio"] }
 # Local wall-clock time for the default document name and the job id
 # (`scand scan`): the system's time zone, which rustix and std cannot give
 # without `unsafe`. Only the clock and formatting; no serde, no wasm shims.

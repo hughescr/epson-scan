@@ -836,6 +836,42 @@ pub fn before_job(out: &mut dyn Write) -> Result<Arc<Report>, Damaged> {
     result
 }
 
+/// A job ran with a sound model (in the daemon's job worker): the count of
+/// restarts in a row starts again, as [`before_job`] does for a job it lets
+/// run, so that the daemon's own restarts keep their full budget.
+pub fn job_ran() {
+    state().restarts = 0;
+}
+
+/// The daemon's job worker's check before it reads a job's pages (once the
+/// scan is on disk): never restarts the process. The process's check
+/// ([`check`], run once; the worker starts it while the scan runs, and this
+/// waits for it), made again if the executable or its model cache changed
+/// since; a model that is not sound is refused, or used with a warning as
+/// chosen ([`OnDamage::Continue`]). A refused job's pages stay in the spool:
+/// the worker reports it and ends, and the daemon restarts itself, which
+/// repairs the model as [`startup`] does and then finishes the job.
+///
+/// # Errors
+///
+/// [`Damaged`] when the model failed its check (or could not be checked) and
+/// the choice is [`OnDamage::Refuse`].
+pub fn before_pages(out: &mut dyn Write) -> Result<Arc<Report>, Damaged> {
+    let mut report = check();
+    if report.usable() && changed_since_check() {
+        report = recheck();
+    }
+    if report.usable() {
+        state().restarts = 0;
+    }
+    verdict(
+        report,
+        "the job's pages wait in the spool; the daemon restarts, repairs the model and then \
+         finishes them",
+        out,
+    )
+}
+
 fn job_verdict(out: &mut dyn Write) -> Result<Arc<Report>, Damaged> {
     let last = check();
     if !changed_since_check() {
