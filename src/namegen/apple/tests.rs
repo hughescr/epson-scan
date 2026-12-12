@@ -1757,8 +1757,13 @@ esac"#,
 fn no_descriptor_but_the_three_pipes_reaches_the_helper() {
     let dir = Scratch::new("apple-fds");
     // A descriptor of this process that is not close-on-exec, as a library
-    // might leave one.
-    let file = fs::File::open(dir.path(".")).unwrap();
+    // might leave one, open for appending to a file of its own.
+    let marker = dir.path("leaked");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&marker)
+        .unwrap();
     let leaked = rustix::io::dup(&file).unwrap();
     let number = std::os::fd::AsRawFd::as_raw_fd(&leaked);
     assert!(
@@ -1766,28 +1771,31 @@ fn no_descriptor_but_the_three_pipes_reaches_the_helper() {
             .unwrap()
             .contains(rustix::io::FdFlags::CLOEXEC)
     );
+    // The helper writes through that number, and the file tells whether it
+    // reached the descriptor. Whether the number is merely open in the
+    // helper says nothing: `/bin/sh` keeps its script open on a descriptor of
+    // its own, 10, which is the number `dup` gives here whenever the tests
+    // running at the same time hold every lower one.
     let path = script(
         &dir,
         "helper",
         &format!(
             r#"cat >/dev/null
-if ( : <&{number} ) 2>/dev/null; then t=inherited; else t=closed; fi
-printf '{{"title":"%s","context":1,"tokens":1,"cut":false}}\n' "$t""#
+( printf 'inherited\n' >&{number} ) >/dev/null 2>&1
+printf '{{"title":"Done","context":1,"tokens":1,"cut":false}}\n'"#
         ),
     );
     let bridge = bridge_over(path.clone(), Duration::from_secs(20));
-    assert_eq!(bridge.name(&REQUEST, None).unwrap().title, "closed");
-    // The script does see such a descriptor when it is inherited.
+    assert_eq!(bridge.name(&REQUEST, None).unwrap().title, "Done");
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "");
+    // The script does write through such a descriptor when it is inherited.
     let plain = std::process::Command::new(&path)
         .arg("name")
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
-    assert!(
-        String::from_utf8_lossy(&plain.stdout).contains("inherited"),
-        "{}",
-        String::from_utf8_lossy(&plain.stdout)
-    );
+    assert!(plain.status.success(), "{plain:?}");
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "inherited\n");
     drop(leaked);
 }
 
