@@ -12,6 +12,10 @@ unless you choose a hosted model.
 facts, and open questions are in [DESIGN.md](DESIGN.md); licences and credits
 are at the end of this file ([Credits and licences](#credits-and-licences)).
 
+To install it as a service that starts at login, or to update it after
+`git pull`, run `./install.sh` in the checkout ([Install, update,
+uninstall](#install-update-uninstall)).
+
 ## Probe
 
 `scand probe <host> [--record <file>]` connects to `<host>:1865`, runs `INFO`,
@@ -1089,9 +1093,12 @@ its server is up (Vision reads the page meanwhile); a 4-page document's
 about 0.5 s later, as Vision reads its pages (`engine/ovis/ARCHITECTURE.md`,
 3.7).
 
-How they run: each engine is one child process per reader, started with the
-first batch of a run (or of the daemon's first document) and kept until
-`scand` ends, so the model is loaded once. It gets a document's items in
+How they run: each engine is one child process per reader. In `scand
+process` and `scand scan` it starts with the first batch and is kept until
+the command ends, so the model is loaded once. In the daemon it starts when
+a job's scan starts, while the scanner feeds the first sheet, and lives in
+the job worker until the worker is released after the idle time (see
+`scand daemon`, "Models are loaded only while needed"). It gets a document's items in
 batches (48 crops or 64 pages), on one extra thread, one request at a time,
 while the other readers keep the `--workers` pool. A batch of block crops is
 handed over as soon as it is full, while later pages are still being cut, so
@@ -1459,8 +1466,8 @@ SDK (Xcode 27 or its Command Line Tools) to compile and runs on macOS 26.4 and
 later. If it cannot be built (no `swiftc`, an older SDK, not macOS, or
 `SCAND_SKIP_APPLE_BRIDGE=1`), `scand` still builds (a warning says why, except
 for the deliberate skip) and `apple` reports itself unavailable when run. An
-installed `scand` needs the helper copied beside it (see **Install as a
-LaunchAgent**).
+installed `scand` needs the helper beside it; `./install.sh` puts it there
+(see **Install, update, uninstall**).
 
 `scand` runs the helper only from the directory of its own executable (the
 real path, links resolved), by its absolute path, and only if it is a regular
@@ -1844,7 +1851,8 @@ spool, when done.
 scand daemon [--config FILE] [--print-config] [--observe-only] [--duration SECS] \
     [--scanner-address IP] [--scanner-fingerprint HEX] [--settle SECS] \
     [--appear-settle SECS] [--notify | --no-notify] [--pin-file FILE] \
-    [--shutdown-wait SECS] [the settings of scand scan: --dpi, --out-dir, --spool-dir,
+    [--shutdown-wait SECS] [--idle-unload SECS] [--log-file FILE] \
+    [the settings of scand scan: --dpi, --out-dir, --spool-dir,
     --reader, --tiebreak, --tiebreak-context, --tiebreak-omissions, --orientation, --workers,
     --reader-timeout,
     --allow-remote-readers, --name-model, --name-context, --name-timeout, --name-input,
@@ -1866,25 +1874,28 @@ runs until it gets `SIGTERM` or `SIGINT` (Ctrl-C) and does this:
    `--scanner-address IP` (a numeric address) skips discovery: the scanner is
    then present while its status answers.
 2. **Checks Vision** (see "Vision self-check: `scand doctor`" below), first
-   at start, before recovery: a damaged model is repaired by removing
-   `scand`'s model cache and restarting the daemon (at most 14 times). A model
+   at start, before recovery, in the start-up job worker (see "Models are
+   loaded only while needed" below): a damaged model is repaired by removing
+   `scand`'s model cache and restarting the worker (at most 14 times). A model
    that is still damaged does not stop the daemon (launchd would only start it
    again): it logs the problem, posts a notice, skips recovery (an interrupted
    job stays in the spool for the next start), and refuses every job before
-   it scans, so the paper stays in the feeder and the owner is told. Then,
-   before each job (never during one), a few `stat` calls check whether the
-   executable or its model cache changed since the last check; if so the
-   model is checked again, and a failed or stale model restarts the daemon,
-   which repairs (no restart once a stop was asked for). Running
-   `scand doctor --repair` therefore brings a refusing daemon back at its
-   next job; the refused job counts as failed, so paper it left in the
-   feeder is scanned only after the feeder is emptied and loaded again
-   (see 5). `--allow-damaged-vision` (config key
-   `allow_damaged_vision`) reads with a damaged model instead, with a warning
-   in the log.
-3. **Recovers.** Before discovery starts, on a worker thread that a stop
-   request interrupts between jobs and between processing phases, it finishes
-   the jobs that an earlier run of the daemon left in the spool. The rules:
+   it scans, so the paper stays in the feeder and the owner is told, until
+   the executable or its model cache changes (a few `stat` calls before each
+   job). Running `scand doctor --repair` therefore brings a refusing daemon
+   back at its next job; the refused job counts as failed, so paper it left
+   in the feeder is scanned only after the feeder is emptied and loaded
+   again (see 5). Each job worker checks the model again while its first
+   scan runs, and once more before a later job's pages if the executable or
+   the cache changed. If the model fails that check, the job's pages stay in
+   the spool, the worker ends, and the daemon restarts (see 7), which
+   repairs the model and then finishes the job. `--allow-damaged-vision`
+   (config key `allow_damaged_vision`) reads with a damaged model instead,
+   with a warning in the log.
+3. **Recovers.** Before discovery starts, in the start-up job worker, which
+   a stop request interrupts between jobs and between processing phases, it
+   finishes the jobs that an earlier run of the daemon left in the spool. The
+   rules:
    - Only jobs the daemon made (`origin` `daemon`) whose state is `open`
      are processed, each with the output folder, name and failure policy
      recorded in its own manifest. Jobs made by `scand scan`, and jobs that
@@ -1917,7 +1928,7 @@ runs until it gets `SIGTERM` or `SIGINT` (Ctrl-C) and does this:
    other value is logged once, as the literal protocol token, and counts as no
    reading.
 5. **Runs the state machine** in `src/trigger.rs`: paper in the feeder starts
-   one scan job (the same job as `scand scan`, on its own thread) after a
+   one scan job (the same job as `scand scan`, in the job worker) after a
    delay that depends on how the paper came. A scanner that appears on the
    network with paper already loaded (a daemon that starts while the scanner
    is online and loaded counts as this) is scanned at once: the appearance
@@ -1938,21 +1949,51 @@ runs until it gets `SIGTERM` or `SIGINT` (Ctrl-C) and does this:
    dispatched). A running scan is allowed to finish and release the scanner
    (up to `--shutdown-wait`, default and maximum 600 seconds); if it has not
    been processed yet, its spool stays on disk and the next start finishes
-   it. A second signal ends the process at once.
-7. **Restarts after a Vision read that hung.** Each Vision read has the time
-   limit described in "When Vision does not answer" (`--vision-timeout`,
+   it. The job worker gets the stop too and ends after the job. A second
+   signal ends the process at once.
+7. **Restarts when a job needs a fresh process.** Each Vision read has the
+   time limit described in "When Vision does not answer" (`--vision-timeout`,
    config `vision_timeout_seconds`). A job whose read did not answer twice
    fails like any other failed job: its pages stay in the spool, the owner
    is told "not published: page N: Vision did not answer within ... s (...;
    tried twice)", and paper left in the feeder blocks further scans until
-   the feeder is emptied (see 5). Once that job has been reported, the daemon
-   logs that it is restarting and executes itself again (the same restart as
-   the Vision check in 2), so that the stuck thread and its memory do not
-   live on. If paper is still in the feeder, the restart waits until the
-   feeder has been emptied, and the log says so. The new process finishes
-   the job from the spool at start (see 3); a job that hangs Vision twice is
-   quarantined. If the restart itself fails, the daemon ends with exit status
-   8, and launchd starts it again.
+   the feeder is emptied (see 5). The worker that ran it ends, so that the
+   stuck thread and its memory do not live on, and once that job has been
+   reported the daemon logs why it is restarting and executes itself again
+   (the same restart as the Vision check's repair). It does the same after a
+   job whose Vision model failed its check (see 2) and after a job worker
+   that ended during a job. If paper is still in the feeder, the restart
+   waits until the feeder has been emptied, and the log says so. The new
+   daemon's start-up worker finishes the job from the spool (see 3); a job
+   that hangs Vision twice is quarantined. If the restart itself fails, the
+   daemon ends with exit status 8, and launchd starts it again.
+
+**Models are loaded only while needed.** The daemon itself never loads Apple
+Vision or an engine. Every job runs in the job worker, a second process of
+the same executable (`scand worker`, which the daemon starts; it is not a
+command for people). When the scanner accepts a job's connection, the worker
+starts both engine servers and loads and checks Vision's model on threads
+of their own, so that all of it is ready while the scanner still feeds the
+first sheet; the job waits for nothing (a batch that came before its server
+was ready would wait for it). The worker then stays for further jobs until
+no job has run for `--idle-unload` seconds (config `idle_unload_seconds`,
+0 to 3600, default 60); then the daemon closes its input, and the worker,
+its engine servers and every model in them end. A job that comes within
+the idle time uses the loaded worker; one that comes later, or just as the
+worker is released, gets a new worker, which loads everything again while
+its scan runs. The log says when the models were ready (`engine:paddle:
+ready ahead of the pages in 0.18 s`, `vision: model loaded and checked
+ahead of the pages in 0.56 s`) and when the worker ends (`no job for 60 s:
+the job worker ends, and with it the models it loaded`). Measured with the
+synthetic pages (six pages, a scanner on loopback sending a side every 4 s,
+both engines, idle time 20 s): the first job after the worker was released
+took 31.7 and 32.4 s from the end of the scan to the published PDF, a job
+with everything loaded 32.3 and 31.1 s, and one whose paper was loaded just
+as the worker was released 31.4 s and published normally; the engines were
+ready 0.2 s and Vision 0.6 s after the scan began. Idle, the daemon alone
+runs, with a footprint of 3 MB (10 MB resident); during a job the worker
+peaked at about 1.1 GB, `ovis-serve` at 3.1 GB and `paddle-serve` at 1.3 GB,
+all of it gone after the release (DESIGN.md, "The job worker").
 
 **The certificate.** The scanner's HTTPS certificate is self-signed. The status
 client does not check names, dates or a certificate authority. Instead it
@@ -2001,7 +2042,7 @@ it can write is the certificate pin file (see above). Put paper in, take it out,
    paper in the feeder: the scan runs at once (the appearance delay is 0) and
    one PDF appears; paper put in while it runs waits the settle delay (2
    seconds) first. Ctrl-C stops it.
-3. **Install it** (below).
+3. **Install it** (**Install, update, uninstall**, below).
 
 ### The config file
 
@@ -2044,7 +2085,10 @@ scanner appears with paper already loaded), `notify`, `workers`,
 see **Page pictures**), `vision_timeout_seconds`
 (10 to 3600, default 120: see "When Vision does not answer"), `scanner_address`,
 `escl_port`, `esci2_port`, `scanner_fingerprint`, `scanner_name`, `pin_file`,
-`shutdown_wait_seconds`, `max_side_mib`, `max_job_mib`, `max_sides`,
+`shutdown_wait_seconds`, `idle_unload_seconds` (0 to 3600, default 60: how
+long the job worker, and with it Vision's model and the engine servers,
+stays after the last job; see **Models are loaded only while needed**),
+`max_side_mib`, `max_job_mib`, `max_sides`,
 `scan_deadline_seconds`, `min_free_mib`, `engine_dir`, `paddle_max_dpi`,
 `paddle_min_pixels`, `paddle_strip_lines`, `paddle_request_items`,
 `ovis_max_pixels`, `ovis_glyph_px`, `ovis_compact` and `ovis_spec` (see
@@ -2072,44 +2116,85 @@ by you, not writable by group or others, and at most 256 KiB; its directory
 must be owned by you and not writable by group or others. Otherwise it is
 refused, not read.
 
-### Install as a LaunchAgent
+### Install, update, uninstall
+
+From a checkout, one command builds everything, installs or updates it, and
+(re)starts the service:
 
 ```sh
-scand install-agent --dry-run      # prints the plist and the commands; writes nothing
-scand install-agent                # writes ~/Library/LaunchAgents/com.hughescr.scand.plist
+./install.sh                 # install, or update after `git pull`
+./install.sh --dry-run       # say what it would do; change nothing
 ```
 
-The agent runs `<this program> daemon` with `RunAtLoad` and `KeepAlive`, and
-sends standard output and error to `~/Library/Logs/scand/scand.log`.
-`install-agent` writes the file and prints the `launchctl bootstrap` command
-to load it; it never loads it for you, so you decide when it starts. Install a
-copy of the binary somewhere stable first (not `target/`): a rebuild would
-change the program the agent runs, and macOS ties its permissions to the
-program. Copy the Apple name model's helper with it, into the same directory,
-or documents get the default name:
+`install.sh` builds `scand` (with its name helper `scand-apple-name`),
+`paddle-serve` and `ovis-serve` in release mode and runs `scand install` with
+them. That command:
+
+1. puts the programs in `~/Library/Application Support/scand/bin/` (`scand`
+   and `scand-apple-name`, which must sit beside it) and `…/engines/`
+   (`paddle-serve`, `ovis-serve`). The paths stay the same from one update to
+   the next, and the executable keeps its name, `scand` (Apple Vision's
+   compiled model is kept under it);
+2. signs them with your code-signing identity, if there is one (see
+   **Signing** below);
+3. stops the running service, if any (`launchctl bootout`): the daemon
+   finishes a scan in progress first, within its shutdown wait;
+4. moves the new programs into place, each in one step;
+5. writes `~/Library/Application Support/scand/config.json` if there is none:
+   the readers `engine:paddle` and `engine:ovis` and the engines' folder
+   (`engine_dir`), nothing else; the scanner is found by its Bonjour
+   announcement, so no address is needed (`scanner_address` stays optional).
+   An existing configuration is never changed. Either way it must load, or
+   the service is not started and the command says what is wrong;
+6. writes `~/Library/LaunchAgents/com.hughescr.scand.plist` and starts the
+   service (`launchctl enable`, `launchctl bootstrap gui/<uid>`);
+7. prints what is installed, where the configuration and the log are, and
+   which macOS questions to expect. It also warns if another `scand daemon`
+   is running that the agent did not start (one you run by hand): stop it,
+   or both watch the scanner.
+
+When the programs, their signing identity and the plist are what was
+installed last time and the service runs, it changes nothing and says so:
+running it twice is harmless. To update: `git pull && ./install.sh`.
 
 ```sh
-cargo build --release
-install -d -m 0755 ~/bin/scand-bin
-install -m 0755 target/release/scand target/release/scand-apple-name ~/bin/scand-bin/
-~/bin/scand-bin/scand install-agent
+~/Library/Application\ Support/scand/bin/scand status       # what runs, the log's last lines
+tail -f ~/Library/Logs/scand/scand.log                      # follow the log
+~/Library/Application\ Support/scand/bin/scand uninstall    # remove the agent and the programs
+~/Library/Application\ Support/scand/bin/scand uninstall --purge
 ```
 
-The directory and both files must be yours (or root's) and not writable by
-group or others. `install-agent` says whether it found a usable helper beside
-the program (`Name model helper: …`) and, if not, which check failed. Both
-are signed ad hoc by the linker, as every locally built arm64 program is
-(`codesign -dv` shows `flags=0x20002(adhoc,linker-signed)`); copy them again
-after every rebuild. `scand uninstall-agent` removes the plist and prints the
-`launchctl bootout` command; the logs are kept. With `--config FILE`, the
-agent is told to read that file. The plist's `ExitTimeOut` is the effective
-shutdown wait plus 30 seconds, so launchd does not kill a job that is still
-releasing the scanner. The plist is written (mode 0600) through a new,
-uniquely named temporary file. A path that is not valid UTF-8 or holds a
-control character is refused, not altered; the printed `launchctl` commands
-quote paths for the shell; and `~/Library/LaunchAgents` or the log folder
-that is not owned by you or is writable by group or others, or a log file
-that is a symbolic link, is refused.
+`scand uninstall` stops the service, removes the plist and the programs, and
+keeps the configuration, the certificate pin, the spool and the logs.
+`--purge` also removes the configuration, the pin and the logs; a spool that
+still holds jobs is always kept (their pages are not published yet). Your
+documents are never touched. Both take `--dry-run`.
+
+`scand install` takes `--from DIR` (where the built `scand` is; default:
+beside the running program), `--engine FILE` (repeated; `paddle-serve` or
+`ovis-serve`), `--sign IDENTITY` or `--no-sign`, `--no-start`, `--dry-run`,
+and `--home DIR`, which installs below another folder to try it out and
+never touches launchd (`uninstall` and `status` take it too).
+
+What the agent does: launchd starts `scand daemon --log-file
+~/Library/Logs/scand/scand.log` at login (`RunAtLoad`), in your graphical
+session only (`LimitLoadToSessionType` `Aqua`), with standard output and
+error in that file. It starts it again after a crash or an error exit, at
+most once every 30 seconds (`KeepAlive` with `SuccessfulExit` false,
+`ThrottleInterval` 30); after a clean stop (a `SIGTERM`, exit status 0) it
+stays stopped. `ProcessType` is `Interactive`: launchd's default for an
+agent throttles CPU and disk, and the reading is work you are waiting for.
+`ExitTimeOut` is the shutdown wait plus 30 seconds, so launchd does not
+kill a job that is still releasing the scanner. The daemon survives sleep
+and network changes: after three failed status polls it counts the scanner
+as gone and polls again with waits growing to 30 seconds, so a scanner that
+comes back is seen within 30 seconds; Bonjour looks at the Mac's network
+addresses every 5 seconds and asks again for the scanner on a new one. The
+plist is written (mode 0600) through a new, uniquely named temporary file;
+a path that is not valid UTF-8 or holds a control character is refused,
+not altered; and `~/Library/LaunchAgents` or the log folder that is not
+owned by you or is writable by group or others, or a log file that is a
+symbolic link, is refused.
 
 ### Logs
 
@@ -2122,7 +2207,12 @@ Bonjour name) is logged as printable ASCII, with every other byte written as
 character, so CR and LF never reach the file raw and one message is one
 line. In
 the foreground the lines go to stderr; under launchd they land in
-`~/Library/Logs/scand/scand.log`. Nothing rotates the file yet.
+`~/Library/Logs/scand/scand.log`, together with the job worker's lines. With
+`--log-file FILE` naming that file (the agent passes it), the daemon keeps it
+to a bounded size: once it passes 10 MiB it becomes `scand.log.1` (an older
+`scand.log.1` is replaced) and a new `scand.log` begins, so the logs take at
+most about 20 MiB and no line is lost. A job worker that was running then
+writes its last lines to `scand.log.1`.
 
 ### macOS permissions
 
@@ -2144,8 +2234,45 @@ version):
   name; never its words). The design notes that real notifications may need
   an app bundle later; none is built, and the log line is always written.
 
-These grants attach to the program's code signature, so a binary that is
-rebuilt unsigned or with a different identity may be asked again.
+A program run by launchd as an agent is asked for Local Network itself
+(programs run from Terminal inherit Terminal's grant, and launchd daemons
+are exempt; Apple's TN3179). The job worker is the daemon's child, and macOS
+counts the daemon as responsible for it, so it needs no grant of its own.
+
+### Signing
+
+macOS ties these grants to the program's code signature. A locally built
+program is signed ad hoc by the linker (`codesign -dv` shows
+`flags=0x20002(adhoc,linker-signed)`); its designated requirement is its own
+hash (`codesign -d -r-` shows `cdhash H"…"`), so every build that changes the
+code is a different program to macOS, which may ask again after an update.
+Signed with a code-signing identity under a fixed identifier, every build
+has the same requirement (the identifier and the certificate), and the
+grants carry over.
+
+`scand install` signs each program it installs (`codesign --force --sign`,
+identifiers `com.hughescr.scand`, `com.hughescr.scand.apple-name`,
+`com.hughescr.scand.paddle-serve`, `com.hughescr.scand.ovis-serve`) when you
+name an identity, and otherwise keeps the linker's signature:
+
+- `--sign "NAME"`, or `SCAND_SIGN_IDENTITY="NAME"` in the environment (put it
+  in your shell profile so that every `./install.sh` signs), uses that
+  identity from your keychain. `security find-identity -p codesigning` lists
+  them. An Apple Development certificate (free with an Apple ID in Xcode) or
+  a Developer ID Application certificate is the kind Apple says local network
+  privacy tracks reliably.
+- Without either, an identity named `scand local signing` is used if your
+  keychain has one. No developer account is needed to make it, once: in
+  Keychain Access, Certificate Assistant, Create a Certificate…, name `scand
+  local signing`, identity type Self Signed Root, certificate type Code
+  Signing. Whether macOS's local network privacy honours a self-signed
+  identity as it does an Apple-issued one is not documented.
+- `--no-sign` keeps the linker's signature.
+
+The install never creates an identity or changes a system setting. After an
+update the programs keep their paths; if macOS asks again anyway, allow it
+again (System Settings, Privacy & Security; from macOS 27.2 the Local
+Network list has a remove button to start over).
 
 ## Vision self-check: `scand doctor`
 
@@ -3659,6 +3786,17 @@ REQUIRE_VISION=1 cargo test  # the test binaries (each checks itself)
 `corpus triage` and `panel collect` run the same check (and repair) when
 they start; their log shows the verdict. A binary copied or linked under a
 new name compiles a new model on first use, so check it again.
+
+The daemon's idle unloading is measured by an ignored test that runs a copy
+of the release `scand` (under another name, so that it has its own Vision
+model; run `doctor` on it first), both engines and a scanner on loopback
+(DESIGN.md, "The job worker"):
+
+```sh
+SCAND_MEASURE_BIN=/path/to/bin/scandm SCAND_MEASURE_ENGINES=/path/to/engines \
+SCAND_MEASURE_PAGES=/path/to/jpegs cargo test --release --lib measure_idle_unloading \
+    -- --ignored --nocapture
+```
 
 ## Credits and licences
 

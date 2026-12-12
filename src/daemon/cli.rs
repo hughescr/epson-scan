@@ -179,7 +179,9 @@ impl<W: Write + Send> Log for WriterLog<W> {
             .out
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ = writeln!(out, "{stamp} {}", log_safe(text));
+        // One write of the whole line: the job worker appends to the same
+        // file, and a line written in pieces could be split by its lines.
+        let _ = out.write_all(format!("{stamp} {}\n", log_safe(text)).as_bytes());
         if let Some(path) = &self.rotate {
             let _ = out.flush();
             // Under the lock: no line is half in the old file. A failure is

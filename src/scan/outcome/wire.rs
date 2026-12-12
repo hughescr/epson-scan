@@ -2,7 +2,7 @@
 //! worker (`crate::daemon::worker`). Both ends are this program, so the form
 //! is private to it: every field is kept, and reading it back gives an equal
 //! result. The one loss: an [`io::ErrorKind`] this program does not list
-//! ([`KINDS`]) comes back as [`io::ErrorKind::Other`].
+//! (24 common kinds are) comes back as [`io::ErrorKind::Other`].
 //!
 //! The JSON holds what the result holds: the published file's path (a name a
 //! model may have written) and error messages. It goes only through the pipe

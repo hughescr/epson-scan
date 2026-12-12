@@ -32,6 +32,7 @@
 //! writes are read by a thread of the [`Link`] and handed over in order.
 
 use std::io::{self, BufRead, Read};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -532,7 +533,11 @@ impl Link for ChildLink {
 }
 
 /// Starts `scand worker` from this executable, with the daemon's own
-/// arguments; the worker shares the daemon's standard error (the log).
+/// arguments; the worker shares the daemon's standard error (the log). It
+/// runs in a process group of its own, so that a Ctrl-C at the terminal
+/// reaches only the daemon, which passes the stop on once ([`Link::stop`]):
+/// a second signal would make the worker end at once, in the middle of a
+/// scan.
 pub struct ChildLaunch {
     pub exe: PathBuf,
     pub args: Vec<std::ffi::OsString>,
@@ -550,6 +555,7 @@ impl Launch for ChildLaunch {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
+            .process_group(0)
             .spawn()?;
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             let _ = child.kill();

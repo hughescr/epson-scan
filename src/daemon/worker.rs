@@ -25,7 +25,7 @@
 //! jobs, one line each, and runs them one at a time ([`real_job`]): when a
 //! job starts, while the scanner is still feeding the first sheet, each
 //! reader is told to get ready on a thread of its own (an engine reader
-//! starts its server, which loads its model: [`Reader::warm_up`]) and
+//! starts its server, which loads its model: [`crate::reader::Reader::warm_up`]) and
 //! Vision's check (which loads Vision's model) runs on another, so the
 //! loading is over before the pages are; once the pages are on disk the job
 //! waits for that check ([`health::before_pages`]) and reads them. It ends
