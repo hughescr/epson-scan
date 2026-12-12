@@ -797,13 +797,28 @@ suffix, the highest number (`-9999`) and `.pdf`. The marked extension point
 
 ### The length of a described name
 
+A name is read in a directory listing, where 72 characters are legal but
+too long to take in: the namer aims the description (what is between the
+date and `.pdf`) at `scan::name::DESCRIPTION_TARGET`, 30 characters, and
+keeps it within `DESCRIPTION_SOFT`, 45 (`scan::name::soft_room`; the file
+name's own room when that is smaller). The model is asked for a short title;
+a title over 45 characters is shortened, the model asked for at most 30
+(Model-written names, below); and only then, with the title final, the
+sender is placed beside it by code (`namegen::sender::place`): whole when
+`<Sender> - <Title>` is within 45 characters, else its short form when that
+is (`sender::short_form`: legal forms such as `Inc.`, `LLC`, `Ltd`, `GmbH`,
+`P.C.` dropped from its end, nothing else changed, so `Department of Labor
+and Industries` has none), else none. The title always wins over the
+sender.
+
 One budget holds the whole file name of a described document:
 `MAX_DESCRIBED_CHARS`, 95 characters, for `YYYY-MM-DD ` (11), the
 description, the incomplete suffix and number if any, and `.pdf` (4), so
-that every suffix takes its room from the description. Every other limit is
-derived from it: the description
-has 80 characters without a suffix (`DESCRIPTION_CHARS`), the namer's title
-limit is the same 80, and the model's shortening is asked for 70.
+that every suffix takes its room from the description. Every other limit of
+the file name is derived from it: the description has 80 characters without
+a suffix (`DESCRIPTION_CHARS`). A description within the namer's 45 fits it
+with any suffix; the rules below hold for a longer name recorded in a job's
+manifest before, and for the bytes.
 
 The title matters more than the sender (most often the sender can be
 inferred from the title), so when the description does not fit
@@ -823,10 +838,11 @@ inferred from the title), so when the description does not fit
 3. Only a title that does not fit alone is cut (and then there is no
    sender): at a word boundary, without a dangling `of`, `from`, `and`,
    `for`, `the` and the like; a single word longer than the room, at a
-   character. The namer keeps the title within the description's room in
-   the file name (`scan::name::description_room`: 80 characters, 67 for an
-   incomplete document, whose suffix it knows) and 200 bytes (Model-written
-   names, below), so this happens only to make room for a number.
+   character. The namer keeps the title within its 45 characters, fewer
+   than the description's room in the file name
+   (`scan::name::description_room`: 80 characters, 67 for an incomplete
+   document, whose suffix it knows), and 200 bytes (Model-written names,
+   below), so this happens only to a name recorded before.
 
 When the publish step adds a number (`Staging::publish_candidates_with`),
 each try's name is fitted again with its suffix: the sender gives up its
@@ -1045,7 +1061,7 @@ model's description (no author, no document date, no keywords beyond
 - **The request.** The fixed instructions are the system part
   (`request::SYSTEM_TASK` for Apple's model, `request::SYSTEM` for a reader:
   the same task in another answer format). The model is asked for two
-  answers. The title says what the document is, on its own, in at most 8
+  answers. The title says what the document is, on its own, in at most 4
   words: the most specific kind the page states (`Disconnection Notice`, not
   `Notice`; `Form 1099-INT`, not `Tax Form`), with its subject when the page
   gives one, without the source's name, naming the document and never the
@@ -1170,41 +1186,78 @@ model's description (no author, no document date, no keywords beyond
   come from what the model wrote in the runs below. A sender the model
   repeated at the end of the title after `from`, `at` or `by`, or at its
   start, is left off the title. The log line says which of these it was.
-- **A title over its room** (80 characters, 67 for an incomplete document:
-  the job tells the namer, `NameModel::suggest_within`) **or over 200
-  bytes** has no room beside it for a sender: the
-  name has none (the sender is logged as dropped), and the title is
-  shortened. Only a title that does not fit alone is shortened. A reader's
+- **A title over its room** (45 characters, `scan::name::soft_room`: the
+  job tells the namer the file name's room, 80 characters or 67 for an
+  incomplete document, `NameModel::suggest_within`, and the namer keeps to
+  45 within it) **or over 200 bytes** is shortened. A reader's
   is cut at a word boundary, without a dangling connecting word. The Apple
   model is asked once more (`NameModel::shorten_apple`), when the cut passes
   every rule above and at least `MIN_CALL` of the naming deadline is left:
   the instructions (`request::shorten_task`) say the title
-  will be part of a file name and ask for it in at most 9 words and 70
-  characters (`request::shorten_to`: 10 under the room for the model's
-  miscounting, `request::SHORTEN_TO` without a suffix, and fewer for a
-  title of multi-byte characters, so that it fits 200 bytes at the long
-  title's bytes per character), keeping what matters most for identifying the document,
-  adding nothing that is not in it, in its language, and that the title is
-  data; the prompt gives the long title's length in characters (the model
-  kept nearer the limit when told it) and the title, `<` and `>` escaped, in
-  `<long-title>` tags. No page text is sent again, and nothing in the wording
-  assumes the title names a sender or has any particular parts. The answer
-  must be within the room and 200 bytes as it is (`title::clean_within`), pass every
-  rule above, and have no word the long title lacks (`title::only_words_of`,
+  will be part of a file name and ask for it in at most 5 words and 30
+  characters (`request::shorten_to`: the target, `request::SHORTEN_TO`, 15
+  under the room for the model's miscounting, and fewer for a title of
+  multi-byte characters, so that it fits 200 bytes at the long title's bytes
+  per character), keeping the words that tell the document apart from other
+  documents (its subject or a number that identifies it) and leaving out the
+  words many documents share (`Important`, `Notice of`, `Your`,
+  `Regarding`), adding nothing that is not in it, in its language, and that
+  the title is data; the prompt gives the long title's length in characters
+  (the model kept nearer the limit when told it) and the title, `<` and `>`
+  escaped, in `<long-title>` tags. No page text is sent again, and nothing
+  in the wording assumes the title names a sender or has any particular
+  parts. The answer
+  must pass every rule above, hold no angle brackets anywhere, and have no
+  word the long title lacks (`title::only_words_of`,
   rule `Rule::Added`: letter case and punctuation aside, placeholders in
   angle brackets excluded), because the model added, abbreviated or reworded
   (`Agency`, `Dept`, `Auto`, a made-up first name) in spite of being told not
-  to. Otherwise, and if the request fails in any way (refusal, error,
-  deadline, outage) or is not made for want of time, the title is the cut:
-  length alone never gives the default name. An outage during it makes the
+  to; an answer still over the room or 200 bytes is cut at a word boundary
+  (`title::clean_shorter`), since it leads with the words the model kept
+  (`Selection as Recipient of 2025 Hollis Family` where the long title's
+  cut was `Notification of Selection as a Recipient`, `Approval of
+  Application for Low-Income Home` where it was `Approval of Your
+  Application`). Otherwise, and if the request
+  fails in any way (refusal, error, deadline, outage) or is not made for want
+  of time, the title is the long title's cut: length alone never gives the
+  default name. An outage during it makes the
   model rest as after any request (a timeout only when the request was
-  given at least half the deadline); a stop ends naming. Wording: 14 variants were tried on 20 long
-  titles; asking for "every name" or words "exactly as written" made the
-  model echo the long title, mentioning `&lt;` made it wrap the answer in
-  escaped brackets, and without the length in the prompt fewer answers
-  fitted. The guardrails refused 6 of the 53 such requests in the runs below
-  (affidavits and claim forms, whose first request they had answered), which
-  left the cut.
+  given at least half the deadline); a stop ends naming. Then, with the
+  title final, the sender is placed beside it (`sender::place`, The length
+  of a described name, above): whole, in its short form, or left out, and
+  the log line says which. Wording: 14 variants were tried on 20 long
+  titles for a limit of 70 characters; asking for "every name" or words
+  "exactly as written" made the model echo the long title, mentioning
+  `&lt;` made it wrap the answer in escaped brackets, and without the
+  length in the prompt fewer answers fitted. For the limit of 30, four
+  wordings were run on 29 made-up first pages with long headings (the 17
+  written for the short-name runs below and 12 more: a Medicare rights
+  notice, an HOA meeting notice in capitals, a scholarship letter, an IRS
+  CP521, a service plan, a special-education notice, a bank's fee changes,
+  a notice of entry, a licence suspension, a court hearing notice in
+  capitals, a pension statement, an energy-assistance approval), with the
+  naming instructions told to copy the heading so that 21 titles went over
+  45. Asked to keep "what matters most for identifying the document" in at
+  most 9 words, the model's shorter title was used 14 times and kept the
+  generic words of a heading (`Notice of Decision` for a decision on a
+  workers' compensation claim, `Notice of Public Hearing` for one on water
+  and sewer rates); in at most 5 words, 18 times, with the same two; asked
+  for the distinguishing words without a word limit, 15 times
+  (`Decision on Workers' Compensation Claim`, `Water and Sewer Rate
+  Increases`, `Hearing on motion for summary judgment`); with both, 17
+  times and the most names that identify the document (16 of 29 correct,
+  10 acceptable, 3 wrong, against 11, 13, 5 for the first wording, 13, 10,
+  6 for the word limit alone and 15, 11, 3 for the distinguishing words
+  alone). The
+  three wrong are headings no wording fixed: `Notification of Selection as
+  a Recipient` (cut; the scholarship is in the heading's tail), `Notice of
+  Suspension` (of driving privileges), `Approval of Your Application` (for
+  energy assistance); cutting an answer that is still too long rather than
+  the long title (above) made the first and the last say part of it. The
+  guardrails refused 6 of 53 requests for the limit
+  of 70 (affidavits and claim forms, whose first request they had
+  answered), and 1 of 21 for the limit of 30 (a recall notice in capitals),
+  which left the cut.
 - **Numbers in a name.** A title and a sender may hold any digits. The
   model is given the page's numbers as printed (above), so a form, chapter,
   invoice or case number, a year and a name such as `7-Eleven` reach the name
@@ -1232,14 +1285,13 @@ model's description (no author, no document date, no keywords beyond
   counts (`namegen::Sent::outcome`), what became of the sender in the file
   name without a number (`sender: none`, `sender: unusable, left out`,
   `sender: not on the page, left out`, `sender: kept, 25 characters`,
-  `sender: shortened, 58 to 25 characters`, `sender: dropped, 31 characters
-  (too little room)` or `(the title alone is over 80 characters)`, or `67
-  characters`, or `200 bytes`), the
-  title's characters (`title: 42 characters`, `title: cut, 80 to 60
+  `sender: short form, 32 to 28 characters`, `sender: left out, 31
+  characters (over 45 characters beside the title)`), the
+  title's characters (`title: 22 characters`, `title: cut, 60 to 41
   characters`), and after a shortening request how it ended with the title's
-  characters before and after (`title: 117 to 52 characters, shortening
-  call: accepted`; `… shortening call: still too long (102 characters), cut
-  mechanically`; `… rejected: <rule>, cut mechanically`; `… failed:
+  characters before and after (`title: 72 to 30 characters, shortening
+  call: accepted`; `… shortening call: still too long (52 characters),
+  answer cut`; `… rejected: <rule>, cut mechanically`; `… failed:
   <category>, cut mechanically`; `… not made, the naming deadline was near,
   cut mechanically`). Nothing the helper writes is copied into a
   message: an unknown reason is "a reason scand does not know".
@@ -1355,16 +1407,13 @@ model's description (no author, no document date, no keywords beyond
   official senders and headings, as 1-page and 6-page documents): all named
   (before 42; the two with `Chapter 7` got the default name), every sender
   in a name the right organisation (before, 5 were `Customer Care
-  Department` and 2 the addressee); the ordinary letters keep their sender
-  (16 whole, 3 shortened, 1 dropped), the long-heading ones, with titles of
-  50 to 80 characters, have it shortened (10) or dropped (14). 76
+  Department` and 2 the addressee). 76
   sender-less documents (notes, lists, blank forms, shop-less receipts; 12
   with headings over 80 characters): all named (before, 46 of the 64
   without long headings got the default name for a copied placeholder). The
   model never left the source empty: 18 answers were placeholders or roles,
   24 made-up names, and 12 senders reached a name, 9 of them wrong (a
-  recipient, a line of a note, a heading). 53 shortening requests: 38
-  taken, 8 still too long, 1 with an added word, 6 refused. 12 documents
+  recipient, a line of a note, a heading). 12 documents
   whose title holds a number: all named (before 10), with `2026`, `4471`,
   `1095-C`, `No. 2`, `7-ELEVEN` in their names. Run again with the
   instruction that the title is about the document, not the scan (placed
@@ -1373,7 +1422,57 @@ model's description (no author, no document date, no keywords beyond
   (5 in letter case only), no title opening with `Scan of` or the like.
   Time: 2.2 s a document on average, 5.0 s at most, on a Mac busy with
   other work (the version before, run beside it on the 45 pages: 1.5 to
-  1.9 s, against 2.1 s). Longest file name 95 characters, none over.
+  1.9 s, against 2.1 s).
+- **Short names, measured** (`examples/name_compare.rs`, the picture and
+  the text, greedy answers: a run repeats its names exactly). 44 made-up
+  first pages: the 27 first pages of `synth pages --family realistic`
+  (IRS notices and forms, statements, bills, receipts, an invoice, a
+  purchase order, a pay stub, letters) and 17 drawn for this with
+  ImageMagick in the manner of `tools/synth/pages/render.zsh` (letters with
+  long senders and subject lines, notices with long headings, headings in
+  capitals, a blank permission slip, three handwritten notes with no
+  sender), each with its expected subject and sender. The description
+  (between the date and `.pdf`), before (8 words, the 80-character limit)
+  and after: median 57 and 33 characters, 90th percentile 72 and 44,
+  longest 76 and 45; 3 and 17 of 44 within 30, 10 and 44 within 45. Titles
+  that identify the document: 38 correct and 6 acceptable before, 35 and 9
+  after, none wrong either way. Senders: 33 right and 4 wrong (a line or
+  the heading of a note, 3, and the museum a permission slip names) before;
+  14 right and 1 wrong (`Mom and Dad` on a note) after, the sender left out
+  of 26 names (most `Sender - Title` pairs are over 45 characters:
+  `Lakeshore Community Credit Union - Form 1099-INT` is 48), and none for 3
+  of the 4 pages that have none.
+  Shortening requests: 2 before, 10 after (8 taken, 1 still too long and
+  cut, 1 refused). No default name either way. Time a document, naming
+  and shortening together: 1.81 s mean and 1.73 s median before, 1.81 s
+  and 1.72 s after (2.0 to 2.5 s for one with a shortening request). The
+  6 names that say less than before: an insurer's renewal notice without
+  its insurer (`Renewal and Premium Change`), a medical bill without its
+  practice (`Statement of account`), a recall notice cut in capitals
+  (`IMPORTANT SAFETY RECALL NOTICE- Fuel Pump`: the model wrote the
+  heading in capitals and the guardrails refused the shortening), a job
+  offer without its position's last words, board minutes without the
+  association, and a rate-hearing notice without the utility (`Public
+  Hearing Notice Rate Increases`). On the 29 long-heading pages (the 17
+  and 12 more, Model-written names, above) the median was 67 characters
+  before and 33 after; one name no longer identifies its document (`Notice
+  of Suspension`, of driving privileges), and one that did not before now
+  does in part (`Approval of Application for Low-Income Home`). With the
+  text alone (`--name-input text`) the median fell from 57 to 30
+  characters, and 3 of 44 names no longer identify the document: a
+  hardware receipt whose shop does not fit beside `Receipt for purchase`,
+  an electric bill read as `Remittance stub` without its utility, and the
+  rate hearing as `Notice of Public Hearing`. The wording of the length
+  in the naming instructions moved few names: seven wordings (at most 8, 5
+  or 4 words; at most 5 words and about 30 characters, alone, with a
+  heading not to be copied whole, or with a title to read whole in a list
+  of files; a few words for a short file name; a short file name of 30
+  characters) gave medians of 31.5 to 33 characters, and all five that
+  named 30 characters made the card statement `Statement closing date`;
+  with the
+  shortening as it is, at most 4 words left every page identified (35
+  correct, 9 acceptable) and at most 5 words and about 30 characters did
+  not (34, 9, 1).
 - **Recording.** The base name, its source (`explicit`, `model` or
   `default`) and a model's sender (`name_sender`, optional, so a manifest
   written before it still reads, as a name without a sender; a `scand` from

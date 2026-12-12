@@ -1310,10 +1310,11 @@ alone (see **Document names from a model** below); without a description
 (`--name-model none`, or the model is unavailable, failed, refused, timed
 out, gave a title that was rejected, or the page has too little text) it is
 `YYYY-MM-DD Scan.pdf`. `--name NAME` is used as given, with no date. A
-partial document gets ` (incomplete)` added. A file name with a description
-has at most 95 characters, the incomplete suffix, the number and `.pdf`
-included: the sender gives way first, then the end of the title, never the
-date (below). Every file name stays within 255 bytes. The path of the published PDF is the
+partial document gets ` (incomplete)` added. The description is aimed at 30
+characters and kept within 45, so that the name reads whole in a directory
+listing (below). A file name with a description has at most 95 characters,
+the incomplete suffix, the number and `.pdf` included: the sender gives way
+first, then the end of the title, never the date (below). Every file name stays within 255 bytes. The path of the published PDF is the
 only line on stdout. Before the PDF becomes visible, the name it will take
 and the SHA-256 and length of the staged file are recorded in the manifest
 (the publish intent), so a restart can tell whether that name holds this
@@ -1418,7 +1419,16 @@ the description. Otherwise the document has none and is `YYYY-MM-DD Scan.pdf`.
 The ` (incomplete)` suffix and the numbering of a name that is taken (`-1`,
 `-2`) work as under **Publishing**, within the length below.
 
-**The length of the name.** The whole file name has at most 95 characters:
+**The length of the name.** A name is for reading in a directory listing,
+so the namer aims the description at 30 characters and keeps it within 45:
+the model is asked for a short title, a title over 45 characters is
+shortened (below), and the sender is in the name only when `<Sender> -
+<Title>` stays within 45 characters, else in its short form without a legal
+form such as `LLC`, `Inc.` or `GmbH` if that does, else not at all. The
+title always wins: `2025-06-01 Form 1099-INT.pdf` (its payer's 32
+characters do not fit beside it), `2025-06-01 PECAN ROW GROCERS -
+Receipt.pdf`, `2025-06-01 Chapter 7 Bankruptcy Case.pdf`. The file name
+itself may be longer. The whole file name has at most 95 characters:
 `YYYY-MM-DD ` (11), the description, ` (incomplete)` and the number if any,
 and `.pdf` (4); so the description has 80 characters when there is no
 suffix, and every suffix takes its room from the description. The title matters more than the
@@ -1569,7 +1579,7 @@ request does better without it: on 49 titles made too long on purpose, its
 shorter title was usable 43 times without the picture and 37 times with it.
 
 The request. The fixed instructions are the system part. They ask for two
-answers. The title says what the document is, on its own, in at most 8 words:
+answers. The title says what the document is, on its own, in at most 4 words:
 the most specific kind of document the page states (`Disconnection Notice`
 rather than `Notice`, `Form 1099-INT` rather than `Tax Form`), with its
 subject when the page gives one, without the source's name; it names the
@@ -1649,25 +1659,28 @@ need only be part of the page's text. A
 sender the model repeated at the end of the title (`Receipt for purchases at
 Greenleaf Market`) or at its start is left off the title.
 
-A title over 80 characters (67 for a document that gets ` (incomplete)`,
-whose suffix takes the rest), or over 200 bytes (67 characters of Chinese or
-Japanese, 51 emoji), has no room for a sender beside it: the name then has
-no sender, and the title is shortened. A reader model's title is cut after
-its last whole word that fits, in characters and then in bytes, without a
-trailing `of`, `and`, `from` or the like. The Apple model is asked once more
-instead, if at least 1 second of the naming deadline is left: it is sent its
-own long title (cleaned, `<` and `>` escaped, no page text) and told that it
-will be part of a file name, to rewrite it in at most 9 words and 70
-characters (10 under the room; fewer for characters of several bytes, so
-that the bytes fit too), to keep what matters most for identifying the
-document and to add nothing. Its answer is used if it is within the room and
-200 bytes as it is, passes every rule above and has no word that the long
-title does not have (letter case and punctuation aside; a copied placeholder
-such as `<agency>` counts as no word); otherwise, and if that request fails
-in any way or is not made, the long title is cut, so length alone never
-gives the default name. A stop during that request ends naming as during
-the first. The rules are applied to a long title's cut before any shortening
-request: a title they refuse is refused without one.
+A title over 45 characters, or over 200 bytes, is shortened. A reader
+model's title is cut after its last whole word that fits, in characters and
+then in bytes, without a trailing `of`, `and`, `from` or the like. The Apple
+model is asked once more instead, if at least 1 second of the naming
+deadline is left: it is sent its own long title (cleaned, `<` and `>`
+escaped, no page text) and told that it will be part of a file name, to
+rewrite it in at most 5 words and 30 characters (fewer for characters of
+several bytes, so that the bytes fit too), to keep the words that tell the
+document apart from others (its subject, a number that identifies it) and
+leave out the words many documents share (`Important`, `Notice of`, `Your`,
+`Regarding`), and to add nothing. Its answer is used if it passes every rule
+above and has no word that the long title does not have (letter case and
+punctuation aside; a copied placeholder such as `<agency>` counts as no
+word), cut after its last whole word within 45 characters and 200 bytes if
+it is still longer (it leads with the words the model kept); otherwise, and
+if that request fails in any way or is not made, the long title is cut the
+same way, so length alone never gives the default name. A stop during
+that request ends naming as during the first. The rules are applied to a
+long title's cut before any shortening request: a title they refuse is
+refused without one. Only then, with the title final, is the sender placed
+beside it (whole, in its short form, or not at all: **The length of the
+name**, above).
 
 The page can still steer the model. The structure of the name is safe whatever
 the page says (no path, no hidden file, no overwrite, nothing run, at most
@@ -1697,20 +1710,20 @@ adds how much it was given, counts only: `sent page 1 of 6, 1690 characters,
 carry the picture what became of it (`; picture: sent`, above), and after a
 second attempt `; second attempt, page 1 alone failed: <reason>`. A success is `name: model
 (` and the same counts, then what became of the sender in the file name and
-the title's length, counts only: `; sender: kept, 25 characters; title: 22
-characters)`, `; sender: shortened, 58 to 25 characters; …`, `; sender:
-dropped, 47 characters (too little room); …`, `; sender: none; …`, `;
-sender: unusable, left out; …` or `; sender: not on the page, left out; …`;
+the title's length, counts only: `; sender: kept, 19 characters; title: 13
+characters)`, `; sender: short form, 32 to 28 characters; …`, `; sender: left
+out, 32 characters (over 45 characters beside the title); …`, `; sender:
+none; …`, `; sender: unusable, left out; …` or `; sender: not on the page,
+left out; …`;
 the title's part ends `, scan lead-in removed` when an opening such as `Scan
 of` was removed. After a shortening request the title's part says how it went, with the
-title's length before and after: `title: 117 to 52 characters, shortening
-call: accepted`, or `… shortening call: still too long (102 characters), cut
-mechanically`, `rejected: <rule>, cut mechanically` (the rules above, `empty
+title's length before and after: `title: 72 to 30 characters, shortening
+call: accepted`, `… shortening call: still too long (52 characters), answer
+cut` (the model's shorter title cut to 45 characters), or `rejected: <rule>,
+cut mechanically` (the long title cut instead; the rules above, `empty
 title` or `a word that is not in the long title`) or `failed: <category>, cut
 mechanically` (with `(the model is not asked again for 10 minutes)` after an
-outage) or `not made, the naming deadline was near, cut mechanically`, and
-the sender is `dropped, N characters (the title alone is over 80
-characters)` (or `67 characters`, or `200 bytes`). When the Apple model fails as a
+outage) or `not made, the naming deadline was near, cut mechanically`. When the Apple model fails as a
 service (it is unavailable, its helper is missing, broken or does not answer,
 the deadline passes, or it is rate limited), the line says why in fixed words
 (`Apple Intelligence is turned off`, `the Apple model helper is not installed
@@ -1749,29 +1762,31 @@ had not recorded a name yet gets the default name, also without the model.
 Once the daemon is stopping, a job that has just been named stops before
 staging and is recovered at the next start.
 
-On 45 made-up first pages (37 drawn by `synth pages --family realistic` and 8
-written for the purpose), the Apple model refused none and named all 45, each
-with a sender, 44 of them right (the shop of each receipt, the payer of each
-tax form, the agency of each notice): `Internal Revenue Service - Notice
-CP2000`, `Lakeshore Community Credit Union - Form 1099-INT`, `PECAN ROW
-GROCERS - Receipt for purchases at Pecan Row`, `BAYSHORE FAMILY PHARMACY -
-Receipt`, `CLEARWATER ELECTRIC & GAS - Final Notice - Disconnection of
-Service`, `Northgate Federal Savings - Change to branch hours`. The one wrong
-sender was a three-line note's (`Jo's bday - To-do list`, a line of the note).
-A card statement is still `Cobalt Mesa Bank - Statement`.
+On 44 made-up first pages (27 drawn by `synth pages --family realistic`, 17
+written for the purpose: letters with long senders and subject lines,
+notices with long headings, headings in capitals, a blank permission slip,
+handwritten notes), the Apple model named all 44, and the description
+(between the date and `.pdf`) has a median of 33 characters, 44 at the 90th
+percentile and 45 at most; 17 are within 30 (with the earlier limit of 80:
+median 57, longest 76, 3 within 30). For example `Internal Revenue Service -
+Notice CP2000`, `Form 1099-INT`, `PECAN ROW GROCERS - Receipt`, `Tern Hill Investment Services -
+Form 1099-DIV` (`LLC` dropped to fit), `Commercial Invoice BW-2025-004417`,
+`Chapter 7 Bankruptcy Case`, `Decision on Workers' Compensation Claim`. Every
+name identifies its document (35 of the titles correct, 9 acceptable, such
+as `Statement of account` for a medical bill whose practice no longer fits).
+The sender is in 15 names (14 right; one note's `Mom and Dad`) and left out
+of 26 for room; the 3 notes and the blank slip that name no sender have none
+but for that one. A naming took 1.8 s on average, 2.0 to 2.5 s with a
+shortening request (10 of the 44). With `--name-input text` the median is 30
+characters, and 3 names say too little to find the document by (`Receipt
+for purchase` without its hardware store, `Remittance stub` for an electric
+bill, `Notice of Public Hearing` for a water-rate hearing).
 
 On 44 made-up letters with a subject heading (20 of 1, 2, 4 and 6 pages, 12
 with long official senders and headings, as 1-page and as 6-page documents)
 all were named (1.2 to 2.9 s each). Every sender in a name was the right
 organisation: none was the `Customer Care Department` that signs every one of
-these letters. The ordinary letters keep their sender (16 whole, 3 shortened,
-such as `State Department of Labor` for `State Department of Labor,
-Unemployment Insurance Division`; one dropped for room). The long-heading
-letters have titles of 50 to 80 characters, so their senders are shortened
-(`Midland State - Financial Aid Award Letter for the Upcoming Academic Year`)
-or dropped (`Notice of Chapter 7 Bankruptcy Case and Deadline to File a Proof of
-Claim`); the pharmacy letter's title, over 80 characters, was shortened by
-the model.
+these letters.
 
 On 76 made-up documents with no clear sender (notes, lists, blank forms,
 receipts without a shop name; 12 of them with headings over 80 characters),
@@ -1781,16 +1796,12 @@ above took out 18 placeholders and roles and 24 made-up names, and 12
 senders remain in names, 9 of them wrong (a recipient, `J. Sample - Packing
 Slip and Return Authorization Instructions`; a line of a note, `Dad - List of
 items …`; a heading, `Two-Year Limited Warranty - Warranty Terms and
-Conditions`). Their long titles made 51 shortening requests (1.8 to 3.4 s for
-the document with one): 36 answers were taken, 8 were still too long, 1 added
-a word and 6 were refused by the guardrails (affidavits and claim forms);
-those 15 were cut.
+Conditions`).
 
 On 12 made-up documents whose title holds a number, all were named (before,
-2 got the default name for a digit): `Willow Bend Homeowners Association -
-Notice of 2026 Annual Meeting of Members`, `REDLINE PLUMBING & DRAIN - Invoice
-4471`, `Cayuga Lake Rentals LLC - Lease Addendum No. 2`, `7-ELEVEN - Receipt
-for purchases`. The model does not always write a number the page has (a
+2 got the default name for a digit), with `2026`, `Invoice 4471`, `Lease
+Addendum No. 2` and `7-ELEVEN` in their names. The model does not always
+write a number the page has (a
 quarter and year, a chapter, a short case number).
 
 With the instruction that the title is about the document and not the
@@ -1798,8 +1809,7 @@ scan, the same 189 documents were all named again; 25 names differ from the
 run above (5 in letter case only), and the model began no title with an
 opening such as `Scan of`. Naming took 2.2 s on average and 5.0 s at most,
 on a Mac busy with other work (the version before, run beside it on the 45
-first pages, took 1.5 to 1.9 s on average, against 2.1 s). The longest file
-name has 95 characters.
+first pages, took 1.5 to 1.9 s on average, against 2.1 s).
 
 ### First hardware test
 
