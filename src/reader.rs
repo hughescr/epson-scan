@@ -566,6 +566,23 @@ pub trait Reader: Send + Sync {
     /// resets its restart budget here.
     fn begin_document(&self) {}
 
+    /// Get ready to read, ahead of the first item: the daemon's job worker
+    /// calls this on a thread of its own when a scan starts, so that a slow
+    /// start (an engine server loading its model) is over before the pages
+    /// arrive. It returns once the reader is ready or has failed to get
+    /// ready; either way a later call reads as usual (a reader that could
+    /// not get ready tries again then). The default has nothing to prepare
+    /// and returns `Ok(false)`. `Ok(true)`: something was prepared now (an
+    /// engine server was started). A stop gives up the preparation.
+    ///
+    /// # Errors
+    /// Why the reader could not get ready (a [`ReadError`], whose display
+    /// shows no document text).
+    fn warm_up(&self, stop: Option<&std::sync::atomic::AtomicBool>) -> Result<bool, ReadError> {
+        let _ = stop;
+        Ok(false)
+    }
+
     /// Lines of per-request timings this reader collected since the last
     /// call, for the run's log: counts and seconds only, never document
     /// text. The default has none; a local engine has one line per request

@@ -164,6 +164,15 @@ fn fake_server(engine: &str, model: &Path) -> ExitCode {
         "wrong-hash" => "fnv1a64:ffffffffffffffff".to_owned(),
         _ => model_hash(model).unwrap(),
     };
+    // Loads its "model" for this many milliseconds before its hello, then
+    // echoes (`slow-hello-800`).
+    if let Some(ms) = mode
+        .strip_prefix("slow-hello-")
+        .and_then(|ms| ms.parse::<u64>().ok())
+    {
+        std::thread::sleep(Duration::from_millis(ms));
+        log(model, &format!("{engine} loaded"));
+    }
     let protocol = if mode == "bad-hello" { 99 } else { 1 };
     let limits = if mode == "small-limits" {
         json!({"max_items": 256, "max_item_bytes": 4, "max_request_bytes": 8})
@@ -766,6 +775,91 @@ fn dropping_the_reader_ends_its_server() {
     assert!(alive(pid));
     drop(reader);
     assert!(gone(pid), "the server outlived its reader");
+}
+
+// ---- warming up ahead of the pages -------------------------------------------
+
+fn a_warm_up_starts_the_server_and_the_first_batch_uses_it() {
+    let f = Fixture::new("echo");
+    let reader = f.reader(EngineKind::Ovis);
+    assert_eq!(reader.warm_up(None), Ok(true));
+    assert_eq!(f.count("ovis start"), 1);
+    assert_eq!(f.count("ovis request"), 0, "a warm-up sends no request");
+    // A second warm-up finds the server running.
+    assert_eq!(reader.warm_up(None), Ok(false));
+    reader.begin_document();
+    assert_eq!(reader.read_batch(&items(&[b"a", b"b"])), ok(&["a", "b"]));
+    assert_eq!(f.count("ovis start"), 1, "{:?}", f.log());
+}
+
+fn a_batch_that_comes_while_the_server_loads_waits_for_it() {
+    let f = Fixture::new("slow-hello-800");
+    let reader = f.reader(EngineKind::Paddle);
+    std::thread::scope(|scope| {
+        let warm = scope.spawn(|| reader.warm_up(None));
+        // The batch arrives while the warm-up's server is still loading.
+        let until = Instant::now() + Duration::from_secs(5);
+        while f.count("paddle start") == 0 {
+            assert!(Instant::now() < until, "the warm-up never started a server");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(f.count("paddle loaded"), 0);
+        reader.begin_document();
+        assert_eq!(reader.read_batch(&items(&[b"a"])), ok(&["a"]));
+        assert_eq!(warm.join().unwrap(), Ok(true));
+    });
+    // One server: the batch waited for the one that was loading.
+    assert_eq!(f.count("paddle start"), 1, "{:?}", f.log());
+}
+
+fn the_two_engines_load_at_the_same_time() {
+    let f = Fixture::new("slow-hello-700");
+    let paddle = f.reader(EngineKind::Paddle);
+    let ovis = f.reader(EngineKind::Ovis);
+    let started = Instant::now();
+    std::thread::scope(|scope| {
+        let a = scope.spawn(|| paddle.warm_up(None));
+        let b = scope.spawn(|| ovis.warm_up(None));
+        assert_eq!(a.join().unwrap(), Ok(true));
+        assert_eq!(b.join().unwrap(), Ok(true));
+    });
+    // Not one after the other (that would take 1.4 s and more).
+    let took = started.elapsed();
+    assert!(took < Duration::from_millis(1300), "{took:?}");
+}
+
+fn a_failed_warm_up_costs_the_document_nothing() {
+    let f = Fixture::new("silent-exit");
+    let reader = f.reader(EngineKind::Paddle);
+    let Err(error) = reader.warm_up(None) else {
+        panic!("a server that exits before its hello warmed up")
+    };
+    assert!(matches!(error, ReadError::Spawn(_)), "{error:?}");
+    // The first batch of the document starts a server again.
+    f.set_mode("echo");
+    reader.begin_document();
+    assert_eq!(reader.read_batch(&items(&[b"a"])), ok(&["a"]));
+    assert_eq!(f.count("paddle start"), 2, "{:?}", f.log());
+}
+
+fn a_stop_gives_up_a_warm_up_and_kills_the_loading_server() {
+    let f = Fixture::new("slow-hello-5000");
+    let reader = f.reader(EngineKind::Ovis);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let started = Instant::now();
+    std::thread::scope(|scope| {
+        let warm = scope.spawn(|| reader.warm_up(Some(&stop)));
+        let until = Instant::now() + Duration::from_secs(5);
+        while f.count("ovis start") == 0 {
+            assert!(Instant::now() < until, "the warm-up never started a server");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(warm.join().unwrap(), Err(ReadError::Stopped));
+    });
+    assert!(started.elapsed() < Duration::from_secs(3));
+    let pid = pids(&f, "ovis start ")[0];
+    assert!(gone(pid), "the loading server outlived the stop");
 }
 
 /// An image larger than any pipe buffer, so that writing it blocks until the
@@ -2995,6 +3089,11 @@ const TESTS: &[(&str, fn())] = tests![
     a_server_that_crashes_once_serves_the_rest_of_the_document,
     a_server_that_cannot_start_fails_the_batch_with_a_start_error,
     dropping_the_reader_ends_its_server,
+    a_warm_up_starts_the_server_and_the_first_batch_uses_it,
+    a_batch_that_comes_while_the_server_loads_waits_for_it,
+    the_two_engines_load_at_the_same_time,
+    a_failed_warm_up_costs_the_document_nothing,
+    a_stop_gives_up_a_warm_up_and_kills_the_loading_server,
     a_server_that_answers_before_it_has_the_request_fails_the_batch_at_once,
     a_server_that_stops_reading_mid_request_is_killed_at_the_deadline,
     a_frame_no_request_asked_for_breaks_the_protocol,

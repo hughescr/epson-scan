@@ -2323,6 +2323,35 @@ impl Reader for EngineReader {
         self.lock_state().failures = 0;
     }
 
+    /// Start the server (and so load its model) ahead of the first batch, if
+    /// none is running: under the reader's state lock, as a batch starts
+    /// one, so a batch that comes while the server loads waits for it and
+    /// uses it, and no second server is started. Not under the GPU lock: the
+    /// two engines load their models at the same time, and a batch of the
+    /// other engine may run meanwhile. A new job starts here, so the
+    /// failures of the last document are forgotten first; a server that
+    /// fails to start counts against nothing ([`begin_document`] starts the
+    /// document's own count), and the first batch tries again. A stop gives
+    /// up the wait for the state and the server's start (the server is
+    /// killed).
+    ///
+    /// [`begin_document`]: Reader::begin_document
+    fn warm_up(&self, stop: Option<&AtomicBool>) -> Result<bool, ReadError> {
+        let Some(locked) = lock_until(&self.state, stop) else {
+            return Err(ReadError::Stopped);
+        };
+        let mut state = self.recovered(locked);
+        state.failures = 0;
+        if state
+            .server
+            .as_mut()
+            .is_some_and(|server| server.group.exited().is_none())
+        {
+            return Ok(false);
+        }
+        self.ensure_server(&mut state, stop).map(|_| true)
+    }
+
     /// One line per request sent since the last call: the items sent, the
     /// server's phase timings (preparation, vision, prefill, decode, steps,
     /// tokens, wall, and its batches and patches for `paddle` or its pages
