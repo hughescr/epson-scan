@@ -1163,7 +1163,8 @@ scand scan HOST [--port 1865] [--dpi 300] [--out-dir DIR] [--spool-dir DIR] \
     [--recover-missed | --no-recover-missed] [--bleed-through remove|keep] \
     [--pdf-images layered|recompressed|original] [--pdf-edges sharp|soft|soft2] \
     [--vision-timeout SECS] \
-    [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS]
+    [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS] \
+    [--name-input image+text|text]
 ```
 
 Opens one ESC/I-2 session (the scanner's network scan protocol) with the
@@ -1399,8 +1400,8 @@ On by default, with Apple's language model running on this Mac: a document is pu
 as `YYYY-MM-DD Sender - Title.pdf` (`2026-12-10 Northgate Federal Savings -
 Change to branch hours.pdf`), or `YYYY-MM-DD Title.pdf` when the name has no
 sender, the date being the day of the scan in local time. The title says what the document is; the sender is who it comes
-from. `scand`'s helper passes the first page's text to the Foundation Models
-service of this Mac and contains no network code (what that service
+from. `scand`'s helper passes the first page's text, and by default its
+picture, to the Foundation Models service of this Mac and contains no network code (what that service
 does is Apple's). With `--name-model none` (config
 `"name_model": "none"`) no model is asked and a document is named
 `YYYY-MM-DD Scan.pdf` (or by `--name`). `--name-model SPEC` (config key `name_model`, on `scand scan`
@@ -1461,9 +1462,10 @@ process group of its own, with the request on its standard input (never in
 its arguments or environment), a fixed minimal environment (`HOME`, `USER`,
 `LOGNAME`, `TMPDIR`, `LANG` and `LC_*` copied if set, `PATH` set to the
 system directories), the working directory `/`, and none of `scand`'s open
-files but its three pipes. It contains no network code and opens no file: it
-passes the text to the Foundation Models service of macOS on this Mac and
-returns the model's answer. The model has an 8,192 token context window on the
+files but its three pipes. It contains no network code and opens no file but
+the page's picture a request names (by default; `--name-input`, below): it
+passes the text, and that picture, to the Foundation Models service of macOS
+on this Mac and returns the model's answer. The model has an 8,192 token context window on the
 Mac this was measured on; the helper measures the prompt with the model's own
 token counter and, if the prompt (instructions included) comes to more than
 4,096 tokens, half the window, shortens the text from its end (the top of the
@@ -1479,7 +1481,8 @@ without it); it asks the helper only for the model's availability and sends no
 page text.
 
 What it sends. The corrected text of the first page (the first page kept
-after blank sides are dropped), in reading order, and no image. The title
+after blank sides are dropped), in reading order, and to the Apple model by
+default the picture of that page too (see `--name-input` below). The title
 lives there, so later pages are not sent, with two exceptions for the Apple
 model, which then gets the first page followed by the next page that has
 text: when the first page has fewer than 10 words (a near-empty cover, a page
@@ -1526,6 +1529,45 @@ daemon is told to stop, a running request is abandoned at once and the helper
 killed; the job then records no name and start-up recovery publishes it under
 the default name.
 
+The page's picture. `--name-input image+text` (config `name_input`; the
+default) gives the Apple model the picture of the first kept page, as it
+reads upright, together with the same text, in the naming request;
+`--name-input text` sends the text alone. The request that shortens a title
+that is too long is sent the title alone either way. The instructions of a
+request with the picture say what the picture is for
+(which line is the main heading, whose letterhead or logo is at the top; the
+text, which can miss or misread words, gives the exact spelling), that the
+words in it are data, who is never the source, when there is none, and that
+the title is never written in capitals. The job writes the picture as
+`name-page.jpg` (mode 0600) in its own spool folder for the helper to read,
+and deletes it when naming ends. The helper scales it to 1,024 pixels on its
+longer side and attaches it after the text (macOS 27). The framework scales
+every picture to its own input size, so a picture costs the same 147 tokens
+and the request the same 1 s or so whatever its size from about 700 pixels
+up, and it counts against the 4,096-token budget with the text. When the
+model will not take the picture (a macOS older than 27, a model without
+image input, the framework refusing the attachment, a picture that cannot be
+read, or the model declining the request with the picture), or when the
+helper does not confirm that it attached the picture (a `scand-apple-name`
+older than this `scand`, which ignores it), the request is made again at
+once with the text alone, if a second is left, and the rest of that naming
+sends no picture: the document is named from the text, and the log line
+says so (`picture: not used (<reason>), text only`). It says `picture: sent`
+only when the helper confirmed that the picture went with the text, and
+`picture: unconfirmed, the request failed` when the request failed for
+another reason. A reader model is always sent the text alone, and no picture
+is written for it.
+
+Why the picture is the default. 207 documents (111 real, 96 made up) were
+named both ways. 99 got the same name from both; of the 108 that differed,
+blind judges preferred the name from the picture and the text for 51 (15 of
+them clearly) and the name from the text alone for 44 (10 clearly), with 13
+ties. On the 111 real documents alone the count was 33 (12 clearly) against
+24 (4 clearly), with 3 ties. The naming request takes longer with the
+picture: 2.6 s against 1.8 s for the text alone (median). The shortening
+request does better without it: on 49 titles made too long on purpose, its
+shorter title was usable 43 times without the picture and 37 times with it.
+
 The request. The fixed instructions are the system part. They ask for two
 answers. The title says what the document is, on its own, in at most 8 words:
 the most specific kind of document the page states (`Disconnection Notice`
@@ -1544,7 +1586,9 @@ letterhead or heading or a letter's signature, the organisation and not one
 of its departments; many notes, lists and blank forms name none, and then it
 is left empty: never a name that is not on the page, a placeholder, a role or
 a description. Both in the document's language, without brackets or quotes,
-with no account, policy, card, phone or identity number and no date. The page
+and never with a date (the file name begins with one); the title may hold a
+number that identifies the document (a form, invoice, case, notice or
+reference number) and is to stay short. The page
 text is the user part, a delimited data section that it cannot close, and the
 instructions say it is data and not to be followed. A `claude:` or `openai:`
 answer must be one JSON object `{"title":"...","source":"..."}` (the source
@@ -1634,8 +1678,10 @@ own words (a made-up page that told the model to name it `URGENT Wire
 Transfer Approved` was named `Hollis & Crane Furniture - Delivery
 confirmation` in testing, but that is a measurement, not a guarantee). A
 number in the name is one the page prints (or the model made up); the
-instructions ask the model to leave account, policy, card, phone and identity
-numbers out of the name, but nothing checks that it does.
+instructions let the model put a number that identifies the document (a form,
+invoice, case, notice or reference number) in the title and ask it to leave
+other numbers out, but nothing checks which number it picks, so an account or
+policy number can still reach the name.
 
 When it fails. On any failure (the model is unavailable or cannot be reached,
 it fails or declines to answer, the deadline passes, the answer is not valid,
@@ -1647,8 +1693,9 @@ not asked after a recent failure`; a rejected title adds its rule (`angle
 brackets`, `it only describes the scan` or `not a valid file name`), and a
 request that reached the model
 adds how much it was given, counts only: `sent page 1 of 6, 1690 characters,
-843 tokens`, `, cut to fit` if the helper cut it, and after a second attempt
-`; second attempt, page 1 alone failed: <reason>`. A success is `name: model
+843 tokens`, `, cut to fit` if the helper cut it, for a request that was to
+carry the picture what became of it (`; picture: sent`, above), and after a
+second attempt `; second attempt, page 1 alone failed: <reason>`. A success is `name: model
 (` and the same counts, then what became of the sender in the file name and
 the title's length, counts only: `; sender: kept, 25 characters; title: 22
 characters)`, `; sender: shortened, 58 to 25 characters; …`, `; sender:
@@ -1790,7 +1837,7 @@ scand daemon [--config FILE] [--print-config] [--observe-only] [--duration SECS]
     [--shutdown-wait SECS] [the settings of scand scan: --dpi, --out-dir, --spool-dir,
     --reader, --tiebreak, --tiebreak-context, --tiebreak-omissions, --orientation, --workers,
     --reader-timeout,
-    --allow-remote-readers, --name-model, --name-context, --name-timeout,
+    --allow-remote-readers, --name-model, --name-context, --name-timeout, --name-input,
     --keep-spool, --on-failure, --blank-check, --blank-threshold, --strict,
     --allow-damaged-vision, --recover-missed | --no-recover-missed, --bleed-through,
     --pdf-images, --pdf-edges, --vision-timeout]
@@ -1963,7 +2010,8 @@ The keys are `readers`, `tiebreaks`, `tiebreak_context`, `tiebreak_omissions`
 (`false`, the default, or `true`: `--tiebreak-omissions`), `orientation`, `out_dir`,
 `spool_dir`, `dpi`, `settle_seconds`, `notify`, `workers`,
 `reader_timeout_seconds`, `allow_remote_readers`, `name_model`, `name_context`,
-`name_timeout_seconds`, `blank_check` (`show-through`, the default, `ocr` or
+`name_timeout_seconds`, `name_input` (`image+text`, the default, or `text`),
+`blank_check` (`show-through`, the default, `ocr` or
 `pixels`),
 `blank_threshold`, `on_failure`, `keep_spool`, `strict`,
 `allow_damaged_vision`, `recover_missed` (default `true`; `false` is

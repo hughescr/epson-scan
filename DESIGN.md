@@ -11,8 +11,8 @@ only where the two models agree on a different, similar word. A hosted
 language model settles the disputes that remain. Positions always come from
 Vision. Whole page images stay on the Mac; a tiebreaking model sees candidate
 words and pictures of the disputed lines only, and an optional file-name model
-sees the first page's text (the next page's too only as a fallback for
-Apple's model on this Mac; see Privacy).
+sees the first page's text (Apple's model on this Mac by default also its
+picture, and the next page's text only as a fallback; see Privacy).
 
 ## Components
 
@@ -401,7 +401,7 @@ notifier, log), so tests drive it with a virtual clock and scripted timelines.
   the scan settings, the keys include `scanner_address`, `scanner_fingerprint`,
   `escl_port`, `esci2_port`, `scanner_name`, `pin_file`, `shutdown_wait_seconds`
   (1 to 600), `workers` (1 to 64), the file-name keys `name_model`,
-  `name_context` and `name_timeout_seconds` (see Filename), the engine keys
+  `name_context`, `name_timeout_seconds` and `name_input` (see Filename), the engine keys
   `engine_dir`, `paddle_max_dpi`, `paddle_min_pixels`, `paddle_strip_lines`,
   `paddle_request_items`, `ovis_max_pixels`, `ovis_glyph_px`,
   `ovis_compact` and `ovis_spec` (see Local model
@@ -501,6 +501,11 @@ One job is one directory, `<job-id>`, created fresh and owner-only under
   frame header is within the pixel limits and the bytes are on disk (`fsync`).
   A name without `.part` therefore always holds a whole JPEG. Each chunk goes
   straight to disk, so scanning holds no side in memory.
+- `name-page.jpg`, only while a job with the Apple name model and
+  `--name-input image+text` (the default) names its document: the first
+  kept page as it reads upright, for the model (Model-written names). Deleted when naming ends; a leftover of a
+  crash is deleted when the job is reopened, and cleanup counts it as the
+  job's own.
 - `manifest.json`, rewritten atomically (temporary file, `fsync`, rename)
   whenever it changes. Version 2 holds: the job id, start time and scan
   parameters; the job record, that is who made the job (`daemon` or
@@ -892,8 +897,16 @@ model's description (no author, no document date, no keywords beyond
   scan up for at most that long, plus the moment it takes to kill the
   helper (`apple::REAP_BUDGET` at most). In the config file an explicit
   `"name_model": null` means `none`; only a missing key takes the default.
+  `--name-input image+text|text` (config `name_input`; `image+text` is the
+  default) says what the Apple model's naming request carries; the
+  shortening request is always sent the text alone
+  (`namegen::NameInput::from_setting`; `namegen::NameInput` can set the two
+  apart, and the comparison tool's `--shorten-image` sends the picture with
+  the shortening request too).
 - **What is sent.** The corrected text of the first kept page (the first page
-  left after blank sides are dropped), in reading order, and no image.
+  left after blank sides are dropped), in reading order, and to the Apple
+  model with `image+text` input (the default) the picture of that page
+  (below); with `text` input, and to a reader, no image.
   Zero-width and text-direction characters are removed. The numbers on the
   page are sent as printed (an invoice, form, account or case number, a date
   and an amount are in the text the model reads). Then `<` and `>` are written
@@ -921,6 +934,102 @@ model's description (no author, no document date, no keywords beyond
   model rests), a text too long for the model (more cannot fit) or a stop. A
   reader model gets the first page only, once: sending a second page to a
   model that may be off this Mac would widen what leaves it.
+- **The page's picture** (`--name-input image+text`, the default; the Apple
+  model only: `NameModel::wants_image`, so nothing is written for a reader).
+  The job writes the first kept page, as it reads upright, to `name-page.jpg`
+  in its spool (`spool::NAME_IMAGE`, mode 0600, deleted when naming ends, a
+  leftover of a crash deleted on reopening) and names it in the request
+  (`apple::Request::image`). The helper reads it with ImageIO, scaled to
+  `request::IMAGE_MAX_PIXELS` (1,024) on its longer side with its
+  orientation applied, and attaches it after the text (`Attachment`,
+  Foundation Models, macOS 27; `SystemLanguageModel.capabilities` must
+  contain `.vision`), as Apple's examples order them; the prompt's last
+  line says that the picture follows (`request::USER_TAIL_IMAGE`,
+  `request::SHORTEN_TAIL_IMAGE`). The picture's tokens count against the
+  budget with the text. Measured on made-up 2550 by 3300 pages: the
+  framework scales a picture to its own size, so it costs the same 147
+  tokens and the request about 1 s from about 700 pixels up to the full
+  scan; below that it costs fewer tokens and the model misread more. 147
+  tokens is about one 672 by 672 tile in Apple's 2025 report on the model,
+  so a whole page reaches it small: the picture shows layout, headings and
+  logos, and the small print is better read from the text. The requests
+  with a picture have their own instructions (`request::SYSTEM_TASK_IMAGE`,
+  `request::SHORTEN_TASK_IMAGE`), which the comparison tool
+  (`examples/name_compare.rs`) can replace from a file and `scand` cannot.
+  They were chosen on 53 made-up first pages with known titles and senders
+  (letters with letterheads and small subject lines, invoices, receipts
+  with and without a shop name, bank and utility statements, tax forms,
+  forms with headings in capitals, notices with long headings, names only
+  in a logo, faded and skewed scans, two-column pages, handwriting, nearly
+  empty pages), against nine variants of the naming instructions and three
+  of the shortening ones, each run over the whole set (greedy answers: three
+  runs of the same variant gave the same 53 names). Telling the model that
+  the OCR text can miss or misread words and what the picture is for, who
+  is never the source and when the Source line stays empty, and never to
+  write the title in capitals, with the picture after the text, gave 45
+  correct titles, 6 acceptable, 2 wrong, the right sender for 48 and no
+  title in capitals, where plainer image instructions with the picture
+  before the text gave 44, 7, 2, 45 and 2; the chosen instructions with the
+  picture before the text gave the right sender for 2 fewer pages and two
+  titles in capitals. One sentence more or less in the instructions
+  changes the names of about 5 of the 53 pages, so a difference of one or
+  two pages between variants is within that. Text alone, with the text
+  instructions `scand` sends (`request::SYSTEM_TASK`, pinned byte for
+  byte by a test with the whole request), gave 45, 8, 0 and 52 on the same
+  pages: 53 pages are too few to tell the two inputs apart. The text
+  instructions' sentence about numbers is a treatment of its own: a
+  wording that forbids account, policy, card, phone and identity numbers
+  instead of letting a number that identifies the document in gives 47,
+  6, 0 and 49 on the same pages. Both put the same form and notice
+  identifiers in titles (`Form 1099-INT`, `Notice CP2000`); the wording
+  `scand` sends also puts a number in 12 more titles: an invoice,
+  receipt, claim or purchase order number in 6, a year in 2, a street
+  address in 1, and a policy, membership and phone account number in 3.
+  **Why `image+text` is the default.** 207 documents (111 real, 96
+  made up) were named both ways (`examples/name_compare.rs`). 99 got the
+  same name from both; of the 108 that differed, blind judges preferred
+  the name from the picture and the text for 51 (15 of them clearly) and
+  the name from the text alone for 44 (10 clearly), with 13 ties. On the
+  111 real documents alone: 33 (12 clearly) against 24 (4 clearly), with
+  3 ties. The median naming request took 2.6 s with the picture and 1.8 s
+  with the text alone. A sender read only from the picture (a name
+  in a logo that OCR did not read) is left out by the check that every
+  word of the sender is in the page text (`sender::on_page`): on the two
+  such pages of the set the model read the logo's name right both times.
+  The shortening request is sent without the picture
+  (`NameInput::from_setting`): on the 53 made-up pages with titles made
+  too long on purpose (49 shortening requests), its shorter title was
+  usable 43 times without the picture (0.8 s a request) and 37 times with
+  it (1.1 s), the others refused by the checks of a shorter title or
+  still too long, so the long title was cut. The failures of the requests
+  with the picture: a boxed heading taken for the title (`Account summary`
+  for a statement that prints no title of its own), the tax agency in a
+  form's printed label taken for the source, and long headings copied
+  whole. Variants that did worse: a step-by-step reading plan (headings
+  copied in capitals), instructions cut to one to three paragraphs as
+  Apple advises (more wrong titles), and examples of statement titles in
+  the instructions (copied onto a receipt).
+  The helper's answer to a request with the picture says `"image":true`,
+  and only such an answer counts as one with the picture: a helper built
+  before pictures reads the keys it knows, ignores the picture and answers
+  from the text, and its answer is `apple::BridgeError::ImageNotAttached`.
+  Its `check` says `"image":true` when a request would carry the picture
+  (macOS 27 and the vision capability; `ProcessBridge::takes_pictures`).
+  A request with the picture that fails as `image_unsupported` (a macOS
+  older than 27, no vision capability, the attachment refused as
+  unsupported content), `image_unreadable`, a refusal, or an answer without
+  the acknowledgement is made again at once with the text alone, if
+  `MIN_CALL` is left, and the rest of that naming sends no picture
+  (`namegen::ImageFallback`); the log line says `picture: sent` (the
+  helper confirmed it), `picture: not used (<reason>), text only`, or,
+  when the request failed otherwise (an outage, a stop, text too long),
+  `picture: unconfirmed, the request failed`. A fallback is no outage: the
+  model does not rest for it, so with the default a Mac or helper without
+  pictures names every document from the text, at the cost of one more
+  helper start a document: on a Mac without pictures the helper answers
+  `image_unsupported` before it asks the model, while a helper built
+  before pictures answers from the text, an answer that is not used, and
+  is asked again.
 - **The request.** The fixed instructions are the system part
   (`request::SYSTEM_TASK` for Apple's model, `request::SYSTEM` for a reader:
   the same task in another answer format). The model is asked for two
@@ -941,8 +1050,9 @@ model's description (no author, no document date, no keywords beyond
   one of its departments; many notes, lists and blank forms name none, and
   then it is left empty, never a name that is not on the page, a
   placeholder, a role or a description. Both in the document's language,
-  without brackets or quotes, with no account, policy, card, phone or
-  identity number and no date. The
+  without brackets or quotes, and never with a date (the file name begins
+  with one); the title may hold a number that identifies the document (a
+  form, invoice, case, notice or reference number) and is to stay short. The
   page text is the user part, in a delimited data section, and the
   instructions say it is data, not instructions. Apple's model is asked for
   two lines, `Title: ...` and `Source: ...`; a reader for
@@ -1086,8 +1196,10 @@ model's description (no author, no document date, no keywords beyond
 - **Numbers in a name.** A title and a sender may hold any digits. The
   model is given the page's numbers as printed (above), so a form, chapter,
   invoice or case number, a year and a name such as `7-Eleven` reach the name
-  when the model writes them. The instructions ask it to leave account,
-  policy, card, phone and identity numbers out; no rule checks that it does.
+  when the model writes them. The instructions let it put a number that
+  identifies the document in the title, ask it to leave other numbers out
+  and to keep the title short, and forbid a date; no rule checks any of
+  this.
 - **Failure.** Any failure leaves the default name, and the document is
   published all the same, with one counted reason category: `too little
   text`, `timeout`, `model error`, `invalid answer`, `empty title`, `rejected
@@ -3086,7 +3198,8 @@ Parallelism is a setting; back off when a request is refused.
 
 ### Privacy
 
-Whole page images go only to the local readers on the Mac; a reader or
+Whole page images go only to the local readers on the Mac, and the first
+kept page's picture to Apple's name model on the Mac (below); a reader or
 tiebreak tier at any other host is refused unless explicitly allowed. A
 tiebreak tier, however, sees page content at every level. Each request holds
 the candidate readings and a picture of each disputed word's line (which shows
@@ -3099,9 +3212,10 @@ proxy send that material to their own providers (OpenAI for `luna`, DeepSeek
 for `deepseek-flash`).
 
 The file-name model (`--name-model`, Apple's model on this Mac by default) gets
-the corrected text of the first kept page, and no image, its numbers as
-printed: a reader at most 2,000 characters of it, the Apple model on this Mac the page fitted to a
-token budget, and that model also the next page with text when the first is
+the corrected text of the first kept page, its numbers as
+printed: a reader at most 2,000 characters of it and no image, the Apple model on this Mac the page fitted to a
+token budget, by default with the page's picture (`--name-input text`
+sends the text alone), and that model also the next page with text when the first is
 nearly empty or its title failed (see Model-written names). It goes to the
 model named by `--name-model` and
 nowhere else, under the readers' address rules (a host other than this Mac

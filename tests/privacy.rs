@@ -287,10 +287,16 @@ fn the_readme_says_exactly_what_name_model_sends_and_to_whom() {
     let readme = readme();
     for needed in [
         "On by default, with Apple's language model running on this Mac",
-        "passes the first page's text to the Foundation Models service of this Mac and contains no network code",
+        "passes the first page's text, and by default its picture, to the Foundation Models service of this Mac and contains no network code",
         "It is a capability probe",
         "`--name-model none` turns the feature off: no model is asked and nothing is sent",
-        "The corrected text of the first page (the first page kept after blank sides are dropped), in reading order, and no image",
+        "The corrected text of the first page (the first page kept after blank sides are dropped), in reading order, and to the Apple model by default the picture of that page too",
+        // The picture goes by default, to Apple's model only, can be turned
+        // off, and its file does not outlive naming.
+        "`--name-input image+text` (config `name_input`; the default) gives the Apple model the picture of the first kept page",
+        "`--name-input text` sends the text alone",
+        "and deletes it when naming ends",
+        "A reader model is always sent the text alone, and no picture is written for it",
         "so later pages are not sent, with two exceptions for the Apple model, which then gets the first page followed by the next page that has text",
         "when the first page has fewer than 10 words",
         "in one second attempt when the first page alone gave no usable title",
@@ -305,7 +311,7 @@ fn the_readme_says_exactly_what_name_model_sends_and_to_whom() {
         "a page can make the description misleading or unwanted",
         // Numbers may be in a name, and the model reads the page's numbers.
         "Numbers are allowed in the name",
-        "nothing checks that it does",
+        "nothing checks which number it picks, so an account or policy number can still reach the name",
         "The title and the sender are text from your document",
     ] {
         assert!(readme.contains(needed), "the README lacks: {needed}");
@@ -318,6 +324,7 @@ fn the_readme_says_exactly_what_name_model_sends_and_to_whom() {
         "cannot reach a file name",
         "never reaches a file name",
         "no long number",
+        "and by default no image",
     ] {
         assert!(
             !readme.contains(overclaim),
