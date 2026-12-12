@@ -634,7 +634,7 @@ not take, that alone needs more than the encoder's 1 GiB of working memory,
 or whose encoder failed. stderr says so, numbers only:
 
 ```
-OUT.pdf: page 3: layered failed the reading check (2 of 411 words not read the same (0 read the same only near their place); of 38 with digits, 1 read differently and 0 not read; digit strings missing 1, extra 1); stored recompressed
+OUT.pdf: page 3: layered failed the reading check (2 of 411 words not read the same (0 read the same only near their place); of 38 with digits, 1 read differently and 0 not read; digit strings missing 1, extra 1); that try was not kept; stored in the end: recompressed
 OUT.pdf: page 5: reading check inconclusive: the plain re-compression reads no better (layered: 1 digit words read differently, 2 words missed; recompressed: 1, 3); stored layered
 OUT.pdf: page 6: reading check: both forms differ from the scan's reading; the plain re-compression reads better (layered: 3 digit words read differently, 1 words missed; recompressed: 1, 0); stored recompressed
 page pictures: 4 layered with sharp edges (1 black and white; 1 on an inconclusive reading check), 2 recompressed (1 on a failed reading check), 0 kept original; 30.20 MB -> 1.60 MB in 4.1 s; fallbacks: vision 7

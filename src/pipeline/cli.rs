@@ -1511,7 +1511,7 @@ fn store_pictures(
         for fallback in &e.fallbacks {
             let _ = writeln!(
                 err,
-                "{}: page {}: {fallback}; stored {}",
+                "{}: page {}: {fallback}; that try was not kept; stored in the end: {}",
                 label.display(),
                 page + 1,
                 e.stored.level()
