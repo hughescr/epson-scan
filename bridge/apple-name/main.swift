@@ -1,11 +1,11 @@
-// scand-apple-name: the bridge from scand to Apple's on-device language model
+// scand-apple-name: the bridge from scand to Apple's language model on this Mac
 // (the Foundation Models framework, `SystemLanguageModel`).
 //
 // A helper program, not a library: scand starts it once per request, from the
 // directory of its own executable, writes one JSON object to its stdin and
 // reads one JSON line from its stdout (see src/namegen/apple.rs for the other
 // side). It contains no network code and opens no file: it passes the text to
-// the on-device Foundation Models service of this Mac.
+// the Foundation Models service of this Mac.
 //
 //   scand-apple-name check
 //       stdout: {"status":"available","context":N}

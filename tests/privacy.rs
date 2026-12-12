@@ -286,8 +286,8 @@ fn the_readme_says_exactly_what_each_tiebreak_context_level_sends() {
 fn the_readme_says_exactly_what_name_model_sends_and_to_whom() {
     let readme = readme();
     for needed in [
-        "On by default, with Apple's on-device language model",
-        "passes the first page's text to Apple's on-device Foundation Models service and contains no network code",
+        "On by default, with Apple's language model running on this Mac",
+        "passes the first page's text to the Foundation Models service of this Mac and contains no network code",
         "It is a capability probe",
         "`--name-model none` turns the feature off: no model is asked and nothing is sent",
         "The corrected text of the first page (the first page kept after blank sides are dropped), in reading order, and no image",

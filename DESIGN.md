@@ -11,8 +11,8 @@ only where the two models agree on a different, similar word. A hosted
 language model settles the disputes that remain. Positions always come from
 Vision. Whole page images stay on the Mac; a tiebreaking model sees candidate
 words and pictures of the disputed lines only, and an optional file-name model
-sees the first page's text (the next page's too only as an on-device
-fallback; see Privacy).
+sees the first page's text (the next page's too only as a fallback for
+Apple's model on this Mac; see Privacy).
 
 ## Components
 
@@ -21,7 +21,7 @@ fallback; see Privacy).
 | `scand` (working name) | Rust, one signed binary, run as a LaunchAgent | Finds the scanner, watches the feeder, scans over ESC/I-2, spools pages, drops blank sides, runs OCR, writes the PDF, names it, saves it to the Desktop, posts notifications |
 | Vision | Rust, inside `scand`, through the `objc2` crates (Rust bindings to Apple's Objective-C frameworks). No Swift helper | Runs Vision text recognition on one page side; returns lines, **word boxes** and top-3 candidates per line |
 | Local readers | Two OCR models, PaddleOCR-VL 1.8 and OvisOCR2, run either by this repository's own engines (`engine:paddle`, `engine:ovis`: separate child processes, see Local model engines) or served by LM Studio (a desktop app that runs models locally) on the Mac | Transcribe a block or a whole page blind, that is without seeing Vision's text; where two readers agree against Vision, they correct its word |
-| Language model (optional) | External: Claude Code CLI, or an OpenAI-compatible endpoint (a local proxy or server, LM Studio included); for file names also Apple's on-device model, through a small Swift helper program built into `scand` | Tiebreaking of disputed words, tier by tier; writing the file name (`--name-model`, Apple's on-device model by default) |
+| Language model (optional) | External: Claude Code CLI, or an OpenAI-compatible endpoint (a local proxy or server, LM Studio included); for file names also Apple's language model on this Mac, through a small Swift helper program built into `scand` | Tiebreaking of disputed words, tier by tier; writing the file name (`--name-model`, Apple's model on this Mac by default) |
 
 A LaunchAgent is a per-user background program that launchd (the macOS service
 manager) starts at login and keeps running in the login session.
@@ -43,8 +43,8 @@ manager) starts at login and keeps running in the login session.
 - **Apple frameworks are reachable from Rust.** Vision, ImageIO and
   CoreGraphics are called through the `objc2` crates, so there is no Swift
   helper for them. The one Swift program is the file-name bridge to Apple's
-  on-device language model (see Model-written names), which has no Objective-C
-  interface.
+  language model that runs on this Mac (see Model-written names), which has no
+  Objective-C interface.
 
 ## Stages
 
@@ -745,7 +745,7 @@ its manifest, so a job a restart finishes keeps the day it was scanned and a
 scan finished after midnight keeps the day before. The description is a
 language model's answer: `<Sender> - <Title>` (`Northgate Federal Savings -
 Change to Branch Hours`), or `<Title>` when there is no sender in the name;
-Apple's on-device model unless `--name-model` says otherwise (`none` turns it
+Apple's model on this Mac unless `--name-model` says otherwise (`none` turns it
 off). "Sender - Title" is shorter than "Title from Sender", and the hyphen
 between spaces breaks the two visibly. Whenever the model cannot name the
 document (off, unavailable, failed, refused, timed out, a rejected title, too
@@ -871,7 +871,7 @@ model's description (no author, no document date, no keywords beyond
 ### Model-written names
 
 - **Settings.** `--name-model SPEC` (config `name_model`; `apple` by
-  default): `apple` (Apple's on-device model, below), `none` (no model is
+  default): `apple` (Apple's model on this Mac, below), `none` (no model is
   asked), or the grammar of `--reader`: `claude:<model>`,
   `openai:<url>#<model>` or `lmstudio:<model>`. An `engine:` spec is refused,
   because the engines only transcribe images. A host other than this Mac is
@@ -1175,8 +1175,8 @@ model's description (no author, no document date, no keywords beyond
   (`src/namegen/apple.rs` holds the protocol), page text never in arguments
   or environment; at most 16 KiB of output is read, and a helper that exits
   with a status other than 0 has failed whatever it printed. It contains no
-  network code and opens no file: it passes the text to the on-device
-  Foundation Models service. These hold for the helper under a per-user
+  network code and opens no file: it passes the text to the Foundation
+  Models service of this Mac. These hold for the helper under a per-user
   `LaunchAgent` too: a temporary agent of its own label ran a driver that
   named three made-up pages twice through a copy of the helper installed
   beside it (0.85 to 1.58 s each, all named, model available with a window of
@@ -1289,7 +1289,7 @@ model's description (no author, no document date, no keywords beyond
   the name; a run of 5 or more digits is masked before the model sees it,
   so it can only be copied there by a model that makes it up. With the default Apple
   model the helper passes the masked first-page text (with the next page's
-  in the two cases above) to the on-device Foundation Models service and
+  in the two cases above) to the Foundation Models service of this Mac and
   contains no network code; with a `claude:` model the masked first-page text
   leaves the Mac (see Privacy).
 
@@ -3105,16 +3105,16 @@ tier goes through the Claude subscription. Other models through the local
 proxy send that material to their own providers (OpenAI for `luna`, DeepSeek
 for `deepseek-flash`).
 
-The file-name model (`--name-model`, Apple's on-device model by default) gets
+The file-name model (`--name-model`, Apple's model on this Mac by default) gets
 the corrected text of the first kept page, and no image, with every run of 5
 or more digits masked (see Filename for what counts as one run): a reader at
-most 2,000 characters of it, the on-device Apple model the page fitted to a
+most 2,000 characters of it, the Apple model on this Mac the page fitted to a
 token budget, and that model also the next page with text when the first is
 nearly empty or its title failed (see Model-written names). It goes to the
 model named by `--name-model` and
 nowhere else, under the readers' address rules (a host other than this Mac
 needs `--allow-remote-readers`). With the default `apple` the helper beside
-`scand` passes it to Apple's on-device Foundation Models service and contains
+`scand` passes it to the Foundation Models service of this Mac and contains
 no network code. With a `claude:` model this
 text leaves the Mac, through the Claude subscription; with `lmstudio:` or a
 local `openai:` URL it stays. `--name-model none`, or `--name-context none`,

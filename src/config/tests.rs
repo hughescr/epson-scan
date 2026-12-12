@@ -191,7 +191,7 @@ fn with_no_file_and_no_flags_the_defaults_are_the_scan_defaults_below_home() {
     assert_eq!(c.bleed_through, crate::bleed::Setting::Remove);
     // Page pictures are layered unless set otherwise.
     assert_eq!(c.pdf_images, crate::pageimage::Level::Layered);
-    // Names come from Apple's on-device model.
+    // Names come from Apple's model on this Mac.
     assert_eq!(c.name_model.as_deref(), Some("apple"));
     assert_eq!(c.name_context, NameContext::FirstPage);
     assert_eq!(c.name_timeout, Duration::from_secs(15));

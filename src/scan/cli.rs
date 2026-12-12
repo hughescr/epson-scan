@@ -30,7 +30,7 @@
 //! is `show-through` by default: a blank side is dropped as under `ocr`, and a
 //! side of a duplex sheet is dropped too when it is blank apart from the
 //! other side showing through ([`crate::blank::show_through`]); `ocr` and
-//! `pixels` skip that rule. `--name-model` (Apple's on-device model
+//! `pixels` skip that rule. `--name-model` (Apple's model on this Mac
 //! by default; `none` turns it off) asks a model for the document's title and sender; see [`crate::namegen`] for what it sends.
 //! The order of events, and why:
 //!

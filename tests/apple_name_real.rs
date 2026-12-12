@@ -1,4 +1,4 @@
-//! The real Apple on-device model naming made-up documents, through the real
+//! The real Apple model on this Mac naming made-up documents, through the real
 //! helper beside the built `scand`.
 //!
 //! Ignored by default (`cargo test --test apple_name_real -- --ignored`): it

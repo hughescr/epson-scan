@@ -21,7 +21,7 @@
 //! | `settle_seconds` | wait after paper is seen, before scanning | 5 |
 //! | `notify` | macOS notifications | false |
 //! | `workers`, `reader_timeout_seconds`, `allow_remote_readers` | as the flags | 8, 120, false |
-//! | `name_model` | `--name-model`: `apple` (Apple's on-device model), `none` (off) or a reader spec for the model that writes document names, title and sender (see [`crate::namegen`]); an explicit `null` means `none` | `apple` |
+//! | `name_model` | `--name-model`: `apple` (Apple's model on this Mac), `none` (off) or a reader spec for the model that writes document names, title and sender (see [`crate::namegen`]); an explicit `null` means `none` | `apple` |
 //! | `name_context` | `first-page` or `none` (`none` turns it off) | `first-page` |
 //! | `name_timeout_seconds` | the deadline of each naming request, 5 to 300 | 15 for `apple`, 30 for a reader model |
 //! | `blank_check`, `blank_threshold`, `on_failure`, `keep_spool`, `strict` | as the flags (`blank_check` is `show-through`, `ocr` or `pixels`) | `show-through`, 0.0001, `publish-partial`, false, false |

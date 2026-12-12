@@ -4,7 +4,7 @@ Put a document in the feeder of an Epson ES-C320W scanner, and a named,
 searchable PDF appears on your Desktop. `scand` is a background program for
 macOS that notices the loaded feeder, scans every page over the local
 network, reads the text with Apple Vision (optionally checked by local OCR
-models) and names the file with Apple's on-device language model.
+models) and names the file with the language model that macOS runs locally.
 Everything runs on the Mac: no page, text or name goes to a cloud service
 unless you choose a hosted model.
 
@@ -1395,12 +1395,12 @@ instead (see below).
 
 ### Document names from a model (`--name-model`)
 
-On by default, with Apple's on-device language model: a document is published
+On by default, with Apple's language model running on this Mac: a document is published
 as `YYYY-MM-DD Sender - Title.pdf` (`2026-12-10 Northgate Federal Savings -
 Change to branch hours.pdf`), or `YYYY-MM-DD Title.pdf` when the name has no
 sender, the date being the day of the scan in local time. The title says what the document is; the sender is who it comes
-from. `scand`'s helper passes the first page's text to Apple's on-device
-Foundation Models service and contains no network code (what that service
+from. `scand`'s helper passes the first page's text to the Foundation Models
+service of this Mac and contains no network code (what that service
 does is Apple's). With `--name-model none` (config
 `"name_model": "none"`) no model is asked and a document is named
 `YYYY-MM-DD Scan.pdf` (or by `--name`). `--name-model SPEC` (config key `name_model`, on `scand scan`
@@ -1437,8 +1437,8 @@ first, then the title its last words (at a word boundary, without a dangling
 `of`, `from`, `and`, `for` or `the`), so `-2` or `-12` never makes the name
 longer than 95 characters.
 
-**The Apple model** (`apple`) is the Foundation Models framework's on-device
-model (`SystemLanguageModel.default`), which needs a Mac with Apple
+**The Apple model** (`apple`) is the Foundation Models framework's
+language model that runs on this Mac (`SystemLanguageModel.default`), which needs a Mac with Apple
 Intelligence turned on and its model downloaded. The framework is Swift only,
 so it is reached through a small helper program, `scand-apple-name`, a
 separate file that must sit beside the `scand` executable. `build.rs` compiles
@@ -1462,7 +1462,7 @@ its arguments or environment), a fixed minimal environment (`HOME`, `USER`,
 `LOGNAME`, `TMPDIR`, `LANG` and `LC_*` copied if set, `PATH` set to the
 system directories), the working directory `/`, and none of `scand`'s open
 files but its three pipes. It contains no network code and opens no file: it
-passes the text to the on-device Foundation Models service of macOS and
+passes the text to the Foundation Models service of macOS on this Mac and
 returns the model's answer. The model has an 8,192 token context window on the
 Mac this was measured on; the helper measures the prompt with the model's own
 token counter and, if the prompt (instructions included) comes to more than
@@ -1503,7 +1503,7 @@ above. A first page with fewer than 5 words (with the next page, if the first
 has fewer than 10) sends nothing and gets the default name.
 
 To whom. To the model named by `--name-model` and nowhere else: by default
-Apple's on-device model: the helper passes the text to the Foundation Models
+Apple's model on this Mac: the helper passes the text to the Foundation Models
 service on this Mac and contains no network code. With `claude:<model>`
 this text leaves the Mac, through your Claude subscription. With
 `lmstudio:<model>` or an `openai:` URL on this machine it stays on this
@@ -2087,7 +2087,7 @@ rebuilt unsigned or with a different identity may be asked again.
 scand doctor [--repair]
 ```
 
-`scand doctor` first prints whether Apple's on-device name model is available
+`scand doctor` first prints whether Apple's name model on this Mac is available
 (`status: available (context window N tokens)`, or `status: unavailable:` and
 why, and that documents then get the default name). That part is information:
 it does not change the exit status. It is a capability probe: the helper is

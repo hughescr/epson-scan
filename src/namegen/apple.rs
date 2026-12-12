@@ -1,4 +1,4 @@
-//! Apple's on-device language model as the name model (`--name-model apple`).
+//! Apple's language model on this Mac as the name model (`--name-model apple`).
 //!
 //! The Foundation Models framework is Swift only, so `scand` talks to it
 //! through a small helper program, `scand-apple-name` (`bridge/apple-name`).
@@ -21,7 +21,7 @@
 //! (`fds`). The page text goes to its standard input, never into its
 //! arguments or environment. One JSON object goes in, one JSON line comes
 //! out; the helper contains no network code and passes the text to the
-//! on-device Foundation Models service.
+//! Foundation Models service of this Mac.
 //!
 //! # The deadline, the stop flag and shutdown
 //!
@@ -240,14 +240,15 @@ impl fmt::Display for Unavailable {
                 "Apple Intelligence is turned off (System Settings > Apple Intelligence & Siri)",
             ),
             Self::ModelNotReady => f.write_str(
-                "the Apple on-device model is not ready (still downloading or preparing)",
+                "the Apple language model on this Mac is not ready (still downloading or preparing)",
             ),
             Self::ServiceUnreachable => f.write_str(
-                "the Apple on-device model service did not answer (a sandbox or a session \
-                 without a user)",
+                "the Apple language model service on this Mac did not answer (a sandbox or a \
+                 session without a user)",
             ),
             Self::Unknown => f.write_str(
-                "the Apple on-device model is unavailable for a reason scand does not know",
+                "the Apple language model on this Mac is unavailable for a reason scand does \
+                 not know",
             ),
         }
     }
@@ -722,7 +723,7 @@ impl Bridge for ProcessBridge {
 pub fn report(bridge: &dyn Bridge, out: &mut dyn Write) {
     let _ = writeln!(
         out,
-        "Apple on-device name model (--name-model apple, the default)"
+        "Apple name model on this Mac (--name-model apple, the default)"
     );
     match bridge.check() {
         Availability::Available { context_tokens } => {

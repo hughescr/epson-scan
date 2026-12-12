@@ -1,4 +1,4 @@
-//! Names a directory of text files with Apple's on-device model and times
+//! Names a directory of text files with Apple's model on this Mac and times
 //! each call: `cargo run --example apple_names -- DIR [--passes N]
 //! [--requests OUT]`.
 //!

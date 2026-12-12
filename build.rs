@@ -1,5 +1,5 @@
 //! Builds `scand-apple-name`, the helper that lets `scand` ask Apple's
-//! on-device language model for a document name (`bridge/apple-name`, see
+//! language model on this Mac for a document name (`bridge/apple-name`, see
 //! `src/namegen/apple.rs`).
 //!
 //! The helper is Swift (the Foundation Models framework has no Objective-C

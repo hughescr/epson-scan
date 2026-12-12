@@ -5,7 +5,7 @@
 //! it comes from (its sender), and publish as
 //! `YYYY-MM-DD <Sender> - <Title>.pdf`, or `YYYY-MM-DD <Title>.pdf` without
 //! a sender, the date being the scan date in local time ([`crate::scan::name`], which also
-//! fits the name to its length). The default model is Apple's on-device model
+//! fits the name to its length). The default model is Apple's model on this Mac
 //! (`apple`, see [`apple`]): its helper passes the text to the Foundation
 //! Models service on this Mac and contains no network code. With
 //! `--name-model none`, or with `--name-context none`, no request is made and
@@ -140,7 +140,7 @@ use crate::scan::name::{Fitted, SenderFit};
 use apple::{Bridge, BridgeError};
 pub use title::{Rule, SenderAnswer};
 
-/// The name model when none is given: Apple's on-device model.
+/// The name model when none is given: Apple's model on this Mac.
 pub const DEFAULT_MODEL: &str = apple::SPEC;
 
 /// The `--name-model` spec that turns naming off.
@@ -597,7 +597,7 @@ pub fn retries(failure: Failure) -> bool {
 enum Backend {
     /// A language model behind a reader: one chat request, a JSON answer.
     Reader(Box<dyn Reader>),
-    /// Apple's on-device model, through its bridge.
+    /// Apple's model on this Mac, through its bridge.
     Apple(Box<dyn Bridge>),
 }
 
@@ -644,7 +644,7 @@ impl NameModel {
         Self::with(Backend::Reader(reader))
     }
 
-    /// A namer that asks Apple's on-device model through `bridge`. Naming a
+    /// A namer that asks Apple's model on this Mac through `bridge`. Naming a
     /// document has one deadline, [`APPLE_TIMEOUT`] unless
     /// [`within`](Self::within) says otherwise; each request ends by it, or
     /// by the bridge's own deadline if that comes first.

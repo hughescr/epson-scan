@@ -1,4 +1,4 @@
-//! `scand doctor`: report whether Apple's on-device name model is available
+//! `scand doctor`: report whether Apple's name model on this Mac is available
 //! (see [`crate::namegen::apple`]), run the Vision self-check verbosely and,
 //! with `--repair`, repair a damaged model (see [`super::health`]).
 

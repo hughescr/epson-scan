@@ -21,7 +21,7 @@
 //! output files are staged and published without replacing anything is in
 //! [`publish`]. The step that asks a larger hosted model to settle the words
 //! the readers disputed is in [`tiebreak`]. The model-written document name,
-//! title and sender (`--name-model`, Apple's on-device model by default), is
+//! title and sender (`--name-model`, Apple's model on this Mac by default), is
 //! in [`namegen`]. The one-shot `scand scan` command
 //! (scan the feeder, spool the sides, drop blank ones, process and publish one
 //! PDF) is in [`scan`]; its job spool is in [`spool`] and its blank-side rule

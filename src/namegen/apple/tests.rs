@@ -571,8 +571,8 @@ fn every_fallback_reason_is_logged_as_a_category_with_counts_and_no_text() {
         ),
         (
             Err(BridgeError::Unavailable(Unavailable::ModelNotReady)),
-            "model unavailable: the Apple on-device model is not ready (still downloading or \
-             preparing); the model is not asked again for 10 minutes"
+            "model unavailable: the Apple language model on this Mac is not ready (still \
+             downloading or preparing); the model is not asked again for 10 minutes"
                 .to_owned(),
         ),
         (
