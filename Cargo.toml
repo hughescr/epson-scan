@@ -1,0 +1,103 @@
+[package]
+name = "scand"
+version = "0.1.0"
+edition = "2024"
+description = "Background program that scans from an Epson ES-C320W and writes searchable PDFs"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "scand"
+path = "src/main.rs"
+
+# The engine reader tests run this binary as a fake engine server too (when
+# it is started as `paddle-serve` or `ovis-serve`), so it has its own `main`
+# and prints nothing of a test harness on a server's stdout.
+[[test]]
+name = "engine_reader"
+harness = false
+
+[dependencies]
+pdf-writer = "0.15"
+# Apple Vision text recognition (src/vision.rs) and the block crops of the
+# readers (src/imageio.rs: ImageIO decode, CoreGraphics crop and enlarge, PNG
+# encode; the bitmap context, colour space and context features are for the
+# enlarged grayscale crops of the dispute tiebreaker; the PDF document, page
+# and data provider draw a written PDF page back, to check the layered page
+# pictures against what a viewer draws).
+# Feature lists are trimmed to what the modules call; the objc2 crates only
+# build on macOS.
+objc2 = "0.6.5"
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFData", "CFDictionary", "CFNumber", "CFString", "CFCGTypes"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGImage", "CGBitmapContext", "CGColorSpace", "CGContext", "CGDataProvider", "CGPDFDocument", "CGPDFPage"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSError", "NSString", "NSRange", "NSEnumerator"] }
+objc2-image-io = { version = "0.3.2", default-features = false, features = ["std", "CGImageSource", "CGImageDestination", "objc2-core-graphics"] }
+objc2-vision = { version = "0.3.2", default-features = false, features = ["std", "VNRecognizeTextRequest", "VNRequestHandler", "VNObservation", "VNRequest", "objc2-core-foundation"] }
+
+# JSON for the model readers' requests and replies (src/reader) and the OCR
+# word-box file read by examples/sample_pdf.rs.
+serde_json = "1"
+# Base64 of the page image for the model readers' requests.
+base64 = "0.23"
+# Small blocking HTTP client for the OpenAI-compatible reader (local server,
+# plain HTTP). No TLS, compression or JSON features: nothing leaves the Mac.
+ureq = { version = "3", default-features = false }
+# Safe bindings to two POSIX calls that std lacks, so the crate stays free of
+# `unsafe`: signalling a whole process group (the Claude reader kills the CLI
+# and every descendant on a deadline, the engine readers their servers) and a
+# rename that refuses to replace an
+# existing file (`renameat_with` with `NOREPLACE`, macOS `RENAME_EXCL`; the
+# publish step never overwrites), the engine servers' process groups
+# (`waitid` with `WNOWAIT`, so a group is never signalled after its leader
+# is reaped), and `poll` on an engine server's stdin, which is written
+# without blocking so that a batch's one deadline also covers the write.
+# Only the `fs`, `process` and `event` modules (feature flags of the same
+# crate; no further dependency).
+rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process", "event"] }
+# Local wall-clock time for the default document name and the job id
+# (`scand scan`): the system's time zone, which rustix and std cannot give
+# without `unsafe`. Only the clock and formatting; no serde, no wasm shims.
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+# Bonjour discovery of the scanner (`_uscan._tcp`, `_scanner._tcp`): a small
+# pure-Rust mDNS browser on its own thread, no async runtime (src/discover).
+mdns-sd = { version = "0.22", default-features = false }
+# TLS for the one eSCL status GET (src/escl/https.rs), with the `ring` crypto
+# provider only. A separate client from the plain-HTTP reader client: the
+# readers stay without TLS. Certificates are checked by a pin, not by CAs.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# SHA-256 of the scanner's certificate for the pin; already in the tree
+# through rustls.
+ring = "0.17"
+# SIGTERM and SIGINT set the daemon's stop flag (`flag::register`, which only
+# stores to an atomic and is async-signal-safe). rustix has no handler API
+# and the crate allows `unsafe` nowhere outside its wrapper files.
+signal-hook = { version = "0.4", default-features = false }
+# Flate (zlib) for the page content streams of documents with re-encoded
+# page pictures (src/pdf.rs); its default backend is miniz_oxide, pure Rust.
+# The tests inflate the writer's streams with it too.
+flate2 = "1"
+# NFC, so that the two second-pass readings of a missed word compare equal
+# whatever composition Vision used (src/missed.rs); already in the tree
+# through the URL stack.
+unicode-normalization = "0.1.26"
+
+[dev-dependencies]
+# A self-signed certificate for the in-process TLS server of the eSCL client
+# tests (ring only, no PEM).
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+# Independent PDF reader for the round-trip test of the PDF writer.
+lopdf = { version = "0.48", default-features = false }
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

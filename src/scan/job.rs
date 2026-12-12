@@ -1,0 +1,1520 @@
+//! What happens to the sides after the scan: blank-side detection, the page
+//! pipeline (the same library path as `scand process`), publishing, and the
+//! spool's fate. [`finish`] turns an [`Acquired`] scan and its [`Spool`] into
+//! the run's [`JobResult`].
+//!
+//! # Failure rules
+//!
+//! `DESIGN.md` "Document flow", "Failure rules", as implemented:
+//!
+//! * "**Scanned pages are never lost.** The spool stays until the PDF is
+//!   saved." The spool is deleted only after the PDF is published (and not
+//!   even then with `--keep-spool`); on every failure before that it is kept
+//!   and its path is printed. The one exception is a job in which no side was
+//!   ever completed: there are no pages to lose, so the empty spool is
+//!   removed (unless `--keep-spool`).
+//! * "**Jam mid-document.** Keep the pages scanned so far. A side whose
+//!   transfer did not finish (no `pen` page end) is left out. Whether to
+//!   build a PDF from the kept pages and mark it incomplete, or to hold them
+//!   and append the rescanned pages, is open." The design leaves this open;
+//!   this command builds the PDF from the completed sides and names it
+//!   `... (incomplete)` by default (`--on-failure publish-partial`), or with
+//!   `--on-failure keep-spool` publishes nothing and keeps the spool and its
+//!   manifest for a later resume (resume is not built). The same applies to a
+//!   device error, a cancel, a stall and a lost connection: they differ only
+//!   in what [`JobResult`] reports about the scanner.
+//! * "**Reader or hosted-model failure.** A failed reader call costs only
+//!   that reading ... A failed filename call falls back to the default name."
+//!   That is the pipeline's behaviour, and for the filename the rule of
+//!   "Names" below.
+//!
+//! # Names
+//!
+//! The name is chosen after OCR and correction and recorded in the manifest
+//! with its source (`explicit`, `model`, `default`; [`Spool::set_name`])
+//! before anything is staged, so before the publish intent is recorded. In
+//! order: the name the job already recorded (used exactly; no model is called
+//! again, so recovery of a job whose name was chosen keeps it); `--name` (no
+//! model is called); unless `--name-model none`, the model's title as the
+//! description ([`crate::namegen`]); else no description. The file is
+//! `YYYY-MM-DD <description>.pdf`, or `YYYY-MM-DD Scan.pdf` without
+//! one, or the given name as it is ([`crate::scan::name`]); the date is the
+//! day of the job's scan time (`started`, which a recovered job takes from
+//! its manifest), never the day it is processed. The log says `name: model`,
+//! `name: recorded` or `name: default (<category>)`, and nothing else about
+//! it. A title is document text: it is in the file name (and so in the
+//! opt-in notification), in the PDF's title, in the manifest (name and
+//! publish intent), and nowhere else. The staging file in the output folder
+//! is named after the job id, not the document. Every message of this job
+//! that would show the title (a path in a progress line, a warning or an
+//! error) shows the directory and `<named by model>` in its place, and the
+//! result says `model_named` so the daemon's log lines do the same.
+//!
+//! # What the document says about itself
+//!
+//! The PDF carries a document information dictionary and an XMP packet
+//! ([`crate::pdf::meta`]): the title (the description alone, `Scan` without
+//! one, the given name), the scan time and its offset, `scand`, the version
+//! and the keyword `scan`. The published file carries the scanner's make and
+//! model as `kMDItemWhereFroms` (if the session learned it) and the scan time
+//! as its creation and modification times ([`crate::filemeta`]), set on the
+//! staging file before it is published; a failure to set them is one warning
+//! (no path, no text) and the document is published anyway.
+//!
+//! # Blank sides
+//!
+//! Every completed side is first judged by the pixel rule of [`crate::blank`]
+//! on a downscaled gray copy, on up to [`Settings::workers`] threads within a
+//! decode-memory admission limit (`judging`; the verdicts are used in side
+//! order). A side flagged blank is dropped only if it is
+//! also confirmed: with `--blank-check pixels` the pixel rule alone decides;
+//! otherwise Vision must find no text on it at all (`ocr`, and `show-through`
+//! for every side the show-through rule does not judge), and a Vision failure
+//! keeps the side. With `--blank-check show-through` (the default) and
+//! `--bleed-through remove` a side with a partner on its sheet (a front as
+//! much as a back) that is a candidate, or has no ink darker than
+//! show-through can be, is also dropped when the bleed-through rule confirms
+//! words on it as the partner showing through, the own-mark guard finds no
+//! darkness on it that the show-through does not account for, and nothing
+//! else is left once the show-through is painted out; any word not confirmed
+//! is let go ([`crate::blank::show_through`]). Its partner is read by Vision
+//! too, and the sheet is cleared as the pipeline clears it. A side without a
+//! partner (a single-sided job, an unpaired sheet) or with `--bleed-through
+//! keep` is judged exactly as under `ocr`. A side that cannot be decoded or
+//! judged is kept, and so is a sheet whose side files are no longer the
+//! bytes Vision read and the pixel rule judged, or whose Vision answers do
+//! not match its pages one for one. Only side indices, counts and kinds are
+//! reported, never anything read from a page. A stop asked for during the
+//! pixel rule, during or between the Vision reads or before a sheet's
+//! show-through check ends the check: nothing is dropped or recorded as
+//! dropped, and the job is deferred. The pages Vision read as scanned in the
+//! check go to the pipeline (`reuse`): no side is read twice as scanned.
+//!
+//! With `--bleed-through remove`, the kept sides go to the page pipeline
+//! with the two faces of each sheet paired for the bleed-through step
+//! ([`crate::bleed`]) by [`crate::spool::sheet_pairs`], from every side
+//! record of the job; a side whose other side was dropped as blank, or
+//! whose sheet could not be told for certain, has no partner, and the count
+//! of such sheets is reported.
+//!
+//! # Before anything is decoded
+//!
+//! Every completed side's JPEG frame header is read (a prefix of the file,
+//! no decoding) and checked against the pixel limits of
+//! [`crate::spool::check_frame`], and the kept sides together must fit the
+//! job's byte limit: the pages are held in memory together for OCR and the
+//! PDF writer (bounded-memory publishing of very long documents is not
+//! built), so a job over the limit fails with a clear error instead of
+//! exhausting memory. Either failure keeps the spool.
+//!
+//! # Exactly-once publication
+//!
+//! Processing is counted in the manifest before it begins
+//! ([`Spool::begin_attempt`]) and uncounted when it ends without a crash, so
+//! a job whose processing crashed the program twice is quarantined by
+//! start-up recovery. A job in which a Vision read did not answer in time
+//! (whether it failed with [`NoDocument::VisionTimeout`] or the retry
+//! answered) counts as such a crash: the program ends after it (the daemon
+//! restarts itself), so its attempt is not uncounted.
+//! Before the PDF becomes visible the manifest records
+//! the name about to be taken and the PDF's SHA-256 and length (the publish
+//! intent); after the rename the output directory is flushed, then the
+//! manifest says `published`, and only then is the spool deleted. Any
+//! failure in that chain keeps the spool, and the intent lets the next start
+//! recognise the published PDF instead of publishing it twice.
+//!
+//! # Stopping
+//!
+//! With [`Settings::stop`] set, the flag is checked at each phase boundary
+//! (before the blank check, before the pipeline, after the pipeline, and
+//! after naming, before anything is staged), and the pipeline's batch lane
+//! starts no new engine batch once it is set and gives up the engine
+//! request in flight within 0.1 s. A stop
+//! there ends processing cleanly: nothing is published, the spool is kept
+//! and the job stays open for the next start ([`NoDocument::Deferred`]).
+
+use std::collections::HashMap;
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use chrono::{DateTime, FixedOffset};
+
+use super::acquire::Acquired;
+use super::name::{
+    NameSuggester, PLAIN, base_name, description_room, file_name, fit_for, pdf_file_name, suffix,
+    suggested_description, title_of,
+};
+use super::outcome::{
+    Document, Failure, HIDDEN_NAME, JobResult, NoDocument, ScanEnd, SpoolFate, log_path,
+};
+use crate::blank::{self, THUMB_SIDE, show_through};
+use crate::bleed;
+use crate::filemeta::{self, FileMeta};
+use crate::imageio::DecodedImage;
+use crate::namegen::{Failure as NameFailure, NameModel};
+use crate::orient;
+use crate::pdf::meta::Metadata;
+use crate::pipeline::PreparedPage;
+use crate::pipeline::cli::{
+    PageSettings, Pictures, Recognize, RunError, prepare_pages, write_document,
+};
+use crate::publish::{PublishError, Staging};
+use crate::reader::Reader;
+use crate::spool::{
+    Cleanup, JobState, NameSource, PublishIntent, RecordedName, SideRecord, Spool, check_side_file,
+};
+use crate::tiebreak::Context;
+use crate::vision;
+
+/// How many sides the blank check reads in one call to Vision: bounds the
+/// memory the confirmation holds (a side is about 4 MB).
+const CONFIRM_BATCH: usize = 8;
+
+/// What to do with the sides of a scan that ended early.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OnFailure {
+    /// Build a PDF from the completed sides and mark it incomplete.
+    #[default]
+    PublishPartial,
+    /// Publish nothing; keep the spool and its manifest.
+    KeepSpool,
+}
+
+/// How a blank candidate is confirmed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BlankCheck {
+    /// Vision must find no text on it.
+    Ocr,
+    /// The pixel rule alone.
+    Pixels,
+    /// As [`BlankCheck::Ocr`], and a side on which the bleed-through rule
+    /// confirms the other side of its sheet showing through and that is
+    /// blank once the show-through is painted out, whatever its other words,
+    /// is dropped too ([`crate::blank::show_through`]; only with
+    /// `--bleed-through remove`, and only for a side with a partner on its
+    /// sheet: any other side is judged as under [`BlankCheck::Ocr`]).
+    #[default]
+    ShowThrough,
+}
+
+impl BlankCheck {
+    /// `ocr`, `pixels` or `show-through`.
+    ///
+    /// # Errors
+    /// A message for any other text.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        match text {
+            "ocr" => Ok(Self::Ocr),
+            "pixels" => Ok(Self::Pixels),
+            "show-through" => Ok(Self::ShowThrough),
+            other => Err(format!(
+                "must be \"ocr\", \"pixels\" or \"show-through\", got {other:?}"
+            )),
+        }
+    }
+
+    /// The word for it on the command line and in the configuration.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ocr => "ocr",
+            Self::Pixels => "pixels",
+            Self::ShowThrough => "show-through",
+        }
+    }
+}
+
+/// What the pixel rule says of a side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pixels {
+    /// A blank candidate ([`crate::blank::assess`]).
+    Blank,
+    /// Not one, but no ink darker than show-through can be
+    /// ([`show_through::may_be_show_through`]).
+    Faint,
+    /// Ink of its own.
+    Ink,
+}
+
+/// What the blank check decided.
+#[derive(Default)]
+struct Checked {
+    /// Sides dropped as blank, by index.
+    blank: Vec<usize>,
+    /// Sides dropped as blank apart from show-through, by index.
+    show_through: Vec<usize>,
+    /// Vision's pages of the kept sides it read, for the pipeline.
+    read: reuse::Read,
+}
+
+/// What the blank check found before the show-through check.
+#[derive(Clone, Copy)]
+struct Found<'a> {
+    /// The sides to judge for show-through, by index (each has a partner).
+    judged: &'a [usize],
+    /// Vision's pages, by side index, with the digest of the bytes read.
+    pages: &'a HashMap<usize, (reuse::Digest, vision::Page)>,
+    /// The digest of the bytes the pixel rule judged, by side index.
+    judged_bytes: &'a HashMap<usize, reuse::Digest>,
+    /// The sides already dropped as blank.
+    blank: &'a [usize],
+}
+
+/// Everything [`finish`] needs besides the scan.
+#[allow(clippy::struct_excessive_bools)]
+pub struct Settings<'a> {
+    pub out_dir: &'a Path,
+    /// The validated `--name`, if given.
+    pub name: Option<&'a str>,
+    pub keep_spool: bool,
+    pub on_failure: OnFailure,
+    /// `--blank-threshold`: see [`crate::blank::Params::max_dark_fraction`].
+    pub blank_threshold: f64,
+    pub blank_check: BlankCheck,
+    /// The scan resolution, for the PDF's page size.
+    pub dpi: f64,
+    pub workers: usize,
+    pub readers: &'a [Box<dyn Reader>],
+    pub tiebreaks: &'a [Box<dyn Reader>],
+    pub tiebreak_context: Context,
+    /// Ask the tiebreaker about lone omissions (`--tiebreak-omissions`).
+    pub tiebreak_omissions: bool,
+    /// What to do about each page's orientation (`--orientation`).
+    pub orientation: orient::Setting,
+    /// Add the words Vision missed (`--recover-missed`).
+    pub recover_missed: bool,
+    /// Remove the bleed-through of a sheet's other side
+    /// (`--bleed-through`, [`crate::bleed`]), from the pages and in the
+    /// blank check.
+    pub bleed_through: bleed::Setting,
+    /// How each page's picture is stored in the PDF (`--pdf-images`,
+    /// [`crate::pageimage`]).
+    pub pdf_images: crate::pageimage::Level,
+    /// How the inks of layered pages draw the edges of strokes
+    /// (`--pdf-edges`, [`crate::pageimage::Edge`]).
+    pub pdf_edges: crate::pageimage::Edge,
+    /// The reader of the drawn page pictures for the reading check: Vision
+    /// ([`crate::pageimage::verify::read_by_vision`]), or a fake in tests.
+    pub read_drawings: crate::pageimage::ReadDrawings<'a>,
+    pub strict: bool,
+    pub show_text: bool,
+    /// The model that writes the document's title (`--name-model`), if any.
+    /// Never asked when `name` is set or the job already recorded a name.
+    pub name_model: Option<&'a NameModel>,
+    /// The daemon's stop flag, checked at phase boundaries.
+    pub stop: Option<&'a AtomicBool>,
+}
+
+impl<'a> Settings<'a> {
+    /// How the pages' pictures are stored (`--pdf-images`, `--pdf-edges`,
+    /// the workers, the stop flag and the drawings' reader).
+    fn pictures(&self) -> Pictures<'a> {
+        Pictures {
+            level: self.pdf_images,
+            edge: self.pdf_edges,
+            workers: self.workers,
+            stop: self.stop,
+            read: self.read_drawings,
+        }
+    }
+}
+
+/// Turn a finished scan into a published document and a [`JobResult`]. See
+/// the module documentation for the rules. Progress and the outcome go to
+/// `err` (counts, indices, timings and paths only, unless `show_text`).
+pub fn finish(
+    spool: Spool,
+    acquired: Acquired,
+    settings: &Settings<'_>,
+    recognize: Recognize<'_>,
+    suggester: &dyn NameSuggester,
+    started: DateTime<FixedOffset>,
+    err: &mut dyn Write,
+) -> JobResult {
+    let clock = Instant::now();
+    let Acquired {
+        end,
+        scanner,
+        warnings,
+    } = acquired;
+    let mut job = Job {
+        spool,
+        settings,
+        err,
+        warnings: Vec::new(),
+        attempt_open: false,
+        abandoned_before: crate::vision::watch::abandoned(),
+        cleanup_ok: false,
+        hidden: Vec::new(),
+    };
+    for warning in warnings {
+        job.warn(warning);
+    }
+    let sides_scanned = job.spool.completed().count();
+    let incomplete = matches!(end, ScanEnd::Failed(_));
+    match &end {
+        ScanEnd::Complete => {}
+        ScanEnd::EmptyFeeder => job.say("the feeder is empty; nothing was scanned"),
+        ScanEnd::Failed(failure @ (Failure::Unreachable(_) | Failure::Busy)) => {
+            job.say(&format!("no scan was made: {failure}"));
+        }
+        ScanEnd::Failed(failure) => job.say(&format!("the scan ended early: {failure}")),
+    }
+    if sides_scanned > 0 {
+        job.say(&format!(
+            "scanned {sides_scanned} {}",
+            plural(sides_scanned, "side", "sides")
+        ));
+    }
+
+    let (document, dropped) = if sides_scanned == 0 {
+        (NoDocument::NothingScanned.into(), Dropped::default())
+    } else if incomplete && settings.on_failure == OnFailure::KeepSpool {
+        job.say("--on-failure keep-spool: nothing is published");
+        (NoDocument::KeptByPolicy.into(), Dropped::default())
+    } else {
+        job.process(incomplete, recognize, suggester, started, clock)
+    };
+
+    let job_id = job.job_id();
+    let (spool, warnings) = job.settle(&document, sides_scanned);
+    JobResult {
+        job_id,
+        scan: end,
+        scanner,
+        sides_scanned,
+        blank_dropped: dropped.blank,
+        show_through_dropped: dropped.show_through,
+        document,
+        spool,
+        warnings,
+    }
+}
+
+impl From<NoDocument> for Document {
+    fn from(why: NoDocument) -> Self {
+        Self::NotPublished(why)
+    }
+}
+
+fn plural<'a>(n: usize, one: &'a str, many: &'a str) -> &'a str {
+    if n == 1 { one } else { many }
+}
+
+/// The sides the blank check dropped, by index, and why.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Dropped {
+    /// Blank: no ink, no words.
+    blank: Vec<usize>,
+    /// Blank apart from the other side of the sheet showing through.
+    show_through: Vec<usize>,
+}
+
+impl Dropped {
+    fn contains(&self, index: usize) -> bool {
+        self.blank.contains(&index) || self.show_through.contains(&index)
+    }
+}
+
+/// The state of one `finish`.
+struct Job<'a, 'e> {
+    spool: Spool,
+    settings: &'a Settings<'a>,
+    err: &'e mut dyn Write,
+    warnings: Vec<String>,
+    /// A processing attempt is counted in the manifest and not yet ended.
+    attempt_open: bool,
+    /// The process's count of abandoned Vision reads when the job began
+    /// ([`crate::vision::watch::abandoned`]).
+    abandoned_before: usize,
+    /// The publication is durable and recorded: the spool may go.
+    cleanup_ok: bool,
+    /// The names of a document named by the model (document text), kept out
+    /// of everything this job prints or returns as a message: its base name,
+    /// and once the publish step ran, the first file name it tried and the
+    /// last (the one it published, or the one an error names; a numbered
+    /// name can be shortened as well, [`file_name`]). No other try can reach
+    /// a message, so however many names were taken, at most three are kept.
+    /// Empty for any other name. See [`Job::scrub`].
+    hidden: Vec<String>,
+}
+
+impl Job<'_, '_> {
+    /// `text` with a model-written document name replaced by
+    /// [`HIDDEN_NAME`]: the title is document text, and a path in a log line,
+    /// a warning or an error would carry it. The longest name is replaced
+    /// first, so that no part of a longer one is left.
+    fn scrub(&self, text: &str) -> String {
+        let mut names: Vec<&String> = self
+            .hidden
+            .iter()
+            .filter(|name| text.contains(name.as_str()))
+            .collect();
+        if names.is_empty() {
+            return text.to_owned();
+        }
+        names.sort_by_key(|name| std::cmp::Reverse(name.len()));
+        names.into_iter().fold(text.to_owned(), |text, name| {
+            text.replace(name.as_str(), HIDDEN_NAME)
+        })
+    }
+
+    /// The path as a message may show it: a path whose file name holds a
+    /// model-written name is its directory and [`HIDDEN_NAME`]
+    /// ([`log_path`]).
+    fn shown(&self, path: &Path) -> String {
+        let named = self.hidden.iter().any(|name| {
+            path.file_name()
+                .is_some_and(|file| file.to_string_lossy().contains(name.as_str()))
+        });
+        if named {
+            log_path(path, true)
+        } else {
+            self.scrub(&path.display().to_string())
+        }
+    }
+
+    /// Whether a stop was asked for (checked at phase boundaries).
+    fn stopping(&self) -> bool {
+        self.settings.stop.is_some_and(|s| s.load(Ordering::SeqCst))
+    }
+
+    /// The checks that need no decoding: every completed side's frame header
+    /// within the pixel limits, and the sides together within the job's
+    /// byte limit.
+    fn check_sides(&self) -> Result<(), String> {
+        let limits = self.spool.limits();
+        let mut total = 0_u64;
+        for side in self.spool.completed() {
+            check_side_file(&self.spool.side_path(side), limits.side_bytes)
+                .map_err(|e| format!("side {}: {e}", side.index))?;
+            total = total.saturating_add(side.bytes);
+        }
+        if total > limits.job_bytes {
+            return Err(format!(
+                "the sides total {total} bytes, over the job limit of {} bytes; \
+                 a document this large is not built (the spool is kept)",
+                limits.job_bytes
+            ));
+        }
+        Ok(())
+    }
+    /// A progress line on stderr: counts, indices, timings and paths only.
+    fn say(&mut self, line: &str) {
+        let _ = writeln!(self.err, "{line}");
+    }
+
+    fn warn(&mut self, line: String) {
+        let _ = writeln!(self.err, "warning: {line}");
+        self.warnings.push(line);
+    }
+
+    fn job_id(&self) -> String {
+        self.spool.manifest().job_id.clone()
+    }
+
+    /// Blank detection, the page pipeline and publishing. Returns what became
+    /// of the document and the indices of the sides dropped, and why.
+    fn process(
+        &mut self,
+        incomplete: bool,
+        recognize: Recognize<'_>,
+        suggester: &dyn NameSuggester,
+        started: DateTime<FixedOffset>,
+        clock: Instant,
+    ) -> (Document, Dropped) {
+        if self.stopping() {
+            self.say("stopping: processing is left for the next start");
+            return (NoDocument::Deferred.into(), Dropped::default());
+        }
+        if let Err(why) = self.check_sides() {
+            self.say(&format!("could not publish: {why}"));
+            return (NoDocument::Failed(why).into(), Dropped::default());
+        }
+        if let Err(e) = self.spool.begin_attempt() {
+            let why = format!("the manifest cannot count the attempt: {e}");
+            self.say(&format!("could not publish: {why}"));
+            return (NoDocument::Failed(why).into(), Dropped::default());
+        }
+        self.attempt_open = true;
+        let checking = Instant::now();
+        let checked = self.drop_blank_sides(recognize);
+        self.say(&format!(
+            "timings: blank check {:.2} s",
+            checking.elapsed().as_secs_f64()
+        ));
+        let Checked {
+            blank,
+            show_through,
+            read,
+        } = match checked {
+            Ok(checked) => checked,
+            Err(why) => {
+                self.say(&format!("could not publish: {why}"));
+                return (NoDocument::VisionTimeout(why).into(), Dropped::default());
+            }
+        };
+        // A stop asked for during the check: what it found may be partial,
+        // so nothing is dropped or recorded; the next start checks again.
+        if self.stopping() {
+            self.say("stopping: processing is left for the next start");
+            return (NoDocument::Deferred.into(), Dropped::default());
+        }
+        let dropped = Dropped {
+            blank,
+            show_through,
+        };
+        if let Err(e) = self
+            .spool
+            .mark_dropped(&dropped.blank, &dropped.show_through)
+        {
+            self.warn(format!("the manifest could not be updated: {e}"));
+        }
+        let list = |sides: &[usize]| {
+            sides
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        if !dropped.blank.is_empty() {
+            let n = dropped.blank.len();
+            self.say(&format!(
+                "dropped {n} blank {}: {}",
+                plural(n, "side", "sides"),
+                list(&dropped.blank)
+            ));
+        }
+        if !dropped.show_through.is_empty() {
+            let n = dropped.show_through.len();
+            self.say(&format!(
+                "dropped {n} {} blank apart from show-through: {}",
+                plural(n, "side", "sides"),
+                list(&dropped.show_through)
+            ));
+        }
+        let kept: Vec<SideRecord> = self
+            .spool
+            .completed()
+            .filter(|s| !dropped.contains(s.index))
+            .cloned()
+            .collect();
+        if kept.is_empty() {
+            self.say("every side was blank; nothing is published");
+            return (NoDocument::AllBlank.into(), dropped);
+        }
+        // The pipeline's Vision pass takes the pages the blank check read.
+        let reuse = |images: &[Vec<u8>]| read.recognize(images, recognize);
+        let document = match self.publish(&kept, incomplete, &reuse, suggester, started, clock) {
+            Ok(document) => document,
+            // A stop asked for during the pipeline: Vision leaves the pages
+            // it did not read with an error, which is no failure of the job.
+            Err(_) if self.stopping() => {
+                self.say("stopping: processing is left for the next start");
+                NoDocument::Deferred.into()
+            }
+            Err(RunError {
+                message,
+                vision_timeout,
+            }) => {
+                self.say(&format!("could not publish: {message}"));
+                if vision_timeout {
+                    NoDocument::VisionTimeout(message).into()
+                } else {
+                    NoDocument::Failed(message).into()
+                }
+            }
+        };
+        (document, dropped)
+    }
+
+    /// The sides to drop: those the pixel rule calls blank and, except with
+    /// `--blank-check pixels`, that Vision finds no text on; with
+    /// `--blank-check show-through` (and `--bleed-through remove`) also
+    /// those that are blank apart from the other side of the sheet showing
+    /// through ([`Job::show_through_drops`]). A side that cannot be judged
+    /// is kept. Vision's pages of the kept sides it read go to the
+    /// pipeline.
+    ///
+    /// # Errors
+    /// The message of a side whose Vision read did not answer in time (its
+    /// reader may still be stuck: the job fails, see `vision::watch`).
+    fn drop_blank_sides(&mut self, recognize: Recognize<'_>) -> Result<Checked, String> {
+        if self.settings.blank_threshold <= 0.0 {
+            return Ok(Checked::default());
+        }
+        let params = blank::Params {
+            max_dark_fraction: self.settings.blank_threshold,
+            ..blank::Params::default()
+        };
+        let sides: Vec<SideRecord> = self.spool.completed().cloned().collect();
+        // `show-through` (with `--bleed-through remove`) also asks the pixel
+        // rule which sides may be blank apart from show-through; `ocr` and
+        // `pixels` ask it only for blank candidates.
+        let show_through = self.settings.blank_check == BlankCheck::ShowThrough
+            && self.settings.bleed_through == bleed::Setting::Remove;
+        let verdicts = judge_sides(
+            &self.spool,
+            &sides,
+            &params,
+            show_through,
+            self.settings.workers,
+            self.settings.stop,
+        );
+        // A stop asked for during the check: the job is deferred (the
+        // caller sees the flag), nothing is dropped and nothing is warned.
+        if self.stopping() {
+            return Ok(Checked::default());
+        }
+        let (candidates, faint, judged_bytes) = self.sort_verdicts(&sides, verdicts);
+        if self.settings.blank_check == BlankCheck::Pixels {
+            return Ok(Checked {
+                blank: candidates,
+                ..Checked::default()
+            });
+        }
+        // The sheets, and the sides that may be blank apart from
+        // show-through (a candidate or a faint side with a partner). Without
+        // the show-through rule nothing is paired, and every side is judged
+        // as under `ocr`.
+        let sheets = if show_through {
+            crate::spool::sheet_pairs(&self.spool.manifest().sides).pairs
+        } else {
+            Vec::new()
+        };
+        let partner = |index: usize| {
+            sheets.iter().find_map(|&(front, back)| {
+                (front == index)
+                    .then_some(back)
+                    .or_else(|| (back == index).then_some(front))
+            })
+        };
+        let judged: Vec<usize> = candidates
+            .iter()
+            .chain(&faint)
+            .copied()
+            .filter(|&i| partner(i).is_some())
+            .collect();
+        // Vision reads the candidates, the faint sides to judge and their
+        // partners: the partners are read here for the bleed-through rule,
+        // and the pipeline takes the pages of the kept ones.
+        let mut wanted: Vec<usize> = candidates
+            .iter()
+            .chain(&judged)
+            .copied()
+            .chain(judged.iter().filter_map(|&i| partner(i)))
+            .collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        let pages = self.read_with_vision(&sides, &wanted, &candidates, &judged, recognize)?;
+        let blank: Vec<usize> = candidates
+            .iter()
+            .copied()
+            .filter(|i| pages.get(i).is_some_and(|(_, page)| page.lines.is_empty()))
+            .collect();
+        // A stop asked for while Vision read: the job is deferred (the
+        // caller sees the flag), nothing more is judged.
+        let dropped = if show_through && !self.stopping() && !judged.is_empty() {
+            let found = Found {
+                judged: &judged,
+                pages: &pages,
+                judged_bytes: &judged_bytes,
+                blank: &blank,
+            };
+            self.show_through_drops(&sides, &sheets, &found, &params)
+        } else {
+            Vec::new()
+        };
+        let read = pages
+            .into_iter()
+            .filter(|(i, _)| !blank.contains(i) && !dropped.contains(i))
+            .map(|(_, read)| read)
+            .collect();
+        Ok(Checked {
+            blank,
+            show_through: dropped,
+            read,
+        })
+    }
+
+    /// The pixel rule's `verdicts` on `sides` (one each, in order) sorted:
+    /// the blank candidates and the faint sides, by index, and the digests
+    /// of the bytes judged (the show-through rule), which the show-through
+    /// check binds its verdict to. A side that could not be judged is said
+    /// and kept.
+    fn sort_verdicts(
+        &mut self,
+        sides: &[SideRecord],
+        verdicts: Vec<Result<(Pixels, Option<reuse::Digest>), String>>,
+    ) -> (Vec<usize>, Vec<usize>, HashMap<usize, reuse::Digest>) {
+        let mut candidates = Vec::new();
+        let mut faint = Vec::new();
+        let mut judged_bytes: HashMap<usize, reuse::Digest> = HashMap::new();
+        for (side, judged) in sides.iter().zip(verdicts) {
+            match judged {
+                Ok((pixels, digest)) => {
+                    if let Some(digest) = digest {
+                        judged_bytes.insert(side.index, digest);
+                    }
+                    match pixels {
+                        Pixels::Blank => candidates.push(side.index),
+                        Pixels::Faint => faint.push(side.index),
+                        Pixels::Ink => {}
+                    }
+                }
+                Err(why) => self.warn(format!(
+                    "side {}: the blank check could not run ({why}); the side is kept",
+                    side.index
+                )),
+            }
+        }
+        (candidates, faint, judged_bytes)
+    }
+
+    /// Vision's page of each side of `wanted` (by index, in batches of
+    /// [`CONFIRM_BATCH`]), with the digest of the bytes it read, for the
+    /// sides it read; a side it could not read is left out, and said if it
+    /// is one of `candidates` (blank candidates) or `faint` (sides to judge
+    /// for show-through). A stop asked for between batches reads no more.
+    ///
+    /// # Errors
+    /// The message of a side whose Vision read did not answer in time.
+    fn read_with_vision(
+        &mut self,
+        sides: &[SideRecord],
+        wanted: &[usize],
+        candidates: &[usize],
+        faint: &[usize],
+        recognize: Recognize<'_>,
+    ) -> Result<HashMap<usize, (reuse::Digest, vision::Page)>, String> {
+        let mut pages = HashMap::new();
+        for batch in wanted.chunks(CONFIRM_BATCH) {
+            // A stop asked for while Vision read the last batch: the job is
+            // deferred (the caller sees the flag), nothing more is read.
+            if self.stopping() {
+                break;
+            }
+            let mut images = Vec::with_capacity(batch.len());
+            let mut readable = Vec::with_capacity(batch.len());
+            for side in batch
+                .iter()
+                .filter_map(|&i| sides.iter().find(|s| s.index == i))
+            {
+                match self.spool.read_side(side) {
+                    Ok(bytes) => {
+                        images.push(bytes);
+                        readable.push(side.index);
+                    }
+                    Err(e) if candidates.contains(&side.index) || faint.contains(&side.index) => {
+                        self.warn(format!("side {}: {e}; the side is kept", side.index));
+                    }
+                    // A partner only: the pipeline reads it again.
+                    Err(_) => {}
+                }
+            }
+            if images.is_empty() {
+                continue;
+            }
+            let read = recognize(&images);
+            // A stop asked for while Vision read: the caller sees the flag
+            // and uses none of it (a stopped read leaves pages unread).
+            if self.stopping() {
+                break;
+            }
+            // One answer per side, or none of them is used: which answer is
+            // whose cannot be told. A reported timeout still ends the job.
+            if read.len() != images.len() {
+                if let Some(e) = read
+                    .iter()
+                    .filter_map(|r| r.as_ref().err())
+                    .find(|e| e.is_timeout())
+                {
+                    let batch: Vec<String> = readable.iter().map(ToString::to_string).collect();
+                    return Err(format!(
+                        "one of sides {}: {}",
+                        batch.join(", "),
+                        e.clone().as_read(crate::vision::ReadKind::BlankCheck)
+                    ));
+                }
+                self.warn(format!(
+                    "Vision answered {} times for {} sides; {} kept",
+                    read.len(),
+                    images.len(),
+                    plural(images.len(), "the side is", "the sides are")
+                ));
+                continue;
+            }
+            for ((index, bytes), page) in readable.into_iter().zip(&images).zip(read) {
+                match page {
+                    Ok(page) => {
+                        pages.insert(index, (reuse::digest(bytes), page));
+                    }
+                    Err(e) if e.is_timeout() => {
+                        return Err(format!(
+                            "side {index}: {}",
+                            e.as_read(crate::vision::ReadKind::BlankCheck)
+                        ));
+                    }
+                    Err(_) if candidates.contains(&index) => self.warn(format!(
+                        "side {index}: Vision could not confirm the blank side; the side is kept"
+                    )),
+                    Err(_) if faint.contains(&index) => self.warn(format!(
+                        "side {index}: Vision could not read the side for the show-through \
+                         check; the side is kept"
+                    )),
+                    Err(_) => {}
+                }
+            }
+        }
+        Ok(pages)
+    }
+
+    /// The sides of `found.judged` (by index; each has a partner in
+    /// `sheets`) that are blank apart from show-through
+    /// ([`show_through`]): each sheet that holds one is cleared as the
+    /// pipeline clears it and the side judged; [`show_through::drops`] keeps
+    /// a sheet whole. A side that cannot be judged is kept; a stop asked for
+    /// before a sheet or during the check judges no more and drops nothing.
+    /// The counts and kinds of what was found go to stderr.
+    fn show_through_drops(
+        &mut self,
+        sides: &[SideRecord],
+        sheets: &[(usize, usize)],
+        found_so_far: &Found<'_>,
+        params: &blank::Params,
+    ) -> Vec<usize> {
+        let Found { judged, blank, .. } = *found_so_far;
+        let mut found: Vec<show_through::Judged> = Vec::new();
+        for &(front, back) in sheets {
+            let wanted: Vec<usize> = [front, back]
+                .into_iter()
+                .filter(|i| judged.contains(i) && !blank.contains(i))
+                .collect();
+            if wanted.is_empty() {
+                continue;
+            }
+            if self.stopping() {
+                return Vec::new();
+            }
+            let checks = self.check_sheet(sides, [front, back], &wanted, found_so_far, params);
+            for (k, (side, check)) in [front, back].into_iter().zip(checks).enumerate() {
+                if wanted.contains(&side) {
+                    found.push(show_through::Judged {
+                        side,
+                        partner: [front, back][1 - k],
+                        check,
+                    });
+                }
+            }
+        }
+        // A stop asked for during the check: nothing is dropped.
+        if self.stopping() {
+            return Vec::new();
+        }
+        let dropped = show_through::drops(&found, blank);
+        let mut kinds: Vec<(&str, usize)> = Vec::new();
+        for j in found.iter().filter(|j| !dropped.contains(&j.side)) {
+            let why = j
+                .check
+                .kept_because()
+                .unwrap_or("its other side is clean too or dropped");
+            match kinds.iter_mut().find(|(k, _)| *k == why) {
+                Some((_, n)) => *n += 1,
+                None => kinds.push((why, 1)),
+            }
+        }
+        let kept: Vec<String> = kinds.iter().map(|(why, n)| format!("{n} {why}")).collect();
+        self.say(&format!(
+            "show-through check: {} {} judged, {} dropped{}",
+            found.len(),
+            plural(found.len(), "side", "sides"),
+            dropped.len(),
+            if kept.is_empty() {
+                String::new()
+            } else {
+                format!(", kept: {}", kept.join("; "))
+            }
+        ));
+        dropped
+    }
+
+    /// The checks of a sheet's two sides (`sheet`: front, back, by index),
+    /// of which those in `wanted` are wanted ([`show_through::check_sheet`]);
+    /// a side without words is [`show_through::Check::NoWords`] and a sheet
+    /// that cannot be read, whose two pages Vision did not both read, or
+    /// whose side files are no longer the bytes Vision read and the pixel
+    /// rule judged (`found`'s digests) is not judged.
+    fn check_sheet(
+        &mut self,
+        sides: &[SideRecord],
+        sheet: [usize; 2],
+        wanted: &[usize],
+        found: &Found<'_>,
+        params: &blank::Params,
+    ) -> [show_through::Check; 2] {
+        let not_judged = |why: &str| sheet.map(|_| show_through::Check::NotJudged(why.to_owned()));
+        let [Some((front_read, front)), Some((back_read, back))] =
+            sheet.map(|i| found.pages.get(&i))
+        else {
+            return not_judged("Vision did not read both sides");
+        };
+        let words = |page: &vision::Page| page.lines.iter().map(|l| l.words.len()).sum::<usize>();
+        let worded = [front, back].map(|page| words(page) > 0);
+        if !sheet
+            .iter()
+            .zip(worded)
+            .any(|(i, worded)| worded && wanted.contains(i))
+        {
+            return sheet.map(|_| show_through::Check::NoWords);
+        }
+        let mut files = Vec::with_capacity(2);
+        for index in sheet {
+            let read = sides
+                .iter()
+                .find(|s| s.index == index)
+                .ok_or_else(|| "no such side".to_owned())
+                .and_then(|side| self.spool.read_side(side).map_err(|e| e.to_string()));
+            match read {
+                Ok(bytes) => files.push(bytes),
+                Err(_) => return not_judged("a side could not be read"),
+            }
+        }
+        // The verdict is of the bytes Vision read and the pixel rule judged,
+        // or of nothing.
+        let read_as = [front_read, back_read];
+        let same = files
+            .iter()
+            .zip(sheet)
+            .zip(read_as)
+            .all(|((bytes, index), read)| {
+                let now = reuse::digest(bytes);
+                now == *read
+                    && found
+                        .judged_bytes
+                        .get(&index)
+                        .is_none_or(|judged| *judged == now)
+            });
+        if !same {
+            return not_judged("a side changed since it was read");
+        }
+        // A side without words is `NoWords` here too (nothing of it is
+        // judged).
+        show_through::check_sheet(
+            [&files[0], &files[1]],
+            [front, back],
+            self.settings.dpi,
+            params,
+        )
+    }
+
+    /// The pairing of the kept sides (`kept`, in run order) for the
+    /// bleed-through step, from every side record of the job
+    /// ([`crate::spool::sheet_pairs`]), with `--bleed-through remove`; the
+    /// sheets that could not be told are counted on stderr.
+    fn pairing(&mut self, kept: &[SideRecord]) -> Option<bleed::Pairing> {
+        if self.settings.bleed_through != bleed::Setting::Remove {
+            return None;
+        }
+        let sheets = crate::spool::sheet_pairs(&self.spool.manifest().sides);
+        let position = |index: usize| kept.iter().position(|s| s.index == index);
+        let pairs: Vec<(usize, usize)> = sheets
+            .pairs
+            .iter()
+            .filter_map(|&(front, back)| Some((position(front)?, position(back)?)))
+            .collect();
+        if !sheets.abstained.is_empty() {
+            let mut kinds: Vec<&str> = sheets.abstained.iter().map(|&(_, why)| why).collect();
+            kinds.sort_unstable();
+            kinds.dedup();
+            let n = sheets.abstained.len();
+            self.say(&format!(
+                "bleed-through: {n} {} not checked ({})",
+                plural(n, "sheet", "sheets"),
+                kinds.join("; ")
+            ));
+        }
+        Some(bleed::Pairing::of_pairs(kept.len(), &pairs))
+    }
+
+    /// Publish the staged PDF under `dest` or the next free name, recording
+    /// the intent (name, hash, length) in the manifest before the name
+    /// becomes visible. Returns the name and whether its folder entry is
+    /// durable.
+    fn make_visible(
+        &mut self,
+        mut staged: Staging,
+        name: &RecordedName,
+        started: DateTime<FixedOffset>,
+        incomplete: bool,
+    ) -> Result<(std::path::PathBuf, bool), String> {
+        let out_dir = self.settings.out_dir;
+        let dest = out_dir.join(file_name(name, started, incomplete, 0));
+        let (sha256, bytes) = staged.digest().map_err(|e| {
+            format!(
+                "{}: cannot read the staged document back: {e}",
+                self.shown(&dest)
+            )
+        })?;
+        let spool = &mut self.spool;
+        let model_named = !self.hidden.is_empty();
+        // The first name tried and the last: a message names one of them
+        // (the published path, or the name an error is about).
+        let mut first = None;
+        let mut last = None;
+        // The name for each try: a model's name gives up sender characters,
+        // then title characters, to make room for its number.
+        let published = staged.publish_candidates_with(
+            &mut |n| {
+                let file = file_name(name, started, incomplete, n);
+                if model_named {
+                    if first.is_none() {
+                        first = Some(file.clone());
+                    } else {
+                        last = Some(file.clone());
+                    }
+                }
+                out_dir.join(file)
+            },
+            &mut |candidate| {
+                spool
+                    .set_intent(PublishIntent {
+                        path: candidate.to_path_buf(),
+                        sha256,
+                        bytes,
+                    })
+                    .map_err(io::Error::other)
+            },
+        );
+        self.hidden.extend(first.into_iter().chain(last));
+        match published {
+            Ok(path) => Ok((path, true)),
+            Err(PublishError::NotDurable { path, source }) => {
+                self.warn(format!(
+                    "{}: its folder could not be flushed to disk ({source}); the spool is kept \
+                     and the next start finishes it without publishing again",
+                    self.shown(&path)
+                ));
+                Ok((path, false))
+            }
+            Err(e) => Err(self.scrub(&e.to_string())),
+        }
+    }
+
+    /// Choose the document's name ([`Job::document_name`]), record it in the
+    /// manifest if it is not there yet, and return it with the PDF's title.
+    /// A name a model wrote (now or in the run that recorded it) is kept out
+    /// of every message this job prints (see [`Job::scrub`]).
+    fn record_name(
+        &mut self,
+        pages: &[PreparedPage],
+        suggester: &dyn NameSuggester,
+        started: DateTime<FixedOffset>,
+        incomplete: bool,
+    ) -> Result<Option<(RecordedName, String)>, String> {
+        let naming = Instant::now();
+        let recorded = self.document_name(pages, suggester, incomplete);
+        self.say(&format!(
+            "timings: naming {:.2} s",
+            naming.elapsed().as_secs_f64()
+        ));
+        let Some(recorded) = recorded else {
+            return Ok(None);
+        };
+        let title = title_of(&recorded);
+        if recorded.source == NameSource::Model {
+            self.hidden = vec![base_name(&recorded, started, &suffix(incomplete, 0))];
+        }
+        if self.spool.manifest().name.as_ref() != Some(&recorded) {
+            self.spool
+                .set_name(recorded.clone())
+                .map_err(|e| format!("the manifest cannot record the name: {e}"))?;
+        }
+        Ok(Some((recorded, title)))
+    }
+
+    /// Set the file's attribute and times ([`crate::filemeta`]) on the staged
+    /// file, so that it appears complete under its name. A failure is said
+    /// once (no path, no text) and does not stop the publish.
+    fn set_file_metadata(&mut self, staged: &Staging, scan_time: DateTime<FixedOffset>) {
+        let scanner = self.spool.manifest().scanner.clone();
+        if let Some(why) = filemeta::apply(
+            staged.file_ref(),
+            &FileMeta {
+                scan_time,
+                scanner: scanner.as_deref(),
+            },
+        ) {
+            self.warn(format!("the file's metadata could not be set ({why})"));
+        }
+    }
+
+    /// The document's name as chosen, and where it came from
+    /// ([`RecordedName`]: the text, the sender and the source; the file name
+    /// follows from them and the scan time, see [`file_name`]). In order:
+    ///
+    /// 1. the name the job recorded in its manifest
+    ///    ([`Spool::set_name`], written before anything was staged), used
+    ///    exactly: no model is called again;
+    /// 2. `--name`, if given: no model is called;
+    /// 3. with a name model, its title and sender as the description; the
+    ///    log line says `name: model (<counts>)`: how much text was sent,
+    ///    whether a sender was found and whether the file name (of an
+    ///    `incomplete` document or not, before any number) keeps it whole,
+    ///    shortened or not at all, the characters of sender and title before
+    ///    and after, and how a shortening call ended if one was made
+    ///    ([`crate::namegen::Sent::outcome`]); or `name: default (<category>;
+    ///    <counts>)` when the model gave nothing usable
+    ///    ([`NameModel::explain`]: the category, a rejected title's rule, and
+    ///    how many pages, characters and tokens were sent). Never text;
+    /// 4. the suggester's description, if it has one, else no description
+    ///    (`YYYY-MM-DD Scan`).
+    ///
+    /// `None`: the stop flag was raised while the model was asked, and no
+    /// name is chosen (start-up recovery gives the document the default
+    /// name).
+    fn document_name(
+        &mut self,
+        pages: &[PreparedPage],
+        suggester: &dyn NameSuggester,
+        incomplete: bool,
+    ) -> Option<RecordedName> {
+        let settings = self.settings;
+        if let Some(recorded) = self.spool.manifest().name.clone() {
+            self.say("name: recorded");
+            return Some(recorded);
+        }
+        if let Some(explicit) = settings.name {
+            return Some(RecordedName {
+                base: explicit.to_owned(),
+                source: NameSource::Explicit,
+                sender: None,
+            });
+        }
+        if let Some(model) = settings.name_model {
+            // The title's room is the description's in this document's file
+            // name: smaller for an incomplete one.
+            match model.suggest_within(
+                &page_texts(pages),
+                settings.stop,
+                description_room(incomplete),
+            ) {
+                Ok(named) => {
+                    let recorded = RecordedName {
+                        base: named.title,
+                        source: NameSource::Model,
+                        sender: named.sender,
+                    };
+                    // Counts only: how much text the model was given and
+                    // what became of its sender and title.
+                    match model.sent() {
+                        Some(sent) => {
+                            let fitted = fit_for(&recorded, &suffix(incomplete, 0));
+                            self.say(&format!("name: model ({sent}; {})", sent.outcome(&fitted)));
+                        }
+                        None => self.say("name: model"),
+                    }
+                    return Some(recorded);
+                }
+                // Stopped while the model was asked: nothing is recorded.
+                Err(NameFailure::Stopped) => return None,
+                Err(why) => self.say(&format!("name: default ({})", model.explain(why))),
+            }
+        }
+        // A suggester describes from the page's text: document text, like a
+        // model's title.
+        Some(
+            match suggested_description(suggester, &|| first_page_text(pages)) {
+                Some(description) => RecordedName {
+                    base: description,
+                    source: NameSource::Model,
+                    sender: None,
+                },
+                None => RecordedName {
+                    base: PLAIN.to_owned(),
+                    source: NameSource::Default,
+                    sender: None,
+                },
+            },
+        )
+    }
+
+    /// Run the page pipeline on the kept sides and publish the PDF.
+    fn publish(
+        &mut self,
+        kept: &[SideRecord],
+        incomplete: bool,
+        recognize: Recognize<'_>,
+        suggester: &dyn NameSuggester,
+        started: DateTime<FixedOffset>,
+        clock: Instant,
+    ) -> Result<Document, RunError> {
+        let mut images = kept
+            .iter()
+            .map(|side| {
+                self.spool
+                    .read_side(side)
+                    .map_err(|e| format!("side {}: {e}", side.index))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let settings = self.settings;
+        let bleed_through = self.pairing(kept);
+        let pages = prepare_pages(
+            &mut images,
+            recognize,
+            &PageSettings {
+                readers: settings.readers,
+                tiebreaks: settings.tiebreaks,
+                tiebreak_context: settings.tiebreak_context,
+                tiebreak_omissions: settings.tiebreak_omissions,
+                workers: settings.workers,
+                dpi: settings.dpi,
+                keep_readings: false,
+                show_text: settings.show_text,
+                stop: settings.stop,
+                orientation: settings.orientation,
+                recover_missed: settings.recover_missed,
+                bleed_through,
+            },
+            self.err,
+        )?;
+        for (side, page) in kept.iter().zip(&pages) {
+            let line = if settings.show_text {
+                format!("side {}: {}", side.index, page.summary.with_text())
+            } else {
+                format!("side {}: {}", side.index, page.summary)
+            };
+            self.say(&line);
+        }
+        if self.stopping() {
+            self.say("stopping: processing is left for the next start");
+            return Ok(NoDocument::Deferred.into());
+        }
+
+        // The name is chosen after OCR and correction, and recorded in the
+        // manifest before anything is staged or the publish intent is
+        // recorded: a recovered job publishes under exactly this name.
+        let named = self.record_name(&pages, suggester, started, incomplete)?;
+        // Naming can take a while (a model call): a stop that arrived during
+        // it is honoured before anything is staged (the Apple model's request
+        // is abandoned at once, and then no name is recorded).
+        let Some((name, title)) = named.filter(|_| !self.stopping()) else {
+            self.say("stopping: processing is left for the next start");
+            return Ok(NoDocument::Deferred.into());
+        };
+        let dest = settings
+            .out_dir
+            .join(file_name(&name, started, incomplete, 0));
+        // The staging file is named after the job, never after the document:
+        // a title must not reach the output folder before it is published.
+        let neutral = settings.out_dir.join(pdf_file_name(&self.job_id(), false));
+        let mut staged = Staging::create_beside(&neutral)
+            .map_err(|e| format!("{}: cannot write there: {e}", self.shown(&dest)))?;
+        // A message about the document names it by the label, not the path.
+        let label = settings.out_dir.join(pdf_file_name(
+            &self.scrub(&base_name(&name, started, &suffix(incomplete, 0))),
+            incomplete,
+        ));
+        write_document(
+            &mut staged,
+            &images,
+            &pages,
+            settings.dpi,
+            settings.strict,
+            &label,
+            Metadata::new(title, started),
+            settings.pictures(),
+            self.err,
+        )
+        .map_err(|why| self.scrub(&why))?;
+        self.set_file_metadata(&staged, started);
+        let (path, durable) = self.make_visible(staged, &name, started, incomplete)?;
+        self.say(&format!(
+            "published {}: {} {}{} in {:.1} s",
+            self.shown(&path),
+            pages.len(),
+            plural(pages.len(), "page", "pages"),
+            if incomplete {
+                " (incomplete: the scan ended early)"
+            } else {
+                ""
+            },
+            clock.elapsed().as_secs_f64()
+        ));
+        if durable {
+            self.spool.end_attempt();
+            self.attempt_open = false;
+            match self.spool.set_published(&path) {
+                Ok(()) => self.cleanup_ok = true,
+                Err(e) => self.warn(format!(
+                    "the manifest could not record the publication ({e}); the spool is kept \
+                     and the next start finishes it without publishing again"
+                )),
+            }
+        }
+        Ok(Document::Published {
+            path,
+            pages: pages.len(),
+            incomplete,
+            model_named: !self.hidden.is_empty(),
+        })
+    }
+
+    /// What becomes of the spool: deleted after a publish that is durable
+    /// and recorded, unless `--keep-spool`; deleted when it never held a side
+    /// (unless `--keep-spool`); otherwise kept, its state recorded (`held`,
+    /// `all-blank`, or still open after a failure or a stop), and its path
+    /// said.
+    fn settle(mut self, document: &Document, sides_scanned: usize) -> (SpoolFate, Vec<String>) {
+        let dir = self.spool.dir().to_path_buf();
+        let nothing_to_lose = sides_scanned == 0;
+        let keep = self.settings.keep_spool;
+        // A Vision read that did not answer in time ends the program (a stuck
+        // thread cannot be ended otherwise; the daemon restarts itself), even
+        // when its retry answered: the attempt stays counted, as for any
+        // processing the program died in, so a job that does it twice is
+        // quarantined by start-up recovery.
+        let vision_hung = matches!(
+            document,
+            Document::NotPublished(NoDocument::VisionTimeout(_))
+        ) || crate::vision::watch::abandoned() > self.abandoned_before;
+        if self.attempt_open && !vision_hung {
+            self.spool.end_attempt();
+        }
+        let remove = match document {
+            Document::Published { .. } => self.cleanup_ok && !keep,
+            Document::NotPublished(_) => nothing_to_lose && !keep,
+        };
+        if remove {
+            let Job {
+                spool,
+                err,
+                mut warnings,
+                ..
+            } = self;
+            let mut warn = |text: String| {
+                let _ = writeln!(err, "warning: {text}");
+                warnings.push(text);
+            };
+            match spool.remove() {
+                Ok(Cleanup::Removed) => return (SpoolFate::Removed, warnings),
+                Ok(Cleanup::LeftInPlace { dir, foreign }) => {
+                    warn(format!(
+                        "{}: the job's files are deleted, but the folder holds other files \
+                         ({}) and is left in place",
+                        dir.display(),
+                        foreign.join(", ")
+                    ));
+                    return (SpoolFate::Kept(dir), warnings);
+                }
+                Err(e) => warn(format!("the spool could not be removed: {e}")),
+            }
+            let _ = writeln!(err, "kept the spool: {}", dir.display());
+            return (SpoolFate::Kept(dir), warnings);
+        }
+        let state = match document {
+            // `set_published` recorded it (or could not, and the intent
+            // covers it).
+            Document::Published { .. } => None,
+            Document::NotPublished(NoDocument::NothingScanned | NoDocument::KeptByPolicy) => {
+                Some(JobState::Held)
+            }
+            Document::NotPublished(NoDocument::AllBlank) => Some(JobState::AllBlank),
+            Document::NotPublished(
+                NoDocument::Failed(_) | NoDocument::VisionTimeout(_) | NoDocument::Deferred,
+            ) => Some(JobState::Open),
+        };
+        if let Some(state) = state
+            && let Err(e) = self.spool.set_state(state)
+        {
+            self.warn(format!("the manifest could not be updated: {e}"));
+        }
+        let _ = writeln!(self.err, "kept the spool: {}", dir.display());
+        (SpoolFate::Kept(dir), self.warnings)
+    }
+}
+
+/// The pixel rule ([`judge`]) on every side of `sides`, one verdict per side
+/// in their order, or why a side could not be judged. The sides are read
+/// from `spool` here, one after another, and judged (a decode and a
+/// thumbnail each) on up to `workers` threads, each once its decode memory
+/// fits the admission limit ([`judging`]). Once `stop` is set no more side
+/// is read, and the sides not judged say so. `show_through` as [`judge`].
+fn judge_sides(
+    spool: &Spool,
+    sides: &[SideRecord],
+    params: &blank::Params,
+    show_through: bool,
+    workers: usize,
+    stop: Option<&AtomicBool>,
+) -> Vec<Result<(Pixels, Option<reuse::Digest>), String>> {
+    judging::judge_sides_with(
+        sides,
+        &mut |side| spool.read_side(side).map_err(|e| e.to_string()),
+        &|bytes| judge(bytes, params, show_through),
+        &judging::decode_weight,
+        judging::Budgets::DEFAULT,
+        workers,
+        stop,
+    )
+    .verdicts
+}
+
+/// What the pixel rule says of the side (its JPEG bytes): a blank candidate
+/// or not. With `show_through` (the show-through rule is on) also whether a side
+/// that is not one has no ink darker than show-through can be (one decode
+/// and one thumbnail serve both), and the digest of the bytes judged, which
+/// the show-through check binds its verdict to.
+fn judge(
+    bytes: &[u8],
+    params: &blank::Params,
+    show_through: bool,
+) -> Result<(Pixels, Option<reuse::Digest>), String> {
+    let image = DecodedImage::decode(bytes).map_err(|e| e.to_string())?;
+    let thumb = image
+        .thumbnail_gray(THUMB_SIDE)
+        .map_err(|e| e.to_string())?;
+    let pixels = if blank::assess(&thumb, params).is_blank() {
+        Pixels::Blank
+    } else if show_through && show_through::may_be_show_through(&thumb, params) {
+        Pixels::Faint
+    } else {
+        Pixels::Ink
+    };
+    Ok((pixels, show_through.then(|| reuse::digest(bytes))))
+}
+
+/// The text of the first page, line by line: Vision's words as corrected,
+/// without the words the missed-words stage added (a name rests on the
+/// first pass only).
+fn first_page_text(pages: &[PreparedPage]) -> String {
+    pages.first().map_or_else(String::new, page_text)
+}
+
+/// Every kept page's text, in order, for the name model (which leads with the
+/// first and adds the others as its budget allows).
+fn page_texts(pages: &[PreparedPage]) -> Vec<String> {
+    pages.iter().map(page_text).collect()
+}
+
+/// One page's text: its lines in reading order, one per line, from the
+/// words of Vision's first pass as corrected.
+fn page_text(page: &PreparedPage) -> String {
+    page.base_lines()
+        .iter()
+        .map(|line| {
+            line.words
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+mod judging;
+mod reuse;
+#[cfg(test)]
+mod tests;

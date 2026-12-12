@@ -1,0 +1,69 @@
+//! OvisOCR2 inference engine: a single-purpose Rust + Metal implementation of
+//! the Qwen3.5-0.8B vision-language architecture with MLX 8-bit weights,
+//! built for one call pattern (whole-page OCR, one fixed prompt, greedy,
+//! batches of pages, encoded in groups of one patch grid and decoded together
+//! whatever their grids).
+//!
+//! `unsafe` is confined to [`sys`] (Metal and mmap).
+//!
+//! SPDX-License-Identifier: GPL-3.0-or-later. The Metal compute wrapper in
+//! [`sys`] is adapted from erisinky (GPL-3.0-or-later,
+//! https://github.com/Eriskii/erisinky). `scand` runs this engine as a
+//! separate process over a pipe (`ovis-serve`) and links none of its code.
+
+pub mod config;
+mod fault;
+pub mod pipeline;
+pub mod preprocess;
+pub mod profile;
+pub mod prompt;
+pub mod refdump;
+pub mod repeat;
+pub mod score;
+pub mod serve;
+pub mod spec;
+pub mod sys;
+pub mod text;
+pub mod tokenizer;
+pub mod vision;
+pub mod weights;
+
+use std::path::{Path, PathBuf};
+
+pub use pipeline::{Engine, Error, PageText, ReadOptions, Timings, read_pages};
+
+/// Metal source for all kernels, compiled once at startup (text.metal uses
+/// helpers defined in vision.metal).
+pub const KERNELS: &str = concat!(include_str!("kernels/vision.metal"), "\n", include_str!("kernels/text.metal"));
+
+/// Default model directory (LM Studio store, read-only).
+pub fn default_model_dir() -> PathBuf {
+    std::env::var_os("OVIS_MODEL_DIR").map_or_else(
+        || {
+            let home = std::env::var_os("HOME").unwrap_or_default();
+            Path::new(&home).join(".lmstudio/models/sahilchachra/ovisocr2-int8-mlx")
+        },
+        PathBuf::from,
+    )
+}
+
+/// Loaded model: device, mmapped weights, config and vision encoder.
+pub struct Model {
+    pub gpu: sys::Gpu,
+    pub cfg: config::Config,
+    pub vision: vision::Vision,
+    pub text: text::Text,
+    // Declared last so it drops after everything holding offsets into it.
+    pub weights: weights::Weights,
+}
+
+impl Model {
+    pub fn load(dir: &Path) -> Result<Model, String> {
+        let cfg = config::Config::load(dir)?;
+        let gpu = sys::Gpu::new(KERNELS)?;
+        let weights = weights::Weights::open(&gpu, &dir.join("model.safetensors"))?;
+        let vision = vision::Vision::new(&gpu, &weights, &cfg)?;
+        let text = text::Text::new(&gpu, &weights, &cfg)?;
+        Ok(Model { gpu, cfg, vision, text, weights })
+    }
+}

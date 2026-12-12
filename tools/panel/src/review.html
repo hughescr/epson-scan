@@ -1,0 +1,845 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="/*CSP*/">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reader panel review</title>
+<style>
+  :root { --fg:#1d1d1f; --muted:#6e6e73; --line:#d2d2d7; --accent:#0a66c2; --bg:#fbfbfd; --mark:#e8590c; --anchor:#1971c2; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.45 -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif; color:var(--fg); background:var(--bg); }
+  header { position:sticky; top:0; background:#fff; border-bottom:1px solid var(--line); padding:8px 16px; display:flex; gap:16px; align-items:center; z-index:2; }
+  header .grow { flex:1; }
+  .bar { height:6px; background:#eee; border-radius:3px; overflow:hidden; width:240px; }
+  .bar > div { height:100%; background:var(--accent); width:0; }
+  main { max-width:1500px; margin:0 auto; padding:16px; }
+  button { font:inherit; padding:6px 12px; border:1px solid var(--line); background:#fff; border-radius:6px; cursor:pointer; }
+  button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+  .muted { color:var(--muted); }
+  .badge { display:inline-block; padding:1px 8px; border-radius:10px; background:#eef; font-size:12px; margin-right:6px; }
+  .badge.count { background:#fde2e1; } .badge.digits { background:#fff3bf; } .badge.single { background:#e6fcf5; }
+  .badge.loc1 { background:#d3f9d8; } .badge.loc2 { background:#fff3bf; } .badge.loc3 { background:#ffe8cc; } .badge.loc4 { background:#ffe3e3; }
+  .crop { position:relative; display:inline-block; border:1px solid var(--line); background:#fff; max-width:100%; overflow:auto; }
+  .crop img { display:block; image-rendering:auto; }
+  .crop .mark { position:absolute; border:2px solid var(--mark); border-radius:2px; pointer-events:none; }
+  .crop .mark.span { border-style:dashed; background:rgba(232,89,12,0.08); }
+  .crop .zone { position:absolute; border:2px dashed var(--mark); background:rgba(232,89,12,0.06); border-radius:2px; pointer-events:none; }
+  .crop .anchor { position:absolute; border:2px solid var(--anchor); border-radius:2px; pointer-events:none; }
+  .crop .cell { position:absolute; border:2px dashed #2b8a3e; background:rgba(43,138,62,0.08); border-radius:2px; pointer-events:none; }
+  .question { font-size:17px; font-weight:600; margin:10px 0 4px; }
+  .question .cand { font-size:20px; background:#ffe8cc; padding:0 6px; border-radius:4px; }
+  .near { font-size:13px; color:var(--anchor); margin:2px 0 6px; }
+  .reopen { font-size:13px; background:#e7f5ff; border:1px solid #a5d8ff; border-radius:6px; padding:4px 10px; margin:4px 0; }
+  .row { font-family: ui-monospace, Menlo, monospace; background:#fff; border:1px solid var(--line); padding:6px 10px; margin:8px 0; display:flex; flex-wrap:wrap; gap:6px; align-items:baseline; }
+  .row .rcell { border:1px solid var(--line); border-radius:4px; padding:2px 8px; white-space:pre; }
+  .row .rcell.at { border:2px dashed #2b8a3e; background:#ebfbee; }
+  .row .head { width:100%; font-size:13px; color:var(--muted); }
+  .where { font-size:13px; color:var(--mark); margin:4px 0 8px; }
+  .where.loc1 { color:#2b8a3e; }
+  .requeue { font-size:13px; background:#fff9db; border:1px solid #ffe066; border-radius:6px; padding:4px 10px; margin:4px 0; }
+  .countnote { font-size:15px; font-weight:600; margin:4px 0 8px; }
+  .context { font-family: ui-monospace, Menlo, monospace; background:#fff; border:1px solid var(--line); padding:6px 10px; margin:8px 0; }
+  .context div { white-space:pre-wrap; }
+  .context b { background:#ffe8cc; }
+  .context .around { color:var(--muted); }
+  .context .sep { color:var(--anchor); padding:0 0.6em; }
+  .ctxnote { font-size:13px; color:var(--muted); }
+  .badge.audit { background:#e7f5ff; }
+  .audit-note { font-size:14px; background:#e7f5ff; border:1px solid #a5d8ff; border-radius:6px; padding:8px 12px; }
+  .aside-note { font-size:14px; background:#f1f3f5; border:1px solid var(--line); border-radius:6px; padding:8px 12px; }
+  ol.cands { list-style:none; padding:0; margin:8px 0; }
+  ol.cands li { display:flex; gap:12px; align-items:baseline; padding:6px 10px; border:1px solid var(--line); border-radius:6px; margin:4px 0; background:#fff; cursor:pointer; }
+  ol.cands li.chosen { border-color:var(--accent); box-shadow:0 0 0 2px #cfe2ff; }
+  .key { font-family: ui-monospace, Menlo, monospace; font-weight:600; min-width:1.6em; text-align:center; background:#f2f2f7; border-radius:4px; }
+  .cand { font-family: ui-monospace, Menlo, monospace; font-size:17px; white-space:pre; }
+  .who { font-size:12px; color:var(--muted); }
+  .other { display:none; margin:6px 0; } .other.open { display:block; }
+  .other input { font: 17px ui-monospace, Menlo, monospace; padding:4px 8px; width:420px; }
+  table.work { border-collapse:collapse; margin:8px 0 16px; } table.work td, table.work th { padding:3px 12px; border-bottom:1px solid var(--line); text-align:right; } table.work th:first-child, table.work td:first-child { text-align:left; }
+  .help { font-size:13px; color:var(--muted); }
+  textarea { width:100%; height:120px; font: 12px ui-monospace, Menlo, monospace; }
+  .hidden { display:none; }
+</style>
+</head>
+<body>
+<header>
+  <strong>Reader panel review</strong>
+  <span id="pos" class="muted"></span>
+  <span class="grow"></span>
+  <span id="done" class="muted"></span>
+  <div class="bar"><div id="progress"></div></div>
+  <button id="home">Overview (Esc)</button>
+  <button id="export">Export rulings</button>
+  <label><button id="importBtn">Import</button><input id="importFile" type="file" accept="application/json,.json" class="hidden"></label>
+  <button id="clear">Clear progress</button>
+</header>
+<main>
+  <section id="intro"></section>
+  <section id="item" class="hidden"></section>
+  <section id="exportBox" class="hidden">
+    <p>Rulings (also offered as a download): every ruling on this page, those made before included, in one file. Save it as <code>rulings.json</code> next to this page and run <code>panel apply-rulings</code>. The browser saves downloads with its usual permissions (often readable by other users of this computer); move the file next to this page, which only you can read.</p>
+    <textarea id="exportText" readonly></textarea>
+  </section>
+  <pre id="selftest" class="hidden"></pre>
+</main>
+<script id="data" type="application/json">/*DATA*/</script>
+<script>
+"use strict";
+const D = JSON.parse(document.getElementById("data").textContent);
+const PREFIX = "panel-review-";
+// The same key as every page of this review: rulings made on any of them
+// are seen here.
+const KEY = PREFIX + D.generation + "-" + D.review_id;
+const LAYOUT = 3;
+// The page scheme of this page: a ruling made here carries it. One made
+// before REASK_SCHEME on an item asked again (it.reopenable) leaves the item
+// open; a "wrong place shown" made before LOCATE_SCHEME saw the place earlier
+// location rules gave (placeChanged).
+const SCHEME = D.scheme;
+const REASK_SCHEME = D.reask_scheme;
+const LOCATE_SCHEME = D.locate_scheme;
+const UNREADABLE = "[?]";
+const FAMILY = {vision:"Apple Vision", paddle:"PaddleOCR-VL", ovis:"OvisOCR2", haiku:"Claude", sonnet:"Claude", opus:"Claude", luna:"OpenAI", terra:"OpenAI", sol:"OpenAI"};
+const items = D.items;
+let state = load();
+let cur = firstOpen(-1);
+if (state.layout === LAYOUT && Number.isInteger(state.pos) && state.pos >= 0 && state.pos < items.length) cur = state.pos;
+let otherOpen = false;
+
+// rulings: the current ruling per item; superseded: per item, the earlier
+// answers replaced on this page (or imported as such); extra: imported
+// superseded rulings for no item here, kept as they were. includeAside: the
+// items with no reliable location (class 4) and no ruling are set aside by
+// default; true brings them into the queue and the counts.
+function fresh() { return {rulings: {}, superseded: {}, extra: [], pos: null, layout: LAYOUT, includeAside: false}; }
+// The rulings embedded from the file (`panel review --rulings`) for items
+// with none in this browser; marked so the export gives them as the file has
+// them.
+function withPrior(s) {
+  if (!s.superseded || typeof s.superseded !== "object") s.superseded = {};
+  for (const k of Object.keys(s.superseded)) if (!Array.isArray(s.superseded[k])) s.superseded[k] = [s.superseded[k]];
+  if (!Array.isArray(s.extra)) s.extra = [];
+  if (typeof s.includeAside !== "boolean") s.includeAside = false;
+  for (const it of items) if (it.prior && !s.rulings[it.id]) s.rulings[it.id] = Object.assign({fromFile: true}, it.prior);
+  return s;
+}
+function load() {
+  let s = null;
+  try { s = JSON.parse(localStorage.getItem(KEY)); } catch (e) { s = null; }
+  return withPrior(s && typeof s.rulings === "object" && s.rulings ? s : fresh());
+}
+// Whole values (src/review/fragment.rs, the same rules): whitespace aside,
+// split back into the reference's tokens by least edit distance.
+// Whitespace as Rust's char::is_whitespace has it (Unicode White_Space).
+// (Code points, so the page's source holds none of these characters.)
+const WS_CODES = [0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20, 0x85, 0xA0, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007,
+  0x2008, 0x2009, 0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000];
+function isWs(c) { return WS_CODES.includes(c.codePointAt(0)); }
+function strip(s) { return Array.from(s).filter(c => !isWs(c)).join(""); }
+function norm(s) {
+  const words = [];
+  let w = "";
+  for (const c of Array.from(s)) { if (isWs(c)) { if (w) words.push(w); w = ""; } else w += c; }
+  if (w) words.push(w);
+  return words.join(" ");
+}
+function trim(s) { const c = Array.from(s); let a = 0, b = c.length; while (a < b && isWs(c[a])) a++; while (b > a && isWs(c[b - 1])) b--; return c.slice(a, b).join(""); }
+// The unreadable marker as one symbol while a whole value is split: a
+// Unicode noncharacter, never in interchanged text.
+const MARK = String.fromCharCode(0xFDD0);
+function keyText(k) { return k === "nothing" ? "" : k === "unreadable" ? UNREADABLE : k.startsWith("t:") ? k.slice(2) : k; }
+function levRow(rest, b) {
+  let prev = Array.from({length: b.length + 1}, (_, k) => k);
+  const out = new Array(rest.length + 1).fill(0);
+  out[0] = b.length;
+  rest.forEach((c, j) => {
+    const row = new Array(b.length + 1).fill(j + 1);
+    b.forEach((d, k) => { row[k + 1] = Math.min(prev[k] + (c !== d ? 1 : 0), prev[k + 1] + 1, row[k] + 1); });
+    out[j + 1] = row[b.length];
+    prev = row;
+  });
+  return out;
+}
+function split(whole, parts) {
+  const c = Array.from(strip(whole));
+  const ps = parts.map(p => Array.from(strip(p)));
+  if (!ps.length) return [];
+  if (c.join("") === ps.map(p => p.join("")).join("")) return ps.map(p => p.join(""));
+  if (c.length > 256) { const out = ps.map(() => ""); out[0] = c.join(""); return out; }
+  const n = c.length, m = ps.length, inf = Number.MAX_SAFE_INTEGER;
+  const cost = Array.from({length: m + 1}, () => new Array(n + 1).fill(inf));
+  const from = Array.from({length: m + 1}, () => new Array(n + 1).fill(0));
+  cost[0][0] = 0;
+  for (let i = 1; i <= m; i++) for (let a = 0; a <= n; a++) {
+    if (cost[i - 1][a] >= inf) continue;
+    levRow(c.slice(a), ps[i - 1]).forEach((d, len) => {
+      const total = cost[i - 1][a] + d;
+      if (total <= cost[i][a + len]) { cost[i][a + len] = total; from[i][a + len] = a; }
+    });
+  }
+  const cuts = new Array(m + 1).fill(n);
+  for (let i = m; i >= 1; i--) cuts[i - 1] = from[i][cuts[i]];
+  return ps.map((_, i) => c.slice(cuts[i], cuts[i + 1]).join(""));
+}
+function tokenAction(piece, keys, win, same) {
+  if (same && keys.includes(win)) return {action: "choose", choice: win};
+  if (!piece) return keys.includes("nothing") ? {action: "choose", choice: "nothing"} : {action: "absent"};
+  if (piece === UNREADABLE) return keys.includes("unreadable") ? {action: "choose", choice: "unreadable"} : {action: "unreadable"};
+  const k = keys.find(k => k.startsWith("t:") && strip(keyText(k)) === piece);
+  return k ? {action: "choose", choice: k} : {action: "other", text: piece};
+}
+// By code point, as Rust sorts strings (UTF-8 byte order).
+function cmpCp(a, b) {
+  const x = Array.from(a), y = Array.from(b);
+  for (let i = 0; i < Math.min(x.length, y.length); i++) { const d = x[i].codePointAt(0) - y[i].codePointAt(0); if (d) return d; }
+  return x.length - y.length;
+}
+function sortedKeys(it) { return it.cands.map(c => c.key).sort(cmpCp); }
+// A whole value's ruling for the item's own token; the unreadable marker is
+// one symbol, never cut, and a piece holding it makes the token unreadable.
+function wholeAction(it, whole) {
+  const f = it.frag;
+  const same = strip(whole) === strip(f.parts.join(""));
+  const sym = s => s.split(UNREADABLE).join(MARK);
+  let piece = split(sym(whole), f.parts.map(sym))[f.at] || "";
+  if (piece.includes(MARK)) piece = UNREADABLE;
+  const r = tokenAction(piece, sortedKeys(it), it.win_key, same);
+  r.whole = norm(whole);
+  return r;
+}
+function save() { state.pos = cur; state.layout = LAYOUT; try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) {} updateHeader(); }
+function clearProgress() {
+  const old = [];
+  for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k && k.startsWith(PREFIX)) old.push(k); }
+  for (const k of old) localStorage.removeItem(k);
+  state = withPrior(fresh()); cur = firstOpen(-1);
+  return old.length;
+}
+function el(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) { if (k === "class") e.className = v; else if (k === "style") e.style.cssText = v; else e.setAttribute(k, v); }
+  for (const k of kids) e.append(k);
+  return e;
+}
+// Open: no ruling yet; or marked "wrong place shown" on a page that showed
+// another place than this one, and located here (re-queued); or asked again
+// since REASK_SCHEME (it.reopenable) and ruled only before it.
+// Both follow the ruling, wherever it came from (embedded, imported or this
+// browser): the same rules as panel estimate and panel review.
+function stale(it, r) { return !!r && !!it.reopenable && (r.scheme || 1) < REASK_SCHEME; }
+// Whether a "wrong place shown" ruling surely saw another place than this
+// page shows, by the scheme of the page it was made on (place_changed in
+// Rust): from LOCATE_SCHEME on, these location rules; scheme 1 from a file,
+// the first page (the reference's own location), so the place must differ
+// from that; else the rules before these.
+function placeChanged(it, r) {
+  const s = r.scheme || 1;
+  if (s >= LOCATE_SCHEME) return false;
+  if (s <= 1 && !r.again) return !!it.moved_first;
+  return !!it.moved_earlier;
+}
+function placeAgain(it, r) { return !!r && !!it.locatable && r.action === "wrong_place" && placeChanged(it, r); }
+function isOpen(it) { const r = state.rulings[it.id]; return !r || placeAgain(it, r) || stale(it, r); }
+function isDone(it) { const r = state.rulings[it.id]; return !!r && r.action !== "skip" && !isOpen(it); }
+// Set aside: no reliable location (class 4) and no ruling to give. Unless
+// includeAside is on, these are out of the queue (next, previous, first open)
+// and of the open and progress counts. They get no ruling from the page: the
+// export holds only what was ruled, so they stay unanswered there; a ruling
+// on such an item (it then is not open) stays as it is and is counted.
+function asideItem(it) { return it.rank === 4 && !state.includeAside && isOpen(it); }
+// In the queue: open, and not set aside.
+function queued(it) { return isOpen(it) && !asideItem(it); }
+function asideCount() { return items.filter(asideItem).length; }
+// The items counted: all but those set aside.
+function countedTotal() { return items.length - asideCount(); }
+function firstOpen(after) { for (let j = after + 1; j < items.length; j++) if (queued(items[j])) return j; for (let j = 0; j <= after && j < items.length; j++) if (queued(items[j])) return j; return 0; }
+// Where Start, Resume and Enter go: the current item if it is in the queue,
+// else the next one; -1 when the queue is empty and nothing else is shown.
+function startAt() {
+  const j = queued(items[cur]) ? cur : firstOpen(cur);
+  if (queued(items[j])) return j;
+  return items.findIndex(it => !asideItem(it));
+}
+// Next and previous: the next item in that direction that is not set aside.
+function step(dir) {
+  for (let j = cur + dir; j >= 0 && j < items.length; j += dir) if (!asideItem(items[j])) { showItem(j); return; }
+  showItem(cur);
+}
+function setIncludeAside(on) { state.includeAside = !!on; save(); }
+function ruledCount() { return items.filter(isDone).length; }
+function bucketProgress(key) { const its = items.filter(it => it.bucket_key === key && !asideItem(it)); return [its.filter(isDone).length, its.length]; }
+function updateHeader() {
+  const n = ruledCount();
+  const total = countedTotal();
+  const aside = asideCount();
+  document.getElementById("done").textContent = n + " of " + total + " done" + (aside ? " · " + aside + " set aside" : "");
+  document.getElementById("progress").style.width = (total ? 100 * n / total : 0) + "%";
+  const it = items[cur];
+  let pos = "";
+  if (it && !document.getElementById("item").classList.contains("hidden")) {
+    const [d, t] = bucketProgress(it.bucket_key);
+    pos = "item " + (cur + 1) + " of " + items.length + " · " + it.bucket + ": " + d + " of " + t + " done";
+  }
+  document.getElementById("pos").textContent = pos;
+}
+function showIntro() {
+  document.getElementById("item").classList.add("hidden");
+  const s = document.getElementById("intro");
+  s.classList.remove("hidden");
+  s.replaceChildren();
+  const w = D.workload;
+  s.append(el("h2", {}, "Workload"));
+  s.append(el("p", {class: "audit-note"}, w.notes[0]));
+  const open = items.filter(queued).length;
+  s.append(el("p", {id: "summary"}, countedTotal() + " items on " + D.pages + " pages; " + ruledCount() + " done, " + open + " open: about " + Math.ceil(open * w.seconds_per_item / 60) + " minutes at " + w.seconds_per_item + " s an item."));
+  // Items with no reliable location and no ruling: set aside unless asked for.
+  const lost = items.filter(it => it.rank === 4 && isOpen(it)).length;
+  if (lost) {
+    const box = el("input", {type: "checkbox", id: "aside"});
+    box.checked = state.includeAside;
+    box.onchange = () => { setIncludeAside(box.checked); showIntro(); document.getElementById("aside").focus(); };
+    s.append(el("p", {class: "aside-note", id: "asideLine"},
+      el("span", {id: "asideText"}, state.includeAside ? "no reliable location: " + lost + " in the queue." : "set aside: " + lost + " with no reliable location."),
+      state.includeAside ? " " : " Left out of the queue and the counts; no ruling is recorded for them, so they stay unanswered in the export. ",
+      el("label", {}, box, " ask them too (bring them into the queue)")));
+  }
+  const re = items.filter(it => it.reopen || stale(it, state.rulings[it.id]));
+  if (re.length) s.append(el("p", {class: "reopen"}, re.length + " items answered on an earlier page are asked again with a new question (text present or absent, whole values); " + re.filter(isOpen).length + " of them are still open."));
+  const t = el("table", {class: "work"}, el("tr", {}, el("th", {}, "bucket"), el("th", {}, "exist"), el("th", {}, "shown"), el("th", {}, "done"), el("th", {}, "open"), el("th", {}, "pages"), el("th", {}, "what the sample can tell")));
+  // Audit strata first: they come first in the queue (after re-queued items).
+  const rows = w.buckets.filter(b => b.audit).concat(w.buckets.filter(b => !b.audit));
+  for (const b of rows) {
+    const its = items.filter(it => it.bucket_key === b.key);
+    t.append(el("tr", {}, el("td", {}, (b.audit ? "◆ " : "") + b.label), el("td", {}, String(b.exist)), el("td", {}, String(b.shown)), el("td", {}, String(its.filter(isDone).length)), el("td", {}, String(its.filter(queued).length)), el("td", {}, String(b.pages)), el("td", {}, b.ci)));
+  }
+  s.append(t);
+  const lt = el("table", {class: "work"}, el("tr", {}, el("th", {}, "located"), el("th", {}, "items"), el("th", {}, "open")));
+  const names = {exact: "1 exact", found: "1 word found", line: "2 on a located line", region: "3 between located words", unplaced: "4 no reliable location", whole: "4 cannot be located"};
+  for (const l of w.locations) lt.append(el("tr", {}, el("td", {}, names[l.key] || l.key), el("td", {}, String(l.items)), el("td", {}, String(items.filter(it => it.loc === l.key && queued(it)).length))));
+  s.append(lt);
+  for (const note of w.notes.slice(1)) s.append(el("p", {class: "muted"}, note));
+  s.append(el("p", {class: "help"}, "Disputes: 1–9 choose a reading · 0 none of these (type the text, Enter) · x not there · u unreadable · s skip. Audit (◆): c correct · w wrong (type the right text, Enter) · x not there · u unreadable · s skip. Text present or absent: y present here · 1–9 present but reads differently (pick a reading) · 0 type the reading · x not on the page here · u unreadable. Whole values: 1–9 choose a reading of the whole value · 0 type the whole value (Enter) · x not there · u unreadable; on an audit item c correct · w type the whole value. Green dashed: the table cell of the token. l wrong place shown: the crop does not show this token (counted apart, never as an answer); d on an item with no location (class 4): dismiss it as such (recorded like l). Unanswered items with no reliable location are set aside (left out of the queue and the counts, nothing recorded) until you tick the box above. Orange: the token (solid: its word; dashed: where it should be, or the area between two located words it is in); blue: located words it was placed from. Class 4 outlines nothing: search the page. Everywhere: → or j next · ← or k previous · n next open item · Esc overview. Progress is saved in this browser (Clear progress deletes it; rulings embedded in the page stay); export rulings.json to keep it."));
+  const go = el("button", {class: "primary", id: "start"}, ruledCount() ? "Resume (Enter)" : "Start (Enter)");
+  if (startAt() < 0) go.disabled = true;
+  go.onclick = () => { const j = startAt(); if (j >= 0) showItem(j); };
+  s.append(go);
+  updateHeader();
+}
+function contextBox(it) {
+  const box = el("div", {class: "context"});
+  for (const line of it.ctx || []) {
+    const row = el("div", {class: line.role === "own" ? "" : "around"});
+    line.cells.forEach((cell, c) => {
+      if (c > 0) row.append(el("span", {class: "sep"}, "│"));
+      cell.forEach((p, k) => {
+        if (k > 0) row.append(" ");
+        if (typeof p === "string") row.append(p); else row.append(el("b", {}, p.tok || "⟨here⟩"));
+      });
+    });
+    box.append(row);
+  }
+  return box;
+}
+function showItem(i) {
+  if (!items.length) return;
+  cur = Math.max(0, Math.min(i, items.length - 1));
+  otherOpen = false;
+  document.getElementById("intro").classList.add("hidden");
+  const s = document.getElementById("item");
+  s.classList.remove("hidden");
+  s.replaceChildren();
+  const it = items[cur];
+  const r = state.rulings[it.id];
+  s.append(el("div", {}, it.audit ? el("span", {class: "badge audit"}, "audit") : "", el("span", {class: "badge " + it.class}, it.class), el("span", {class: "badge " + (it.win_kind === "digits" ? "digits" : "")}, it.win_kind), el("span", {class: "badge loc" + it.rank}, "location " + it.rank), el("span", {class: "muted"}, "column " + it.kind + (it.order_uncertain ? " · line order uncertain" : "") + " · " + it.bucket + " · page " + it.page)));
+  const placeNote = placeAgain(it, r) ? "You marked this item “wrong place shown” on an earlier page; it is located now, at another place than that page showed. Please rule it again."
+    : r && r.action === "wrong_place" ? (!it.locatable ? "You marked this item “wrong place shown”; it still has no reliable location."
+      : "You marked this item “wrong place shown”; the place shown is the same as when you marked it.")
+    : it.requeue ? "Marked “wrong place shown” before; ruled again here." : null;
+  if (placeNote) s.append(el("div", {class: "requeue"}, placeNote));
+  if (it.reopen || stale(it, r)) s.append(el("div", {class: "reopen"}, stale(it, r) ? "Asked again: you answered this item on an earlier page, under another question. Please answer it again; your earlier answer is kept in the export, marked superseded." : "Asked again; answered on this page."));
+  if (it.table) s.append(el("div", {class: "ctxnote"}, "In a table (" + it.table_why.join(", ") + "): only the value at this place is asked, not the order of the reference's line."));
+  const img = D.images[it.img];
+  if (img) {
+    const box = el("div", {class: "crop"});
+    box.append(el("img", {src: img.src, width: String(img.w), height: String(img.h), alt: "page crop"}));
+    const at = (r, pad) => "left:" + (r[0] - pad) + "px;top:" + (r[1] - pad) + "px;width:" + (r[2] + 2 * pad) + "px;height:" + (r[3] + 2 * pad) + "px";
+    if (it.cell) box.append(el("div", {class: "cell", style: at(it.cell, 5)}));
+    for (const z of it.zone || []) box.append(el("div", {class: "zone", style: at(z, 2)}));
+    for (const a of it.anchors || []) box.append(el("div", {class: "anchor", style: at(a, 3)}));
+    if (it.mark) box.append(el("div", {class: "mark" + (it.mark_kind === "span" ? " span" : ""), style: at(it.mark, 3)}));
+    s.append(box);
+  }
+  if (it.where) s.append(el("div", {class: "where" + (it.rank === 1 ? " loc1" : "")}, it.where));
+  if (it.count_note) s.append(el("div", {class: "countnote"}, "What differs: " + it.count_note));
+  if (it.row) s.append(rowBox(it.row));
+  else if (it.ctx) s.append(contextBox(it));
+  if (it.ctx_note) s.append(el("div", {class: "ctxnote"}, it.ctx_note));
+  const ol = el("ol", {class: "cands"});
+  const again = placeAgain(it, r) || stale(it, r);
+  const chosen = r && !again;
+  const q = it.q;
+  const opt = (id, key, text) => el("li", id ? {id: id} : {}, el("span", {class: "key"}, key), el("span", {}, text));
+  if (q === "frag") {
+    const f = it.frag;
+    const ref = el("span", {class: "cand"});
+    f.parts.forEach((p, k) => { if (k > 0) ref.append(" "); ref.append(k === f.at ? el("b", {}, p || "⟨nothing⟩") : p); });
+    s.append(el("p", {class: "question"}, "What is the whole value here? The readers cut it into tokens differently."));
+    s.append(el("p", {}, "The reference reads it as ", ref, " (" + f.n + " tokens; this item's token in bold). Answer for the whole value; your answer is kept for the bold token."));
+    if (it.audit) {
+      const ok = opt("correct", "c", "correct: the whole value is " + f.ref);
+      if (chosen && r.action === "choose" && r.choice === it.win_key && r.whole === norm(f.ref)) ok.classList.add("chosen");
+      ok.onclick = () => rule(wholeAction(it, f.ref));
+      ol.append(ok);
+      ol.append(opt("none", "w", "wrong: type the whole value"));
+    } else {
+      f.cands.forEach((c, k) => {
+        const li = el("li", {}, el("span", {class: "key"}, String(k + 1)), el("span", {class: "cand"}, c.label), el("span", {class: "who"}, who(c.readers)));
+        if (chosen && sameAct(r, c.act)) li.classList.add("chosen");
+        li.onclick = () => choose(k);
+        ol.append(li);
+      });
+      ol.append(opt("none", "0", "none of these: type the whole value"));
+    }
+  } else if (q === "presence" && showKey(it)) {
+    const k0 = showKey(it);
+    s.append(el("p", {class: "question"}, "Is this text on the page at about this place? ", el("span", {class: "cand"}, keyText(k0))));
+    const near = (it.near || []).map((n, j) => n ? (j ? "after: " : "before: ") + "“" + n + "”" : null).filter(Boolean);
+    if (near.length) s.append(el("div", {class: "near"}, "The located words its place was found from, outlined in blue: " + near.join(" · ")));
+    const yes = opt("present", "y", "present here");
+    if (chosen && r.action === "choose" && r.choice === k0) yes.classList.add("chosen");
+    yes.onclick = () => rule({action: "choose", choice: k0});
+    ol.append(yes);
+    it.cands.forEach((c, k) => {
+      if (!c.key.startsWith("t:") || c.key === k0) return;
+      const li = el("li", {}, el("span", {class: "key"}, String(k + 1)), el("span", {}, "present but reads "), el("span", {class: "cand"}, c.label), el("span", {class: "who"}, who(c.readers)));
+      if (chosen && r.action === "choose" && r.choice === c.key) li.classList.add("chosen");
+      li.onclick = () => choose(k);
+      ol.append(li);
+    });
+    ol.append(opt("none", "0", "present but reads otherwise: type it"));
+  } else if (it.audit) {
+    s.append(el("p", {}, "The reference says the marked word is ", el("span", {class: "cand"}, it.context_token), ". Is it?"));
+    const ok = opt("correct", "c", "correct");
+    if (chosen && r.action === "choose") ok.classList.add("chosen");
+    ok.onclick = () => rule({action: "choose", choice: it.win_key});
+    ol.append(ok);
+    ol.append(opt("none", "w", "wrong: type the right text"));
+  } else {
+    it.cands.forEach((c, k) => {
+      const li = el("li", {}, el("span", {class: "key"}, String(k + 1)), el("span", {class: "cand"}, c.label), el("span", {class: "who"}, who(c.readers)));
+      if (chosen && r.action === "choose" && r.choice === c.key) li.classList.add("chosen");
+      li.onclick = () => choose(k);
+      ol.append(li);
+    });
+    ol.append(opt("none", "0", "none of these"));
+  }
+  ol.append(opt("absent", "x", q === "presence" ? "not on the page here" : "not there"));
+  ol.append(opt("unr", "u", "unreadable"));
+  ol.append(opt("skip", "s", "skip"));
+  ol.append(opt("place", "l", "wrong place shown"));
+  if (it.rank === 4) ol.append(opt("dismiss", "d", "cannot be located: dismiss"));
+  s.append(ol);
+  ol.querySelector("#place").onclick = () => rule({action: "wrong_place"});
+  if (it.rank === 4) ol.querySelector("#dismiss").onclick = () => rule({action: "wrong_place", dismissed: true});
+  ol.querySelector("#none").onclick = openOther;
+  ol.querySelector("#absent").onclick = absent;
+  ol.querySelector("#unr").onclick = () => rule({action: "unreadable"});
+  ol.querySelector("#skip").onclick = () => rule({action: "skip"});
+  const other = el("div", {class: "other", id: "otherBox"});
+  const input = el("input", {id: "otherText", type: "text", placeholder: q === "frag" ? "the whole value as printed, Enter to save" : "the text as printed, Enter to save"});
+  if (r && r.whole) input.value = r.whole; else if (r && r.action === "other") input.value = r.text;
+  other.append(input);
+  s.append(other);
+  if (r) s.append(el("p", {class: "muted"}, (again ? "ruled before: " : "ruled: ") + said(it, r)));
+  save();
+}
+function who(readers) {
+  const fams = {};
+  for (const rd of readers || []) (fams[FAMILY[rd] || rd] = fams[FAMILY[rd] || rd] || []).push(rd);
+  return Object.entries(fams).map(([f, rs]) => f + ": " + rs.join(", ")).join(" · ");
+}
+// The text a presence item asks about: the winner when it is a text, else
+// the first text candidate.
+function showKey(it) { return it.win_key && it.win_key.startsWith("t:") ? it.win_key : (it.cands.find(c => c.key.startsWith("t:")) || {}).key; }
+function sameAct(r, a) { return r.action === a.action && (r.choice || null) === (a.choice || null) && (r.text || null) === (a.text || null) && (r.whole || null) === (a.whole || null); }
+function said(it, r) {
+  const k = r.action === "choose" ? it.cands.findIndex(c => c.key === r.choice) : -1;
+  const s = r.action === "choose" ? (it.audit ? (r.choice === it.win_key ? "correct" : "reading " + (k + 1)) : it.q === "presence" && r.choice === showKey(it) ? "present here" : "reading " + (k + 1))
+    : r.action === "other" && it.audit ? "wrong" : r.action === "wrong_place" ? (r.dismissed ? "cannot be located (dismissed)" : "wrong place shown") : r.action;
+  return s + (r.text ? " “" + r.text + "”" : "") + (r.whole ? " · whole value “" + r.whole + "”" : "");
+}
+function rowBox(row) {
+  const box = el("div", {class: "row"});
+  if (row.header) box.append(el("div", {class: "head"}, "column header: " + row.header));
+  row.cells.forEach((c, k) => box.append(el("span", {class: "rcell" + (k === row.at ? " at" : "")}, c)));
+  return box;
+}
+function openOther() {
+  otherOpen = true;
+  document.getElementById("otherBox").classList.add("open");
+  document.getElementById("otherText").focus();
+}
+function choose(k) {
+  const it = items[cur];
+  if (it.q === "frag") { if (!it.audit && k < it.frag.cands.length) rule(Object.assign({}, it.frag.cands[k].act)); return; }
+  if (it.audit || k >= it.cands.length) return;
+  // A presence item lists only the other texts.
+  if (it.q === "presence" && showKey(it) && (!it.cands[k].key.startsWith("t:") || it.cands[k].key === showKey(it))) return;
+  rule({action: "choose", choice: it.cands[k].key});
+}
+// "Not there": the whole value is not there, for a fragment its own token.
+function absent() { const it = items[cur]; rule(it.q === "frag" ? wholeAction(it, "") : {action: "absent"}); }
+function typed(t) { const it = items[cur]; rule(it.q === "frag" ? wholeAction(it, t) : {action: "other", text: t}); }
+// A ruling object compared field by field, whatever its key order.
+function canon(x) { return JSON.stringify(x, Object.keys(x).sort()); }
+// Add a ruling to a list unless the list holds it already.
+function addOnce(list, x) { const k = canon(x); if (!list.some(y => canon(y) === k)) list.push(x); }
+function rule(r) {
+  const it = items[cur];
+  const prev = state.rulings[it.id];
+  // An earlier answer to a question asked again is kept, superseded.
+  if (stale(it, prev)) addOnce(state.superseded[it.id] = state.superseded[it.id] || [], outOf(it, prev));
+  r.again = true;
+  r.scheme = SCHEME;
+  if (r.whole === "") delete r.whole;
+  state.rulings[it.id] = r;
+  save();
+  const next = firstOpen(cur);
+  if (queued(items[next])) showItem(next); else showIntro();
+}
+function nextOpen() {
+  const j = firstOpen(cur);
+  if (queued(items[j])) showItem(j); else showIntro();
+}
+function rulingOut(it, r) {
+  const x = {page: it.page, sig: it.sig, sig_n: it.sig_n, bucket: it.bucket_key, cands: it.cands.map(c => c.key), action: r.action};
+  if (r.action === "choose") x.choice = r.choice;
+  if (r.action === "other") x.text = r.text;
+  if (Number.isInteger(r.scheme) && r.scheme > 1) x.scheme = r.scheme;
+  if (typeof r.whole === "string" && r.whole) x.whole = r.whole;
+  return x;
+}
+// A ruling in the file's form: an embedded one not changed here exactly as
+// the file has it.
+function outOf(it, r) {
+  if (r.fromFile && it.prior_raw && it.prior && sameAct(r, it.prior) && (r.scheme || 1) === (it.prior.scheme || 1)) return it.prior_raw;
+  return rulingOut(it, r);
+}
+function exportJson() {
+  const out = [];
+  const seen = new Set();
+  for (const it of items) {
+    const r = state.rulings[it.id];
+    if (!r) continue;
+    out.push(outOf(it, r));
+    seen.add(it.page + "\u0000" + it.sig);
+  }
+  // Rulings of the embedded file that are for no item here, kept as they were.
+  for (const x of D.carry || []) if (!seen.has(x.page + "\u0000" + x.sig)) out.push(x);
+  // Earlier answers: the embedded file's list as it is, then those imported
+  // or answered again here that it does not hold.
+  const sup = Array.isArray(D.superseded) ? D.superseded.slice() : [];
+  for (const x of state.extra) addOnce(sup, x);
+  for (const it of items) for (const x of state.superseded[it.id] || []) addOnce(sup, x);
+  const file = {format: D.format, generation: D.generation, review_id: D.review_id, frame: D.frame, rulings: out};
+  if (sup.length || Array.isArray(D.superseded)) file.superseded = sup;
+  return JSON.stringify(file, null, 1);
+}
+function doExport() {
+  const json = exportJson();
+  const box = document.getElementById("exportBox");
+  box.classList.remove("hidden");
+  document.getElementById("exportText").value = json;
+  const a = el("a", {href: "data:application/json;charset=utf-8," + encodeURIComponent(json), download: "rulings.json"});
+  document.body.append(a); a.click(); a.remove();
+}
+function sameKeys(a, b) { return Array.isArray(b) && JSON.stringify(a.slice().sort()) === JSON.stringify(b.slice().sort()); }
+function importJson(text) {
+  const v = JSON.parse(text);
+  if (!v || v.format !== D.format) throw new Error("not a rulings file of format " + D.format);
+  const bySig = new Map(items.map(it => [it.sig, it]));
+  const same = v.generation === D.generation;
+  let n = 0, unmatched = 0, rebound = 0, sup = 0;
+  const parse = (x) => {
+    const it = x && bySig.get(x.sig);
+    const keys = it ? it.cands.map(c => c.key) : [];
+    if (!it || it.page !== x.page || !sameKeys(keys, x.cands) || (!same && (x.sig_n !== 1 || it.sig_n !== 1))) return null;
+    let r;
+    if (x.action === "choose") { if (!keys.includes(x.choice)) return null; r = {action: "choose", choice: x.choice}; }
+    else if (x.action === "other" && typeof x.text === "string" && trim(x.text)) r = {action: "other", text: trim(x.text)};
+    else if (["unreadable", "skip", "absent", "wrong_place"].includes(x.action)) r = {action: x.action};
+    else return null;
+    // A scheme or whole value of the wrong type: the ruling does not match
+    // (as panel refuses it), rather than losing the field.
+    if (x.scheme !== undefined && x.scheme !== null) {
+      if (!Number.isInteger(x.scheme) || x.scheme < 1 || x.scheme > SCHEME) return null;
+      if (x.scheme > 1) r.scheme = x.scheme;
+    }
+    if (x.whole !== undefined && x.whole !== null) {
+      if (typeof x.whole !== "string" || !trim(x.whole)) return null;
+      r.whole = trim(x.whole);
+    }
+    return [it, r];
+  };
+  for (const x of Array.isArray(v.rulings) ? v.rulings : []) {
+    const p = parse(x);
+    if (!p) { unmatched++; continue; }
+    state.rulings[p[0].id] = p[1];
+    n++;
+    if (!same) rebound++;
+  }
+  // Superseded rulings: kept apart from the current ones, every one of them.
+  for (const x of Array.isArray(v.superseded) ? v.superseded : []) {
+    if (!x || typeof x !== "object") continue;
+    const p = parse(x);
+    if (p) addOnce(state.superseded[p[0].id] = state.superseded[p[0].id] || [], rulingOut(p[0], p[1]));
+    else addOnce(state.extra, x);
+    sup++;
+  }
+  save();
+  return {imported: n, stale: unmatched, rebound: rebound, superseded: sup};
+}
+document.getElementById("home").onclick = showIntro;
+document.getElementById("export").onclick = doExport;
+document.getElementById("clear").onclick = () => { if (confirm("Delete the rulings saved in this browser for this and older reviews? Export them first to keep them. Rulings embedded in this page stay.")) { clearProgress(); showIntro(); } };
+document.getElementById("importBtn").onclick = () => document.getElementById("importFile").click();
+document.getElementById("importFile").onchange = (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  const rd = new FileReader();
+  rd.onload = () => { try { const r = importJson(rd.result); alert("Imported " + r.imported + " rulings" + (r.rebound ? " (" + r.rebound + " from an earlier reference)" : "") + (r.stale ? "; " + r.stale + " did not match this review" : "")); showIntro(); } catch (err) { alert("Import failed: " + err.message); } };
+  rd.readAsText(f);
+};
+document.addEventListener("keydown", (e) => {
+  const inItem = !document.getElementById("item").classList.contains("hidden");
+  if (otherOpen && e.target && e.target.id === "otherText") {
+    if (e.key === "Enter") { const t = trim(e.target.value); if (t) typed(t); e.preventDefault(); }
+    if (e.key === "Escape") { otherOpen = false; document.getElementById("otherBox").classList.remove("open"); e.preventDefault(); }
+    return;
+  }
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (!inItem) { if (e.key === "Enter") { const j = startAt(); if (j >= 0) showItem(j); e.preventDefault(); } return; }
+  const it = items[cur];
+  const audit = it.audit;
+  const pres = it.q === "presence" && showKey(it);
+  if (!audit && /^[1-9]$/.test(e.key)) { choose(Number(e.key) - 1); e.preventDefault(); }
+  else if (e.key === (audit ? "w" : "0")) { openOther(); e.preventDefault(); }
+  else if (audit && e.key === "c") rule(it.q === "frag" ? wholeAction(it, it.frag.ref) : {action: "choose", choice: it.win_key});
+  else if (pres && e.key === "y") rule({action: "choose", choice: showKey(it)});
+  else if (e.key === "x") absent();
+  else if (e.key === "u") rule({action: "unreadable"});
+  else if (e.key === "s") rule({action: "skip"});
+  else if (e.key === "l") rule({action: "wrong_place"});
+  else if (e.key === "d" && it.rank === 4) rule({action: "wrong_place", dismissed: true});
+  else if (e.key === "ArrowRight" || e.key === "j") step(1);
+  else if (e.key === "ArrowLeft" || e.key === "k") step(-1);
+  else if (e.key === "n") nextOpen();
+  else if (e.key === "Escape") showIntro();
+});
+function selftest() {
+  const key = (k, target) => (target || document).dispatchEvent(new KeyboardEvent("keydown", {key: k, bubbles: true}));
+  clearProgress();
+  const priors = items.filter(it => it.prior).length;
+  const aside = asideTest(key);
+  // The keys below walk the queue, and every item of the test page has no
+  // location: they are put in the queue.
+  setIncludeAside(true);
+  // Disputes, from the first open dispute item: choose, unreadable, type, skip.
+  showItem(items.findIndex(it => it.q === "dispute" && isOpen(it)));
+  key("1");
+  key("u");
+  key("0");
+  const input = document.getElementById("otherText"); input.value = "Typed text"; key("Enter", input);
+  key("s");
+  // The audit: the first open audit item correct, the next one not there.
+  showItem(items.findIndex(it => it.audit && isOpen(it)));
+  key("c");
+  key("x");
+  // The first item still open: the crop shows the wrong place.
+  const free = items.findIndex(it => isOpen(it));
+  if (free >= 0) { showItem(free); key("l"); }
+  // An item that cannot be located: dismissed with d.
+  const lost = items.findIndex(it => it.rank === 4 && isOpen(it));
+  if (lost >= 0) { showItem(lost); key("d"); }
+  const first = exportJson();
+  const saved = localStorage.getItem(KEY) !== null;
+  const cleared = clearProgress();
+  const afterClear = localStorage.getItem(KEY) === null && items.filter(it => state.rulings[it.id] && !it.prior).length === 0;
+  const r = importJson(first);
+  const second = exportJson();
+  // The page's text is data: no item text became markup or script.
+  const shown = items.map(it => it.context_token).concat(items.flatMap(it => it.cands.map(c => c.label)));
+  const sup = supersedeTest();
+  const out = document.getElementById("selftest");
+  out.textContent = JSON.stringify({
+    supersede: sup, aside: aside,
+    export: JSON.parse(first), roundtrip: first === second, imported: r.imported, stale: r.stale, items: items.length, pages: D.pages,
+    saved: saved, cleared: cleared, afterClear: afterClear, scripts: document.scripts.length, pwned: typeof window.PWNED !== "undefined",
+    hostile: shown.filter(t => typeof t === "string" && t.includes("<\/script>")).length, priors: priors,
+    order: items.map(it => it.id), requeue: items.filter(it => it.requeue).map(it => it.id),
+    splits: SPLITS.map(([w, p]) => split(w, p)), frag: fragCheck(),
+    acts: ACTS.map(([w, at, keys, win]) => wholeAction({frag: {parts: ["12/", "15/16"], at: at}, cands: keys.map(k => ({key: k})), win_key: win}, w)),
+  });
+  out.classList.remove("hidden");
+}
+// Items with no reliable location, set aside, on a fresh state with the items'
+// locations made so for the test (the even ones located, the odd ones class
+// 4; put back after): the default leaves the odd ones out of the queue and
+// the counts and next and previous skip them; the box brings them back; no
+// ruling is made by either; one ruled while they are in the queue stays
+// counted and exported when they are set aside again; the choice is saved
+// with the progress, and a state stored before it existed reads as off.
+function asideTest(key) {
+  clearProgress();
+  const ranks = items.map(it => it.rank);
+  items.forEach((it, k) => { it.rank = k % 2 ? 4 : 3; });
+  const rulingsOut = () => JSON.parse(exportJson()).rulings.length;
+  const line = () => { showIntro(); const p = document.getElementById("asideText"); return p ? p.textContent : null; };
+  const counts = () => {
+    showIntro();
+    return {aside: asideCount(), queued: items.filter(queued).length, counted: countedTotal(), done: ruledCount(), rulings: rulingsOut(),
+      header: document.getElementById("done").textContent, summary: document.getElementById("summary").textContent};
+  };
+  const res = {};
+  res.off = counts();
+  res.off.line = line();
+  res.off.first = firstOpen(-1);
+  // Next and previous from the first item, and past either end.
+  showItem(0); key("ArrowRight"); res.nextFromFirst = cur;
+  key("ArrowRight"); res.nextAgain = cur;
+  key("ArrowLeft"); res.previous = cur;
+  key("ArrowLeft"); res.previousFromFirst = cur;
+  key("n"); res.n = cur;
+  const last = items.length - 1 - (items.length % 2 ? 0 : 1);
+  showItem(last); key("ArrowRight"); res.pastEnd = [last, cur];
+  showIntro();
+  // The box on the overview brings them back.
+  const box = document.getElementById("aside");
+  res.box = {present: !!box, checked: !!box && box.checked};
+  if (box) { box.checked = true; box.dispatchEvent(new Event("change")); }
+  res.on = counts();
+  res.on.line = line();
+  res.on.stored = JSON.parse(localStorage.getItem(KEY)).includeAside;
+  showItem(0); key("ArrowRight"); res.nextFromFirstOn = cur;
+  // Ruled while in the queue, then set aside again: the ruling stays.
+  showItem(1);
+  rule({action: "wrong_place", dismissed: true});
+  setIncludeAside(false);
+  res.ruled = counts();
+  res.ruled.line = line();
+  res.ruled.ruling = state.rulings[items[1].id] ? state.rulings[items[1].id].action : null;
+  // The saved state read again (a reload), and one stored before the choice existed.
+  const saved = JSON.parse(localStorage.getItem(KEY));
+  setIncludeAside(true);
+  res.reload = load().includeAside;
+  localStorage.setItem(KEY, JSON.stringify({rulings: {}, superseded: {}, extra: [], pos: null, layout: LAYOUT}));
+  res.legacy = load().includeAside;
+  res.savedBefore = saved.includeAside;
+  items.forEach((it, k) => { it.rank = ranks[k]; });
+  clearProgress();
+  return res;
+}
+// An item asked again, made so for the test (on a fresh state, put back
+// after): an earlier answer (scheme 1, imported) leaves it open; answering
+// keeps the earlier one superseded, once however often it is answered; the
+// export and an import of it keep both, once each.
+function supersedeTest() {
+  const it = items.find(x => x.q === "dispute" && !x.audit);
+  if (!it) return null;
+  const was = it.reopenable;
+  clearProgress();
+  it.reopenable = true;
+  const old = {format: D.format, generation: D.generation, review_id: D.review_id, frame: D.frame,
+    rulings: [{page: it.page, sig: it.sig, sig_n: it.sig_n, cands: it.cands.map(c => c.key), action: "absent"}]};
+  importJson(JSON.stringify(old));
+  const openBefore = isOpen(it);
+  showItem(items.indexOf(it));
+  rule({action: "unreadable"});
+  showItem(items.indexOf(it));
+  rule({action: "skip"});
+  const ex = JSON.parse(exportJson());
+  clearProgress();
+  importJson(JSON.stringify(ex));
+  const again = JSON.parse(exportJson());
+  const res = {openBefore: openBefore, openAfter: isOpen(it), superseded: (ex.superseded || []).map(x => x.action), current: ex.rulings.map(x => x.action),
+    scheme: ex.rulings.map(x => x.scheme || 1), reimported: (again.superseded || []).length, reexported: again.rulings.length};
+  it.reopenable = was;
+  clearProgress();
+  return res;
+}
+// Invented whole values against invented reference parts; the test compares
+// each split with the Rust one (fragment::split).
+function CH(n) { return String.fromCodePoint(n); }
+const SPLITS = [["12/15/16", ["12/", "15/16"]], ["12 / 15/16", ["12/", "15/16"]], ["12/15/17", ["12/", "15/16"]], ["$1,204.00", ["$", "1,204.00"]],
+  ["AB-1234", ["AB-", "12", "34"]], ["ABX1234", ["AB-", "1234"]], ["", ["a", "b"]], ["x", ["abc", "def"]], ["Zürich 8001", ["Zür", "ich8001"]],
+  ["a" + CH(0xA0) + "b", ["a", "b"]], ["a" + CH(0xFEFF) + "b", ["a", "b"]], ["a" + CH(0x85) + "b", ["a", "b"]],
+  [CH(0x1D7D9) + CH(0x1D7DA), [CH(0x1D7D9), CH(0x1D7DA)]]];
+// Typed whole values for a token of the invented group "12/" "15/16": the
+// answer for the token (whole value, place, candidates, winner).
+const ACTS = [["12/15/16", 0, ["t:12/", "t:12/15/16"], "t:12/"], ["18/15/16", 0, ["t:12/", "t:12/15/16"], "t:12/"], ["12/", 1, ["nothing", "t:15/16"], "t:15/16"],
+  ["12/", 1, ["t:15/16"], "t:15/16"], ["12/ 15/17", 1, ["nothing", "t:15/16", "t:15/17"], "t:15/16"], ["12/[?]", 1, ["unreadable", "t:15/16"], "t:15/16"],
+  ["[?] 15/16", 0, ["unreadable", "t:12/"], "t:12/"], ["[?]", 1, ["nothing", "t:15/16"], "t:15/16"], ["12/" + CH(0xFEFF) + "15/16", 0, ["t:12/", "t:12/" + CH(0xFEFF)], "t:12/"]];
+// Every reading of every whole-value item: the page's answer from its own
+// split against the one built with the page (Rust); the mismatches.
+function fragCheck() {
+  let n = 0, bad = 0;
+  for (const it of items) {
+    if (it.q !== "frag") continue;
+    for (const c of it.frag.cands) {
+      if (!c.act.whole) continue;
+      n++;
+      const a = wholeAction(it, c.label);
+      if (!sameAct(a, c.act)) bad++;
+    }
+  }
+  return {readings: n, mismatches: bad};
+}
+// The real page, counts only (no text, no names): done and open per bucket,
+// the queue's order as runs of groups, and the export with no changes
+// against the rulings embedded.
+function selftestCounts() {
+  const group = it => it.rank === 4 ? "no location" : it.requeue ? "re-queued" : it.reopen ? "asked again" : it.audit ? "audit" : "dispute";
+  const runs = [];
+  for (const it of items) { const g = group(it); if (runs.length && runs[runs.length - 1][0] === g) runs[runs.length - 1][1]++; else runs.push([g, 1]); }
+  const buckets = {};
+  for (const it of items) {
+    const b = buckets[it.bucket_key] = buckets[it.bucket_key] || {items: 0, done: 0, open: 0, skipped: 0, reopen: 0, reopen_open: 0, frag: 0, presence_q: 0, table: 0, row: 0};
+    b.items++; b.done += isDone(it) ? 1 : 0; b.open += isOpen(it) ? 1 : 0;
+    const r = state.rulings[it.id];
+    b.skipped += r && r.action === "skip" && !isOpen(it) ? 1 : 0;
+    b.reopen += it.reopen ? 1 : 0; b.reopen_open += it.reopen && isOpen(it) ? 1 : 0;
+    b.frag += it.q === "frag" ? 1 : 0; b.presence_q += it.q === "presence" ? 1 : 0; b.table += it.table ? 1 : 0; b.row += it.row ? 1 : 0;
+  }
+  // The export against the file embedded, ruling by ruling as the file has
+  // them (every field), and its superseded list.
+  const ex = JSON.parse(exportJson());
+  const embedded = items.filter(it => it.prior_raw).map(it => it.prior_raw).concat(D.carry || []);
+  const same = (x, y) => x.length === y.length && x.map(canon).sort().every((k, i) => k === y.map(canon).sort()[i]);
+  const first = items[firstOpen(-1)];
+  const out = document.getElementById("selftest");
+  out.textContent = JSON.stringify({
+    items: items.length, done: ruledCount(), open: items.filter(isOpen).length, priors: items.filter(it => it.prior).length,
+    aside: asideCount(), queued: items.filter(queued).length, counted: countedTotal(), include_aside: state.includeAside,
+    carry: (D.carry || []).length, superseded_in: (D.superseded || []).length, exported: ex.rulings.length,
+    superseded_out: (ex.superseded || []).length, export_is_input: same(ex.rulings, embedded),
+    superseded_is_input: Array.isArray(D.superseded) ? same(ex.superseded || [], D.superseded) : ex.superseded === undefined,
+    queue: runs, first_open_group: first ? group(first) : null, cur_is_first_open: items[cur] === first, buckets: buckets, frag: fragCheck(),
+    scheme: SCHEME,
+  });
+  out.classList.remove("hidden");
+}
+// A page built with rulings (`--rulings`): they open as done, the first
+// item shown is the first open one, and the export holds every one of them.
+function selftestPrior() {
+  const out = document.getElementById("selftest");
+  out.textContent = JSON.stringify({
+    export: JSON.parse(exportJson()), priors: items.filter(it => it.prior).length, done: ruledCount(),
+    open: items.filter(isOpen).length, first: items[firstOpen(-1)] ? items[firstOpen(-1)].id : null, cur: items[cur] ? items[cur].id : null,
+    requeue: items.filter(it => it.requeue).map(it => it.id), order: items.map(it => it.id),
+  });
+  out.classList.remove("hidden");
+}
+if (location.hash === "#selftest") selftest(); else if (location.hash === "#selftest-prior") selftestPrior(); else if (location.hash === "#selftest-counts") selftestCounts(); else showIntro();
+</script>
+</body>
+</html>

@@ -1,0 +1,75 @@
+[package]
+name = "panel"
+version = "0.1.0"
+edition = "2024"
+description = "Collects independent full-page readings of the private OCR test pages from nine readers and reports how far they agree"
+license = "GPL-3.0-or-later"
+publish = false
+
+# Standalone: not a member of the root scand workspace, and scand does not
+# depend on it. GPL because it links engine/lookup-draft (GPL-3.0-or-later).
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "panel"
+path = "src/main.rs"
+
+[dependencies]
+# Apple Vision (`scand::vision`), the layout step (`scand::layout`), the two
+# local engines through scand's own pipeline (`scand::pipeline::prepare`), the
+# image decode and scaling (`scand::imageio`), the reading cleaner
+# (`scand::reader::sanitise`) and the word aligner (`scand::correct::Aligner`).
+scand = { path = "../.." }
+# The drafters and the model's tokenizer of `panel draft`: the same code the
+# Ovis engine drafts with while it decodes (GPL-3.0-or-later, depends on
+# neither).
+lookup-draft = { path = "../../engine/lookup-draft" }
+# The run log (JSONL) and the Claude Code CLI's stream-json lines.
+serde_json = "1"
+# Base64 of the page image in the CLI's stdin line (the version scand uses).
+base64 = "0.23"
+# Signals the CLI's whole process group on a deadline without `unsafe` (the
+# version and features scand uses).
+rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
+# One plain-HTTP GET of the local proxy's health page, for the Codex quota stop
+# (the version scand uses; loopback only, no TLS).
+ureq = { version = "3", default-features = false }
+# Tokens are compared in Unicode NFC (composed and decomposed forms of the
+# same text are one candidate).
+unicode-normalization = "0.1"
+# The reference's generation id, image fingerprints and review signatures.
+sha2 = "0.11"
+# O_NOFOLLOW for the run log (the version scand's dependencies lock).
+libc = "0.2"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Pixel counts, word counts and token counts: casts between them are
+# deliberate and bounded.
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+cast_lossless = "allow"
+too_many_lines = "allow"
+# A measurement tool, not a library: no public-API documentation ceremony.
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+similar_names = "allow"
+# Prose names such as OpenAI and OvisOCR2 are not code.
+doc_markdown = "allow"
+many_single_char_names = "allow"
+
+[profile.release]
+opt-level = 3
+
+[profile.test]
+opt-level = 2

@@ -1,0 +1,40 @@
+# Which page tags a variant type needs, wants or avoids (see pages.tsv for the tags).
+#   needs   every page carrying the type has one of these tags (the stage is meaningless elsewhere)
+#   wants   at least one of the type's pages has one of these tags (the stage is invisible on large clean type)
+#   avoids  no page carrying the type has any of these tags
+#   pinned  optional fifth column: the type fits only a few pages, so its entries are not counted in the per-page
+#           balance (those pages carry them on top of their share of the others)
+# The key is a stage name (all three severities), mix:<recipe> (mix:random covers both random mixes) or the key
+# of one orientation variant type (turn90, mixed270, exif5: one type each, no severity).
+# Stages and mixes not listed impose nothing.
+#
+# key	needs	wants	avoids
+resample_dpi	-	small_print	-
+jpeg_quality	-	small_print	-
+defocus	-	small_print	-
+broken_strokes	-	small_print	-
+colour_mode	-	small_print	-
+ink_bleed	-	small_print	-
+motion_blur	-	small_print	-
+salt_pepper	-	small_print	-
+thermal_fade	receipt	-	-
+dot_matrix	listing	-	-
+punch_holes	-	-	receipt
+staples	-	-	receipt
+mix:thermal_receipt	receipt	-	-
+mix:dot_matrix_listing	listing	-	-
+mix:stapled_bundle	-	-	receipt
+mix:annotated	-	-	receipt
+turn90	-	-	-
+turn180	-	-	-
+turn270	-	-	-
+mixed90	block	-	-
+mixed270	block	-	-
+exif1	exif	-	-	pinned
+exif2	exif	-	-	pinned
+exif3	exif	-	-	pinned
+exif4	exif	-	-	pinned
+exif5	exif	-	-	pinned
+exif6	exif	-	-	pinned
+exif7	exif	-	-	pinned
+exif8	exif	-	-	pinned

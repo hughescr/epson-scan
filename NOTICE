@@ -1,0 +1,148 @@
+scand
+Copyright 2026 Craig R. Hughes
+
+Licences
+--------
+
+The main program (the root crate, `scand`) and the tools in tools/corpus,
+tools/synth and spikes/vision-objc2 are licensed under the Apache License,
+Version 2.0 (LICENSE).
+
+engine/ovis, engine/paddle, engine/lookup-draft and tools/panel are licensed
+under the GNU General Public License, version 3 or (at your option) any later
+version (the LICENSE file in each of those directories), because they contain
+code adapted from erisinky (below); tools/panel links engine/lookup-draft.
+scand runs the two engines as separate processes over a pipe (ovis-serve,
+paddle-serve) and links none of their code.
+
+Third-party work used in this repository
+----------------------------------------
+
+erisinky
+  https://github.com/Eriskii/erisinky
+  Licence: GPL-3.0-or-later
+  Used: the Metal compute wrapper in engine/ovis/src/sys.rs and
+  engine/paddle/src/sys.rs; the argmax kernels in engine/paddle/src/text.metal;
+  the BPE merge loop in engine/lookup-draft/src/bpe.rs.
+
+MLX, Apple Inc.
+  https://github.com/ml-explore/mlx
+  Licence: MIT (text below)
+  Used, in engine/ovis and engine/paddle: the structure of the steel GEMM and
+  attention kernels, the summation order of the quantised matrix-vector
+  product (qmv), the numerics of 8-bit affine dequantisation, and the erff
+  polynomial of mlx/backend/metal/kernels/erf.h (from Norbert Juffa, below).
+
+mlx-vlm, Prince Canuma
+  https://github.com/Neywa-Labs/mlx-vlm
+  Licence: MIT (text below)
+  Used: the packed Dk=128 Gated DeltaNet scan kernel of
+  mlx_vlm/models/qwen3_5/gated_delta.py (version 0.8.3), ported to
+  engine/ovis/src/kernels/text.metal. mlx-vlm vendors that kernel from
+  mlx-lm.
+
+mlx-lm, Apple Inc.
+  https://github.com/ml-explore/mlx-lm
+  Licence: MIT (text below)
+  Used: through mlx-vlm, the origin of the Gated DeltaNet scan kernel above.
+
+Pillow
+  https://github.com/python-pillow/Pillow
+  Licence: MIT-CMU (notice below)
+  Used: the 8-bit bicubic resample (libImaging/Resample.c), ported to
+  engine/ovis/src/preprocess.rs and engine/paddle/src/preprocess.rs.
+
+Hugging Face transformers
+  https://github.com/huggingface/transformers
+  Licence: Apache-2.0
+  Used: smart_resize of qwen2_vl/image_processing_qwen2_vl.py (as mlx-vlm
+  runs it), ported to engine/ovis/src/preprocess.rs.
+
+PaddleOCR-VL processor code, PaddlePaddle Authors
+  https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.8
+  Licence: Apache-2.0
+  Used: smart_resize of image_processing_paddleocr_vl.py, ported to
+  engine/paddle/src/preprocess.rs.
+
+OvisOCR2, ATH-MaaS
+  https://huggingface.co/ATH-MaaS/OvisOCR2
+  Licence: Apache-2.0
+  Used: the model card's prompt (engine/ovis/src/prompt.rs) and output
+  post-processing (engine/ovis/src/tokenizer.rs).
+
+erff polynomial, Norbert Juffa
+  https://stackoverflow.com/a/35148199
+  Licence: CC BY-SA 4.0
+  Used, through MLX: the erf of engine/ovis/src/kernels/vision.metal and
+  engine/paddle/src/kernels.metal.
+
+Models (not part of this repository)
+------------------------------------
+
+The engines read model weights that are downloaded separately and are
+governed by their own licences:
+
+  sahilchachra/ovisocr2-int8-mlx (Apache-2.0), a conversion of
+  ATH-MaaS/OvisOCR2 (Apache-2.0), based on Qwen/Qwen3.5-0.8B (Apache-2.0).
+
+  mlx-community/PaddleOCR-VL-1.8-8bit (Apache-2.0), a conversion of
+  PaddlePaddle/PaddleOCR-VL-1.8 (Baidu, Apache-2.0).
+
+MIT License (MLX, mlx-lm, mlx-vlm)
+----------------------------------
+
+MLX: Copyright © 2023 Apple Inc.
+mlx-lm: Copyright © Apple Inc.
+mlx-vlm: Copyright © 2025 Prince Canuma
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Pillow licence (MIT-CMU)
+------------------------
+
+The Python Imaging Library (PIL) is
+
+    Copyright © 1997-2011 by Secret Labs AB
+    Copyright © 1995-2011 by Fredrik Lundh and contributors
+
+Pillow is the friendly PIL fork. It is
+
+    Copyright © 2010 by Jeffrey 'Alex' Clark and contributors
+
+Like PIL, Pillow is licensed under the open source MIT-CMU License:
+
+By obtaining, using, and/or copying this software and/or its associated
+documentation, you agree that you have read, understood, and will comply
+with the following terms and conditions:
+
+Permission to use, copy, modify and distribute this software and its
+documentation for any purpose and without fee is hereby granted,
+provided that the above copyright notice appears in all copies, and that
+both that copyright notice and this permission notice appear in supporting
+documentation, and that the name of Secret Labs AB or the author not be
+used in advertising or publicity pertaining to distribution of the software
+without specific, written prior permission.
+
+SECRET LABS AB AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS
+SOFTWARE, INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS.
+IN NO EVENT SHALL SECRET LABS AB OR THE AUTHOR BE LIABLE FOR ANY SPECIAL,
+INDIRECT OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
+LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE
+OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+PERFORMANCE OF THIS SOFTWARE.
