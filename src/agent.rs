@@ -1,21 +1,35 @@
-//! The `LaunchAgent`: `scand install-agent` and `scand uninstall-agent`.
+//! The `LaunchAgent`'s property list: what launchd runs at login.
 //!
-//! A `LaunchAgent` is a per-user background program that launchd starts at login
-//! and keeps running (`DESIGN.md` "Components"). This module writes (or
-//! removes) `~/Library/LaunchAgents/<label>.plist` and tells the owner the
-//! `launchctl` commands to run. It never runs `launchctl` itself.
+//! A `LaunchAgent` is a per-user background program that launchd starts at
+//! login and keeps running (`DESIGN.md` "Components"). This module makes and
+//! writes (or removes) `~/Library/LaunchAgents/<label>.plist`; `scand
+//! install` ([`crate::install`]) loads it.
+//!
+//! # What the plist says
+//!
+//! * `ProgramArguments`: the installed `scand daemon --log-file <log>`.
+//! * `RunAtLoad`: start at login (and when loaded).
+//! * `KeepAlive` `{SuccessfulExit = false}`: start it again whenever it ends
+//!   other than by a clean stop (a crash, a signal, an error exit), at most
+//!   once every `ThrottleInterval` ([`THROTTLE_SECONDS`]); a clean stop
+//!   (exit status 0, after `SIGTERM`) is left stopped.
+//! * `ProcessType` `Interactive`: no CPU or I/O throttling. A job's reading
+//!   is work the owner is waiting for; launchd's default for an agent
+//!   applies "light resource limits" that throttle CPU and I/O.
+//! * `LimitLoadToSessionType` `Aqua`: only in the owner's graphical login
+//!   session, where the Desktop and notifications are.
+//! * `StandardOutPath`, `StandardErrorPath`: the log file.
+//! * `ExitTimeOut`: the daemon's shutdown wait plus [`EXIT_MARGIN`] seconds,
+//!   so launchd does not kill a job that is still releasing the scanner.
 //!
 //! # Refusals
 //!
-//! Every path written into the plist or printed (the program, the config
-//! file, the log file, the plist) must be valid UTF-8 without control
-//! characters: such a path is refused, never altered. The printed
-//! `launchctl` commands quote their arguments for the shell. The plist is
-//! written to a uniquely named temporary file created exclusively, then
-//! renamed into place. The `LaunchAgents` and log directories must be owned
-//! by this user and not writable by group or others, and the log file must
-//! not be a symlink. launchd's `ExitTimeOut` is the daemon's shutdown wait
-//! plus [`EXIT_MARGIN`] seconds.
+//! Every path written into the plist (the program, the config file, the log
+//! file, the plist) must be valid UTF-8 without control characters: such a
+//! path is refused, never altered. The plist is written to a uniquely named
+//! temporary file created exclusively, then renamed into place. The
+//! `LaunchAgents` and log directories must be owned by this user and not
+//! writable by group or others, and the log file must not be a symlink.
 
 use std::fs::{self, DirBuilder};
 use std::io::{self, Write};
@@ -38,22 +52,27 @@ pub const LOGS_RELATIVE: &str = "Library/Logs/scand";
 /// The log file's name (standard output and standard error share it).
 pub const LOG_FILE: &str = "scand.log";
 
+/// What launchd's `ExitTimeOut` adds to the daemon's shutdown wait, in
+/// seconds.
+pub const EXIT_MARGIN: u64 = 30;
+
+/// The least time between two starts of the daemon, in seconds: a daemon
+/// that cannot start (a broken configuration) is tried again twice a
+/// minute, not continuously.
+pub const THROTTLE_SECONDS: u64 = 30;
+
 /// What the plist runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentSpec {
     pub label: String,
-    /// The program: this executable.
+    /// The program: the installed `scand`.
     pub exe: PathBuf,
-    /// `--config FILE`, if the owner gave one.
+    /// `--config FILE`, if one was given.
     pub config: Option<PathBuf>,
     pub log_file: PathBuf,
     /// launchd's `ExitTimeOut`, in seconds: how long it waits after SIGTERM.
     pub exit_timeout: u64,
 }
-
-/// What launchd's `ExitTimeOut` adds to the daemon's shutdown wait, in
-/// seconds.
-pub const EXIT_MARGIN: u64 = 30;
 
 /// `text` as XML character data or an attribute-free string element. The
 /// text has passed [`usable_text`]: no control characters.
@@ -73,7 +92,8 @@ fn escape(text: &str) -> String {
 }
 
 /// A path as text, if it is UTF-8 without control characters.
-fn usable_text(path: &Path) -> Option<&str> {
+#[must_use]
+pub fn usable_text(path: &Path) -> Option<&str> {
     path.to_str()
         .filter(|text| !text.chars().any(char::is_control))
 }
@@ -95,7 +115,12 @@ pub fn shell_quote(text: &str) -> String {
 /// The plist as XML text.
 #[must_use]
 pub fn plist_xml(spec: &AgentSpec) -> String {
-    let mut args = vec![spec.exe.to_string_lossy().into_owned(), "daemon".to_owned()];
+    let mut args = vec![
+        spec.exe.to_string_lossy().into_owned(),
+        "daemon".to_owned(),
+        "--log-file".to_owned(),
+        spec.log_file.to_string_lossy().into_owned(),
+    ];
     if let Some(config) = &spec.config {
         args.push("--config".to_owned());
         args.push(config.to_string_lossy().into_owned());
@@ -121,7 +146,16 @@ pub fn plist_xml(spec: &AgentSpec) -> String {
          \x20   <key>RunAtLoad</key>\n\
          \x20   <true/>\n\
          \x20   <key>KeepAlive</key>\n\
-         \x20   <true/>\n\
+         \x20   <dict>\n\
+         \x20       <key>SuccessfulExit</key>\n\
+         \x20       <false/>\n\
+         \x20   </dict>\n\
+         \x20   <key>ThrottleInterval</key>\n\
+         \x20   <integer>{THROTTLE_SECONDS}</integer>\n\
+         \x20   <key>ProcessType</key>\n\
+         \x20   <string>Interactive</string>\n\
+         \x20   <key>LimitLoadToSessionType</key>\n\
+         \x20   <string>Aqua</string>\n\
          \x20   <key>StandardOutPath</key>\n\
          \x20   <string>{log}</string>\n\
          \x20   <key>StandardErrorPath</key>\n\
@@ -135,18 +169,71 @@ pub fn plist_xml(spec: &AgentSpec) -> String {
     )
 }
 
-/// What an install or uninstall did, for the tests and the caller.
-#[derive(Debug, PartialEq, Eq)]
+/// Where the agent's files go below a home directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
     pub plist_path: PathBuf,
     pub log_dir: PathBuf,
 }
 
-/// Why an install or uninstall failed.
+impl Plan {
+    /// The agent's files below `home`.
+    #[must_use]
+    pub fn below(home: &Path) -> Self {
+        Self {
+            plist_path: home.join(AGENTS_RELATIVE).join(format!("{LABEL}.plist")),
+            log_dir: home.join(LOGS_RELATIVE),
+        }
+    }
+
+    /// The log file.
+    #[must_use]
+    pub fn log_file(&self) -> PathBuf {
+        self.log_dir.join(LOG_FILE)
+    }
+
+    /// The plist that runs `exe` (and reads `config`, if given), checked: a
+    /// path that is not UTF-8 or holds a control character is refused.
+    ///
+    /// # Errors
+    /// [`AgentError::BadPath`], [`AgentError::NoExe`] for a relative program.
+    pub fn spec(
+        &self,
+        exe: &Path,
+        config: Option<&Path>,
+        shutdown_wait_secs: u64,
+    ) -> Result<AgentSpec, AgentError> {
+        if !exe.is_absolute() {
+            return Err(AgentError::NoExe(io::ErrorKind::InvalidInput));
+        }
+        let spec = AgentSpec {
+            label: LABEL.to_owned(),
+            exe: exe.to_path_buf(),
+            config: config.map(Path::to_path_buf),
+            log_file: self.log_file(),
+            exit_timeout: shutdown_wait_secs.saturating_add(EXIT_MARGIN),
+        };
+        for path in [
+            Some(spec.exe.as_path()),
+            spec.config.as_deref(),
+            Some(spec.log_file.as_path()),
+            Some(self.plist_path.as_path()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if usable_text(path).is_none() {
+                return Err(AgentError::BadPath(path.to_path_buf()));
+            }
+        }
+        Ok(spec)
+    }
+}
+
+/// Why writing or removing the agent failed.
 #[derive(Debug)]
 pub enum AgentError {
-    NoHome,
-    /// The executable's path is not known.
+    /// The program's path is not absolute.
     NoExe(io::ErrorKind),
     /// A path is not valid UTF-8, or holds a control character.
     BadPath(PathBuf),
@@ -164,8 +251,7 @@ pub enum AgentError {
 impl std::fmt::Display for AgentError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NoHome => f.write_str("there is no home directory (HOME is not set)"),
-            Self::NoExe(kind) => write!(f, "cannot find this program's own path ({kind})"),
+            Self::NoExe(kind) => write!(f, "the program's path is not usable ({kind})"),
             Self::BadPath(path) => write!(
                 f,
                 "{}: the path is not UTF-8 or holds a control character; it is refused",
@@ -178,117 +264,6 @@ impl std::fmt::Display for AgentError {
 }
 
 impl std::error::Error for AgentError {}
-
-/// `install-agent [--dry-run] [--config FILE]` below `home`, running `exe`.
-/// A dry run prints the plist and the commands and writes nothing.
-///
-/// # Errors
-/// [`AgentError`].
-pub fn install(
-    home: Option<&Path>,
-    exe: &Path,
-    config: Option<&Path>,
-    uid: u32,
-    shutdown_wait_secs: u64,
-    dry_run: bool,
-    out: &mut dyn Write,
-) -> Result<Plan, AgentError> {
-    let home = home.ok_or(AgentError::NoHome)?;
-    if !exe.is_absolute() {
-        return Err(AgentError::NoExe(io::ErrorKind::InvalidInput));
-    }
-    let plan = plan_for(home);
-    let spec = AgentSpec {
-        label: LABEL.to_owned(),
-        exe: exe.to_path_buf(),
-        config: config.map(Path::to_path_buf),
-        log_file: plan.log_dir.join(LOG_FILE),
-        exit_timeout: shutdown_wait_secs.saturating_add(EXIT_MARGIN),
-    };
-    for path in [
-        Some(spec.exe.as_path()),
-        spec.config.as_deref(),
-        Some(spec.log_file.as_path()),
-        Some(plan.plist_path.as_path()),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if usable_text(path).is_none() {
-            return Err(AgentError::BadPath(path.to_path_buf()));
-        }
-    }
-    let plist_text = shell_quote(usable_text(&plan.plist_path).unwrap_or_default());
-    let xml = plist_xml(&spec);
-    let say = |result: io::Result<()>| result.map_err(|e| io_error(&plan.plist_path, e));
-    if dry_run {
-        say(writeln!(
-            out,
-            "dry run: nothing is written, nothing is loaded.\n"
-        ))?;
-    } else {
-        write_plist(&plan, &xml)?;
-        say(writeln!(out, "Wrote {}.", plan.plist_path.display()))?;
-        say(writeln!(out, "The agent runs {} daemon.", exe.display()))?;
-    }
-    say(writeln!(out, "Agent file: {}", plan.plist_path.display()))?;
-    say(writeln!(out, "Log file:   {}", spec.log_file.display()))?;
-    // The Apple name model's helper must sit beside the program the agent
-    // runs; say whether it does, and what to copy if not.
-    match exe.parent().map(crate::namegen::apple::locate) {
-        Some(Ok(helper)) => say(writeln!(out, "Name model helper: {}\n", helper.display()))?,
-        Some(Err(why)) => say(writeln!(
-            out,
-            "Name model helper: {why}\n  Copy {} from the build's target/release/ next to {} \
-             (without it, documents get the default name).\n",
-            crate::namegen::apple::HELPER_NAME,
-            exe.display()
-        ))?,
-        None => say(writeln!(out))?,
-    }
-    if dry_run {
-        say(writeln!(out, "{xml}"))?;
-    }
-    say(writeln!(
-        out,
-        "To start the agent now and at every login, run:\n  launchctl bootstrap gui/{uid} {plist_text}\n\n\
-         To stop it and unload it, run:\n  launchctl bootout gui/{uid}/{LABEL}"
-    ))?;
-    Ok(plan)
-}
-
-/// `uninstall-agent` below `home`.
-///
-/// # Errors
-/// [`AgentError`].
-pub fn uninstall(home: Option<&Path>, uid: u32, out: &mut dyn Write) -> Result<Plan, AgentError> {
-    let home = home.ok_or(AgentError::NoHome)?;
-    let plan = plan_for(home);
-    let say = |result: io::Result<()>| result.map_err(|e| io_error(&plan.plist_path, e));
-    match fs::remove_file(&plan.plist_path) {
-        Ok(()) => say(writeln!(out, "Removed {}.", plan.plist_path.display()))?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => say(writeln!(
-            out,
-            "The agent is not installed ({} does not exist).",
-            plan.plist_path.display()
-        ))?,
-        Err(e) => return Err(io_error(&plan.plist_path, e)),
-    }
-    say(writeln!(
-        out,
-        "If the agent is loaded, stop it and unload it with:\n  launchctl bootout gui/{uid}/{LABEL}\n\
-         The logs in {} are kept.",
-        plan.log_dir.display()
-    ))?;
-    Ok(plan)
-}
-
-fn plan_for(home: &Path) -> Plan {
-    Plan {
-        plist_path: home.join(AGENTS_RELATIVE).join(format!("{LABEL}.plist")),
-        log_dir: home.join(LOGS_RELATIVE),
-    }
-}
 
 fn io_error(path: &Path, source: io::Error) -> AgentError {
     AgentError::Io {
@@ -311,7 +286,10 @@ fn trust_error(path: &Path, e: io::Error) -> AgentError {
 
 /// Create the log directory and write the plist: whole, to a uniquely named
 /// temporary file created exclusively, then renamed over any older one.
-fn write_plist(plan: &Plan, xml: &str) -> Result<(), AgentError> {
+///
+/// # Errors
+/// [`AgentError`].
+pub fn write_plist(plan: &Plan, xml: &str) -> Result<(), AgentError> {
     static SERIAL: AtomicU64 = AtomicU64::new(0);
     let uid = current_uid();
     DirBuilder::new()
@@ -320,7 +298,7 @@ fn write_plist(plan: &Plan, xml: &str) -> Result<(), AgentError> {
         .create(&plan.log_dir)
         .map_err(|e| io_error(&plan.log_dir, e))?;
     check_private_dir(&plan.log_dir, uid).map_err(|e| trust_error(&plan.log_dir, e))?;
-    let log_file = plan.log_dir.join(LOG_FILE);
+    let log_file = plan.log_file();
     match fs::symlink_metadata(&log_file) {
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(AgentError::Untrusted {
@@ -362,6 +340,18 @@ fn write_plist(plan: &Plan, xml: &str) -> Result<(), AgentError> {
         return Err(io_error(&plan.plist_path, e));
     }
     Ok(())
+}
+
+/// Remove the plist; `false` if there was none.
+///
+/// # Errors
+/// [`AgentError::Io`] when it is there and cannot be removed.
+pub fn remove_plist(plan: &Plan) -> Result<bool, AgentError> {
+    match fs::remove_file(&plan.plist_path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(io_error(&plan.plist_path, e)),
+    }
 }
 
 #[cfg(test)]

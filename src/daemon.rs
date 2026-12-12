@@ -13,7 +13,8 @@
 //! * [`recover`]: start-up recovery of spools an earlier run left behind
 //!   (run by the start-up worker).
 //! * [`logfile`]: the log file's rotation.
-//! * [`cli`]: the command line (`daemon`, `install-agent`, `uninstall-agent`).
+//! * [`cli`]: the command line (`daemon`; the service is installed by
+//!   [`crate::install`]).
 //!
 //! # Observations become events
 //!

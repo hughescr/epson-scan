@@ -1,5 +1,5 @@
-//! The commands `scand daemon`, `scand install-agent` and
-//! `scand uninstall-agent`.
+//! The command `scand daemon` (`scand install`, which sets it up as a
+//! `LaunchAgent`, is in [`crate::install`]).
 //!
 //! ```text
 //! scand daemon [--config FILE] [--print-config] [--observe-only] [--duration SECS]
@@ -24,8 +24,6 @@
 //!              [--keep-spool] [--on-failure publish-partial|keep-spool]
 //!              [--blank-check show-through|ocr|pixels]
 //!              [--blank-threshold X] [--strict]
-//! scand install-agent [--dry-run] [--config FILE]
-//! scand uninstall-agent
 //! ```
 //!
 //! The settings of `daemon` are those of `scand scan` and `scand process`
@@ -74,16 +72,15 @@
 //!
 //! # Exit status
 //!
-//! 0 after a stop, `--print-config`, or a finished `install-agent`; 1 when
-//! the daemon cannot start (the output directory, Bonjour, the signal
-//! handlers) or an agent file cannot be written; 2 for a wrong command line
-//! or configuration; 8 when the restart after a Vision read that hung
-//! failed (launchd then starts the daemon again).
+//! 0 after a stop or `--print-config`; 1 when the daemon cannot start (the
+//! output directory, Bonjour, the signal handlers); 2 for a wrong command
+//! line or configuration; 8 when a restart the job worker asked for failed
+//! (launchd then starts the daemon again).
 
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -95,8 +92,7 @@ use signal_hook::flag;
 use super::jobs::ObserveJobs;
 use super::process_jobs::{ChildLaunch, ProcessJobs, Startup};
 use super::{Clock, Daemon, Log, Parts, Shutdown};
-use crate::agent;
-use crate::config::{Config, ConfigError, DaemonArgs, Raw, load, parse_flags};
+use crate::config::{Config, DaemonArgs, load, parse_flags};
 use crate::discover::mdns::MdnsDiscovery;
 use crate::discover::{Discovery, Endpoint, StaticHost};
 use crate::escl::https::HttpsStatusClient;
@@ -132,9 +128,6 @@ const DAEMON_USAGE: &str = "usage: scand daemon [--config FILE] [--print-config]
 [--allow-damaged-vision] [--recover-missed | --no-recover-missed] [--bleed-through remove|keep]\n  \
 [--pdf-images layered|recompressed|original] [--pdf-edges sharp|soft|soft2]\n  \
 [--vision-timeout SECS]";
-
-const INSTALL_USAGE: &str = "usage: scand install-agent [--dry-run] [--config FILE]";
-const UNINSTALL_USAGE: &str = "usage: scand uninstall-agent";
 
 /// What a command needs from the process around it.
 pub struct Env {
@@ -484,126 +477,4 @@ pub(super) fn register_signals(stop: &Arc<AtomicBool>) -> io::Result<()> {
         flag::register(signal, Arc::clone(stop))?;
     }
     Ok(())
-}
-
-/// The path as an absolute one (relative to the current directory).
-fn absolute(path: &Path) -> io::Result<PathBuf> {
-    std::path::absolute(path)
-}
-
-/// Run `scand install-agent`.
-pub fn run_install(args: &[OsString], env: &Env, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
-    let mut dry_run = false;
-    let mut config: Option<PathBuf> = None;
-    let mut rest = args.iter();
-    while let Some(arg) = rest.next() {
-        match arg.to_str() {
-            Some("--dry-run") => dry_run = true,
-            Some("--config") => match rest.next() {
-                Some(path)
-                    if let Err(why) = crate::pipeline::cli::check_value("--config", path) =>
-                {
-                    return usage_error(err, "install-agent", &why, INSTALL_USAGE);
-                }
-                Some(path) if config.is_none() => match absolute(Path::new(path)) {
-                    Ok(path) => config = Some(path),
-                    Err(e) => {
-                        let _ = writeln!(err, "scand install-agent: --config: {e}");
-                        return EXIT_USAGE;
-                    }
-                },
-                Some(_) => {
-                    return usage_error(
-                        err,
-                        "install-agent",
-                        "--config was given twice",
-                        INSTALL_USAGE,
-                    );
-                }
-                None => {
-                    return usage_error(
-                        err,
-                        "install-agent",
-                        "--config needs a value",
-                        INSTALL_USAGE,
-                    );
-                }
-            },
-            other => {
-                let shown = other.map_or_else(|| "an argument".to_owned(), str::to_owned);
-                return usage_error(
-                    err,
-                    "install-agent",
-                    &format!("unexpected {shown}"),
-                    INSTALL_USAGE,
-                );
-            }
-        }
-    }
-    // A configuration the daemon would refuse is refused here, not at the
-    // next login.
-    let check = DaemonArgs {
-        config: config.clone(),
-        print_config: false,
-        observe_only: false,
-        duration: None,
-        log_file: None,
-        flags: Raw::default(),
-    };
-    let checked = match load(&check, env.home.as_deref()) {
-        Ok(checked) => checked,
-        Err(e) => {
-            let _ = writeln!(
-                err,
-                "scand install-agent: the configuration is not usable: {e}"
-            );
-            return if matches!(e, ConfigError::Read { .. } | ConfigError::Untrusted { .. }) {
-                EXIT_FAILED
-            } else {
-                EXIT_USAGE
-            };
-        }
-    };
-    if env.exe.components().any(|c| c.as_os_str() == "target") {
-        let _ = writeln!(
-            err,
-            "scand install-agent: warning: {} looks like a build directory; \
-             a rebuild changes or removes it. Install a copy first (see the README).",
-            env.exe.display()
-        );
-    }
-    match agent::install(
-        env.home.as_deref(),
-        &env.exe,
-        config.as_deref(),
-        env.uid,
-        checked.shutdown_wait.as_secs(),
-        dry_run,
-        out,
-    ) {
-        Ok(_) => 0,
-        Err(e) => {
-            let _ = writeln!(err, "scand install-agent: {e}");
-            EXIT_FAILED
-        }
-    }
-}
-
-/// Run `scand uninstall-agent`.
-pub fn run_uninstall(args: &[OsString], env: &Env, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
-    if let Some(arg) = args.first() {
-        return usage_error(
-            err,
-            "uninstall-agent",
-            &format!("unexpected {}", arg.to_string_lossy()),
-            UNINSTALL_USAGE,
-        );
-    }
-    match agent::uninstall(env.home.as_deref(), env.uid, out) {
-        Ok(_) => 0,
-        Err(e) => {
-            let _ = writeln!(err, "scand uninstall-agent: {e}");
-            EXIT_FAILED
-        }
-    }
 }

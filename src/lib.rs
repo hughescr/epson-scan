@@ -47,6 +47,7 @@ pub mod esci2;
 pub mod escl;
 pub mod filemeta;
 pub mod imageio;
+pub mod install;
 pub mod layout;
 pub mod missed;
 pub mod namegen;

@@ -1,5 +1,6 @@
-//! The `LaunchAgent` plist and install/uninstall under a temporary home. Never
-//! the real one: every function takes the home directory it works below.
+//! The `LaunchAgent` plist, written and removed under a temporary home.
+//! Never the real one: every function takes the home directory it works
+//! below. The plist is checked by macOS's own `plutil`, never loaded.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -8,17 +9,18 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use super::{AgentError, AgentSpec, LABEL, LOG_FILE, install, plist_xml, uninstall};
+use super::{AgentError, AgentSpec, LABEL, LOG_FILE, Plan, plist_xml, remove_plist, write_plist};
 use crate::testdir::Scratch;
 
 const EXE: &str = "/Applications/scand/scand";
+const LOG: &str = "/Users/Shared/Library/Logs/scand/scand.log";
 
 fn spec(exe: &str, config: Option<&str>) -> AgentSpec {
     AgentSpec {
         label: LABEL.to_owned(),
         exe: PathBuf::from(exe),
         config: config.map(PathBuf::from),
-        log_file: PathBuf::from("/Users/Shared/Library/Logs/scand/scand.log"),
+        log_file: PathBuf::from(LOG),
         exit_timeout: 630,
     }
 }
@@ -53,10 +55,6 @@ fn plist_as_json(xml: &str) -> Value {
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
-fn text(out: Vec<u8>) -> String {
-    String::from_utf8(out).unwrap()
-}
-
 #[test]
 fn the_plist_is_valid_and_has_the_keys_launchd_needs() {
     let xml = plist_xml(&spec(EXE, None));
@@ -67,19 +65,24 @@ fn the_plist_is_valid_and_has_the_keys_launchd_needs() {
     assert!(xml.contains("<!DOCTYPE plist"), "{xml}");
     let json = plist_as_json(&xml);
     assert_eq!(json["Label"], "com.hughescr.scand");
-    assert_eq!(json["ProgramArguments"], serde_json::json!([EXE, "daemon"]));
+    assert_eq!(
+        json["ProgramArguments"],
+        serde_json::json!([EXE, "daemon", "--log-file", LOG])
+    );
     assert_eq!(json["RunAtLoad"], true);
-    assert_eq!(json["KeepAlive"], true);
+    // Started again after a crash or an error exit, not after a clean stop,
+    // and at most twice a minute.
     assert_eq!(
-        json["StandardOutPath"],
-        "/Users/Shared/Library/Logs/scand/scand.log"
+        json["KeepAlive"],
+        serde_json::json!({"SuccessfulExit": false})
     );
-    assert_eq!(
-        json["StandardErrorPath"],
-        "/Users/Shared/Library/Logs/scand/scand.log"
-    );
+    assert_eq!(json["ThrottleInterval"], 30);
+    assert_eq!(json["ProcessType"], "Interactive");
+    assert_eq!(json["LimitLoadToSessionType"], "Aqua");
+    assert_eq!(json["StandardOutPath"], LOG);
+    assert_eq!(json["StandardErrorPath"], LOG);
     assert_eq!(json["ExitTimeOut"], 630);
-    assert_eq!(json.as_object().unwrap().len(), 7, "{json}");
+    assert_eq!(json.as_object().unwrap().len(), 10, "{json}");
 }
 
 #[test]
@@ -87,7 +90,14 @@ fn a_config_file_is_passed_to_the_daemon() {
     let json = plist_as_json(&plist_xml(&spec(EXE, Some("/Users/Shared/scand.json"))));
     assert_eq!(
         json["ProgramArguments"],
-        serde_json::json!([EXE, "daemon", "--config", "/Users/Shared/scand.json"])
+        serde_json::json!([
+            EXE,
+            "daemon",
+            "--log-file",
+            LOG,
+            "--config",
+            "/Users/Shared/scand.json"
+        ])
     );
 }
 
@@ -96,250 +106,92 @@ fn paths_with_xml_metacharacters_and_spaces_survive_a_round_trip() {
     let nasty = "/Users/Shared/a & b/<x>/\"q\" 'p'/scand";
     let json = plist_as_json(&plist_xml(&spec(nasty, Some("/c & d/<e>.json"))));
     assert_eq!(json["ProgramArguments"][0], nasty);
-    assert_eq!(json["ProgramArguments"][3], "/c & d/<e>.json");
+    assert_eq!(json["ProgramArguments"][5], "/c & d/<e>.json");
 }
 
 #[test]
-fn a_dry_run_prints_the_plist_and_the_commands_and_writes_nothing() {
-    let dir = Scratch::new("agent-dry");
-    let home = dir.path("home");
-    fs::create_dir(&home).unwrap();
-    let mut out = Vec::new();
-    let plan = install(Some(&home), Path::new(EXE), None, 501, 600, true, &mut out).unwrap();
+fn the_plan_puts_the_plist_and_the_log_below_home_and_the_exit_timeout_after_the_wait() {
+    let plan = Plan::below(Path::new("/Users/Shared/home"));
     assert_eq!(
         plan.plist_path,
-        home.join("Library/LaunchAgents/com.hughescr.scand.plist")
+        PathBuf::from("/Users/Shared/home/Library/LaunchAgents/com.hughescr.scand.plist")
     );
-    assert_eq!(plan.log_dir, home.join("Library/Logs/scand"));
-    assert!(
-        dir.names_in(&home).is_empty(),
-        "nothing was created in the home directory"
+    assert_eq!(
+        plan.log_file(),
+        PathBuf::from("/Users/Shared/home/Library/Logs/scand").join(LOG_FILE)
     );
-    let out = text(out);
-    assert!(out.contains("dry run"), "{out}");
-    assert!(
-        out.contains(&plan.plist_path.display().to_string()),
-        "{out}"
-    );
-    assert!(out.contains("<key>RunAtLoad</key>"), "{out}");
-    assert!(
-        out.contains(&format!(
-            "launchctl bootstrap gui/501 {}",
-            plan.plist_path.display()
-        )),
-        "{out}"
-    );
-    assert!(
-        out.contains("launchctl bootout gui/501/com.hughescr.scand"),
-        "{out}"
-    );
-    assert!(
-        out.contains(
-            &home
-                .join("Library/Logs/scand")
-                .join(LOG_FILE)
-                .display()
-                .to_string()
-        ),
-        "{out}"
-    );
+    let spec = plan.spec(Path::new(EXE), None, 120).unwrap();
+    assert_eq!(spec.exit_timeout, 150, "the shutdown wait plus 30 s");
+    assert_eq!(spec.log_file, plan.log_file());
 }
 
 #[test]
-fn install_writes_the_plist_and_the_log_directory_and_prints_the_commands() {
-    let dir = Scratch::new("agent-install");
+fn writing_makes_the_log_directory_and_a_private_plist_and_replaces_an_older_one() {
+    let dir = Scratch::new("agent-write");
     let home = dir.path("home");
     fs::create_dir(&home).unwrap();
-    let mut out = Vec::new();
-    let plan = install(
-        Some(&home),
-        Path::new(EXE),
-        Some(Path::new("/c.json")),
-        502,
-        120,
-        false,
-        &mut out,
-    )
-    .unwrap();
-    let xml = fs::read_to_string(&plan.plist_path).unwrap();
-    let json = plist_as_json(&xml);
-    assert_eq!(
-        json["ProgramArguments"],
-        serde_json::json!([EXE, "daemon", "--config", "/c.json"])
-    );
-    assert_eq!(
-        json["StandardErrorPath"],
-        home.join("Library/Logs/scand")
-            .join(LOG_FILE)
-            .to_str()
-            .unwrap()
-    );
-    assert_eq!(json["ExitTimeOut"], 150, "the shutdown wait plus 30 s");
+    let plan = Plan::below(&home);
+    let old = plan.spec(Path::new("/old/scand"), None, 600).unwrap();
+    write_plist(&plan, &plist_xml(&old)).unwrap();
+    let new = plan.spec(Path::new("/new/scand"), None, 600).unwrap();
+    write_plist(&plan, &plist_xml(&new)).unwrap();
+    let json = plist_as_json(&fs::read_to_string(&plan.plist_path).unwrap());
+    assert_eq!(json["ProgramArguments"][0], "/new/scand");
     assert_eq!(
         fs::metadata(&plan.plist_path).unwrap().permissions().mode() & 0o777,
         0o600
     );
     assert!(plan.log_dir.is_dir());
-    let out = text(out);
-    assert!(!out.contains("dry run"), "{out}");
-    assert!(out.contains("launchctl bootstrap gui/502"), "{out}");
-    assert!(
-        out.contains("launchctl bootout gui/502/com.hughescr.scand"),
-        "{out}"
-    );
-    assert!(
-        out.contains(EXE),
-        "the owner is told which program the agent runs: {out}"
-    );
-    // Nothing but the plist is left in the agents directory.
     assert_eq!(
         dir.names_in(&home.join("Library/LaunchAgents")),
-        ["com.hughescr.scand.plist"]
+        ["com.hughescr.scand.plist"],
+        "no temporary file is left"
     );
-}
-
-#[test]
-fn installing_again_replaces_the_plist() {
-    let dir = Scratch::new("agent-reinstall");
-    let home = dir.path("home");
-    fs::create_dir(&home).unwrap();
-    install(
-        Some(&home),
-        Path::new("/old/scand"),
-        None,
-        501,
-        600,
-        false,
-        &mut Vec::new(),
-    )
-    .unwrap();
-    let plan = install(
-        Some(&home),
-        Path::new("/new/scand"),
-        None,
-        501,
-        600,
-        false,
-        &mut Vec::new(),
-    )
-    .unwrap();
-    let json = plist_as_json(&fs::read_to_string(&plan.plist_path).unwrap());
-    assert_eq!(json["ProgramArguments"][0], "/new/scand");
-    assert_eq!(dir.names_in(&home.join("Library/LaunchAgents")).len(), 1);
-}
-
-#[test]
-fn uninstall_removes_the_plist_keeps_the_logs_and_prints_the_bootout() {
-    let dir = Scratch::new("agent-uninstall");
-    let home = dir.path("home");
-    fs::create_dir(&home).unwrap();
-    let plan = install(
-        Some(&home),
-        Path::new(EXE),
-        None,
-        501,
-        600,
-        false,
-        &mut Vec::new(),
-    )
-    .unwrap();
-    fs::write(plan.log_dir.join(LOG_FILE), "old log\n").unwrap();
-    let mut out = Vec::new();
-    uninstall(Some(&home), 501, &mut out).unwrap();
+    assert!(remove_plist(&plan).unwrap());
     assert!(!plan.plist_path.exists());
-    assert!(plan.log_dir.join(LOG_FILE).exists(), "the logs stay");
-    let out = text(out);
-    assert!(
-        out.contains("launchctl bootout gui/501/com.hughescr.scand"),
-        "{out}"
-    );
-
-    // Again: nothing to remove, still fine, and it says so.
-    let mut out = Vec::new();
-    uninstall(Some(&home), 501, &mut out).unwrap();
-    assert!(text(out).contains("not installed"));
-}
-
-#[test]
-fn without_a_home_directory_nothing_is_attempted() {
-    assert!(matches!(
-        install(None, Path::new(EXE), None, 501, 600, false, &mut Vec::new()),
-        Err(AgentError::NoHome)
-    ));
-    assert!(matches!(
-        uninstall(None, 501, &mut Vec::new()),
-        Err(AgentError::NoHome)
-    ));
+    assert!(!remove_plist(&plan).unwrap(), "removing it twice is fine");
 }
 
 #[test]
 fn a_relative_program_path_is_refused_because_launchd_would_run_it_from_nowhere() {
-    let dir = Scratch::new("agent-relative");
-    let home = dir.path("home");
-    fs::create_dir(&home).unwrap();
-    let err = install(
-        Some(&home),
-        Path::new("target/debug/scand"),
-        None,
-        501,
-        600,
-        false,
-        &mut Vec::new(),
-    )
-    .unwrap_err();
+    let plan = Plan::below(Path::new("/Users/Shared/home"));
+    let err = plan
+        .spec(Path::new("target/debug/scand"), None, 600)
+        .unwrap_err();
     assert!(matches!(err, AgentError::NoExe(_)), "{err}");
-    assert!(dir.names_in(&home).is_empty());
-}
-
-fn try_install(home: &Path, exe: &Path, config: Option<&Path>) -> Result<String, AgentError> {
-    let mut out = Vec::new();
-    install(Some(home), exe, config, 501, 600, false, &mut out).map(|_| text(out))
 }
 
 #[test]
 fn a_path_with_a_control_character_or_not_utf8_is_refused_not_altered() {
     use std::os::unix::ffi::OsStrExt;
-    let dir = Scratch::new("agent-badpath");
-    let home = dir.path("home");
-    fs::create_dir(&home).unwrap();
+    let plan = Plan::below(Path::new("/Users/Shared/home"));
     for exe in ["/opt/sc\nand", "/opt/sc\u{7}and", "/opt/sc\u{9b}and"] {
-        let err = try_install(&home, Path::new(exe), None).unwrap_err();
+        let err = plan.spec(Path::new(exe), None, 600).unwrap_err();
         assert!(matches!(err, AgentError::BadPath(_)), "{exe:?}: {err}");
     }
-    let config = Path::new("/c\r.json");
     assert!(matches!(
-        try_install(&home, Path::new(EXE), Some(config)).unwrap_err(),
+        plan.spec(Path::new(EXE), Some(Path::new("/c\r.json")), 600)
+            .unwrap_err(),
         AgentError::BadPath(_)
     ));
     let not_utf8 = Path::new(std::ffi::OsStr::from_bytes(b"/opt/\xff/scand"));
     assert!(matches!(
-        try_install(&home, not_utf8, None).unwrap_err(),
+        plan.spec(not_utf8, None, 600).unwrap_err(),
         AgentError::BadPath(_)
     ));
-    let weird_home = dir.path("ho\tme");
-    fs::create_dir(&weird_home).unwrap();
+    let weird = Plan::below(Path::new("/Users/ho\tme"));
     assert!(matches!(
-        try_install(&weird_home, Path::new(EXE), None).unwrap_err(),
+        weird.spec(Path::new(EXE), None, 600).unwrap_err(),
         AgentError::BadPath(_)
     ));
-    assert!(dir.names_in(&home).is_empty(), "nothing was written");
 }
 
 #[test]
-fn the_printed_launchctl_command_quotes_the_plist_path_for_the_shell() {
-    let dir = Scratch::new("agent-quote");
-    let home = dir.path("my home's");
-    fs::create_dir(&home).unwrap();
-    let out = try_install(&home, Path::new(EXE), None).unwrap();
-    let plist = home.join("Library/LaunchAgents/com.hughescr.scand.plist");
-    let quoted = format!("'{}'", plist.to_str().unwrap().replace('\'', "'\\''"));
-    assert!(
-        out.contains(&format!("launchctl bootstrap gui/501 {quoted}")),
-        "{out}"
-    );
+fn shell_quoting_leaves_plain_paths_and_quotes_the_rest() {
     assert_eq!(super::shell_quote("/plain/path.plist"), "/plain/path.plist");
     assert_eq!(super::shell_quote("a b"), "'a b'");
     assert_eq!(super::shell_quote("$(x)"), "'$(x)'");
+    assert_eq!(super::shell_quote("it's"), "'it'\\''s'");
 }
 
 #[test]
@@ -347,56 +199,25 @@ fn directories_others_can_write_to_and_a_symlinked_log_file_are_refused() {
     let dir = Scratch::new("agent-trust");
     let home = dir.path("home");
     fs::create_dir(&home).unwrap();
+    let plan = Plan::below(&home);
+    let xml = plist_xml(&plan.spec(Path::new(EXE), None, 600).unwrap());
     let agents = home.join("Library/LaunchAgents");
     fs::create_dir_all(&agents).unwrap();
     fs::set_permissions(&agents, fs::Permissions::from_mode(0o777)).unwrap();
-    let err = try_install(&home, Path::new(EXE), None).unwrap_err();
+    let err = write_plist(&plan, &xml).unwrap_err();
     assert!(matches!(err, AgentError::Untrusted { .. }), "{err}");
     assert!(dir.names_in(&agents).is_empty());
     fs::set_permissions(&agents, fs::Permissions::from_mode(0o755)).unwrap();
 
     let logs = home.join("Library/Logs/scand");
     fs::set_permissions(&logs, fs::Permissions::from_mode(0o777)).unwrap();
-    let err = try_install(&home, Path::new(EXE), None).unwrap_err();
+    let err = write_plist(&plan, &xml).unwrap_err();
     assert!(matches!(err, AgentError::Untrusted { .. }), "{err}");
     fs::set_permissions(&logs, fs::Permissions::from_mode(0o700)).unwrap();
 
     std::os::unix::fs::symlink(dir.path("elsewhere"), logs.join(LOG_FILE)).unwrap();
-    let err = try_install(&home, Path::new(EXE), None).unwrap_err();
+    let err = write_plist(&plan, &xml).unwrap_err();
     assert!(matches!(err, AgentError::Untrusted { .. }), "{err}");
     fs::remove_file(logs.join(LOG_FILE)).unwrap();
-    assert!(try_install(&home, Path::new(EXE), None).is_ok());
-}
-
-#[test]
-fn install_says_whether_the_name_model_helper_is_beside_the_program() {
-    let dir = Scratch::new("agent-helper");
-    let home = dir.path("home");
-    fs::create_dir(&home).unwrap();
-    let bin = dir.path("bin");
-    fs::create_dir(&bin).unwrap();
-    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
-    let exe = bin.join("scand");
-    let said = || {
-        let mut out = Vec::new();
-        install(Some(&home), &exe, None, 501, 600, true, &mut out).unwrap();
-        text(out)
-    };
-    let missing = said();
-    assert!(
-        missing.contains("Copy scand-apple-name from the build's target/release/ next to"),
-        "{missing}"
-    );
-    let helper = bin.join(crate::namegen::apple::HELPER_NAME);
-    fs::write(&helper, "#!/bin/sh\n").unwrap();
-    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
-    let found = said();
-    assert!(
-        found.contains(&format!("Name model helper: {}", helper.display())),
-        "{found}"
-    );
-    // One that others may write is not used, and the owner is told so.
-    fs::set_permissions(&helper, fs::Permissions::from_mode(0o777)).unwrap();
-    let open = said();
-    assert!(open.contains("group or others may write it"), "{open}");
+    assert!(write_plist(&plan, &xml).is_ok());
 }

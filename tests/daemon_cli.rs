@@ -1,5 +1,5 @@
-//! `scand daemon`, `install-agent` and `uninstall-agent` as the owner runs
-//! them: the real binary, a temporary HOME, and (for the watch) an in-process
+//! `scand daemon`, its job worker, `install`, `uninstall` and `status` as the
+//! owner runs them: the real binary, a temporary HOME, and (for the watch) an in-process
 //! TLS server standing in for the scanner's eSCL status port. Nothing here
 //! touches the real home directory, the real `LaunchAgents` folder, a real
 //! scanner or the network beyond loopback.
@@ -7,6 +7,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::Arc;
@@ -167,14 +168,11 @@ fn a_value_option_refuses_an_empty_value_or_the_next_option() {
         ),
         (&["daemon", "--reader", "--notify"], "usage: scand daemon"),
         (&["daemon", "--out-dir", ""], "usage: scand daemon"),
-        (
-            &["install-agent", "--config", "--dry-run"],
-            "usage: scand install-agent",
-        ),
-        (
-            &["install-agent", "--config", ""],
-            "usage: scand install-agent",
-        ),
+        (&["install", "--engine", ""], "usage: scand install"),
+        (&["install", "--from"], "usage: scand install"),
+        (&["install", "--home", "--dry-run"], "usage: scand install"),
+        (&["uninstall", "--home"], "usage: scand uninstall"),
+        (&["status", "--home", ""], "usage: scand status"),
     ] {
         let o = run(&home, args);
         assert_eq!(o.status.code(), Some(2), "{args:?}: {}", err(&o));
@@ -186,46 +184,133 @@ fn a_value_option_refuses_an_empty_value_or_the_next_option() {
 
 // ---- the agent ----------------------------------------------------------------------------------------------
 
-#[test]
-fn install_agent_dry_run_prints_the_plist_and_commands_and_writes_nothing() {
-    let home = Home::new("agent-dry");
-    let o = run(&home, &["install-agent", "--dry-run"]);
-    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
-    let text = out(&o);
-    assert!(
-        text.contains("<key>Label</key>") && text.contains("com.hughescr.scand"),
-        "{text}"
-    );
-    assert!(
-        text.contains("<key>RunAtLoad</key>") && text.contains("<key>KeepAlive</key>"),
-        "{text}"
-    );
-    assert!(
-        text.contains(BIN)
-            || text.contains(Path::new(BIN).canonicalize().unwrap().to_str().unwrap()),
-        "{text}"
-    );
-    assert!(text.contains("launchctl bootstrap gui/"), "{text}");
-    assert!(text.contains("launchctl bootout gui/"), "{text}");
-    assert!(text.contains("Library/Logs/scand/scand.log"), "{text}");
-    assert!(
-        home.names().is_empty(),
-        "a dry run writes nothing: {:?}",
-        home.names()
-    );
+/// A built tree to install from (this test binary's `scand`, and two engine
+/// servers that are shell scripts) and the engines' model files below the
+/// temporary home, so that the default configuration loads. `--home` keeps
+/// launchd out of it.
+fn install_args(home: &Home) -> Vec<String> {
+    let engines = home.path("engines-build");
+    fs::create_dir_all(&engines).unwrap();
+    for name in ["paddle-serve", "ovis-serve"] {
+        let path = engines.join(name);
+        fs::write(&path, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for (dir, files) in [
+        (
+            ".lmstudio/models/mlx-community/PaddleOCR-VL-1.8-8bit",
+            &["config.json", "preprocessor_config.json", "tokenizer.json"][..],
+        ),
+        (
+            ".lmstudio/models/sahilchachra/ovisocr2-int8-mlx",
+            &["config.json", "tokenizer.json"],
+        ),
+    ] {
+        let dir = home.path(dir);
+        fs::create_dir_all(&dir).unwrap();
+        for file in files {
+            fs::write(dir.join(file), "{}").unwrap();
+        }
+        let mut weights = 2u64.to_le_bytes().to_vec();
+        weights.extend_from_slice(b"{}weights");
+        fs::write(dir.join("model.safetensors"), weights).unwrap();
+    }
+    let from = Path::new(BIN).parent().unwrap();
+    [
+        "install",
+        "--home",
+        home.0.to_str().unwrap(),
+        "--from",
+        from.to_str().unwrap(),
+        "--engine",
+        engines.join("paddle-serve").to_str().unwrap(),
+        "--engine",
+        engines.join("ovis-serve").to_str().unwrap(),
+        "--no-sign",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect()
+}
+
+fn run_owned(home: &Home, args: &[String]) -> Output {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    run(home, &args)
 }
 
 #[test]
-fn uninstall_agent_removes_the_plist_below_home_and_says_the_bootout_command() {
-    let home = Home::new("agent-uninstall");
-    let agents = home.path("Library/LaunchAgents");
-    fs::create_dir_all(&agents).unwrap();
-    let plist = agents.join("com.hughescr.scand.plist");
-    fs::write(&plist, "<plist/>").unwrap();
-    let o = run(&home, &["uninstall-agent"]);
+fn install_puts_the_service_below_home_runs_twice_harmlessly_and_uninstalls() {
+    let home = Home::new("install");
+    let args = install_args(&home);
+    let o = run_owned(&home, &args);
+    assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
+    let support = home.path("Library/Application Support/scand");
+    let scand = support.join("bin/scand");
+    assert_eq!(fs::read(&scand).unwrap(), fs::read(BIN).unwrap());
+    assert!(support.join("engines/paddle-serve").is_file());
+    assert!(support.join("engines/ovis-serve").is_file());
+    let config: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(support.join("config.json")).unwrap()).unwrap();
+    assert_eq!(
+        config["readers"],
+        serde_json::json!(["engine:paddle", "engine:ovis"])
+    );
+    assert!(config.get("scanner_address").is_none(), "{config}");
+    let plist = home.path("Library/LaunchAgents/com.hughescr.scand.plist");
+    let lint = Command::new("plutil")
+        .arg("-lint")
+        .arg(&plist)
+        .output()
+        .unwrap();
+    assert!(
+        lint.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lint.stdout)
+    );
+    let text = out(&o);
+    assert!(text.contains("launchd is not used"), "{text}");
+    assert!(text.contains("Library/Logs/scand/scand.log"), "{text}");
+
+    // The installed daemon loads the configuration the install wrote.
+    let printed = Command::new(&scand)
+        .args(["daemon", "--print-config"])
+        .env("HOME", &home.0)
+        .output()
+        .unwrap();
+    assert_eq!(printed.status.code(), Some(0), "{}", err(&printed));
+
+    // Again: nothing to do.
+    let o = run_owned(&home, &args);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
-    assert!(!plist.exists());
-    assert!(out(&o).contains("launchctl bootout gui/"), "{}", out(&o));
+    assert!(out(&o).contains("up to date"), "{}", out(&o));
+
+    let home_arg = home.0.to_str().unwrap().to_owned();
+    let o = run(&home, &["status", "--home", &home_arg]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert!(out(&o).contains("Installed:     scand"), "{}", out(&o));
+
+    let o = run(&home, &["uninstall", "--home", &home_arg]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert!(!scand.exists() && !plist.exists());
+    assert!(
+        support.join("config.json").exists(),
+        "the configuration stays"
+    );
+    let o = run(&home, &["uninstall", "--home", &home_arg, "--purge"]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert!(!support.exists(), "{}", out(&o));
+}
+
+#[test]
+fn an_install_dry_run_writes_nothing() {
+    let home = Home::new("install-dry");
+    let mut args = install_args(&home);
+    args.push("--dry-run".to_owned());
+    let before = home.names();
+    let o = run_owned(&home, &args);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert!(out(&o).contains("Dry run"), "{}", out(&o));
+    assert_eq!(home.names(), before);
 }
 
 // ---- running ----------------------------------------------------------------------------------------------------
