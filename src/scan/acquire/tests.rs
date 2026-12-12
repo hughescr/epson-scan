@@ -7,8 +7,8 @@ use std::io;
 use super::{ADF_DPIS, Acquired, JPEG_QUALITY, acquire, scan_params};
 use crate::esci2::session::ScanLimits;
 use crate::esci2::testutil::{
-    Fake, Handle, ScanScript, Step, assert_released, fin_steps, head64, lock_refused, open_steps,
-    reply, scan_prefix, sent, stat_paper_empty,
+    Fake, Handle, ScanScript, Step, assert_released, can_steps, fin_steps, head64, lock_refused,
+    open_steps, reply, scan_prefix, sent, stat_paper_empty,
 };
 use crate::esci2::token::{DeviceError, ImageFormat, ParaParams, Side, build_para};
 use crate::scan::outcome::{Failure, Link, ScanEnd, ScannerStatus};
@@ -362,6 +362,7 @@ fn a_cancel_at_the_scanner_keeps_the_completed_sides() {
         .sheet(&jpeg(100, 1), &jpeg(100, 2), 1000)
         .side(Side::A, &jpeg(100, 3), 1000)
         .reply(b"#atnCAN ", &[])
+        .then(can_steps())
         .then(fin_steps())
         .raw();
     let r = run(script);
@@ -372,7 +373,35 @@ fn a_cancel_at_the_scanner_keeps_the_completed_sides() {
         r.manifest_phase(),
         (Phase::Failed, Some("cancelled".to_owned()))
     );
+    assert!(r.done.warnings.is_empty());
+    let wire = sent(&r.handle);
+    assert_eq!(wire[wire.len() - 3..], ["CAN", "FIN", "UNLOCK"], "{wire:?}");
     assert_released(&r.handle);
+    assert_eq!(r.handle.steps_left(), 0);
+}
+
+#[test]
+fn a_cancel_whose_can_failed_is_one_warning_by_category_and_the_scanner_is_released() {
+    let script = ScanScript::new()
+        .sheet(&jpeg(100, 1), &jpeg(100, 2), 1000)
+        .reply(b"#atnCAN ", &[])
+        // The scanner refuses the CAN request.
+        .then(vec![Step::Reply(reply(&head64(
+            "CAN ",
+            0,
+            b"#errADF PJ  ",
+        )))])
+        .then(fin_steps())
+        .raw();
+    let r = run(script);
+    assert_eq!(r.done.end, ScanEnd::Failed(Failure::Cancelled));
+    assert_eq!(r.spool.completed().count(), 2);
+    assert_eq!(
+        r.done.warnings,
+        ["the scanner's cancel request was not answered cleanly (device error ADF/PJ)"]
+    );
+    assert_released(&r.handle);
+    assert_eq!(r.handle.steps_left(), 0);
 }
 
 // ---- stall, connection ---------------------------------------------------------------------
@@ -579,6 +608,7 @@ fn every_way_a_job_can_end_releases_the_scanner_exactly_once() {
             "cancel",
             ScanScript::new()
                 .reply(b"#atnCAN ", &[])
+                .then(can_steps())
                 .then(fin_steps())
                 .raw(),
         ),

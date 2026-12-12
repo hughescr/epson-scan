@@ -10,8 +10,8 @@ use crate::esci2::frame::{
     TYPE_UNLOCK, decode_passthrough_header,
 };
 use crate::esci2::testutil::{
-    Fake, Handle, Io, Step, ack, empty_ack, frame_bytes, head64, hex, lock_granted, lock_refused,
-    reply, to_hex, welcome,
+    Fake, Handle, Io, Step, ack, can_steps, empty_ack, frame_bytes, head64, hex, lock_granted,
+    lock_refused, reply, to_hex, welcome,
 };
 use crate::esci2::token::{ImageFormat, TokenError};
 
@@ -889,18 +889,94 @@ fn a_rejected_para_stops_before_trdt_and_closes() {
 }
 
 #[test]
-fn cancel_mid_scan_is_a_typed_error_and_the_session_closes() {
+fn cancel_mid_scan_is_a_typed_error_answered_with_can_then_the_session_closes() {
     let steps = script(&[
         scan_prefix(),
         img(b"#typIMGA#pstd850d010d155", &[b"AA"]),
         img(b"#atnCAN ", &[]),
+        can_steps(),
         fin_steps(),
     ]);
     let (result, log, _idles, handle) = run_scan(steps);
     assert!(matches!(error_of(&result), SessionError::Cancelled));
+    assert!(result.as_ref().unwrap_err().cancel_failure.is_none());
     assert!(completed_of(&result).is_empty());
     assert_eq!(log.calls, [start(Side::A), data(Side::A, b"AA")]);
-    assert_closed_cleanly(&handle);
+    // The cancel is answered with CAN, whose reply is read, before FIN and
+    // unlock.
+    assert_scan_sent(&handle, &["IMG", "READ 2", "IMG", "CAN", "FIN", "UNLOCK"]);
+    assert_eq!(handle.steps_left(), 0);
+}
+
+#[test]
+fn a_can_the_scanner_does_not_answer_still_ends_the_session() {
+    // The scanner says nothing to CAN (the read times out); FIN and unlock
+    // are still sent, and the scan still ends as cancelled.
+    let steps = script(&[
+        scan_prefix(),
+        img(b"#atnCAN ", &[]),
+        vec![Step::Silent],
+        fin_steps(),
+    ]);
+    let (result, _log, _idles, handle) = run_scan(steps);
+    assert!(matches!(error_of(&result), SessionError::Cancelled));
+    match &result.as_ref().unwrap_err().cancel_failure {
+        Some(SessionError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::TimedOut),
+        other => panic!("{other:?}"),
+    }
+    assert_scan_sent(&handle, &["IMG", "CAN", "FIN", "UNLOCK"]);
+    assert_eq!(handle.steps_left(), 0);
+}
+
+#[test]
+fn a_can_the_scanner_refuses_still_ends_the_session() {
+    let steps = script(&[
+        scan_prefix(),
+        img(b"#atnCAN ", &[]),
+        vec![Step::Reply(reply(&head64("CAN ", 0, b"#errADF PJ  ")))],
+        fin_steps(),
+    ]);
+    let (result, _log, _idles, handle) = run_scan(steps);
+    assert!(matches!(error_of(&result), SessionError::Cancelled));
+    assert!(matches!(
+        result.as_ref().unwrap_err().cancel_failure,
+        Some(SessionError::Device { .. })
+    ));
+    assert_scan_sent(&handle, &["IMG", "CAN", "FIN", "UNLOCK"]);
+    assert_eq!(handle.steps_left(), 0);
+}
+
+#[test]
+fn a_can_whose_reply_is_not_a_can_reply_still_ends_the_session() {
+    let steps = script(&[
+        scan_prefix(),
+        img(b"#atnCAN ", &[]),
+        vec![Step::Reply(reply(FIN_HEAD))],
+        fin_steps(),
+    ]);
+    let (result, _log, _idles, handle) = run_scan(steps);
+    assert!(matches!(error_of(&result), SessionError::Cancelled));
+    assert!(matches!(
+        result.as_ref().unwrap_err().cancel_failure,
+        Some(SessionError::Token(_))
+    ));
+    assert_scan_sent(&handle, &["IMG", "CAN", "FIN", "UNLOCK"]);
+}
+
+#[test]
+fn a_scan_that_is_not_cancelled_sends_no_can() {
+    // A finished scan, a device error and a stall: none of them is a cancel
+    // request from the scanner.
+    let finished = script(&[scan_prefix(), img(b"#lftd000", &[]), fin_steps()]);
+    let (result, _log, _idles, handle) = run_scan(finished);
+    result.expect("scan");
+    assert_scan_sent(&handle, &["IMG", "FIN", "UNLOCK"]);
+
+    let failed = script(&[scan_prefix(), img(b"#errADF PJ  ", &[]), fin_steps()]);
+    let (result, _log, _idles, handle) = run_scan(failed);
+    assert!(matches!(error_of(&result), SessionError::Device { .. }));
+    assert!(result.as_ref().unwrap_err().cancel_failure.is_none());
+    assert_scan_sent(&handle, &["IMG", "FIN", "UNLOCK"]);
 }
 
 #[test]
@@ -1386,6 +1462,7 @@ fn error_display_names_the_cause() {
             },
         },
         completed: vec![Side::A, Side::B],
+        cancel_failure: None,
     };
     let text = e.to_string();
     assert!(text.contains("ADF") && text.contains("PJ"), "{text}");
@@ -1867,6 +1944,7 @@ fn a_cancel_in_a_reply_with_data_completes_the_other_sides_page_too() {
         img(b"#typIMGA#pstd850d010d155", &[b"AA"]),
         img(b"#typIMGB#pstd850d010d155", &[b"BB"]),
         img(b"#typIMGA#pend850d155#typIMGB#atnCAN ", &[b"ZZ"]),
+        can_steps(),
         fin_steps(),
     ]);
     let (result, log, _idles, _handle) = run_scan(steps);
@@ -1970,6 +2048,7 @@ fn a_failing_side_ended_does_not_hide_a_cancel() {
         scan_prefix(),
         img(b"#typIMGA#pstd850d010d155", &[b"AA"]),
         img(b"#typIMGA#pend850d155#atnCAN ", &[]),
+        can_steps(),
         fin_steps(),
     ]);
     let (result, _log, _idles, _handle) =

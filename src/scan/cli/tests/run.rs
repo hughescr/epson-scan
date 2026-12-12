@@ -14,8 +14,8 @@ use chrono::{DateTime, FixedOffset, TimeZone};
 
 use crate::esci2::session::ScanLimits;
 use crate::esci2::testutil::{
-    Fake, Handle, ScanScript, Step, assert_released, fin_steps, lock_refused, open_steps, sent,
-    stat_paper_empty,
+    Fake, Handle, ScanScript, Step, assert_released, can_steps, fin_steps, lock_refused,
+    open_steps, sent, stat_paper_empty,
 };
 use crate::esci2::token::Side;
 use crate::esci2::transcript::Replay;
@@ -826,7 +826,11 @@ fn endings() -> Vec<Ending> {
         ),
         (
             "cancel",
-            base().reply(b"#atnCAN ", &[]).then(fin_steps()).raw(),
+            base()
+                .reply(b"#atnCAN ", &[])
+                .then(can_steps())
+                .then(fin_steps())
+                .raw(),
             |f| *f == Failure::Cancelled,
         ),
         (

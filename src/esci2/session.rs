@@ -34,6 +34,12 @@
 //!   length, concatenating `0xa000` reply frames until the length is met.
 //!   Control replies (`INFO`, `CAPA`, `RESA`, `STAT`, `PARA`, `TRDT`, `FIN `)
 //!   may declare at most 64 KiB; image data up to [`MAX_PAYLOAD_LEN`].
+//! * **Cancel.** When the scanner flags a cancel request in an `IMG ` reply
+//!   (`atn CAN`: the user pressed Stop), the scan ends as
+//!   [`SessionError::Cancelled`] and the client answers with `CAN ` (the same
+//!   framing as any command, no payload) and reads its reply, before the
+//!   close below. A `CAN ` the scanner refuses or does not answer is kept in
+//!   [`ScanError::cancel_failure`]; it never keeps the session from closing.
 //! * **Close.** `FIN `, then the unlock frame (which has no reply).
 //!
 //! # Errors close the session
@@ -308,6 +314,11 @@ impl Default for ScanLimits {
 pub struct ScanError {
     pub error: SessionError,
     pub completed: Vec<Side>,
+    /// For a scan that ended as [`SessionError::Cancelled`]: why the `CAN `
+    /// the session sent in answer failed (an I/O error, a reply of the wrong
+    /// shape, a device error in the reply), if it did. `None` when the
+    /// scanner accepted it, and for every other end.
+    pub cancel_failure: Option<SessionError>,
 }
 
 impl fmt::Display for ScanError {
@@ -332,6 +343,7 @@ impl From<SessionError> for ScanError {
         ScanError {
             error,
             completed: Vec::new(),
+            cancel_failure: None,
         }
     }
 }
@@ -653,7 +665,9 @@ impl<T: Read + Write> Session<T> {
     /// # Failures
     ///
     /// `err` (device error) and `atn` starting with `CAN` (cancel) end the
-    /// scan at once: the reply's data is not read. Whatever ends the scan
+    /// scan at once: the reply's data is not read. A cancel is answered with
+    /// `CAN ` (and its reply read) before `FIN ` and unlock; see
+    /// [`ScanError::cancel_failure`]. Whatever ends the scan
     /// (those, a later token problem, a failed data read, a sink error), the
     /// page ends already seen in that reply are delivered and counted as
     /// completed for every side that owes no further data in it; only the
@@ -684,10 +698,18 @@ impl<T: Read + Write> Session<T> {
                 completed: state.completed,
             }),
             Err(error) => {
+                // The scanner asked for the cancel: answer it before the
+                // session ends. Nothing about the answer can stop the end.
+                let cancel_failure = if matches!(error, SessionError::Cancelled) {
+                    self.answer_cancel().err()
+                } else {
+                    None
+                };
                 self.shutdown_after_error();
                 Err(ScanError {
                     error,
                     completed: state.completed,
+                    cancel_failure,
                 })
             }
         }
@@ -726,6 +748,19 @@ impl<T: Read + Write> Session<T> {
     fn shutdown_after_error(&mut self) {
         self.rx.clear();
         let _ = self.shutdown();
+    }
+
+    /// `CAN `, the client's answer to the scanner's cancel request, and its
+    /// reply, checked for a device error. Unread bytes of the failed `IMG `
+    /// exchange are forgotten first. The session stays open whatever the
+    /// result: the caller goes on to `FIN ` and unlock.
+    fn answer_cancel(&mut self) -> Result<(), SessionError> {
+        self.rx.clear();
+        let reply = self.command_inner("CAN ", &[])?;
+        match device_errors(&reply, false)?.first() {
+            Some(&error) => Err(SessionError::Device { error }),
+            None => Ok(()),
+        }
     }
 
     fn fin(&mut self) -> Result<(), SessionError> {

@@ -31,7 +31,9 @@
 //! request was written (see `crate::esci2::session`); this module adds only
 //! the paths the session cannot see. After a successful scan it calls
 //! `Session::close` itself (and reports a failure of that as a warning: the
-//! pages are safe). It never leaks the session: every exit drops it, and a
+//! pages are safe). A scan the scanner cancelled is answered with `CAN `
+//! first (the session does that); a `CAN ` that failed is a warning, by
+//! category, and the release goes on. It never leaks the session: every exit drops it, and a
 //! dropped open session sends `FIN ` and unlock too. A refused lock sends
 //! nothing more, because the scanner then holds nothing of ours.
 
@@ -123,6 +125,13 @@ pub fn acquire<T: Read + Write, I: FnMut()>(
         Err(scan_error) => {
             // The session has already sent `FIN ` and unlock where it could.
             let (failure, link) = Failure::from_session(&scan_error.error);
+            if let Some(why) = &scan_error.cancel_failure {
+                // The category only: no reply bytes in a log line.
+                warnings.push(format!(
+                    "the scanner's cancel request was not answered cleanly ({})",
+                    Failure::from_session(why).0.kind()
+                ));
+            }
             let paper_empty = matches!(&failure, Failure::Device(e) if e.is_paper_empty());
             let nothing_started = spool.manifest().sides.is_empty();
             if paper_empty && nothing_started {

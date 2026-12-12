@@ -295,6 +295,11 @@ pub(crate) fn fin_steps() -> Vec<Step> {
     vec![Step::Reply(reply(FIN_HEAD)), Step::Silent]
 }
 
+/// The scanner's reply to `CAN `, its answer to a cancel request: no data.
+pub(crate) fn can_steps() -> Vec<Step> {
+    vec![Step::Reply(reply(&head64("CAN ", 0, b"")))]
+}
+
 /// A no-payload command whose reply head is `head` and data is `data`, the
 /// data coming back as frames of at most `frame` bytes.
 pub(crate) fn cmd_steps(head: &[u8], data: &[u8], frame: usize) -> Vec<Step> {

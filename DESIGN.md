@@ -181,8 +181,15 @@ All integers big-endian.
    `IMG ` repeatedly. `IMG ` tokens: `typ` names the side (A front, B back)
    and applies to the whole reply; `pst` page start (width, padding, height
    estimate); `pen` page end (width, height); `err` scanner error, which ends
-   the scan at once; `atn CAN` cancelled at the scanner; `lft d000` no sheets
-   left. `STAT` spells the error token `ERR`, `IMG ` spells it `err`; both
+   the scan at once; `atn CAN` the scanner's cancel request (the user pressed
+   Stop on the scanner), which ends the scan as cancelled; `lft d000` no
+   sheets left. A cancel request is answered with the ESC/I-2 `CAN ` request
+   (framed like `FIN `, no payload), whose reply is read and checked for a
+   device error, before `FIN ` and unlock (so the order on the wire is `CAN `,
+   `FIN `, unlock). A `CAN ` the scanner refuses or does not answer is a
+   warning by category (no reply bytes in the log) and changes nothing else:
+   `FIN ` and unlock still follow, and the job still ends as cancelled. A
+   scan that ends any other way sends no `CAN `. `STAT` spells the error token `ERR`, `IMG ` spells it `err`; both
    are checked in the reply header and in the data block. A scan is bounded
    by `ScanLimits`: 2400 polls in a row that bring no data and no page event
    (two minutes at one poll per 50 ms) end it as stalled. The job's own side,
