@@ -1833,7 +1833,7 @@ spool, when done.
 ```sh
 scand daemon [--config FILE] [--print-config] [--observe-only] [--duration SECS] \
     [--scanner-address IP] [--scanner-fingerprint HEX] [--settle SECS] \
-    [--notify | --no-notify] [--pin-file FILE] \
+    [--appear-settle SECS] [--notify | --no-notify] [--pin-file FILE] \
     [--shutdown-wait SECS] [the settings of scand scan: --dpi, --out-dir, --spool-dir,
     --reader, --tiebreak, --tiebreak-context, --tiebreak-omissions, --orientation, --workers,
     --reader-timeout,
@@ -1906,9 +1906,16 @@ runs until it gets `SIGTERM` or `SIGINT` (Ctrl-C) and does this:
    `scan:AdfState`: `ScannerAdfEmpty` and `ScannerAdfLoaded` are known; any
    other value is logged once, as the literal protocol token, and counts as no
    reading.
-5. **Runs the state machine** in `src/trigger.rs`: paper that stays in the
-   feeder for the settle delay (`--settle`, default 5 seconds) starts one scan
-   job (the same job as `scand scan`, on its own thread). The job connects to
+5. **Runs the state machine** in `src/trigger.rs`: paper in the feeder starts
+   one scan job (the same job as `scand scan`, on its own thread) after a
+   delay that depends on how the paper came. A scanner that appears on the
+   network with paper already loaded (a daemon that starts while the scanner
+   is online and loaded counts as this) is scanned at once: the appearance
+   delay is `--appear-settle`, default 0 seconds. Paper put into a scanner
+   that is already online, or left in the feeder by a job that finished,
+   waits the settle delay (`--settle`, default 2 seconds) so the sheets can be
+   finished being placed; if the feeder is empty again within it, no job
+   starts. The job connects to
    the numeric address on which the pinned certificate was last verified, on
    port 1865 (`esci2_port`); the port the scanner advertises for its scan
    service is ignored. When the announced address changes, no job starts
@@ -1981,8 +1988,9 @@ it can write is the certificate pin file (see above). Put paper in, take it out,
    the scanner off and on, and watch the log. (macOS asks once to allow
    finding devices on the local network; see below.)
 2. **Run it in the foreground.** `scand daemon --out-dir ~/scand-test-out` with
-   paper in the feeder: after the settle delay one scan runs and one PDF
-   appears. Ctrl-C stops it.
+   paper in the feeder: the scan runs at once (the appearance delay is 0) and
+   one PDF appears; paper put in while it runs waits the settle delay (2
+   seconds) first. Ctrl-C stops it.
 3. **Install it** (below).
 
 ### The config file
@@ -2001,14 +2009,18 @@ specs name models, never keys).
   "tiebreak_context": "document",
   "out_dir": "/Users/Shared/Scans",
   "dpi": 300,
-  "settle_seconds": 5,
+  "settle_seconds": 2,
+  "appear_settle_seconds": 0,
   "notify": false
 }
 ```
 
 The keys are `readers`, `tiebreaks`, `tiebreak_context`, `tiebreak_omissions`
 (`false`, the default, or `true`: `--tiebreak-omissions`), `orientation`, `out_dir`,
-`spool_dir`, `dpi`, `settle_seconds`, `notify`, `workers`,
+`spool_dir`, `dpi`, `settle_seconds` (seconds, more than 0; default 2: the
+wait after paper is put into a scanner that is already online),
+`appear_settle_seconds` (seconds, 0 to 3600; default 0: the wait after the
+scanner appears with paper already loaded), `notify`, `workers`,
 `reader_timeout_seconds`, `allow_remote_readers`, `name_model`, `name_context`,
 `name_timeout_seconds`, `name_input` (`image+text`, the default, or `text`),
 `blank_check` (`show-through`, the default, `ocr` or
@@ -2028,6 +2040,7 @@ see **Page pictures**), `vision_timeout_seconds`
 `ovis_max_pixels`, `ovis_glyph_px`, `ovis_compact` and `ovis_spec` (see
 **Local engine readers**). Each key is the flag of the same
 name where there is one (`settle_seconds` is `--settle`,
+`appear_settle_seconds` is `--appear-settle`,
 `reader_timeout_seconds` is `--reader-timeout`, and so on), and the scan
 settings mean what they mean for `scand scan`. `scanner_address` is a numeric
 IP address (`null`, the default, for discovery);

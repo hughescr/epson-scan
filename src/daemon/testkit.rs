@@ -29,6 +29,19 @@ pub(crate) fn s(n: u64) -> Duration {
     Duration::from_secs(n)
 }
 
+/// Timing with one 5 s settle delay however the paper came (on appearance
+/// or put in later), the rest as by default. A scenario that is about
+/// something other than the delays takes it, so its timeline does not depend
+/// on which of the two delays the paper started; the tests of the delays
+/// themselves name the delays they mean.
+pub(crate) fn even_settle() -> Timing {
+    Timing {
+        settle: s(5),
+        appear_settle: s(5),
+        ..Timing::default()
+    }
+}
+
 /// What the scanner's status answer is, from some moment on.
 #[derive(Clone, Debug)]
 pub(crate) enum Reading {
@@ -403,7 +416,7 @@ impl Scenario {
         world.borrow_mut().end = s(end);
         Self {
             world,
-            timing: Timing::default(),
+            timing: even_settle(),
             observe: false,
             restart_after_a_job: false,
         }

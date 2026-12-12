@@ -236,11 +236,16 @@ Double-feed detection is in `CAPA` but the prototype does not enable it. The
 ## Trigger
 
 **Primary.** The daemon browses Bonjour. When the scanner appears and eSCL
-status says paper is loaded, it waits a settle delay (5 seconds by default,
-configurable) and scans.
+status says paper is loaded, it scans at once: the appearance delay is 0
+seconds by default (`appear_settle_seconds`, `--appear-settle`). The
+daemon's own first status answer counts as an appearance, so a daemon that
+starts while the scanner is online and loaded scans at once too.
 
 **More documents while the scanner stays on.** The feeder going from empty to
-loaded starts the same settle delay and scan.
+loaded starts the settle delay, 2 seconds by default (`settle_seconds`,
+`--settle`), so the owner can finish placing the sheets; a scan follows once
+the paper has stayed. If the feeder is empty again within the delay, no job
+starts. Paper left in the feeder by a job that finished waits the same delay.
 
 **Start button (spike).** Watch eSCL status and ESC/I-2 `STAT` while pressing
 Start. Also check whether the scanner tries to contact the computer: Epson's
@@ -257,13 +262,13 @@ without a scanner.
 
 | State | Event | Next state | Action |
 |---|---|---|---|
-| Absent | scanner appears, feeder loaded | Settling | start settle timer |
+| Absent | scanner appears, feeder loaded | Settling | start settle timer (appearance delay) |
 | Absent | scanner appears, feeder empty | Waiting | — |
-| Waiting | feeder empty → loaded | Settling | start settle timer |
+| Waiting | feeder empty → loaded | Settling | start settle timer (settle delay) |
 | Settling | feeder empty again | Waiting | cancel timer |
 | Settling | timer expires, still loaded | Scanning | start a job |
 | Scanning | job done, feeder empty | Waiting | — |
-| Scanning | job done, paper still in feeder | Settling | start settle timer |
+| Scanning | job done, paper still in feeder | Settling | start settle timer (settle delay) |
 | Scanning | job failed, paper still in feeder | Blocked | notify |
 | Scanning | job failed, feeder empty | Waiting | notify |
 | Scanning | job done, scanner gone | Absent | — |
@@ -336,10 +341,17 @@ notifier, log), so tests drive it with a virtual clock and scripted timelines.
   someone on the network path, or who takes over the scanner's address, can
   read the page data or replace it. Run the daemon only on a network you
   trust.
-- **Settle.** When the settle delay is over, the machine hears
-  `SettleExpired` only if the latest poll read the feeder as loaded. If the
-  latest poll cannot say, the feeder is read once more at the deadline, and
-  after that the first poll that reads loaded ends the wait.
+- **Settle.** The state machine knows one settle timer; the loop chooses its
+  length from the event that started it. `ScannerAppeared` (the first answer
+  after absence, the daemon's first answer included) waits `appear_settle`
+  (default 0); `FeederLoaded` and a job that left paper wait `settle`
+  (default 2 seconds). With a delay of 0 the deadline is over in the same
+  pass of the loop, so the job starts there, still through Settling and
+  `SettleExpired`: a job starts only from Settling on `SettleExpired`. When
+  the delay is over, the machine hears `SettleExpired` only if the latest
+  poll read the feeder as loaded. If the latest poll cannot say, the feeder
+  is read once more at the deadline, and after that the first poll that
+  reads loaded ends the wait.
 - **Unknown feeder states.** An `AdfState` that is neither
   `ScannerAdfEmpty` nor `ScannerAdfLoaded`, or a missing one, gives no feeder
   reading. Its literal token is logged once (cleaned, at most 64 characters).

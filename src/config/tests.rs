@@ -172,7 +172,8 @@ fn with_no_file_and_no_flags_the_defaults_are_the_scan_defaults_below_home() {
         home.join("Library/Application Support/scand/escl-pin.json")
     );
     assert_eq!(c.dpi, 300);
-    assert_eq!(c.settle, Duration::from_secs(5));
+    assert_eq!(c.settle, Duration::from_secs(2));
+    assert_eq!(c.appear_settle, Duration::ZERO);
     assert!(!c.notify);
     assert!(c.readers.is_empty() && c.tiebreaks.is_empty());
     assert_eq!(c.tiebreak_context, Context::Document);
@@ -255,6 +256,7 @@ fn the_file_sets_every_documented_option() {
             "spool_dir": "/Users/Shared/spool",
             "dpi": 600,
             "settle_seconds": 7.5,
+            "appear_settle_seconds": 1.5,
             "notify": true,
             "workers": 4,
             "reader_timeout_seconds": 60,
@@ -298,6 +300,7 @@ fn the_file_sets_every_documented_option() {
     assert_eq!(c.spool_dir, PathBuf::from("/Users/Shared/spool"));
     assert_eq!(c.dpi, 600);
     assert_eq!(c.settle, Duration::from_millis(7500));
+    assert_eq!(c.appear_settle, Duration::from_millis(1500));
     assert!(c.notify);
     assert_eq!(c.workers, 4);
     assert_eq!(c.reader_timeout, Duration::from_secs(60));
@@ -516,6 +519,8 @@ fn flags_override_the_file_and_the_file_overrides_the_defaults() {
             "200",
             "--settle",
             "2.5",
+            "--appear-settle",
+            "0.5",
             "--no-notify",
             "--reader",
             "lmstudio:c",
@@ -527,6 +532,7 @@ fn flags_override_the_file_and_the_file_overrides_the_defaults() {
     .unwrap();
     assert_eq!(c.dpi, 200);
     assert_eq!(c.settle, Duration::from_millis(2500));
+    assert_eq!(c.appear_settle, Duration::from_millis(500));
     assert!(!c.notify, "--no-notify beats the file");
     assert_eq!(
         c.readers,
@@ -604,6 +610,36 @@ fn name_input_is_text_or_image_plus_text_in_the_file_and_as_a_flag() {
 }
 
 #[test]
+fn the_appearance_delay_is_zero_or_more_and_at_most_an_hour_in_the_file_and_in_the_flag() {
+    let dir = Scratch::new("cfg-appear");
+    let home = home(&dir);
+    for text in [
+        r#"{"appear_settle_seconds": -1}"#,
+        r#"{"appear_settle_seconds": 3601}"#,
+        r#"{"appear_settle_seconds": "0"}"#,
+    ] {
+        match Raw::from_json(text).and_then(|raw| Config::resolve(raw, Some(&home))) {
+            Err(ConfigError::Value { key, .. }) => assert_eq!(key, "appear_settle_seconds"),
+            other => panic!("{text}: {other:?}"),
+        }
+    }
+    for args in [["--appear-settle", "-1"], ["--appear-settle", "3601"]] {
+        match load(&flags(&args), Some(&home)) {
+            Err(ConfigError::Value { key, .. }) => assert_eq!(key, "appear_settle_seconds"),
+            other => panic!("{args:?}: {other:?}"),
+        }
+    }
+    let c = load(&flags(&["--appear-settle", "3600"]), Some(&home)).unwrap();
+    assert_eq!(c.appear_settle, Duration::from_secs(3600));
+    assert_eq!(
+        c.settle,
+        Duration::from_secs(2),
+        "the other delay is its own"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // one flat table of options
 fn every_daemon_flag_parses() {
     let a = flags(&[
         "--config",
@@ -622,6 +658,8 @@ fn every_daemon_flag_parses() {
         "1866",
         "--settle",
         "3",
+        "--appear-settle",
+        "0",
         "--notify",
         "--scanner-name",
         "Epson",
@@ -680,6 +718,7 @@ fn every_daemon_flag_parses() {
     assert_eq!(f.scanner_fingerprint.as_deref(), Some("00"));
     assert_eq!((f.escl_port, f.esci2_port), (Some(8443), Some(1866)));
     assert_eq!(f.settle_seconds, Some(3.0));
+    assert_eq!(f.appear_settle_seconds, Some(0.0));
     assert_eq!(f.notify, Some(true));
     assert_eq!(f.scanner_name.as_deref(), Some("Epson"));
     assert_eq!(
@@ -727,6 +766,10 @@ fn bad_flags_are_errors_that_name_the_flag() {
     assert!(flag_error(&["--duration", "0"]).contains("--duration"));
     assert!(flag_error(&["--duration", "-1"]).contains("--duration"));
     assert!(flag_error(&["--settle", "nan"]).contains("--settle"));
+    assert!(flag_error(&["--appear-settle", "nan"]).contains("--appear-settle"));
+    assert!(
+        flag_error(&["--appear-settle", "1", "--appear-settle", "2"]).contains("--appear-settle")
+    );
     assert!(flag_error(&["--notify", "--no-notify"]).contains("--notify"));
     assert!(flag_error(&["--workers", "x"]).contains("--workers"));
     assert!(flag_error(&["--name-model"]).contains("--name-model"));
@@ -796,6 +839,7 @@ fn the_printed_configuration_is_json_in_the_files_own_format_and_loads_back_the_
         "spool_dir",
         "dpi",
         "settle_seconds",
+        "appear_settle_seconds",
         "notify",
         "workers",
         "reader_timeout_seconds",
@@ -840,7 +884,7 @@ fn the_printed_configuration_is_json_in_the_files_own_format_and_loads_back_the_
     ] {
         assert!(object.contains_key(key), "{key} missing from {text}");
     }
-    assert_eq!(object.len(), 49, "{text}");
+    assert_eq!(object.len(), 50, "{text}");
     assert_eq!(
         object["ovis_spec"],
         serde_json::json!(crate::reader::engine::DEFAULT_OVIS_SPEC)
@@ -863,6 +907,7 @@ fn the_printed_configuration_is_json_in_the_files_own_format_and_loads_back_the_
     assert_eq!(object["name_timeout_seconds"], serde_json::json!(15));
     assert_eq!(object["name_input"], serde_json::json!("image+text"));
     assert_eq!(object["settle_seconds"], serde_json::json!(3.5));
+    assert_eq!(object["appear_settle_seconds"], serde_json::json!(0.0));
     assert_eq!(
         object["out_dir"],
         serde_json::json!(home.join("Desktop").to_str().unwrap())
@@ -875,16 +920,24 @@ fn the_printed_configuration_is_json_in_the_files_own_format_and_loads_back_the_
 // ---- derived values ------------------------------------------------------------------------------------
 
 #[test]
-fn the_loop_timing_takes_the_settle_delay_and_the_shutdown_wait() {
+fn the_loop_timing_takes_the_settle_delays_and_the_shutdown_wait() {
     let dir = Scratch::new("cfg-timing");
     let home = home(&dir);
     let c = load(
-        &flags(&["--settle", "12", "--shutdown-wait", "45"]),
+        &flags(&[
+            "--settle",
+            "12",
+            "--appear-settle",
+            "4",
+            "--shutdown-wait",
+            "45",
+        ]),
         Some(&home),
     )
     .unwrap();
     let t = c.timing();
     assert_eq!(t.settle, Duration::from_secs(12));
+    assert_eq!(t.appear_settle, Duration::from_secs(4));
     assert_eq!(t.shutdown_wait, Duration::from_secs(45));
     assert_eq!(t.poll, Duration::from_secs(2));
     assert_eq!(t.poll_max, Duration::from_secs(30));

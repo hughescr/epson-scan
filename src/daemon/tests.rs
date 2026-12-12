@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use super::jobs::ObserveJobs;
 use super::testkit::{
     EMPTY, FAIL, FINGERPRINT, LOADED, Reading, Run, Scenario, appeared, connection_lost,
-    endpoint_at, jammed, jammed_after_two_sides, s, scanned_ok,
+    endpoint_at, even_settle, jammed, jammed_after_two_sides, s, scanned_ok,
 };
 use super::{JobEnd, Shutdown, Timing};
 use crate::discover::DiscoveryEvent;
@@ -91,7 +91,7 @@ fn a_model_written_name_reaches_no_daemon_log_line() {
 // ---- the scenarios of the design ----------------------------------------------------------------------
 
 #[test]
-fn power_on_with_paper_waits_the_settle_delay_then_runs_one_job() {
+fn power_on_with_paper_waits_the_appearance_delay_then_runs_one_job() {
     let run = Scenario::until(40)
         .discover(0, appeared())
         .status(0, LOADED)
@@ -110,7 +110,11 @@ fn power_on_with_paper_waits_the_settle_delay_then_runs_one_job() {
         ]
     );
     assert_eq!(run.time_of(ScannerAppeared(Loaded)), s(0));
-    assert_eq!(run.time_of(SettleExpired), s(5), "the settle delay is 5 s");
+    assert_eq!(
+        run.time_of(SettleExpired),
+        s(5),
+        "the appearance delay is 5 s in these scenarios"
+    );
     assert_eq!(run.start_times(), [s(5)]);
     assert_eq!(run.time_of(JobFinished(Present(Empty))), s(15));
     // Exactly one job, aimed at the scanner's ESC/I-2 port.
@@ -129,9 +133,37 @@ fn power_on_with_paper_waits_the_settle_delay_then_runs_one_job() {
     );
 }
 
+// ---- the two settle delays -------------------------------------------------------------------------------------
+
 #[test]
-fn the_settle_delay_is_configurable() {
+fn a_scanner_that_appears_with_paper_starts_its_job_at_once_by_default() {
+    // The daemon's first answer is an appearance too: a daemon that starts
+    // while the scanner is online and loaded falls under this case.
+    let run = Scenario::until(30)
+        .timing(Timing::default())
+        .discover(0, appeared())
+        .status(0, LOADED)
+        .status(3, EMPTY)
+        .job(10, scanned_ok())
+        .run();
+    assert_eq!(
+        run.sequence(),
+        [
+            (ScannerAppeared(Loaded), Settling, Some(StartSettleTimer)),
+            (SettleExpired, Scanning, Some(StartJob)),
+            (FeederEmpty, Scanning, None),
+            (JobFinished(Present(Empty)), Waiting, None),
+        ]
+    );
+    assert_eq!(run.time_of(ScannerAppeared(Loaded)), s(0));
+    assert_eq!(run.time_of(SettleExpired), s(0), "no wait on appearance");
+    assert_eq!(run.start_times(), [s(0)]);
+}
+
+#[test]
+fn the_appearance_delay_is_configurable_and_the_load_delay_does_not_apply_to_it() {
     let timing = Timing {
+        appear_settle: s(3),
         settle: s(9),
         ..Timing::default()
     };
@@ -142,7 +174,188 @@ fn the_settle_delay_is_configurable() {
         .status(12, EMPTY)
         .job(4, scanned_ok())
         .run();
-    assert_eq!(run.time_of(SettleExpired), s(9));
+    assert_eq!(run.time_of(SettleExpired), s(3));
+    assert_eq!(run.start_times(), [s(3)]);
+}
+
+#[test]
+fn paper_put_into_a_scanner_already_online_waits_the_load_delay_two_seconds_by_default() {
+    let run = Scenario::until(60)
+        .timing(Timing::default())
+        .discover(0, appeared())
+        .status(0, EMPTY)
+        .status(20, LOADED)
+        .status(28, EMPTY)
+        .job(8, scanned_ok())
+        .run();
+    assert_eq!(
+        run.sequence(),
+        [
+            (ScannerAppeared(Empty), Waiting, None),
+            (FeederLoaded, Settling, Some(StartSettleTimer)),
+            (SettleExpired, Scanning, Some(StartJob)),
+            (FeederEmpty, Scanning, None),
+            (JobFinished(Present(Empty)), Waiting, None),
+        ]
+    );
+    assert_eq!(run.time_of(FeederLoaded), s(20));
+    assert_eq!(run.time_of(SettleExpired), s(22), "the load delay is 2 s");
+    assert_eq!(run.start_times(), [s(22)]);
+}
+
+#[test]
+fn the_load_delay_is_configurable_and_the_appearance_delay_does_not_apply_to_it() {
+    let timing = Timing {
+        appear_settle: s(9),
+        settle: s(3),
+        ..Timing::default()
+    };
+    let run = Scenario::until(60)
+        .timing(timing)
+        .discover(0, appeared())
+        .status(0, EMPTY)
+        .status(20, LOADED)
+        .status(28, EMPTY)
+        .job(8, scanned_ok())
+        .run();
+    assert_eq!(run.time_of(FeederLoaded), s(20));
+    assert_eq!(run.time_of(SettleExpired), s(23));
+}
+
+#[test]
+fn paper_taken_out_within_the_load_delay_starts_no_job() {
+    let run = Scenario::until(40)
+        .timing(Timing {
+            poll: s(1),
+            ..Timing::default()
+        })
+        .discover(0, appeared())
+        .status(0, EMPTY)
+        .status(20, LOADED)
+        .status(21, EMPTY)
+        .run();
+    assert_eq!(
+        run.sequence(),
+        [
+            (ScannerAppeared(Empty), Waiting, None),
+            (FeederLoaded, Settling, Some(StartSettleTimer)),
+            (FeederEmpty, Waiting, Some(CancelSettleTimer)),
+        ]
+    );
+    assert_eq!(run.time_of(FeederLoaded), s(20));
+    assert_eq!(run.time_of(FeederEmpty), s(21));
+    no_job_started(&run);
+    assert_eq!(run.outcome.state, Waiting);
+}
+
+#[test]
+fn an_unknown_first_reading_is_not_an_appearance_with_paper() {
+    // The first answer has no usable feeder reading: it counts as empty, so
+    // nothing starts at once; paper read afterwards is paper put in, and
+    // waits the load delay.
+    let run = Scenario::until(40)
+        .timing(Timing::default())
+        .discover(0, appeared())
+        .status(0, Reading::Adf("ScannerAdfJam"))
+        .status(10, LOADED)
+        .status(16, EMPTY)
+        .job(4, scanned_ok())
+        .run();
+    assert_eq!(run.events()[..2], [ScannerAppeared(Empty), FeederLoaded]);
+    assert_eq!(
+        run.start_times(),
+        [run.time_of(FeederLoaded) + s(2)],
+        "the load delay after the paper was seen"
+    );
+}
+
+#[test]
+fn a_job_that_left_paper_waits_the_load_delay_before_the_next_scan() {
+    // The job says the feeder still holds paper (a second stack put in
+    // while it ran): the next scan is a paper-put-in case, not an
+    // appearance.
+    let mut again = scanned_ok();
+    again.scanner.feeder = Some(Loaded);
+    let run = Scenario::until(60)
+        .timing(Timing::default())
+        .discover(0, appeared())
+        .status(0, LOADED)
+        .status(14, EMPTY)
+        .job(10, again)
+        .job(4, scanned_ok())
+        .run();
+    let after_job = run
+        .sequence()
+        .into_iter()
+        .skip_while(|(e, ..)| *e != JobFinished(Present(Loaded)))
+        .nth(1);
+    assert_eq!(after_job, Some((SettleExpired, Scanning, Some(StartJob))));
+    assert_eq!(run.start_times(), [s(0), s(10) + s(2)]);
+}
+
+#[test]
+fn a_jam_still_blocks_a_rescan_of_the_paper_with_no_appearance_delay() {
+    let run = Scenario::until(70)
+        .timing(Timing::default())
+        .discover(0, appeared())
+        .status(0, LOADED)
+        .status(40, EMPTY)
+        .job(6, jammed())
+        .run();
+    let seq = run.sequence();
+    assert_eq!(seq[1], (SettleExpired, Scanning, Some(StartJob)));
+    assert_eq!(
+        seq[2],
+        (
+            JobFailed(Present(Loaded)),
+            Blocked,
+            Some(Notify(NotifyReason::JobFailedPaperRemains))
+        )
+    );
+    assert_eq!(seq[3], (FeederEmpty, Waiting, None));
+    assert!(run.time_of(FeederEmpty) >= s(40));
+    assert_eq!(
+        run.start_times(),
+        [s(0)],
+        "the jammed paper is not scanned again"
+    );
+}
+
+#[test]
+fn a_scanner_that_reappears_while_a_job_runs_starts_no_second_job_with_no_appearance_delay() {
+    let run = Scenario::until(100)
+        .timing(Timing::default())
+        .discover(0, appeared())
+        .status(0, LOADED)
+        .status(10, FAIL)
+        .status(40, LOADED)
+        .job(60, connection_lost())
+        .run();
+    assert!(
+        run.sequence()
+            .contains(&(ScannerAppeared(Loaded), Scanning, None)),
+        "{:?}",
+        run.sequence()
+    );
+    assert_eq!(run.start_times(), [s(0)], "one job only");
+    assert_eq!(run.action_count(StartJob), 1);
+}
+
+#[test]
+fn a_stop_during_the_poll_that_sees_the_appearance_starts_no_job() {
+    let run = Scenario::until(20)
+        .timing(Timing::default())
+        .discover(0, appeared())
+        .status(0, LOADED)
+        .stop_during_poll_at(s(0))
+        .run();
+    no_job_started(&run);
+    assert_eq!(
+        run.lines_with("the service is stopping"),
+        1,
+        "{:?}",
+        run.lines
+    );
 }
 
 #[test]
@@ -623,7 +836,7 @@ fn a_stop_with_no_job_ends_the_loop_within_one_tick() {
 fn a_stop_with_a_running_job_waits_for_it_up_to_the_bound() {
     let timing = Timing {
         shutdown_wait: s(20),
-        ..Timing::default()
+        ..even_settle()
     };
     // The job started at 5 and takes 30: at the stop (10) 25 s remain, more
     // than the 20 s wait.
@@ -646,7 +859,7 @@ fn a_stop_with_a_running_job_waits_for_it_up_to_the_bound() {
 fn a_job_that_ends_within_the_wait_is_finished_and_its_document_announced() {
     let timing = Timing {
         shutdown_wait: s(20),
-        ..Timing::default()
+        ..even_settle()
     };
     let run = Scenario::until(10)
         .timing(timing)
@@ -664,7 +877,7 @@ fn a_job_that_ends_within_the_wait_is_finished_and_its_document_announced() {
 fn a_job_stopped_after_its_scan_leaves_the_spool_for_recovery() {
     let timing = Timing {
         shutdown_wait: s(20),
-        ..Timing::default()
+        ..even_settle()
     };
     let spool = PathBuf::from("/spool/20261206-143012");
     let run = Scenario::until(10)
@@ -821,8 +1034,8 @@ fn a_job_goes_to_the_verified_address_on_the_esci2_port_not_to_a_new_unverified_
     // address, until an address proves the pin again.
     let run = Scenario::until(20)
         .timing(Timing {
-            settle: std::time::Duration::from_millis(800),
-            ..Timing::default()
+            appear_settle: std::time::Duration::from_millis(800),
+            ..even_settle()
         })
         .discover(0, appeared())
         .discover_ms(400, DiscoveryEvent::Appeared(endpoint_at("192.0.2.99:443")))
@@ -915,7 +1128,7 @@ fn a_stop_that_arrives_just_before_a_job_would_start_starts_no_job() {
     let run = Scenario::until(30)
         .timing(Timing {
             poll: s(1),
-            ..Timing::default()
+            ..even_settle()
         })
         .discover(0, appeared())
         .status(0, LOADED)

@@ -18,7 +18,8 @@
 //! | `out_dir` | where PDFs go | `~/Desktop` |
 //! | `spool_dir` | job spools | `~/Library/Application Support/scand/spool` |
 //! | `dpi` | 200, 300 or 600 | 300 |
-//! | `settle_seconds` | wait after paper is seen, before scanning | 5 |
+//! | `settle_seconds` | wait, before scanning, after paper is put into the feeder of a scanner that is already on the network (`--settle`) | 2 |
+//! | `appear_settle_seconds` | wait, before scanning, after the scanner first appears on the network with paper already loaded; 0 scans at once (`--appear-settle`) | 0 |
 //! | `notify` | macOS notifications | false |
 //! | `workers`, `reader_timeout_seconds`, `allow_remote_readers` | as the flags | 8, 120, false |
 //! | `name_model` | `--name-model`: `apple` (Apple's model on this Mac), `none` (off) or a reader spec for the model that writes document names, title and sender (see [`crate::namegen`]); an explicit `null` means `none` | `apple` |
@@ -112,10 +113,12 @@ const DEFAULT_OUT_DIR: &str = "Desktop";
 const DEFAULT_SPOOL_DIR: &str = "Library/Application Support/scand/spool";
 /// Where the certificate pin is kept by default, below the home directory.
 const DEFAULT_PIN: &str = "Library/Application Support/scand/escl-pin.json";
-/// The settle delay when none is configured (`DESIGN.md` "Trigger": the
-/// design gives no number, so this is the brief's 5 s).
-const DEFAULT_SETTLE_SECONDS: f64 = 5.0;
-/// The longest settle delay accepted.
+/// The settle delay when none is configured: the wait after paper is put
+/// into a scanner that is already on the network (`DESIGN.md` "Trigger").
+const DEFAULT_SETTLE_SECONDS: f64 = 2.0;
+/// The wait when the scanner appears with paper already loaded: none.
+const DEFAULT_APPEAR_SETTLE_SECONDS: f64 = 0.0;
+/// The longest settle delay accepted (either).
 const MAX_SETTLE_SECONDS: f64 = 3600.0;
 /// The Bonjour instance name of the ES-C320W contains this.
 const DEFAULT_SCANNER_NAME: &str = "ES-C320W";
@@ -185,6 +188,7 @@ pub struct Raw {
     pub spool_dir: Option<PathBuf>,
     pub dpi: Option<u32>,
     pub settle_seconds: Option<f64>,
+    pub appear_settle_seconds: Option<f64>,
     pub notify: Option<bool>,
     pub workers: Option<usize>,
     pub reader_timeout_seconds: Option<u64>,
@@ -228,7 +232,7 @@ pub struct Raw {
 }
 
 /// Every key the file knows, in the order the printed form lists them.
-const KNOWN_KEYS: [&str; 49] = [
+const KNOWN_KEYS: [&str; 50] = [
     "readers",
     "tiebreaks",
     "tiebreak_context",
@@ -238,6 +242,7 @@ const KNOWN_KEYS: [&str; 49] = [
     "spool_dir",
     "dpi",
     "settle_seconds",
+    "appear_settle_seconds",
     "notify",
     "workers",
     "reader_timeout_seconds",
@@ -356,6 +361,7 @@ impl Raw {
                     );
                 }
                 "settle_seconds" => raw.settle_seconds = Some(as_number(key, v)?),
+                "appear_settle_seconds" => raw.appear_settle_seconds = Some(as_number(key, v)?),
                 "notify" => raw.notify = Some(as_bool(key, v)?),
                 "workers" => {
                     raw.workers = Some(
@@ -424,6 +430,7 @@ impl Raw {
             spool_dir: over.spool_dir.or(self.spool_dir),
             dpi: over.dpi.or(self.dpi),
             settle_seconds: over.settle_seconds.or(self.settle_seconds),
+            appear_settle_seconds: over.appear_settle_seconds.or(self.appear_settle_seconds),
             notify: over.notify.or(self.notify),
             workers: over.workers.or(self.workers),
             reader_timeout_seconds: over.reader_timeout_seconds.or(self.reader_timeout_seconds),
@@ -553,6 +560,7 @@ pub fn parse_flags(args: &[OsString]) -> Result<DaemonArgs, ConfigError> {
                 once(&mut f.esci2_port, option, port)?;
             }
             "--settle" => once(&mut f.settle_seconds, option, number(&value()?)?)?,
+            "--appear-settle" => once(&mut f.appear_settle_seconds, option, number(&value()?)?)?,
             "--notify" => notify = true,
             "--no-notify" => no_notify = true,
             "--scanner-name" => once(&mut f.scanner_name, option, value()?)?,
@@ -657,7 +665,10 @@ pub struct Config {
     pub out_dir: PathBuf,
     pub spool_dir: PathBuf,
     pub dpi: u32,
+    /// The wait after paper is put into a scanner already on the network.
     pub settle: Duration,
+    /// The wait after the scanner appears with paper already loaded.
+    pub appear_settle: Duration,
     pub notify: bool,
     pub workers: usize,
     pub reader_timeout: Duration,
@@ -774,6 +785,17 @@ impl Config {
             return Err(bad(
                 "settle_seconds",
                 format!("must be more than 0 and at most {MAX_SETTLE_SECONDS}"),
+            ));
+        }
+        let appear_settle_seconds = raw
+            .appear_settle_seconds
+            .unwrap_or(DEFAULT_APPEAR_SETTLE_SECONDS);
+        if !(appear_settle_seconds.is_finite()
+            && (0.0..=MAX_SETTLE_SECONDS).contains(&appear_settle_seconds))
+        {
+            return Err(bad(
+                "appear_settle_seconds",
+                format!("must be from 0 to {MAX_SETTLE_SECONDS}"),
             ));
         }
         let workers = raw.workers.unwrap_or(DEFAULT_WORKERS);
@@ -1027,6 +1049,7 @@ impl Config {
             spool_dir,
             dpi,
             settle: Duration::from_secs_f64(settle_seconds),
+            appear_settle: Duration::from_secs_f64(appear_settle_seconds),
             notify: raw.notify.unwrap_or(false),
             workers,
             reader_timeout: Duration::from_secs(timeout_seconds),
@@ -1146,6 +1169,7 @@ impl Config {
             "spool_dir": path(&self.spool_dir),
             "dpi": self.dpi,
             "settle_seconds": self.settle.as_secs_f64(),
+            "appear_settle_seconds": self.appear_settle.as_secs_f64(),
             "notify": self.notify,
             "workers": self.workers,
             "reader_timeout_seconds": self.reader_timeout.as_secs(),
@@ -1205,6 +1229,7 @@ impl Config {
     pub fn timing(&self) -> Timing {
         Timing {
             settle: self.settle,
+            appear_settle: self.appear_settle,
             shutdown_wait: self.shutdown_wait,
             ..Timing::default()
         }

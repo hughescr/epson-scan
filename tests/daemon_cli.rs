@@ -91,7 +91,8 @@ fn print_config_shows_the_defaults_below_home_and_creates_nothing() {
             .to_str()
             .unwrap()
     );
-    assert_eq!(json["settle_seconds"], 5.0);
+    assert_eq!(json["settle_seconds"], 2.0);
+    assert_eq!(json["appear_settle_seconds"], 0.0);
     assert_eq!(json["dpi"], 300);
     assert_eq!(json["notify"], false);
     assert!(
@@ -107,7 +108,8 @@ fn print_config_applies_the_file_then_the_flags() {
     fs::create_dir_all(&dir).unwrap();
     fs::write(
         dir.join("config.json"),
-        r#"{"dpi": 600, "notify": true, "readers": ["lmstudio:a"], "settle_seconds": 8}"#,
+        r#"{"dpi": 600, "notify": true, "readers": ["lmstudio:a"], "settle_seconds": 8,
+            "appear_settle_seconds": 1}"#,
     )
     .unwrap();
     let o = run(
@@ -120,6 +122,7 @@ fn print_config_applies_the_file_then_the_flags() {
     assert_eq!(json["notify"], false);
     assert_eq!(json["readers"], serde_json::json!(["lmstudio:a"]));
     assert_eq!(json["settle_seconds"], 8.0);
+    assert_eq!(json["appear_settle_seconds"], 1.0);
 }
 
 #[test]
@@ -425,7 +428,7 @@ fn observe_only_prints_the_transitions_and_never_starts_a_job_or_writes_a_scan_d
             &port,
             "--pin-file",
             pin.to_str().unwrap(),
-            "--settle",
+            "--appear-settle",
             "1",
             "--duration",
             "4",

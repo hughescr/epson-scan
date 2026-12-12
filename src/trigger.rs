@@ -4,7 +4,9 @@
 //! function from (state, event) to (state, actions), so it can be unit-tested
 //! without a scanner. No I/O, no clocks: the caller owns the settle timer and
 //! the network polling, feeds [`Event`]s in, and carries out the returned
-//! [`Action`].
+//! [`Action`]. The timer's length is the caller's too: the daemon makes it
+//! the appearance delay after [`Event::ScannerAppeared`] and the settle delay
+//! after any other event that starts it.
 //!
 //! Safety property: [`Action::StartJob`] is emitted only from
 //! [`State::Settling`] on [`Event::SettleExpired`]. Every other pair that is

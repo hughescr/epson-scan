@@ -5,7 +5,8 @@
 //! scand daemon [--config FILE] [--print-config] [--observe-only] [--duration SECS]
 //!              [--scanner-address IP] [--scanner-fingerprint HEX]
 //!              [--escl-port N] [--esci2-port N] [--settle SECS]
-//!              [--notify | --no-notify] [--scanner-name TEXT] [--pin-file FILE]
+//!              [--appear-settle SECS] [--notify | --no-notify]
+//!              [--scanner-name TEXT] [--pin-file FILE]
 //!              [--shutdown-wait SECS] [--dpi N] [--out-dir DIR] [--spool-dir DIR]
 //!              [--reader SPEC]... [--tiebreak SPEC]... [--tiebreak-context LEVEL]
 //!              [--tiebreak-omissions] [--orientation auto|off|0|90|180|270]
@@ -98,7 +99,7 @@ const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 
 const DAEMON_USAGE: &str = "usage: scand daemon [--config FILE] [--print-config] [--observe-only] [--duration SECS]\n  \
 [--scanner-address IP] [--scanner-fingerprint HEX] [--escl-port N] [--esci2-port N]\n  \
-[--settle SECS] [--notify | --no-notify]\n  \
+[--settle SECS] [--appear-settle SECS] [--notify | --no-notify]\n  \
 [--scanner-name TEXT] [--pin-file FILE] [--shutdown-wait SECS] [--dpi N] [--out-dir DIR]\n  \
 [--spool-dir DIR] [--reader SPEC]... [--tiebreak SPEC]... [--tiebreak-context LEVEL]\n  \
 [--tiebreak-omissions] [--orientation auto|off|0|90|180|270]\n  \

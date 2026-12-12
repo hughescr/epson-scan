@@ -28,7 +28,10 @@
 //! * [`Timing::max_failures`] failed polls in a row, or discovery withdrawing
 //!   the announcement: `ScannerDisappeared`;
 //! * the settle deadline passing on a poll that reads `Loaded`:
-//!   `SettleExpired`;
+//!   `SettleExpired`. The deadline is [`Timing::appear_settle`] after
+//!   `ScannerAppeared(Loaded)` (zero: the same pass of the loop, so the job
+//!   starts at once; the daemon's first answer counts as an appearance) and
+//!   [`Timing::settle`] after `FeederLoaded` or a job that left paper;
 //! * the job's [`JobResult::trigger_event`], with a fresh poll as its
 //!   `polled` argument when the job is not certain of the scanner.
 //!
@@ -165,8 +168,14 @@ pub trait JobRunner {
 /// The loop's timing.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Timing {
-    /// The settle delay (`DESIGN.md` "a few seconds, configurable").
+    /// The settle delay after paper is put into a scanner that is already
+    /// on the network (`DESIGN.md` "Trigger"), and after a job that left
+    /// paper in the feeder.
     pub settle: Duration,
+    /// The settle delay after the scanner first appears with paper already
+    /// loaded (the daemon's first answer included); zero starts the job at
+    /// once.
+    pub appear_settle: Duration,
     /// The status poll interval while the scanner answers.
     pub poll: Duration,
     /// The longest backoff between polls that fail.
@@ -180,7 +189,8 @@ pub struct Timing {
 impl Default for Timing {
     fn default() -> Self {
         Self {
-            settle: Duration::from_secs(5),
+            settle: Duration::from_secs(2),
+            appear_settle: Duration::ZERO,
             poll: Duration::from_secs(2),
             poll_max: Duration::from_secs(30),
             max_failures: 3,
@@ -391,7 +401,9 @@ impl<'a> Daemon<'a> {
     /// [`Timing::shutdown_wait`] to end.
     pub fn run(&mut self) -> Outcome {
         self.parts.log.line(&format!(
-            "watching for the scanner: settle delay {:?}, status poll every {:?}{}",
+            "watching for the scanner: settle delay {:?} when the scanner appears with paper, \
+             {:?} when paper is put into a scanner already online, status poll every {:?}{}",
+            self.timing.appear_settle,
             self.timing.settle,
             self.timing.poll,
             if self.observe_only {
@@ -608,7 +620,14 @@ impl<'a> Daemon<'a> {
         }
         match action {
             Some(Action::StartSettleTimer) => {
-                self.settle_deadline = Some(now + self.timing.settle);
+                // The scanner's appearance with paper waits `appear_settle`;
+                // paper put in later (or left after a job) waits `settle`.
+                let delay = if matches!(event, Event::ScannerAppeared(_)) {
+                    self.timing.appear_settle
+                } else {
+                    self.timing.settle
+                };
+                self.settle_deadline = Some(now + delay);
                 self.deadline_polled = false;
             }
             Some(Action::CancelSettleTimer) => self.settle_deadline = None,
