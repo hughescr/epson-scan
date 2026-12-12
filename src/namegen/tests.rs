@@ -237,20 +237,20 @@ fn apples_model_gets_the_first_page_whole_and_knows_the_next_page_with_text() {
     assert_eq!(document.first, first.trim());
     assert!(document.first.chars().count() > request::MAX_CHARS);
     assert!(!document.sparse());
-    // The next page is the first later one with text, masked and escaped
-    // like the first, and numbered as the document numbers it.
+    // The next page is the first later one with text, escaped like the
+    // first (its number kept), and numbered as the document numbers it.
     assert_eq!(
         document.next,
         Some((
             4,
-            "Account #### #### #### &lt;b&gt;terms&lt;/b&gt;".to_owned()
+            "Account 1234 5678 9012 &lt;b&gt;terms&lt;/b&gt;".to_owned()
         ))
     );
     assert_eq!(document.of, 5);
     assert_eq!(
         document.with_next().unwrap(),
         format!(
-            "{}\n\n--- page 4 ---\nAccount #### #### #### &lt;b&gt;terms&lt;/b&gt;",
+            "{}\n\n--- page 4 ---\nAccount 1234 5678 9012 &lt;b&gt;terms&lt;/b&gt;",
             first.trim()
         )
     );
@@ -273,95 +273,58 @@ fn the_cut_is_in_characters_not_bytes() {
 }
 
 #[test]
-fn runs_of_five_digits_are_masked_even_when_spaced_hyphenated_or_dotted() {
-    for (page, expected) in [
-        (
-            "Account 12345 is open today ok",
-            "Account ##### is open today ok",
-        ),
-        (
-            "Account 1234 5678 9012 is open now",
-            "Account #### #### #### is open now",
-        ),
-        (
-            "Account 1234-5678 is open today ok",
-            "Account ####-#### is open today ok",
-        ),
-        (
-            "Account 12.34.56 is open today ok",
-            "Account ##.##.## is open today ok",
-        ),
-        (
-            "Account 12 - 3456 is open today ok",
-            "Account ## - #### is open today ok",
-        ),
-        (
-            "Account 12\u{a0}345 is open today ok",
-            "Account ##\u{a0}### is open today ok",
-        ),
-        (
-            "Account 1234567890123 is open now",
-            "Account ############# is open now",
-        ),
-        // Narrow no-break, thin and figure spaces, an en dash, a fullwidth
-        // hyphen, fullwidth digits.
-        (
-            "Account 12\u{202f}345 is open today ok",
-            "Account ##\u{202f}### is open today ok",
-        ),
-        (
-            "Account 12\u{2009}345 is open today ok",
-            "Account ##\u{2009}### is open today ok",
-        ),
-        (
-            "Account 12\u{2007}345 is open today ok",
-            "Account ##\u{2007}### is open today ok",
-        ),
-        (
-            "Account 12\u{2013}345 is open today ok",
-            "Account ##\u{2013}### is open today ok",
-        ),
-        (
-            "Account 12\u{ff0d}345 is open today ok",
-            "Account ##\u{ff0d}### is open today ok",
-        ),
-        (
-            "Account \u{ff11}\u{ff12}\u{ff13}\u{ff14}\u{ff15} is open ok",
-            "Account ##### is open ok",
-        ),
-        // A zero-width character cannot split a run (it is removed).
-        (
-            "Account 12\u{200b}345 is open today ok",
-            "Account ##### is open today ok",
-        ),
-    ] {
-        assert_eq!(sent(page), expected, "{page:?}");
-    }
-}
-
-#[test]
-fn shorter_digit_runs_are_kept() {
+fn numbers_reach_the_model_as_the_page_prints_them() {
     for page in [
+        "Account 12345 is open today ok",
+        "Account 1234 5678 9012 is open now",
+        "Account 1234-5678 is open today ok",
+        "Account 12.34.56 is open today ok",
+        "Account 12 - 3456 is open today ok",
+        "Account 12\u{a0}345 is open today ok",
+        "Account 1234567890123 is open now",
+        "Account 12\u{2013}345 is open today ok",
+        "Account \u{ff11}\u{ff12}\u{ff13}\u{ff14}\u{ff15} is open ok",
         "Total due 1234 by 12/31/2025 ok",
         "Form 1040 and page 2 of 3 ok",
         "Amount 99.50 due in 30 days ok",
-        "Call 12 34 for the form ok",
         "Row 1234\n5678 stays apart ok",
         "Sentence ends 4321. Next 1234 starts ok",
     ] {
         assert_eq!(sent(page), page, "{page:?}");
+        assert!(!sent(page).contains('#'), "{page:?}");
     }
+    // Invisible characters are still removed, inside a number too.
+    assert_eq!(
+        sent("Account 12\u{200b}345 is open today ok"),
+        "Account 12345 is open today ok"
+    );
 }
 
 #[test]
-fn a_run_is_masked_before_the_cut_so_a_cut_cannot_leave_part_of_it() {
-    // Filler up to 1995 characters, then a spaced number whose first four
-    // digits would be before the cut and the rest after it.
-    let filler = "word ".repeat(399);
-    let page = format!("{filler}12 34 5678 90 tail");
-    let data = sent(&page);
-    assert!(!data.chars().any(|c| c.is_ascii_digit()), "{data:?}");
-    assert!(data.ends_with("## ##"), "{data:?}");
+fn a_long_number_on_the_page_reaches_the_prompt_and_a_title_with_it_is_accepted() {
+    let page = "Acme Bank\nInvoice 8841207 for your savings account\nPage 1 of 2";
+    let model = Scripted::answering(r#"{"title":"Invoice 8841207","source":"Acme Bank"}"#);
+    let namer = model.namer();
+    let name = namer.suggest(page).unwrap();
+    // The number is in the text the model was given, unchanged ...
+    let seen = model.seen();
+    assert_eq!(seen.len(), 1);
+    assert!(
+        seen[0].text.contains("Invoice 8841207 for"),
+        "{}",
+        seen[0].text
+    );
+    assert!(!seen[0].text.contains('#'), "{}", seen[0].text);
+    assert!(!seen[0].system.contains("masked"), "{}", seen[0].system);
+    // The escape of `<` and `>` is said in the user message only: said in the
+    // instructions too, Apple's model wrapped its answers in `&lt;` and `&gt;`
+    // for 5 of 77 made-up documents.
+    assert!(!request::SYSTEM.contains("&lt;"));
+    assert!(!request::SYSTEM_TASK.contains("&lt;"));
+    assert!(request::USER_HEAD.contains("&lt;"));
+    // ... and a title that holds it is the name.
+    assert_eq!(name.title, "Invoice 8841207");
+    assert_eq!(name.sender.as_deref(), Some("Acme Bank"));
 }
 
 #[test]
@@ -659,13 +622,12 @@ fn hostile_titles_are_cleaned() {
     ] {
         assert_eq!(title::clean(raw).as_deref(), Ok(cleaned), "{raw:?}");
     }
-    // The model may echo the page's escapes, and copy a masked number.
+    // The model may echo the page's escapes.
     for (raw, cleaned) in [
         (
             "Receipt from Hollis &amp; Crane",
             "Receipt from Hollis & Crane",
         ),
-        ("Commercial Invoice BW-####-######", "Commercial Invoice"),
         ("&lt;PAY STATION RECEIPT&gt;", "PAY STATION RECEIPT"),
     ] {
         assert_eq!(title::clean(raw).as_deref(), Ok(cleaned), "{raw:?}");
@@ -681,7 +643,6 @@ fn hostile_titles_are_rejected_by_their_rule() {
         ("..", Failure::EmptyTitle),
         ("...", Failure::EmptyTitle),
         ("\u{0}\u{7}", Failure::EmptyTitle),
-        ("#### ######", Failure::EmptyTitle),
         // Angle brackets: a placeholder of the instructions, copied (lower
         // case), or markup.
         ("Receipt from <shop>", rejected(Rule::Markup)),
@@ -1062,7 +1023,7 @@ fn a_title_at_the_byte_limit_is_kept_whole() {
 
 /// Hostile pieces of a title or a sender, joined at random by
 /// [`hostile_inputs`].
-const PIECES: [&str; 44] = [
+const PIECES: [&str; 43] = [
     "Acme",
     "Bank",
     "Statement",
@@ -1093,7 +1054,6 @@ const PIECES: [&str; 44] = [
     "\u{0}",
     "\t",
     "\n",
-    "##",
     "Scan of ",
     "Copy of ",
     "Scanned ",

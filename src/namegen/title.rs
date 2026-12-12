@@ -183,7 +183,6 @@ fn one_word_label(line: &str) -> Option<&str> {
 /// `:`, and the characters that look like them (fullwidth, small and other
 /// look-alike slashes and colons), become `-`; `&amp;` becomes `&` (the page
 /// text is sent with `<` and `>` escaped, and the model may echo an escape);
-/// a word that holds `##` (a number masked before it was sent) is dropped;
 /// white space is collapsed to single spaces; one pair of double quotes
 /// around the whole title is removed; leading dots and spaces and trailing
 /// dots and spaces are stripped, as is one trailing file extension (`.pdf`,
@@ -431,7 +430,7 @@ pub enum SenderAnswer {
 /// sender part of a file name: cleaned as [`clean`] cleans a title (no
 /// length rule: the name is fitted later, [`crate::scan::name::fit`]), and
 /// `None` with the category when it is empty, stands in for a name
-/// ([`sender::is_placeholder`]: brackets, a masked number, `Unknown`, `N/A`,
+/// ([`sender::is_placeholder`]: brackets, stars, `Unknown`, `N/A`,
 /// a role or department with no name), is not a valid `--name`, or has a
 /// word that `page` does not have ([`sender::on_page`]). The title is never
 /// refused for its sender.
@@ -525,11 +524,7 @@ fn normalise_once(raw: &str) -> Result<String, Failure> {
             c => text.push(c),
         }
     }
-    let collapsed = text
-        .split_whitespace()
-        .filter(|word| !word.contains("##"))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let unwrapped = unbracket(
         without_extension(
             unquote(&collapsed)

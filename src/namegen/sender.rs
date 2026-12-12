@@ -5,7 +5,7 @@
 //! The model is asked for the document's source (who sent or issued it) as a
 //! separate answer, and may leave it empty. An answer that only stands in
 //! for a name is no sender ([`is_placeholder`]): a copied placeholder or
-//! form field (angle or square brackets, `&lt;`, a masked number), a word
+//! form field (angle or square brackets, `&lt;`, a card number's stars), a word
 //! such as `Unknown`
 //! or `N/A`, or a role or a department with no name in it (`Employer`,
 //! `Clinic`, `Customer Care Department`: [`has_name`]). These lists come
@@ -207,8 +207,8 @@ fn bare(word: &str) -> String {
 #[must_use]
 pub fn is_placeholder(sender: &str) -> bool {
     let lower = sender.to_lowercase();
-    // A masked number (`#`) or a card number's stars is no name either.
-    if sender.contains(['<', '>', '[', ']', '{', '}', '#', '*'])
+    // A card number's stars is no name either.
+    if sender.contains(['<', '>', '[', ']', '{', '}', '*'])
         || lower.contains("&lt;")
         || lower.contains("&gt;")
     {

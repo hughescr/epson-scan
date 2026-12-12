@@ -1973,8 +1973,8 @@ fn the_model_gets_the_first_kept_pages_text_only() {
     assert!(!seen[0].text.contains("SENTINELTWO"), "{}", seen[0].text);
     assert!(!seen[0].system.contains("SENTINEL"));
     assert_eq!(seen[0].images, 0, "no image is sent");
-    // The account number is masked, the date and the word kept.
-    assert!(seen[0].text.contains("#### #### ####"), "{}", seen[0].text);
+    // The account number, the date and the word are all kept.
+    assert!(seen[0].text.contains("1234 5678 9012"), "{}", seen[0].text);
     assert!(seen[0].text.contains("12/31/2026"), "{}", seen[0].text);
     assert_eq!(d.out_names(), ["2026-12-06 Bank Statement.pdf"]);
 }

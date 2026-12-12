@@ -21,11 +21,10 @@
 //! attempt after the first page alone gave no usable title ([`retries`]).
 //! Before it goes ([`request::prepare`], [`request::prepare_document`]):
 //!
-//! * every run of 5 or more digits is masked (each digit becomes `#`), where a
-//!   run may be broken by spaces, tabs, hyphens and dots between its digits,
-//!   so an account number written `1234 5678 9012` or `1234-5678` is masked
-//!   too; shorter runs (a year, a small amount, a form number) are kept. This
-//!   limits what the model is given; the name itself may hold any digits;
+//! * numbers stay as the page prints them: the model sees the page's digits,
+//!   and the name may hold any digits;
+//! * invisible characters (zero-width and direction marks, tag characters)
+//!   are removed, so nothing hidden in the text reaches the model;
 //! * `<` and `>` are written as `&lt;` and `&gt;`, so the text cannot close
 //!   the section it is sent in;
 //! * for a reader model the text is cut to 2,000 characters at a word
@@ -65,8 +64,7 @@
 //!
 //! The answer is untrusted. [`title::clean`] strips control and direction
 //! characters, turns `/` and `:` into `-`, turns an echoed `&amp;` into `&`,
-//! drops a word holding a masked number (`##`), collapses white space,
-//! removes one pair of surrounding double quotes, strips leading dots and
+//! collapses white space, removes one pair of surrounding double quotes, strips leading dots and
 //! trailing dots and spaces and a trailing file extension such as `.pdf`,
 //! one pair of angle brackets around a capitalised name, and an opening that
 //! describes the scan rather than the document (`Scan of`, `Copy of`,
@@ -124,7 +122,6 @@
 //! model>` wherever it prints a path.
 
 pub mod apple;
-pub mod digits;
 pub mod request;
 pub mod sender;
 pub mod title;

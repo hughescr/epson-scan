@@ -1488,15 +1488,11 @@ gave no usable title (a refused or empty title, or a failure of the model
 that is not an outage; not after the model declined, timed out or was
 unavailable). In a test with cover letters whose later pages came from
 another sender, sending the later pages made the title follow them; with the
-first page alone it did not. Before it is sent, zero-width and text-direction characters are
-removed and every run of 5 or more digits is masked (each digit becomes `#`).
-A digit is a digit of any script. The digits of a run may be joined by spaces
-of any kind (including the no-break, narrow no-break and thin spaces),
-hyphens and dashes of any kind, and dots, so `1234 5678 9012`, `1234-5678`,
-`12 345` and a date written `2026-12-06` are masked too; a slash, a line break
-or any other character ends a run, so a date such as `12/31/2025`, a year, a
-small amount and a form number are shorter runs and are kept. Then `<` and `>`
-are written as `&lt;` and `&gt;`. A reader model (`claude:`, `openai:`,
+first page alone it did not. Before it is sent, zero-width and text-direction
+characters are removed. The numbers on the page are sent as printed: an
+invoice number, a form number, a date or an account number is in the text the
+model reads, and may be in the name. Then `<` and `>` are written as `&lt;`
+and `&gt;`. A reader model (`claude:`, `openai:`,
 `lmstudio:`) gets the first page cut to 2,000 characters at a word boundary;
 the Apple model gets the whole page, which its helper fits to the token budget
 above. A first page with fewer than 5 words (with the next page, if the first
@@ -1569,8 +1565,7 @@ selectors, the combining grapheme joiner, Hangul fillers, the blank Braille
 pattern, tag characters) are removed, as are the combining overlays that
 draw a slash through a letter; `/` and `:` and the characters that look like them
 (fullwidth, small and other look-alike slashes and colons) become `-`,
-`&amp;` becomes `&`, a word holding `##` (a masked number the model copied)
-is dropped, white space is collapsed, one pair of double quotes around the
+`&amp;` becomes `&`, white space is collapsed, one pair of double quotes around the
 whole is removed, leading dots and trailing dots and spaces are stripped, one
 trailing file extension (`.pdf`, `.txt`, `.docx` and a few more) is dropped,
 and one pair of angle brackets (or `&lt;` and `&gt;`) around the whole title,
@@ -1595,7 +1590,7 @@ the document gets the default name.
 
 The sender is never a reason to refuse the name. It counts as no sender, and
 the title is kept, when the model left it empty; when it stands in for a
-name: brackets of any kind or their escaped forms, a masked number, a label
+name: brackets of any kind or their escaped forms, stars, a label
 copied with it, a word for nothing (`Unknown`, `N/A`, `Not specified`), or
 only generic words, roles and departments (`Employer`, `Clinic`, `Customer
 Care Department`); when it is not a valid `--name`; and when it has a word
@@ -1637,10 +1632,10 @@ anyone who sends you paper controls: a page can make the description
 misleading or unwanted, and the sender is checked only against the page's
 own words (a made-up page that told the model to name it `URGENT Wire
 Transfer Approved` was named `Hollis & Crane Furniture - Delivery
-confirmation` in testing, but that is a measurement, not a guarantee). The
-masking above limits which numbers the model reads; a number in the name is
-one the page prints (or the model made up), and runs of 5 or more digits are
-never shown to the model.
+confirmation` in testing, but that is a measurement, not a guarantee). A
+number in the name is one the page prints (or the model made up); the
+instructions ask the model to leave account, policy, card, phone and identity
+numbers out of the name, but nothing checks that it does.
 
 When it fails. On any failure (the model is unavailable or cannot be reached,
 it fails or declines to answer, the deadline passes, the answer is not valid,

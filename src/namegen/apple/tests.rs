@@ -108,9 +108,33 @@ fn the_request_is_the_shared_instructions_and_prepared_text() {
         format!("{}{}{}", seen[0].head, seen[0].text, seen[0].tail),
         request::user_message(&prepared)
     );
-    assert!(seen[0].text.contains("#### #### ####"), "{}", seen[0].text);
+    assert!(seen[0].text.contains("1234 5678 9012"), "{}", seen[0].text);
+    assert!(!seen[0].text.contains('#'), "{}", seen[0].text);
     assert!(seen[0].text.contains("&lt;b&gt;"), "{}", seen[0].text);
     assert!(!seen[0].instructions.contains("Acme"));
+}
+
+#[test]
+fn a_long_number_on_the_page_reaches_apples_model_and_a_title_with_it_is_accepted() {
+    let bridge = FakeBridge::titling("Title: Invoice 8841207\nSource: Acme Bank");
+    let namer = bridge.namer();
+    let page = "Acme Bank\nInvoice 8841207 for your savings account\nPage 1 of 2";
+    let got = namer.suggest(page).unwrap();
+    let seen = bridge.seen();
+    assert_eq!(seen.len(), 1);
+    assert!(
+        seen[0].text.contains("Invoice 8841207 for"),
+        "{}",
+        seen[0].text
+    );
+    assert!(!seen[0].text.contains('#'), "{}", seen[0].text);
+    assert!(
+        !seen[0].instructions.contains("masked"),
+        "{}",
+        seen[0].instructions
+    );
+    assert_eq!(got.title, "Invoice 8841207");
+    assert_eq!(got.sender.as_deref(), Some("Acme Bank"));
 }
 
 #[test]

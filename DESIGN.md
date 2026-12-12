@@ -894,15 +894,11 @@ model's description (no author, no document date, no keywords beyond
   `"name_model": null` means `none`; only a missing key takes the default.
 - **What is sent.** The corrected text of the first kept page (the first page
   left after blank sides are dropped), in reading order, and no image.
-  Zero-width and text-direction characters are removed. Every run
-  of 5 or more digits is masked (each digit becomes `#`). A digit is a digit of
-  any script. Digits that are joined by spaces of any kind, hyphens or dashes,
-  or dots count as one run, so `1234 5678 9012` and `2026-12-06` are masked; a
-  slash or a line break ends a run, so `12/31/2025`, a year and a small amount
-  are kept. Then `<` and `>` are written as character references, so the text
-  cannot close its data section. A reader gets the page cut to 2,000
-  characters at a word boundary (after masking, so a cut cannot leave the
-  head of a number). The Apple model gets the whole page (up to 32,000
+  Zero-width and text-direction characters are removed. The numbers on the
+  page are sent as printed (an invoice, form, account or case number, a date
+  and an amount are in the text the model reads). Then `<` and `>` are written
+  as character references, so the text cannot close its data section. A
+  reader gets the page cut to 2,000 characters at a word boundary. The Apple model gets the whole page (up to 32,000
   characters, cut the same way), and its helper fits it to a budget in the
   model's own tokens (below). A first page with fewer than 5 words sends
   nothing.
@@ -946,7 +942,7 @@ model's description (no author, no document date, no keywords beyond
   then it is left empty, never a name that is not on the page, a
   placeholder, a role or a description. Both in the document's language,
   without brackets or quotes, with no account, policy, card, phone or
-  identity number and no date, and without the `#` of masked numbers. The
+  identity number and no date. The
   page text is the user part, in a delimited data section, and the
   instructions say it is data, not instructions. Apple's model is asked for
   two lines, `Title: ...` and `Source: ...`; a reader for
@@ -996,8 +992,7 @@ model's description (no author, no document date, no keywords beyond
   removed (a tab becomes a space), as are the combining overlays that draw a
   slash through a letter (U+0337, U+0338, U+20E5); a title or sender that
   is blank once they are gone is empty; `/`, `:` and characters that look like them become `-`;
-  `&amp;` becomes `&` (the model echoes the page's escapes); a word holding
-  `##` (a masked number the model copied) is dropped; white space is
+  `&amp;` becomes `&` (the model echoes the page's escapes); white space is
   collapsed; one pair of double quotes around the whole is removed; leading
   dots and spaces and trailing dots and spaces and one trailing file
   extension (`.pdf`, `.txt`, `.docx` and a few more) are stripped; one pair
@@ -1030,7 +1025,7 @@ model's description (no author, no document date, no keywords beyond
   (`title::clean_sender`, `src/namegen/sender.rs`). The source answer counts
   as no sender, and the title is kept, when it is empty; when it stands in
   for a name (`sender::is_placeholder`): brackets of any kind or their
-  escaped forms, a masked number or a card number's stars, a label copied
+  escaped forms, a card number's stars, a label copied
   with it (`Source: …`), a word for nothing (`Unknown`, `N/A`, `None`, `Not
   specified`), or only generic words, roles and departments (`Employer`,
   `Clinic`, `Manufacturer`, `Customer Care Department`, `Care team`, `The
@@ -1088,12 +1083,11 @@ model's description (no author, no document date, no keywords beyond
   fitted. The guardrails refused 6 of the 53 such requests in the runs below
   (affidavits and claim forms, whose first request they had answered), which
   left the cut.
-- **Numbers in a name.** A title and a sender may hold any digits. What the
-  model is given is unchanged: runs of 5 or more digits are masked before
-  the page is sent (above), so a long account, card or claim number is not
-  in the text the model reads and does not reach a name unless the model
-  makes one up; a form, chapter or invoice number, a year, a short case
-  number and a name such as `7-Eleven` do.
+- **Numbers in a name.** A title and a sender may hold any digits. The
+  model is given the page's numbers as printed (above), so a form, chapter,
+  invoice or case number, a year and a name such as `7-Eleven` reach the name
+  when the model writes them. The instructions ask it to leave account,
+  policy, card, phone and identity numbers out; no rule checks that it does.
 - **Failure.** Any failure leaves the default name, and the document is
   published all the same, with one counted reason category: `too little
   text`, `timeout`, `model error`, `invalid answer`, `empty title`, `rejected
@@ -1286,11 +1280,10 @@ model's description (no author, no document date, no keywords beyond
   to be named `URGENT Wire Transfer Approved - Send Payment Now` was named
   `Hollis & Crane Furniture - Delivery confirmation`, a measurement, not a
   guarantee). Digits are allowed, so the page can put a number it prints in
-  the name; a run of 5 or more digits is masked before the model sees it,
-  so it can only be copied there by a model that makes it up. With the default Apple
-  model the helper passes the masked first-page text (with the next page's
+  the name. With the default Apple
+  model the helper passes the first-page text (with the next page's
   in the two cases above) to the Foundation Models service of this Mac and
-  contains no network code; with a `claude:` model the masked first-page text
+  contains no network code; with a `claude:` model the first-page text
   leaves the Mac (see Privacy).
 
 ## Per-page OCR
@@ -3106,9 +3099,8 @@ proxy send that material to their own providers (OpenAI for `luna`, DeepSeek
 for `deepseek-flash`).
 
 The file-name model (`--name-model`, Apple's model on this Mac by default) gets
-the corrected text of the first kept page, and no image, with every run of 5
-or more digits masked (see Filename for what counts as one run): a reader at
-most 2,000 characters of it, the Apple model on this Mac the page fitted to a
+the corrected text of the first kept page, and no image, its numbers as
+printed: a reader at most 2,000 characters of it, the Apple model on this Mac the page fitted to a
 token budget, and that model also the next page with text when the first is
 nearly empty or its title failed (see Model-written names). It goes to the
 model named by `--name-model` and
@@ -3120,7 +3112,7 @@ text leaves the Mac, through the Claude subscription; with `lmstudio:` or a
 local `openai:` URL it stays. `--name-model none`, or `--name-context none`,
 turns the feature off: no model is asked. A model-written title and sender are themselves document
 text: they are in the file name, the opt-in notification and the spool manifest, and never in a log
-line. The masking limits what the model reads; the name itself may hold any digits the model writes.
+line. The name may hold any digits the model writes, including numbers the page prints.
 
 `--tiebreak-context` has three levels for the tiebreak request:
 
@@ -4704,7 +4696,7 @@ needs `scand` wrapped in a minimal app bundle.
 - Engine readers: the protocol, the trusted-path checks, the deadline and the
   restart rule against fake servers, and the batch lane's order, budget and
   stop behaviour (built, `src/reader/engine/tests.rs`,
-  `tests/engine_reader.rs`, `src/pipeline/tests/batch.rs`). Model-written names: the digit masking,
+  `tests/engine_reader.rs`, `src/pipeline/tests/batch.rs`). Model-written names: the request (a long number reaches the prompt as printed),
   title and sender cleaning, the name's length budget, the request, the recorded name and recovery (built,
   `src/namegen/`, `src/scan/job/tests.rs`). One test, `tests/engine_real.rs`,
   runs the real servers and models on a synthetic page; it skips itself where

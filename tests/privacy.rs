@@ -294,8 +294,7 @@ fn the_readme_says_exactly_what_name_model_sends_and_to_whom() {
         "so later pages are not sent, with two exceptions for the Apple model, which then gets the first page followed by the next page that has text",
         "when the first page has fewer than 10 words",
         "in one second attempt when the first page alone gave no usable title",
-        "every run of 5 or more digits is masked",
-        "`12/31/2025`, a year, a small amount and a form number are shorter runs and are kept",
+        "The numbers on the page are sent as printed",
         "gets the first page cut to 2,000 characters at a word boundary",
         "A first page with fewer than 5 words (with the next page, if the first has fewer than 10) sends nothing",
         "To the model named by `--name-model` and nowhere else",
@@ -304,10 +303,9 @@ fn the_readme_says_exactly_what_name_model_sends_and_to_whom() {
         "`--name-context none` (config key `name_context`; `first-page` is the default) turns the feature off",
         "and never in a log line",
         "a page can make the description misleading or unwanted",
-        // Numbers may be in a name: the masking limits what the model reads,
-        // not what the name may hold.
+        // Numbers may be in a name, and the model reads the page's numbers.
         "Numbers are allowed in the name",
-        "runs of 5 or more digits are never shown to the model",
+        "nothing checks that it does",
         "The title and the sender are text from your document",
     ] {
         assert!(readme.contains(needed), "the README lacks: {needed}");
