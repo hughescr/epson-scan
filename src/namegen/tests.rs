@@ -170,7 +170,7 @@ fn the_instructions_are_in_the_system_role_only_and_no_image_is_sent() {
         "\"source\"",
         "language",
         "date",
-        "account",
+        "identifies the document",
         "not on the page",
     ] {
         assert!(
@@ -325,6 +325,28 @@ fn a_long_number_on_the_page_reaches_the_prompt_and_a_title_with_it_is_accepted(
     // ... and a title that holds it is the name.
     assert_eq!(name.title, "Invoice 8841207");
     assert_eq!(name.sender.as_deref(), Some("Acme Bank"));
+}
+
+#[test]
+fn the_instructions_allow_an_identifying_number_but_no_date() {
+    for instructions in [request::SYSTEM, request::SYSTEM_TASK] {
+        // A number that identifies the document may be in the title ...
+        for needle in [
+            "identifies the document",
+            "form, invoice, case, notice or reference number",
+            "keep the title short",
+        ] {
+            assert!(instructions.contains(needle), "{needle:?}");
+        }
+        // ... no kind of number is forbidden any more ...
+        assert!(!instructions.contains("identity numbers"), "{instructions}");
+        assert!(!instructions.contains("account, policy"), "{instructions}");
+        // ... and a date never is: the file name begins with one.
+        assert!(
+            instructions.contains("Never put a date in either"),
+            "{instructions}"
+        );
+    }
 }
 
 #[test]
