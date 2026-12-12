@@ -260,16 +260,33 @@ fn a_late_answer_of_an_abandoned_reader_is_not_used() {
 
 #[test]
 fn a_retry_never_goes_to_a_reader_that_already_read_something() {
-    // Two workers: reader 0 reads `a` and is idle; reader 1 hangs on `b`.
-    // The retry of `b` goes to a new reader 2, not to reader 0.
+    // Two workers: one reader reads `a` and is idle; the other hangs on `b`.
+    // The retry of `b` goes to a third, new reader, not to the idle one.
+    // Readers are told apart by what they read, not by their numbers: each
+    // worker makes its reader on its own thread when its first image comes,
+    // so the reader that hangs on `b` may well be made, and numbered, first.
     let (bench, make, open) = bench("b", 1);
     let watched = watched(&["a", "b"], 2, &make);
-    let widths: Vec<u32> = watched
+    let widths: Vec<usize> = watched
         .pages
         .iter()
-        .map(|p| p.as_ref().unwrap().width)
+        .map(|p| p.as_ref().unwrap().width as usize)
         .collect();
-    assert_eq!(widths, vec![0, 2]);
+    let reads = bench.reads.lock().unwrap().clone();
+    let read_by = |reader: usize| -> Vec<&[u8]> {
+        reads
+            .iter()
+            .filter(|(id, _)| *id == reader)
+            .map(|(_, image)| image.as_slice())
+            .collect()
+    };
+    // The reader of `a` read nothing else, and the answer for `b` came from a
+    // reader that had read nothing before it.
+    assert_eq!(read_by(widths[0]), vec![b"a".as_slice()], "{reads:?}");
+    assert_eq!(read_by(widths[1]), vec![b"b".as_slice()], "{reads:?}");
+    // The reader that hung on `b` is neither of them.
+    let hung = reads.iter().find(|(_, image)| image == b"b").unwrap().0;
+    assert!(hung != widths[0] && hung != widths[1], "{reads:?}");
     assert_eq!(bench.made.load(Ordering::SeqCst), 3);
     drop(open);
 }
