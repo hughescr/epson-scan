@@ -18,6 +18,7 @@
 //!              [--paddle-request-items N] [--ovis-glyph-px N] [--ovis-compact]
 //!              [--ovis-spec | --no-ovis-spec]
 //!              [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS]
+//!              [--name-input image+text|text]
 //!              [--keep-spool] [--on-failure publish-partial|keep-spool]
 //!              [--blank-check show-through|ocr|pixels]
 //!              [--blank-threshold X] [--strict]
@@ -105,7 +106,8 @@ const DAEMON_USAGE: &str = "usage: scand daemon [--config FILE] [--print-config]
 [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]\n  \
 [--paddle-min-pixels N] [--paddle-strip-lines N] [--paddle-request-items N]\n  \
 [--ovis-glyph-px N] [--ovis-compact] [--ovis-spec | --no-ovis-spec]\n  \
-[--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS] [--keep-spool]\n  \
+[--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS]\n  \
+[--name-input image+text|text] [--keep-spool]\n  \
 [--on-failure publish-partial|keep-spool]\n  \
 [--blank-check show-through|ocr|pixels]\n  \
 [--blank-threshold X] [--strict]\n  \

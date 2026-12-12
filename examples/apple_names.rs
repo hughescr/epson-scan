@@ -151,6 +151,7 @@ fn long_page(file: &std::path::Path, helper_dir: PathBuf) {
         let clock = Instant::now();
         let outcome = bridge.name(
             &Request {
+                image: None,
                 instructions: request::SYSTEM_TASK,
                 head: request::USER_HEAD,
                 text: &long,

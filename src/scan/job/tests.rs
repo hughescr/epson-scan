@@ -1962,6 +1962,8 @@ fn the_model_gets_the_first_kept_pages_text_only() {
     vision.sees(TEXT_B, 1275, 2100, Sees::Lines(vec![SECOND.to_owned()]));
     let model = Scripted::titling("Bank Statement");
     let namer = model.namer();
+    // A reader takes no picture, whatever the input setting: none is written.
+    assert!(!namer.wants_image());
     // A blank side first: the first kept page is TEXT_A.
     let spool = spool_with(&d.scratch, &[BLANK, TEXT_A, TEXT_B], false);
     let mut s = settings(&d.out);
@@ -2030,6 +2032,85 @@ fn the_apple_model_names_the_file() {
     assert_eq!(d.out_names(), ["2026-12-06 Acme Electric Bill.pdf"]);
     assert_eq!(bridge.calls(), 1);
     assert!(ran.stderr.contains("name: model"), "{}", ran.stderr);
+    // The first page's picture went with the text, by default.
+    assert!(bridge.seen()[0].image.is_some());
+    assert!(ran.stderr.contains("; picture: sent;"), "{}", ran.stderr);
+}
+
+#[test]
+fn by_default_a_mac_or_helper_without_pictures_still_names_from_the_text() {
+    use crate::namegen::apple::{Availability, BridgeError};
+    use crate::namegen::testkit::{FakeBridge, answer};
+    for (error, logged) in [
+        (
+            BridgeError::ImageUnsupported,
+            "; picture: not used (the model cannot take a picture here), text only;",
+        ),
+        (
+            BridgeError::ImageNotAttached,
+            "; picture: not used (the helper did not confirm the picture), text only;",
+        ),
+    ] {
+        let d = dirs();
+        let bridge = FakeBridge::new(
+            Availability::Available {
+                context_tokens: 8192,
+            },
+            vec![Err(error), Ok(answer("Acme Electric Bill"))],
+        );
+        let namer = bridge.namer();
+        let ran = run_titled(&d, &namer, &[TEXT_A], complete());
+        assert_eq!(d.out_names(), ["2026-12-06 Acme Electric Bill.pdf"]);
+        let seen = bridge.seen();
+        assert_eq!(seen.len(), 2, "{logged}");
+        assert!(seen[0].image.is_some(), "{logged}");
+        assert_eq!(seen[1].image, None, "{logged}");
+        // The fallback is a category in the log line, with counts only.
+        assert!(ran.stderr.contains("name: model ("), "{}", ran.stderr);
+        assert!(ran.stderr.contains(logged), "{logged}: {}", ran.stderr);
+        assert!(!ran.stderr.contains("ZEBRAFISH"), "{}", ran.stderr);
+        assert!(!ran.stderr.contains("Acme"), "{}", ran.stderr);
+        // A fallback is no outage: the next document asks again.
+        assert!(!namer.rests(), "{logged}");
+    }
+}
+
+#[test]
+fn with_text_input_no_picture_is_written_or_sent() {
+    use crate::namegen::testkit::FakeBridge;
+    use crate::namegen::{InputMode, NameInput};
+    let d = dirs();
+    let bridge = FakeBridge::titling("Acme Electric Bill");
+    let namer = bridge
+        .namer()
+        .with_input(NameInput::from_setting(InputMode::Text));
+    let ran = run_titled(&d, &namer, &[TEXT_A], complete());
+    assert_eq!(d.out_names(), ["2026-12-06 Acme Electric Bill.pdf"]);
+    assert_eq!(bridge.seen()[0].image, None);
+    assert!(!ran.stderr.contains("picture"), "{}", ran.stderr);
+}
+
+#[test]
+fn by_default_the_first_kept_page_goes_to_the_apple_model_and_is_deleted() {
+    use crate::namegen::testkit::FakeBridge;
+    let d = dirs();
+    let bridge = FakeBridge::titling("Acme Electric Bill");
+    let namer = bridge.namer();
+    // A blank side first: the picture is of the first kept page.
+    let ran = run_titled(&d, &namer, &[BLANK, TEXT_A], complete());
+    assert_eq!(d.out_names(), ["2026-12-06 Acme Electric Bill.pdf"]);
+    let seen = bridge.seen();
+    assert_eq!(seen.len(), 1);
+    let picture = seen[0].image.clone().expect("a picture was sent");
+    assert_eq!(
+        picture.file_name().and_then(|n| n.to_str()),
+        Some(crate::spool::NAME_IMAGE)
+    );
+    // It was the first kept side's bytes while the model was asked ...
+    assert_eq!(seen[0].image_bytes, Some(TEXT_A.len() as u64));
+    // ... and is gone once naming ended.
+    assert!(!picture.exists());
+    assert!(ran.stderr.contains("; picture: sent;"), "{}", ran.stderr);
 }
 
 #[test]
@@ -2076,7 +2157,13 @@ fn an_unavailable_apple_model_still_publishes_under_the_default_name() {
     ];
     for (bridge, logged) in cases {
         let d = dirs();
-        let namer = bridge.namer();
+        // The text alone: a declined request with the picture is asked
+        // again with the text (image_tests.rs, and the fallback test above).
+        let namer = bridge
+            .namer()
+            .with_input(crate::namegen::NameInput::from_setting(
+                crate::namegen::InputMode::Text,
+            ));
         let ran = run_titled(&d, &namer, &[TEXT_A], complete());
         assert_eq!(d.out_names(), [format!("{STEM}.pdf")], "{logged}");
         assert!(
@@ -2142,11 +2229,13 @@ fn an_apple_title_rejected_from_the_first_page_is_asked_again_with_the_next() {
     assert!(!seen[0].text.contains("ZEBRAFISHTWO"), "{}", seen[0].text);
     assert!(seen[1].text.contains("ZEBRAFISHONE"), "{}", seen[1].text);
     assert!(seen[1].text.contains("ZEBRAFISHTWO"), "{}", seen[1].text);
+    // Both attempts carried the first page's picture (the default).
+    assert!(seen.iter().all(|request| request.image.is_some()));
     assert!(
         ran.stderr.contains(
-            "name: model (sent pages 1 and 2 of 2, 125 characters, 600 tokens; second attempt, \
-             page 1 alone failed: rejected title: angle brackets; sender: kept, 13 characters; \
-             title: 9 characters)"
+            "name: model (sent pages 1 and 2 of 2, 125 characters, 600 tokens; picture: sent; \
+             second attempt, page 1 alone failed: rejected title: angle brackets; sender: kept, \
+             13 characters; title: 9 characters)"
         ),
         "{}",
         ran.stderr

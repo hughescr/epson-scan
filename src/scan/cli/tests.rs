@@ -458,6 +458,29 @@ fn name_context_none_turns_the_model_off() {
 }
 
 #[test]
+fn name_input_chooses_what_the_apple_models_requests_carry() {
+    use crate::namegen::{InputMode, NameInput};
+    // By default the picture goes with the naming request, and the
+    // shortening request is sent the text alone.
+    let image = Some(NameInput {
+        naming: InputMode::ImageText,
+        shortening: InputMode::Text,
+    });
+    let a = parse(&["h"]).unwrap();
+    assert_eq!(a.name_model.as_ref().map(NameModel::input), image);
+    assert_eq!(image, Some(NameInput::default()));
+    let a = parse(&["h", "--name-input", "image+text"]).unwrap();
+    assert_eq!(a.name_model.as_ref().map(NameModel::input), image);
+    let a = parse(&["h", "--name-input", "text"]).unwrap();
+    assert_eq!(
+        a.name_model.as_ref().map(NameModel::input),
+        Some(NameInput::both(InputMode::Text))
+    );
+    assert!(error(&["h", "--name-input", "image"]).contains("--name-input"));
+    assert!(error(&["h", "--name-input", "text", "--name-input", "text"]).contains("--name-input"));
+}
+
+#[test]
 fn the_name_options_are_checked() {
     assert!(error(&["h", "--name-context", "all"]).contains("--name-context"));
     for bad in ["4", "301", "x", "-3"] {

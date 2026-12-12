@@ -882,6 +882,24 @@ impl PreparedPage {
         }
     }
 
+    /// The page's text as the name model is given it: its
+    /// [`base_lines`](Self::base_lines) in reading order, one per line, the
+    /// words of each joined by a space.
+    #[must_use]
+    pub fn reading_text(&self) -> String {
+        self.base_lines()
+            .iter()
+            .map(|line| {
+                line.words
+                    .iter()
+                    .map(|w| w.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     /// The page's lines without the added words: Vision's words as
     /// corrected, for uses that must not rest on the second pass (the
     /// document's name).

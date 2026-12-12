@@ -15,6 +15,7 @@ use rustix::process::{Pid, test_kill_process};
 use scand::namegen::apple::{Bridge, BridgeError, ProcessBridge, Request};
 
 const REQUEST: Request<'static> = Request {
+    image: None,
     instructions: "Name it.",
     head: "<page-text>\n",
     text: "Acme Bank monthly statement of your savings account",

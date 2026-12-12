@@ -1398,6 +1398,40 @@ fn opening_deletes_a_leftover_part_file_and_keeps_the_side_incomplete() {
 }
 
 #[test]
+fn the_name_picture_is_owner_only_and_gone_when_its_guard_drops() {
+    let scratch = Scratch::new("spool-name-image");
+    let spool = new_spool(&scratch);
+    let path = job_dir(&scratch).join(super::NAME_IMAGE);
+    // A leftover is replaced, not refused.
+    fs::write(&path, b"old").unwrap();
+    let picture = spool.write_name_image(&jpeg(40)).unwrap();
+    assert_eq!(picture.path(), path);
+    assert_eq!(fs::read(&path).unwrap(), jpeg(40));
+    assert_eq!(mode(&path), 0o600);
+    drop(picture);
+    assert!(!path.exists());
+}
+
+#[test]
+fn a_name_picture_a_crash_left_is_deleted_on_reopening_and_by_cleanup() {
+    let scratch = Scratch::new("spool-name-image-left");
+    let mut spool = new_spool(&scratch);
+    write_side(&mut spool, Side::A, &jpeg(40), 10);
+    // As a crash during naming leaves it.
+    std::mem::forget(spool.write_name_image(&jpeg(40)).unwrap());
+    drop(spool);
+    let path = job_dir(&scratch).join(super::NAME_IMAGE);
+    assert!(path.exists());
+    let reopened = open(&scratch).unwrap();
+    assert!(!path.exists(), "a leftover, deleted");
+    assert!(reopened.foreign().is_empty());
+    // Cleanup treats it as the job's own too.
+    std::mem::forget(reopened.write_name_image(&jpeg(40)).unwrap());
+    assert_eq!(reopened.remove().unwrap(), Cleanup::Removed);
+    assert!(!job_dir(&scratch).exists());
+}
+
+#[test]
 fn a_crash_between_a_side_rename_and_its_manifest_write_is_recovered_by_promotion() {
     let scratch = Scratch::new("spool-crash-rename");
     let mut spool = new_spool(&scratch);

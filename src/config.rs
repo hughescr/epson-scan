@@ -24,6 +24,7 @@
 //! | `name_model` | `--name-model`: `apple` (Apple's model on this Mac), `none` (off) or a reader spec for the model that writes document names, title and sender (see [`crate::namegen`]); an explicit `null` means `none` | `apple` |
 //! | `name_context` | `first-page` or `none` (`none` turns it off) | `first-page` |
 //! | `name_timeout_seconds` | the deadline of each naming request, 5 to 300 | 15 for `apple`, 30 for a reader model |
+//! | `name_input` | `--name-input`: what the naming request to Apple's model carries: `image+text` (the picture of the first page and the page text; without a picture the model takes, text alone) or `text` (the page text alone); the shortening request always carries the text alone (see [`crate::namegen::NameInput::from_setting`]) | `image+text` |
 //! | `blank_check`, `blank_threshold`, `on_failure`, `keep_spool`, `strict` | as the flags (`blank_check` is `show-through`, `ocr` or `pixels`) | `show-through`, 0.0001, `publish-partial`, false, false |
 //! | `allow_damaged_vision` | `--allow-damaged-vision`: process jobs with a Vision model that stays damaged after the repairs (with a warning) instead of refusing them (see [`crate::vision::health`]) | false |
 //! | `recover_missed` | `--recover-missed` / `--no-recover-missed`: add the words Vision missed, read twice by a second Vision pass and gated (see [`crate::missed`]) | true ([`crate::missed::ON_BY_DEFAULT`]) |
@@ -75,7 +76,7 @@ use crate::daemon::Timing;
 use crate::daemon::jobs::JobSettings;
 use crate::discover::{DEFAULT_ESCI2_PORT, DEFAULT_ESCL_PORT};
 use crate::escl::pin::{Fingerprint, parse_fingerprint, to_hex};
-use crate::namegen::{self, NameContext, NameModel};
+use crate::namegen::{self, InputMode, NameContext, NameInput, NameModel};
 use crate::orient;
 use crate::pageimage;
 use crate::pipeline::DEFAULT_WORKERS;
@@ -191,6 +192,7 @@ pub struct Raw {
     pub name_model: Option<String>,
     pub name_context: Option<String>,
     pub name_timeout_seconds: Option<u64>,
+    pub name_input: Option<String>,
     pub blank_check: Option<String>,
     pub blank_threshold: Option<f64>,
     pub on_failure: Option<String>,
@@ -226,7 +228,7 @@ pub struct Raw {
 }
 
 /// Every key the file knows, in the order the printed form lists them.
-const KNOWN_KEYS: [&str; 48] = [
+const KNOWN_KEYS: [&str; 49] = [
     "readers",
     "tiebreaks",
     "tiebreak_context",
@@ -243,6 +245,7 @@ const KNOWN_KEYS: [&str; 48] = [
     "name_model",
     "name_context",
     "name_timeout_seconds",
+    "name_input",
     "blank_check",
     "blank_threshold",
     "on_failure",
@@ -363,6 +366,7 @@ impl Raw {
                 "allow_remote_readers" => raw.allow_remote_readers = Some(as_bool(key, v)?),
                 "name_context" => raw.name_context = Some(as_string(key, v)?),
                 "name_timeout_seconds" => raw.name_timeout_seconds = Some(as_uint(key, v)?),
+                "name_input" => raw.name_input = Some(as_string(key, v)?),
                 "vision_timeout_seconds" => raw.vision_timeout_seconds = Some(as_uint(key, v)?),
                 "blank_check" => raw.blank_check = Some(as_string(key, v)?),
                 "blank_threshold" => raw.blank_threshold = Some(as_number(key, v)?),
@@ -427,6 +431,7 @@ impl Raw {
             name_model: over.name_model.or(self.name_model),
             name_context: over.name_context.or(self.name_context),
             name_timeout_seconds: over.name_timeout_seconds.or(self.name_timeout_seconds),
+            name_input: over.name_input.or(self.name_input),
             blank_check: over.blank_check.or(self.blank_check),
             blank_threshold: over.blank_threshold.or(self.blank_threshold),
             on_failure: over.on_failure.or(self.on_failure),
@@ -577,6 +582,7 @@ pub fn parse_flags(args: &[OsString]) -> Result<DaemonArgs, ConfigError> {
             "--name-model" => once(&mut f.name_model, option, value()?)?,
             "--name-context" => once(&mut f.name_context, option, value()?)?,
             "--name-timeout" => once(&mut f.name_timeout_seconds, option, whole(&value()?)?)?,
+            "--name-input" => once(&mut f.name_input, option, value()?)?,
             "--keep-spool" => f.keep_spool = Some(true),
             "--on-failure" => once(&mut f.on_failure, option, value()?)?,
             "--blank-check" => once(&mut f.blank_check, option, value()?)?,
@@ -660,6 +666,8 @@ pub struct Config {
     pub name_model: Option<String>,
     pub name_context: NameContext,
     pub name_timeout: Duration,
+    /// What the naming and shortening requests to Apple's model carry.
+    pub name_input: InputMode,
     pub blank_check: BlankCheck,
     pub blank_threshold: f64,
     pub on_failure: OnFailure,
@@ -813,6 +821,10 @@ impl Config {
         let name_context = match raw.name_context.as_deref() {
             None => NameContext::default(),
             Some(text) => text.parse().map_err(|e: String| bad("name_context", e))?,
+        };
+        let name_input = match raw.name_input.as_deref() {
+            None => InputMode::default(),
+            Some(text) => text.parse().map_err(|e: String| bad("name_input", e))?,
         };
         let blank_check = match raw.blank_check.as_deref() {
             None => BlankCheck::default(),
@@ -1024,6 +1036,7 @@ impl Config {
                 .or_else(|| Some(namegen::DEFAULT_MODEL.to_owned())),
             name_context,
             name_timeout: Duration::from_secs(name_timeout_seconds),
+            name_input,
             blank_check,
             blank_threshold,
             on_failure,
@@ -1068,7 +1081,7 @@ impl Config {
     /// `name_model` is `none` (an explicit `null` in the file reads as
     /// `none`; a missing key is `apple`) or `name_context` is `none`. The
     /// spec is `apple`, `none` or has the readers' grammar and remote-host
-    /// rule.
+    /// rule. Its requests carry what `name_input` says.
     fn build_name_model(&self) -> Result<Option<NameModel>, ConfigError> {
         namegen::build(
             self.name_model.as_deref(),
@@ -1076,6 +1089,7 @@ impl Config {
             self.name_timeout,
             self.allow_remote_readers,
         )
+        .map(|model| model.map(|m| m.with_input(NameInput::from_setting(self.name_input))))
         .map_err(|e| bad("name_model", e.to_string()))
     }
 
@@ -1139,6 +1153,7 @@ impl Config {
             "name_model": self.name_model,
             "name_context": self.name_context.to_string(),
             "name_timeout_seconds": self.name_timeout.as_secs(),
+            "name_input": self.name_input.to_string(),
             "blank_check": self.blank_check.name(),
             "blank_threshold": self.blank_threshold,
             "on_failure": match self.on_failure {

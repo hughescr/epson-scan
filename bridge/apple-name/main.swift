@@ -4,11 +4,14 @@
 // A helper program, not a library: scand starts it once per request, from the
 // directory of its own executable, writes one JSON object to its stdin and
 // reads one JSON line from its stdout (see src/namegen/apple.rs for the other
-// side). It contains no network code and opens no file: it passes the text to
-// the Foundation Models service of this Mac.
+// side). It contains no network code and opens no file but the page picture a
+// request names: it passes the text (and that picture) to the Foundation
+// Models service of this Mac.
 //
 //   scand-apple-name check
-//       stdout: {"status":"available","context":N}
+//       stdout: {"status":"available","context":N,"image":B}
+//               (B: whether a request with a picture would carry it, macOS 27
+//               and a model with the vision capability)
 //            or {"status":"unavailable","reason":"..."} (deviceNotEligible,
 //               appleIntelligenceNotEnabled, modelNotReady, serviceUnreachable,
 //               unknown)
@@ -24,9 +27,21 @@
 //       line); scand reads, cleans and checks it. `kept` is the length in
 //       UTF-8 bytes of the text the model was given, a prefix of `text`:
 //       all of it unless `cut`.
+//       With "image":"<path>" (and "image_max":N, pixels) the request also
+//       carries the picture of a JPEG or PNG file: read with ImageIO, scaled
+//       so that its longer side is at most image_max as its orientation tag
+//       shows it, and attached after the prompt text (Attachment, macOS
+//       27), as Apple's examples order them; the tail says that the picture
+//       follows. Its tokens count with the text's, and the answer says
+//       "image":true, which scand requires before it counts the answer as
+//       one with the picture. Without "image" the request is the text-only
+//       one above.
 //       stdout: {"title":"...","context":N,"tokens":N,"cut":false,"kept":N}
 //            or {"error":"<kind>"} with kind one of unavailable, context,
-//               refused, language, rate_limited, timeout, failed.
+//               refused, language, rate_limited, timeout, failed, and for a
+//               request with a picture image_unsupported (a macOS older than
+//               27, no vision capability, or the framework refused the
+//               attachment) or image_unreadable.
 //
 // Failures name a kind only, never document text. The exit status is 0 for
 // every answer above and 2 for a malformed request.
@@ -34,8 +49,10 @@
 // Needs the macOS 27 SDK to compile (`LanguageModelError`); runs on macOS
 // 26.4 and later.
 
+import CoreGraphics
 import Foundation
 import FoundationModels
+import ImageIO
 
 /// Room kept for the answer and for what the framework adds to the prompt
 /// that token counting does not see (a title is a few tokens).
@@ -76,6 +93,15 @@ func unavailability(_ model: SystemLanguageModel) -> [String: Any]? {
     }
 }
 
+/// Whether a request with a picture would carry it: macOS 27 and a model with
+/// the vision capability.
+func takesPictures(_ model: SystemLanguageModel) -> Bool {
+    if #available(macOS 27.0, *) {
+        return model.capabilities.contains(.vision)
+    }
+    return false
+}
+
 /// The kind of a failed request. Never the error's description: it can
 /// quote the prompt.
 func kind(of error: Error) -> String {
@@ -86,6 +112,9 @@ func kind(of error: Error) -> String {
         case .unsupportedLanguageOrLocale: return "language"
         case .rateLimited: return "rate_limited"
         case .timeout: return "timeout"
+        // Only a request with a picture asks for a capability or content
+        // that a model may lack.
+        case .unsupportedCapability, .unsupportedTranscriptContent: return "image_unsupported"
         default: return "failed"
         }
     }
@@ -112,6 +141,34 @@ func shortened(_ text: String, keep: Int) -> String {
     var kept = head[..<space]
     while let last = kept.last, last.isWhitespace { kept = kept.dropLast() }
     return String(kept)
+}
+
+/// The picture at `path`, scaled so that its longer side is at most `most`
+/// pixels, turned as its orientation tag says; `nil` if it cannot be read.
+func loadImage(_ path: String, most: Int) -> CGImage? {
+    let url = URL(fileURLWithPath: path) as CFURL
+    guard let source = CGImageSourceCreateWithURL(url, nil) else { return nil }
+    let options: [CFString: Any] = [
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceThumbnailMaxPixelSize: max(most, 1),
+        kCGImageSourceCreateThumbnailWithTransform: true,
+        kCGImageSourceShouldCacheImmediately: true,
+    ]
+    return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+}
+
+/// The prompt: `body` alone, or followed by the picture. Measured on 53
+/// made-up first pages with the same instructions: the picture after the
+/// text gave the right sender for 49, before it for 47, and no title in
+/// capitals against two.
+func prompt(_ body: String, image: CGImage?) -> Prompt {
+    if let image, #available(macOS 27.0, *) {
+        return Prompt {
+            body
+            Attachment(image)
+        }
+    }
+    return Prompt(body)
 }
 
 func name(_ request: [String: Any]) async -> Int32 {
@@ -142,12 +199,30 @@ func name(_ request: [String: Any]) async -> Int32 {
         emit(["error": "unavailable", "reason": down["reason"] ?? "unknown"])
         return 0
     }
+    // The page's picture, when the request names one. The framework scales
+    // a picture to its own input size (measured: the same 147 tokens from
+    // about 700 pixels up to a full 2550 by 3300 scan), so the scale here
+    // only bounds the decode.
+    var image: CGImage? = nil
+    if let path = request["image"] as? String {
+        let most = request["image_max"] as? Int ?? 1024
+        if #available(macOS 27.0, *), model.capabilities.contains(.vision) {
+            guard let loaded = loadImage(path, most: most) else {
+                emit(["error": "image_unreadable"])
+                return 0
+            }
+            image = loaded
+        } else {
+            emit(["error": "image_unsupported"])
+            return 0
+        }
+    }
     do {
         let context = model.contextSize
         // The window less room for the answer: the hard limit.
         let limit = context - reserveTokens
         let fixed = try await model.tokenCount(for: Instructions(instructions))
-        var tokens = try await model.tokenCount(for: Prompt(head + text + tail)) + fixed
+        var tokens = try await model.tokenCount(for: prompt(head + text + tail, image: image)) + fixed
         var cut = false
         // Measured, not guessed: shorten the text by a tenth more than the
         // excess each round, from its end, until it fits the budget.
@@ -160,7 +235,7 @@ func name(_ request: [String: Any]) async -> Int32 {
             text = shortened(text, keep: keep)
             cut = true
             if text.isEmpty { break }
-            tokens = try await model.tokenCount(for: Prompt(head + text + tail)) + fixed
+            tokens = try await model.tokenCount(for: prompt(head + text + tail, image: image)) + fixed
             rounds += 1
         }
         if text.isEmpty || tokens > limit {
@@ -170,11 +245,17 @@ func name(_ request: [String: Any]) async -> Int32 {
         let session = LanguageModelSession(model: model, instructions: Instructions(instructions))
         let options = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 96)
         let response = try await session.respond(
-            to: Prompt(head + text + tail), options: options)
-        emit([
+            to: prompt(head + text + tail, image: image), options: options)
+        var answer: [String: Any] = [
             "title": response.content, "context": context, "tokens": tokens, "cut": cut,
             "kept": text.utf8.count,
-        ])
+        ]
+        // The acknowledgement scand requires before it counts an answer as
+        // one with the picture: a helper built before pictures never says it.
+        if image != nil {
+            answer["image"] = true
+        }
+        emit(answer)
     } catch {
         emit(["error": kind(of: error)])
     }
@@ -189,7 +270,10 @@ func run() async -> Int32 {
     switch CommandLine.arguments[1] {
     case "check":
         let model = SystemLanguageModel.default
-        emit(unavailability(model) ?? ["status": "available", "context": model.contextSize])
+        emit(
+            unavailability(model) ?? [
+                "status": "available", "context": model.contextSize, "image": takesPictures(model),
+            ])
         return 0
     case "name":
         let input = FileHandle.standardInput.readDataToEndOfFile()

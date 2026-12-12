@@ -1,6 +1,7 @@
 //! A scripted model for the tests: no process, no network.
 
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -105,6 +106,11 @@ pub(crate) struct SeenApple {
     pub budget: u64,
     /// The request's naming deadline, if it had one.
     pub deadline: Option<Instant>,
+    /// The picture the request carried, if any.
+    pub image: Option<PathBuf>,
+    /// The size of that picture's file while the request was made, if it
+    /// could be read.
+    pub image_bytes: Option<u64>,
 }
 
 /// A fake Apple bridge: it reports a fixed availability, gives its scripted
@@ -250,6 +256,11 @@ impl Bridge for BridgeHandle {
             tail: request.tail.to_owned(),
             budget: request.budget,
             deadline: request.deadline,
+            image: request.image.map(Path::to_path_buf),
+            image_bytes: request
+                .image
+                .and_then(|path| std::fs::metadata(path).ok())
+                .map(|meta| meta.len()),
         });
         // Each request uses up its scripted answer, even one that times out.
         let answer = self

@@ -37,6 +37,12 @@
 //!   kinds only, never text from a page. A side's file name is never stored:
 //!   it is derived from its index.
 //!
+//! * `name-page.jpg` ([`NAME_IMAGE`]), only while a job with Apple's name
+//!   model and `--name-input image+text` (the default) names its document:
+//!   the first page's picture
+//!   as it reads upright, for Apple's name model. It is deleted when naming
+//!   ends; one a crash left is deleted when the job is reopened.
+//!
 //! All files are created exclusively with mode 0600, and every rename or
 //! create that matters is followed by an `fsync` of the directory, in commit
 //! order: a side's rename before the manifest that records it.
@@ -60,8 +66,8 @@
 //! # Cleanup ([`Spool::remove`])
 //!
 //! Only the entries of the verified layout are deleted (the manifest, its
-//! temporary file, `side-NNNN.jpg` and `side-NNNN.jpg.part` for the recorded
-//! indices). Anything else stays, and so does the directory, which is then
+//! temporary file, `name-page.jpg`, `side-NNNN.jpg` and `side-NNNN.jpg.part`
+//! for the recorded indices). Anything else stays, and so does the directory, which is then
 //! reported by path ([`Cleanup::LeftInPlace`]).
 //!
 //! # Memory
@@ -105,6 +111,11 @@ use crate::scan::job::OnFailure;
 /// The temporary name a manifest is written under before it replaces the
 /// real one.
 const MANIFEST_TEMP: &str = "manifest.json.new";
+
+/// The picture of the first page that Apple's name model is given with
+/// `--name-input image+text`, the default ([`Spool::write_name_image`]):
+/// written just before naming, deleted after it.
+pub const NAME_IMAGE: &str = "name-page.jpg";
 
 /// What the first two bytes of a JPEG are.
 const JPEG_START: [u8; 2] = [0xFF, 0xD8];
@@ -1167,6 +1178,8 @@ pub fn free_space(path: &Path) -> io::Result<u64> {
 enum Entry {
     Manifest,
     ManifestTemp,
+    /// [`NAME_IMAGE`].
+    NameImage,
     /// `side-NNNN.jpg`, with its index.
     Side(usize),
     /// `side-NNNN.jpg.part`, with its index.
@@ -1180,6 +1193,9 @@ fn classify(name: &str) -> Entry {
     }
     if name == MANIFEST_TEMP {
         return Entry::ManifestTemp;
+    }
+    if name == NAME_IMAGE {
+        return Entry::NameImage;
     }
     let index = |digits: &str| {
         (digits.len() == 4 && digits.bytes().all(|b| b.is_ascii_digit()))
@@ -1199,6 +1215,27 @@ fn classify(name: &str) -> Entry {
         }
     }
     Entry::Other
+}
+
+/// The first page's picture written for the name model
+/// ([`Spool::write_name_image`]): deleted when this drops.
+#[derive(Debug)]
+pub struct NameImage {
+    path: PathBuf,
+}
+
+impl NameImage {
+    /// The file's path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for NameImage {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 /// A job's spool directory. See the module documentation.
@@ -1445,6 +1482,24 @@ impl Spool {
         self.dir.join(side.file_name())
     }
 
+    /// Write `bytes`, the first page's picture as it reads upright, to
+    /// [`NAME_IMAGE`] in the job directory (created exclusively, mode 0600;
+    /// a leftover of a crash is replaced) for Apple's name model to read.
+    /// The file is deleted when the returned guard drops; one a crash
+    /// leaves is a leftover that reopening the job deletes, and cleanup
+    /// deletes it as the job's own.
+    ///
+    /// # Errors
+    /// The write's error; nothing is left behind.
+    pub fn write_name_image(&self, bytes: &[u8]) -> io::Result<NameImage> {
+        let path = self.dir.join(NAME_IMAGE);
+        let _ = fs::remove_file(&path);
+        let mut file = create_private_file(&path)?;
+        let guard = NameImage { path };
+        file.write_all(bytes)?;
+        Ok(guard)
+    }
+
     /// The completed sides, in index order.
     pub fn completed(&self) -> impl Iterator<Item = &SideRecord> {
         self.manifest.sides.iter().filter(|s| s.complete)
@@ -1635,7 +1690,7 @@ impl Spool {
                     manifest_seen = true;
                     false
                 }
-                Entry::ManifestTemp => true,
+                Entry::ManifestTemp | Entry::NameImage => true,
                 Entry::Side(n) | Entry::Part(n) => (1..=count).contains(&n),
                 Entry::Other => false,
             };
@@ -1742,7 +1797,8 @@ fn reconcile(
         };
         match classify(name) {
             Entry::Manifest => {}
-            Entry::ManifestTemp => leftovers.push(name.to_owned()),
+            // A crash during naming leaves the picture: a leftover.
+            Entry::ManifestTemp | Entry::NameImage => leftovers.push(name.to_owned()),
             Entry::Part(n) if (1..=count).contains(&n) => leftovers.push(name.to_owned()),
             Entry::Side(n) if (1..=count).contains(&n) => finals[n - 1] = true,
             Entry::Side(_) | Entry::Part(_) => {

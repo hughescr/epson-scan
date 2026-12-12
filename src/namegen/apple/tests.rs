@@ -19,8 +19,8 @@ use super::{
 };
 use crate::namegen::testkit::FakeBridge;
 use crate::namegen::{
-    APPLE_TIMEOUT, COOL_OFF, DEFAULT_MODEL, DEFAULT_TIMEOUT, Failure, NameContext, Named, Rule,
-    SenderAnswer, build, default_timeout, request,
+    APPLE_TIMEOUT, COOL_OFF, DEFAULT_MODEL, DEFAULT_TIMEOUT, Failure, InputMode, NameContext,
+    NameInput, NameModel, Named, Rule, SenderAnswer, build, default_timeout, request,
 };
 use crate::testdir::Scratch;
 
@@ -28,6 +28,16 @@ use crate::testdir::Scratch;
 const LETTER: &str = "Acme Bank\nMonthly statement of your savings account\nPage 1 of 2";
 
 // ---- the namer over a fake bridge ----------------------------------------------------------------------------
+
+/// A namer over `bridge` whose requests carry the text alone
+/// (`--name-input text`), for the tests of the text path whose log lines
+/// would otherwise say that no picture was given; the picture's tests are
+/// in `image_tests.rs`.
+fn text_namer(bridge: &Arc<FakeBridge>) -> NameModel {
+    bridge
+        .namer()
+        .with_input(NameInput::from_setting(InputMode::Text))
+}
 
 /// The title of a name, or the failure.
 fn title(result: Result<Named, Failure>) -> Result<String, Failure> {
@@ -140,6 +150,7 @@ fn a_long_number_on_the_page_reaches_apples_model_and_a_title_with_it_is_accepte
 #[test]
 fn the_request_type_does_not_print_the_page_text() {
     let request = Request {
+        image: Some(Path::new("/private/SECRETDIR/name-page.jpg")),
         instructions: "Name it.",
         head: "<page-text>\n",
         text: "SECRET page words",
@@ -150,6 +161,7 @@ fn the_request_type_does_not_print_the_page_text() {
     let shown = format!("{request:?}");
     assert!(!shown.contains("SECRET"), "{shown}");
     assert!(shown.contains("text_chars: 17"), "{shown}");
+    assert!(shown.contains("image: true"), "{shown}");
     let answer = Answer {
         title: "SECRET title".to_owned(),
         context_tokens: 1,
@@ -224,7 +236,7 @@ fn the_other_failures_have_their_categories_and_only_outages_rest() {
                 Ok(crate::namegen::testkit::answer("Next")),
             ],
         );
-        let namer = bridge.namer();
+        let namer = text_namer(&bridge);
         assert_eq!(namer.suggest(LETTER), Err(expected), "{error:?}");
         assert_eq!(bridge.calls(), 1, "one attempt, no retry");
         assert_eq!(namer.failures(expected), 1);
@@ -265,7 +277,7 @@ fn a_rejected_title_is_not_an_outage() {
             Ok(crate::namegen::testkit::answer("Statement from Acme Bank")),
         ],
     );
-    let namer = bridge.namer();
+    let namer = text_namer(&bridge);
     let rejected = Failure::RejectedTitle(Rule::Markup);
     assert_eq!(namer.suggest(LETTER), Err(rejected));
     assert_eq!(
@@ -406,7 +418,7 @@ const PAGE_THREE: &str = "PAGETHREE Questions and answers about the changes to y
 #[test]
 fn a_document_of_several_pages_sends_its_first_page_only() {
     let bridge = FakeBridge::titling("Notice from Harbor Lantern Savings Bank");
-    let namer = bridge.namer();
+    let namer = text_namer(&bridge);
     let name = namer
         .suggest_until(&pages(&[PAGE_ONE, PAGE_TWO, PAGE_THREE]), None)
         .unwrap();
@@ -551,7 +563,7 @@ fn a_failed_second_attempt_logs_both_reasons_and_the_counts() {
             Ok(crate::namegen::testkit::answer("<sender>")),
         ],
     );
-    let namer = bridge.namer();
+    let namer = text_namer(&bridge);
     let failure = namer
         .suggest_until(&pages(&[PAGE_ONE, PAGE_TWO]), None)
         .unwrap_err();
@@ -632,7 +644,7 @@ fn every_fallback_reason_is_logged_as_a_category_with_counts_and_no_text() {
             },
             vec![first.clone()],
         );
-        let namer = bridge.namer();
+        let namer = text_namer(&bridge);
         let failure = namer.suggest(page).unwrap_err();
         let said = namer.explain(failure);
         assert_eq!(said, expected, "{first:?}");
@@ -652,7 +664,7 @@ fn a_cut_to_fit_is_said() {
             ..crate::namegen::testkit::answer("Notice from Harbor Lantern")
         })],
     );
-    let namer = bridge.namer();
+    let namer = text_namer(&bridge);
     namer.suggest(PAGE_ONE).unwrap();
     assert!(
         namer
@@ -726,7 +738,7 @@ fn a_title_that_fits_makes_no_shortening_request() {
         ok("Title: Notice of New Terms\nSource: Harbor Lantern Savings Bank"),
         ok("Never"),
     );
-    let namer = bridge.namer();
+    let namer = text_namer(&bridge);
     let got = namer.suggest(LONG_PAGE).unwrap();
     assert_eq!(got.title, "Notice of New Terms");
     assert_eq!(got.sender.as_deref(), Some("Harbor Lantern Savings Bank"));
@@ -802,7 +814,7 @@ fn a_long_title_is_sent_back_alone_to_be_shortened_and_the_answer_is_the_title()
         )),
         ok("Notice of Changes to Savings Account Terms from SECRETWORD"),
     );
-    let namer = bridge.namer();
+    let namer = text_namer(&bridge);
     let got = namer.suggest(LONG_PAGE).unwrap();
     assert_eq!(
         got.title,
@@ -919,7 +931,7 @@ fn a_shortening_that_fails_leaves_the_mechanical_cut_and_says_why() {
     ];
     for (second, expected) in cases {
         let bridge = twice(ok(LONG_TITLE), second.clone());
-        let namer = bridge.namer();
+        let namer = text_namer(&bridge);
         let got = namer.suggest(LONG_PAGE).unwrap();
         assert_eq!(got.title, LONG_CUT, "{second:?}");
         assert_eq!(bridge.calls(), 2, "{second:?}");
@@ -1451,6 +1463,7 @@ fn bridge_over(path: PathBuf, timeout: Duration) -> ProcessBridge {
 }
 
 const REQUEST: Request<'static> = Request {
+    image: None,
     instructions: "Name it.",
     head: "<page-text>\n",
     text: "Acme Bank monthly statement of your savings account",

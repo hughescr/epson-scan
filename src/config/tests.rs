@@ -195,6 +195,8 @@ fn with_no_file_and_no_flags_the_defaults_are_the_scan_defaults_below_home() {
     assert_eq!(c.name_model.as_deref(), Some("apple"));
     assert_eq!(c.name_context, NameContext::FirstPage);
     assert_eq!(c.name_timeout, Duration::from_secs(15));
+    // From the first page's picture and its text.
+    assert_eq!(c.name_input, crate::namegen::InputMode::ImageText);
     assert_eq!(c.vision_timeout, Duration::from_secs(120));
     assert_eq!(c.blank_check, BlankCheck::ShowThrough);
     assert_eq!(c.orientation, crate::orient::Setting::Auto);
@@ -580,6 +582,28 @@ fn a_named_config_file_replaces_the_default_one() {
 }
 
 #[test]
+fn name_input_is_text_or_image_plus_text_in_the_file_and_as_a_flag() {
+    for text in [r#"{"name_input": "image"}"#, r#"{"name_input": true}"#] {
+        let (got, why) = value_error(text);
+        assert_eq!(got, "name_input", "{text}: {why}");
+    }
+    let a = flags(&["--name-input", "text"]);
+    assert_eq!(a.flags.name_input.as_deref(), Some("text"));
+    let dir = Scratch::new("cfg-nameinput");
+    let home = home(&dir);
+    for (text, input) in [
+        (r#"{"name_input": "text"}"#, crate::namegen::InputMode::Text),
+        (
+            r#"{"name_input": "image+text"}"#,
+            crate::namegen::InputMode::ImageText,
+        ),
+    ] {
+        let c = Config::resolve(Raw::from_json(text).unwrap(), Some(&home)).unwrap();
+        assert_eq!(c.name_input, input, "{text}");
+    }
+}
+
+#[test]
 fn every_daemon_flag_parses() {
     let a = flags(&[
         "--config",
@@ -728,6 +752,7 @@ fn flag_values_are_checked_like_file_values_when_resolved() {
         (&["--name-model", "nonsense"], "name_model"),
         (&["--name-model", "engine:ovis"], "name_model"),
         (&["--name-context", "x"], "name_context"),
+        (&["--name-input", "pixels"], "name_input"),
         (&["--name-timeout", "4"], "name_timeout_seconds"),
         (&["--name-timeout", "301"], "name_timeout_seconds"),
         (&["--vision-timeout", "5"], "vision_timeout_seconds"),
@@ -778,6 +803,7 @@ fn the_printed_configuration_is_json_in_the_files_own_format_and_loads_back_the_
         "name_model",
         "name_context",
         "name_timeout_seconds",
+        "name_input",
         "blank_check",
         "blank_threshold",
         "on_failure",
@@ -814,7 +840,7 @@ fn the_printed_configuration_is_json_in_the_files_own_format_and_loads_back_the_
     ] {
         assert!(object.contains_key(key), "{key} missing from {text}");
     }
-    assert_eq!(object.len(), 48, "{text}");
+    assert_eq!(object.len(), 49, "{text}");
     assert_eq!(
         object["ovis_spec"],
         serde_json::json!(crate::reader::engine::DEFAULT_OVIS_SPEC)
@@ -835,6 +861,7 @@ fn the_printed_configuration_is_json_in_the_files_own_format_and_loads_back_the_
     assert_eq!(object["name_model"], serde_json::json!("apple"));
     assert_eq!(object["name_context"], serde_json::json!("first-page"));
     assert_eq!(object["name_timeout_seconds"], serde_json::json!(15));
+    assert_eq!(object["name_input"], serde_json::json!("image+text"));
     assert_eq!(object["settle_seconds"], serde_json::json!(3.5));
     assert_eq!(
         object["out_dir"],
@@ -1016,6 +1043,30 @@ fn job_settings_build_the_name_model_unless_the_context_is_none() {
     // else the default.
     let info = crate::spool::test_info(&home);
     assert!(s.recovery_settings(&info, 300.0).name_model.is_none());
+    // The namer's requests carry what name_input says: by default the
+    // picture goes with the naming request, and the shortening request is
+    // sent the text alone.
+    let default = s.name_model.as_ref().unwrap().input();
+    assert_eq!(default, crate::namegen::NameInput::default());
+    assert_eq!(
+        default,
+        crate::namegen::NameInput {
+            naming: crate::namegen::InputMode::ImageText,
+            shortening: crate::namegen::InputMode::Text,
+        }
+    );
+    let c = load(
+        &flags(&["--name-model", "apple", "--name-input", "text"]),
+        Some(&home),
+    )
+    .unwrap();
+    assert_eq!(c.name_input, crate::namegen::InputMode::Text);
+    assert_eq!(
+        c.job_settings().unwrap().name_model.unwrap().input(),
+        crate::namegen::NameInput::both(crate::namegen::InputMode::Text)
+    );
+    let again = Config::resolve(Raw::from_json(&c.to_json()).unwrap(), Some(&home)).unwrap();
+    assert_eq!(again, c);
 
     let c = load(
         &flags(&["--name-model", "claude:haiku", "--name-context", "none"]),

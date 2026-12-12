@@ -20,8 +20,9 @@
 //! working directory `/`, and no descriptor of `scand` but its three pipes
 //! (`fds`). The page text goes to its standard input, never into its
 //! arguments or environment. One JSON object goes in, one JSON line comes
-//! out; the helper contains no network code and passes the text to the
-//! Foundation Models service of this Mac.
+//! out; the helper contains no network code and passes the text (and the
+//! page's picture, when the request names one) to the Foundation Models
+//! service of this Mac.
 //!
 //! # The deadline, the stop flag and shutdown
 //!
@@ -54,6 +55,24 @@
 //! for a title and a source (DESIGN.md, "Model-written names"). The
 //! instructions are the system role, the page text is in the prompt. The
 //! answer goes through the same cleaning and checks as every other model's.
+//!
+//! A request may also name a picture of the first page ([`Request::image`],
+//! `--name-input image+text`): a JPEG or PNG file the job wrote, whose path
+//! goes in the JSON on standard input. The helper reads it (the one file it
+//! opens), scales it to
+//! [`IMAGE_MAX_PIXELS`](super::request::IMAGE_MAX_PIXELS) on its longer side
+//! as its orientation tag shows it, and attaches it to the prompt after the
+//! text (`Attachment` of the Foundation Models framework, macOS 27); its
+//! tokens count against the budget like the text's. On a macOS older than
+//! 27, with a model that lacks the vision capability, or when the framework
+//! refuses the attachment, it answers `image_unsupported`
+//! ([`BridgeError::ImageUnsupported`]); a file it cannot read is
+//! `image_unreadable`. The namer then asks again with the text alone. A
+//! successful answer to a request with a picture says `"image":true`; one
+//! without it (a helper built before pictures, which ignores the picture) is
+//! [`BridgeError::ImageNotAttached`], and the namer asks again with the text
+//! alone as well. `check` says `"image":true` when the helper attaches
+//! pictures and the model takes them ([`ProcessBridge::takes_pictures`]).
 //!
 //! # Failures
 //!
@@ -311,6 +330,18 @@ pub enum BridgeError {
     Protocol(Fault),
     /// The model failed for another reason the helper reported.
     Failed,
+    /// The request carried a picture and the model cannot take one here (a
+    /// macOS older than 27, a model without the vision capability, or the
+    /// framework refused the attachment as unsupported content).
+    ImageUnsupported,
+    /// The request carried a picture that the helper could not read, or
+    /// whose path is not UTF-8.
+    ImageUnreadable,
+    /// The request carried a picture and the helper answered without saying
+    /// that it attached it (`"image":true`): a helper built before pictures
+    /// ignores the picture and answers from the text, so the answer cannot
+    /// count as one with the picture.
+    ImageNotAttached,
 }
 
 impl BridgeError {
@@ -339,16 +370,28 @@ impl fmt::Display for BridgeError {
             Self::Stopped => f.write_str("stopped"),
             Self::Protocol(fault) => write!(f, "the Apple model helper failed: {fault}"),
             Self::Failed => f.write_str("the model failed"),
+            Self::ImageUnsupported => f.write_str("the model cannot take the page's picture here"),
+            Self::ImageUnreadable => f.write_str("the page's picture could not be read"),
+            Self::ImageNotAttached => {
+                f.write_str("the helper did not confirm that it attached the page's picture")
+            }
         }
     }
 }
 
-/// One naming request. `head + text + tail` is the prompt: only `text` is
-/// ever shortened, from its end, until the prompt and the instructions fit
-/// `budget` tokens (and the context window, less room for the answer). Its
-/// `Debug` shows the sizes only: `text` is document text.
+/// One naming request. `head + text + tail` is the prompt, followed by the
+/// picture of `image` if there is one: only `text` is ever shortened, from its end,
+/// until the prompt (picture included) and the instructions fit `budget`
+/// tokens (and the context window, less room for the answer). Its `Debug`
+/// shows the sizes only: `text` is document text.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Request<'a> {
+    /// A JPEG or PNG of the first page that the helper reads, scales down to
+    /// [`IMAGE_MAX_PIXELS`](super::request::IMAGE_MAX_PIXELS) on its longer
+    /// side (as its orientation tag shows it) and attaches after the prompt
+    /// text; `None` for a text-only request, which is the same request as
+    /// before pictures existed.
+    pub image: Option<&'a Path>,
     /// The fixed instructions (the system role).
     pub instructions: &'a str,
     /// The prompt before the page text.
@@ -372,6 +415,7 @@ impl fmt::Debug for Request<'_> {
             .field("instructions_chars", &self.instructions.chars().count())
             .field("text_chars", &self.text.chars().count())
             .field("budget", &self.budget)
+            .field("image", &self.image.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -419,7 +463,9 @@ pub trait Bridge: Send + Sync {
     /// Whether the model can be used.
     fn check(&self) -> Availability;
 
-    /// Ask for a title. A raised `stop` ends the wait.
+    /// Ask for a title. A raised `stop` ends the wait. An answer to a
+    /// request with a picture ([`Request::image`]) means that the picture
+    /// went with it: the helper said it attached it.
     ///
     /// # Errors
     /// See [`BridgeError`].
@@ -702,18 +748,54 @@ impl Bridge for ProcessBridge {
         request: &Request<'_>,
         stop: Option<&AtomicBool>,
     ) -> Result<Answer, BridgeError> {
-        let input = json!({
+        let mut input = json!({
             "instructions": request.instructions,
             "head": request.head,
             "text": request.text,
             "tail": request.tail,
             "budget": request.budget,
-        })
-        .to_string();
-        parse_name(
-            &self.exchange(&["name"], input.as_bytes(), stop, request.deadline)?,
-            self.timeout,
-        )
+        });
+        // Only a request with a picture names one: a text-only request is
+        // the same object as before pictures existed.
+        if let Some(image) = request.image {
+            let path = image.to_str().ok_or(BridgeError::ImageUnreadable)?;
+            input["image"] = json!(path);
+            input["image_max"] = json!(super::request::IMAGE_MAX_PIXELS);
+        }
+        let input = input.to_string();
+        let reply = self.exchange(&["name"], input.as_bytes(), stop, request.deadline)?;
+        let answer = parse_name(&reply, self.timeout)?;
+        // A helper built before pictures reads the keys it knows, ignores
+        // the picture and answers from the text: only an answer that says
+        // the picture was attached counts as one with it.
+        if request.image.is_some() && !attached(&reply) {
+            return Err(BridgeError::ImageNotAttached);
+        }
+        Ok(answer)
+    }
+}
+
+/// Whether a successful answer of the helper says that the request's
+/// picture went with the prompt.
+fn attached(answer: &Value) -> bool {
+    answer.get("image").and_then(Value::as_bool) == Some(true)
+}
+
+impl ProcessBridge {
+    /// Whether a request with a picture can be answered with it here: `Some(true)`
+    /// when the helper says that it attaches pictures and that the model takes
+    /// them, `Some(false)` when it says the model does not, `None` when the
+    /// model is not available or the helper does not say (one built before
+    /// pictures). It asks the helper `check` only, which sends no page text.
+    /// For a run that must not count a text answer as one with the picture
+    /// (the comparison tool, `examples/name_compare.rs`).
+    #[must_use]
+    pub fn takes_pictures(&self) -> Option<bool> {
+        let answer = self.exchange(&["check"], b"", None, None).ok()?;
+        match parse_check(&answer) {
+            Availability::Available { .. } => answer.get("image").and_then(Value::as_bool),
+            Availability::Unavailable(_) => None,
+        }
     }
 }
 
@@ -781,6 +863,8 @@ fn parse_name(answer: &Value, timeout: Duration) -> Result<Answer, BridgeError> 
             "rate_limited" => BridgeError::RateLimited,
             "timeout" => BridgeError::Timeout(timeout),
             "failed" => BridgeError::Failed,
+            "image_unsupported" => BridgeError::ImageUnsupported,
+            "image_unreadable" => BridgeError::ImageUnreadable,
             _ => BridgeError::Protocol(Fault::NoTitle),
         });
     }
@@ -821,5 +905,7 @@ pub(crate) mod tally {
     }
 }
 
+#[cfg(test)]
+mod image_tests;
 #[cfg(test)]
 mod tests;

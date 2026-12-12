@@ -163,7 +163,8 @@ use crate::pipeline::cli::{
 use crate::publish::{PublishError, Staging};
 use crate::reader::Reader;
 use crate::spool::{
-    Cleanup, JobState, NameSource, PublishIntent, RecordedName, SideRecord, Spool, check_side_file,
+    Cleanup, JobState, NameImage, NameSource, PublishIntent, RecordedName, SideRecord, Spool,
+    check_side_file,
 };
 use crate::tiebreak::Context;
 use crate::vision;
@@ -1105,16 +1106,19 @@ impl Job<'_, '_> {
     /// Choose the document's name ([`Job::document_name`]), record it in the
     /// manifest if it is not there yet, and return it with the PDF's title.
     /// A name a model wrote (now or in the run that recorded it) is kept out
-    /// of every message this job prints (see [`Job::scrub`]).
+    /// of every message this job prints (see [`Job::scrub`]). `images` are
+    /// the kept pages' bytes, each as it reads upright.
     fn record_name(
         &mut self,
         pages: &[PreparedPage],
+        images: &[Vec<u8>],
         suggester: &dyn NameSuggester,
         started: DateTime<FixedOffset>,
         incomplete: bool,
     ) -> Result<Option<(RecordedName, String)>, String> {
         let naming = Instant::now();
-        let recorded = self.document_name(pages, suggester, incomplete);
+        let first_image = images.first().map(Vec::as_slice);
+        let recorded = self.document_name(pages, first_image, suggester, incomplete);
         self.say(&format!(
             "timings: naming {:.2} s",
             naming.elapsed().as_secs_f64()
@@ -1171,12 +1175,20 @@ impl Job<'_, '_> {
     /// 4. the suggester's description, if it has one, else no description
     ///    (`YYYY-MM-DD Scan`).
     ///
+    /// With `--name-input image+text` (the default) and Apple's model
+    /// ([`NameModel::wants_image`]), `first_image` (the first kept page's
+    /// bytes as it reads upright) is written to the job's spool for the
+    /// model ([`crate::spool::Spool::write_name_image`]) and deleted when
+    /// naming ends; if it cannot be written the requests go with the text
+    /// alone and the log line says so (`picture: not used (no picture)`).
+    ///
     /// `None`: the stop flag was raised while the model was asked, and no
     /// name is chosen (start-up recovery gives the document the default
     /// name).
     fn document_name(
         &mut self,
         pages: &[PreparedPage],
+        first_image: Option<&[u8]>,
         suggester: &dyn NameSuggester,
         incomplete: bool,
     ) -> Option<RecordedName> {
@@ -1193,13 +1205,30 @@ impl Job<'_, '_> {
             });
         }
         if let Some(model) = settings.name_model {
+            // The page's picture, only when a request is to carry it.
+            let picture = first_image
+                .filter(|_| model.wants_image())
+                .and_then(|bytes| match self.spool.write_name_image(bytes) {
+                    Ok(picture) => Some(picture),
+                    Err(e) => {
+                        self.warn(format!(
+                            "the page's picture for the name model could not be written ({}); \
+                             it is named from the text alone",
+                            e.kind()
+                        ));
+                        None
+                    }
+                });
             // The title's room is the description's in this document's file
             // name: smaller for an incomplete one.
-            match model.suggest_within(
+            let outcome = model.suggest_with_image(
                 &page_texts(pages),
+                picture.as_ref().map(NameImage::path),
                 settings.stop,
                 description_room(incomplete),
-            ) {
+            );
+            drop(picture);
+            match outcome {
                 Ok(named) => {
                     let recorded = RecordedName {
                         base: named.title,
@@ -1295,7 +1324,7 @@ impl Job<'_, '_> {
         // The name is chosen after OCR and correction, and recorded in the
         // manifest before anything is staged or the publish intent is
         // recorded: a recovered job publishes under exactly this name.
-        let named = self.record_name(&pages, suggester, started, incomplete)?;
+        let named = self.record_name(&pages, &images, suggester, started, incomplete)?;
         // Naming can take a while (a model call): a stop that arrived during
         // it is honoured before anything is staged (the Apple model's request
         // is abandoned at once, and then no name is recorded).
@@ -1489,29 +1518,16 @@ fn judge(
 /// without the words the missed-words stage added (a name rests on the
 /// first pass only).
 fn first_page_text(pages: &[PreparedPage]) -> String {
-    pages.first().map_or_else(String::new, page_text)
+    pages
+        .first()
+        .map_or_else(String::new, PreparedPage::reading_text)
 }
 
 /// Every kept page's text, in order, for the name model (which leads with the
-/// first and adds the others as its budget allows).
+/// first and adds the others as its budget allows): each page's
+/// [`PreparedPage::reading_text`].
 fn page_texts(pages: &[PreparedPage]) -> Vec<String> {
-    pages.iter().map(page_text).collect()
-}
-
-/// One page's text: its lines in reading order, one per line, from the
-/// words of Vision's first pass as corrected.
-fn page_text(page: &PreparedPage) -> String {
-    page.base_lines()
-        .iter()
-        .map(|line| {
-            line.words
-                .iter()
-                .map(|w| w.text.as_str())
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    pages.iter().map(PreparedPage::reading_text).collect()
 }
 
 mod judging;

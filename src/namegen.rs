@@ -14,8 +14,22 @@
 //!
 //! # What is sent, and to whom
 //!
-//! The corrected text of the **first kept page**, in reading order, and
-//! nothing else: no image. Apple's model gets the second kept page with text
+//! The corrected text of the **first kept page**, in reading order. By
+//! default (`--name-input image+text`: [`NameInput`],
+//! [`InputMode::ImageText`]) Apple's model also gets the picture of the
+//! first kept page as it reads upright, in the naming request (the
+//! shortening request too only if [`NameInput`] says so, which the setting
+//! never does: [`NameInput::from_setting`]); with `--name-input text` it gets
+//! the text alone. The requests with the picture have instructions of
+//! their own ([`request::SYSTEM_TASK_IMAGE`],
+//! [`request::SHORTEN_TASK_IMAGE`]). The job writes the picture to its
+//! spool for the helper to read and deletes it after naming
+//! ([`crate::spool::NAME_IMAGE`]). A request whose picture the model
+//! will not take (a macOS older than 27, no vision capability, a refusal), or
+//! whose answer the helper does not confirm as one with the picture, is
+//! made again with the text alone, and the log line says why
+//! ([`ImageUse`], [`ImageFallback`]). A reader is always sent text. Apple's
+//! model gets the second kept page with text
 //! as well in two cases only: when the first has fewer than
 //! [`request::SPARSE_WORDS`] (10) words (a near-empty cover), and in a second
 //! attempt after the first page alone gave no usable title ([`retries`]).
@@ -126,7 +140,9 @@ pub mod request;
 pub mod sender;
 pub mod title;
 
+use std::cell::Cell;
 use std::fmt;
+use std::path::Path;
 use std::str::FromStr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -135,6 +151,7 @@ use std::time::{Duration, Instant};
 use crate::reader::{MultiRequest, ReadError, Reader, SpecError, SpecOptions, parse_spec};
 use crate::scan::name::{Fitted, SenderFit};
 use apple::{Bridge, BridgeError};
+pub use request::InputMode;
 pub use title::{Rule, SenderAnswer};
 
 /// The name model when none is given: Apple's model on this Mac.
@@ -374,6 +391,142 @@ pub struct Sent {
     /// [`MAX_NAME_BYTES`](crate::scan::name::MAX_NAME_BYTES), so the name has
     /// no sender.
     pub long: bool,
+    /// What became of the page's picture in the naming request, when the
+    /// naming input is [`InputMode::ImageText`]; `None` with text input.
+    pub image: Option<ImageUse>,
+}
+
+/// What a request was to carry, per request kind (`--name-input`): the page
+/// text alone or the page's picture with it, for the naming request and for
+/// the shortening request. By default what the setting's default gives
+/// ([`from_setting`](Self::from_setting) of [`InputMode::default`]): the
+/// picture and the text for the naming request, the text alone for the
+/// shortening request. Apple's model only: a reader is always sent text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NameInput {
+    /// The naming request (and its second attempt).
+    pub naming: InputMode,
+    /// The shortening request.
+    pub shortening: InputMode,
+}
+
+impl NameInput {
+    /// `mode` for both requests.
+    #[must_use]
+    pub fn both(mode: InputMode) -> Self {
+        Self {
+            naming: mode,
+            shortening: mode,
+        }
+    }
+
+    /// What the setting `mode` (`--name-input`, config `name_input`) gives:
+    /// `mode` for the naming request, and the text alone for the shortening
+    /// request. Measured on 53 made-up first pages whose titles were made
+    /// too long on purpose (49 shortening requests): without the picture
+    /// the model's shorter title was used 43 times (6 cut mechanically) in
+    /// 0.8 s a request; with it, 37 times (12 cut, 11 of them for an answer
+    /// the checks refused) in 1.1 s, and the titles were no better.
+    #[must_use]
+    pub fn from_setting(mode: InputMode) -> Self {
+        Self {
+            naming: mode,
+            shortening: InputMode::Text,
+        }
+    }
+
+    /// Whether either request is to carry the page's picture.
+    #[must_use]
+    pub fn uses_image(self) -> bool {
+        self.naming == InputMode::ImageText || self.shortening == InputMode::ImageText
+    }
+}
+
+/// What the setting's default gives: the picture with the naming request,
+/// the text alone with the shortening request.
+impl Default for NameInput {
+    fn default() -> Self {
+        Self::from_setting(InputMode::default())
+    }
+}
+
+/// Why a request that was to carry the page's picture went without it.
+/// A category only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageFallback {
+    /// The job had no picture to give (none was written).
+    NoImage,
+    /// The model cannot take a picture here ([`BridgeError::ImageUnsupported`]:
+    /// a macOS older than 27, no vision capability, or the attachment was
+    /// refused as unsupported content).
+    Unsupported,
+    /// The picture could not be read ([`BridgeError::ImageUnreadable`]).
+    Unreadable,
+    /// The model declined to answer with the picture
+    /// ([`BridgeError::Refused`], [`BridgeError::Language`]).
+    Refused,
+    /// The helper answered without saying that it attached the picture
+    /// ([`BridgeError::ImageNotAttached`]: one built before pictures).
+    NotAttached,
+}
+
+impl ImageFallback {
+    /// The category of a failed request with a picture after which the
+    /// request is made again with the text alone; `None` for every other
+    /// failure.
+    #[must_use]
+    pub fn of(error: &BridgeError) -> Option<Self> {
+        match error {
+            BridgeError::ImageUnsupported => Some(Self::Unsupported),
+            BridgeError::ImageUnreadable => Some(Self::Unreadable),
+            BridgeError::Refused | BridgeError::Language => Some(Self::Refused),
+            BridgeError::ImageNotAttached => Some(Self::NotAttached),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for ImageFallback {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NoImage => "no picture",
+            Self::Unsupported => "the model cannot take a picture here",
+            Self::Unreadable => "the picture could not be read",
+            Self::Refused => "the model declined the request with the picture",
+            Self::NotAttached => "the helper did not confirm the picture",
+        })
+    }
+}
+
+/// What became of the page's picture in a request that was to carry it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageUse {
+    /// It went with the text, and the model answered: the helper said it
+    /// attached it ([`Bridge::name`]).
+    Sent,
+    /// The request with it failed for a reason that says nothing about the
+    /// picture (an outage, a stop, a context overflow): whether it went
+    /// with the text is not known, and no answer came.
+    Unconfirmed,
+    /// The request was made with the text alone, for this reason.
+    TextOnly(ImageFallback),
+    /// The request with it failed for this reason and too little of the
+    /// naming deadline was left ([`MIN_CALL`]) to ask with the text alone.
+    Failed(ImageFallback),
+}
+
+/// `picture: sent`, `picture: unconfirmed, the request failed`, `picture:
+/// not used (<reason>), text only` or `picture: failed (<reason>), no time
+/// left for text only`.
+impl fmt::Display for ImageUse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sent => f.write_str("picture: sent"),
+            Self::Unconfirmed => f.write_str("picture: unconfirmed, the request failed"),
+            Self::TextOnly(why) => write!(f, "picture: not used ({why}), text only"),
+            Self::Failed(why) => write!(f, "picture: failed ({why}), no time left for text only"),
+        }
+    }
 }
 
 /// A model's name for a document: what the document is, and who it is from
@@ -434,14 +587,31 @@ pub struct Shortening {
     pub before: usize,
     /// The final title's characters.
     pub after: usize,
+    /// What became of the page's picture, when the shortening input is
+    /// [`InputMode::ImageText`]; `None` with text input.
+    pub image: Option<ImageUse>,
+    /// How long the shortening took, its requests together (zero when none
+    /// was made).
+    pub took: Duration,
 }
 
 /// How the call ended: `shortening call: accepted`, `... still too long (N
 /// characters), cut mechanically`, `... rejected: <rule>, cut mechanically`
-/// or `... failed: <category>, cut mechanically`.
+/// or `... failed: <category>, cut mechanically`; with image input, then
+/// what became of the picture (`(picture: sent)`, [`ImageUse`]).
 impl fmt::Display for Shortening {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("shortening call: ")?;
+        self.fmt_outcome(f)?;
+        if let Some(image) = self.image {
+            write!(f, " ({image})")?;
+        }
+        Ok(())
+    }
+}
+
+impl Shortening {
+    fn fmt_outcome(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.outcome {
             Shortened::Accepted => f.write_str("accepted"),
             Shortened::StillTooLong(chars) => {
@@ -466,8 +636,10 @@ impl fmt::Display for Shortening {
 }
 
 /// What the request gave the model: `sent page 1 of 6, 1690 characters, 843
-/// tokens`, `, cut to fit` if the helper cut the text, and after a second
-/// attempt `; second attempt, page 1 alone failed: <reason>`. Counts only.
+/// tokens`, `, cut to fit` if the helper cut the text, with image input what
+/// became of the picture (`; picture: sent`, [`ImageUse`]), and after a
+/// second attempt `; second attempt, page 1 alone failed: <reason>`. Counts
+/// only.
 impl fmt::Display for Sent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.next {
@@ -480,6 +652,9 @@ impl fmt::Display for Sent {
         }
         if self.cut {
             f.write_str(", cut to fit")?;
+        }
+        if let Some(image) = self.image {
+            write!(f, "; {image}")?;
         }
         if let Some(first) = self.after {
             write!(f, "; second attempt, page 1 alone failed: {first}")?;
@@ -566,9 +741,12 @@ impl From<&BridgeError> for Failure {
             BridgeError::Timeout(_) => Self::Timeout,
             BridgeError::Stopped => Self::Stopped,
             BridgeError::Context => Self::TooLong,
-            BridgeError::RateLimited | BridgeError::Protocol(_) | BridgeError::Failed => {
-                Self::ModelError
-            }
+            BridgeError::RateLimited
+            | BridgeError::Protocol(_)
+            | BridgeError::Failed
+            | BridgeError::ImageUnsupported
+            | BridgeError::ImageUnreadable
+            | BridgeError::ImageNotAttached => Self::ModelError,
         }
     }
 }
@@ -618,6 +796,10 @@ pub struct NameModel {
     /// The least time left for a later request: [`MIN_CALL`], shorter in
     /// tests.
     min_call: Duration,
+    /// What the requests to Apple's model carry (`--name-input`).
+    input: NameInput,
+    /// The instructions of the requests that carry the page's picture.
+    image_prompts: request::ImagePrompts,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -661,7 +843,46 @@ impl NameModel {
             cool_off: COOL_OFF,
             budget: APPLE_TIMEOUT,
             min_call: MIN_CALL,
+            input: NameInput::default(),
+            image_prompts: request::ImagePrompts::default(),
         }
+    }
+
+    /// The same namer with `input` as what the requests to Apple's model
+    /// carry (`--name-input`; [`NameInput::default`] until this is called).
+    /// With [`InputMode::ImageText`] a request
+    /// carries the picture the caller gives
+    /// ([`suggest_with_image`](Self::suggest_with_image)); without one, or
+    /// when the model will not take it, the request is made with the text
+    /// alone and the log line says why ([`ImageUse`]). A reader is always
+    /// sent text.
+    #[must_use]
+    pub fn with_input(mut self, input: NameInput) -> Self {
+        self.input = input;
+        self
+    }
+
+    /// What the requests to Apple's model carry.
+    #[must_use]
+    pub fn input(&self) -> NameInput {
+        self.input
+    }
+
+    /// Whether a request of this namer is to carry the page's picture: the
+    /// Apple model with image input. A reader never takes one, so a job
+    /// gives it none.
+    #[must_use]
+    pub fn wants_image(&self) -> bool {
+        matches!(self.backend, Backend::Apple(_)) && self.input.uses_image()
+    }
+
+    /// The same namer with `prompts` as the instructions of the requests
+    /// that carry the page's picture. For experiments (the comparison tool,
+    /// `examples/name_compare.rs`); `scand` has no option for it.
+    #[must_use]
+    pub fn with_image_prompts(mut self, prompts: request::ImagePrompts) -> Self {
+        self.image_prompts = prompts;
+        self
     }
 
     /// The same namer with `budget` as the deadline of naming a document,
@@ -788,9 +1009,30 @@ impl NameModel {
         stop: Option<&AtomicBool>,
         room: usize,
     ) -> Result<Named, Failure> {
+        self.suggest_with_image(pages, None, stop, room)
+    }
+
+    /// As [`suggest_within`](Self::suggest_within), with `image`, a JPEG or
+    /// PNG file of the first page as it reads upright, for the requests to
+    /// Apple's model whose input ([`with_input`](Self::with_input)) is
+    /// [`InputMode::ImageText`]. A request whose picture the model will not
+    /// take ([`ImageFallback::of`]) is made again at once with the text
+    /// alone, if [`MIN_CALL`] is left of the deadline, and the rest of this
+    /// naming sends no picture. The image is ignored with text input and by
+    /// a reader.
+    ///
+    /// # Errors
+    /// As [`suggest_until`](Self::suggest_until).
+    pub fn suggest_with_image(
+        &self,
+        pages: &[String],
+        image: Option<&Path>,
+        stop: Option<&AtomicBool>,
+        room: usize,
+    ) -> Result<Named, Failure> {
         *locked(&self.said) = None;
         *locked(&self.sent) = None;
-        let outcome = self.ask(pages, stop, room);
+        let outcome = self.ask(pages, image, stop, room);
         match outcome {
             Ok(_) => self.named.fetch_add(1, Ordering::Relaxed),
             Err(failure) => self.failed[failure.slot()].fetch_add(1, Ordering::Relaxed),
@@ -801,6 +1043,7 @@ impl NameModel {
     fn ask(
         &self,
         pages: &[String],
+        image: Option<&Path>,
         stop: Option<&AtomicBool>,
         room: usize,
     ) -> Result<Named, Failure> {
@@ -847,6 +1090,10 @@ impl NameModel {
                     deadline: Instant::now() + self.budget,
                     stop,
                     room,
+                    image: Cell::new(match image {
+                        Some(path) => Ok(path),
+                        None => Err(ImageFallback::NoImage),
+                    }),
                 };
                 let has_next = document.next.is_some();
                 if document.sparse() && has_next {
@@ -865,6 +1112,15 @@ impl NameModel {
                 }
             }
         }
+    }
+
+    /// Whether the Apple model rests after a service failure ([`COOL_OFF`]):
+    /// the next naming will not ask it. A benchmark run stops or starts over
+    /// with a fresh namer then, rather than score names that were not asked
+    /// for (`examples/name_compare.rs`).
+    #[must_use]
+    pub fn rests(&self) -> bool {
+        self.resting()
     }
 
     /// Whether the Apple model rests after a service failure ([`COOL_OFF`]).
@@ -900,28 +1156,30 @@ impl NameModel {
             room: call.room,
             ..Sent::default()
         });
-        let given = call.left();
-        let answer = call
-            .bridge
-            .name(
-                &apple::Request {
-                    instructions: request::SYSTEM_TASK,
-                    head: if next.is_some() {
-                        request::USER_HEAD_PAGES
-                    } else {
-                        request::USER_HEAD
-                    },
-                    text,
-                    tail: request::USER_TAIL,
-                    budget: request::TOKEN_BUDGET,
-                    deadline: Some(call.deadline),
-                },
-                call.stop,
-            )
-            .map_err(|e| {
-                self.rest_after(&e, given);
-                Failure::from(&e)
-            })?;
+        let text_only = apple::Request {
+            image: None,
+            instructions: request::SYSTEM_TASK,
+            head: if next.is_some() {
+                request::USER_HEAD_PAGES
+            } else {
+                request::USER_HEAD
+            },
+            text,
+            tail: request::USER_TAIL,
+            budget: request::TOKEN_BUDGET,
+            deadline: Some(call.deadline),
+        };
+        let (outcome, image) = self.request_with_fallback(
+            call,
+            self.input.naming,
+            &text_only,
+            &self.image_prompts.naming,
+            request::USER_TAIL_IMAGE,
+        );
+        if let Some(sent) = locked(&self.sent).as_mut() {
+            sent.image = image;
+        }
+        let answer = outcome.map_err(|e| Failure::from(&e))?;
         if let Some(sent) = locked(&self.sent).as_mut() {
             sent.tokens = Some(answer.prompt_tokens);
             sent.cut = answer.cut;
@@ -943,6 +1201,64 @@ impl NameModel {
                 title: self.shorten_apple(call, &long, cleaned.title)?,
                 sender: None,
             }),
+        }
+    }
+
+    /// One request to Apple's model with input `mode`: `text_only`, or with
+    /// [`InputMode::ImageText`] while this naming still has a picture
+    /// ([`Call::image`]), the same request with the picture, `instructions`
+    /// and `tail` (which says that the picture follows the text). A request
+    /// with the picture that fails for an
+    /// [`ImageFallback`] reason is made again as `text_only` if [`MIN_CALL`]
+    /// is left of the deadline, and the rest of this naming sends no
+    /// picture. An outage makes the model rest
+    /// ([`rest_after`](Self::rest_after)). Returns the outcome, the error as
+    /// the bridge gave it, and what became of the picture (`None` with text
+    /// input).
+    fn request_with_fallback<'c: 'r, 'r>(
+        &self,
+        call: &Call<'c>,
+        mode: InputMode,
+        text_only: &apple::Request<'r>,
+        instructions: &'r str,
+        tail: &'r str,
+    ) -> (Result<apple::Answer, BridgeError>, Option<ImageUse>) {
+        let ask = |request: &apple::Request<'_>| {
+            let given = call.left();
+            let outcome = call.bridge.name(request, call.stop);
+            if let Err(e) = &outcome {
+                self.rest_after(e, given);
+            }
+            outcome
+        };
+        if mode == InputMode::Text {
+            return (ask(text_only), None);
+        }
+        let path: &'r Path = match call.image.get() {
+            Ok(path) => path,
+            Err(why) => return (ask(text_only), Some(ImageUse::TextOnly(why))),
+        };
+        let with_image = apple::Request {
+            image: Some(path),
+            instructions,
+            tail,
+            ..*text_only
+        };
+        let given = call.left();
+        match call.bridge.name(&with_image, call.stop) {
+            Ok(answer) => (Ok(answer), Some(ImageUse::Sent)),
+            Err(e) => {
+                let Some(why) = ImageFallback::of(&e) else {
+                    self.rest_after(&e, given);
+                    return (Err(e), Some(ImageUse::Unconfirmed));
+                };
+                call.image.set(Err(why));
+                if call.left() < self.min_call {
+                    (Err(e), Some(ImageUse::Failed(why)))
+                } else {
+                    (ask(text_only), Some(ImageUse::TextOnly(why)))
+                }
+            }
         }
     }
 
@@ -1016,8 +1332,9 @@ impl NameModel {
     fn shorten_apple(&self, call: &Call<'_>, long: &str, cut: String) -> Result<String, Failure> {
         let text = request::prepare_title(long);
         let before = long.chars().count();
-        let outcome = if call.left() < self.min_call {
-            Err(Shortened::Skipped)
+        let started = Instant::now();
+        let (outcome, image) = if call.left() < self.min_call {
+            (Err(Shortened::Skipped), None)
         } else {
             self.ask_shorter(call, long, &text, before)
         };
@@ -1026,11 +1343,18 @@ impl NameModel {
             Err(Shortened::Failed(Failure::Stopped, _)) => return Err(Failure::Stopped),
             Err(how) => (cut, how),
         };
+        let took = if outcome == Shortened::Skipped {
+            Duration::ZERO
+        } else {
+            started.elapsed()
+        };
         if let Some(sent) = locked(&self.sent).as_mut() {
             sent.shortening = Some(Shortening {
                 outcome,
                 before,
                 after: title.chars().count(),
+                image,
+                took,
             });
         }
         Ok(title)
@@ -1038,30 +1362,43 @@ impl NameModel {
 
     /// The shortening request of [`shorten_apple`](Self::shorten_apple) for
     /// `long`, sent as `text`, of `before` characters: the shorter title, or
-    /// how the request ended without one.
+    /// how the request ended without one, and what became of the picture
+    /// with image input ([`request_with_fallback`](Self::request_with_fallback)).
     fn ask_shorter(
         &self,
         call: &Call<'_>,
         long: &str,
         text: &str,
         before: usize,
-    ) -> Result<String, Shortened> {
-        let given = call.left();
-        match call.bridge.name(
-            &apple::Request {
-                instructions: &request::shorten_task(request::shorten_to(call.room, long)),
-                head: &request::shorten_head(before),
-                text,
-                tail: request::SHORTEN_TAIL,
-                budget: request::TOKEN_BUDGET,
-                deadline: Some(call.deadline),
-            },
-            call.stop,
-        ) {
+    ) -> (Result<String, Shortened>, Option<ImageUse>) {
+        let most = request::shorten_to(call.room, long);
+        let instructions = request::shorten_task(most);
+        let head = request::shorten_head(before);
+        let text_only = apple::Request {
+            image: None,
+            instructions: &instructions,
+            head: &head,
+            text,
+            tail: request::SHORTEN_TAIL,
+            budget: request::TOKEN_BUDGET,
+            deadline: Some(call.deadline),
+        };
+        let image_instructions = request::fill_most(&self.image_prompts.shortening, most);
+        let (outcome, image) = self.request_with_fallback(
+            call,
+            self.input.shortening,
+            &text_only,
+            &image_instructions,
+            request::SHORTEN_TAIL_IMAGE,
+        );
+        let shortened = match outcome {
             Err(BridgeError::Stopped) => Err(Shortened::Failed(Failure::Stopped, None)),
             Err(e) => Err(Shortened::Failed(
                 Failure::from(&e),
-                self.rest_after(&e, given),
+                // The rest began in the request, if it is an outage.
+                e.is_outage()
+                    .then(|| self.cool_off.as_secs().div_ceil(60))
+                    .filter(|_| self.resting()),
             )),
             Ok(answer) => {
                 // The title only is asked for; should the model label it or
@@ -1078,7 +1415,8 @@ impl NameModel {
                     Err(refused) => Err(Shortened::Rejected(refused)),
                 }
             }
-        }
+        };
+        (shortened, image)
     }
 
     /// How many documents this namer has named.
@@ -1095,12 +1433,17 @@ impl NameModel {
 }
 
 /// What every request of one naming with Apple's model shares: the bridge,
-/// the naming deadline, the stop flag and the title's room in characters.
+/// the naming deadline, the stop flag, the title's room in characters and
+/// the page's picture.
 struct Call<'a> {
     bridge: &'a dyn Bridge,
     deadline: Instant,
     stop: Option<&'a AtomicBool>,
     room: usize,
+    /// The picture of the first page for the requests with image input, or
+    /// why there is none: the caller gave none, or a request with it failed
+    /// for this reason and the rest of the naming goes without it.
+    image: Cell<Result<&'a Path, ImageFallback>>,
 }
 
 impl Call<'_> {

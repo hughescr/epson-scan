@@ -19,6 +19,7 @@
 //!            [--paddle-request-items N] [--ovis-glyph-px N] [--ovis-compact]
 //!            [--ovis-spec|--no-ovis-spec]
 //!            [--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS]
+//!            [--name-input image+text|text]
 //! ```
 //!
 //! The reader, engine, tiebreak, orientation, missed-words, bleed-through,
@@ -82,7 +83,7 @@ use crate::blank::{MAX_DARK_FRACTION, MAX_THRESHOLD};
 use crate::bleed;
 use crate::esci2::session::{ScanLimits, sleep_idle};
 use crate::esci2::transcript::Recording;
-use crate::namegen::{self, NameContext, NameModel};
+use crate::namegen::{self, InputMode, NameContext, NameInput, NameModel};
 use crate::orient;
 use crate::pipeline::DEFAULT_WORKERS;
 use crate::pipeline::cli::{
@@ -140,7 +141,8 @@ const USAGE: &str = "usage: scand scan <host> [--port 1865] [--dpi 300] [--out-d
 [--engine-dir DIR] [--paddle-max-dpi N] [--ovis-max-pixels N]\n  \
 [--paddle-min-pixels N] [--paddle-strip-lines N] [--paddle-request-items N]\n  \
 [--ovis-glyph-px N] [--ovis-compact] [--ovis-spec|--no-ovis-spec]\n  \
-[--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS]";
+[--name-model SPEC] [--name-context first-page|none] [--name-timeout SECS]\n  \
+[--name-input image+text|text]";
 
 /// A parsed command line. One field per option, so the flags are separate
 /// booleans (as in `scand process`).
@@ -219,6 +221,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
     let mut name_spec: Option<String> = None;
     let mut name_context = None;
     let mut name_timeout = None;
+    let mut name_input = None;
     let mut reader_timeout = None;
     let mut workers = None;
     let mut engine_dir = None;
@@ -299,6 +302,12 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
                 let timeout = namegen::parse_timeout(&value(text)?)
                     .map_err(|e| format!("--name-timeout: {e}"))?;
                 once(&mut name_timeout, text, timeout)?;
+            }
+            "--name-input" => {
+                let input = value(text)?
+                    .parse::<InputMode>()
+                    .map_err(|e| format!("--name-input: {e}"))?;
+                once(&mut name_input, text, input)?;
             }
             "--reader-timeout" => {
                 once(&mut reader_timeout, text, parse_timeout(&value(text)?)?)?;
@@ -421,7 +430,8 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
         name_timeout,
         allow_remote_readers,
     )
-    .map_err(|e| format!("--name-model: {e}"))?;
+    .map_err(|e| format!("--name-model: {e}"))?
+    .map(|model| model.with_input(NameInput::from_setting(name_input.unwrap_or_default())));
     Ok(Args {
         host,
         port: port.unwrap_or(DEFAULT_PORT),
