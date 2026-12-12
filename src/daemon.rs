@@ -58,6 +58,8 @@
 pub mod cli;
 pub mod jobs;
 pub mod logfile;
+#[cfg(test)]
+mod measure;
 pub mod process_jobs;
 pub mod recover;
 #[cfg(test)]
