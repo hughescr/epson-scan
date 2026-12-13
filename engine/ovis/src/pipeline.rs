@@ -171,7 +171,9 @@ pub struct Timings {
 pub struct Engine {
     pub model: Model,
     pub detok: Detokenizer,
-    dir: std::path::PathBuf,
+    /// The model's files, opened once: the model, the detokenizer and the
+    /// tokenizer of live proposals are read from them.
+    files: crate::pin::ModelFiles,
     bpe: OnceLock<Result<Arc<Bpe>, String>>,
 }
 
@@ -353,31 +355,46 @@ enum Failure {
 }
 
 impl Engine {
+    /// Load the model in `dir`: its pinned files are opened once (and, in
+    /// scand's model folder, checked against what the install verified; see
+    /// [`crate::pin`]), then read and mapped from those descriptors.
     pub fn load(dir: &std::path::Path) -> Result<Engine, Error> {
-        let model = Model::load(dir).map_err(Error::Engine)?;
-        let detok = Detokenizer::load(dir).map_err(Error::Engine)?;
-        Ok(Engine { model, detok, dir: dir.to_path_buf(), bpe: OnceLock::new() })
+        Engine::load_files(crate::pin::ModelFiles::open(dir, "ovis").map_err(Error::Engine)?, false)
     }
 
     /// [`Engine::load`], loading the tokenizer of live proposals
     /// ([`Engine::tokenizer`]) on a second thread meanwhile, for a caller
     /// that will ask for them (a server): its jobs then find it loaded.
     pub fn load_with_tokenizer(dir: &std::path::Path) -> Result<Engine, Error> {
-        std::thread::scope(|s| {
-            let bpe = s.spawn(|| Bpe::load(&dir.join("tokenizer.json")).map(Arc::new));
-            let engine = Engine::load(dir)?;
-            if let Ok(bpe) = bpe.join() {
-                let _ = engine.bpe.set(bpe);
-            }
-            Ok(engine)
-        })
+        Engine::load_files(crate::pin::ModelFiles::open(dir, "ovis").map_err(Error::Engine)?, true)
+    }
+
+    /// Load the model from files already opened; `with_tokenizer`: as
+    /// [`Engine::load_with_tokenizer`].
+    pub fn load_files(files: crate::pin::ModelFiles, with_tokenizer: bool) -> Result<Engine, Error> {
+        let (model, detok, bpe) = std::thread::scope(|s| {
+            let bpe = with_tokenizer.then(|| s.spawn(|| bpe_from(&files)));
+            let model = Model::load_files(&files).map_err(Error::Engine)?;
+            let detok = files.read("tokenizer.json").map_err(|e| e.to_string()).and_then(|bytes| Detokenizer::from_json(&bytes)).map_err(Error::Engine)?;
+            Ok::<_, Error>((model, detok, bpe.and_then(|h| h.join().ok())))
+        })?;
+        let cell = OnceLock::new();
+        if let Some(bpe) = bpe {
+            let _ = cell.set(bpe);
+        }
+        Ok(Engine { model, detok, files, bpe: cell })
+    }
+
+    /// The model's files, as opened (for the hash in the server's hello).
+    pub fn model_files(&self) -> &crate::pin::ModelFiles {
+        &self.files
     }
 
     /// The model's tokenizer (encode) for live proposals, loaded from the
-    /// model directory's `tokenizer.json` on first use and kept (an error
-    /// is kept too: the file is not read again).
+    /// model's `tokenizer.json` on first use and kept (an error is kept
+    /// too: the file is not read again).
     pub fn tokenizer(&self) -> Result<Arc<Bpe>, String> {
-        load_tokenizer(&self.bpe, &self.dir)
+        load_tokenizer(&self.bpe, &self.files)
     }
 
     /// Text of each page (JPEG or PNG bytes), in input order.
@@ -466,7 +483,7 @@ impl Engine {
         // whose buffers for them cannot be allocated is sized, allocated and
         // decoded exactly as plain (no banks, the plain rows, no hints).
         let bpe = match &opts.live {
-            Some(_) if banks > 0 && !faults.tokenizer => load_tokenizer(&self.bpe, &self.dir).ok(),
+            Some(_) if banks > 0 && !faults.tokenizer => load_tokenizer(&self.bpe, &self.files).ok(),
             _ => None,
         };
         let banked = if opts.spec.is_some() {
@@ -682,9 +699,16 @@ impl Engine {
     }
 }
 
-/// [`Engine::tokenizer`] from its cell and the model directory `dir`.
-fn load_tokenizer(cell: &OnceLock<Result<Arc<Bpe>, String>>, dir: &std::path::Path) -> Result<Arc<Bpe>, String> {
-    cell.get_or_init(|| Bpe::load(&dir.join("tokenizer.json")).map(Arc::new)).clone()
+/// [`Engine::tokenizer`] from its cell and the model's files.
+fn load_tokenizer(cell: &OnceLock<Result<Arc<Bpe>, String>>, files: &crate::pin::ModelFiles) -> Result<Arc<Bpe>, String> {
+    cell.get_or_init(|| bpe_from(files)).clone()
+}
+
+/// The tokenizer of live proposals, from the opened `tokenizer.json`.
+fn bpe_from(files: &crate::pin::ModelFiles) -> Result<Arc<Bpe>, String> {
+    let bytes = files.read("tokenizer.json").map_err(|e| e.to_string())?;
+    let text = std::str::from_utf8(&bytes).map_err(|e| format!("tokenizer.json: {e}"))?;
+    Bpe::from_json(text).map(Arc::new)
 }
 
 /// Fails each page of `pages` that has no result yet with `e`.

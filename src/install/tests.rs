@@ -7,8 +7,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use super::{
-    Agent, DEFAULT_IDENTITY, Layout, Options, Sign, System, UninstallOptions, default_config,
-    install, status, uninstall,
+    Agent, DEFAULT_IDENTITY, Layout, Options, Sign, System, UninstallOptions, configured_readers,
+    default_config, install, status, uninstall,
 };
 use crate::testdir::Scratch;
 
@@ -332,6 +332,42 @@ fn the_model_step_runs_first_and_without_consent_downloads_nothing() {
     uninstall(&opts, &mut r.fake, &mut out).unwrap();
     assert!(!r.layout.support.join("models").exists());
     assert!(String::from_utf8(out).unwrap().contains("never touched"));
+}
+
+#[test]
+fn engine_readers_without_their_models_stop_the_install_before_the_programs() {
+    let mut r = rig();
+    let mut opts = r.options();
+    opts.engines = vec![r.engines.join("paddle-serve"), r.engines.join("ovis-serve")];
+    opts.models = Some(crate::models::Download::No);
+    opts.launchd = false;
+    let why = r.install(&opts).unwrap_err();
+    assert!(
+        why.contains("engine:paddle and engine:ovis need their model"),
+        "{why}"
+    );
+    assert!(!r.layout.bin.exists() && !r.layout.config.exists());
+    assert!(r.fake.events.is_empty(), "{:?}", r.fake.events);
+    // A configuration whose readers name folders of their own needs none.
+    fs::create_dir_all(&r.layout.support).unwrap();
+    fs::set_permissions(&r.layout.support, fs::Permissions::from_mode(0o700)).unwrap();
+    let own = r.scratch.path("own-model");
+    fs::write(
+        &r.layout.config,
+        format!(r#"{{"readers": ["engine:ovis#{}"]}}"#, own.display()),
+    )
+    .unwrap();
+    let readers = configured_readers(&r.layout, &[]);
+    assert!(crate::reader::engine::default_model_engines(&readers).is_empty());
+    assert_eq!(
+        crate::reader::engine::default_model_engines(&[
+            "page=engine:ovis".to_owned(),
+            "engine:paddle".to_owned(),
+            "engine:ovis".to_owned(),
+            "lmstudio:x".to_owned(),
+        ]),
+        ["ovis", "paddle"]
+    );
 }
 
 #[test]

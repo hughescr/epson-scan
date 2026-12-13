@@ -13,6 +13,12 @@
 
 pub mod config;
 mod fault;
+/// The load-time check of scand's model folder against what `scand install`
+/// verified (a file of scand's, shared so that the two cannot drift apart;
+/// formatted by scand's settings).
+#[rustfmt::skip]
+#[path = "../../../src/models/pin.rs"]
+pub mod pin;
 pub mod pipeline;
 pub mod preprocess;
 pub mod profile;
@@ -65,10 +71,19 @@ pub struct Model {
 }
 
 impl Model {
+    /// Load the model in `dir`: its pinned files are opened once (and, in
+    /// scand's model folder, checked against what the install verified; see
+    /// [`pin`]), then read and mapped from those descriptors.
     pub fn load(dir: &Path) -> Result<Model, String> {
-        let cfg = config::Config::load(dir)?;
+        Model::load_files(&pin::ModelFiles::open(dir, "ovis")?)
+    }
+
+    /// Load the model from files already opened.
+    pub fn load_files(files: &pin::ModelFiles) -> Result<Model, String> {
+        let cfg = config::Config::from_json(&files.read("config.json").map_err(|e| e.to_string())?)?;
         let gpu = sys::Gpu::new(KERNELS)?;
-        let weights = weights::Weights::open(&gpu, &dir.join("model.safetensors"))?;
+        let st = files.dir().join("model.safetensors");
+        let weights = weights::Weights::open_file(&gpu, files.file("model.safetensors").map_err(|e| e.to_string())?, &st)?;
         let vision = vision::Vision::new(&gpu, &weights, &cfg)?;
         let text = text::Text::new(&gpu, &weights, &cfg)?;
         Ok(Model { gpu, cfg, vision, text, weights })

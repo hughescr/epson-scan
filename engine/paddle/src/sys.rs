@@ -43,7 +43,12 @@ unsafe impl Sync for Mmap {}
 
 impl Mmap {
     pub fn open(path: &Path) -> std::io::Result<Mmap> {
-        let file = File::open(path)?;
+        Mmap::from_file(&File::open(path)?)
+    }
+
+    /// Maps the opened file `file` read-only (the mapping outlives the
+    /// descriptor's use here).
+    pub fn from_file(file: &File) -> std::io::Result<Mmap> {
         let file_len = usize::try_from(file.metadata()?.len()).map_err(std::io::Error::other)?;
         if file_len == 0 {
             return Err(std::io::Error::other("empty file"));

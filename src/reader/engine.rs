@@ -631,6 +631,26 @@ impl EngineSpec {
     }
 }
 
+/// The engines that the reader specs `specs` load from their default model
+/// folder (`engine:<name>` without `#dir`, with or without a scope prefix),
+/// each once, in order: the models `scand install` must provide.
+#[must_use]
+pub fn default_model_engines(specs: &[String]) -> Vec<&'static str> {
+    let mut names = Vec::new();
+    for spec in specs {
+        let (_, plain) = super::Scope::split_prefix(spec);
+        if let Some(kind) = plain
+            .strip_prefix("engine:")
+            .filter(|rest| !rest.contains('#'))
+            .and_then(EngineKind::parse)
+            && !names.contains(&kind.name())
+        {
+            names.push(kind.name());
+        }
+    }
+    names
+}
+
 /// Parse the part of a spec after `engine:` (`spec` is the whole spec, for
 /// errors).
 pub(super) fn parse(

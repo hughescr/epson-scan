@@ -86,7 +86,13 @@ pub fn parse_header(bytes: &[u8]) -> Result<HashMap<String, TensorInfo>, String>
 
 impl Weights {
     pub fn open(gpu: &Gpu, path: &Path) -> Result<Weights, String> {
-        let mmap = Mmap::open(path).map_err(|e| format!("mmap {}: {e}", path.display()))?;
+        let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Weights::open_file(gpu, &file, path)
+    }
+
+    /// Map the opened file `file` (`path`: its name, for messages).
+    pub fn open_file(gpu: &Gpu, file: &std::fs::File, path: &Path) -> Result<Weights, String> {
+        let mmap = Mmap::from_file(file).map_err(|e| format!("mmap {}: {e}", path.display()))?;
         let tensors = parse_header(mmap.bytes())?;
         let buf = gpu.buffer_nocopy(&mmap);
         Ok(Weights { buf, tensors, mmap })

@@ -29,8 +29,9 @@
 //! 0. The engines' models are found, verified and referred to from
 //!    `models/`, or downloaded with consent (`--yes`, `--no-download`; see
 //!    [`crate::models`]). This runs every time, also when the programs are
-//!    up to date, and a failure stops the install before anything else is
-//!    changed.
+//!    up to date. A failure, or a model that the configured readers load
+//!    from `models/` and that is still missing, stops the install before
+//!    anything else is changed.
 //! 1. The programs to install are checked (regular, executable files) and
 //!    hashed. If they are what was installed last time (recorded in
 //!    `.installed.json`), the plist is unchanged and the service runs, there
@@ -448,6 +449,37 @@ fn default_config(programs: &[Program], layout: &Layout) -> Value {
     json!({"readers": readers, "engine_dir": layout.engines.to_string_lossy()})
 }
 
+/// The readers the service will run with: the configuration's, or those of
+/// the one an install writes when there is none. A configuration that
+/// cannot be read counts as naming every engine (the install then requires
+/// every model, and stops later on the configuration anyway).
+fn configured_readers(layout: &Layout, programs: &[Program]) -> Vec<String> {
+    let strings = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|s| s.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    if !layout.config.exists() {
+        return strings(&default_config(programs, layout)["readers"]);
+    }
+    fs::read_to_string(&layout.config)
+        .ok()
+        .and_then(|text| Raw::from_json(&text).ok())
+        .map_or_else(
+            || {
+                ENGINE_PROGRAMS
+                    .iter()
+                    .map(|n| format!("engine:{}", n.trim_end_matches("-serve")))
+                    .collect()
+            },
+            |raw| raw.readers.unwrap_or_default(),
+        )
+}
+
 /// A folder for programs: created if missing (owner only for the service's
 /// own folder), and refused if another user owns it or others may write it.
 fn program_dir(dir: &Path, mode: u32) -> Result<(), String> {
@@ -552,10 +584,20 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
     let layout = Layout::below(&opts.home);
     let programs = programs(opts, &layout, out)?;
     let identity = choose_identity(&opts.sign, sys)?;
-    // The models first: a download that fails leaves the running service
-    // and the installed programs as they were.
+    // The models first: a download that fails, or a model that the readers
+    // need and that is not there, leaves the running service and the
+    // installed programs as they were.
     if let Some(download) = opts.models {
-        crate::models::install_step(&opts.home, opts.launchd, download, opts.dry_run, out)?;
+        let readers = configured_readers(&layout, &programs);
+        let needed = crate::reader::engine::default_model_engines(&readers);
+        crate::models::install_step(
+            &opts.home,
+            opts.launchd,
+            download,
+            opts.dry_run,
+            &needed,
+            out,
+        )?;
         let _ = writeln!(out);
     }
     let wanted = manifest_json(&programs, &layout, identity.as_deref());
@@ -847,6 +889,9 @@ pub fn uninstall(
     out: &mut dyn Write,
 ) -> Result<(), String> {
     let layout = Layout::below(&opts.home);
+    // Before anything is removed: scand's folders must be its own, and no
+    // install may be working on the models (held to the end).
+    let _models_lock = crate::models::begin_uninstall(&opts.home, opts.dry_run)?;
     if opts.dry_run {
         let _ = writeln!(out, "Dry run: nothing is changed. An uninstall would:");
     }

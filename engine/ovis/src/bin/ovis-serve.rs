@@ -112,8 +112,11 @@ fn main() -> ExitCode {
         None if no_spec => Engine::load(&model_dir).map_err(|e| e.to_string()),
         None => Engine::load_with_tokenizer(&model_dir).map_err(|e| e.to_string()),
     };
+    // The files are opened once (and, in scand's model folder, checked
+    // against what the install verified); the model and its hash are read
+    // from those descriptors.
     let loaded = engine.and_then(|engine| {
-        let hash = serve::model_hash(&model_dir).map_err(|e| e.to_string())?;
+        let hash = serve::model_hash_files(engine.model_files()).map_err(|e| e.to_string())?;
         let dir = std::fs::canonicalize(&model_dir).unwrap_or_else(|_| model_dir.clone());
         Ok((engine, Hello { dir: dir.to_string_lossy().into_owned(), hash, spec: !no_spec }))
     });

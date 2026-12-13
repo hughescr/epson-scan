@@ -526,21 +526,54 @@ pub fn model_hash(dir: &Path) -> Result<String, HashError> {
         let path = path.to_path_buf();
         move |source: io::Error| HashError::Io { path, source }
     };
-    let mut h = Fnv64::default();
     let config = dir.join("config.json");
-    h.update(&std::fs::read(&config).map_err(io_err(&config))?);
-
+    let config_bytes = std::fs::read(&config).map_err(io_err(&config))?;
     let st = dir.join("model.safetensors");
-    let mut f = std::fs::File::open(&st).map_err(io_err(&st))?;
+    let f = std::fs::File::open(&st).map_err(io_err(&st))?;
+    hash_of(&config_bytes, f, &st)
+}
+
+/// [`model_hash`] of the files the engine loaded, read from their open
+/// descriptors (at offsets: their positions are not used).
+pub fn model_hash_files(files: &crate::pin::ModelFiles) -> Result<String, HashError> {
+    let config = files.dir().join("config.json");
+    let st = files.dir().join("model.safetensors");
+    let config_bytes = files.read("config.json").map_err(|source| HashError::Io { path: config, source })?;
+    let f = files.file("model.safetensors").map_err(|source| HashError::Io { path: st.clone(), source })?;
+    hash_of(&config_bytes, ReadAt { file: f, at: 0 }, &st)
+}
+
+/// A reader over `file` from offset `at`, which leaves the descriptor's
+/// position alone.
+struct ReadAt<'a> {
+    file: &'a std::fs::File,
+    at: u64,
+}
+
+impl Read for ReadAt<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = std::os::unix::fs::FileExt::read_at(self.file, buf, self.at)?;
+        self.at += n as u64;
+        Ok(n)
+    }
+}
+
+fn hash_of(config: &[u8], mut f: impl Read, st: &Path) -> Result<String, HashError> {
+    let io_err = |path: &Path| {
+        let path = path.to_path_buf();
+        move |source: io::Error| HashError::Io { path, source }
+    };
+    let mut h = Fnv64::default();
+    h.update(config);
     let mut len = [0u8; 8];
-    f.read_exact(&mut len).map_err(io_err(&st))?;
+    f.read_exact(&mut len).map_err(io_err(st))?;
     let n = u64::from_le_bytes(len);
     if n > MAX_SAFETENSORS_HEADER {
         return Err(HashError::HeaderTooLarge(n));
     }
     h.update(&len);
     let mut header = Vec::with_capacity(n as usize);
-    f.take(n).read_to_end(&mut header).map_err(io_err(&st))?;
+    f.take(n).read_to_end(&mut header).map_err(io_err(st))?;
     if header.len() as u64 != n {
         return Err(HashError::ShortHeader { want: n, got: header.len() as u64 });
     }

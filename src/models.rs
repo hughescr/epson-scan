@@ -6,16 +6,18 @@
 //! Support/scand/models/<name>` ([`MODELS_RELATIVE`]) unless a reader names
 //! another folder. Which files, from which Hugging Face repository and
 //! commit, with which sizes and SHA-256, is pinned in `models.json`
-//! ([`manifest`]): the files all accuracy figures were measured on.
+//! ([`manifest`]): the files all accuracy figures were measured on. A copy
+//! counts only if every file has the pinned size and SHA-256.
 //!
 //! # One set of files
 //!
 //! The model files take about 2 GB, and LM Studio or another Hugging Face
 //! tool often has them already, so before anything is downloaded the
 //! install looks for a copy, in this order, and uses the first one whose
-//! every file has the pinned size and SHA-256:
+//! every file verifies:
 //!
-//! 1. scand's own model folder (the result of an earlier install);
+//! 1. scand's own model folder (the result of an earlier install, or files
+//!    put there by hand);
 //! 2. LM Studio's folder, `~/.lmstudio/models/<owner>/<repo>`;
 //! 3. LM Studio's older folder, `~/.cache/lm-studio/models/<owner>/<repo>`;
 //! 4. the Hugging Face hub caches ([`Paths::from_env`]):
@@ -27,19 +29,22 @@
 //! file is an APFS clone (`clonefile`): a file of its own that shares the
 //! found copy's storage, so the model takes no more room, and that keeps
 //! working when the other program deletes or moves its copy. A clone is
-//! kept only if the file system confirms that it shares its source's
-//! storage ([`clone`]); otherwise, and across volumes (a copy on an external
-//! disk), the entry is a symbolic link to the found file: no extra room, but
-//! it breaks when that disk is absent or the file is moved, which `scand
-//! status` reports and the next install repairs. A clone is hashed after it
-//! is made, so the bytes verified are the bytes the engine reads; a link's
-//! target is hashed in place.
+//! kept only if a sanity check of where its bytes are on the device agrees
+//! with its source ([`clone`]); otherwise, and across volumes (a copy on an
+//! external disk), the entry is a symbolic link to the found file: no extra
+//! room, but it breaks when that disk is absent or the file is moved, which
+//! `scand status` reports and the next install repairs. Each entry is
+//! hashed through the descriptor of the file the engine will open (the
+//! clone, or the link's target), and its identity recorded
+//! ([`folder`]); the engines check those identities when they load
+//! ([`pin`]).
 //!
-//! The entries are built in a new folder beside scand's (`.<name>.new-*`)
-//! and exchanged with the old one in one step (`renamex_np` with
-//! `RENAME_SWAP`), so an engine never sees a half-made folder. A record of
-//! where the files came from and how they are referred to,
-//! [`RECORD`], is kept in the folder (the engines ignore it).
+//! The entries are built in a new folder beside scand's (`.<name>.new-*`,
+//! marked as scand's) and exchanged with the old one in one step
+//! (`renamex_np` with `RENAME_SWAP`), so an engine never sees a half-made
+//! folder. scand replaces its folder only if everything in it is scand's,
+//! and removes only what is ([`folder`]): files put there by hand are never
+//! removed or replaced.
 //!
 //! # Download
 //!
@@ -48,40 +53,34 @@
 //! `--no-download` declines), into the first hub cache, in the hub's own
 //! layout so that other tools find it ([`hub`]); scand's folder then refers
 //! to it as to any found copy. The daemon, the job worker and the engines
-//! never fetch anything.
+//! never fetch anything. A model that the configured readers need from
+//! scand's folder and that is still not there stops the install
+//! ([`install_step`]).
 
 pub mod hub;
 pub mod manifest;
+pub mod pin;
 
 mod clone;
 mod fetch;
+mod folder;
 
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, BufRead, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{CWD, FlockOperation, OFlags, RenameFlags, flock, renameat_with};
-use serde_json::{Value, json};
-
-pub use fetch::{Curl, Fetch, FetchError, HUB, Sink, curl_args};
+pub use fetch::{Curl, Fetch, FetchError, HUB, Sink, SinkError, curl_args};
+use folder::Entry;
 use manifest::{PinnedModel, pinned};
-
-/// scand's model folder below the home folder.
-pub const MODELS_RELATIVE: &str = "Library/Application Support/scand/models";
-
-/// The record in a model folder of where its files came from.
-pub const RECORD: &str = ".scand-source.json";
+pub use pin::{FIX, MODELS_RELATIVE, RECORD};
 
 /// The read size for hashing.
 const HASH_CHUNK: usize = 4 << 20;
 
 /// Free space kept beyond a download's size.
 const SPACE_MARGIN: u64 = 256 << 20;
-
-/// The fix named wherever a model is missing.
-pub const FIX: &str = "run ./install.sh in the scand checkout";
 
 /// A SHA-256 being computed.
 pub(crate) struct Hasher(ring::digest::Context);
@@ -219,16 +218,16 @@ fn describe_hows(hows: &[How]) -> &'static str {
     } else if all(How::Link) {
         "symbolic links"
     } else if all(How::Own) {
-        "scand's own files"
+        "files put there by hand"
     } else {
-        "clones and links"
+        "clones, links and files of its own"
     }
 }
 
 /// Where models are looked for and put.
 #[derive(Debug, Clone)]
 pub struct Paths {
-    /// The home folder: LM Studio's folders are below it.
+    /// The home folder: LM Studio's folders are below it, and the lock.
     pub home: PathBuf,
     /// scand's model folder.
     pub models: PathBuf,
@@ -250,16 +249,17 @@ impl Paths {
     }
 
     /// Below `home`, with the hub cache that `huggingface_hub` uses:
-    /// `$HF_HUB_CACHE`, else `$HF_HOME/hub`, else
-    /// `$XDG_CACHE_HOME/huggingface/hub`, else `~/.cache/huggingface/hub`
-    /// (searched second when a variable names another one). A variable that
-    /// is empty or not an absolute path is ignored. No token variable is
-    /// read.
+    /// `$HF_HUB_CACHE`, else the older `$HUGGINGFACE_HUB_CACHE`, else
+    /// `$HF_HOME/hub`, else `$XDG_CACHE_HOME/huggingface/hub`, else
+    /// `~/.cache/huggingface/hub` (searched second when a variable names
+    /// another one). A variable that is empty or not an absolute path is
+    /// ignored. No token variable is read.
     #[must_use]
     pub fn from_env(home: &Path, var: &dyn Fn(&str) -> Option<OsString>) -> Self {
         let absolute = |name: &str| var(name).map(PathBuf::from).filter(|p| p.is_absolute());
         let default = home.join(".cache/huggingface/hub");
         let first = absolute("HF_HUB_CACHE")
+            .or_else(|| absolute("HUGGINGFACE_HUB_CACHE"))
             .or_else(|| absolute("HF_HOME").map(|h| h.join("hub")))
             .or_else(|| absolute("XDG_CACHE_HOME").map(|c| c.join("huggingface/hub")))
             .unwrap_or_else(|| default.clone());
@@ -288,14 +288,10 @@ impl Candidate {
     }
 }
 
-/// Where `model` is looked for, in order.
+/// Where `model` is looked for besides scand's own folder, in order.
 fn candidates(model: &PinnedModel, paths: &Paths) -> Vec<Candidate> {
     let (owner, name) = model.owner_and_name();
     let mut list = vec![
-        Candidate {
-            place: Place::Own,
-            dir: paths.models.join(&model.name),
-        },
         Candidate {
             place: Place::LmStudio,
             dir: paths.home.join(".lmstudio/models").join(owner).join(name),
@@ -341,17 +337,6 @@ fn check_sizes(dir: &Path, model: &PinnedModel) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether every file of `model` in `dir` has the pinned SHA-256.
-fn check_hashes(dir: &Path, model: &PinnedModel) -> Result<(), String> {
-    for file in &model.files {
-        let hash = sha256_file(&dir.join(&file.path)).map_err(|e| format!("{}: {e}", file.path))?;
-        if hash != file.sha256 {
-            return Err(format!("{} differs from the pinned SHA-256", file.path));
-        }
-    }
-    Ok(())
-}
-
 /// The clone calls, replaceable in tests.
 #[derive(Clone, Copy)]
 pub(crate) struct Ops {
@@ -377,7 +362,9 @@ pub enum Outcome {
         hows: Vec<How>,
         changed: bool,
     },
-    /// Dry run: would be referred to from this copy, verified.
+    /// Dry run: would be referred to from this copy, verified; `hows` is a
+    /// prediction (a clone is tried on the same volume, and may turn out to
+    /// be a link).
     Found {
         place: Place,
         source: PathBuf,
@@ -387,6 +374,15 @@ pub enum Outcome {
     Missing,
 }
 
+/// Why a copy could not be referred to.
+enum ReferError {
+    /// The copy does not count (a file differs or cannot be read): the
+    /// search goes on.
+    Source(String),
+    /// scand's folder cannot be made or changed: the install stops.
+    Dest(String),
+}
+
 /// The device of `path`, or of its nearest ancestor that exists.
 fn device_of(path: &Path) -> Option<u64> {
     path.ancestors()
@@ -394,97 +390,55 @@ fn device_of(path: &Path) -> Option<u64> {
         .map(|m| m.dev())
 }
 
-/// The record written into a model folder.
-fn record_json(model: &PinnedModel, place: Place, source: &Path, hows: &[How]) -> Value {
-    let files: serde_json::Map<String, Value> = model
-        .files
-        .iter()
-        .zip(hows)
-        .map(|(f, h)| (f.path.clone(), json!(h.key())))
-        .collect();
-    json!({
-        "repo": model.repo,
-        "revision": model.revision,
-        "place": place.key(),
-        "source": source.to_string_lossy(),
-        "verified": chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
-        "files": files,
-    })
-}
-
-/// Write `value` as `dir`/[`RECORD`] (through a new file renamed into
-/// place); `dir` must be a real folder, not a link.
-fn write_record(dir: &Path, value: &Value) -> Result<(), String> {
-    if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
-        return Err(format!("{} is not a folder", dir.display()));
-    }
-    let tmp = dir.join(format!("{RECORD}.new-{}", std::process::id()));
-    let _ = fs::remove_file(&tmp);
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o644)
-        .open(&tmp)
-        .map_err(|e| format!("{}: {e}", tmp.display()))?;
-    let mut text = serde_json::to_string_pretty(value).unwrap_or_default();
-    text.push('\n');
-    file.write_all(text.as_bytes())
-        .and_then(|()| file.sync_all())
-        .map_err(|e| format!("{}: {e}", tmp.display()))?;
-    fs::rename(&tmp, dir.join(RECORD)).map_err(|e| format!("{}: {e}", dir.display()))
-}
-
-/// The record of a model folder, if it has a readable one.
-fn read_record(dir: &Path) -> Option<Value> {
-    let meta = fs::symlink_metadata(dir.join(RECORD)).ok()?;
-    if !meta.is_file() || meta.len() > 1 << 20 {
-        return None;
-    }
-    serde_json::from_slice(&fs::read(dir.join(RECORD)).ok()?).ok()
-}
-
-/// Remove `path` without following a link: a link or a file is unlinked, a
-/// folder removed with what is in it (`remove_dir_all` does not follow the
-/// links inside either).
-fn remove_entry(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-        Ok(m) if m.is_dir() => fs::remove_dir_all(path),
-        Ok(_) => fs::remove_file(path),
-    }
-}
-
-/// The folder in which `name`'s new entries are built.
-fn staging_dir(models: &Path, name: &str) -> PathBuf {
-    models.join(format!(".{name}.new-{}", std::process::id()))
-}
-
 /// Refer to `model` from scand's folder through the copy at `cand`: build
-/// the entries (clones on the same volume, else links), verify them, record
-/// them, and exchange the new folder with the old one.
-///
-/// # Errors
-/// A file does not verify (the copy does not count), or a file system call
-/// failed.
+/// the entries (clones on the same volume, else links) in a marked staging
+/// folder, verify them, record them, and exchange the new folder with the
+/// old one, whose entries (all scand's: [`folder::check_replaceable`] was
+/// asked first) are then removed.
 fn refer(
     model: &PinnedModel,
     cand: &Candidate,
     models: &Path,
     ops: Ops,
-) -> Result<Vec<How>, String> {
-    let staging = staging_dir(models, &model.name);
-    remove_entry(&staging).map_err(|e| format!("{}: {e}", staging.display()))?;
-    fs::create_dir(&staging).map_err(|e| format!("{}: {e}", staging.display()))?;
-    let built = build_entries(model, cand, &staging, ops).and_then(|hows| {
-        write_record(&staging, &record_json(model, cand.place, &cand.dir, &hows))?;
-        swap_into_place(&staging, &models.join(&model.name))?;
-        Ok(hows)
+) -> Result<Vec<How>, ReferError> {
+    let dest = models.join(&model.name);
+    folder::check_replaceable(&dest, model).map_err(ReferError::Dest)?;
+    let staging = folder::make_staging(models, model).map_err(ReferError::Dest)?;
+    let built = build_entries(model, cand, &staging, ops).and_then(|entries| {
+        let record = folder::record_json(model, cand.place, &cand.dir, &entries);
+        folder::write_record(&staging, &record).map_err(ReferError::Dest)?;
+        // The published folder carries no marker: only a folder that never
+        // was published is removed as a staging folder.
+        fs::remove_file(staging.join(folder::MARKER))
+            .map_err(|e| ReferError::Dest(format!("{}: {e}", staging.display())))?;
+        folder::swap_into_place(&staging, &dest).map_err(ReferError::Dest)?;
+        Ok(entries.iter().map(|e| e.how).collect::<Vec<_>>())
     });
-    // After the exchange the staging name holds the old folder: scand's own
-    // clones and links (removing them never touches what they point to).
-    let _ = remove_entry(&staging);
-    built
+    // After the exchange the staging name holds the old folder (scand's
+    // entries only); before it, the half-built new one, made by this run.
+    let cleaned = if built.is_ok() {
+        folder::remove_folder(&staging, model)
+    } else {
+        folder::remove_built(&staging, model)
+    };
+    match (built, cleaned) {
+        (Err(e), Ok(_)) => Err(e),
+        (Err(ReferError::Source(why) | ReferError::Dest(why)), Err(cleanup)) => {
+            Err(ReferError::Dest(format!(
+                "{why}; and its staging folder could not be removed: {cleanup}"
+            )))
+        }
+        (Ok(_), Err(cleanup)) => Err(ReferError::Dest(format!(
+            "the new folder is in place, but the old one could not be removed: {cleanup}"
+        ))),
+        (Ok(hows), Ok(left)) if left.is_empty() => Ok(hows),
+        (Ok(_), Ok(left)) => Err(ReferError::Dest(format!(
+            "the new folder is in place; the old one, now {}, still holds {} (not scand's, \
+             so it was left)",
+            staging.display(),
+            left.join(", ")
+        ))),
+    }
 }
 
 /// The entries of `model` in `staging`, from `cand`.
@@ -493,67 +447,137 @@ fn build_entries(
     cand: &Candidate,
     staging: &Path,
     ops: Ops,
-) -> Result<Vec<How>, String> {
+) -> Result<Vec<Entry>, ReferError> {
+    let dest_err = |path: &Path, e: &dyn std::fmt::Display| {
+        ReferError::Dest(format!("{}: {e}", path.display()))
+    };
     let staging_dev = fs::metadata(staging)
-        .map_err(|e| format!("{}: {e}", staging.display()))?
+        .map_err(|e| dest_err(staging, &e))?
         .dev();
-    let mut hows = Vec::with_capacity(model.files.len());
+    let mut entries = Vec::with_capacity(model.files.len());
     for file in &model.files {
         let found = cand.dir.join(&file.path);
         let dst = staging.join(&file.path);
         if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+            fs::create_dir_all(parent).map_err(|e| dest_err(parent, &e))?;
         }
-        let resolved = found
-            .canonicalize()
-            .map_err(|e| format!("{}: {e}", found.display()))?;
-        let meta = fs::metadata(&resolved).map_err(|e| format!("{}: {e}", resolved.display()))?;
-        let cloned = meta.dev() == staging_dev && (ops.clone)(&resolved, &dst).is_ok() && {
-            let shared = matches!((ops.shares)(&resolved, &dst, file.size), Ok(true));
-            if !shared {
-                // Not shown to share storage: never keep a second copy.
-                let _ = fs::remove_file(&dst);
-            }
-            shared
-        };
-        let (how, checked) = if cloned {
-            (How::Clone, dst.clone())
-        } else {
-            (How::Link, found.clone())
-        };
-        let hash = sha256_file(&checked).map_err(|e| format!("{}: {e}", checked.display()))?;
-        if hash != file.sha256 {
-            return Err(format!("{} differs from the pinned SHA-256", file.path));
+        let source = |why: String| ReferError::Source(format!("{} {why}", file.path));
+        let resolved = found.canonicalize().map_err(|e| source(e.to_string()))?;
+        let meta = fs::metadata(&resolved).map_err(|e| source(e.to_string()))?;
+        let cloned = meta.dev() == staging_dev && (ops.clone)(&resolved, &dst).is_ok();
+        if cloned && !matches!((ops.shares)(&resolved, &dst, file.size), Ok(true)) {
+            // Not shown to share storage: never keep a second copy.
+            fs::remove_file(&dst).map_err(|e| dest_err(&dst, &e))?;
+        } else if cloned {
+            let identity = folder::verify_file(&dst, file.size, &file.sha256).map_err(source)?;
+            entries.push(Entry {
+                how: How::Clone,
+                identity,
+                target: None,
+            });
+            continue;
         }
-        if how == How::Link {
-            std::os::unix::fs::symlink(&found, &dst)
-                .map_err(|e| format!("{}: {e}", dst.display()))?;
+        let hashed = folder::verify_file(&found, file.size, &file.sha256).map_err(source)?;
+        std::os::unix::fs::symlink(&found, &dst).map_err(|e| dest_err(&dst, &e))?;
+        // The link must lead to the file that was hashed.
+        let linked = File::open(&dst)
+            .and_then(|f| f.metadata())
+            .map(|m| pin::Identity::of(&m));
+        if linked.ok() != Some(hashed) {
+            return Err(source("changed while it was being linked".to_owned()));
         }
-        hows.push(how);
+        entries.push(Entry {
+            how: How::Link,
+            identity: hashed,
+            target: Some(found),
+        });
     }
-    Ok(hows)
+    Ok(entries)
 }
 
-/// Put the folder `new` at `dest` in one step: exchanged with what is there
-/// (which `new`'s name then holds), or renamed if nothing is.
-fn swap_into_place(new: &Path, dest: &Path) -> Result<(), String> {
-    let flags = if fs::symlink_metadata(dest).is_ok() {
-        RenameFlags::EXCHANGE
-    } else {
-        RenameFlags::NOREPLACE
+/// scand's own folder for `model`, if it verifies: how its entries refer
+/// to the files, and their identities. Notes why it does not.
+fn own_copy(
+    model: &PinnedModel,
+    dir: &Path,
+    notes: &mut Vec<String>,
+) -> Result<Option<Vec<Entry>>, String> {
+    match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+        // A link or a file there: neither used nor replaced (the message).
+        Ok(m) if !m.is_dir() => return folder::check_replaceable(dir, model).map(|()| None),
+        Ok(_) => {}
+    }
+    let identities = match folder::verify_dir(dir, model) {
+        Ok(ids) => ids,
+        Err(why) => {
+            notes.push(format!("{}: {why}", Place::Own.describe()));
+            return Ok(None);
+        }
     };
-    renameat_with(CWD, new, CWD, dest, flags).map_err(|e| format!("{}: {e}", dest.display()))
+    let record = folder::read_record(dir);
+    let entries = model
+        .files
+        .iter()
+        .zip(identities)
+        .map(|(f, identity)| {
+            let path = dir.join(&f.path);
+            let link = fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink());
+            let how = match folder::recorded_how(record.as_ref(), &f.path) {
+                Some(How::Link) if link => How::Link,
+                Some(How::Clone) if !link => How::Clone,
+                _ => How::Own,
+            };
+            let target = (how == How::Link)
+                .then(|| fs::read_link(&path).ok())
+                .flatten();
+            Entry {
+                how,
+                identity,
+                target,
+            }
+        })
+        .collect();
+    Ok(Some(entries))
 }
 
 /// Find `model` and, unless `dry_run`, refer to it from scand's folder.
 /// Each copy looked at that did not count is noted, with why.
+///
+/// # Errors
+/// scand's folder cannot be used or changed (never "not found": that is
+/// [`Outcome::Missing`]).
 fn find(
     model: &PinnedModel,
     paths: &Paths,
     dry_run: bool,
     ops: Ops,
     notes: &mut Vec<String>,
-) -> Outcome {
+) -> Result<Outcome, String> {
+    let own = paths.models.join(&model.name);
+    if let Some(entries) = own_copy(model, &own, notes)? {
+        let (place, source) = folder::read_record(&own)
+            .filter(|r| r["revision"] == model.revision.as_str())
+            .and_then(|r| {
+                Some((
+                    Place::from_key(r["place"].as_str()?)?,
+                    PathBuf::from(r["source"].as_str()?),
+                ))
+            })
+            .unwrap_or((Place::Own, own.clone()));
+        if !dry_run {
+            folder::write_record(&own, &folder::record_json(model, place, &source, &entries))?;
+        }
+        return Ok(Outcome::Ready {
+            place,
+            source,
+            hows: entries.iter().map(|e| e.how).collect(),
+            changed: false,
+        });
+    }
+    // Whatever is found must be able to replace what is there.
+    folder::check_replaceable(&own, model)?;
     for cand in candidates(model, paths) {
         if fs::symlink_metadata(&cand.dir).is_err() {
             continue;
@@ -562,33 +586,8 @@ fn find(
             notes.push(format!("{}: {why}", cand.describe()));
             continue;
         }
-        if cand.place == Place::Own {
-            if let Err(why) = check_hashes(&cand.dir, model) {
-                notes.push(format!("{}: {why}", cand.describe()));
-                continue;
-            }
-            let hows = current_hows(&cand.dir, model);
-            let (place, source) = read_record(&cand.dir)
-                .filter(|r| r["revision"] == model.revision.as_str())
-                .and_then(|r| {
-                    Some((
-                        Place::from_key(r["place"].as_str()?)?,
-                        PathBuf::from(r["source"].as_str()?),
-                    ))
-                })
-                .unwrap_or((Place::Own, cand.dir.clone()));
-            if !dry_run {
-                let _ = write_record(&cand.dir, &record_json(model, place, &source, &hows));
-            }
-            return Outcome::Ready {
-                place,
-                source,
-                hows,
-                changed: false,
-            };
-        }
         if dry_run {
-            if let Err(why) = check_hashes(&cand.dir, model) {
+            if let Err(why) = folder::verify_dir(&cand.dir, model) {
                 notes.push(format!("{}: {why}", cand.describe()));
                 continue;
             }
@@ -602,31 +601,38 @@ fn find(
                     if same { How::Clone } else { How::Link }
                 })
                 .collect();
-            return Outcome::Found {
+            return Ok(Outcome::Found {
                 place: cand.place,
                 source: cand.dir,
                 hows,
-            };
+            });
         }
         match refer(model, &cand, &paths.models, ops) {
             Ok(hows) => {
-                return Outcome::Ready {
+                return Ok(Outcome::Ready {
                     place: cand.place,
                     source: cand.dir,
                     hows,
                     changed: true,
-                };
+                });
             }
-            Err(why) => notes.push(format!("{}: {why}", cand.describe())),
+            Err(ReferError::Source(why)) => notes.push(format!("{}: {why}", cand.describe())),
+            Err(ReferError::Dest(why)) => {
+                return Err(format!(
+                    "{} could not be made from {}: {why}",
+                    own.display(),
+                    cand.describe()
+                ));
+            }
         }
     }
-    Outcome::Missing
+    Ok(Outcome::Missing)
 }
 
 /// How the entries of scand's folder `dir` refer to the model now: a link
 /// is a link; a file is a clone if the record says so, else its own.
 fn current_hows(dir: &Path, model: &PinnedModel) -> Vec<How> {
-    let record = read_record(dir);
+    let record = folder::read_record(dir);
     model
         .files
         .iter()
@@ -634,12 +640,7 @@ fn current_hows(dir: &Path, model: &PinnedModel) -> Vec<How> {
             let entry = dir.join(&f.path);
             if fs::symlink_metadata(&entry).is_ok_and(|m| m.file_type().is_symlink()) {
                 How::Link
-            } else if record
-                .as_ref()
-                .and_then(|r| r["files"][&f.path].as_str())
-                .and_then(How::from_key)
-                == Some(How::Clone)
-            {
+            } else if folder::recorded_how(record.as_ref(), &f.path) == Some(How::Clone) {
                 How::Clone
             } else {
                 How::Own
@@ -681,38 +682,22 @@ fn ask_terminal(question: &str, out: &mut dyn Write) -> bool {
 }
 
 /// The free bytes on the volume of `path` (or its nearest existing
-/// ancestor).
-fn free_space(path: &Path) -> Option<u64> {
+/// ancestor); `None` if the system does not say.
+pub(crate) fn free_space(path: &Path) -> Option<u64> {
     let existing = path.ancestors().find(|p| p.exists())?;
     let stat = rustix::fs::statvfs(existing).ok()?;
     Some(stat.f_bavail.saturating_mul(stat.f_frsize))
 }
 
-/// Make scand's model folder (owner only) and lock it for this run.
-fn open_models_dir(models: &Path) -> Result<File, String> {
+/// Make scand's model folder (owner only, and its parent).
+fn make_models_dir(models: &Path) -> Result<(), String> {
     let uid = crate::publish::current_uid();
     if let Some(support) = models.parent() {
         crate::publish::ensure_private_dir(support, uid)
             .map_err(|e| format!("{}: {e}", support.display()))?;
     }
     crate::publish::ensure_private_dir(models, uid)
-        .map_err(|e| format!("{}: {e}", models.display()))?;
-    let path = models.join(".lock");
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(OFlags::NOFOLLOW.bits().cast_signed())
-        .open(&path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    flock(&lock, FlockOperation::NonBlockingLockExclusive).map_err(|_| {
-        format!(
-            "another install is working on {} now; wait for it to end",
-            models.display()
-        )
-    })?;
-    Ok(lock)
+        .map_err(|e| format!("{}: {e}", models.display()))
 }
 
 /// One line about `outcome` of `model`.
@@ -752,7 +737,12 @@ fn outcome_line(model: &PinnedModel, outcome: &Outcome, dir: &Path) -> String {
             model.label(),
             place.describe(),
             source.display(),
-            describe_hows(hows)
+            if hows.contains(&How::Clone) {
+                "APFS clones where the volume makes them (checked when they are made), else \
+                 symbolic links"
+            } else {
+                "symbolic links"
+            }
         ),
         Outcome::Missing => format!(
             "  {:7} {}: not found ({} files, {})",
@@ -779,13 +769,36 @@ pub(crate) struct Step<'a> {
 /// The terminal question, or the tests' answer.
 pub(crate) type Ask<'a> = dyn FnMut(&str, &mut dyn Write) -> bool + 'a;
 
-/// Find, verify and refer to every model of `step`; download those found
-/// nowhere if allowed. Returns each model's outcome, in manifest order.
+/// Refuse a Hugging Face cache inside scand's model folder: a download
+/// there would be inside the folders scand replaces and removes.
+fn check_caches(paths: &Paths) -> Result<(), String> {
+    let models = fs::canonicalize(&paths.models).ok();
+    for cache in &paths.hub {
+        let resolved = fs::canonicalize(cache).ok();
+        let inside = cache.starts_with(&paths.models)
+            || matches!((&resolved, &models), (Some(c), Some(m)) if c.starts_with(m));
+        if inside {
+            return Err(format!(
+                "the Hugging Face cache {} is inside scand's model folder {}, which scand \
+                 manages: point HF_HUB_CACHE or HF_HOME elsewhere",
+                cache.display(),
+                paths.models.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Find, verify and refer to every model of `step`; rebuild a hub
+/// snapshot whose files are all there; download those found nowhere if
+/// allowed. Returns each model's outcome, in manifest order.
 ///
 /// # Errors
-/// scand's folder cannot be used, upstream is gone or changed, the network
-/// failed, or there is not enough space. Nothing that was already there is
-/// lost.
+/// scand's folder cannot be used or changed, a cache holds a conflicting
+/// file, upstream is gone or changed, the network failed, there is not
+/// enough space, or the download was interrupted. Every error but a failed
+/// download is found before anything is asked or fetched. Nothing that was
+/// already there is lost.
 pub(crate) fn provision(
     step: &Step<'_>,
     fetch: &mut dyn Fetch,
@@ -802,8 +815,18 @@ pub(crate) fn provision(
     let _lock = if dry_run {
         None
     } else {
-        Some(open_models_dir(&paths.models)?)
+        Some(folder::lock(&paths.home)?)
     };
+    check_caches(paths)?;
+    if dry_run {
+        // A dry run makes nothing, but says what an install would refuse.
+        if let Some(support) = paths.models.parent() {
+            folder::owned_dir(support)?;
+        }
+        folder::owned_dir(&paths.models)?;
+    } else {
+        make_models_dir(&paths.models)?;
+    }
     let _ = writeln!(
         out,
         "Models (pinned in models.json; checking their SHA-256, about {}):",
@@ -812,7 +835,7 @@ pub(crate) fn provision(
     let _ = out.flush();
     // The models are independent: each is searched and hashed on its own
     // thread (the hashing of about 1 GB per model dominates).
-    let found: Vec<(Outcome, Vec<String>)> = std::thread::scope(|s| {
+    let found: Vec<(Result<Outcome, String>, Vec<String>)> = std::thread::scope(|s| {
         let running: Vec<_> = models
             .iter()
             .map(|m| {
@@ -824,23 +847,41 @@ pub(crate) fn provision(
             .collect();
         running
             .into_iter()
-            .map(|h| {
-                h.join()
-                    .unwrap_or_else(|_| (Outcome::Missing, vec!["the search failed".to_owned()]))
+            .zip(models)
+            .map(|(h, m)| {
+                h.join().unwrap_or_else(|_| {
+                    (
+                        Err(format!(
+                            "the search for the {} model failed (an internal error)",
+                            m.name
+                        )),
+                        Vec::new(),
+                    )
+                })
             })
             .collect()
     });
     let mut outcomes = Vec::with_capacity(found.len());
+    let mut errors = Vec::new();
     for (model, (outcome, notes)) in models.iter().zip(found) {
-        let _ = writeln!(
-            out,
-            "{}",
-            outcome_line(model, &outcome, &paths.models.join(&model.name))
-        );
+        let dir = paths.models.join(&model.name);
+        match outcome {
+            Ok(outcome) => {
+                let _ = writeln!(out, "{}", outcome_line(model, &outcome, &dir));
+                outcomes.push(outcome);
+            }
+            Err(why) => {
+                let _ = writeln!(out, "  {:7} {}: stopped: {why}", model.name, model.label());
+                errors.push(why);
+                outcomes.push(Outcome::Missing);
+            }
+        }
         for note in notes {
             let _ = writeln!(out, "          not used: {note}");
         }
-        outcomes.push(outcome);
+    }
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
     }
     let missing: Vec<usize> = (0..models.len())
         .filter(|&i| outcomes[i] == Outcome::Missing)
@@ -868,10 +909,11 @@ fn download_missing(
         ops,
     } = *step;
     let cache = &paths.hub[0];
-    let total: u64 = missing
-        .iter()
-        .map(|&i| hub::still_to_fetch(cache, &models[i]))
-        .sum();
+    let to_fetch = rebuild_complete(step, missing, outcomes, out)?;
+    if to_fetch.is_empty() {
+        return Ok(());
+    }
+    let total: u64 = to_fetch.iter().map(|(_, n)| n).sum();
     let _ = writeln!(
         out,
         "To download from {HUB} at the pinned revisions: {} into {}{}",
@@ -879,6 +921,27 @@ fn download_missing(
         cache.display(),
         if dry_run { " (dry run: not done)" } else { "" }
     );
+    match free_space(cache) {
+        Some(free) if free < total.saturating_add(SPACE_MARGIN) => {
+            return Err(format!(
+                "not enough free space for the download: {} needed (and {} to spare), {} free \
+                 on the volume of {}",
+                gb(total),
+                gb(SPACE_MARGIN),
+                gb(free),
+                cache.display()
+            ));
+        }
+        Some(_) => {}
+        None => {
+            let _ = writeln!(
+                out,
+                "  (the free space on the volume of {} could not be found out; each file is \
+                 checked again before it is fetched)",
+                cache.display()
+            );
+        }
+    }
     if dry_run {
         return Ok(());
     }
@@ -898,34 +961,19 @@ fn download_missing(
         );
         return Ok(());
     }
-    if let Some(free) = free_space(cache)
-        && free < total.saturating_add(SPACE_MARGIN)
-    {
-        return Err(format!(
-            "not enough free space for the download: {} needed (and {} to spare), {} free on \
-             the volume of {}",
-            gb(total),
-            gb(SPACE_MARGIN),
-            gb(free),
-            cache.display()
-        ));
-    }
-    for &i in missing {
+    // Starting a large file again from zero is more than was agreed to: it
+    // is asked again (`--yes` agreed in advance; `--no-download` cannot get
+    // here).
+    let mut again = |question: &str, out: &mut dyn Write| match download {
+        Download::Yes => true,
+        Download::No => false,
+        Download::Ask => ask(question, out),
+    };
+    for (i, _) in to_fetch {
         let model = &models[i];
         hub::check_upstream(model, fetch)?;
-        let snapshot = hub::download(cache, model, fetch, out)?;
-        let cand = Candidate {
-            place: Place::HubCache,
-            dir: snapshot,
-        };
-        let hows = refer(model, &cand, &paths.models, ops)
-            .map_err(|why| format!("{}: {why}", cand.describe()))?;
-        outcomes[i] = Outcome::Ready {
-            place: Place::HubCache,
-            source: cand.dir,
-            hows,
-            changed: true,
-        };
+        let snapshot = hub::download(cache, model, fetch, out, &mut again)?;
+        outcomes[i] = refer_to(model, snapshot, &paths.models, ops)?;
         let _ = writeln!(
             out,
             "{}",
@@ -935,17 +983,93 @@ fn download_missing(
     Ok(())
 }
 
+/// Of the models at `missing`, those whose every blob is in the first hub
+/// cache and verifies get their snapshot rebuilt and are referred to: no
+/// network, nothing to agree to (a dry run says so). Returns the others,
+/// with the bytes each still needs.
+fn rebuild_complete(
+    step: &Step<'_>,
+    missing: &[usize],
+    outcomes: &mut [Outcome],
+    out: &mut dyn Write,
+) -> Result<Vec<(usize, u64)>, String> {
+    let Step {
+        models,
+        paths,
+        dry_run,
+        ops,
+        ..
+    } = *step;
+    let cache = &paths.hub[0];
+    let plans = missing
+        .iter()
+        .map(|&i| hub::plan(cache, &models[i]))
+        .collect::<Result<Vec<_>, String>>()?;
+    let mut to_fetch = Vec::new();
+    for (&i, plan) in missing.iter().zip(&plans) {
+        let model = &models[i];
+        if !plan.complete() {
+            to_fetch.push((i, plan.to_fetch(model)));
+        } else if dry_run {
+            let _ = writeln!(
+                out,
+                "  {:7} every file is in {} and verifies: its snapshot would be rebuilt, \
+                 without a download",
+                model.name,
+                cache.display()
+            );
+        } else {
+            let snapshot = hub::publish(cache, model, out)?;
+            outcomes[i] = refer_to(model, snapshot, &paths.models, ops)?;
+            let _ = writeln!(
+                out,
+                "{} (its snapshot rebuilt from the cache's files)",
+                outcome_line(model, &outcomes[i], &paths.models.join(&model.name))
+            );
+        }
+    }
+    Ok(to_fetch)
+}
+
+/// Refer to `model` through the hub snapshot `snapshot` (just made or
+/// rebuilt): any failure is an error.
+fn refer_to(
+    model: &PinnedModel,
+    snapshot: PathBuf,
+    models: &Path,
+    ops: Ops,
+) -> Result<Outcome, String> {
+    let cand = Candidate {
+        place: Place::HubCache,
+        dir: snapshot,
+    };
+    let hows = refer(model, &cand, models, ops).map_err(|e| match e {
+        ReferError::Source(why) | ReferError::Dest(why) => {
+            format!("{}: {why}", cand.describe())
+        }
+    })?;
+    Ok(Outcome::Ready {
+        place: Place::HubCache,
+        source: cand.dir,
+        hows,
+        changed: true,
+    })
+}
+
 /// The model step of `scand install`: [`provision`] with `curl` and the
 /// terminal. `use_env`: read the hub cache's environment variables (not
-/// with `--home`).
+/// with `--home`). `needed`: the models that the configured readers load
+/// from scand's folder; one of them still not ready afterwards stops the
+/// install (a dry run says so instead).
 ///
 /// # Errors
-/// As [`provision`].
+/// As [`provision`], or a needed model is not ready.
 pub fn install_step(
     home: &Path,
     use_env: bool,
     download: Download,
     dry_run: bool,
+    needed: &[&str],
     out: &mut dyn Write,
 ) -> Result<(), String> {
     let paths = if use_env {
@@ -960,17 +1084,85 @@ pub fn install_step(
         dry_run,
         ops: Ops::REAL,
     };
-    provision(&step, &mut Curl, &mut ask_terminal, out).map(drop)
+    let outcomes = provision(&step, &mut Curl::system(), &mut ask_terminal, out)?;
+    require(pinned(), &outcomes, needed, dry_run, out)
+}
+
+/// Fail if a model in `needed` is [`Outcome::Missing`] (a dry run only
+/// says so).
+fn require(
+    models: &[PinnedModel],
+    outcomes: &[Outcome],
+    needed: &[&str],
+    dry_run: bool,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let absent: Vec<&str> = models
+        .iter()
+        .zip(outcomes)
+        .filter(|(m, o)| **o == Outcome::Missing && needed.contains(&m.name.as_str()))
+        .map(|(m, _)| m.name.as_str())
+        .collect();
+    if absent.is_empty() {
+        return Ok(());
+    }
+    let readers = absent
+        .iter()
+        .map(|n| format!("engine:{n}"))
+        .collect::<Vec<_>>()
+        .join(" and ");
+    if dry_run {
+        let _ = writeln!(
+            out,
+            "An install would stop here unless the download is agreed to: the configured \
+             readers {readers} need their model in scand's model folder."
+        );
+        return Ok(());
+    }
+    Err(format!(
+        "the configured readers {readers} need their model in scand's model folder, and it is \
+         not ready (see above); nothing else was changed. Run the install again and agree to \
+         the download (or pass --yes), put a copy of the pinned files in LM Studio, or name \
+         another model folder in the reader (engine:<name>#/path)"
+    ))
+}
+
+/// The record's pinned set of `model`, for the load-time check.
+fn pin_of(model: &PinnedModel) -> pin::Pin {
+    pin::Pin {
+        name: model.name.clone(),
+        repo: model.repo.clone(),
+        revision: model.revision.clone(),
+        files: model
+            .files
+            .iter()
+            .map(|f| pin::PinFile {
+                path: f.path.clone(),
+                size: f.size,
+                sha256: f.sha256.clone(),
+            })
+            .collect(),
+    }
 }
 
 /// What scand's folder holds of `model`, checked cheaply (entries, link
-/// targets, sizes) or, with `verify`, by SHA-256 too. One line.
+/// targets, sizes, and each file's identity against what the install
+/// verified, as the engines check it) or, with `verify`, by SHA-256 too.
+/// One line.
 #[must_use]
 pub fn model_status(home: &Path, model: &PinnedModel, verify: bool) -> String {
     let dir = models_dir(home).join(&model.name);
     let name = format!("{:7}", model.name);
-    if fs::symlink_metadata(&dir).is_err() {
-        return format!("  {name} missing: {FIX}");
+    match fs::symlink_metadata(&dir) {
+        Err(_) => return format!("  {name} missing: {FIX}"),
+        Ok(m) if !m.is_dir() => {
+            return format!(
+                "  {name} broken: {} is not a folder (a symbolic link or a file), which scand \
+                 does not use; remove it and {FIX}",
+                dir.display()
+            );
+        }
+        Ok(_) => {}
     }
     let mut problems = Vec::new();
     let mut dangling = false;
@@ -1005,15 +1197,10 @@ pub fn model_status(home: &Path, model: &PinnedModel, verify: bool) -> String {
             Ok(_) => {}
         }
     }
-    let record = read_record(&dir);
-    if let Some(r) = &record
-        && r["revision"] != model.revision.as_str()
+    if problems.is_empty()
+        && let Err(why) = pin::ModelFiles::check(&dir, &pin_of(model))
     {
-        problems.push(format!(
-            "it is revision {} and the pinned one is {}",
-            r["revision"].as_str().unwrap_or("?"),
-            model.revision
-        ));
+        problems.push(why);
     }
     if !problems.is_empty() {
         let hint = if dangling {
@@ -1026,6 +1213,7 @@ pub fn model_status(home: &Path, model: &PinnedModel, verify: bool) -> String {
             problems.join("; ")
         );
     }
+    let record = folder::read_record(&dir);
     let hows = current_hows(&dir, model);
     let source = record
         .as_ref()
@@ -1041,8 +1229,8 @@ pub fn model_status(home: &Path, model: &PinnedModel, verify: bool) -> String {
         })
         .unwrap_or_default();
     let checked = if verify {
-        match check_hashes(&dir, model) {
-            Ok(()) => "SHA-256 checked now".to_owned(),
+        match folder::verify_dir(&dir, model) {
+            Ok(_) => "SHA-256 checked now".to_owned(),
             Err(why) => return format!("  {name} broken: {why}; {FIX} to repair"),
         }
     } else {
@@ -1052,7 +1240,7 @@ pub fn model_status(home: &Path, model: &PinnedModel, verify: bool) -> String {
         }
     };
     format!(
-        "  {name} ready: {}{source}; sizes match; {checked}",
+        "  {name} ready: {}{source}; unchanged since then; {checked}",
         describe_hows(&hows)
     )
 }
@@ -1069,13 +1257,34 @@ fn report_models(models: &[PinnedModel], home: &Path, verify: bool, out: &mut dy
     }
 }
 
-/// The models' part of `scand uninstall`: scand's model folders go (its
-/// clones and links; never what a link points to, never LM Studio's
-/// folders or a Hugging Face cache), and the model folder if it is then
-/// empty.
+/// The start of `scand uninstall`: refuse it, before anything is removed,
+/// if scand's support folder or its model folder is not a real folder of
+/// this user, and take the model lock for the whole uninstall (not in a dry
+/// run, nor when there is no support folder to remove anything from).
 ///
 /// # Errors
-/// A folder could not be removed.
+/// A folder is not scand's to change, or an install or uninstall runs.
+pub fn begin_uninstall(home: &Path, dry_run: bool) -> Result<Option<File>, String> {
+    let models = models_dir(home);
+    let support = models.parent().unwrap_or(&models).to_path_buf();
+    let support_there = folder::owned_dir(&support)?;
+    if support_there {
+        folder::owned_dir(&models)?;
+    }
+    if dry_run || !support_there {
+        return Ok(None);
+    }
+    folder::lock(home).map(Some)
+}
+
+/// The models' part of `scand uninstall`: what is scand's in its model
+/// folder goes (its clones and links, its records and its staging folders;
+/// never what a link points to, a file put there by hand, LM Studio's
+/// folders or a Hugging Face cache), then the folder if it is then empty.
+/// What is left is listed. Call [`begin_uninstall`] first.
+///
+/// # Errors
+/// A folder is not scand's to change, or a removal failed.
 pub fn uninstall(home: &Path, dry_run: bool, out: &mut dyn Write) -> Result<(), String> {
     uninstall_models(pinned(), home, dry_run, out)
 }
@@ -1087,45 +1296,68 @@ fn uninstall_models(
     out: &mut dyn Write,
 ) -> Result<(), String> {
     let models = models_dir(home);
-    if fs::symlink_metadata(&models).is_err() {
+    let support = models.parent().unwrap_or(&models).to_path_buf();
+    if !folder::owned_dir(&support)? || !folder::owned_dir(&models)? {
         return Ok(());
     }
-    let stale = |name: &str| {
-        fs::read_dir(&models)
-            .map(|entries| {
-                entries
-                    .filter_map(|e| e.ok().map(|e| e.path()))
-                    .filter(|p| {
-                        p.file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.starts_with(&format!(".{name}.new-")))
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
-    };
-    for model in pinned {
-        let dir = models.join(&model.name);
-        for path in std::iter::once(dir.clone()).chain(stale(&model.name)) {
-            if fs::symlink_metadata(&path).is_err() {
+    let mut kept = Vec::new();
+    let mut names: Vec<String> = fs::read_dir(&models)
+        .map_err(|e| format!("{}: {e}", models.display()))?
+        .map(|e| {
+            e.map(|e| e.file_name().to_string_lossy().into_owned())
+                .map_err(|e| format!("{}: {e}", models.display()))
+        })
+        .collect::<Result<_, _>>()?;
+    names.sort();
+    for name in names {
+        let path = models.join(&name);
+        let meta = fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let model = pinned.iter().find(|m| m.name == name);
+        let staging = folder::staging_of(&name, pinned);
+        let left = match (model, staging) {
+            (Some(model), _) if meta.is_dir() => {
+                if dry_run {
+                    folder::not_scands(&path, model)?
+                } else {
+                    folder::remove_folder(&path, model)?
+                }
+            }
+            (None, Some(model)) if folder::is_marked(&path) => {
+                if dry_run {
+                    Vec::new()
+                } else {
+                    folder::remove_staging(&path, model)?
+                }
+            }
+            _ => {
+                kept.push(format!("{} (not scand's)", path.display()));
                 continue;
             }
-            if !dry_run {
-                remove_entry(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            }
-            if path == dir {
-                let _ = writeln!(
-                    out,
-                    "  removed {} (scand's clones and links; the files they came from are not \
-                     touched)",
-                    path.display()
-                );
-            }
+        };
+        if model.is_some() {
+            let _ = writeln!(
+                out,
+                "  removed {} (scand's clones and links; the files they came from are not \
+                 touched)",
+                path.display()
+            );
+        }
+        if !left.is_empty() {
+            kept.push(format!(
+                "{} (files scand did not make: {})",
+                path.display(),
+                left.join(", ")
+            ));
         }
     }
     if !dry_run {
-        let _ = fs::remove_file(models.join(".lock"));
-        let _ = fs::remove_dir(&models);
+        folder::remove_empty(&models)?;
+    }
+    if !kept.is_empty() {
+        let _ = writeln!(out, "  kept, in scand's model folder:");
+        for k in kept {
+            let _ = writeln!(out, "    {k}");
+        }
     }
     Ok(())
 }

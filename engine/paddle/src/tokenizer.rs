@@ -19,7 +19,12 @@ impl Tokenizer {
     pub fn load(model_dir: &Path) -> Result<Tokenizer, String> {
         let p = model_dir.join("tokenizer.json");
         let s = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-        let v: Value = serde_json::from_str(&s).map_err(|e| e.to_string())?;
+        Tokenizer::from_json(&s)
+    }
+
+    /// From the text of `tokenizer.json`.
+    pub fn from_json(s: &str) -> Result<Tokenizer, String> {
+        let v: Value = serde_json::from_str(s).map_err(|e| e.to_string())?;
         let vocab = v["model"]["vocab"].as_object().ok_or("no model.vocab")?;
         let mut pieces: Vec<Option<Piece>> = Vec::new();
         let mut put = |id: usize, p: Piece| {

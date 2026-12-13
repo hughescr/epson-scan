@@ -11,6 +11,12 @@
 pub mod api;
 pub mod config;
 pub mod num;
+/// The load-time check of scand's model folder against what `scand install`
+/// verified (a file of scand's, shared so that the two cannot drift apart;
+/// formatted by scand's settings).
+#[rustfmt::skip]
+#[path = "../../../src/models/pin.rs"]
+pub mod pin;
 pub mod preprocess;
 pub mod profile;
 pub mod reference;
@@ -83,17 +89,28 @@ pub struct Engine {
     pub vision: vision::Vision,
     pub text: text::Text,
     pub tokenizer: tokenizer::Tokenizer,
+    /// The model's files, opened once: everything above was read from them.
+    pub files: pin::ModelFiles,
 }
 
 impl Engine {
+    /// Load the model in `model_dir`: its pinned files are opened once (and,
+    /// in scand's model folder, checked against what the install verified;
+    /// see [`pin`]), then read and mapped from those descriptors.
     pub fn load(model_dir: &Path) -> Result<Engine, Box<dyn std::error::Error>> {
-        let cfg = config::Config::load(model_dir)?;
+        Engine::load_files(pin::ModelFiles::open(model_dir, "paddle")?)
+    }
+
+    /// Load the model from files already opened.
+    pub fn load_files(files: pin::ModelFiles) -> Result<Engine, Box<dyn std::error::Error>> {
+        let cfg = config::Config::from_json(&files.read("config.json")?, &files.read("preprocessor_config.json")?)?;
         let gpu = sys::Gpu::new(KERNEL_SRC, KERNELS)?;
-        let weights = weights::Weights::open(&gpu, &model_dir.join("model.safetensors"))?;
+        let weights =
+            weights::Weights::open_file(&gpu, files.file("model.safetensors")?, &files.dir().join("model.safetensors"))?;
         let vision = vision::Vision::new(&gpu, &weights, &cfg)?;
         let text = text::Text::new(&weights, &cfg)?;
-        let tokenizer = tokenizer::Tokenizer::load(model_dir)?;
-        Ok(Engine { cfg, gpu, weights, vision, text, tokenizer })
+        let tokenizer = tokenizer::Tokenizer::from_json(&String::from_utf8_lossy(&files.read("tokenizer.json")?))?;
+        Ok(Engine { cfg, gpu, weights, vision, text, tokenizer, files })
     }
 
     /// Greedy OCR of a batch of preprocessed crops: vision + projector, then

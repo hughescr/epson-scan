@@ -101,6 +101,17 @@ impl Config {
     pub fn load(model_dir: &Path) -> Result<Config, ConfigError> {
         let c = read_json(&model_dir.join("config.json"))?;
         let p = read_json(&model_dir.join("preprocessor_config.json"))?;
+        Config::from_values(c, p)
+    }
+
+    /// From the bytes of `config.json` and `preprocessor_config.json`.
+    pub fn from_json(config: &[u8], preprocessor: &[u8]) -> Result<Config, ConfigError> {
+        let c = serde_json::from_slice(config).map_err(|e| ConfigError(format!("config.json: {e}")))?;
+        let p = serde_json::from_slice(preprocessor).map_err(|e| ConfigError(format!("preprocessor_config.json: {e}")))?;
+        Config::from_values(c, p)
+    }
+
+    fn from_values(c: Value, p: Value) -> Result<Config, ConfigError> {
         let sec = get(&c, &["rope_scaling", "mrope_section"])?.as_array().ok_or_else(|| ConfigError("mrope_section".into()))?;
         let sec: Vec<usize> = sec.iter().filter_map(Value::as_u64).filter_map(|x| usize::try_from(x).ok()).collect();
         if sec.len() != 3 {

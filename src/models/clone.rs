@@ -5,12 +5,15 @@
 //! `clonefile` makes a new file whose data blocks are the source's own,
 //! copied only when one of the two is written to; it never falls back to
 //! copying the bytes: on a volume that cannot clone it fails (`ENOTSUP`),
-//! and across volumes too (`EXDEV`). The check then asks the file system
-//! where each file's bytes are on the device, at the start, the middle and
-//! the last byte: a clone answers with the source's places. A model file is
-//! about 1 GB, so a clone that did not share its storage would double what
-//! the model takes on disk without saying so; provisioning keeps a clone
-//! only if this check passes, and links to the source otherwise.
+//! and across volumes too (`EXDEV`). That is what the "no second copy"
+//! rests on. The check after it is a sanity check, not a proof: it asks the
+//! file system where three bytes of each file are on the device (the
+//! first, the middle and the last) and whether each answer is a valid
+//! mapping, and a fresh clone answers with its source's places. Blocks it
+//! does not sample are not looked at. A model file is about 1 GB, so a
+//! clone that plainly did not share its storage would double what the model
+//! takes on disk without saying so; provisioning keeps a clone only if this
+//! check passes, and links to the source otherwise.
 #![allow(unsafe_code)]
 
 use std::ffi::{CString, c_char, c_int};
@@ -72,8 +75,10 @@ pub(super) fn clone_file(src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
-/// Where the byte at `offset` of `file` is on its device.
-fn device_offset(file: &File, offset: u64) -> io::Result<i64> {
+/// Where the byte at `offset` of `file` is on its device; `None` if the
+/// answer is not a valid mapping (a negative device offset, or no
+/// contiguous byte there: a hole or an unmapped extent).
+fn device_offset(file: &File, offset: u64) -> io::Result<Option<i64>> {
     let mut l2p = Log2Phys {
         flags: 0,
         contigbytes: 1,
@@ -86,24 +91,32 @@ fn device_offset(file: &File, offset: u64) -> io::Result<i64> {
     if rc == -1 {
         return Err(io::Error::last_os_error());
     }
-    Ok(l2p.devoffset)
+    // A byte with no storage has no positive device offset (offset 0 is the
+    // volume's start, never file data) or no contiguous bytes. The count is
+    // not always positive where there is storage: APFS answered -4094 for
+    // the last byte of a 3 MiB file (one byte asked, 4095 bytes into its
+    // last 4 KiB block), so only zero is refused.
+    let (devoffset, contig) = (l2p.devoffset, l2p.contigbytes);
+    Ok((devoffset > 0 && contig != 0).then_some(devoffset))
 }
 
 /// Whether `a` and `b` (two files of `size` bytes on one volume) keep their
-/// first, middle and last bytes in the same places on the device: whether
-/// one is a clone of the other that shares its storage.
+/// first, middle and last bytes in the same, validly mapped places on the
+/// device: a sanity check that one is a clone of the other sharing its
+/// storage (blocks between the samples are not looked at).
 ///
 /// # Errors
 /// A file could not be opened, or the file system does not say where its
 /// bytes are.
 pub(super) fn shares_storage(a: &Path, b: &Path, size: u64) -> io::Result<bool> {
     if size == 0 {
-        return Ok(true);
+        return Ok(false);
     }
     let (a, b) = (File::open(a)?, File::open(b)?);
     for offset in [0, size / 2, size - 1] {
-        if device_offset(&a, offset)? != device_offset(&b, offset)? {
-            return Ok(false);
+        match (device_offset(&a, offset)?, device_offset(&b, offset)?) {
+            (Some(x), Some(y)) if x == y => {}
+            _ => return Ok(false),
         }
     }
     Ok(true)

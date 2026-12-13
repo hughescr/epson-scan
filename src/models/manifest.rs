@@ -6,14 +6,22 @@
 //! becomes part of a path that is written to or a URL that is fetched: a
 //! model name is lower-case letters, digits and `-`; a repository is
 //! `owner/name`; a file path is relative, of `/`-separated parts made of
-//! letters, digits, `.`, `_` and `-`, none of them `.` or `..`.
+//! letters, digits, `.`, `_` and `-`, none of them `.` or `..`, none
+//! beginning with `.scand-` (scand's own files), and no two paths the same
+//! name or one the other's folder when case is ignored (as on a default
+//! macOS volume).
 
 use std::sync::OnceLock;
 
 use serde_json::Value;
 
-/// The manifest as compiled in.
-const MANIFEST: &str = include_str!("../../models.json");
+/// The manifest as compiled in (the same text the load-time check reads).
+const MANIFEST: &str = super::pin::MANIFEST;
+
+/// The start of the names of scand's own files in a model folder (the
+/// record, its temporary copies, the staging marker): no pinned path part
+/// may begin with it.
+const RESERVED: &str = ".scand-";
 
 /// One pinned file of a model.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +128,14 @@ fn parse_file(v: &Value, at: &str) -> Result<PinnedFile, String> {
     if !is_safe_path(path) {
         return Err(format!("{at}: unsafe file path {path:?}"));
     }
+    if path
+        .split('/')
+        .any(|part| part.to_ascii_lowercase().starts_with(RESERVED))
+    {
+        return Err(format!(
+            "{at}: {path:?} uses a name reserved for scand's own files ({RESERVED}*)"
+        ));
+    }
     let at = format!("{at}/{path}");
     let size = v["size"]
         .as_u64()
@@ -174,8 +190,20 @@ fn parse_model(v: &Value) -> Result<PinnedModel, String> {
         .map(|f| parse_file(f, name))
         .collect::<Result<Vec<_>, _>>()?;
     for (i, f) in files.iter().enumerate() {
-        if files[..i].iter().any(|g| g.path == f.path) {
-            return Err(format!("{name}: {} is listed twice", f.path));
+        // Names compare without case, as on a default macOS volume; a file
+        // may not also be another file's folder.
+        let lower = f.path.to_ascii_lowercase();
+        for g in &files[..i] {
+            let other = g.path.to_ascii_lowercase();
+            if other == lower {
+                return Err(format!("{name}: {} and {} are one name", g.path, f.path));
+            }
+            if lower.starts_with(&format!("{other}/")) || other.starts_with(&format!("{lower}/")) {
+                return Err(format!(
+                    "{name}: {} and {} cannot both be files",
+                    g.path, f.path
+                ));
+            }
         }
     }
     Ok(PinnedModel {

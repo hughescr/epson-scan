@@ -184,31 +184,17 @@ fn a_value_option_refuses_an_empty_value_or_the_next_option() {
 
 // ---- the agent ----------------------------------------------------------------------------------------------
 
-/// A built tree to install from (this test binary's `scand`, and two engine
-/// servers that are shell scripts) and stand-in model files in scand's model
-/// folder below the temporary home, so that the default configuration
-/// loads (they are not the pinned files, so the install says that it would
-/// download those, and `--no-download` keeps it from doing so). `--home`
-/// keeps launchd out of it.
-fn install_args(home: &Home) -> Vec<String> {
-    let engines = home.path("engines-build");
-    fs::create_dir_all(&engines).unwrap();
-    for name in ["paddle-serve", "ovis-serve"] {
-        let path = engines.join(name);
-        fs::write(&path, "#!/bin/sh\n").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    for (dir, files) in [
+/// Stand-in model files (not the pinned ones) for both engines in
+/// `<home>/<below>/paddle` and `…/ovis`.
+fn stand_ins(home: &Home, below: &str) {
+    for (name, files) in [
         (
-            "Library/Application Support/scand/models/paddle",
+            "paddle",
             &["config.json", "preprocessor_config.json", "tokenizer.json"][..],
         ),
-        (
-            "Library/Application Support/scand/models/ovis",
-            &["config.json", "tokenizer.json"],
-        ),
+        ("ovis", &["config.json", "tokenizer.json"]),
     ] {
-        let dir = home.path(dir);
+        let dir = home.path(below).join(name);
         fs::create_dir_all(&dir).unwrap();
         for file in files {
             fs::write(dir.join(file), "{}").unwrap();
@@ -216,6 +202,45 @@ fn install_args(home: &Home) -> Vec<String> {
         let mut weights = 2u64.to_le_bytes().to_vec();
         weights.extend_from_slice(b"{}weights");
         fs::write(dir.join("model.safetensors"), weights).unwrap();
+    }
+}
+
+/// A built tree to install from (this test binary's `scand`, and two engine
+/// servers that are shell scripts), and a configuration whose engine
+/// readers name stand-in model folders of their own (`engine:<name>#dir`),
+/// so that it loads and the install needs no model of scand's (none is
+/// found, and `--no-download` keeps it from downloading). `--home` keeps
+/// launchd out of it.
+fn install_args(home: &Home) -> Vec<String> {
+    stand_ins(home, "stand-ins");
+    let support = home.path("Library/Application Support/scand");
+    fs::create_dir_all(&support).unwrap();
+    fs::set_permissions(&support, fs::Permissions::from_mode(0o700)).unwrap();
+    let config = support.join("config.json");
+    fs::write(
+        &config,
+        serde_json::json!({
+            "readers": [
+                format!("engine:paddle#{}", home.path("stand-ins/paddle").display()),
+                format!("engine:ovis#{}", home.path("stand-ins/ovis").display()),
+            ],
+            "engine_dir": support.join("engines"),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    build_args(home)
+}
+
+/// The install command line for a built tree below `home`.
+fn build_args(home: &Home) -> Vec<String> {
+    let engines = home.path("engines-build");
+    fs::create_dir_all(&engines).unwrap();
+    for name in ["paddle-serve", "ovis-serve"] {
+        let path = engines.join(name);
+        fs::write(&path, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     }
     let from = Path::new(BIN).parent().unwrap();
     [
@@ -254,11 +279,13 @@ fn install_puts_the_service_below_home_runs_twice_harmlessly_and_uninstalls() {
     assert!(support.join("engines/ovis-serve").is_file());
     let config: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(support.join("config.json")).unwrap()).unwrap();
-    assert_eq!(
-        config["readers"],
-        serde_json::json!(["engine:paddle", "engine:ovis"])
+    assert!(
+        config["readers"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("engine:paddle#"),
+        "the configuration is kept: {config}"
     );
-    assert!(config.get("scanner_address").is_none(), "{config}");
     let plist = home.path("Library/LaunchAgents/com.hughescr.scand.plist");
     let lint = Command::new("plutil")
         .arg("-lint")
@@ -295,8 +322,8 @@ fn install_puts_the_service_below_home_runs_twice_harmlessly_and_uninstalls() {
     let o = run(&home, &["status", "--home", &home_arg]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     assert!(out(&o).contains("Installed:     scand"), "{}", out(&o));
-    // The stand-in model files are not the pinned ones.
-    assert!(out(&o).contains("paddle  broken"), "{}", out(&o));
+    // scand's model folder holds no model (the readers name their own).
+    assert!(out(&o).contains("paddle  missing"), "{}", out(&o));
 
     let o = run(&home, &["uninstall", "--home", &home_arg]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
@@ -321,6 +348,41 @@ fn an_install_dry_run_writes_nothing() {
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     assert!(out(&o).contains("Dry run"), "{}", out(&o));
     assert_eq!(home.names(), before);
+}
+
+#[test]
+fn an_install_whose_default_readers_lack_their_models_changes_nothing() {
+    // No configuration: the one an install writes reads engine:paddle and
+    // engine:ovis from scand's model folder. Nothing is there, and nothing
+    // may be downloaded: the install stops before the programs.
+    let home = Home::new("install-no-models");
+    let args = build_args(&home);
+    let o = run_owned(&home, &args);
+    assert_ne!(o.status.code(), Some(0), "{}", out(&o));
+    assert!(
+        err(&o).contains("engine:paddle and engine:ovis need their model"),
+        "{}",
+        err(&o)
+    );
+    let support = home.path("Library/Application Support/scand");
+    assert!(!support.join("bin/scand").exists());
+    assert!(!support.join("config.json").exists());
+    assert!(!home.path("Library/LaunchAgents").exists());
+
+    // Stand-ins put in scand's model folder by hand (they do not verify):
+    // refused as well, and left as they are.
+    let home = Home::new("install-stand-ins");
+    stand_ins(&home, "Library/Application Support/scand/models");
+    let args = build_args(&home);
+    let o = run_owned(&home, &args);
+    assert_ne!(o.status.code(), Some(0), "{}", out(&o));
+    assert!(err(&o).contains("did not make"), "{}", err(&o));
+    let support = home.path("Library/Application Support/scand");
+    assert!(!support.join("bin/scand").exists());
+    assert_eq!(
+        fs::read(support.join("models/paddle/config.json")).unwrap(),
+        b"{}"
+    );
 }
 
 // ---- running ----------------------------------------------------------------------------------------------------

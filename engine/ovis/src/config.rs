@@ -70,8 +70,13 @@ pub struct VisionConfig {
 impl Config {
     pub fn load(dir: &Path) -> Result<Config, String> {
         let p = dir.join("config.json");
-        let s = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-        let c: Config = serde_json::from_str(&s).map_err(|e| format!("config.json: {e}"))?;
+        let s = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        Config::from_json(&s)
+    }
+
+    /// From the bytes of `config.json`.
+    pub fn from_json(bytes: &[u8]) -> Result<Config, String> {
+        let c: Config = serde_json::from_slice(bytes).map_err(|e| format!("config.json: {e}"))?;
         c.validate()?;
         Ok(c)
     }

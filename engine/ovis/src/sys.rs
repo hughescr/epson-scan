@@ -52,7 +52,11 @@ impl Mmap {
     /// Maps `path` read-only. The file must not be truncated or rewritten
     /// while mapped (the model files are treated as immutable).
     pub fn open(path: &Path) -> std::io::Result<Mmap> {
-        let file = File::open(path)?;
+        Mmap::from_file(&File::open(path)?)
+    }
+
+    /// Maps the opened file `file` read-only, as [`Mmap::open`].
+    pub fn from_file(file: &File) -> std::io::Result<Mmap> {
         let len = usize::try_from(file.metadata()?.len()).map_err(|_| std::io::Error::other("file too large"))?;
         if len == 0 {
             return Err(std::io::Error::other("empty file"));
