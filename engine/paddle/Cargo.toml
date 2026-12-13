@@ -1,6 +1,6 @@
 [package]
 name = "paddle-engine"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 description = "Rust + Metal inference engine for PaddleOCR-VL 1.8 (8-bit MLX weights), built for batched block-crop OCR"
 license = "GPL-3.0-or-later"
