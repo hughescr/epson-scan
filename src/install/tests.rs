@@ -466,7 +466,10 @@ fn an_unclear_answer_after_the_stop_is_not_taken_for_stopped() {
     opts.waits.stop = Some(Duration::from_millis(600));
     let err = r.install(&opts).unwrap_err();
     assert!(err.contains("not seen stopped"), "{err}");
-    assert!(err.contains("nothing was replaced"), "{err}");
+    assert!(
+        err.contains("the programs, the configuration and the plist were not replaced"),
+        "{err}"
+    );
     assert_eq!(r.installed_text(), "#!/bin/sh\necho scand two\n");
 }
 
@@ -678,7 +681,10 @@ fn a_scan_in_progress_is_waited_for_and_never_cut_off() {
         .unwrap();
     let err = r.install(&r.options()).unwrap_err();
     assert!(err.contains("still in progress"), "{err}");
-    assert!(err.contains("service runs on"), "{err}");
+    assert!(
+        err.contains("the service were not changed (it runs on)"),
+        "{err}"
+    );
     assert!(r.fake.events.is_empty(), "{:?}", r.fake.events);
     assert_eq!(r.installed_text(), "#!/bin/sh\necho scand one\n");
     assert_eq!(
@@ -708,7 +714,7 @@ fn a_scan_still_running_after_the_stop_keeps_the_old_programs_and_restarts_the_o
     r.fake.lease_at_bootout = Some(lease::worker_lease(&r.spool()));
     let err = r.install(&r.options()).unwrap_err();
     assert!(err.contains("still in progress"), "{err}");
-    assert!(err.contains("nothing was replaced"), "{err}");
+    assert!(err.contains("the plist were not replaced"), "{err}");
     assert!(err.contains("started again"), "{err}");
     assert_eq!(r.fake.events, ["bootout", "bootstrap new"]);
     assert_eq!(r.installed_text(), "#!/bin/sh\necho scand one\n");
@@ -856,7 +862,7 @@ fn a_daemon_started_by_hand_stops_install_and_uninstall_before_anything_is_repla
     r.fake.daemon_at_bootout = Some(lease::daemon_lock(&r.spool()));
     let err = r.install(&r.options()).unwrap_err();
     assert!(
-        err.contains("another `scand daemon`") && err.contains("nothing was replaced"),
+        err.contains("another `scand daemon`") && err.contains("the plist were not replaced"),
         "{err}"
     );
     assert!(err.contains("started again"), "{err}");
@@ -1065,6 +1071,33 @@ fn a_configuration_the_load_refuses_is_refused_before_the_model_step() {
     let why = r.install(&opts).unwrap_err();
     assert!(why.contains("writable by group or others"), "{why}");
     assert!(!crate::models::models_dir(&r.home).exists(), "{why}");
+}
+
+#[test]
+fn a_failure_after_the_model_step_says_what_it_did_not_change() {
+    // The model step ran (and made scand's model folder): the error does
+    // not claim that nothing was changed.
+    let mut r = rig();
+    let mut opts = r.options();
+    opts.models = Some(crate::models::Download::No);
+    opts.launchd = false;
+    configuration(
+        &r.layout,
+        &serde_json::json!({ "readers": [format!("engine:paddle#{}", r.scratch.path("none").display())] })
+            .to_string(),
+    );
+    let why = r.install(&opts).unwrap_err();
+    assert!(!why.contains("nothing was changed"), "{why}");
+    assert!(
+        why.contains(
+            "the programs, the configuration and the service were not changed; the models were \
+             provided"
+        ),
+        "{why}"
+    );
+    // Again, with the model folder there: the models were only checked.
+    let why = r.install(&opts).unwrap_err();
+    assert!(why.contains("the models were checked"), "{why}");
 }
 
 #[test]

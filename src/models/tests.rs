@@ -1691,7 +1691,8 @@ fn a_model_the_readers_need_that_is_not_ready_stops_the_install() {
     assert!(require(&models, &outcomes, &[], false, &mut out).is_ok());
     let why = require(&models, &outcomes, &["alpha", "beta"], false, &mut out).unwrap_err();
     assert!(
-        why.contains("engine:beta") && why.contains("nothing else was changed"),
+        why.contains("engine:beta")
+            && why.contains("the programs, the configuration and the service were not changed"),
         "{why}"
     );
     // A dry run says so and goes on.

@@ -1470,17 +1470,21 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
     if let Some(note) = note {
         let _ = writeln!(out, "{note}");
     }
-    let ask_launchd = |sys: &mut dyn System| {
+    // `models`: what the model step did, if it ran ([`not_changed`]).
+    let ask_launchd = |sys: &mut dyn System, models: Option<bool>| {
         if opts.launchd {
             sys.loaded().map_err(|e| {
-                format!("cannot tell whether the service is loaded ({e}); nothing was changed")
+                format!(
+                    "cannot tell whether the service is loaded ({e}); {}",
+                    not_changed(models, false)
+                )
             })
         } else {
             Ok(Agent::Absent)
         }
     };
     // launchd must be able to say before the model step changes anything.
-    let mut state = ask_launchd(sys)?;
+    let mut state = ask_launchd(sys, None)?;
 
     // 2. The models: a download that fails, or a model that the readers need
     // and that is not there, leaves the running service and the installed
@@ -1515,7 +1519,7 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
         )?;
         let _ = writeln!(out);
         // The model step may take long (a download): launchd is asked again.
-        state = ask_launchd(sys)?;
+        state = ask_launchd(sys, (!opts.dry_run).then_some(models_changed))?;
     }
 
     // What a failure from here on leaves as it was.
@@ -1530,7 +1534,7 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
     let preview = match preview {
         Ok(plan) => Ok(plan),
         Err(why) if opts.dry_run => Err(why),
-        Err(why) => return Err(format!("{why} ({})", not_changed(models_said))),
+        Err(why) => return Err(format!("{why} ({})", not_changed(models_said, false))),
     };
     let obsolete = obsolete(&programs, &layout);
     let plist_for = |shutdown_wait: u64| {
@@ -1632,7 +1636,7 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
         .and_then(|check| config_plan(&layout, &programs, &check))
         .map_err(|why| {
             clean(&ready);
-            format!("{why} ({})", not_changed(models_said))
+            format!("{why} ({})", not_changed(models_said, true))
         })?;
     let spool = plan.config().spool_dir.clone();
     // The locks are looked at in every folder a live daemon or worker may
@@ -1644,14 +1648,19 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
     // hold a daemon lock, before the service is touched.
     no_other_daemon(&spools, running).map_err(|why| {
         clean(&ready);
-        format!("{why}; {}", not_changed(models_said))
+        format!("{why}; {}", not_changed(models_said, true))
     })?;
 
     // 5. A scan in progress ends first; then the service stops.
     wait_for_lease(&spools, opts.waits.lease, out).map_err(|why| {
         clean(&ready);
-        format!("{why}; nothing was changed and the service runs on: run the install again later")
+        format!(
+            "{why}; {} (it runs on): run the install again later",
+            not_changed(models_said, true)
+        )
     })?;
+    // After the stop, what a failure leaves as it was.
+    let not_replaced = "the programs, the configuration and the plist were not replaced";
     let stop_wait = opts
         .waits
         .stop
@@ -1665,12 +1674,15 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
         let _ = out.flush();
         if let Err(why) = sys.bootout() {
             clean(&ready);
-            return Err(format!("the running service could not be stopped: {why}"));
+            return Err(format!(
+                "the running service could not be stopped: {why}; {not_replaced}"
+            ));
         }
         if let Err(why) = wait_unloaded(sys, stop_wait) {
             clean(&ready);
             return Err(format!(
-                "{why}; nothing was replaced (see `scand status`, then run the install again)"
+                "{why}; the service was told to stop, and {not_replaced} (see `scand status`, \
+                 then run the install again)"
             ));
         }
     }
@@ -1682,7 +1694,7 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
     {
         clean(&ready);
         let restarted = restart_old(&layout, state, sys);
-        return Err(format!("{why}; nothing was replaced{restarted}"));
+        return Err(format!("{why}; {not_replaced}{restarted}"));
     }
 
     // 6. Into place, keeping the previous set until the new one runs.
@@ -1817,21 +1829,17 @@ fn restart_old(layout: &Layout, state: Agent, sys: &mut dyn System) -> String {
 }
 
 /// What an install that stops before it touches the service leaves as it
-/// was. `models`: `None` if the model step did not run (nothing at all was
-/// changed), else whether it changed scand's model folder.
-fn not_changed(models: Option<bool>) -> String {
+/// was. `models`: `None` if the model step did not run, else whether it
+/// changed scand's model folder; `staged`: whether programs were staged
+/// (their folders may have been made; the staged copies are removed).
+/// "Nothing was changed" only when neither happened.
+fn not_changed(models: Option<bool>, staged: bool) -> String {
+    let kept = "the programs, the configuration and the service were not changed";
     match models {
-        None => "nothing was changed".to_owned(),
-        Some(false) => {
-            "the programs, the configuration and the service were not changed; the models were \
-             checked"
-                .to_owned()
-        }
-        Some(true) => {
-            "the programs, the configuration and the service were not changed; the models were \
-             provided (see above)"
-                .to_owned()
-        }
+        None if !staged => "nothing was changed".to_owned(),
+        None => kept.to_owned(),
+        Some(false) => format!("{kept}; the models were checked"),
+        Some(true) => format!("{kept}; the models were provided (see above)"),
     }
 }
 
@@ -2005,10 +2013,12 @@ fn stop_for_uninstall(
             "  stop the service (a scan in progress finishes first; up to {wait} s)"
         );
         if !opts.dry_run {
-            sys.bootout()
-                .map_err(|why| format!("the service could not be stopped: {why}"))?;
-            wait_unloaded(sys, Duration::from_secs(wait))
-                .map_err(|why| format!("{why}; nothing was removed"))?;
+            sys.bootout().map_err(|why| {
+                format!("the service could not be stopped: {why}; nothing was removed")
+            })?;
+            wait_unloaded(sys, Duration::from_secs(wait)).map_err(|why| {
+                format!("{why}; the service was told to stop, and nothing was removed")
+            })?;
         }
     }
     if !opts.dry_run {

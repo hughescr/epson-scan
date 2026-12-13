@@ -112,12 +112,7 @@ pub(crate) fn owned_dir(path: &Path) -> Result<bool, String> {
         Err(e) => Err(format!("{}: {e}", path.display())),
         Ok(_) => crate::publish::check_private_dir(path, crate::publish::current_uid())
             .map(|()| true)
-            .map_err(|e| {
-                format!(
-                    "{e}: scand does not work in it (nothing was changed); fix or remove it by \
-                     hand"
-                )
-            }),
+            .map_err(|e| format!("{e}: scand does not work in it; fix or remove it by hand")),
     }
 }
 

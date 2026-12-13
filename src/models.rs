@@ -1130,9 +1130,10 @@ fn require(
     }
     Err(format!(
         "the configured readers {readers} need their model in scand's model folder, and it is \
-         not ready (see above); nothing else was changed. Run the install again and agree to \
-         the download (or pass --yes), put a copy of the pinned files in LM Studio, or name \
-         another model folder in the reader (engine:<name>#/path)"
+         not ready (see above); the programs, the configuration and the service were not \
+         changed (a model made ready above stays). Run the install again and agree to the \
+         download (or pass --yes), put a copy of the pinned files in LM Studio, or name another \
+         model folder in the reader (engine:<name>#/path)"
     ))
 }
 
