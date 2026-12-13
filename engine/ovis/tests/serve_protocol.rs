@@ -4,13 +4,15 @@
 use ovis_engine::pipeline::{Error, PageText};
 use ovis_engine::serve::{
     Args, Exit, Fnv64, HashError, Hello, Item, ItemResult, MAX_HEADER, MAX_HINT_BYTES, MAX_ITEM_BYTES, MAX_ITEMS, MAX_REQUEST_BYTES, Next, Options, Request,
-    map_page_results, model_hash, parse_args, read_request, serve, write_frame,
+    map_page_results, model_hash, parse_args, read_request, serve, watch_input, write_frame,
 };
 use serde_json::{Value, json};
 use std::ffi::OsString;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------- helpers
 
@@ -667,4 +669,57 @@ fn command_line() {
     assert!(args(&["--other"]).is_err());
     assert!(args(&["/m"]).is_err());
     assert!(args(&["--help"]).is_err());
+}
+
+// ---------------------------------------------------------- stdin watcher
+
+/// An input whose bytes and end the test decides.
+struct Gate(mpsc::Receiver<Vec<u8>>);
+
+impl Read for Gate {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self.0.recv() {
+            Ok(bytes) => {
+                buf[..bytes.len()].copy_from_slice(&bytes);
+                Ok(bytes.len())
+            }
+            Err(_) => Ok(0),
+        }
+    }
+}
+
+#[test]
+fn a_watched_input_ends_the_server_a_grace_after_its_end_even_while_it_is_busy() {
+    let (feed, gate) = mpsc::channel();
+    let (ended_tx, ended) = mpsc::channel();
+    let grace = Duration::from_millis(100);
+    let mut input = watch_input(Gate(gate), grace, move || ended_tx.send(Instant::now()).unwrap());
+    feed.send(b"abc".to_vec()).unwrap();
+    let mut buf = [0_u8; 3];
+    input.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"abc");
+    // While the input is open, however long the server is busy: no end.
+    assert!(ended.recv_timeout(Duration::from_millis(300)).is_err());
+    // The client goes away while the server is busy (it reads no more).
+    let closed = Instant::now();
+    drop(feed);
+    let at = ended.recv_timeout(Duration::from_secs(5)).expect("ended after the grace");
+    assert!(at.duration_since(closed) >= grace);
+    // A server that reads sees the end.
+    let mut rest = Vec::new();
+    input.read_to_end(&mut rest).unwrap();
+    assert!(rest.is_empty());
+}
+
+#[test]
+fn the_loop_over_a_watched_input_answers_and_ends_cleanly() {
+    let mut bytes = read_req(1, &[(0, b"x")], None);
+    bytes.extend(read_req(2, &[(0, b"yz")], None));
+    let input = watch_input(Cursor::new(bytes), Duration::from_secs(60), || {});
+    let mut out = Vec::new();
+    let exit = serve(input, &mut out, &hello(), |_| {}, |r: Request| r.items.iter().map(|i| ItemResult::Text(format!("text-{}", i.id))).collect());
+    assert_eq!(exit, Exit::Clean);
+    let out = frames(&out);
+    assert_eq!(out.len(), 3);
+    assert_eq!(out[2]["id"], 2);
 }
