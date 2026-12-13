@@ -43,6 +43,11 @@ struct Fake {
     /// whose daemon's wait ran out, still scanning).
     lease_at_bootout: Option<PathBuf>,
     held: Option<lease::Held>,
+    /// The home whose model lock is tried when a program is signed and when
+    /// the service is stopped.
+    model_lock_home: Option<PathBuf>,
+    /// Whether that lock was free then, and when.
+    model_lock_free: Vec<(&'static str, bool)>,
 }
 
 impl Fake {
@@ -63,6 +68,8 @@ impl Fake {
             starts_dead: false,
             lease_at_bootout: None,
             held: None,
+            model_lock_home: None,
+            model_lock_free: Vec::new(),
         }
     }
 }
@@ -89,6 +96,10 @@ impl System for Fake {
         self.unknown_after_bootout = self.flaky_after_stop;
         if let Some(path) = &self.lease_at_bootout {
             self.held = lease::try_take(path).unwrap();
+        }
+        if let Some(home) = &self.model_lock_home {
+            self.model_lock_free
+                .push(("bootout", crate::models::model_lock_free(home)));
         }
         self.loaded = Agent::Absent;
         Ok(())
@@ -122,6 +133,10 @@ impl System for Fake {
         let name = file.file_name().unwrap().to_string_lossy().into_owned();
         self.events
             .push(format!("sign {name} as {identifier} with {identity}"));
+        if let Some(home) = &self.model_lock_home {
+            self.model_lock_free
+                .push(("sign", crate::models::model_lock_free(home)));
+        }
         Ok(())
     }
 }
@@ -748,6 +763,63 @@ fn engine_readers_without_their_models_stop_the_install_before_the_programs() {
 }
 
 #[test]
+fn launchd_that_cannot_say_or_a_broken_configuration_stops_before_the_model_step() {
+    let mut r = rig();
+    r.fake.unknown = true;
+    let mut opts = r.options();
+    opts.models = Some(crate::models::Download::No);
+    let why = r.install(&opts).unwrap_err();
+    assert!(
+        why.contains("cannot tell") && why.contains("nothing was changed"),
+        "{why}"
+    );
+    assert!(!r.layout.support.exists(), "the model step did not run");
+    // A configuration that is not JSON: refused before the models are
+    // looked for (a dry run says so and goes on).
+    r.fake.unknown = false;
+    opts.launchd = false;
+    configuration(&r.layout, "{ not json");
+    let why = r.install(&opts).unwrap_err();
+    assert!(
+        why.contains("not usable") && why.contains("nothing was changed"),
+        "{why}"
+    );
+    assert!(!crate::models::models_dir(&r.home).exists());
+    opts.dry_run = true;
+    let out = r.install(&opts).unwrap();
+    assert!(out.contains("would refuse the configuration"), "{out}");
+    assert!(out.contains("refuse: the configuration"), "{out}");
+    assert!(!crate::models::models_dir(&r.home).exists());
+}
+
+#[test]
+fn the_model_lock_comes_before_the_service_s_locks() {
+    // The install lets go of it before it stages, signs and looks at the
+    // service; the uninstall holds it while it stops the service.
+    let mut r = rig();
+    r.fake.identities = vec![identity('A', DEFAULT_IDENTITY)];
+    r.fake.model_lock_home = Some(r.home.clone());
+    let mut opts = r.options();
+    opts.models = Some(crate::models::Download::No);
+    opts.launchd = false;
+    r.install(&opts).unwrap();
+    assert!(!r.fake.model_lock_free.is_empty());
+    assert!(
+        r.fake
+            .model_lock_free
+            .iter()
+            .all(|&(at, free)| at == "sign" && free),
+        "{:?}",
+        r.fake.model_lock_free
+    );
+    r.fake.model_lock_free.clear();
+    r.fake.loaded = Agent::Running(77);
+    r.uninstall(&r.uninstall_options()).unwrap();
+    assert_eq!(r.fake.model_lock_free, [("bootout", false)]);
+    assert!(crate::models::model_lock_free(&r.home), "let go at the end");
+}
+
+#[test]
 fn a_kept_configuration_naming_the_installed_engines_is_checked_with_the_staged_ones() {
     // After an uninstall the configuration stays and names the engine
     // folder, which is gone: the install puts the engines back.
@@ -844,6 +916,31 @@ fn a_managed_folder_that_is_a_link_is_refused_by_install_and_uninstall() {
     opts.purge = true;
     assert!(r.uninstall(&opts).unwrap_err().contains("symbolic link"));
     assert!(logs_elsewhere.join("scand.log").exists());
+}
+
+#[test]
+fn scands_own_folders_writable_by_others_are_refused_by_install_and_uninstall() {
+    let mut r = rig();
+    r.install(&r.options()).unwrap();
+    let models = crate::models::models_dir(&r.home);
+    let agents = r.layout.agent.plist_path.parent().unwrap().to_path_buf();
+    for dir in [
+        r.layout.bin.clone(),
+        models,
+        r.layout.agent.log_dir.clone(),
+        agents,
+    ] {
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+        let err = r.uninstall(&r.uninstall_options()).unwrap_err();
+        assert!(err.contains("writable by group or others"), "{err}");
+        r.rebuild("#!/bin/sh\necho scand again\n");
+        let err = r.install(&r.options()).unwrap_err();
+        assert!(err.contains("writable by group or others"), "{err}");
+        assert!(r.layout.scand().is_file(), "nothing was removed");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    r.install(&r.options()).unwrap();
 }
 
 #[test]

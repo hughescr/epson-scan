@@ -1257,24 +1257,28 @@ fn report_models(models: &[PinnedModel], home: &Path, verify: bool, out: &mut dy
     }
 }
 
-/// The start of `scand uninstall`: refuse it, before anything is removed,
-/// if scand's support folder or its model folder is not a real folder of
-/// this user, and take the model lock for the whole uninstall (not in a dry
-/// run, nor when there is no support folder to remove anything from).
+/// The start of `scand uninstall`, after its folder check (which refuses
+/// a support or model folder that is not a real folder of this user, one
+/// check for install and uninstall): take the model lock for the whole
+/// uninstall (not in a dry run, nor when there is no support folder to
+/// remove anything from). The model lock comes before the service's locks
+/// (see `crate::install`, "Locks").
 ///
 /// # Errors
-/// A folder is not scand's to change, or an install or uninstall runs.
+/// An install or uninstall runs, or the lock cannot be opened.
 pub fn begin_uninstall(home: &Path, dry_run: bool) -> Result<Option<File>, String> {
     let models = models_dir(home);
-    let support = models.parent().unwrap_or(&models).to_path_buf();
-    let support_there = folder::owned_dir(&support)?;
-    if support_there {
-        folder::owned_dir(&models)?;
-    }
-    if dry_run || !support_there {
+    let support = models.parent().unwrap_or(&models);
+    if dry_run || fs::symlink_metadata(support).is_err() {
         return Ok(None);
     }
     folder::lock(home).map(Some)
+}
+
+/// Whether the model lock of `home` is free now (taken and let go at once).
+#[cfg(test)]
+pub(crate) fn model_lock_free(home: &Path) -> bool {
+    folder::lock(home).is_ok()
 }
 
 /// The models' part of `scand uninstall`: what is scand's in its model

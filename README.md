@@ -2175,10 +2175,10 @@ folder beside its sources whatever `CARGO_TARGET_DIR` says, and runs `scand
 install` with them. That command:
 
 1. checks, before it changes anything: `HOME` is an absolute path; the
-   folders it manages and the plist are not symbolic links and are yours
-   (`~/Library/Application Support/scand` and its `bin`, `engines` and
-   `models`, which others may not write either; `~/Library/Logs/scand`,
-   `~/Library/LaunchAgents`); the programs are executable files and each is
+   folders it manages (`~/Library/Application Support/scand` and its `bin`,
+   `engines` and `models`, `~/Library/Logs/scand`, `~/Library/LaunchAgents`)
+   and the plist are not symbolic links and are yours, and others may not
+   write those folders; the programs are executable files and each is
    named once (the same engine twice is refused); no destination is a link
    or a folder; the signing identity (see **Signing** below); and launchd
    answers clearly whether the service is loaded (an answer it cannot give

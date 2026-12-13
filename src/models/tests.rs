@@ -1483,12 +1483,8 @@ fn uninstall_refuses_linked_scand_folders_and_removes_nothing() {
                 fs::create_dir_all(&support).unwrap();
                 std::os::unix::fs::symlink(r.home.join("shared"), models_dir(&r.home)).unwrap();
             }
-            let why = begin_uninstall(&r.home, false).unwrap_err();
-            assert!(why.contains("symbolic link"), "{linked}: {why}");
-            // And the removal itself refuses too.
-            assert!(uninstall_models(&r.models, &r.home, false, &mut Vec::new()).is_err());
-            assert!(keep.exists() && keep_staging.exists(), "{linked} {purge}");
-            // The whole uninstall: nothing removed.
+            // The whole uninstall refuses (its one folder check, before the
+            // model lock): nothing removed.
             let opts = crate::install::UninstallOptions {
                 purge,
                 dry_run: false,
@@ -1497,7 +1493,11 @@ fn uninstall_refuses_linked_scand_folders_and_removes_nothing() {
                 lease_wait: std::time::Duration::from_millis(100),
             };
             let mut sys = NoLaunchd;
-            assert!(crate::install::uninstall(&opts, &mut sys, &mut Vec::new()).is_err());
+            let why = crate::install::uninstall(&opts, &mut sys, &mut Vec::new()).unwrap_err();
+            assert!(why.contains("symbolic link"), "{linked}: {why}");
+            assert!(keep.exists() && keep_staging.exists(), "{linked} {purge}");
+            // And the removal itself refuses too.
+            assert!(uninstall_models(&r.models, &r.home, false, &mut Vec::new()).is_err());
             assert!(keep.exists() && keep_staging.exists(), "{linked} {purge}");
         }
     }

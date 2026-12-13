@@ -26,13 +26,13 @@
 //!
 //! # Before anything is done
 //!
-//! `HOME` must be an absolute path (or `--home DIR` given). The folders the commands manage and the plist
-//! must not be symbolic links and must be this user's: scand's own folders
-//! (the service's folder, `bin`, `engines`, `models`), which it writes
-//! programs and models into, must also not be writable by others; the log
-//! folder and `LaunchAgents` must be folders. Files are removed only by
-//! their fixed names inside those folders. One check ([`check_managed`])
-//! does this for install and uninstall alike. launchd's answer must be
+//! `HOME` must be an absolute path (or `--home DIR` given). The folders the
+//! commands manage (the service's folder, `bin`, `engines`, `models`, the
+//! log folder, `LaunchAgents`) and the plist must not be symbolic links and
+//! must be this user's, and the folders must not be writable by others (as
+//! the steps that write into them require; checked first, so that such a
+//! folder stops the command before anything changes). Files are removed only by their fixed names inside those folders. One
+//! check ([`check_managed`]) does this for install and uninstall alike. launchd's answer must be
 //! clear: loaded, or explicitly not loaded; a `launchctl` that cannot say
 //! stops every command before it changes anything (and a wait for the
 //! service to stop does not count an unclear answer as stopped).
@@ -227,18 +227,17 @@ impl Layout {
         self.bin.join("scand")
     }
 
-    /// The folders the commands manage (see the module documentation), each
-    /// with whether it is one of scand's own, which others may not write.
-    fn managed_dirs(&self) -> Vec<(PathBuf, bool)> {
+    /// The folders the commands manage (see the module documentation).
+    fn managed_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = vec![
-            (self.support.clone(), true),
-            (self.bin.clone(), true),
-            (self.engines.clone(), true),
-            (crate::models::models_dir(&self.home), true),
-            (self.agent.log_dir.clone(), false),
+            self.support.clone(),
+            self.bin.clone(),
+            self.engines.clone(),
+            crate::models::models_dir(&self.home),
+            self.agent.log_dir.clone(),
         ];
         if let Some(agents) = self.agent.plist_path.parent() {
-            dirs.push((agents.to_path_buf(), false));
+            dirs.push(agents.to_path_buf());
         }
         dirs
     }
@@ -875,9 +874,11 @@ fn config_plan(
 }
 
 /// The folders the commands manage, and the plist, are not links and are
-/// this user's; scand's own folders may not be written by others (see the
-/// module documentation). Missing ones are fine. The one folder check of
-/// install and uninstall.
+/// this user's, and the folders may not be written by others (see the
+/// module documentation): what the program folders, the model step, the
+/// log writer and the plist writer each require, checked before anything
+/// changes. Missing ones are fine. The one folder check of install and
+/// uninstall.
 fn check_managed(layout: &Layout) -> Result<(), String> {
     let uid = current_uid();
     let refused = |path: &Path, why: &str| {
@@ -887,13 +888,13 @@ fn check_managed(layout: &Layout) -> Result<(), String> {
             path.display()
         ))
     };
-    let mut entries: Vec<(PathBuf, bool, bool)> = layout
+    let mut entries: Vec<(PathBuf, bool)> = layout
         .managed_dirs()
         .into_iter()
-        .map(|(dir, private)| (dir, true, private))
+        .map(|dir| (dir, true))
         .collect();
-    entries.push((layout.agent.plist_path.clone(), false, false));
-    for (path, is_dir, private) in entries {
+    entries.push((layout.agent.plist_path.clone(), false));
+    for (path, is_dir) in entries {
         let meta = match fs::symlink_metadata(&path) {
             Ok(meta) => meta,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -914,7 +915,7 @@ fn check_managed(layout: &Layout) -> Result<(), String> {
                 &format!("is owned by user id {}, not by you", meta.uid()),
             );
         }
-        if private && meta.mode() & 0o022 != 0 {
+        if is_dir && meta.mode() & 0o022 != 0 {
             return refused(
                 &path,
                 &format!(
@@ -1833,13 +1834,21 @@ pub fn uninstall(
         }
         remove_empty_dir(&layout.support, opts.dry_run);
     }
+    let kept: &[&Path] = if opts.purge {
+        &[]
+    } else {
+        &[&layout.config, &pin, &layout.agent.log_dir]
+    };
+    list_kept(kept, &spool_dir, jobs, opts.purge, out);
+    Ok(())
+}
+
+/// What an uninstall leaves: `kept` (those there), the spool folder (with
+/// its unpublished jobs, or unless purged), and what is never touched.
+fn list_kept(kept: &[&Path], spool_dir: &Path, jobs: usize, purge: bool, out: &mut dyn Write) {
     let _ = writeln!(out, "\nKept:");
-    if !opts.purge {
-        for path in [&layout.config, &pin, &layout.agent.log_dir] {
-            if path.exists() {
-                let _ = writeln!(out, "  {}", path.display());
-            }
-        }
+    for path in kept.iter().filter(|p| p.exists()) {
+        let _ = writeln!(out, "  {}", path.display());
     }
     if jobs > 0 {
         let _ = writeln!(
@@ -1847,7 +1856,7 @@ pub fn uninstall(
             "  {} ({jobs} job(s) not yet published: their pages are kept)",
             spool_dir.display()
         );
-    } else if !opts.purge && spool_dir.exists() {
+    } else if !purge && spool_dir.exists() {
         let _ = writeln!(out, "  {}", spool_dir.display());
     }
     let _ = writeln!(out, "  your documents (never touched)");
@@ -1855,7 +1864,6 @@ pub fn uninstall(
         out,
         "  the model files in LM Studio's folders and the Hugging Face cache (never touched)"
     );
-    Ok(())
 }
 
 /// Run `scand status`: what is installed, whether the service runs, where

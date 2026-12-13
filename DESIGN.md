@@ -495,9 +495,11 @@ notifier, log), so tests drive it with a virtual clock and scripted timelines.
   name `scand`). The threat it guards against is accident and stale state on
   a one-user Mac, not another process of the same user (which could do
   anything anyway). In order: (1) checks that change nothing: `HOME`
-  absolute; the managed folders (the service's folder, `bin`, `engines`, `models`, also
-  not writable by others; the log folder, `LaunchAgents`) and the plist not
-  links and the owner's, one check shared with uninstall; each program a
+  absolute; the managed folders (the service's folder, `bin`, `engines`,
+  `models`, the log folder, `LaunchAgents`) and the plist not links and the
+  owner's, the folders not writable by others (what the steps that write
+  into them require, checked before anything changes), one check shared
+  with uninstall; each program a
   regular executable, each destination named once and not a link or
   folder; the signing identity; launchd's state, which is three-valued
   (loaded, explicitly absent: `print` exit status 113 or "Could not find
