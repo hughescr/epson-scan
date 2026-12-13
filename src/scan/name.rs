@@ -9,8 +9,8 @@
 //!   ([`crate::spool::Spool::set_name`]), exactly that;
 //! * otherwise `--name NAME` if given (validated, see [`validate_name`]); it
 //!   is used as given, with no date;
-//! * otherwise, with `--name-model`, the model's sender and title are the
-//!   description, `<Sender> - <Title>`, or `<Title>` without a sender (see
+//! * otherwise, with `--name-model`, the model's source and title are the
+//!   description, `<Source> - <Title>`, or `<Title>` without a source (see
 //!   [`crate::namegen`]; the job asks it, not this module);
 //! * otherwise whatever the [`NameSuggester`] extension point returns for the
 //!   first page's text (today [`NoSuggestion`], which returns nothing), as the
@@ -28,30 +28,30 @@
 //! The namer aims a description at [`DESCRIPTION_TARGET`] (30) characters,
 //! short enough to read whole in a directory listing, and keeps it within
 //! [`DESCRIPTION_SOFT`] (45, [`soft_room`]): a longer title is shortened to
-//! it, and the sender is in the name only when `<Sender> - <Title>` stays
+//! it, and the source is in the name only when `<Source> - <Title>` stays
 //! within it ([`crate::namegen`]). Those are the namer's limits. The file
 //! name's own limit is wider: a file name with a description has at most
 //! [`MAX_DESCRIBED_CHARS`] characters, every suffix and `.pdf` included; the
-//! date is never shortened. The title matters more than the sender, so when
-//! the whole does not fit ([`fit`]) the sender gives way first: it is
-//! shortened by [`sender::shorten`] to the characters left beside the title,
+//! date is never shortened. The title matters more than the source, so when
+//! the whole does not fit ([`fit`]) the source gives way first: it is
+//! shortened by [`source::shorten`] to the characters left beside the title,
 //! or dropped with its separator when too little of it would be left. Only a
 //! title that does not fit alone is cut ([`title::cut`]: at a word boundary,
-//! without a dangling connecting word), and then the name has no sender. The
+//! without a dangling connecting word), and then the name has no source. The
 //! namer keeps a title within [`description_room`] (the incomplete suffix
 //! taken off) and [`MAX_NAME_BYTES`]; what it cannot know is a number, which
 //! [`file_name`] makes room for this way. The name also stays within
-//! [`MAX_FILE_NAME_BYTES`], the file system's limit: the sender gives way to
+//! [`MAX_FILE_NAME_BYTES`], the file system's limit: the source gives way to
 //! bytes as it gives way to characters.
 //!
-//! [`sender::shorten`]: crate::namegen::sender::shorten
+//! [`source::shorten`]: crate::namegen::source::shorten
 //! [`title::cut`]: crate::namegen::title::cut
 
 use std::fmt;
 
 use chrono::{DateTime, FixedOffset, Local};
 
-use crate::namegen::{sender, title};
+use crate::namegen::{source, title};
 use crate::spool::{NameSource, RecordedName};
 
 /// Appended to the name of a document built from a failed scan's sides.
@@ -99,7 +99,7 @@ const DESCRIBED_PREFIX: usize = DATE_BYTES;
 /// ([`DESCRIPTION_SOFT`]).
 pub const MAX_DESCRIBED_CHARS: usize = 95;
 
-/// The most characters of the description (`<Sender> - <Title>`, or the
+/// The most characters of the description (`<Source> - <Title>`, or the
 /// title alone) in a file name with no suffix: 80. A title that the file
 /// name holds is within this ([`crate::namegen::title::MAX_CHARS`]); the
 /// namer's own limit is [`DESCRIPTION_SOFT`].
@@ -112,14 +112,14 @@ pub const DESCRIPTION_CHARS: usize = MAX_DESCRIBED_CHARS - DESCRIBED_PREFIX - EX
 pub const DESCRIPTION_TARGET: usize = 30;
 
 /// The most characters the namer lets a description have
-/// ([`soft_room`]): a longer title is shortened to it, and the sender is
-/// left in the name only when `<Sender> - <Title>` stays within it
-/// ([`crate::namegen::sender::place`]). Above [`DESCRIPTION_TARGET`], so a
+/// ([`soft_room`]): a longer title is shortened to it, and the source is
+/// left in the name only when `<Source> - <Title>` stays within it
+/// ([`crate::namegen::source::place`]). Above [`DESCRIPTION_TARGET`], so a
 /// title a little over the target is kept as it is; [`DESCRIPTION_CHARS`]
 /// stays the limit of the file name itself.
 pub const DESCRIPTION_SOFT: usize = 45;
 
-/// Between the sender and the title.
+/// Between the source and the title.
 pub const SEPARATOR: &str = " - ";
 
 /// The characters of the description in the file name of a document that is
@@ -138,11 +138,11 @@ pub fn soft_room(room: usize) -> usize {
     DESCRIPTION_SOFT.min(room)
 }
 
-/// What became of the sender when a description was fitted ([`fit`]):
+/// What became of the source when a description was fitted ([`fit`]):
 /// counts only, never text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SenderFit {
-    /// There was no sender.
+pub enum SourceFit {
+    /// There was no source.
     None,
     /// Kept whole, at this many characters.
     Kept(usize),
@@ -157,10 +157,10 @@ pub enum SenderFit {
 /// what happened to its parts. `Debug` shows counts only.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Fitted {
-    /// `<Sender> - <Title>` or `<Title>`.
+    /// `<Source> - <Title>` or `<Title>`.
     pub text: String,
-    /// What became of the sender.
-    pub sender: SenderFit,
+    /// What became of the source.
+    pub source: SourceFit,
     /// The title's characters before fitting.
     pub title_before: usize,
     /// The title's characters in the text.
@@ -171,7 +171,7 @@ impl fmt::Debug for Fitted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Fitted")
             .field("text_chars", &self.text.chars().count())
-            .field("sender", &self.sender)
+            .field("source", &self.source)
             .field("title_before", &self.title_before)
             .field("title_after", &self.title_after)
             .finish()
@@ -179,17 +179,17 @@ impl fmt::Debug for Fitted {
 }
 
 /// The counts of a fit, for the job's `name:` line: what became of the
-/// sender and the title's length (`sender: shortened, 52 to 21 characters;
+/// source and the title's length (`source: shortened, 52 to 21 characters;
 /// title: 58 characters`). Never text.
 impl fmt::Display for Fitted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.sender {
-            SenderFit::None => f.write_str("sender: none")?,
-            SenderFit::Kept(chars) => write!(f, "sender: kept, {chars} characters")?,
-            SenderFit::Shortened(before, after) => {
-                write!(f, "sender: shortened, {before} to {after} characters")?;
+        match self.source {
+            SourceFit::None => f.write_str("source: none")?,
+            SourceFit::Kept(chars) => write!(f, "source: kept, {chars} characters")?,
+            SourceFit::Shortened(before, after) => {
+                write!(f, "source: shortened, {before} to {after} characters")?;
             }
-            SenderFit::Dropped(chars) => write!(f, "sender: dropped, {chars} characters")?,
+            SourceFit::Dropped(chars) => write!(f, "source: dropped, {chars} characters")?,
         }
         if self.title_before == self.title_after {
             write!(f, "; title: {} characters", self.title_after)
@@ -203,26 +203,26 @@ impl fmt::Display for Fitted {
     }
 }
 
-/// `sender` and `title` as one description of at most `room` characters
-/// and `bytes` bytes: `<Sender> - <Title>`, or `<Title>`.
+/// `source` and `title` as one description of at most `room` characters
+/// and `bytes` bytes: `<Source> - <Title>`, or `<Title>`.
 ///
-/// The title is kept whole when it fits `room` and `bytes` alone; the sender
+/// The title is kept whole when it fits `room` and `bytes` alone; the source
 /// then gets the characters and bytes left beside it and the separator, and
-/// is kept, shortened ([`sender::shorten`], to fewer characters until its
+/// is kept, shortened ([`source::shorten`], to fewer characters until its
 /// bytes fit too) or dropped. A title that does not fit alone is cut at a
 /// word boundary, to the characters ([`title::cut`]) and then to the bytes
-/// ([`fit_description`]), and the description has no sender.
+/// ([`fit_description`]), and the description has no source.
 #[must_use]
-pub fn fit(sender: Option<&str>, title: &str, room: usize, bytes: usize) -> Fitted {
+pub fn fit(source: Option<&str>, title: &str, room: usize, bytes: usize) -> Fitted {
     let title_before = title.chars().count();
-    let sender_chars = sender.map(|s| s.chars().count());
+    let source_chars = source.map(|s| s.chars().count());
     if title_before <= room && title.len() <= bytes {
         let left = room.saturating_sub(title_before + SEPARATOR.len());
         let left_bytes = bytes.saturating_sub(title.len() + SEPARATOR.len());
-        match sender.map(|s| (s, shorten_within(s, left, left_bytes))) {
+        match source.map(|s| (s, shorten_within(s, left, left_bytes))) {
             None => Fitted {
                 text: title.to_owned(),
-                sender: SenderFit::None,
+                source: SourceFit::None,
                 title_before,
                 title_after: title_before,
             },
@@ -230,10 +230,10 @@ pub fn fit(sender: Option<&str>, title: &str, room: usize, bytes: usize) -> Fitt
                 let after = short.chars().count();
                 Fitted {
                     text: format!("{short}{SEPARATOR}{title}"),
-                    sender: if short == whole {
-                        SenderFit::Kept(after)
+                    source: if short == whole {
+                        SourceFit::Kept(after)
                     } else {
-                        SenderFit::Shortened(whole.chars().count(), after)
+                        SourceFit::Shortened(whole.chars().count(), after)
                     },
                     title_before,
                     title_after: title_before,
@@ -241,7 +241,7 @@ pub fn fit(sender: Option<&str>, title: &str, room: usize, bytes: usize) -> Fitt
             }
             Some((whole, None)) => Fitted {
                 text: title.to_owned(),
-                sender: SenderFit::Dropped(whole.chars().count()),
+                source: SourceFit::Dropped(whole.chars().count()),
                 title_before,
                 title_after: title_before,
             },
@@ -251,18 +251,18 @@ pub fn fit(sender: Option<&str>, title: &str, room: usize, bytes: usize) -> Fitt
         Fitted {
             title_after: cut.chars().count(),
             text: cut,
-            sender: sender_chars.map_or(SenderFit::None, SenderFit::Dropped),
+            source: source_chars.map_or(SourceFit::None, SourceFit::Dropped),
             title_before,
         }
     }
 }
 
-/// `sender` within `chars` characters and `bytes` bytes ([`sender::shorten`]
+/// `source` within `chars` characters and `bytes` bytes ([`source::shorten`]
 /// to ever fewer characters until the bytes fit), or `None`.
-fn shorten_within(sender: &str, chars: usize, bytes: usize) -> Option<String> {
+fn shorten_within(source: &str, chars: usize, bytes: usize) -> Option<String> {
     let mut room = chars;
     loop {
-        let short = sender::shorten(sender, room)?;
+        let short = source::shorten(source, room)?;
         if short.len() <= bytes {
             return Some(short);
         }
@@ -294,13 +294,13 @@ pub fn fit_description(description: &str, budget: usize) -> String {
 }
 
 /// The description of a model-named document (`name.base` the title,
-/// `name.sender` the sender) fitted for a file name that ends in `suffix`
+/// `name.document_source` the source) fitted for a file name that ends in `suffix`
 /// (the incomplete suffix and number, as [`file_name`] adds them) and
 /// `.pdf`: see [`fit`].
 #[must_use]
 pub fn fit_for(name: &RecordedName, suffix: &str) -> Fitted {
     fit(
-        name.sender.as_deref(),
+        name.document_source.as_deref(),
         &name.base,
         DESCRIPTION_CHARS.saturating_sub(suffix.chars().count()),
         MAX_FILE_NAME_BYTES - DESCRIBED_PREFIX - suffix.len() - EXTENSION.len(),
@@ -347,7 +347,7 @@ pub fn suffix(incomplete: bool, number: u32) -> String {
 /// name ([`base_name`]), [`INCOMPLETE_SUFFIX`] if `incomplete`, `-<number>`
 /// for a `number` other than 0 (the publish step's try when the name is
 /// taken), and `.pdf`. A model-named document's name stays within
-/// [`MAX_DESCRIBED_CHARS`] with its suffix: the sender gives way to the
+/// [`MAX_DESCRIBED_CHARS`] with its suffix: the source gives way to the
 /// suffix first, then the title's tail ([`fit`]).
 #[must_use]
 pub fn file_name(
@@ -361,13 +361,13 @@ pub fn file_name(
 }
 
 /// The document's title inside the PDF (and in its XMP): the description
-/// alone, no date, not shortened (`<Sender> - <Title>`, or the title);
+/// alone, no date, not shortened (`<Source> - <Title>`, or the title);
 /// [`PLAIN`] when there is none; the given name for
 /// [`NameSource::Explicit`].
 #[must_use]
 pub fn title_of(name: &RecordedName) -> String {
-    match (name.source, &name.sender) {
-        (NameSource::Model, Some(sender)) => format!("{sender}{SEPARATOR}{}", name.base),
+    match (name.source, &name.document_source) {
+        (NameSource::Model, Some(source)) => format!("{source}{SEPARATOR}{}", name.base),
         (NameSource::Explicit | NameSource::Model, _) => name.base.clone(),
         (NameSource::Default, _) => PLAIN.to_owned(),
     }

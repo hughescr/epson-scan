@@ -3,9 +3,9 @@ use super::{
 };
 
 #[test]
-fn what_the_model_wrote_for_no_sender_is_a_placeholder() {
+fn what_the_model_wrote_for_no_source_is_a_placeholder() {
     // Each of these was an answer of Apple's model for a made-up page that
-    // names no sender, or of the same form.
+    // names no source, or of the same form.
     for answer in [
         "&lt;Company Name&gt;",
         "<Company Name>",
@@ -13,6 +13,7 @@ fn what_the_model_wrote_for_no_sender_is_a_placeholder() {
         "[organisation name]",
         "{sender}",
         "Sender: &lt;sender name&gt;",
+        "{source}",
         "Source: Patient Information Leaflet",
         "Not specified",
         "Unknown",
@@ -36,7 +37,7 @@ fn what_the_model_wrote_for_no_sender_is_a_placeholder() {
 
 #[test]
 fn a_name_is_no_placeholder() {
-    for sender in [
+    for source in [
         "Northgate Federal Savings",
         "Internal Revenue Service",
         "CLEARWATER ELECTRIC & GAS",
@@ -47,13 +48,13 @@ fn a_name_is_no_placeholder() {
         "Brandt Werkzeug GmbH",
         "Superior Court of Westfield County",
     ] {
-        assert!(!is_placeholder(sender), "{sender:?}");
-        assert!(has_name(sender), "{sender:?}");
+        assert!(!is_placeholder(source), "{source:?}");
+        assert!(has_name(source), "{source:?}");
     }
 }
 
 #[test]
-fn a_sender_must_be_on_the_page_word_for_word() {
+fn a_source_must_be_on_the_page_word_for_word() {
     let page = "NORTHWIND INSTRUMENTS CORPORATION\n500 Technology Parkway\nDear customer, \
                 Hollis & Crane Furniture thanks you.";
     assert!(on_page("Northwind Instruments Corporation", page));
@@ -69,7 +70,7 @@ fn a_sender_must_be_on_the_page_word_for_word() {
 }
 
 #[test]
-fn a_sender_is_compared_without_ligatures_accents_case_or_line_end_hyphens() {
+fn a_source_is_compared_without_ligatures_accents_case_or_line_end_hyphens() {
     // OCR ligatures and fullwidth letters are their plain letters.
     assert!(on_page(
         "Office Depot",
@@ -98,7 +99,7 @@ fn a_sender_is_compared_without_ligatures_accents_case_or_line_end_hyphens() {
 }
 
 #[test]
-fn a_sender_in_a_script_without_spaces_need_only_be_in_the_text() {
+fn a_source_in_a_script_without_spaces_need_only_be_in_the_text() {
     // Japanese and Chinese: the name is part of a longer run.
     let page = "\u{6771}\u{4eac}\u{96fb}\u{529b}\u{682a}\u{5f0f}\u{4f1a}\u{793e}\u{304b}\u{3089}\
                 \u{306e}\u{304a}\u{77e5}\u{3089}\u{305b}";
@@ -127,7 +128,7 @@ fn a_sender_in_a_script_without_spaces_need_only_be_in_the_text() {
 }
 
 #[test]
-fn a_sender_that_fits_is_kept_whole() {
+fn a_source_that_fits_is_kept_whole() {
     assert_eq!(shorten("Acme Bank", 9).as_deref(), Some("Acme Bank"));
     // Even a short one: the minimum is for what shortening leaves.
     assert_eq!(shorten("IRS", 20).as_deref(), Some("IRS"));
@@ -237,7 +238,7 @@ fn a_cut_keeps_whole_words_without_a_dangling_word() {
 
 #[test]
 fn a_short_form_drops_legal_forms_only() {
-    for (sender, short) in [
+    for (source, short) in [
         (
             "Brightline Staffing Partners LLC",
             "Brightline Staffing Partners",
@@ -257,11 +258,11 @@ fn a_short_form_drops_legal_forms_only() {
         ("Harbor Bank, N.A.", "Harbor Bank"),
         ("Smith & Co. Holdings Pty Ltd", "Smith & Co. Holdings"),
     ] {
-        assert_eq!(short_form(sender).as_deref(), Some(short), "{sender}");
+        assert_eq!(short_form(source).as_deref(), Some(short), "{source}");
     }
     // No legal form, or nothing that names anyone without it: none. A
     // department, a subdivision or a word such as `Company` stays.
-    for sender in [
+    for source in [
         "Department of Labor and Industries",
         "Texas Department of Motor Vehicles",
         "Superior Court of California, County of Sonoma",
@@ -271,30 +272,30 @@ fn a_short_form_drops_legal_forms_only() {
         "LLC",
         "Inc. Magazine Subscriptions",
     ] {
-        assert_eq!(short_form(sender), None, "{sender}");
+        assert_eq!(short_form(source), None, "{source}");
     }
 }
 
 #[test]
-fn the_sender_is_placed_beside_the_final_title_or_left_out() {
-    let sender = "Brightline Staffing Partners LLC";
-    assert_eq!(sender.chars().count(), 32);
+fn the_source_is_placed_beside_the_final_title_or_left_out() {
+    let source = "Brightline Staffing Partners LLC";
+    assert_eq!(source.chars().count(), 32);
     // 10 + 3 + 32 = 45: whole.
     assert_eq!(
-        place(sender, "Offer 2025", 45),
-        (Some(sender.to_owned()), Placed::Whole)
+        place(source, "Offer 2025", 45),
+        (Some(source.to_owned()), Placed::Whole)
     );
     // 11 + 3 + 32 = 46, 11 + 3 + 28 = 42: its short form.
     assert_eq!(
-        place(sender, "Job Offer 2", 45),
+        place(source, "Job Offer 2", 45),
         (
             Some("Brightline Staffing Partners".to_owned()),
             Placed::ShortForm(32, 28)
         )
     );
-    // 15 + 3 + 28 = 46: left out; the title is never cut for a sender.
+    // 15 + 3 + 28 = 46: left out; the title is never cut for a source.
     assert_eq!(
-        place(sender, "Offer of Employ", 45),
+        place(source, "Offer of Employ", 45),
         (None, Placed::LeftOut(32))
     );
     assert_eq!(

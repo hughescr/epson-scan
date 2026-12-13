@@ -5,7 +5,7 @@ use chrono::{DateTime, FixedOffset, Local, TimeZone, Utc};
 use super::{
     DESCRIPTION_CHARS, DESCRIPTION_SOFT, DESCRIPTION_TARGET, INCOMPLETE_SUFFIX,
     MAX_DESCRIBED_CHARS, MAX_FILE_NAME_BYTES, MAX_NAME_BYTES, NameError, NameSuggester,
-    NoSuggestion, SEPARATOR, SenderFit, base_name, date_of, description_room, file_name, fit,
+    NoSuggestion, SEPARATOR, SourceFit, base_name, date_of, description_room, file_name, fit,
     fit_description, fit_for, local_now, pdf_file_name, soft_room, suffix, suggested_description,
     title_of, validate_name,
 };
@@ -30,15 +30,15 @@ fn named(source: NameSource, base: &str) -> RecordedName {
     RecordedName {
         base: base.to_owned(),
         source,
-        sender: None,
+        document_source: None,
     }
 }
 
-fn model(title: &str, sender: Option<&str>) -> RecordedName {
+fn model(title: &str, document_source: Option<&str>) -> RecordedName {
     RecordedName {
         base: title.to_owned(),
         source: NameSource::Model,
-        sender: sender.map(str::to_owned),
+        document_source: document_source.map(str::to_owned),
     }
 }
 
@@ -54,7 +54,7 @@ fn a_described_document_is_the_date_and_the_description() {
 }
 
 #[test]
-fn a_sender_goes_before_the_title_after_a_hyphen() {
+fn a_source_goes_before_the_title_after_a_hyphen() {
     let when = at(-8, 2026, 12, 6, 14, 30, 12);
     let name = model("Savings Statement", Some("Acme Bank"));
     assert_eq!(SEPARATOR, " - ");
@@ -154,35 +154,35 @@ fn one_budget_holds_the_whole_described_name() {
     assert_eq!(suffix(true, 12), " (incomplete)-12");
 }
 
-/// A title of 50 characters and a sender of 27: 80 with the separator, the
+/// A title of 50 characters and a source of 27: 80 with the separator, the
 /// budget exactly.
 const TITLE_50: &str = "Notice of Annual Meeting of Members and Proxy Form";
-const SENDER_27: &str = "Willow Bend Homeowners Assn";
+const SOURCE_27: &str = "Willow Bend Homeowners Assn";
 
 #[test]
 fn a_name_exactly_at_the_budget_is_kept_whole() {
     assert_eq!(TITLE_50.chars().count(), 50);
-    assert_eq!(SENDER_27.chars().count(), 27);
+    assert_eq!(SOURCE_27.chars().count(), 27);
     let when = at(-8, 2026, 12, 6, 14, 30, 12);
-    let name = model(TITLE_50, Some(SENDER_27));
+    let name = model(TITLE_50, Some(SOURCE_27));
     let file = file_name(&name, when, false, 0);
-    assert_eq!(file, format!("2026-12-06 {SENDER_27} - {TITLE_50}.pdf"));
+    assert_eq!(file, format!("2026-12-06 {SOURCE_27} - {TITLE_50}.pdf"));
     assert_eq!(file.chars().count(), MAX_DESCRIBED_CHARS);
-    assert_eq!(fit_for(&name, "").sender, SenderFit::Kept(27));
+    assert_eq!(fit_for(&name, "").source, SourceFit::Kept(27));
 }
 
 #[test]
-fn a_number_takes_its_room_from_the_sender_first() {
+fn a_number_takes_its_room_from_the_source_first() {
     let when = at(-8, 2026, 12, 6, 14, 30, 12);
-    let name = model(TITLE_50, Some(SENDER_27));
-    // One digit: the sender keeps its leading words that fit.
+    let name = model(TITLE_50, Some(SOURCE_27));
+    // One digit: the source keeps its leading words that fit.
     let file = file_name(&name, when, false, 2);
     assert_eq!(
         file,
         format!("2026-12-06 Willow Bend Homeowners - {TITLE_50}-2.pdf")
     );
     assert!(file.chars().count() <= MAX_DESCRIBED_CHARS);
-    assert_eq!(fit_for(&name, "-2").sender, SenderFit::Shortened(27, 22));
+    assert_eq!(fit_for(&name, "-2").source, SourceFit::Shortened(27, 22));
     // Two digits: the same here, within the budget.
     let file = file_name(&name, when, false, 12);
     assert_eq!(
@@ -208,17 +208,17 @@ fn a_number_takes_its_room_from_the_sender_first() {
 }
 
 #[test]
-fn then_the_title_gives_up_its_tail_and_the_sender_goes() {
+fn then_the_title_gives_up_its_tail_and_the_source_goes() {
     let when = at(-8, 2026, 12, 6, 14, 30, 12);
-    // A title of 80 characters: no room for a sender, and a suffix cuts it
+    // A title of 80 characters: no room for a source, and a suffix cuts it
     // at a word boundary, without a dangling word.
     let title = "Notice of Proposed Rate Increase for Water and Sewer Service and Public Hearings";
     assert_eq!(title.chars().count(), 80);
-    let name = model(title, Some(SENDER_27));
+    let name = model(title, Some(SOURCE_27));
     let file = file_name(&name, when, false, 0);
     assert_eq!(file, format!("2026-12-06 {title}.pdf"));
     assert_eq!(file.chars().count(), MAX_DESCRIBED_CHARS);
-    assert_eq!(fit_for(&name, "").sender, SenderFit::Dropped(27));
+    assert_eq!(fit_for(&name, "").source, SourceFit::Dropped(27));
     let file = file_name(&name, when, false, 2);
     assert_eq!(
         file,
@@ -240,7 +240,7 @@ fn then_the_title_gives_up_its_tail_and_the_sender_goes() {
 }
 
 #[test]
-fn a_sender_with_too_little_room_is_dropped_with_its_separator() {
+fn a_source_with_too_little_room_is_dropped_with_its_separator() {
     let title = "Notice of Nonrenewal of Your Personal Automobile Insurance Pol";
     assert_eq!(title.chars().count(), 62);
     // 80 - 62 - 3 leaves 15: the leading words fit.
@@ -251,7 +251,7 @@ fn a_sender_with_too_little_room_is_dropped_with_its_separator() {
         255,
     );
     assert_eq!(fitted.text, format!("Pinnacle Crest - {title}"));
-    assert_eq!(fitted.sender, SenderFit::Shortened(54, 14));
+    assert_eq!(fitted.source, SourceFit::Shortened(54, 14));
     // Leaves 7: not even the first word; dropped.
     let title = format!("{title} and More");
     let fitted = fit(
@@ -261,7 +261,7 @@ fn a_sender_with_too_little_room_is_dropped_with_its_separator() {
         255,
     );
     assert_eq!(fitted.text, title);
-    assert_eq!(fitted.sender, SenderFit::Dropped(54));
+    assert_eq!(fitted.source, SourceFit::Dropped(54));
     // A remnant that names no one is no better.
     let fitted = fit(
         Some("Department of Motor Vehicles, Driver Services"),
@@ -269,7 +269,7 @@ fn a_sender_with_too_little_room_is_dropped_with_its_separator() {
         80,
         255,
     );
-    assert_eq!(fitted.sender, SenderFit::Dropped(45));
+    assert_eq!(fitted.source, SourceFit::Dropped(45));
     assert!(!fitted.text.contains(SEPARATOR));
 }
 
@@ -278,14 +278,14 @@ fn the_fit_is_logged_as_counts() {
     let kept = fit(Some("Acme Bank"), "Savings Statement", 80, 255);
     assert_eq!(
         kept.to_string(),
-        "sender: kept, 9 characters; title: 17 characters"
+        "source: kept, 9 characters; title: 17 characters"
     );
     let none = fit(None, "Savings Statement", 80, 255);
-    assert_eq!(none.to_string(), "sender: none; title: 17 characters");
+    assert_eq!(none.to_string(), "source: none; title: 17 characters");
     let cut = fit(Some("Acme Bank"), "Savings Statement of Account", 20, 255);
     assert_eq!(
         cut.to_string(),
-        "sender: dropped, 9 characters; title: cut, 28 to 17 characters"
+        "source: dropped, 9 characters; title: cut, 28 to 17 characters"
     );
     // `Debug` too: counts only.
     assert!(!format!("{kept:?}").contains("Acme"));
@@ -293,12 +293,12 @@ fn the_fit_is_logged_as_counts() {
 
 #[test]
 fn a_name_within_the_characters_still_keeps_to_the_bytes() {
-    // 50 four-byte characters (200 bytes, a valid title) and a sender of 20
+    // 50 four-byte characters (200 bytes, a valid title) and a source of 20
     // more: 73 characters, but 283 bytes.
     let title = "\u{1f4c4}".repeat(50);
-    let sender = "\u{1f4c4}".repeat(20);
+    let source = "\u{1f4c4}".repeat(20);
     let when = at(-8, 2026, 12, 6, 14, 30, 12);
-    let name = model(&title, Some(&sender));
+    let name = model(&title, Some(&source));
     for (incomplete, n) in [(false, 0), (true, 9999)] {
         let file = file_name(&name, when, incomplete, n);
         assert!(file.len() <= MAX_FILE_NAME_BYTES, "{}", file.len());
@@ -308,27 +308,27 @@ fn a_name_within_the_characters_still_keeps_to_the_bytes() {
 }
 
 #[test]
-fn the_sender_gives_way_to_the_bytes_as_to_the_characters() {
-    // A title of 20 three-byte characters (60 bytes) and a sender of three
+fn the_source_gives_way_to_the_bytes_as_to_the_characters() {
+    // A title of 20 three-byte characters (60 bytes) and a source of three
     // words of 6 (18 bytes each): 43 characters and 125 bytes in all.
     let title = "\u{6771}".repeat(20);
     let word = "\u{4eac}".repeat(6);
-    let sender = format!("{word} {word} {word}");
+    let source = format!("{word} {word} {word}");
     // Room enough for everything.
-    let fitted = fit(Some(&sender), &title, 80, 125);
-    assert_eq!(fitted.sender, SenderFit::Kept(20));
-    // 10 bytes fewer: the sender keeps its first two words (37 bytes).
-    let fitted = fit(Some(&sender), &title, 80, 115);
-    assert_eq!(fitted.sender, SenderFit::Shortened(20, 13));
+    let fitted = fit(Some(&source), &title, 80, 125);
+    assert_eq!(fitted.source, SourceFit::Kept(20));
+    // 10 bytes fewer: the source keeps its first two words (37 bytes).
+    let fitted = fit(Some(&source), &title, 80, 115);
+    assert_eq!(fitted.source, SourceFit::Shortened(20, 13));
     assert_eq!(fitted.text, format!("{word} {word} - {title}"));
     assert!(fitted.text.len() <= 115);
     // Too few for two words: dropped; the title stays whole.
-    let fitted = fit(Some(&sender), &title, 80, 90);
-    assert_eq!(fitted.sender, SenderFit::Dropped(20));
+    let fitted = fit(Some(&source), &title, 80, 90);
+    assert_eq!(fitted.source, SourceFit::Dropped(20));
     assert_eq!(fitted.text, title);
     // A title over the bytes alone is cut to them, at a character here.
-    let fitted = fit(Some(&sender), &title, 80, 31);
-    assert_eq!(fitted.sender, SenderFit::Dropped(20));
+    let fitted = fit(Some(&source), &title, 80, 31);
+    assert_eq!(fitted.source, SourceFit::Dropped(20));
     assert_eq!(fitted.text, "\u{6771}".repeat(10));
     assert_eq!(fitted.title_after, 10);
 }

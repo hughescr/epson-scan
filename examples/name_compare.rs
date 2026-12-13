@@ -56,7 +56,7 @@
 //! failed, cut` when the long title was cut instead; with the picture
 //! followed by what became of it), the wall
 //! seconds of naming without the shortening call and of the shortening
-//! call, what the model's sender answer came to (`none`, `unusable`, `not
+//! call, what the model's source answer came to (`none`, `unusable`, `not
 //! on page` when a word of it is not in the page text and it was left out,
 //! `found`; `-` without a usable answer) and whether the title opened with
 //! words about the scan, which were removed (`yes`, `no`, `-`). A mode not
@@ -91,7 +91,7 @@ use rustix::fs::{FileType, Mode, OFlags};
 use scand::namegen::apple::{HELPER_NAME, ProcessBridge};
 use scand::namegen::request::{self, ImagePrompts};
 use scand::namegen::{
-    self, Failure, ImageUse, InputMode, NameInput, NameModel, Named, SenderAnswer, Shortened,
+    self, Failure, ImageUse, InputMode, NameInput, NameModel, Named, Shortened, SourceAnswer,
 };
 use scand::pipeline::{self, PreparedPage, crop::ImageIoCutter};
 use scand::scan::name::{self, PLAIN, description_room};
@@ -249,9 +249,9 @@ struct Outcome {
     /// title cut instead), with image input followed by what became of the
     /// picture in the shortening call (`yes (picture: sent)`).
     shortened: String,
-    /// What the model's sender answer came to (`none`, `unusable`, `not on
+    /// What the model's source answer came to (`none`, `unusable`, `not on
     /// page`, `found`), or `-` when it gave no usable answer.
-    sender: String,
+    source: String,
     /// The title opened with words about the scan, which were removed:
     /// `yes`, `no`, or `-` without an answer.
     lead_in: String,
@@ -295,12 +295,12 @@ fn name_once(
             InputMode::Text => true,
             InputMode::ImageText => image_use == Some(ImageUse::Sent),
         };
-    let sender = match sent.and_then(|s| s.sender) {
+    let source = match sent.and_then(|s| s.source) {
         None => "-",
-        Some(SenderAnswer::None) => "none",
-        Some(SenderAnswer::Unusable) => "unusable",
-        Some(SenderAnswer::NotOnPage) => "not on page",
-        Some(SenderAnswer::Found(_)) => "found",
+        Some(SourceAnswer::None) => "none",
+        Some(SourceAnswer::Unusable) => "unusable",
+        Some(SourceAnswer::NotOnPage) => "not on page",
+        Some(SourceAnswer::Found(_)) => "found",
     }
     .to_owned();
     let lead_in = match sent {
@@ -308,11 +308,11 @@ fn name_once(
         _ => "-".to_owned(),
     };
     let (recorded, kind, failure) = match outcome {
-        Ok(Named { title, sender }) => (
+        Ok(Named { title, source }) => (
             RecordedName {
                 base: title,
                 source: NameSource::Model,
-                sender,
+                document_source: source,
             },
             "model".to_owned(),
             None,
@@ -321,7 +321,7 @@ fn name_once(
             RecordedName {
                 base: PLAIN.to_owned(),
                 source: NameSource::Default,
-                sender: None,
+                document_source: None,
             },
             format!("default: {}", namer.explain(why)),
             Some(why),
@@ -349,7 +349,7 @@ fn name_once(
                 }
             }
         },
-        sender,
+        source,
         lead_in,
         shortening_ran: shortening.is_some_and(|s| s.outcome != Shortened::Skipped),
         name_seconds: total.saturating_sub(shorten).as_secs_f64(),
@@ -441,7 +441,7 @@ fn header() -> String {
             "shortened",
             "name_s",
             "shorten_s",
-            "sender",
+            "source",
             "lead_in",
         ] {
             columns.push(format!("{mode}_{column}"));
@@ -730,7 +730,7 @@ fn main() -> ExitCode {
                         r.shortened.clone(),
                         format!("{:.2}", r.name_seconds),
                         format!("{:.2}", r.shorten_seconds),
-                        r.sender.clone(),
+                        r.source.clone(),
                         r.lead_in.clone(),
                     ]);
                     let t = &mut totals[m];

@@ -159,7 +159,7 @@ func loadImage(_ path: String, most: Int) -> CGImage? {
 
 /// The prompt: `body` alone, or followed by the picture. Measured on 53
 /// made-up first pages with the same instructions: the picture after the
-/// text gave the right sender for 49, before it for 47, and no title in
+/// text gave the right source for 49, before it for 47, and no title in
 /// capitals against two.
 func prompt(_ body: String, image: CGImage?) -> Prompt {
     if let image, #available(macOS 27.0, *) {

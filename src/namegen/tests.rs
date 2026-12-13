@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use super::testkit::Scripted;
 use super::{
-    DEFAULT_TIMEOUT, Failure, NameContext, Rule, SenderAnswer, build, parse_timeout, request,
-    sender, title,
+    DEFAULT_TIMEOUT, Failure, NameContext, Rule, SourceAnswer, build, parse_timeout, request,
+    source, title,
 };
 use crate::reader::{ReadError, SpecError};
 use crate::scan::name::MAX_NAME_BYTES;
@@ -36,20 +36,20 @@ fn the_suggestion_is_the_cleaned_title_alone() {
     // No date: the file name's date comes from the scan time
     // (`scan::name::file_name`).
     assert_eq!(name.title, "Acme Bank Savings Statement");
-    assert_eq!(name.sender, None);
+    assert_eq!(name.source, None);
 }
 
 #[test]
-fn a_readers_source_is_the_sender_when_the_page_prints_it() {
+fn a_readers_source_is_kept_when_the_page_prints_it() {
     let model = Scripted::answering(r#"{"title":"Savings Statement","source":"Acme Bank"}"#);
     let namer = model.namer();
     let name = namer.suggest(LETTER).unwrap();
     assert_eq!(name.title, "Savings Statement");
-    assert_eq!(name.sender.as_deref(), Some("Acme Bank"));
+    assert_eq!(name.source.as_deref(), Some("Acme Bank"));
     let sent = namer.sent().unwrap();
-    assert_eq!(sent.sender, Some(SenderAnswer::Found(9)));
+    assert_eq!(sent.source, Some(SourceAnswer::Found(9)));
     assert_eq!(sent.title_chars, Some(17));
-    // Empty, null or absent: no sender, and the title stands alone.
+    // Empty, null or absent: no source, and the title stands alone.
     for reply in [
         r#"{"title":"Savings Statement","source":""}"#,
         r#"{"title":"Savings Statement","source":null}"#,
@@ -58,59 +58,59 @@ fn a_readers_source_is_the_sender_when_the_page_prints_it() {
         let model = Scripted::answering(reply);
         let namer = model.namer();
         let name = namer.suggest(LETTER).unwrap();
-        assert_eq!(name.sender, None, "{reply}");
-        assert_eq!(namer.sent().unwrap().sender, Some(SenderAnswer::None));
+        assert_eq!(name.source, None, "{reply}");
+        assert_eq!(namer.sent().unwrap().source, Some(SourceAnswer::None));
     }
 }
 
 #[test]
-fn a_placeholder_or_made_up_sender_is_no_sender_and_the_title_is_kept() {
+fn a_placeholder_or_made_up_source_is_no_source_and_the_title_is_kept() {
     for (source, why) in [
-        ("<Company Name>", SenderAnswer::Unusable),
-        ("&lt;agency&gt;", SenderAnswer::Unusable),
-        ("Unknown", SenderAnswer::Unusable),
-        ("N/A", SenderAnswer::Unusable),
-        ("Customer Care Department", SenderAnswer::Unusable),
+        ("<Company Name>", SourceAnswer::Unusable),
+        ("&lt;agency&gt;", SourceAnswer::Unusable),
+        ("Unknown", SourceAnswer::Unusable),
+        ("N/A", SourceAnswer::Unusable),
+        ("Customer Care Department", SourceAnswer::Unusable),
         // Not a word of the page.
-        ("Home Depot", SenderAnswer::NotOnPage),
-        ("Acme Trust Bank", SenderAnswer::NotOnPage),
+        ("Home Depot", SourceAnswer::NotOnPage),
+        ("Acme Trust Bank", SourceAnswer::NotOnPage),
     ] {
         let reply = serde_json::json!({ "title": "Savings Statement", "source": source });
         let model = Scripted::answering(&reply.to_string());
         let namer = model.namer();
         let name = namer.suggest(LETTER).unwrap();
         assert_eq!(name.title, "Savings Statement", "{source}");
-        assert_eq!(name.sender, None, "{source}");
-        assert_eq!(namer.sent().unwrap().sender, Some(why), "{source}");
+        assert_eq!(name.source, None, "{source}");
+        assert_eq!(namer.sent().unwrap().source, Some(why), "{source}");
     }
 }
 
 #[test]
-fn a_sender_repeated_at_the_end_of_the_title_is_left_off_it() {
+fn a_source_repeated_at_the_end_of_the_title_is_left_off_it() {
     let model =
         Scripted::answering(r#"{"title":"Monthly Statement from ACME BANK","source":"Acme Bank"}"#);
     let name = model.namer().suggest(LETTER).unwrap();
     assert_eq!(name.title, "Monthly Statement");
-    assert_eq!(name.sender.as_deref(), Some("Acme Bank"));
+    assert_eq!(name.source.as_deref(), Some("Acme Bank"));
     assert_eq!(
-        title::without_sender(
+        title::without_source(
             "Receipt for purchases at Greenleaf Market",
             "Greenleaf Market"
         ),
         "Receipt for purchases"
     );
     assert_eq!(
-        title::without_sender("PAY STATION RECEIPT", "Pay Station"),
+        title::without_source("PAY STATION RECEIPT", "Pay Station"),
         "RECEIPT"
     );
     // Not when nothing else would be left, nor in the middle.
-    assert_eq!(title::without_sender("Acme Bank", "Acme Bank"), "Acme Bank");
+    assert_eq!(title::without_source("Acme Bank", "Acme Bank"), "Acme Bank");
     assert_eq!(
-        title::without_sender("Acme Bankers Note", "Acme Bank"),
+        title::without_source("Acme Bankers Note", "Acme Bank"),
         "Acme Bankers Note"
     );
     assert_eq!(
-        title::without_sender("Letter from Acme Bank about fees", "Acme Bank"),
+        title::without_source("Letter from Acme Bank about fees", "Acme Bank"),
         "Letter from Acme Bank about fees"
     );
 }
@@ -325,7 +325,7 @@ fn a_long_number_on_the_page_reaches_the_prompt_and_a_title_with_it_is_accepted(
     assert!(request::USER_HEAD.contains("&lt;"));
     // ... and a title that holds it is the name.
     assert_eq!(name.title, "Invoice 8841207");
-    assert_eq!(name.sender.as_deref(), Some("Acme Bank"));
+    assert_eq!(name.source.as_deref(), Some("Acme Bank"));
 }
 
 #[test]
@@ -669,7 +669,7 @@ fn hostile_titles_are_rejected_by_their_rule() {
         // Angle brackets: a placeholder of the instructions, copied (lower
         // case), or markup.
         ("Receipt from <shop>", rejected(Rule::Markup)),
-        ("<sender>", rejected(Rule::Markup)),
+        ("<source>", rejected(Rule::Markup)),
         ("Invoice <b>Acme</b>", rejected(Rule::Markup)),
         ("<Letter> from Acme Bank", rejected(Rule::Markup)),
         // The same, in the escaped form the request uses for page text.
@@ -899,7 +899,7 @@ fn a_shortened_title_may_only_leave_words_out() {
 }
 
 #[test]
-fn a_reader_models_long_title_is_cut_without_a_second_request_and_without_a_sender() {
+fn a_reader_models_long_title_is_cut_without_a_second_request_and_without_a_source() {
     let raw = "Monetary Benefit Determination and Notice of Your Appeal Rights for the \
                Unemployment Insurance Claim";
     let model = Scripted::new(vec![
@@ -910,13 +910,13 @@ fn a_reader_models_long_title_is_cut_without_a_second_request_and_without_a_send
     let name = namer.suggest(LETTER).unwrap();
     // Cut to the 45 characters after `of`, then without the dangling `of`.
     assert_eq!(name.title, "Monetary Benefit Determination and Notice");
-    // The cut leaves no room for the sender beside it: the name has none.
-    assert_eq!(name.sender, None);
+    // The cut leaves no room for the source beside it: the name has none.
+    assert_eq!(name.source, None);
     assert_eq!(model.calls(), 1);
     let sent = namer.sent().unwrap();
     assert_eq!(sent.shortening, None);
-    assert_eq!(sent.sender, Some(SenderAnswer::Found(9)));
-    assert_eq!(sent.placed, Some(sender::Placed::LeftOut(9)));
+    assert_eq!(sent.source, Some(SourceAnswer::Found(9)));
+    assert_eq!(sent.placed, Some(source::Placed::LeftOut(9)));
     assert_eq!(sent.title_chars, Some(raw.chars().count()));
 }
 
@@ -1051,7 +1051,7 @@ fn a_title_at_the_byte_limit_is_kept_whole() {
     assert!(!namer.sent().unwrap().long);
 }
 
-/// Hostile pieces of a title or a sender, joined at random by
+/// Hostile pieces of a title or a source, joined at random by
 /// [`hostile_inputs`].
 const PIECES: [&str; 43] = [
     "Acme",
@@ -1120,7 +1120,7 @@ fn hostile_inputs() -> Vec<String> {
 }
 
 #[test]
-fn cleaning_a_cleaned_title_or_sender_changes_nothing() {
+fn cleaning_a_cleaned_title_or_source_changes_nothing() {
     let mut cleaned = 0;
     for raw in hostile_inputs() {
         if let Ok(once) = title::clean(&raw) {
@@ -1133,12 +1133,12 @@ fn cleaning_a_cleaned_title_or_sender_changes_nothing() {
                 "{raw:?}"
             );
         }
-        // A sender, checked against a page that has every word.
+        // A source, checked against a page that has every word.
         let page = format!("{raw} {}", PIECES.join(" "));
-        if let (Some(once), _) = title::clean_sender(Some(&raw), &page) {
+        if let (Some(once), _) = title::clean_source(Some(&raw), &page) {
             let page = format!("{page} {once}");
             assert_eq!(
-                title::clean_sender(Some(&once), &page).0.as_deref(),
+                title::clean_source(Some(&once), &page).0.as_deref(),
                 Some(once.as_str()),
                 "{raw:?}"
             );
@@ -1163,7 +1163,7 @@ fn cleaning_a_cleaned_title_or_sender_changes_nothing() {
 }
 
 #[test]
-fn hostile_titles_and_senders_make_a_safe_file_name() {
+fn hostile_titles_and_sources_make_a_safe_file_name() {
     use crate::scan::name::file_name;
     use crate::spool::{NameSource, RecordedName};
     use chrono::TimeZone;
@@ -1188,16 +1188,16 @@ fn hostile_titles_and_senders_make_a_safe_file_name() {
     ];
     let mut checked = 0;
     for title in hostile {
-        for sender in hostile.iter().copied().chain(["Acme Bank"]) {
+        for source in hostile.iter().copied().chain(["Acme Bank"]) {
             let Ok(base) = title::clean(title) else {
                 continue;
             };
-            let page = format!("{sender} Acme Bank");
-            let (sender, _) = title::clean_sender(Some(sender), &page);
+            let page = format!("{source} Acme Bank");
+            let (document_source, _) = title::clean_source(Some(source), &page);
             let name = RecordedName {
                 base,
                 source: NameSource::Model,
-                sender,
+                document_source,
             };
             for (incomplete, n) in [(false, 0), (true, 12)] {
                 let file = file_name(&name, when, incomplete, n);
@@ -1216,7 +1216,7 @@ fn hostile_titles_and_senders_make_a_safe_file_name() {
         }
     }
     assert!(checked > 0);
-    // Blank once the invisible characters are gone: no title, no sender.
+    // Blank once the invisible characters are gone: no title, no source.
     for blank in [
         "\u{3164}\u{115f}",
         "\u{2800}",
@@ -1224,27 +1224,27 @@ fn hostile_titles_and_senders_make_a_safe_file_name() {
         "\u{34f}",
     ] {
         assert_eq!(title::clean(blank), Err(Failure::EmptyTitle), "{blank:?}");
-        assert_eq!(title::clean_sender(Some(blank), blank).0, None, "{blank:?}");
+        assert_eq!(title::clean_source(Some(blank), blank).0, None, "{blank:?}");
     }
     // The overlays go; the slash itself becomes a hyphen.
     assert_eq!(title::clean("a\u{338}b").as_deref(), Ok("ab"));
 }
 
 #[test]
-fn a_sender_that_is_not_a_valid_name_is_no_sender() {
+fn a_source_that_is_not_a_valid_name_is_no_source() {
     let page = format!("{} Acme Bank statement words", "\u{1f4c4}".repeat(60));
     assert_eq!(
-        title::clean_sender(Some(&"\u{1f4c4}".repeat(60)), &page),
-        (None, SenderAnswer::Unusable)
+        title::clean_source(Some(&"\u{1f4c4}".repeat(60)), &page),
+        (None, SourceAnswer::Unusable)
     );
     assert_eq!(
-        title::clean_sender(Some("  "), &page),
-        (None, SenderAnswer::None)
+        title::clean_source(Some("  "), &page),
+        (None, SourceAnswer::None)
     );
-    assert_eq!(title::clean_sender(None, &page), (None, SenderAnswer::None));
+    assert_eq!(title::clean_source(None, &page), (None, SourceAnswer::None));
     assert_eq!(
-        title::clean_sender(Some("\"Acme Bank.\""), &page),
-        (Some("Acme Bank".to_owned()), SenderAnswer::Found(9))
+        title::clean_source(Some("\"Acme Bank.\""), &page),
+        (Some("Acme Bank".to_owned()), SourceAnswer::Found(9))
     );
 }
 

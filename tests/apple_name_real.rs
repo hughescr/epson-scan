@@ -79,15 +79,15 @@ fn the_apple_model_names_made_up_documents() {
         let file = described(&got);
         eprintln!("{what}: {file} ({:.2} s)", took.as_secs_f64());
         assert!(took < Duration::from_secs(15), "{what}: {took:?}");
-        // Each page prints its issuer at the top: a sender, if there is
+        // Each page prints its issuer at the top: a source, if there is
         // room for it beside the title, is from the page.
-        if let Some(sender) = got.sender.as_deref() {
+        if let Some(source) = got.source.as_deref() {
             assert!(
-                text.to_lowercase().contains(&sender.to_lowercase()),
-                "{what}: {sender}"
+                text.to_lowercase().contains(&source.to_lowercase()),
+                "{what}: {source}"
             );
         }
-        for part in [Some(got.title.as_str()), got.sender.as_deref()]
+        for part in [Some(got.title.as_str()), got.source.as_deref()]
             .into_iter()
             .flatten()
         {
@@ -114,7 +114,7 @@ fn described(got: &namegen::Named) -> String {
     let recorded = RecordedName {
         base: got.title.clone(),
         source: NameSource::Model,
-        sender: got.sender.clone(),
+        document_source: got.source.clone(),
     };
     let when = chrono::FixedOffset::east_opt(0)
         .and_then(|utc| chrono::TimeZone::with_ymd_and_hms(&utc, 2026, 12, 10, 12, 0, 0).single())
@@ -122,17 +122,17 @@ fn described(got: &namegen::Named) -> String {
     name::file_name(&recorded, when, false, 0)
 }
 
-/// The description of a document named `got`: `<Sender> - <Title>`, or the
+/// The description of a document named `got`: `<Source> - <Title>`, or the
 /// title.
 fn description(got: &namegen::Named) -> String {
-    match &got.sender {
-        Some(sender) => format!("{sender}{}{}", name::SEPARATOR, got.title),
+    match &got.source {
+        Some(source) => format!("{source}{}{}", name::SEPARATOR, got.title),
         None => got.title.clone(),
     }
 }
 
 /// A made-up 6-page letter (both sides of 3 sheets) with a large subject
-/// heading and a long sender, of about 280, 290, 510, 165, 350 and 340
+/// heading and a long source, of about 280, 290, 510, 165, 350 and 340
 /// words: the shape of letter whose titles the model wrote too long.
 fn six_page_letter() -> Vec<String> {
     let filler = "Please read this letter carefully and keep it with your important records. \
@@ -212,7 +212,7 @@ fn the_apple_model_names_a_six_page_letter_from_its_first_page() {
 }
 
 /// A made-up hospital letter with a three-line subject heading and a long
-/// sender: the model's first title for it, its heading, is over the 45
+/// source: the model's first title for it, its heading, is over the 45
 /// characters of a description alone.
 const LONG_HEADING_LETTER: &str = "St. Brendan Regional Medical Center Patient Financial Services\n\
 PO Box 4410\nCapital City, ST 00000\nDecember 1, 2026\nJORDAN A SAMPLE\n\
@@ -254,7 +254,7 @@ fn the_apple_model_shortens_its_own_long_title() {
     eprintln!("long heading: {file} ({:.2} s; {sent})", took.as_secs_f64());
     // The first title was too long, so the model was asked to shorten it;
     // whichever way that ended, the document is named within the limit,
-    // the sender only if it fits beside the title.
+    // the source only if it fits beside the title.
     let shortening = sent.shortening.expect("a shortening request was made");
     assert!(shortening.before > name::DESCRIPTION_SOFT, "{sent}");
     assert_eq!(shortening.after, got.title.chars().count());

@@ -502,7 +502,7 @@ fn worst_manifest() -> Manifest {
         name: Some(RecordedName {
             base: name,
             source: NameSource::Explicit,
-            sender: None,
+            document_source: None,
         }),
         // At most 64 printable characters.
         scanner: Some("\"".repeat(64)),
@@ -706,7 +706,7 @@ fn the_manifest_holds_no_page_content_only_counts_and_kinds() {
                 "attempts",
                 "base_name",
                 "name_source",
-                "name_sender",
+                "document_source",
                 "scanner",
                 "intent",
                 "published",
@@ -726,7 +726,7 @@ fn a_cleaned_model_name_reads_back_from_the_manifest_as_it_was_recorded() {
     let mut spool = new_spool(&scratch);
     write_side(&mut spool, Side::A, &jpeg(5), 100);
     let page = "Acme.pdf.pdf Bank \u{3164} Caf\u{e9} Roma \"Quoted\" invoice text";
-    for (raw_title, raw_sender) in [
+    for (raw_title, raw_source) in [
         ("Acme.pdf.pdf.pdf", "Acme.pdf.pdf"),
         ("Invoice .pdf .PDF . .pdf", "Caf\u{e9} Roma.pdf"),
         ("\"\"Quoted\"\".pdf", "\"Quoted\""),
@@ -734,11 +734,11 @@ fn a_cleaned_model_name_reads_back_from_the_manifest_as_it_was_recorded() {
         ("&amp;amp; Report.txt.pdf", "Acme.pdf.pdf"),
     ] {
         let base = title::clean(raw_title).unwrap();
-        let (sender, _) = title::clean_sender(Some(raw_sender), page);
+        let (document_source, _) = title::clean_source(Some(raw_source), page);
         let name = RecordedName {
             base,
             source: NameSource::Model,
-            sender,
+            document_source,
         };
         spool.set_name(name.clone()).unwrap();
         // The manifest reads (a manifest whose name `validate_name` would
@@ -757,12 +757,42 @@ fn the_manifests_debug_shows_no_name() {
         .set_name(RecordedName {
             base: "SECRETTITLE".to_owned(),
             source: NameSource::Model,
-            sender: Some("SECRETSENDER".to_owned()),
+            document_source: Some("SECRETSOURCE".to_owned()),
         })
         .unwrap();
     let shown = format!("{:?}", read_manifest(&scratch));
     assert!(!shown.contains("SECRET"), "{shown}");
     assert!(shown.contains("base_chars: 11"), "{shown}");
+}
+
+#[test]
+fn the_document_source_is_written_under_its_name_and_read_under_the_old_one_too() {
+    use crate::spool::{NameSource, RecordedName};
+    let scratch = Scratch::new("spool-document-source");
+    let mut spool = new_spool(&scratch);
+    write_side(&mut spool, Side::A, &jpeg(5), 100);
+    let name = RecordedName {
+        base: "Notice of Annual Meeting 2026".to_owned(),
+        source: NameSource::Model,
+        document_source: Some("Willow Bend Homeowners Association".to_owned()),
+    };
+    spool.set_name(name.clone()).unwrap();
+    let text = fs::read_to_string(job_dir(&scratch).join(MANIFEST_NAME)).unwrap();
+    let mut doc: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        doc["document_source"],
+        Value::from("Willow Bend Homeowners Association")
+    );
+    assert!(doc.get("name_sender").is_none(), "{doc}");
+    // A manifest written before the key was renamed: its `name_sender` is
+    // the source.
+    let object = doc.as_object_mut().unwrap();
+    let kept = object.remove("document_source").unwrap();
+    object.insert("name_sender".to_owned(), kept);
+    assert_eq!(
+        Manifest::from_json(&doc.to_string()).unwrap().name,
+        Some(name)
+    );
 }
 
 #[test]
@@ -776,41 +806,41 @@ fn the_recorded_name_round_trips_and_an_older_manifest_without_it_still_reads() 
         let name = RecordedName {
             base: "Minutes (2)".to_owned(),
             source,
-            sender: None,
+            document_source: None,
         };
         spool.set_name(name.clone()).unwrap();
         assert_eq!(read_manifest(&scratch).name, Some(name));
     }
-    // A model's name with its sender.
+    // A model's name with its document's source.
     let name = RecordedName {
         base: "Notice of Annual Meeting 2026".to_owned(),
         source: NameSource::Model,
-        sender: Some("Willow Bend Homeowners Association".to_owned()),
+        document_source: Some("Willow Bend Homeowners Association".to_owned()),
     };
     spool.set_name(name.clone()).unwrap();
     assert_eq!(read_manifest(&scratch).name, Some(name));
-    // A version 2 manifest from before the fields existed: no keys at all;
-    // and one from before the sender: the name reads without one.
     let text = fs::read_to_string(job_dir(&scratch).join(MANIFEST_NAME)).unwrap();
     let mut doc: Value = serde_json::from_str(&text).unwrap();
-    let mut no_sender = doc.clone();
-    no_sender.as_object_mut().unwrap().remove("name_sender");
+    // A version 2 manifest from before the fields existed: no keys at all;
+    // and one from before the source: the name reads without one.
+    let mut no_source = doc.clone();
+    no_source.as_object_mut().unwrap().remove("document_source");
     assert_eq!(
-        Manifest::from_json(&no_sender.to_string())
+        Manifest::from_json(&no_source.to_string())
             .unwrap()
             .name
             .unwrap()
-            .sender,
+            .document_source,
         None
     );
     let object = doc.as_object_mut().unwrap();
     object.remove("base_name");
     object.remove("name_source");
-    object.remove("name_sender");
+    object.remove("document_source");
     assert_eq!(Manifest::from_json(&doc.to_string()).unwrap().name, None);
-    // A sender without a name, with a name that is not a model's, or that is
-    // not a valid document name is not a manifest.
-    for (base, source, sender) in [
+    // A source without a name, with a name that is not a model's, or that is
+    // not a valid document name is not a manifest, under either key.
+    for (base, source, document_source) in [
         (Value::Null, Value::Null, Value::from("Acme")),
         (
             Value::from("Title"),
@@ -829,17 +859,19 @@ fn the_recorded_name_round_trips_and_an_older_manifest_without_it_still_reads() 
         ),
         (Value::from("Title"), Value::from("model"), Value::from(5)),
     ] {
-        let mut bad = doc.clone();
-        bad["base_name"] = base;
-        bad["name_source"] = source;
-        bad["name_sender"] = sender;
-        assert!(
-            matches!(
-                Manifest::from_json(&bad.to_string()),
-                Err(SpoolError::Manifest(_))
-            ),
-            "{bad}"
-        );
+        for key in ["document_source", "name_sender"] {
+            let mut bad = doc.clone();
+            bad["base_name"] = base.clone();
+            bad["name_source"] = source.clone();
+            bad[key] = document_source.clone();
+            assert!(
+                matches!(
+                    Manifest::from_json(&bad.to_string()),
+                    Err(SpoolError::Manifest(_))
+                ),
+                "{bad}"
+            );
+        }
     }
     // One without the other, an unknown source, or a name that is not a
     // valid document name is not a manifest.

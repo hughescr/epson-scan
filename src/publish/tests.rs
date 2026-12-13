@@ -351,16 +351,16 @@ fn the_intent_is_recorded_for_the_free_name_just_before_the_rename() {
 #[test]
 fn a_publish_with_candidates_takes_the_first_free_one_of_its_own_names() {
     let dir = Scratch::new("candidates");
-    fs::write(dir.path("Long Sender - Title.pdf"), "taken").unwrap();
+    fs::write(dir.path("Long Source - Title.pdf"), "taken").unwrap();
     fs::write(dir.path("Title-1.pdf"), "taken").unwrap();
-    let s = staged(&dir, "Long Sender - Title.pdf", "new");
+    let s = staged(&dir, "Long Source - Title.pdf", "new");
     let mut asked = Vec::new();
     let path = s
         .publish_candidates_with(
             &mut |n| {
                 asked.push(n);
                 if n == 0 {
-                    dir.path("Long Sender - Title.pdf")
+                    dir.path("Long Source - Title.pdf")
                 } else {
                     // A name that gives up words to make room for its number.
                     dir.path(&format!("Title-{n}.pdf"))
@@ -373,7 +373,7 @@ fn a_publish_with_candidates_takes_the_first_free_one_of_its_own_names() {
     assert_eq!(asked, [0, 1, 2]);
     assert_eq!(fs::read_to_string(&path).unwrap(), "new");
     assert_eq!(
-        fs::read_to_string(dir.path("Long Sender - Title.pdf")).unwrap(),
+        fs::read_to_string(dir.path("Long Source - Title.pdf")).unwrap(),
         "taken"
     );
 }

@@ -1,4 +1,4 @@
-//! The answer: a title and a sender, each cleaned for use in a file name.
+//! The answer: a title and a source, each cleaned for use in a file name.
 //! The answer is untrusted.
 //!
 //! A reader model answers one JSON object `{"title":"...","source":"..."}`
@@ -9,13 +9,13 @@
 //! is not a string (or `null` for the source) make the answer invalid.
 //! Apple's model answers two lines of plain text, `Title: ...` and `Source:
 //! ...` ([`parse_lines`]). [`clean`] then turns the title into a file name
-//! part or refuses it, and [`clean_sender`] does the same for the sender,
-//! which is never a reason to refuse the name: a sender that cannot be used
-//! is no sender.
+//! part or refuses it, and [`clean_source`] does the same for the source,
+//! which is never a reason to refuse the name: a source that cannot be used
+//! is no source.
 
 use serde_json::Value;
 
-use super::{Failure, sender};
+use super::{Failure, source};
 use crate::scan::name::{MAX_NAME_BYTES, fit_description, validate_name};
 use crate::tiebreak::answer::unfence;
 
@@ -27,7 +27,7 @@ pub const MAX_REPLY: usize = 8 * 1024;
 /// that a title that fits can always be the whole description.
 pub const MAX_CHARS: usize = crate::scan::name::DESCRIPTION_CHARS;
 
-/// The title and the sender (`None`: not given) of a reader model's reply,
+/// The title and the source (`None`: not given) of a reader model's reply,
 /// as written: untrusted, not yet cleaned.
 ///
 /// # Errors
@@ -56,18 +56,18 @@ pub fn parse(reply: &str) -> Result<(String, Option<String>), Failure> {
     Ok((title, source))
 }
 
-/// The title and the sender (`None`: not given) of Apple's plain-text
+/// The title and the source (`None`: not given) of Apple's plain-text
 /// answer, as written: untrusted, not yet cleaned.
 ///
 /// The answer is asked for as two lines, `Title: ...` and `Source: ...`.
 /// Blank lines, a `-` or `*` list mark and `**` around a line or a label are
 /// ignored. A line labelled `Title:` (or a title label of another language,
 /// [`TITLE_LABELS`]) is the title, one labelled `Source:`, `Sender:` or
-/// `From:` (or [`SOURCE_LABELS`]) the sender, in any case. A label with
+/// `From:` (or [`SOURCE_LABELS`]) the source, in any case. A label with
 /// nothing after it gives its value to the next line if that line has no
 /// label (`Title:` on a line of its own, the title below it); otherwise the
 /// value is absent. Without labels the first line is the title and the
-/// second the sender; when no label is known but every line (two or more)
+/// second the source; when no label is known but every line (two or more)
 /// opens with one word and a colon, that word is taken for a label of
 /// another language and left out. Any other line is ignored.
 #[must_use]
@@ -238,15 +238,15 @@ impl std::fmt::Debug for Cleaned {
 /// room in the file name, [`MAX_CHARS`] or less with a suffix) and
 /// [`MAX_NAME_BYTES`] bytes, and for a title over either limit also the
 /// whole cleaned title, so that a model can be asked to shorten it. With
-/// `sender`, the sender the model named (cleaned), the title is left without
-/// it where the model repeated it at its end or start ([`without_sender`]).
+/// `source`, the source the model named (cleaned), the title is left without
+/// it where the model repeated it at its end or start ([`without_source`]).
 /// Every rule is applied as [`clean`] applies it: a title that [`clean`]
 /// refuses is refused here.
 ///
 /// # Errors
 /// As [`clean`].
-pub fn clean_long(raw: &str, sender: Option<&str>, room: usize) -> Result<Cleaned, Failure> {
-    let (whole, lead_in) = title_text(raw, sender)?;
+pub fn clean_long(raw: &str, source: Option<&str>, room: usize) -> Result<Cleaned, Failure> {
+    let (whole, lead_in) = title_text(raw, source)?;
     let over = !fits(&whole, room);
     let title = if over {
         // At a word boundary, in characters and then in bytes; cleaned again
@@ -286,7 +286,7 @@ pub fn clean_within(raw: &str, room: usize) -> Result<String, Failure> {
     check(&whole)
 }
 
-/// As [`clean_long`] without a sender, for a model's shortening of a
+/// As [`clean_long`] without a source, for a model's shortening of a
 /// title: a title over `room` characters or [`MAX_NAME_BYTES`] bytes is cut
 /// at a word boundary ([`cut`]), not refused, and `<` or `>` anywhere in it
 /// refuses it, also in the part the cut leaves out.
@@ -309,14 +309,14 @@ pub fn cleaned_chars(raw: &str) -> Option<usize> {
 
 /// `raw` cleaned as a title before any length rule ([`normalise`]), without
 /// an opening that describes the scan ([`after_lead_in`]) and without
-/// `sender` where the model repeated it ([`without_sender`]); and whether an
+/// `source` where the model repeated it ([`without_source`]); and whether an
 /// opening was removed. Each removal is cleaned again, until nothing
 /// changes (every step only shortens the text).
 ///
 /// # Errors
 /// As [`normalise`], and [`Rule::ScanOnly`] for a title that only
 /// describes the scan.
-fn title_text(raw: &str, sender: Option<&str>) -> Result<(String, bool), Failure> {
+fn title_text(raw: &str, source: Option<&str>) -> Result<(String, bool), Failure> {
     let mut text = normalise(raw)?;
     let mut lead_in = false;
     loop {
@@ -325,8 +325,8 @@ fn title_text(raw: &str, sender: Option<&str>) -> Result<(String, bool), Failure
             text = normalise(rest).map_err(|_| Failure::RejectedTitle(Rule::ScanOnly))?;
             continue;
         }
-        if let Some(sender) = sender {
-            let without = without_sender(&text, sender);
+        if let Some(source) = source {
+            let without = without_source(&text, source);
             if without != text {
                 text = normalise(&without)?;
                 continue;
@@ -422,68 +422,68 @@ pub fn after_lead_in(title: &str) -> Option<&str> {
     Some(rest.trim_start_matches([' ', '-']))
 }
 
-/// What the model's sender answer came to: a category only, never text.
+/// What the model's source answer came to: a category only, never text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SenderAnswer {
-    /// The model named no sender (an empty answer or none).
+pub enum SourceAnswer {
+    /// The model named no source (an empty answer or none).
     None,
     /// It wrote something that stands in for a name or cannot be part of a
-    /// file name ([`sender::is_placeholder`], angle brackets, an invalid
-    /// name): it counts as no sender.
+    /// file name ([`source::is_placeholder`], angle brackets, an invalid
+    /// name): it counts as no source.
     Unusable,
     /// It wrote a name with a word that the text it was given does not have
-    /// ([`sender::on_page`]): made up, so it counts as no sender.
+    /// ([`source::on_page`]): made up, so it counts as no source.
     NotOnPage,
-    /// A sender of this many characters, once cleaned.
+    /// A source of this many characters, once cleaned.
     Found(usize),
 }
 
-/// `raw`, a model's sender answer for a request that sent `page`, as the
-/// sender part of a file name: cleaned as [`clean`] cleans a title (no
+/// `raw`, a model's source answer for a request that sent `page`, as the
+/// source part of a file name: cleaned as [`clean`] cleans a title (no
 /// length rule: the name is fitted later, [`crate::scan::name::fit`]), and
 /// `None` with the category when it is empty, stands in for a name
-/// ([`sender::is_placeholder`]: brackets, stars, `Unknown`, `N/A`,
+/// ([`source::is_placeholder`]: brackets, stars, `Unknown`, `N/A`,
 /// a role or department with no name), is not a valid `--name`, or has a
-/// word that `page` does not have ([`sender::on_page`]). The title is never
-/// refused for its sender.
+/// word that `page` does not have ([`source::on_page`]). The title is never
+/// refused for its source.
 #[must_use]
-pub fn clean_sender(raw: Option<&str>, page: &str) -> (Option<String>, SenderAnswer) {
+pub fn clean_source(raw: Option<&str>, page: &str) -> (Option<String>, SourceAnswer) {
     let Some(raw) = raw.filter(|r| !r.trim().is_empty()) else {
-        return (None, SenderAnswer::None);
+        return (None, SourceAnswer::None);
     };
     // Before cleaning, which takes brackets off a capitalised title: around
-    // a sender they mark a placeholder (`<Company Name>`), even a
+    // a source they mark a placeholder (`<Company Name>`), even a
     // capitalised one.
-    if sender::is_placeholder(raw) {
-        return (None, SenderAnswer::Unusable);
+    if source::is_placeholder(raw) {
+        return (None, SourceAnswer::Unusable);
     }
     let Ok(whole) = normalise(raw) else {
-        return (None, SenderAnswer::None);
+        return (None, SourceAnswer::None);
     };
-    if sender::is_placeholder(&whole) || refuse_markup(&whole).is_err() {
-        return (None, SenderAnswer::Unusable);
+    if source::is_placeholder(&whole) || refuse_markup(&whole).is_err() {
+        return (None, SourceAnswer::Unusable);
     }
     let Ok(name) = check(&whole) else {
-        return (None, SenderAnswer::Unusable);
+        return (None, SourceAnswer::Unusable);
     };
-    if !sender::on_page(&name, page) {
-        return (None, SenderAnswer::NotOnPage);
+    if !source::on_page(&name, page) {
+        return (None, SourceAnswer::NotOnPage);
     }
     let chars = name.chars().count();
-    (Some(name), SenderAnswer::Found(chars))
+    (Some(name), SourceAnswer::Found(chars))
 }
 
-/// `title` without the sender the model repeated at its end after `from`,
-/// `at` or `by` (`Receipt for purchases at Greenleaf Market` with the sender
+/// `title` without the source the model repeated at its end after `from`,
+/// `at` or `by` (`Receipt for purchases at Greenleaf Market` with the source
 /// `Greenleaf Market` becomes `Receipt for purchases`) or at its start
-/// (`Pay Station Receipt` with the sender `Pay Station` becomes `Receipt`),
+/// (`Pay Station Receipt` with the source `Pay Station` becomes `Receipt`),
 /// letter case aside; unchanged if nothing else would be left.
 #[must_use]
-pub fn without_sender(title: &str, sender: &str) -> String {
+pub fn without_source(title: &str, source: &str) -> String {
     // Compared in lower case only where that keeps every byte offset.
     let lower = title.to_lowercase();
-    let name = sender.to_lowercase();
-    if lower.len() != title.len() || name.len() != sender.len() {
+    let name = source.to_lowercase();
+    if lower.len() != title.len() || name.len() != source.len() {
         return title.to_owned();
     }
     for joint in [" from ", " at ", " by "] {
@@ -644,7 +644,7 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Words that do not end a shortened title or sender: a cut after one of
+/// Words that do not end a shortened title or source: a cut after one of
 /// them reads as cut.
 pub(crate) const DANGLING: [&str; 16] = [
     "a", "an", "and", "at", "by", "for", "from", "in", "of", "on", "or", "the", "to", "under",
@@ -661,7 +661,7 @@ pub fn cut(title: &str, room: usize) -> String {
     if title.chars().count() <= room {
         return title.to_owned();
     }
-    let words = sender::cut_words(title, room);
+    let words = source::cut_words(title, room);
     if words.is_empty() {
         title
             .chars()

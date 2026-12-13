@@ -1,15 +1,15 @@
-//! The sender part of a model-written name (`<Sender> - <Title>`): which
-//! answers count as no sender, and how a sender is shortened to make room
+//! The source part of a model-written name (`<Source> - <Title>`): which
+//! answers count as no source, and how a source is shortened to make room
 //! for the title ([`shorten`]).
 //!
 //! The model is asked for the document's source (who sent or issued it) as a
 //! separate answer, and may leave it empty. An answer that only stands in
-//! for a name is no sender ([`is_placeholder`]): a copied placeholder or
+//! for a name is no source ([`is_placeholder`]): a copied placeholder or
 //! form field (angle or square brackets, `&lt;`, a card number's stars), a word
 //! such as `Unknown`
 //! or `N/A`, or a role or a department with no name in it (`Employer`,
 //! `Clinic`, `Customer Care Department`: [`has_name`]). These lists come
-//! from what Apple's model wrote for made-up documents without a sender.
+//! from what Apple's model wrote for made-up documents without a source.
 
 use std::collections::HashSet;
 
@@ -18,16 +18,16 @@ use unicode_normalization::char::is_combining_mark;
 
 use super::title::DANGLING;
 
-/// The fewest characters a sender shortened by [`shorten`] may keep: a
-/// shorter remnant (`St.`, `Bank`) says less than no sender.
+/// The fewest characters a source shortened by [`shorten`] may keep: a
+/// shorter remnant (`St.`, `Bank`) says less than no source.
 pub const MIN_CHARS: usize = 6;
 
-/// The fewest words a sender cut at a word boundary by [`shorten`] may keep.
+/// The fewest words a source cut at a word boundary by [`shorten`] may keep.
 pub const MIN_CUT_WORDS: usize = 2;
 
-/// Whole answers that mean "no sender" (compared in lower case, without
+/// Whole answers that mean "no source" (compared in lower case, without
 /// surrounding punctuation).
-const NO_SENDER: [&str; 23] = [
+const NO_SOURCE: [&str; 23] = [
     "unknown",
     "unknown sender",
     "unknown source",
@@ -54,7 +54,7 @@ const NO_SENDER: [&str; 23] = [
 ];
 
 /// Words that name a role, a kind of organisation or a part of one, never an
-/// organisation or a person by itself. A sender made only of these and of
+/// organisation or a person by itself. A source made only of these and of
 /// connecting words ([`DANGLING`]) names no one.
 const GENERIC: [&str; 98] = [
     "account",
@@ -158,7 +158,7 @@ const GENERIC: [&str; 98] = [
 ];
 
 /// Legal forms, and the department words that may end an organisation's
-/// name, that [`shorten`] drops from the end of a sender while a name
+/// name, that [`shorten`] drops from the end of a source while a name
 /// remains (`Brightline Staffing Partners LLC` becomes `Brightline Staffing
 /// Partners`).
 const TRAILING: [&str; 30] = [
@@ -195,7 +195,7 @@ const TRAILING: [&str; 30] = [
 ];
 
 /// Legal forms of an organisation, in lower case without the punctuation
-/// around them: [`short_form`] drops them from the end of a sender
+/// around them: [`short_form`] drops them from the end of a source
 /// (`Brightline Staffing Partners LLC` is `Brightline Staffing Partners`).
 /// Words that are part of a name as often as they are a legal form
 /// (`Company`, `Corporation`, `Co`) are not among them.
@@ -221,14 +221,14 @@ const LEGAL: [&str; 19] = [
     "s.a",
 ];
 
-/// `sender` without the legal forms at its end ([`LEGAL`]: `Inc.`, `LLC`,
+/// `source` without the legal forms at its end ([`LEGAL`]: `Inc.`, `LLC`,
 /// `Ltd`, `GmbH`, ...) and the comma or `&` before them, while a word that
 /// names someone remains ([`has_name`]); `None` when it has none to drop.
-/// Nothing else of the name changes: a sender such as `Department of Labor
+/// Nothing else of the name changes: a source such as `Department of Labor
 /// and Industries` has no short form.
 #[must_use]
-pub fn short_form(sender: &str) -> Option<String> {
-    let mut words: Vec<&str> = sender.split_whitespace().collect();
+pub fn short_form(source: &str) -> Option<String> {
+    let mut words: Vec<&str> = source.split_whitespace().collect();
     let whole = words.len();
     while words.len() > 1
         && LEGAL.contains(&bare(words[words.len() - 1]).as_str())
@@ -239,33 +239,33 @@ pub fn short_form(sender: &str) -> Option<String> {
     (words.len() < whole).then(|| trim_dangling(&words))
 }
 
-/// What became of a sender beside the final title ([`place`]): a category
+/// What became of a source beside the final title ([`place`]): a category
 /// and counts only, never text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Placed {
-    /// `<Sender> - <Title>` is within the room: the sender is kept whole.
+    /// `<Source> - <Title>` is within the room: the source is kept whole.
     Whole,
-    /// The sender is too long, its short form ([`short_form`]) is not: the
+    /// The source is too long, its short form ([`short_form`]) is not: the
     /// short form, from the first count of characters to the second.
     ShortForm(usize, usize),
-    /// Neither fits beside the title: the name has no sender (it had this
+    /// Neither fits beside the title: the name has no source (it had this
     /// many characters).
     LeftOut(usize),
 }
 
-/// The sender of a name whose final title is `title`, for a description of
-/// at most `room` characters ([`crate::scan::name::soft_room`]): `sender`
-/// when `<Sender> - <Title>` is within `room`, else its short form
+/// The source of a name whose final title is `title`, for a description of
+/// at most `room` characters ([`crate::scan::name::soft_room`]): `source`
+/// when `<Source> - <Title>` is within `room`, else its short form
 /// ([`short_form`]) when that is, else none. The title always wins.
 #[must_use]
-pub fn place(sender: &str, title: &str, room: usize) -> (Option<String>, Placed) {
+pub fn place(source: &str, title: &str, room: usize) -> (Option<String>, Placed) {
     let beside = title.chars().count() + crate::scan::name::SEPARATOR.len();
     let fits = |s: &str| beside + s.chars().count() <= room;
-    let chars = sender.chars().count();
-    if fits(sender) {
-        return (Some(sender.to_owned()), Placed::Whole);
+    let chars = source.chars().count();
+    if fits(source) {
+        return (Some(source.to_owned()), Placed::Whole);
     }
-    match short_form(sender).filter(|short| !short.is_empty() && fits(short)) {
+    match short_form(source).filter(|short| !short.is_empty() && fits(short)) {
         Some(short) => {
             let after = short.chars().count();
             (Some(short), Placed::ShortForm(chars, after))
@@ -280,15 +280,15 @@ fn bare(word: &str) -> String {
         .to_lowercase()
 }
 
-/// Whether `sender` (cleaned) only stands in for a name: brackets of any
-/// kind or their escaped forms, a label copied with it (`Sender: ...`), one
-/// of the words for "no sender", or no word that names anyone
+/// Whether `source` (cleaned) only stands in for a name: brackets of any
+/// kind or their escaped forms, a label copied with it (`Source: ...`), one
+/// of the words for "no source", or no word that names anyone
 /// ([`has_name`]).
 #[must_use]
-pub fn is_placeholder(sender: &str) -> bool {
-    let lower = sender.to_lowercase();
+pub fn is_placeholder(source: &str) -> bool {
+    let lower = source.to_lowercase();
     // A card number's stars is no name either.
-    if sender.contains(['<', '>', '[', ']', '{', '}', '*'])
+    if source.contains(['<', '>', '[', ']', '{', '}', '*'])
         || lower.contains("&lt;")
         || lower.contains("&gt;")
     {
@@ -303,7 +303,7 @@ pub fn is_placeholder(sender: &str) -> bool {
         return true;
     }
     let whole = lower.trim_matches(|c: char| !c.is_alphanumeric() && c != '-');
-    NO_SENDER.contains(&whole) || !has_name(sender)
+    NO_SOURCE.contains(&whole) || !has_name(source)
 }
 
 /// Whether `text` has a word that is neither a generic word ([`GENERIC`])
@@ -315,8 +315,8 @@ pub fn has_name(text: &str) -> bool {
         .any(|w| !w.is_empty() && !GENERIC.contains(&w.as_str()) && !DANGLING.contains(&w.as_str()))
 }
 
-/// Whether every word of `sender` (a run of letters and digits) is a word of
-/// `page`, the text the model was given: a sender is copied from the page,
+/// Whether every word of `source` (a run of letters and digits) is a word of
+/// `page`, the text the model was given: a source is copied from the page,
 /// and a name with a word the page does not have was made up (measured:
 /// `Home Depot` for an assembly sheet that names no shop) or reworded.
 ///
@@ -327,12 +327,12 @@ pub fn has_name(text: &str) -> bool {
 /// A word in a script written without spaces between words (Chinese,
 /// Japanese, Thai, Lao, Khmer, Myanmar) need only be part of the page's
 /// text, its white space left out, since such a page has no word boundaries
-/// to compare. A sender of connecting words only (`&`, `of the`) names no
+/// to compare. A source of connecting words only (`&`, `of the`) names no
 /// one and is not on the page.
 #[must_use]
-pub fn on_page(sender: &str, page: &str) -> bool {
-    let sender = fold(sender);
-    let wanted: Vec<&str> = words(&sender).collect();
+pub fn on_page(source: &str, page: &str) -> bool {
+    let source = fold(source);
+    let wanted: Vec<&str> = words(&source).collect();
     if wanted.iter().all(|w| DANGLING.contains(w)) {
         return false;
     }
@@ -419,7 +419,7 @@ fn unspaced(c: char) -> bool {
     )
 }
 
-/// `sender` within `room` characters, or `None` when what would be left of
+/// `source` within `room` characters, or `None` when what would be left of
 /// it is not worth keeping. In order, until it fits:
 ///
 /// 1. as it is;
@@ -433,16 +433,16 @@ fn unspaced(c: char) -> bool {
 ///    words must be left: one word cut from a longer name is a fragment
 ///    (`Municipal`, `Mountain`).
 ///
-/// A shortened sender (steps 2 to 4) must keep [`MIN_CHARS`] characters and
+/// A shortened source (steps 2 to 4) must keep [`MIN_CHARS`] characters and
 /// a word that names someone ([`has_name`]); otherwise `None`.
 #[must_use]
-pub fn shorten(sender: &str, room: usize) -> Option<String> {
+pub fn shorten(source: &str, room: usize) -> Option<String> {
     let fits = |s: &str| s.chars().count() <= room;
-    if fits(sender) {
-        return Some(sender.to_owned());
+    if fits(source) {
+        return Some(source.to_owned());
     }
     let useful = |s: &str| s.chars().count() >= MIN_CHARS && has_name(s);
-    let mut text = sender.split(',').next().unwrap_or(sender).trim().to_owned();
+    let mut text = source.split(',').next().unwrap_or(source).trim().to_owned();
     if fits(&text) {
         return useful(&text).then_some(text);
     }

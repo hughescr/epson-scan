@@ -2234,7 +2234,7 @@ fn an_apple_title_rejected_from_the_first_page_is_asked_again_with_the_next() {
     assert!(
         ran.stderr.contains(
             "name: model (sent pages 1 and 2 of 2, 125 characters, 600 tokens; picture: sent; \
-             second attempt, page 1 alone failed: rejected title: angle brackets; sender: kept, \
+             second attempt, page 1 alone failed: rejected title: angle brackets; source: kept, \
              13 characters; title: 9 characters)"
         ),
         "{}",
@@ -2278,7 +2278,7 @@ fn an_apple_title_over_the_limit_is_shortened_by_a_second_request() {
     let mut s = settings(&d.out);
     s.name_model = Some(&namer);
     let ran = run(spool, complete(), &s, &vision);
-    // The title was over the limit: shortened, and the sender does not fit
+    // The title was over the limit: shortened, and the source does not fit
     // beside the shorter title.
     assert_eq!(
         d.out_names(),
@@ -2289,7 +2289,7 @@ fn an_apple_title_over_the_limit_is_shortened_by_a_second_request() {
     assert_eq!(bridge.calls(), 2);
     assert!(
         ran.stderr.contains(
-            "; sender: left out, 23 characters (over 45 characters beside the title); title: 92 \
+            "; source: left out, 23 characters (over 45 characters beside the title); title: 92 \
              to 42 characters, shortening call: accepted)"
         ),
         "{}",
@@ -2393,7 +2393,7 @@ fn a_taken_model_name_is_numbered_and_the_other_file_is_untouched() {
 }
 
 #[test]
-fn a_readers_and_apples_sender_and_title_make_the_same_name() {
+fn a_readers_and_apples_source_and_title_make_the_same_name() {
     use crate::namegen::testkit::FakeBridge;
     // A reader model (`claude:` and the like) answers JSON; Apple's two
     // lines. The page prints the source, `Café Roma`.
@@ -2410,7 +2410,7 @@ fn a_readers_and_apples_sender_and_title_make_the_same_name() {
         );
         assert!(
             ran.stderr
-                .contains("; sender: kept, 9 characters; title: 7 characters)"),
+                .contains("; source: kept, 9 characters; title: 7 characters)"),
             "{}",
             ran.stderr
         );
@@ -2420,9 +2420,9 @@ fn a_readers_and_apples_sender_and_title_make_the_same_name() {
 }
 
 #[test]
-fn a_taken_name_at_the_namers_limit_keeps_its_sender_beside_its_number() {
+fn a_taken_name_at_the_namers_limit_keeps_its_source_beside_its_number() {
     // 9 + 3 + 33: the namer's whole 45 characters, well within the file
-    // name's 80, so `-1` takes nothing from the sender or the title.
+    // name's 80, so `-1` takes nothing from the source or the title.
     let title = "Invoice for Catering Services Tab";
     assert_eq!(title.chars().count(), 33);
     let d = dirs();
@@ -2450,7 +2450,7 @@ fn a_taken_name_at_the_namers_limit_keeps_its_sender_beside_its_number() {
     // the words.
     assert!(
         ran.stderr
-            .contains("; sender: kept, 9 characters; title: 33 characters)"),
+            .contains("; source: kept, 9 characters; title: 33 characters)"),
         "{}",
         ran.stderr
     );
@@ -2468,7 +2468,7 @@ fn many_taken_names_keep_every_message_free_of_the_title() {
             &RecordedName {
                 base: title.to_owned(),
                 source: NameSource::Model,
-                sender: None,
+                document_source: None,
             },
             crate::scan::name::local_now(),
             false,
@@ -2505,7 +2505,7 @@ fn a_job_with_a_recorded_name_publishes_under_exactly_that_name_and_never_asks_t
             .set_name(RecordedName {
                 base: base.to_owned(),
                 source: NameSource::Model,
-                sender: None,
+                document_source: None,
             })
             .unwrap();
         let mut s = settings(&d.out);
@@ -2536,7 +2536,7 @@ fn a_recorded_name_of_an_incomplete_job_gets_one_suffix() {
         .set_name(RecordedName {
             base: "Recorded Title".to_owned(),
             source: NameSource::Model,
-            sender: None,
+            document_source: None,
         })
         .unwrap();
     let mut s = settings(&d.out);
@@ -2748,7 +2748,7 @@ fn a_job_that_did_not_publish_keeps_its_model_name_for_the_next_start() {
         Some(RecordedName {
             base: "ZEBRAFISHTITLE Statement".to_owned(),
             source: NameSource::Model,
-            sender: None,
+            document_source: None,
         })
     );
     assert!(m.intent.is_none());
@@ -2900,7 +2900,7 @@ fn the_longest_description_and_every_suffix_fit_a_file_name() {
         .set_name(RecordedName {
             base: title.clone(),
             source: NameSource::Model,
-            sender: None,
+            document_source: None,
         })
         .unwrap();
     let ran = run(spool, failed(Failure::Stalled), &settings(&d.out), &vision);

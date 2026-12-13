@@ -22,7 +22,7 @@
 //! | `appear_settle_seconds` | wait, before scanning, after the scanner first appears on the network with paper already loaded; 0 scans at once (`--appear-settle`) | 0 |
 //! | `notify` | macOS notifications | false |
 //! | `workers`, `reader_timeout_seconds`, `allow_remote_readers` | as the flags | 8, 120, false |
-//! | `name_model` | `--name-model`: `apple` (Apple's model on this Mac), `none` (off) or a reader spec for the model that writes document names, title and sender (see [`crate::namegen`]); an explicit `null` means `none` | `apple` |
+//! | `name_model` | `--name-model`: `apple` (Apple's model on this Mac), `none` (off) or a reader spec for the model that writes document names, title and source (see [`crate::namegen`]); an explicit `null` means `none` | `apple` |
 //! | `name_context` | `first-page` or `none` (`none` turns it off) | `first-page` |
 //! | `name_timeout_seconds` | the deadline of each naming request, 5 to 300 | 15 for `apple`, 30 for a reader model |
 //! | `name_input` | `--name-input`: what the naming request to Apple's model carries: `image+text` (the picture of the first page and the page text; without a picture the model takes, text alone) or `text` (the page text alone); the shortening request always carries the text alone (see [`crate::namegen::NameInput::from_setting`]) | `image+text` |

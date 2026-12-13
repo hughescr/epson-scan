@@ -24,15 +24,16 @@
 //!   (`open`, or the terminal `held`, `all-blank`, `published`), how many
 //!   processing attempts have not ended, the chosen base name and its source
 //!   (`base_name`, `name_source`: `explicit`, `model` or `default`, and for a
-//!   model's name the sender it named, `name_sender`; recorded before
-//!   anything is staged, optional so that a version 2 manifest written
-//!   before these fields existed still reads; a `scand` from before
-//!   `name_sender` ignores that key, so a job it finishes is published
-//!   under the title alone, without the sender), the scanner's make and model
+//!   model's name the document's source it named, `document_source`, read
+//!   from `name_sender` in a manifest written before the key was renamed;
+//!   recorded before anything is staged, optional so that a version 2
+//!   manifest written before these fields existed still reads; a `scand`
+//!   from before `document_source` ignores that key, so a job it finishes is
+//!   published under the title alone, without the source), the scanner's make and model
 //!   as it reported them (`scanner`, optional), the publish intent (the name
 //!   about to be taken and the PDF's SHA-256 and length), the published path,
 //!   and per side its index, sheet, face (`front` or `back`), byte length,
-//!   `complete` and `blank`. Apart from a base name, sender and paths that a
+//!   `complete` and `blank`. Apart from a base name, source and paths that a
 //!   model wrote from the first page (`name_source` `model`), it holds counts and
 //!   kinds only, never text from a page. A side's file name is never stored:
 //!   it is derived from its index.
@@ -288,16 +289,18 @@ impl NameSource {
 /// a recovered job publishes under exactly this name and never asks a model
 /// again. `base` is the text the source gives: the `--name` for
 /// [`NameSource::Explicit`], the description (a model's title) for
-/// [`NameSource::Model`], `Scan` for [`NameSource::Default`]; `sender` is
-/// the sender a model named, if any (only with [`NameSource::Model`]).
+/// [`NameSource::Model`], `Scan` for [`NameSource::Default`];
+/// `document_source` is the organisation or person a model named as the
+/// document's source, if any (only with [`NameSource::Model`]). `source` says
+/// where the name came from, `document_source` where the document came from.
 /// [`crate::scan::name::file_name`] makes the file name from them and the
 /// job's start, which the manifest also keeps. `Debug` shows sizes only: a
-/// model's title and sender are document text.
+/// model's title and source are document text.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RecordedName {
     pub base: String,
     pub source: NameSource,
-    pub sender: Option<String>,
+    pub document_source: Option<String>,
 }
 
 impl std::fmt::Debug for RecordedName {
@@ -306,8 +309,8 @@ impl std::fmt::Debug for RecordedName {
             .field("base_chars", &self.base.chars().count())
             .field("source", &self.source)
             .field(
-                "sender_chars",
-                &self.sender.as_ref().map(|s| s.chars().count()),
+                "document_source_chars",
+                &self.document_source.as_ref().map(|s| s.chars().count()),
             )
             .finish()
     }
@@ -573,7 +576,7 @@ pub fn sheet_pairs(sides: &[SideRecord]) -> SheetPairs {
 
 /// The manifest's content. `Debug` shows the name, the intent and the
 /// published path by their sizes only: each may hold a model's title and
-/// sender, which are document text.
+/// source, which are document text.
 #[derive(Clone, PartialEq)]
 pub struct Manifest {
     pub job_id: String,
@@ -700,7 +703,7 @@ impl Manifest {
             "attempts": self.attempts,
             "base_name": self.name.as_ref().map(|n| n.base.as_str()),
             "name_source": self.name.as_ref().map(|n| n.source.name()),
-            "name_sender": self.name.as_ref().and_then(|n| n.sender.as_deref()),
+            "document_source": self.name.as_ref().and_then(|n| n.document_source.as_deref()),
             "scanner": self.scanner,
             "intent": self.intent.as_ref().map(|i| json!({
                 "path": i.path.to_string_lossy(),
@@ -827,16 +830,35 @@ impl Manifest {
     }
 }
 
+/// The manifest key of the document's source as written before it was
+/// called the source: read when [`DOCUMENT_SOURCE`] is absent, so that a job
+/// spooled by an earlier `scand` keeps its source; never written.
+const OLD_DOCUMENT_SOURCE: &str = "name_sender";
+
+/// The manifest key of the document's source (the organisation or person a
+/// model named).
+const DOCUMENT_SOURCE: &str = "document_source";
+
+/// The manifest's document source: [`DOCUMENT_SOURCE`], or the older
+/// [`OLD_DOCUMENT_SOURCE`] when that is absent.
+fn document_source_from_json(doc: &Value) -> Result<Option<String>, SpoolError> {
+    match optional_string(doc, DOCUMENT_SOURCE)? {
+        Some(source) => Ok(Some(source)),
+        None => optional_string(doc, OLD_DOCUMENT_SOURCE),
+    }
+}
+
 /// The manifest's `base_name` and `name_source`: both or neither, the name a
 /// valid document name.
 fn recorded_name_from_json(doc: &Value) -> Result<Option<RecordedName>, SpoolError> {
+    let document_source = document_source_from_json(doc)?;
     match (
         optional_string(doc, "base_name")?,
         optional_string(doc, "name_source")?,
     ) {
         (None, None) => {
-            if optional_string(doc, "name_sender")?.is_some() {
-                return Err(bad("name_sender comes with a base_name"));
+            if document_source.is_some() {
+                return Err(bad("document_source comes with a base_name"));
             }
             Ok(None)
         }
@@ -846,20 +868,19 @@ fn recorded_name_from_json(doc: &Value) -> Result<Option<RecordedName>, SpoolErr
                 return Err(bad("base_name is not a valid document name"));
             }
             let source = NameSource::from_name(&source)?;
-            let sender = optional_string(doc, "name_sender")?;
-            match &sender {
+            match &document_source {
                 Some(_) if source != NameSource::Model => {
-                    return Err(bad("name_sender comes with a model's name only"));
+                    return Err(bad("document_source comes with a model's name only"));
                 }
-                Some(sender) if !valid(sender) => {
-                    return Err(bad("name_sender is not a valid document name"));
+                Some(document) if !valid(document) => {
+                    return Err(bad("document_source is not a valid document name"));
                 }
                 _ => {}
             }
             Ok(Some(RecordedName {
                 base,
                 source,
-                sender,
+                document_source,
             }))
         }
         _ => Err(bad("base_name and name_source come together")),

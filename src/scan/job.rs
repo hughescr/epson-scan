@@ -1064,7 +1064,7 @@ impl Job<'_, '_> {
         // (the published path, or the name an error is about).
         let mut first = None;
         let mut last = None;
-        // The name for each try: a model's name gives up sender characters,
+        // The name for each try: a model's name gives up source characters,
         // then title characters, to make room for its number.
         let published = staged.publish_candidates_with(
             &mut |n| {
@@ -1155,18 +1155,19 @@ impl Job<'_, '_> {
     }
 
     /// The document's name as chosen, and where it came from
-    /// ([`RecordedName`]: the text, the sender and the source; the file name
+    /// ([`RecordedName`]: the text, the document's source and where the name
+    /// came from; the file name
     /// follows from them and the scan time, see [`file_name`]). In order:
     ///
     /// 1. the name the job recorded in its manifest
     ///    ([`Spool::set_name`], written before anything was staged), used
     ///    exactly: no model is called again;
     /// 2. `--name`, if given: no model is called;
-    /// 3. with a name model, its title and sender as the description; the
+    /// 3. with a name model, its title and source as the description; the
     ///    log line says `name: model (<counts>)`: how much text was sent,
-    ///    whether a sender was found and whether the file name (of an
+    ///    whether a source was found and whether the file name (of an
     ///    `incomplete` document or not, before any number) keeps it whole,
-    ///    shortened or not at all, the characters of sender and title before
+    ///    shortened or not at all, the characters of source and title before
     ///    and after, and how a shortening call ended if one was made
     ///    ([`crate::namegen::Sent::outcome`]); or `name: default (<category>;
     ///    <counts>)` when the model gave nothing usable
@@ -1201,7 +1202,7 @@ impl Job<'_, '_> {
             return Some(RecordedName {
                 base: explicit.to_owned(),
                 source: NameSource::Explicit,
-                sender: None,
+                document_source: None,
             });
         }
         if let Some(model) = settings.name_model {
@@ -1233,10 +1234,10 @@ impl Job<'_, '_> {
                     let recorded = RecordedName {
                         base: named.title,
                         source: NameSource::Model,
-                        sender: named.sender,
+                        document_source: named.source,
                     };
                     // Counts only: how much text the model was given and
-                    // what became of its sender and title.
+                    // what became of its source and title.
                     match model.sent() {
                         Some(sent) => {
                             let fitted = fit_for(&recorded, &suffix(incomplete, 0));
@@ -1258,12 +1259,12 @@ impl Job<'_, '_> {
                 Some(description) => RecordedName {
                     base: description,
                     source: NameSource::Model,
-                    sender: None,
+                    document_source: None,
                 },
                 None => RecordedName {
                     base: PLAIN.to_owned(),
                     source: NameSource::Default,
-                    sender: None,
+                    document_source: None,
                 },
             },
         )

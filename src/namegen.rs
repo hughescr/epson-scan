@@ -2,9 +2,9 @@
 //!
 //! After OCR and correction, and before the job records its publish intent,
 //! a job may ask a language model what the document is (its title) and who
-//! it comes from (its sender), and publish as
-//! `YYYY-MM-DD <Sender> - <Title>.pdf`, or `YYYY-MM-DD <Title>.pdf` without
-//! a sender, the date being the scan date in local time ([`crate::scan::name`], which also
+//! it comes from (its source), and publish as
+//! `YYYY-MM-DD <Source> - <Title>.pdf`, or `YYYY-MM-DD <Title>.pdf` without
+//! a source, the date being the scan date in local time ([`crate::scan::name`], which also
 //! fits the name to its length). The default model is Apple's model on this Mac
 //! (`apple`, see [`apple`]): its helper passes the text to the Foundation
 //! Models service on this Mac and contains no network code. With
@@ -84,7 +84,7 @@
 //! describes the scan rather than the document (`Scan of`, `Copy of`,
 //! `Scanned`: [`title::LEAD_INS`]); a title that only describes the scan
 //! (`Scan`, `Scanned document`) is refused ([`Rule::ScanOnly`]). These steps
-//! are repeated until nothing changes, so a cleaned title or sender cleans
+//! are repeated until nothing changes, so a cleaned title or source cleans
 //! to itself and reads back from a job's manifest unchanged. It cuts a title
 //! over its room (45 characters, [`crate::scan::name::soft_room`] of
 //! [`crate::scan::name::description_room`]) or over
@@ -92,20 +92,20 @@
 //! word boundary ([`title::cut`]); and it rejects an empty title, one with
 //! `<` or `>` (or `&lt;` or `&gt;`), and one that
 //! [`validate_name`](crate::scan::name::validate_name) refuses, each by its
-//! [`Rule`]. Digits are allowed. The sender is cleaned the same way
-//! ([`title::clean_sender`]) and is never a reason to refuse the name: an
-//! empty answer, a placeholder or a role ([`sender::is_placeholder`]), an
+//! [`Rule`]. Digits are allowed. The source is cleaned the same way
+//! ([`title::clean_source`]) and is never a reason to refuse the name: an
+//! empty answer, a placeholder or a role ([`source::is_placeholder`]), an
 //! invalid name, or a name with a word the text the model was given does
-//! not have ([`sender::on_page`]: made up; compared after Unicode
+//! not have ([`source::on_page`]: made up; compared after Unicode
 //! compatibility decomposition, without accents and letter case, with
-//! line-end hyphenation joined) counts as no sender, and the title is kept.
+//! line-end hyphenation joined) counts as no source, and the title is kept.
 //! The text the model was given is what Apple's helper kept of the page
-//! when it cut it to fit ([`apple::Answer::seen`]). A sender the model
+//! when it cut it to fit ([`apple::Answer::seen`]). A source the model
 //! repeated at the end or start of the title is left off the title
-//! ([`title::without_sender`]).
+//! ([`title::without_source`]).
 //!
 //! The name is aimed at [`DESCRIPTION_TARGET`](crate::scan::name::DESCRIPTION_TARGET)
-//! (30) characters, and the title matters more than the sender. The model
+//! (30) characters, and the title matters more than the source. The model
 //! is asked for a short title. A title over its room (45 characters) in
 //! characters or bytes is shortened: Apple's model is asked once more, when
 //! the title passes every other rule (applied to the mechanical cut) and
@@ -119,10 +119,10 @@
 //! not made, the title is the mechanical cut of the long title, so length
 //! alone never gives the default name. A reader's
 //! long title is cut without a second request. A stop ends naming as during
-//! any request. Then, with the title final, the sender is placed beside it
-//! ([`sender::place`]): whole when `<Sender> - <Title>` is within the room,
+//! any request. Then, with the title final, the source is placed beside it
+//! ([`source::place`]): whole when `<Source> - <Title>` is within the room,
 //! else in its short form without a legal form such as `LLC` or `Inc.`
-//! ([`sender::short_form`]) when that is, else not at all. The file name
+//! ([`source::short_form`]) when that is, else not at all. The file name
 //! fits the whole again to its own wider limit, with a number if the name
 //! is taken ([`crate::scan::name::fit`]). The log line says what became of
 //! both and how a shortening ended ([`Sent::outcome`]).
@@ -136,14 +136,14 @@
 //! service a fixed description of the system's state, and how much text the
 //! model was given ([`Sent`]: pages, characters, the model's token count, and
 //! the first attempt's reason after a second). After a service failure the
-//! Apple model rests for [`COOL_OFF`]. The title and the sender are document
+//! Apple model rests for [`COOL_OFF`]. The title and the source are document
 //! text: they may appear in the file name and in a notification, never in a
 //! log line, and the job's output replaces the file name by `<named by
 //! model>` wherever it prints a path.
 
 pub mod apple;
 pub mod request;
-pub mod sender;
+pub mod source;
 pub mod title;
 
 use std::cell::Cell;
@@ -155,10 +155,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::reader::{MultiRequest, ReadError, Reader, SpecError, SpecOptions, parse_spec};
-use crate::scan::name::{Fitted, SenderFit, soft_room};
+use crate::scan::name::{Fitted, SourceFit, soft_room};
 use apple::{Bridge, BridgeError};
 pub use request::InputMode;
-pub use title::{Rule, SenderAnswer};
+pub use title::{Rule, SourceAnswer};
 
 /// The name model when none is given: Apple's model on this Mac.
 pub const DEFAULT_MODEL: &str = apple::SPEC;
@@ -381,8 +381,8 @@ pub struct Sent {
     /// This was the second attempt, made because the first, with the first
     /// page alone, failed for this reason.
     pub after: Option<Failure>,
-    /// What the model's sender answer came to, once it answered.
-    pub sender: Option<SenderAnswer>,
+    /// What the model's source answer came to, once it answered.
+    pub source: Option<SourceAnswer>,
     /// The title's characters once cleaned, before any shortening, once the
     /// model answered with a usable title.
     pub title_chars: Option<usize>,
@@ -391,7 +391,7 @@ pub struct Sent {
     /// The title opened with words that describe the scan (`Scan of`,
     /// [`title::LEAD_INS`]), which were removed.
     pub lead_in: bool,
-    /// The description's room in characters, the title's and the sender's
+    /// The description's room in characters, the title's and the source's
     /// together ([`crate::scan::name::soft_room`] of
     /// [`crate::scan::name::description_room`]).
     pub room: usize,
@@ -399,9 +399,9 @@ pub struct Sent {
     /// [`MAX_NAME_BYTES`](crate::scan::name::MAX_NAME_BYTES), so it was
     /// shortened.
     pub long: bool,
-    /// What became of a usable sender beside the final title
-    /// ([`sender::place`]).
-    pub placed: Option<sender::Placed>,
+    /// What became of a usable source beside the final title
+    /// ([`source::place`]).
+    pub placed: Option<source::Placed>,
     /// What became of the page's picture in the naming request, when the
     /// naming input is [`InputMode::ImageText`]; `None` with text input.
     pub image: Option<ImageUse>,
@@ -541,20 +541,20 @@ impl fmt::Display for ImageUse {
 }
 
 /// A model's name for a document: what the document is, and who it is from
-/// if the model named a usable sender. Both are document text, cleaned for a
+/// if the model named a usable source. Both are document text, cleaned for a
 /// file name; `Debug` shows their sizes only.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Named {
     /// The title: what the document is. At most the description's soft
     /// room ([`crate::scan::name::soft_room`]) in characters.
     pub title: String,
-    /// The sender (the person or organisation it comes from or was issued
-    /// by), whole or in its short form ([`sender::place`]): the sender, the
+    /// The source (the person or organisation it comes from or was issued
+    /// by), whole or in its short form ([`source::place`]): the source, the
     /// separator and the title are within the soft room. Not yet fitted to
     /// the file name
     /// ([`crate::scan::name::fit`]). `None` when the model named no usable
-    /// sender or it does not fit beside the title.
-    pub sender: Option<String>,
+    /// source or it does not fit beside the title.
+    pub source: Option<String>,
 }
 
 impl fmt::Debug for Named {
@@ -562,8 +562,8 @@ impl fmt::Debug for Named {
         f.debug_struct("Named")
             .field("title_chars", &self.title.chars().count())
             .field(
-                "sender_chars",
-                &self.sender.as_ref().map(|s| s.chars().count()),
+                "source_chars",
+                &self.source.as_ref().map(|s| s.chars().count()),
             )
             .finish()
     }
@@ -681,33 +681,33 @@ impl fmt::Display for Sent {
 impl Sent {
     /// The counts of a name that was accepted, for the `name: model` line,
     /// given `fitted`, the description as the file name holds it
-    /// ([`crate::scan::name::fit_for`]): whether the model named a sender
+    /// ([`crate::scan::name::fit_for`]): whether the model named a source
     /// and whether it was kept, used in its short form, left out beside the
     /// title or shortened or dropped to fit the file name, the characters
-    /// of the sender and the title before and after, and how a shortening
+    /// of the source and the title before and after, and how a shortening
     /// call ended. Never text:
     ///
-    /// `sender: kept, 25 characters; title: 18 characters`,
-    /// `sender: short form, 32 to 28 characters; title: 14 characters`,
-    /// `sender: left out, 31 characters (over 45 characters beside the
-    /// title); title: 22 characters`, `sender: none; title: 96 to 28
-    /// characters, shortening call: accepted`, `sender: unusable, left out;
+    /// `source: kept, 25 characters; title: 18 characters`,
+    /// `source: short form, 32 to 28 characters; title: 14 characters`,
+    /// `source: left out, 31 characters (over 45 characters beside the
+    /// title); title: 22 characters`, `source: none; title: 96 to 28
+    /// characters, shortening call: accepted`, `source: unusable, left out;
     /// title: ...`.
     #[must_use]
     pub fn outcome(&self, fitted: &Fitted) -> String {
-        let sender = match self.sender {
-            None | Some(SenderAnswer::None) => "sender: none".to_owned(),
-            Some(SenderAnswer::Unusable) => "sender: unusable, left out".to_owned(),
-            Some(SenderAnswer::NotOnPage) => "sender: not on the page, left out".to_owned(),
-            Some(SenderAnswer::Found(_)) => match (self.placed, fitted.sender) {
-                (Some(sender::Placed::LeftOut(chars)), _) => format!(
-                    "sender: left out, {chars} characters (over {} characters beside the title)",
+        let source = match self.source {
+            None | Some(SourceAnswer::None) => "source: none".to_owned(),
+            Some(SourceAnswer::Unusable) => "source: unusable, left out".to_owned(),
+            Some(SourceAnswer::NotOnPage) => "source: not on the page, left out".to_owned(),
+            Some(SourceAnswer::Found(_)) => match (self.placed, fitted.source) {
+                (Some(source::Placed::LeftOut(chars)), _) => format!(
+                    "source: left out, {chars} characters (over {} characters beside the title)",
                     self.room
                 ),
-                (Some(sender::Placed::ShortForm(before, after)), SenderFit::Kept(_)) => {
-                    format!("sender: short form, {before} to {after} characters")
+                (Some(source::Placed::ShortForm(before, after)), SourceFit::Kept(_)) => {
+                    format!("source: short form, {before} to {after} characters")
                 }
-                (_, fit) => Self::fitted_sender(fit),
+                (_, fit) => Self::fitted_source(fit),
             },
         };
         let before = self.title_chars.unwrap_or(fitted.title_before);
@@ -722,19 +722,19 @@ impl Sent {
         } else {
             ""
         };
-        format!("{sender}; {title}{lead_in}")
+        format!("{source}; {title}{lead_in}")
     }
 
-    /// What the file name made of a sender the namer kept ([`SenderFit`]).
-    fn fitted_sender(fit: SenderFit) -> String {
+    /// What the file name made of a source the namer kept ([`SourceFit`]).
+    fn fitted_source(fit: SourceFit) -> String {
         match fit {
-            SenderFit::None => "sender: none".to_owned(),
-            SenderFit::Kept(chars) => format!("sender: kept, {chars} characters"),
-            SenderFit::Shortened(before, after) => {
-                format!("sender: shortened, {before} to {after} characters")
+            SourceFit::None => "source: none".to_owned(),
+            SourceFit::Kept(chars) => format!("source: kept, {chars} characters"),
+            SourceFit::Shortened(before, after) => {
+                format!("source: shortened, {before} to {after} characters")
             }
-            SenderFit::Dropped(chars) => {
-                format!("sender: dropped, {chars} characters (too little room)")
+            SourceFit::Dropped(chars) => {
+                format!("source: dropped, {chars} characters (too little room)")
             }
         }
     }
@@ -970,9 +970,9 @@ impl NameModel {
     }
 
     /// The name of a document whose pages read `pages` (in order; the first
-    /// is the first kept page): the cleaned title and sender, which
+    /// is the first kept page): the cleaned title and source, which
     /// [`file_name`](crate::scan::name::file_name) puts after the date as
-    /// `<Sender> - <Title>`. The outcome is counted, and
+    /// `<Source> - <Title>`. The outcome is counted, and
     /// [`sent`](Self::sent) says how much text the model was given and what
     /// its answer came to.
     ///
@@ -987,14 +987,14 @@ impl NameModel {
     /// soon as `stop` is raised (the Apple model; a reader's own deadline
     /// holds).
     ///
-    /// The title stands on its own; the sender is never a reason to refuse
-    /// the name ([`title::clean_sender`]). A title over the description's
+    /// The title stands on its own; the source is never a reason to refuse
+    /// the name ([`title::clean_source`]). A title over the description's
     /// soft room ([`crate::scan::name::DESCRIPTION_SOFT`], 45 characters) or
     /// [`MAX_NAME_BYTES`](crate::scan::name::MAX_NAME_BYTES) bytes is
     /// shortened (Apple's model is asked to, [`request::shorten_task`]; a
-    /// reader's title is cut, [`title::cut`]). The sender is then placed
+    /// reader's title is cut, [`title::cut`]). The source is then placed
     /// beside the final title within the same room, whole, in its short
-    /// form, or not at all ([`sender::place`]).
+    /// form, or not at all ([`source::place`]).
     ///
     /// # Errors
     /// The [`Failure`] category; the caller names the document without a
@@ -1010,7 +1010,7 @@ impl NameModel {
     /// As [`suggest_until`](Self::suggest_until), for a description in a
     /// file name with `room` characters for it
     /// ([`crate::scan::name::description_room`], smaller for an incomplete
-    /// document): the title and the sender beside it keep within its soft
+    /// document): the title and the source beside it keep within its soft
     /// room ([`crate::scan::name::soft_room`]), which is smaller still.
     ///
     /// Naming with Apple's model has one deadline, the namer's
@@ -1085,11 +1085,11 @@ impl NameModel {
                         text: &user,
                     })
                     .map_err(|e| Failure::from(&e))?;
-                let (raw_title, raw_sender) = title::parse(&reply)?;
-                let (sender, cleaned) =
-                    self.clean_answer(&raw_title, raw_sender.as_deref(), &text, room)?;
+                let (raw_title, raw_source) = title::parse(&reply)?;
+                let (source, cleaned) =
+                    self.clean_answer(&raw_title, raw_source.as_deref(), &text, room)?;
                 // A reader's long title is cut: no second request.
-                Ok(self.with_sender(cleaned.title, sender, room))
+                Ok(self.with_source(cleaned.title, source, room))
             }
             Backend::Apple(bridge) => {
                 let document = request::prepare_document(pages).ok_or(Failure::TooLittleText)?;
@@ -1142,7 +1142,7 @@ impl NameModel {
     /// One request to Apple's model: the first page of `document`, alone or,
     /// with `with_next`, followed by its next page (`after`: the first
     /// attempt's failure, for a second attempt). What was sent is recorded
-    /// for the log line, the sender is checked against the text the model
+    /// for the log line, the source is checked against the text the model
     /// was given (what the helper kept of it, [`apple::Answer::seen`]), and
     /// an outage makes the model rest.
     fn ask_apple(
@@ -1195,10 +1195,10 @@ impl NameModel {
             sent.tokens = Some(answer.prompt_tokens);
             sent.cut = answer.cut;
         }
-        let (raw_title, raw_sender) = title::parse_lines(&answer.title);
-        let (sender, cleaned) = self.clean_answer(
+        let (raw_title, raw_source) = title::parse_lines(&answer.title);
+        let (source, cleaned) = self.clean_answer(
             &raw_title,
-            raw_sender.as_deref(),
+            raw_source.as_deref(),
             answer.seen(text),
             call.room,
         )?;
@@ -1206,22 +1206,22 @@ impl NameModel {
             None => cleaned.title,
             Some(long) => self.shorten_apple(call, &long, cleaned.title)?,
         };
-        Ok(self.with_sender(title, sender, call.room))
+        Ok(self.with_source(title, source, call.room))
     }
 
-    /// The name of the final `title` with `sender`, the model's usable
-    /// sender, placed beside it within `room` characters ([`sender::place`]:
+    /// The name of the final `title` with `source`, the model's usable
+    /// source, placed beside it within `room` characters ([`source::place`]:
     /// whole, in its short form, or left out); what became of it is
     /// recorded for the log line.
-    fn with_sender(&self, title: String, sender: Option<String>, room: usize) -> Named {
-        let sender = sender.and_then(|sender| {
-            let (kept, placed) = sender::place(&sender, &title, room);
+    fn with_source(&self, title: String, source: Option<String>, room: usize) -> Named {
+        let source = source.and_then(|source| {
+            let (kept, placed) = source::place(&source, &title, room);
             if let Some(sent) = locked(&self.sent).as_mut() {
                 sent.placed = Some(placed);
             }
             kept
         });
-        Named { title, sender }
+        Named { title, source }
     }
 
     /// One request to Apple's model with input `mode`: `text_only`, or with
@@ -1282,24 +1282,24 @@ impl NameModel {
         }
     }
 
-    /// A model's raw title and sender for a request that sent `page`,
+    /// A model's raw title and source for a request that sent `page`,
     /// cleaned for a title of at most `room` characters
-    /// ([`title::clean_sender`], [`title::clean_long`]), with the sender left
+    /// ([`title::clean_source`], [`title::clean_long`]), with the source left
     /// off the end of the title if the model repeated it there
-    /// ([`title::without_sender`]). What the sender came to and the title's
+    /// ([`title::without_source`]). What the source came to and the title's
     /// length are recorded for the log line.
     fn clean_answer(
         &self,
         raw_title: &str,
-        raw_sender: Option<&str>,
+        raw_source: Option<&str>,
         page: &str,
         room: usize,
     ) -> Result<(Option<String>, title::Cleaned), Failure> {
-        let (sender, answer) = title::clean_sender(raw_sender, page);
+        let (source, answer) = title::clean_source(raw_source, page);
         if let Some(sent) = locked(&self.sent).as_mut() {
-            sent.sender = Some(answer);
+            sent.source = Some(answer);
         }
-        let cleaned = title::clean_long(raw_title, sender.as_deref(), room)?;
+        let cleaned = title::clean_long(raw_title, source.as_deref(), room)?;
         if let Some(sent) = locked(&self.sent).as_mut() {
             sent.lead_in = cleaned.lead_in;
             sent.long = cleaned.long.is_some();
@@ -1312,7 +1312,7 @@ impl NameModel {
                     .count(),
             );
         }
-        Ok((sender, cleaned))
+        Ok((source, cleaned))
     }
 
     /// After `error` of a request that was given `given` of the naming

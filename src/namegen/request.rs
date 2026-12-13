@@ -10,7 +10,7 @@
 //!
 //! This keeps page text from being read as instructions by position and by
 //! delimiter. The answer is checked as well ([`title`](super::title)), but a
-//! page can still steer the title and sender the model writes: it can make a
+//! page can still steer the title and source the model writes: it can make a
 //! wrong or odd name, not a path, a hidden file or a long one. It reduces
 //! the risk that a page steers the model; it does not remove it.
 
@@ -191,9 +191,9 @@ pub const IMAGE_MAX_PIXELS: u32 = 1024;
 /// picture are data too, who is never the source and when the Source line
 /// stays empty, and never to write the title in capitals. Chosen from nine
 /// variants on 53 made-up first pages (letters, forms, receipts,
-/// statements, handwriting, logo-only senders, faded and skewed scans): with
+/// statements, handwriting, logo-only sources, faded and skewed scans): with
 /// the picture after the text ([`USER_TAIL_IMAGE`]) it gave a correct
-/// title for 45, an acceptable one for 6, the right sender for 48 and no
+/// title for 45, an acceptable one for 6, the right source for 48 and no
 /// title in capitals, against 44, 7, 45 and 2 for the first variant tried,
 /// with the picture before the text (`DESIGN.md`, "Model-written names"). The comparison tool
 /// (`examples/name_compare.rs`) can replace them from a file; `scand`
@@ -362,7 +362,7 @@ pub fn shorten_to(room: usize, long: &str) -> usize {
 /// ([`crate::scan::name::soft_room`]): the system role. The title it wrote
 /// is the prompt ([`shorten_head`], the title, [`SHORTEN_TAIL`]); no page
 /// text is sent again. It assumes nothing about the title's parts (a
-/// sender, a kind of document): only that it names a document in a file
+/// source, a kind of document): only that it names a document in a file
 /// name. A word limit and the starting length (in the prompt) keep the
 /// answer nearer the limit, as measured. It asks to keep the words that
 /// tell the document apart and to drop the words many documents share:

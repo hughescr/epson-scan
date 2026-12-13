@@ -7,7 +7,7 @@
 //! takes (`NameModel::suggest_until`, the helper
 //! `target/<profile>/scand-apple-name` beside `scand`), and one line is
 //! printed for it: the pass, the seconds, the file, the description as a
-//! file name holds it (`<Sender> - <Title>`) or the failure, and the counts
+//! file name holds it (`<Source> - <Title>`) or the failure, and the counts
 //! of the `name:` log line. With `--requests OUT`, the first
 //! request each document makes (the JSON the helper reads) is also written to
 //! `OUT/<file>.json`. Then, for the first file only, its first page repeated
@@ -109,7 +109,7 @@ fn main() -> ExitCode {
                     let recorded = RecordedName {
                         base: got.title,
                         source: NameSource::Model,
-                        sender: got.sender,
+                        document_source: got.source,
                     };
                     let fitted = name::fit_for(&recorded, "");
                     let counts = namer
