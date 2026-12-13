@@ -1368,6 +1368,7 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
     // 2. The models: a download that fails, or a model that the readers need
     // and that is not there, leaves the running service and the installed
     // programs as they were. The model lock is held only within this step.
+    let mut models_changed = false;
     if let Some(download) = opts.models {
         let readers = match configured_readers(&layout, &programs) {
             Ok(readers) => readers,
@@ -1387,7 +1388,7 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
             }
         };
         let needed = crate::reader::engine::default_model_engines(&readers);
-        crate::models::install_step(
+        models_changed = crate::models::install_step(
             &opts.home,
             opts.launchd,
             download,
@@ -1432,7 +1433,15 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
         && previous_plist.as_deref() == Some(xml.as_str())
         && (running.is_some() || !opts.start || !opts.launchd);
     if up_to_date {
-        let _ = writeln!(out, "scand is up to date: nothing changed.");
+        if models_changed {
+            let _ = writeln!(
+                out,
+                "scand is up to date: the programs, the configuration and the service were not \
+                 changed (the models were, above)."
+            );
+        } else {
+            let _ = writeln!(out, "scand is up to date: nothing changed.");
+        }
         summary(
             &layout,
             &programs,

@@ -355,7 +355,8 @@ impl Ops {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     /// In scand's folder, verified: from `place` (`source`), referred to
-    /// as `hows` (one per pinned file); `changed` when this run made it.
+    /// as `hows` (one per pinned file); `changed` when this run made it or
+    /// wrote its record.
     Ready {
         place: Place,
         source: PathBuf,
@@ -566,14 +567,15 @@ fn find(
                 ))
             })
             .unwrap_or((Place::Own, own.clone()));
-        if !dry_run {
-            folder::write_record(&own, &folder::record_json(model, place, &source, &entries))?;
-        }
+        // The record is written only if it says something else now (a
+        // copy verified again as it was is left as it is).
+        let changed = !dry_run
+            && folder::update_record(&own, &folder::record_json(model, place, &source, &entries))?;
         return Ok(Outcome::Ready {
             place,
             source,
             hows: entries.iter().map(|e| e.how).collect(),
-            changed: false,
+            changed,
         });
     }
     // Whatever is found must be able to replace what is there.
@@ -1060,7 +1062,8 @@ fn refer_to(
 /// terminal. `use_env`: read the hub cache's environment variables (not
 /// with `--home`). `needed`: the models that the configured readers load
 /// from scand's folder; one of them still not ready afterwards stops the
-/// install (a dry run says so instead).
+/// install (a dry run says so instead). Returns whether scand's model
+/// folder was changed (made, or a model in it made or its record written).
 ///
 /// # Errors
 /// As [`provision`], or a needed model is not ready.
@@ -1071,7 +1074,7 @@ pub fn install_step(
     dry_run: bool,
     needed: &[&str],
     out: &mut dyn Write,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let paths = if use_env {
         Paths::from_env(home, &|name| std::env::var_os(name))
     } else {
@@ -1084,8 +1087,14 @@ pub fn install_step(
         dry_run,
         ops: Ops::REAL,
     };
+    let existed = fs::symlink_metadata(&paths.models).is_ok();
     let outcomes = provision(&step, &mut Curl::system(), &mut ask_terminal, out)?;
-    require(pinned(), &outcomes, needed, dry_run, out)
+    let changed = !dry_run
+        && (!existed
+            || outcomes
+                .iter()
+                .any(|o| matches!(o, Outcome::Ready { changed: true, .. })));
+    require(pinned(), &outcomes, needed, dry_run, out).map(|()| changed)
 }
 
 /// Fail if a model in `needed` is [`Outcome::Missing`] (a dry run only

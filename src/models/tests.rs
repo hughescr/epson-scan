@@ -630,7 +630,20 @@ fn a_second_run_changes_nothing() {
     let inode = fs::metadata(r.scand_dir(0).join("model.safetensors"))
         .unwrap()
         .ino();
+    // The record of a copy verified again as it was is not written again.
+    let record = |r: &Rig, i: usize| {
+        let path = r.scand_dir(i).join(RECORD);
+        let meta = fs::metadata(&path).unwrap();
+        (
+            fs::read(&path).unwrap(),
+            meta.ino(),
+            meta.modified().unwrap(),
+        )
+    };
+    let records = [record(&r, 0), record(&r, 1)];
+    std::thread::sleep(std::time::Duration::from_millis(1100));
     let outcomes = r.run().unwrap();
+    assert_eq!([record(&r, 0), record(&r, 1)], records);
     for o in &outcomes {
         assert!(
             matches!(
@@ -764,13 +777,19 @@ fn a_repair_never_removes_or_replaces_what_scand_did_not_make() {
         &r.models[1].clone(),
         false,
     );
+    // Their record is written now (a change); the next run changes nothing.
     let outcomes = r.run().unwrap();
     assert!(
-        matches!(&outcomes[0], Outcome::Ready { place: Place::Own, hows, changed: false, .. }
+        matches!(&outcomes[0], Outcome::Ready { place: Place::Own, hows, changed: true, .. }
             if hows.iter().all(|&h| h == How::Own)),
         "{outcomes:?}"
     );
     assert_eq!(r.record(0)["files"]["config.json"]["how"], "own");
+    let outcomes = r.run().unwrap();
+    assert!(
+        matches!(&outcomes[0], Outcome::Ready { changed: false, .. }),
+        "{outcomes:?}"
+    );
 }
 
 #[test]

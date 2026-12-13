@@ -253,6 +253,23 @@ pub(crate) fn write_record(dir: &Path, value: &Value) -> Result<(), String> {
     fs::rename(&tmp, dir.join(RECORD)).map_err(|e| format!("{}: {e}", dir.display()))
 }
 
+/// Write `value` as the record of `dir` unless the record there says the
+/// same apart from when it was written: a copy verified again as it was is
+/// not written. Returns whether it was written.
+///
+/// # Errors
+/// As [`write_record`].
+pub(crate) fn update_record(dir: &Path, value: &Value) -> Result<bool, String> {
+    if let Some(old) = read_record(dir) {
+        let mut same = value.clone();
+        same["verified"] = old["verified"].clone();
+        if same == old {
+            return Ok(false);
+        }
+    }
+    write_record(dir, value).map(|()| true)
+}
+
 /// The record of `dir`, if it has a readable one.
 pub(crate) fn read_record(dir: &Path) -> Option<Value> {
     pin::read_record(dir).ok()
