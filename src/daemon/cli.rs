@@ -64,18 +64,40 @@
 //! failed job left in the feeder is still there (the machine is `Blocked`),
 //! and is never made once a stop was asked for.
 //!
+//! Before it executes itself again it closes every job worker's input, waits
+//! at most [`EXEC_REAP`] for them to end, kills the ones that have not, and
+//! reaps them all.
+//!
+//! # The configuration
+//!
+//! The daemon resolves its configuration once, as it starts, and passes that
+//! one snapshot to every job worker over the worker's private pipe: a
+//! change to the file takes effect when the daemon starts again (its own
+//! restarts included), never halfway through its life. `scand status` says
+//! when the file changed after the running daemon started.
+//!
+//! # One daemon per spool
+//!
+//! A daemon that is not `--observe-only` holds the daemon lock of its spool
+//! folder ([`super::lease`]) while it runs; a second one on the same spool
+//! refuses to start.
+//!
 //! # The log
 //!
-//! One line per event on standard error, which the agent points at
-//! `~/Library/Logs/scand/scand.log` and names with `--log-file`; the daemon
-//! rotates that file by size ([`super::logfile`]).
+//! One line per event on standard error. With `--log-file FILE` (the agent
+//! passes `~/Library/Logs/scand/scand.log`) the daemon opens that file
+//! itself, owner only, and makes it its standard output and error; it is the
+//! file's only writer (the job worker's lines come through it) and rotates
+//! it by size ([`super::logfile`]).
 //!
 //! # Exit status
 //!
 //! 0 after a stop or `--print-config`; 1 when the daemon cannot start (the
-//! output directory, Bonjour, the signal handlers); 2 for a wrong command
-//! line or configuration; 8 when a restart the job worker asked for failed
-//! (launchd then starts the daemon again).
+//! log file, the output directory, another daemon on the same spool,
+//! Bonjour, the signal handlers, or a start-up worker that failed every
+//! try); 2 for a wrong command line or configuration; 8 when a restart the
+//! job worker asked for failed. launchd starts the daemon again after 1 and
+//! 8.
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -90,8 +112,8 @@ use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::flag;
 
 use super::jobs::ObserveJobs;
-use super::process_jobs::{ChildLaunch, ProcessJobs, Startup};
-use super::{Clock, Daemon, Log, Parts, Shutdown};
+use super::process_jobs::{ChildLaunch, EXEC_REAP, ProcessJobs, STARTUP_RETRIES, Startup};
+use super::{Clock, Daemon, Log, Parts, Shutdown, lease, worker};
 use crate::config::{Config, DaemonArgs, load, parse_flags};
 use crate::discover::mdns::MdnsDiscovery;
 use crate::discover::{Discovery, Endpoint, StaticHost};
@@ -136,14 +158,16 @@ pub struct Env {
     pub uid: u32,
 }
 
+/// A rotation of the log, after a line: whether it rotated.
+pub(crate) type Rotate = Box<dyn Fn() -> io::Result<bool> + Send + Sync>;
+
 /// The log: one line per message, with a local time stamp, on a writer. The
-/// daemon's is standard error (launchd points standard error at the log
-/// file, which the daemon rotates: [`super::logfile`]); tests give it a
-/// buffer.
+/// daemon's is standard error (with `--log-file`, the log file it opened and
+/// rotates: [`super::logfile`]); tests give it a buffer.
 pub(crate) struct WriterLog<W> {
     out: std::sync::Mutex<W>,
-    /// The log file to rotate after each line, if this is the daemon's.
-    rotate: Option<PathBuf>,
+    /// The rotation after each line, if this is the daemon's log file.
+    rotate: Option<Rotate>,
     rotate_failed: AtomicBool,
 }
 
@@ -159,7 +183,17 @@ impl<W: Write + Send> WriterLog<W> {
     /// Rotate `path` after each line when it is the file written to and is
     /// full ([`super::logfile::rotate_own`]).
     pub(crate) fn rotating(mut self, path: Option<PathBuf>) -> Self {
-        self.rotate = path;
+        self.rotate = path.map(|path| {
+            Box::new(move || super::logfile::rotate_own(&path, super::logfile::MAX_LOG_BYTES))
+                as Rotate
+        });
+        self
+    }
+
+    /// Another rotation (tests).
+    #[cfg(test)]
+    pub(crate) fn rotating_with(mut self, rotate: Rotate) -> Self {
+        self.rotate = Some(rotate);
         self
     }
 
@@ -172,26 +206,40 @@ impl<W: Write + Send> WriterLog<W> {
     }
 }
 
-impl<W: Write + Send> Log for WriterLog<W> {
-    fn line(&self, text: &str) {
-        let stamp = local_now().to_rfc3339_opts(SecondsFormat::Secs, false);
+impl<W: Write + Send> WriterLog<W> {
+    /// Write `line` (with its newline) in one write, then rotate the file if
+    /// it is full, all under the lock: no line is split, and none is half in
+    /// the old file.
+    fn write_whole(&self, line: &str) {
         let mut out = self
             .out
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // One write of the whole line: the job worker appends to the same
-        // file, and a line written in pieces could be split by its lines.
-        let _ = out.write_all(format!("{stamp} {}\n", log_safe(text)).as_bytes());
-        if let Some(path) = &self.rotate {
+        let _ = out.write_all(line.as_bytes());
+        if let Some(rotate) = &self.rotate {
             let _ = out.flush();
-            // Under the lock: no line is half in the old file. A failure is
-            // said once.
-            if let Err(e) = super::logfile::rotate_own(path, super::logfile::MAX_LOG_BYTES)
-                && !self.rotate_failed.swap(true, Ordering::Relaxed)
-            {
-                let _ = writeln!(out, "{stamp} the log could not be rotated: {e}");
+            match rotate() {
+                Ok(true) => self.rotate_failed.store(false, Ordering::Relaxed),
+                // A failure is said once until a rotation works again; each
+                // line tries again.
+                Err(e) if !self.rotate_failed.swap(true, Ordering::Relaxed) => {
+                    let stamp = local_now().to_rfc3339_opts(SecondsFormat::Secs, false);
+                    let _ = writeln!(out, "{stamp} the log could not be rotated: {e}");
+                }
+                Ok(false) | Err(_) => {}
             }
         }
+    }
+}
+
+impl<W: Write + Send> Log for WriterLog<W> {
+    fn line(&self, text: &str) {
+        let stamp = local_now().to_rfc3339_opts(SecondsFormat::Secs, false);
+        self.write_whole(&format!("{stamp} {}\n", log_safe(text)));
+    }
+
+    fn relay(&self, text: &str) {
+        self.write_whole(&format!("{}\n", log_safe(text)));
     }
 }
 
@@ -248,6 +296,14 @@ pub fn run_daemon(args: &[OsString], env: &Env, out: &mut dyn Write, err: &mut d
         Ok(parsed) => parsed,
         Err(e) => return usage_error(err, "daemon", &e.to_string(), DAEMON_USAGE),
     };
+    // The log file first, so that a configuration error is in it.
+    if !parsed.print_config
+        && let Some(path) = &parsed.log_file
+        && let Err(e) = super::logfile::open_own(path)
+    {
+        let _ = writeln!(err, "scand daemon: the log file cannot be used: {e}");
+        return EXIT_FAILED;
+    }
     let config = match load(&parsed, env.home.as_deref()) {
         Ok(config) => config,
         Err(e) => {
@@ -259,7 +315,7 @@ pub fn run_daemon(args: &[OsString], env: &Env, out: &mut dyn Write, err: &mut d
         let _ = out.write_all(config.to_json().as_bytes());
         return 0;
     }
-    serve(&parsed, &config, env, args, err)
+    serve(&parsed, &config, env, err)
 }
 
 /// The scanner source: the fixed `scanner_address`, or a Bonjour browser.
@@ -285,13 +341,8 @@ fn start_discovery(config: &Config, err: &mut dyn Write) -> Option<Box<dyn Disco
 }
 
 /// Everything after the configuration is known: the daemon itself.
-fn serve(
-    args: &DaemonArgs,
-    config: &Config,
-    env: &Env,
-    flags: &[OsString],
-    err: &mut dyn Write,
-) -> u8 {
+#[allow(clippy::too_many_lines)] // the daemon's life, in order
+fn serve(args: &DaemonArgs, config: &Config, env: &Env, err: &mut dyn Write) -> u8 {
     let observe_only = args.observe_only;
     // What can be checked before anything starts: a Desktop permission
     // prompt comes now, at the first start, not after the first scan.
@@ -299,6 +350,33 @@ fn serve(
         let _ = writeln!(err, "scand daemon: {message}");
         return EXIT_FAILED;
     }
+    // One daemon per spool ([`super::lease`]); held until the process ends
+    // (or executes itself again).
+    let _daemon_lock = if observe_only {
+        None
+    } else {
+        let path = lease::daemon_lock(&config.spool_dir);
+        match lease::try_take(&path) {
+            Ok(Some(held)) => Some(held),
+            Ok(None) => {
+                let who = match lease::probe(&path) {
+                    Ok(lease::State::Held(Some(pid))) => format!(" (process {pid})"),
+                    _ => String::new(),
+                };
+                let _ = writeln!(
+                    err,
+                    "scand daemon: another scand daemon{who} is running with the spool folder \
+                     {}; stop it first",
+                    config.spool_dir.display()
+                );
+                return EXIT_FAILED;
+            }
+            Err(e) => {
+                let _ = writeln!(err, "scand daemon: the daemon's lock cannot be taken: {e}");
+                return EXIT_FAILED;
+            }
+        }
+    };
 
     let stop = Arc::new(AtomicBool::new(false));
     if let Err(e) = register_signals(&stop) {
@@ -322,25 +400,35 @@ fn serve(
     // starts, under the same stop policy as a job (a stop waits for it at
     // most `shutdown_wait_seconds`); then it stays for jobs until it has
     // been idle for `idle_unload_seconds`.
+    // Every worker gets this daemon's configuration, as resolved now: a
+    // change to the file takes effect when the daemon starts again.
     let mut process_jobs = ProcessJobs::new(
         Box::new(ChildLaunch {
             exe: env.exe.clone(),
-            args: flags.to_vec(),
+            log: Arc::clone(&dyn_log),
         }),
         config.idle_unload,
+        worker::config_line(&config.to_json(), args.log_file.as_deref()),
         Box::new(health::fingerprint),
         Arc::clone(&dyn_log),
     );
     let restart = process_jobs.restart_reason();
-    if !observe_only && !start_up(&mut process_jobs, config, &stop, &*dyn_log) {
-        return 0;
+    if !observe_only {
+        match start_up(&mut process_jobs, config, &stop, &*dyn_log) {
+            Begun::Ready => {}
+            Begun::Stopped => return 0,
+            Begun::Failed => {
+                process_jobs.reap_all(EXEC_REAP);
+                return EXIT_FAILED;
+            }
+        }
     }
     if stop.load(Ordering::SeqCst) {
         log.line("stopped");
         return 0;
     }
     if let Some(why) = taken(&restart) {
-        drop(process_jobs);
+        process_jobs.reap_all(EXEC_REAP);
         return restart_daemon(&why, &stop, &*dyn_log);
     }
 
@@ -385,43 +473,71 @@ fn serve(
         daemon.set_restart_when(&restart_due);
         daemon.run()
     };
-    // The worker's input closes: an idle one ends now, one still running a
-    // job (the wait for it ran out) after the job.
+    if let Shutdown::Restart = outcome.shutdown {
+        process_jobs.reap_all(EXEC_REAP);
+        let why = taken(&restart).unwrap_or_default();
+        return restart_daemon(&why, &stop, &*dyn_log);
+    }
+    // The worker's input closes: an idle one ends now; one still running a
+    // job (the wait for it ran out) takes it as a stop, finishes its scan,
+    // and ends after the job, holding the worker lease until it has.
     drop(process_jobs);
     match outcome.shutdown {
-        Shutdown::NoJob | Shutdown::JobFinished => log.line("stopped"),
         Shutdown::JobInterrupted(spool) => log.line(&format!(
             "stopped; {} is finished at the next start",
             spool.display()
         )),
-        Shutdown::WaitExpired => log.line("stopped with a scan still running"),
-        Shutdown::Restart => {
-            let why = taken(&restart).unwrap_or_default();
-            return restart_daemon(&why, &stop, &*dyn_log);
-        }
+        Shutdown::WaitExpired => log.line(
+            "stopped with a scan still running: the job worker finishes it and leaves its pages \
+             for start-up recovery",
+        ),
+        Shutdown::NoJob | Shutdown::JobFinished | Shutdown::Restart => log.line("stopped"),
     }
     0
 }
 
-/// Run the start-up worker ([`ProcessJobs::startup`]) and log how it
-/// ended; `false` when a stop came and the wait for it ran out (the daemon
-/// ends).
-fn start_up(jobs: &mut ProcessJobs, config: &Config, stop: &AtomicBool, log: &dyn Log) -> bool {
-    match jobs.startup(stop, config.shutdown_wait) {
-        Startup::Ready { .. } => {}
-        Startup::Lost(how) => log.line(&format!(
-            "the start-up worker ended before it was done ({how}); the next job starts a new \
-             worker, and the next start of the daemon finishes the spool"
-        )),
-        Startup::Failed(kind) => log.line(&format!(
-            "the start-up worker could not be started ({kind}); the next job tries again"
-        )),
+/// How the start-up ended.
+enum Begun {
+    /// The daemon goes on (also when a restart was asked for: the caller
+    /// looks).
+    Ready,
+    /// A stop came and the wait for the worker ran out.
+    Stopped,
+    /// The start-up worker failed every try: the daemon ends with a failure,
+    /// so that launchd shows it and starts the daemon again.
+    Failed,
+}
+
+/// Run the start-up worker ([`ProcessJobs::startup_retrying`]) and log how
+/// it ended.
+fn start_up(jobs: &mut ProcessJobs, config: &Config, stop: &AtomicBool, log: &dyn Log) -> Begun {
+    match jobs.startup_retrying(stop, config.shutdown_wait, &STARTUP_RETRIES) {
+        Startup::Ready { .. } | Startup::Changed => Begun::Ready,
         Startup::Abandoned => {
             log.line("stopped with start-up recovery still running");
-            return false;
+            Begun::Stopped
+        }
+        _ if stop.load(Ordering::SeqCst) => {
+            log.line("stopped during the start-up");
+            Begun::Stopped
+        }
+        Startup::Lost(how) => {
+            log.line(&format!(
+                "the start-up worker did not finish in {} tries ({how}); the daemon ends with \
+                 exit status {EXIT_FAILED} and launchd starts it again",
+                STARTUP_RETRIES.len() + 1
+            ));
+            Begun::Failed
+        }
+        Startup::Failed(kind) => {
+            log.line(&format!(
+                "the start-up worker could not be started in {} tries ({kind}); the daemon ends \
+                 with exit status {EXIT_FAILED} and launchd starts it again",
+                STARTUP_RETRIES.len() + 1
+            ));
+            Begun::Failed
         }
     }
-    true
 }
 
 /// The reason in `slot`, taken.

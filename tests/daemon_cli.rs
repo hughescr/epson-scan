@@ -340,61 +340,352 @@ fn read_all(mut pipe: impl Read) -> String {
     text
 }
 
-/// `scand worker` as the daemon runs it: it says hello, runs the job it is
-/// sent (here one whose scanner does not answer, so nothing is loaded and
-/// Vision is never asked), answers with the job's end on one line, waits
-/// for the next, and ends when its input closes.
+/// A `scand worker` as the daemon runs it, greeted and configured: its
+/// input, its messages, and the process.
+struct Worker {
+    child: Child,
+    stdin: Option<std::process::ChildStdin>,
+    lines: std::io::Lines<std::io::BufReader<std::process::ChildStdout>>,
+}
+
+impl Worker {
+    /// Start a worker below `home` with `spool` and `out_dir`, read its
+    /// hello and send the configuration.
+    fn start(home: &Home, spool: &Path, out_dir: &Path) -> Self {
+        use std::io::BufRead;
+        let mut child = scand(home, &["worker"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        let hello: serde_json::Value =
+            serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(hello["type"], "hello");
+        assert_eq!(hello["protocol"], 2);
+        let config = serde_json::json!({
+            "type": "config",
+            "config": {"out_dir": out_dir, "spool_dir": spool, "name_model": null},
+            "log_file": null,
+        });
+        writeln!(stdin, "{config}").unwrap();
+        Self {
+            child,
+            stdin: Some(stdin),
+            lines,
+        }
+    }
+
+    fn send(&mut self, line: &str) {
+        writeln!(self.stdin.as_mut().unwrap(), "{line}").unwrap();
+    }
+
+    fn next(&mut self) -> serde_json::Value {
+        serde_json::from_str(&self.lines.next().unwrap().unwrap()).unwrap()
+    }
+
+    fn pid(&self) -> rustix::process::Pid {
+        rustix::process::Pid::from_raw(i32::try_from(self.child.id()).unwrap()).unwrap()
+    }
+
+    /// Wait for it to end, or kill it and fail.
+    fn ended(&mut self, limit: Duration, what: &str) -> std::process::ExitStatus {
+        wait_for(&mut self.child, limit).unwrap_or_else(|| {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            panic!("the worker did not end: {what}");
+        })
+    }
+
+    fn log(&mut self) -> String {
+        read_all(self.child.stderr.take().unwrap())
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// A scanner that accepts the connection and then says nothing, as one
+/// that is feeding a long stack: the job stays in its scan until the test
+/// ends the connection.
+struct SilentScanner {
+    port: u16,
+    accepted: std::sync::mpsc::Receiver<TcpStream>,
+}
+
+impl SilentScanner {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, accepted) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            for tcp in listener.incoming().flatten() {
+                if tx.send(tcp).is_err() {
+                    return;
+                }
+            }
+        });
+        Self { port, accepted }
+    }
+
+    fn job_line(&self) -> String {
+        format!(r#"{{"type":"job","addr":"127.0.0.1:{}"}}"#, self.port)
+    }
+
+    /// The connection of the next job, once it is made.
+    fn connection(&self) -> TcpStream {
+        self.accepted
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the job connected to the scanner")
+    }
+}
+
+fn lease_state(spool: &Path) -> scand::daemon::lease::State {
+    scand::daemon::lease::probe(&scand::daemon::lease::worker_lease(spool)).unwrap()
+}
+
+/// `scand worker` as the daemon runs it: it says hello, takes its
+/// configuration, runs the job it is sent (here one whose scanner does not
+/// answer, so nothing is loaded and Vision is never asked), answers with
+/// the job's end on one line, waits for the next, and ends when its input
+/// closes.
 #[test]
 fn the_job_worker_runs_a_job_line_and_ends_when_its_input_closes() {
-    use std::io::BufRead;
     let home = Home::new("worker");
     let out_dir = home.path("out");
     fs::create_dir(&out_dir).unwrap();
     let spool = home.path("spool");
-    let mut child = scand(
-        &home,
-        &[
-            "worker",
-            "--out-dir",
-            out_dir.to_str().unwrap(),
-            "--spool-dir",
-            spool.to_str().unwrap(),
-            "--name-model",
-            "none",
-        ],
-    )
-    .stdin(Stdio::piped())
-    .spawn()
-    .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
-    let hello: serde_json::Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
-    assert_eq!(hello["type"], "hello");
-    assert_eq!(hello["protocol"], 1);
+    let mut worker = Worker::start(&home, &spool, &out_dir);
     let port = closed_port();
-    writeln!(stdin, r#"{{"type":"job","addr":"127.0.0.1:{port}"}}"#).unwrap();
-    let end: serde_json::Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+    worker.send(&format!(r#"{{"type":"job","addr":"127.0.0.1:{port}"}}"#));
+    let end = worker.next();
     assert_eq!(end["type"], "end", "{end}");
     assert_eq!(
         end["result"]["scan"]["failed"]["kind"], "unreachable",
         "{end}"
     );
     assert_eq!(end["restart"], serde_json::Value::Null);
+    // The lease was let go before the end was sent.
+    assert_eq!(lease_state(&spool), scand::daemon::lease::State::Free);
     // The worker lives on for the next job until its input closes.
     thread::sleep(Duration::from_millis(300));
-    assert!(child.try_wait().unwrap().is_none(), "it ended on its own");
-    drop(stdin);
-    let status = wait_for(&mut child, Duration::from_secs(5)).unwrap_or_else(|| {
-        let _ = child.kill();
-        panic!("the worker did not end when its input closed");
-    });
+    assert!(
+        worker.child.try_wait().unwrap().is_none(),
+        "it ended on its own"
+    );
+    worker.stdin = None;
+    let status = worker.ended(Duration::from_secs(5), "its input closed");
     assert_eq!(status.code(), Some(0));
-    let log = read_all(child.stderr.take().unwrap());
+    let log = worker.log();
     assert!(log.contains("connecting to the scanner"), "{log}");
     assert!(
         !log.contains("ahead of the pages"),
         "nothing was loaded: {log}"
     );
+}
+
+/// The daemon disappears (its end of the worker's input closes) while a
+/// scan feeds: the worker takes it as a stop, never cuts the scan off,
+/// holds the worker lease until the scan is over and it has ended, and
+/// then ends on its own.
+#[test]
+fn a_worker_whose_daemon_disappears_mid_scan_finishes_the_scan_and_ends_holding_the_lease() {
+    let home = Home::new("worker-orphan");
+    let out_dir = home.path("out");
+    fs::create_dir(&out_dir).unwrap();
+    let spool = home.path("spool");
+    let scanner = SilentScanner::start();
+    let mut worker = Worker::start(&home, &spool, &out_dir);
+    worker.send(&scanner.job_line());
+    let connection = scanner.connection();
+    let held = scand::daemon::lease::State::Held(Some(worker.child.id()));
+    assert_eq!(lease_state(&spool), held, "the job holds the lease");
+    // The daemon is gone.
+    worker.stdin = None;
+    thread::sleep(Duration::from_millis(1500));
+    assert!(
+        worker.child.try_wait().unwrap().is_none(),
+        "the scan was cut off"
+    );
+    assert_eq!(
+        lease_state(&spool),
+        held,
+        "the lease is held while it scans"
+    );
+    // The scanner is done (here: it ends the connection).
+    drop(connection);
+    let status = worker.ended(Duration::from_secs(30), "after its scan");
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(lease_state(&spool), scand::daemon::lease::State::Free);
+    // Its last message was still written (nobody read it).
+    let end = worker.next();
+    assert_eq!(end["type"], "end", "{end}");
+}
+
+/// A daemon's wait for a running scan ran out: the worker was asked to stop
+/// (`SIGTERM`) and then lost its daemon, and goes on scanning with the job
+/// spool locked. A new start-up worker on the same spool waits for the
+/// lease before start-up recovery (so that job is finished as soon as the
+/// old worker has ended, not skipped as busy), and does not open the
+/// scanner meanwhile.
+#[test]
+fn a_new_start_up_waits_for_a_worker_still_scanning_after_the_stop_deadline() {
+    let home = Home::new("worker-deadline");
+    let out_dir = home.path("out");
+    fs::create_dir(&out_dir).unwrap();
+    let spool = home.path("spool");
+    let scanner = SilentScanner::start();
+    let mut old = Worker::start(&home, &spool, &out_dir);
+    old.send(&scanner.job_line());
+    let connection = scanner.connection();
+    // The job's spool is locked by the old worker.
+    let jobs: Vec<PathBuf> = fs::read_dir(&spool)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| !p.file_name().unwrap().to_string_lossy().starts_with('.'))
+        .collect();
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    rustix::process::kill_process(old.pid(), rustix::process::Signal::TERM).unwrap();
+    old.stdin = None;
+    thread::sleep(Duration::from_millis(500));
+    assert!(
+        old.child.try_wait().unwrap().is_none(),
+        "the scan was cut off"
+    );
+    // The new daemon's start-up worker.
+    let mut new = Worker::start(&home, &spool, &out_dir);
+    new.send(r#"{"type":"startup"}"#);
+    thread::sleep(Duration::from_millis(1500));
+    assert!(
+        new.child.try_wait().unwrap().is_none(),
+        "the start-up worker waits"
+    );
+    assert!(
+        scanner
+            .accepted
+            .recv_timeout(Duration::from_millis(100))
+            .is_err(),
+        "the scanner was not opened again"
+    );
+    assert_eq!(
+        lease_state(&spool),
+        scand::daemon::lease::State::Held(Some(old.child.id()))
+    );
+    // Once the lease is free the new one takes it and runs start-up
+    // recovery, with Apple Vision's check (the lease's own tests show the
+    // taking); this test stops it while it still waits.
+    new.stdin = None;
+    new.ended(Duration::from_secs(10), "its input closed while it waited");
+    // The old worker's scan ends; it ends, and lets go of the lease.
+    drop(connection);
+    let status = old.ended(Duration::from_secs(30), "after its scan");
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(lease_state(&spool), scand::daemon::lease::State::Free);
+    let log = new.log();
+    assert!(
+        log.contains(&format!(
+            "another job worker (process {}) still holds the worker lease",
+            old.child.id()
+        )),
+        "{log}"
+    );
+}
+
+#[test]
+fn a_daemon_refuses_to_start_while_another_holds_the_spool() {
+    let home = Home::new("two-daemons");
+    let spool = home.path("spool");
+    let out_dir = home.path("out");
+    fs::create_dir(&out_dir).unwrap();
+    // Another daemon on that spool (this process stands in for it).
+    let _other = scand::daemon::lease::try_take(&scand::daemon::lease::daemon_lock(&spool))
+        .unwrap()
+        .unwrap();
+    let port = closed_port().to_string();
+    let o = run(
+        &home,
+        &[
+            "daemon",
+            "--scanner-address",
+            "127.0.0.1",
+            "--escl-port",
+            &port,
+            "--spool-dir",
+            spool.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--pin-file",
+            home.path("pin.json").to_str().unwrap(),
+            "--duration",
+            "5",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+    assert!(
+        err(&o).contains(&format!(
+            "another scand daemon (process {}) is running",
+            std::process::id()
+        )),
+        "{}",
+        err(&o)
+    );
+}
+
+#[test]
+fn the_daemon_writes_its_own_log_file_owner_only_and_refuses_a_link() {
+    let home = Home::new("logfile");
+    let logs = home.path("Logs/scand");
+    let log = logs.join("scand.log");
+    let port = closed_port().to_string();
+    let args = |log: &Path| {
+        vec![
+            "daemon".to_owned(),
+            "--observe-only".to_owned(),
+            "--scanner-address".to_owned(),
+            "127.0.0.1".to_owned(),
+            "--escl-port".to_owned(),
+            port.clone(),
+            "--pin-file".to_owned(),
+            home.path("pin.json").to_string_lossy().into_owned(),
+            "--log-file".to_owned(),
+            log.to_string_lossy().into_owned(),
+            "--duration".to_owned(),
+            "1".to_owned(),
+        ]
+    };
+    let o = run_owned(&home, &args(&log));
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert!(
+        err(&o).is_empty(),
+        "everything went to the file: {}",
+        err(&o)
+    );
+    let text = fs::read_to_string(&log).unwrap();
+    assert!(text.contains("daemon starting"), "{text}");
+    assert_eq!(
+        fs::metadata(&log).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(&logs).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    // A link where the log should be: refused, and nothing written there.
+    let elsewhere = home.path("elsewhere");
+    fs::write(&elsewhere, "").unwrap();
+    fs::remove_file(&log).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &log).unwrap();
+    let o = run_owned(&home, &args(&log));
+    assert_eq!(o.status.code(), Some(1));
+    assert!(err(&o).contains("symbolic link"), "{}", err(&o));
+    assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "");
 }
 
 #[test]

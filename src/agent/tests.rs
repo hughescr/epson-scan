@@ -79,10 +79,11 @@ fn the_plist_is_valid_and_has_the_keys_launchd_needs() {
     assert_eq!(json["ThrottleInterval"], 30);
     assert_eq!(json["ProcessType"], "Interactive");
     assert_eq!(json["LimitLoadToSessionType"], "Aqua");
-    assert_eq!(json["StandardOutPath"], LOG);
-    assert_eq!(json["StandardErrorPath"], LOG);
+    // The daemon opens its log file itself (`--log-file`), owner only.
+    assert!(json.get("StandardOutPath").is_none(), "{json}");
+    assert!(json.get("StandardErrorPath").is_none(), "{json}");
     assert_eq!(json["ExitTimeOut"], 630);
-    assert_eq!(json.as_object().unwrap().len(), 10, "{json}");
+    assert_eq!(json.as_object().unwrap().len(), 8, "{json}");
 }
 
 #[test]

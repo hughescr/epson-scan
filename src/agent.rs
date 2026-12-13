@@ -18,9 +18,12 @@
 //!   applies "light resource limits" that throttle CPU and I/O.
 //! * `LimitLoadToSessionType` `Aqua`: only in the owner's graphical login
 //!   session, where the Desktop and notifications are.
-//! * `StandardOutPath`, `StandardErrorPath`: the log file.
 //! * `ExitTimeOut`: the daemon's shutdown wait plus [`EXIT_MARGIN`] seconds,
 //!   so launchd does not kill a job that is still releasing the scanner.
+//!
+//! No `StandardOutPath` or `StandardErrorPath`: the daemon opens the log
+//! file named by `--log-file` itself, owner only, as it starts
+//! ([`crate::daemon::logfile`]), so it is the file's one writer.
 //!
 //! # Refusals
 //!
@@ -29,11 +32,12 @@
 //! path is refused, never altered. The plist is written to a uniquely named
 //! temporary file created exclusively, then renamed into place. The
 //! `LaunchAgents` and log directories must be owned by this user and not
-//! writable by group or others, and the log file must not be a symlink.
+//! writable by group or others (the log directory is made owner only), and
+//! the log file must not be a symlink.
 
 use std::fs::{self, DirBuilder};
 use std::io::{self, Write};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -131,7 +135,6 @@ pub fn plist_xml(spec: &AgentSpec) -> String {
         text.push_str("</string>\n");
         text
     });
-    let log = escape(&spec.log_file.to_string_lossy());
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
@@ -156,10 +159,6 @@ pub fn plist_xml(spec: &AgentSpec) -> String {
          \x20   <string>Interactive</string>\n\
          \x20   <key>LimitLoadToSessionType</key>\n\
          \x20   <string>Aqua</string>\n\
-         \x20   <key>StandardOutPath</key>\n\
-         \x20   <string>{log}</string>\n\
-         \x20   <key>StandardErrorPath</key>\n\
-         \x20   <string>{log}</string>\n\
          \x20   <key>ExitTimeOut</key>\n\
          \x20   <integer>{timeout}</integer>\n\
          </dict>\n\
@@ -298,6 +297,9 @@ pub fn write_plist(plan: &Plan, xml: &str) -> Result<(), AgentError> {
         .create(&plan.log_dir)
         .map_err(|e| io_error(&plan.log_dir, e))?;
     check_private_dir(&plan.log_dir, uid).map_err(|e| trust_error(&plan.log_dir, e))?;
+    // Owner only: the log names folders and files of this user's.
+    fs::set_permissions(&plan.log_dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| io_error(&plan.log_dir, e))?;
     let log_file = plan.log_file();
     match fs::symlink_metadata(&log_file) {
         Ok(meta) if meta.file_type().is_symlink() => {
