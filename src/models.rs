@@ -1240,7 +1240,7 @@ pub fn model_status(home: &Path, model: &PinnedModel, verify: bool) -> String {
         }
     };
     format!(
-        "  {name} ready: {}{source}; unchanged since then; {checked}",
+        "  {name} ready: {}{source}; the files are the ones verified; {checked}",
         describe_hows(&hows)
     )
 }
