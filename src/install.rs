@@ -34,9 +34,10 @@
 //! folder stops the command before anything changes). Files are removed
 //! only by their fixed names inside those folders. One check
 //! ([`check_managed`]) does this for install and uninstall alike. launchd's
-//! answer must be clear: loaded, or explicitly not loaded; a `launchctl` that cannot say
-//! stops every command before it changes anything (and a wait for the
-//! service to stop does not count an unclear answer as stopped).
+//! answer must be clear: loaded, or explicitly not loaded; a `launchctl`
+//! that cannot say stops install and uninstall before they change anything
+//! (`status` says "unknown" and goes on), and a wait for the service to stop
+//! does not count an unclear answer as stopped.
 //!
 //! # Install, step by step
 //!
@@ -102,11 +103,14 @@
 //!    rolled back: they are the pinned ones either way.
 //!
 //! `--dry-run` says what would be done and does nothing. `--home DIR`
-//! installs below another folder (to try it out) and never touches launchd:
-//! every path derives from DIR (the configuration, the engine readers'
-//! default model folders and `~/` in a model folder, the models and the
-//! model lock, the spool's locks, the log, the plist), and the Hugging Face
-//! variables are not read.
+//! installs below another folder (to try it out; it must exist) and never
+//! touches launchd: every default path derives from DIR (the configuration,
+//! the engine readers' default model folders and `~/` in a model folder, the
+//! models and the locks, the default spool, the log, the plist), the Hugging
+//! Face variables are not read, and every command a hint names carries
+//! `--home DIR`. An absolute path written in the configuration (`spool_dir`,
+//! `engine_dir`, a model folder) is used as written: `--home` selects the
+//! defaults, it does not confine the configuration.
 //!
 //! # Uninstall
 //!
@@ -533,6 +537,13 @@ pub struct Options {
     pub waits: Waits,
 }
 
+impl Options {
+    /// What the commands named in hints take: ` --home DIR` with `--home`.
+    fn home_arg(&self) -> String {
+        crate::models::home_arg(&self.home, !self.launchd)
+    }
+}
+
 /// One program to install.
 struct Program {
     source: PathBuf,
@@ -564,12 +575,13 @@ fn sha256_file(path: &Path) -> io::Result<String> {
         }))
 }
 
-/// A built program: a regular, executable file.
-fn check_program(path: &Path) -> Result<(), String> {
+/// A built program: a regular, executable file. `home_arg`: what the
+/// command named in the hint takes ([`crate::models::home_arg`]).
+fn check_program(path: &Path, home_arg: &str) -> Result<(), String> {
     let meta = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
         return Err(format!(
-            "{}: not an executable file (build it first: ./install.sh)",
+            "{}: not an executable file (build it first: ./install.sh{home_arg})",
             path.display()
         ));
     }
@@ -595,6 +607,7 @@ fn check_destination(dest: &Path) -> Result<(), String> {
 fn programs(opts: &Options, layout: &Layout, out: &mut dyn Write) -> Result<Vec<Program>, String> {
     let mut list = Vec::new();
     let mut seen = HashSet::new();
+    let home_arg = opts.home_arg();
     let mut add = |source: PathBuf, dest: PathBuf, identifier: String| -> Result<(), String> {
         if !seen.insert(dest.clone()) {
             return Err(format!(
@@ -602,7 +615,7 @@ fn programs(opts: &Options, layout: &Layout, out: &mut dyn Write) -> Result<Vec<
                 source.display()
             ));
         }
-        check_program(&source)?;
+        check_program(&source, &home_arg)?;
         check_destination(&dest)?;
         let hash = sha256_file(&source).map_err(|e| format!("{}: {e}", source.display()))?;
         list.push(Program {
@@ -930,6 +943,7 @@ fn config_plan(
     layout: &Layout,
     programs: &[Program],
     check: &EngineCheck,
+    home_arg: &str,
 ) -> Result<ConfigPlan, String> {
     match fs::symlink_metadata(&layout.config) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -992,12 +1006,14 @@ fn config_plan(
                 })
         }
     }
-    // Messages name the engine folder, not the check folder.
+    // Messages name the engine folder, not the check folder, and the engine
+    // readers' fix takes --home when the install does.
     .map_err(|e| {
         e.replace(
             &*check.0.to_string_lossy(),
             &layout.engines.to_string_lossy(),
         )
+        .replace(crate::models::FIX, &crate::models::fix(home_arg))
     })
 }
 
@@ -1535,7 +1551,7 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
     // no engine folder): checked before the "up to date" answer and in a dry
     // run. Checked again with the staged programs below.
     let preview = EngineCheck::preview(&layout, &programs)
-        .and_then(|check| config_plan(&layout, &programs, &check));
+        .and_then(|check| config_plan(&layout, &programs, &check, &opts.home_arg()));
     let preview = match preview {
         Ok(plan) => Ok(plan),
         Err(why) if opts.dry_run => Err(why),
@@ -1638,7 +1654,7 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
     // The configuration as it will be (with the staged engine servers), and
     // no other daemon: still before the service is touched.
     let plan = EngineCheck::staged(&layout, &programs, &ready)
-        .and_then(|check| config_plan(&layout, &programs, &check))
+        .and_then(|check| config_plan(&layout, &programs, &check, &opts.home_arg()))
         .map_err(|why| {
             clean(&ready);
             format!("{why} ({})", not_changed(models_said, true))
@@ -1930,11 +1946,7 @@ fn summary(
     let _ = writeln!(out, "Service:       {service}");
     let scand = shell_quote(&layout.scand().to_string_lossy());
     // With --home, every command named here needs it too.
-    let home = if opts.launchd {
-        String::new()
-    } else {
-        format!(" --home {}", shell_quote(&layout.home.to_string_lossy()))
-    };
+    let home = opts.home_arg();
     let _ = writeln!(
         out,
         "\n  see the log:   tail -f {}\n  status:        {scand} status{home}\n  update:        git pull && ./install.sh{home}\n  uninstall:     {scand} uninstall{home}   (--purge also removes the configuration and logs)",
@@ -2252,7 +2264,11 @@ pub fn status(home: &Path, launchd: bool, sys: &mut dyn System, out: &mut dyn Wr
             );
         }
         None => {
-            let _ = writeln!(out, "Installed:     no (run ./install.sh in the checkout)");
+            let _ = writeln!(
+                out,
+                "Installed:     no (run ./install.sh{} in the checkout)",
+                crate::models::home_arg(home, !launchd)
+            );
         }
     }
     let service = if launchd {
@@ -2511,7 +2527,12 @@ pub fn run_status(
     };
     status(&home, launchd, &mut MacSystem { uid: env.uid }, out);
     let _ = writeln!(out);
-    crate::models::report(&home, verify, out);
+    crate::models::report(
+        &home,
+        verify,
+        &crate::models::home_arg(&home, !launchd),
+        out,
+    );
     0
 }
 

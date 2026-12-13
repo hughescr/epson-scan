@@ -275,6 +275,7 @@ impl Rig {
             download,
             dry_run,
             ops,
+            home_arg: "",
         };
         provision(&step, &mut self.hub, ask, &mut self.out)
     }
@@ -1304,6 +1305,7 @@ fn a_local_write_failure_keeps_the_partial_file_and_an_interrupt_too() {
         download: Download::Yes,
         dry_run: false,
         ops: Ops::REAL,
+        home_arg: "",
     };
     let mut out = Vec::new();
     let why = provision(&step, &mut fetch, &mut |_, _| panic!("asked"), &mut out).unwrap_err();
@@ -1350,7 +1352,7 @@ impl Fetch for FnFetch<'_> {
 #[test]
 fn status_says_missing_ready_or_broken_and_verifies_on_request() {
     let mut r = rig();
-    let line = |r: &Rig, i: usize, verify: bool| model_status(&r.home, &r.models[i], verify);
+    let line = |r: &Rig, i: usize, verify: bool| model_status(&r.home, &r.models[i], verify, "");
     assert!(
         line(&r, 0, false).contains("missing: run ./install.sh"),
         "{}",
@@ -1416,7 +1418,7 @@ fn status_says_missing_ready_or_broken_and_verifies_on_request() {
         "{broken}"
     );
     let mut out = Vec::new();
-    report_models(&r.models, &r.home, false, &mut out);
+    report_models(&r.models, &r.home, false, "", &mut out);
     assert!(String::from_utf8_lossy(&out).contains("broken"));
     fs::rename(r.home.join("Volumes/Unplugged"), &disk).unwrap();
     assert!(line(&r, 1, false).contains("ready"));
@@ -1770,6 +1772,7 @@ fn real_lm_studio_copies_verify_against_the_manifest() {
         download: Download::No,
         dry_run: true,
         ops: Ops::REAL,
+        home_arg: "",
     };
     let mut out = Vec::new();
     let started = std::time::Instant::now();
@@ -1811,6 +1814,7 @@ fn real_load_check_passes_and_costs_little() {
         download: Download::No,
         dry_run: false,
         ops: Ops::REAL,
+        home_arg: "",
     };
     let mut out = Vec::new();
     let outcomes = provision(&step, &mut FakeHub::new(&[]), &mut |_, _| false, &mut out).unwrap();

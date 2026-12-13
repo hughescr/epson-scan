@@ -138,6 +138,31 @@ pub fn gb(bytes: u64) -> String {
     format!("{}.{:02} {unit}", hundredths / 100, hundredths % 100)
 }
 
+/// What a command run with `--home DIR` adds to the commands its hints
+/// name (` --home DIR`, quoted for the shell); empty without `--home`.
+#[must_use]
+pub fn home_arg(home: &Path, given: bool) -> String {
+    if given {
+        format!(
+            " --home {}",
+            crate::agent::shell_quote(&home.to_string_lossy())
+        )
+    } else {
+        String::new()
+    }
+}
+
+/// The fix named where a model is missing or not the verified one, for a
+/// command run with `home_arg` ([`home_arg`]): [`FIX`] without `--home`.
+#[must_use]
+pub fn fix(home_arg: &str) -> String {
+    if home_arg.is_empty() {
+        FIX.to_owned()
+    } else {
+        format!("run ./install.sh{home_arg} in the scand checkout")
+    }
+}
+
 /// scand's model folder below `home`.
 #[must_use]
 pub fn models_dir(home: &Path) -> PathBuf {
@@ -766,6 +791,8 @@ pub(crate) struct Step<'a> {
     /// Only find and verify, and say what would be done.
     pub dry_run: bool,
     pub ops: Ops,
+    /// What the commands named in hints take ([`home_arg`]).
+    pub home_arg: &'a str,
 }
 
 /// The terminal question, or the tests' answer.
@@ -909,6 +936,7 @@ fn download_missing(
         download,
         dry_run,
         ops,
+        home_arg,
     } = *step;
     let cache = &paths.hub[0];
     let to_fetch = rebuild_complete(step, missing, outcomes, out)?;
@@ -958,8 +986,9 @@ fn download_missing(
     if !agreed {
         let _ = writeln!(
             out,
-            "warning: the engines cannot start without their models; {FIX} again to download \
-             them, or put them in LM Studio first"
+            "warning: the engines cannot start without their models; {} again to download \
+             them, or put them in LM Studio first",
+            fix(home_arg)
         );
         return Ok(());
     }
@@ -1080,12 +1109,15 @@ pub fn install_step(
     } else {
         Paths::below(home)
     };
+    // Without the environment, the install runs with --home.
+    let home_arg = home_arg(home, !use_env);
     let step = Step {
         models: pinned(),
         paths: &paths,
         download,
         dry_run,
         ops: Ops::REAL,
+        home_arg: &home_arg,
     };
     let existed = fs::symlink_metadata(&paths.models).is_ok();
     let outcomes = provision(&step, &mut Curl::system(), &mut ask_terminal, out)?;
@@ -1158,17 +1190,18 @@ fn pin_of(model: &PinnedModel) -> pin::Pin {
 /// What scand's folder holds of `model`, checked cheaply (entries, link
 /// targets, sizes, and each file's identity against what the install
 /// verified, as the engines check it) or, with `verify`, by SHA-256 too.
-/// One line.
+/// One line; the commands it names take `home_arg` ([`home_arg`]).
 #[must_use]
-pub fn model_status(home: &Path, model: &PinnedModel, verify: bool) -> String {
+pub fn model_status(home: &Path, model: &PinnedModel, verify: bool, home_arg: &str) -> String {
     let dir = models_dir(home).join(&model.name);
     let name = format!("{:7}", model.name);
+    let fix = fix(home_arg);
     match fs::symlink_metadata(&dir) {
-        Err(_) => return format!("  {name} missing: {FIX}"),
+        Err(_) => return format!("  {name} missing: {fix}"),
         Ok(m) if !m.is_dir() => {
             return format!(
                 "  {name} broken: {} is not a folder (a symbolic link or a file), which scand \
-                 does not use; remove it and {FIX}",
+                 does not use; remove it and {fix}",
                 dir.display()
             );
         }
@@ -1219,7 +1252,7 @@ pub fn model_status(home: &Path, model: &PinnedModel, verify: bool) -> String {
             ""
         };
         return format!(
-            "  {name} broken: {}{hint}; {FIX} to repair",
+            "  {name} broken: {}{hint}; {fix} to repair",
             problems.join("; ")
         );
     }
@@ -1241,12 +1274,12 @@ pub fn model_status(home: &Path, model: &PinnedModel, verify: bool) -> String {
     let checked = if verify {
         match folder::verify_dir(&dir, model) {
             Ok(_) => "SHA-256 checked now".to_owned(),
-            Err(why) => return format!("  {name} broken: {why}; {FIX} to repair"),
+            Err(why) => return format!("  {name} broken: {why}; {fix} to repair"),
         }
     } else {
         match record.as_ref().and_then(|r| r["verified"].as_str()) {
             Some(when) => format!("SHA-256 checked at install, {when}"),
-            None => "SHA-256 not checked (scand status --verify)".to_owned(),
+            None => format!("SHA-256 not checked (scand status --verify{home_arg})"),
         }
     };
     format!(
@@ -1255,15 +1288,22 @@ pub fn model_status(home: &Path, model: &PinnedModel, verify: bool) -> String {
     )
 }
 
-/// The models' part of `scand status` and `scand doctor`.
-pub fn report(home: &Path, verify: bool, out: &mut dyn Write) {
-    report_models(pinned(), home, verify, out);
+/// The models' part of `scand status` and `scand doctor`; the commands its
+/// hints name take `home_arg` ([`home_arg`]).
+pub fn report(home: &Path, verify: bool, home_arg: &str, out: &mut dyn Write) {
+    report_models(pinned(), home, verify, home_arg, out);
 }
 
-fn report_models(models: &[PinnedModel], home: &Path, verify: bool, out: &mut dyn Write) {
+fn report_models(
+    models: &[PinnedModel],
+    home: &Path,
+    verify: bool,
+    home_arg: &str,
+    out: &mut dyn Write,
+) {
     let _ = writeln!(out, "Models:        {}", models_dir(home).display());
     for model in models {
-        let _ = writeln!(out, "{}", model_status(home, model, verify));
+        let _ = writeln!(out, "{}", model_status(home, model, verify, home_arg));
     }
 }
 

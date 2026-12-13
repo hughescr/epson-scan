@@ -1199,6 +1199,49 @@ fn with_home_the_configurations_engine_readers_are_checked_below_that_folder() {
 }
 
 #[test]
+fn with_home_every_hint_names_home() {
+    let mut r = rig();
+    let home = format!(
+        " --home {}",
+        crate::agent::shell_quote(&r.home.to_string_lossy())
+    );
+    let mut opts = r.options();
+    opts.launchd = false;
+    // The models declined: the warning's fix.
+    opts.models = Some(crate::models::Download::No);
+    let out = r.install(&opts).unwrap();
+    assert!(
+        out.contains(&format!("./install.sh{home} in the scand checkout again")),
+        "{out}"
+    );
+    // An engine reader's model missing from its default folder.
+    opts.models = None;
+    fs::write(
+        &r.layout.config,
+        serde_json::json!({ "readers": ["engine:paddle"], "engine_dir": r.engines }).to_string(),
+    )
+    .unwrap();
+    let err = r.install(&opts).unwrap_err();
+    assert!(err.contains(&format!("./install.sh{home} in")), "{err}");
+    // A build that is not an executable.
+    fs::set_permissions(r.build.join("scand"), fs::Permissions::from_mode(0o644)).unwrap();
+    let err = r.install(&opts).unwrap_err();
+    assert!(err.contains(&format!("./install.sh{home})")), "{err}");
+    // status: not installed, a model missing, a record never checked.
+    fs::remove_file(&r.layout.manifest).unwrap();
+    let mut out = Vec::new();
+    status(&r.home, false, &mut r.fake, &mut out);
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains(&format!("./install.sh{home} in")), "{text}");
+    let model = &crate::models::manifest::pinned()[0];
+    let line = crate::models::model_status(&r.home, model, false, &home);
+    assert!(line.contains(&format!("./install.sh{home} in")), "{line}");
+    // Without --home, none of it.
+    let line = crate::models::model_status(&r.home, model, false, "");
+    assert!(line.contains("./install.sh in"), "{line}");
+}
+
+#[test]
 fn an_empty_or_relative_home_is_no_home_and_tilde_slashes_stay_below_the_home() {
     let r = rig();
     for home in ["", "relative/home"] {
