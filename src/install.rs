@@ -92,9 +92,14 @@
 //!    unless `--no-start`, and must be seen running, with the same process a
 //!    moment later. Only then are the manifest written (through a private
 //!    temporary file, renamed into place) and the previous programs removed.
-//!    If any step after the stop fails, the previous programs, plist and
-//!    configuration state are put back and the old service is started again.
-//!    The models are not rolled back: they are the pinned ones either way.
+//!    If a step after the stop and before that fails, the previous programs
+//!    and plist are put back, a configuration this install wrote is removed
+//!    (it counts as written from the moment the file is made), and the old
+//!    service, if it was loaded, is started again. A manifest that cannot be
+//!    written is not rolled back: the new version stays (running, or in
+//!    place with `--no-start`), and the install fails, saying that the
+//!    record is stale and to run the install again. The models are not
+//!    rolled back: they are the pinned ones either way.
 //!
 //! `--dry-run` says what would be done and does nothing. `--home DIR`
 //! installs below another folder (to try it out) and never touches launchd:
@@ -1749,7 +1754,9 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
             }
         }
     }
-    write_atomic(
+    // The new version runs (or is in place): it stays, whether or not its
+    // record can be written.
+    let recorded = write_atomic(
         &layout.manifest,
         serde_json::to_string_pretty(&manifest_json(
             &programs,
@@ -1760,7 +1767,7 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
         ))
         .unwrap_or_default()
         .as_bytes(),
-    )?;
+    );
     let wrote_config = undo.config.is_some();
     undo.commit();
     summary(
@@ -1782,7 +1789,17 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
              it, and both would watch the scanner."
         );
     }
-    Ok(())
+    recorded.map_err(|why| {
+        format!(
+            "the new version {}, but the record of what was installed could not be written \
+             ({why}): the record is stale, so the next install does not take scand for up to \
+             date; run the install again",
+            pid.map_or_else(
+                || "is in place".to_owned(),
+                |pid| format!("runs (process {pid})")
+            )
+        )
+    })
 }
 
 /// Step 6: the programs into place, the obsolete ones aside, the
@@ -1805,8 +1822,7 @@ fn place(
         undo.remove(path)?;
     }
     if let ConfigPlan::Default(value, _) = plan {
-        write_config(&layout.config, value)?;
-        undo.config = Some(layout.config.clone());
+        write_config(&layout.config, value, undo)?;
     }
     undo.plist_written = true;
     undo.previous_plist = previous_plist;
@@ -1849,8 +1865,10 @@ fn clean(files: &[PathBuf]) {
     }
 }
 
-/// Write the configuration (owner only); never over an existing file.
-fn write_config(path: &Path, value: &Value) -> Result<(), String> {
+/// Write the configuration (owner only); never over an existing file. The
+/// file is registered in `undo` as soon as it is made, before anything is
+/// written into it, so that a failed write is undone too.
+fn write_config(path: &Path, value: &Value, undo: &mut Undo) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         program_dir(dir, 0o700)?;
     }
@@ -1862,6 +1880,7 @@ fn write_config(path: &Path, value: &Value) -> Result<(), String> {
         .mode(0o600)
         .open(path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
+    undo.config = Some(path.to_path_buf());
     file.write_all(text.as_bytes())
         .and_then(|()| file.sync_all())
         .map_err(|e| format!("{}: {e}", path.display()))

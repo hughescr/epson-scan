@@ -563,6 +563,36 @@ fn a_failed_start_never_boots_out_a_service_this_install_did_not_bootstrap() {
 }
 
 #[test]
+fn a_record_that_cannot_be_written_after_the_start_leaves_the_new_version_running() {
+    let mut r = rig();
+    r.install(&r.options()).unwrap();
+    r.rebuild("#!/bin/sh\necho scand two\n");
+    // The manifest's name is taken by a folder that is not empty: the
+    // record cannot be renamed into place.
+    fs::remove_file(&r.layout.manifest).unwrap();
+    fs::create_dir(&r.layout.manifest).unwrap();
+    fs::write(r.layout.manifest.join("x"), "").unwrap();
+    r.fake.events.clear();
+    let err = r.install(&r.options()).unwrap_err();
+    assert!(
+        err.contains("the new version runs (process 4242)")
+            && err.contains("run the install again"),
+        "{err}"
+    );
+    assert_eq!(
+        r.fake.events,
+        ["bootout", "bootstrap new"],
+        "not rolled back"
+    );
+    assert_eq!(r.installed_text(), "#!/bin/sh\necho scand two\n");
+    assert_eq!(
+        r.scratch.names_in(&r.layout.bin),
+        ["scand", "scand-apple-name"],
+        "no previous copy is left aside"
+    );
+}
+
+#[test]
 fn a_second_install_or_uninstall_is_refused_while_one_runs() {
     let mut r = rig();
     r.install(&r.options()).unwrap();
