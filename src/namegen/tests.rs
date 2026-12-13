@@ -480,20 +480,13 @@ fn the_failure_labels_hold_no_text() {
     assert_eq!(Failure::Timeout.to_string(), "timeout");
     // A rejected title names its rule, and every rule is counted as one
     // category.
-    let rules: Vec<String> = [
-        Rule::TooLong,
-        Rule::Markup,
-        Rule::Name,
-        Rule::Added,
-        Rule::ScanOnly,
-    ]
-    .iter()
-    .map(|&r| Failure::RejectedTitle(r).to_string())
-    .collect();
+    let rules: Vec<String> = [Rule::Markup, Rule::Name, Rule::Added, Rule::ScanOnly]
+        .iter()
+        .map(|&r| Failure::RejectedTitle(r).to_string())
+        .collect();
     assert_eq!(
         rules,
         [
-            "rejected title: too long",
             "rejected title: angle brackets",
             "rejected title: not a valid file name",
             "rejected title: a word that is not in the long title",
@@ -739,10 +732,6 @@ fn a_title_over_the_byte_limit_is_cut_to_it_not_rejected() {
         // Over a limit: the model may be asked to shorten it.
         assert_eq!(cleaned.long.as_deref(), Some(raw));
         assert_eq!(title::clean(raw).unwrap(), cleaned.title);
-        assert_eq!(
-            title::clean_within(raw, ROOM),
-            Err(Failure::RejectedTitle(Rule::TooLong))
-        );
     }
     // At a word boundary when there is one; at a character when not.
     assert_eq!(title::clean(&cjk).unwrap(), cjk_word.repeat(8));
@@ -820,26 +809,8 @@ fn a_long_title_is_kept_whole_beside_its_cut_for_the_shortening_request() {
 }
 
 #[test]
-fn a_shortened_title_must_fit_as_it_is() {
-    let eighty = "a".repeat(80);
-    assert_eq!(
-        title::clean_within(&eighty, ROOM).as_deref(),
-        Ok(eighty.as_str())
-    );
-    assert_eq!(
-        title::clean_within(&eighty, 67),
-        Err(Failure::RejectedTitle(Rule::TooLong))
-    );
-    let long =
-        "Notice of Nonrenewal of Your Personal Automobile Insurance Policy from Pinnacle Crest";
-    assert!(long.chars().count() > title::MAX_CHARS);
-    assert_eq!(
-        title::clean_within(long, ROOM),
-        Err(Failure::RejectedTitle(Rule::TooLong))
-    );
-    assert_eq!(title::cleaned_chars(long), Some(long.chars().count()));
-    assert_eq!(title::cleaned_chars("  \"Acme\"  "), Some(4));
-    // Every other rule as for any title; digits are fine.
+fn a_shortened_title_is_cleaned_and_refused_as_any_title() {
+    // Every rule as for any title; digits are fine.
     for (raw, why) in [
         ("  ", Failure::EmptyTitle),
         ("Receipt from <shop>", Failure::RejectedTitle(Rule::Markup)),
@@ -848,14 +819,12 @@ fn a_shortened_title_must_fit_as_it_is() {
             Failure::RejectedTitle(Rule::Markup),
         ),
     ] {
-        assert_eq!(title::clean_within(raw, ROOM), Err(why), "{raw:?}");
+        assert_eq!(title::clean_shorter(raw, ROOM), Err(why), "{raw:?}");
     }
+    let cleaned = |raw: &str| title::clean_shorter(raw, ROOM).map(|c| c.title);
+    assert_eq!(cleaned("Statement 2026").as_deref(), Ok("Statement 2026"));
     assert_eq!(
-        title::clean_within("Statement 2026", ROOM).as_deref(),
-        Ok("Statement 2026")
-    );
-    assert_eq!(
-        title::clean_within("Acme/Bank: Statement.pdf", ROOM).as_deref(),
+        cleaned("Acme/Bank: Statement.pdf").as_deref(),
         Ok("Acme-Bank- Statement")
     );
 }
@@ -1165,7 +1134,11 @@ fn a_title_that_only_describes_the_scan_is_no_title() {
         "Copy of Scanned document",
     ] {
         assert_eq!(title::clean(raw), Err(scan_only), "{raw:?}");
-        assert_eq!(title::clean_within(raw, ROOM), Err(scan_only), "{raw:?}");
+        assert_eq!(
+            title::clean_shorter(raw, ROOM).map(|c| c.title),
+            Err(scan_only),
+            "{raw:?}"
+        );
     }
     // The model's answer gets the default name, and the log line says why
     // in words of its own.

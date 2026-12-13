@@ -307,7 +307,7 @@ impl Failure {
         Self::ModelError,
         Self::InvalidAnswer,
         Self::EmptyTitle,
-        Self::RejectedTitle(Rule::TooLong),
+        Self::RejectedTitle(Rule::Markup),
         Self::Unavailable,
         Self::Refused,
         Self::TooLong,
@@ -361,7 +361,7 @@ impl Failure {
 }
 
 /// The words a log line uses: the category, and for a rejected title the
-/// rule (`rejected title: too long`).
+/// rule (`rejected title: angle brackets`).
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

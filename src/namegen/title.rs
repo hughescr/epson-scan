@@ -271,21 +271,6 @@ fn fits(title: &str, room: usize) -> bool {
     title.len() <= MAX_NAME_BYTES && title.chars().count() <= room
 }
 
-/// As [`clean`], but a title over `room` characters or [`MAX_NAME_BYTES`]
-/// bytes is refused ([`Rule::TooLong`]), not cut: for a model's own
-/// shortening of a title, which must fit as it is.
-///
-/// # Errors
-/// As [`clean`], and [`Rule::TooLong`] for any title over either limit.
-pub fn clean_within(raw: &str, room: usize) -> Result<String, Failure> {
-    let (whole, _) = title_text(raw, None)?;
-    if !fits(&whole, room) {
-        return Err(Failure::RejectedTitle(Rule::TooLong));
-    }
-    refuse_markup(&whole)?;
-    check(&whole)
-}
-
 /// As [`clean_long`] without a source, for a model's shortening of a
 /// title: a title over `room` characters or [`MAX_NAME_BYTES`] bytes is cut
 /// at a word boundary ([`cut`]), not refused, and `<` or `>` anywhere in it
@@ -296,15 +281,6 @@ pub fn clean_within(raw: &str, room: usize) -> Result<String, Failure> {
 pub fn clean_shorter(raw: &str, room: usize) -> Result<Cleaned, Failure> {
     refuse_markup(&title_text(raw, None)?.0)?;
     clean_long(raw, None, room)
-}
-
-/// How many characters `raw` has once cleaned, before any length rule
-/// (`None` when nothing is left).
-#[must_use]
-pub fn cleaned_chars(raw: &str) -> Option<usize> {
-    title_text(raw, None)
-        .ok()
-        .map(|(whole, _)| whole.chars().count())
 }
 
 /// `raw` cleaned as a title before any length rule ([`normalise`]), without
@@ -574,10 +550,6 @@ fn check(title: &str) -> Result<String, Failure> {
 /// Which check refused a title. A category only: it never holds text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rule {
-    /// A title is over the room in characters or over [`MAX_NAME_BYTES`]
-    /// where it must fit as it is ([`clean_within`]; the namer cuts a
-    /// shortening that is still too long instead, [`clean_shorter`]).
-    TooLong,
     /// `<` or `>`, or `&lt;` or `&gt;`: a placeholder copied, or markup.
     Markup,
     /// [`validate_name`] refused it (the cleaning leaves nothing it refuses
@@ -596,7 +568,6 @@ impl Rule {
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
-            Self::TooLong => "too long",
             Self::Markup => "angle brackets",
             Self::Name => "not a valid file name",
             Self::Added => "a word that is not in the long title",
