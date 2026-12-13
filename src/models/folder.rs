@@ -58,7 +58,9 @@ pub(crate) fn lock(home: &Path) -> Result<File, String> {
 
 /// Take the lock `name` in `home`'s `Library/Caches/scand/` (not waiting):
 /// the file is made if missing (never removed), and must still be the one
-/// named there once locked.
+/// named there once locked. The locked descriptor is close-on-fork as well
+/// as close-on-exec (a `flock` belongs to the open file: a child forked by
+/// another thread would otherwise hold it after it is let go).
 ///
 /// # Errors
 /// Another install or uninstall holds it, or its file cannot be opened.
@@ -67,12 +69,27 @@ pub(crate) fn take_lock(home: &Path, name: &str) -> Result<File, String> {
         .join("scand")
         .join(name);
     for _ in 0..LOCK_TRIES {
-        let file = crate::vision::cache::open_in_exe_dir(
-            home,
-            std::ffi::OsStr::new("scand"),
-            std::ffi::OsStr::new(name),
+        // Made (with its folders, never through a link) by the first open;
+        // the lock is taken on a second descriptor that `O_CLOFORK` keeps
+        // out of any child from the start.
+        drop(
+            crate::vision::cache::open_in_exe_dir(
+                home,
+                std::ffi::OsStr::new("scand"),
+                std::ffi::OsStr::new(name),
+            )
+            .map_err(|e| e.to_string())?,
+        );
+        let file = rustix::fs::open(
+            &path,
+            rustix::fs::OFlags::RDWR
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC
+                | rustix::fs::OFlags::from_bits_retain(crate::spool::O_CLOFORK),
+            rustix::fs::Mode::empty(),
         )
-        .map_err(|e| e.to_string())?;
+        .map(File::from)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
         if flock(&file, FlockOperation::NonBlockingLockExclusive).is_err() {
             return Err(format!(
                 "another scand install or uninstall is running (it holds {}); wait for it to end",
