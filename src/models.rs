@@ -1257,19 +1257,30 @@ fn report_models(models: &[PinnedModel], home: &Path, verify: bool, out: &mut dy
     }
 }
 
+/// The command lock of `home` (`~/Library/Caches/scand/.scand-command.lock`,
+/// not waiting): taken first by `scand install` (not a dry run) and `scand
+/// uninstall` and held to the end, so that the two never run at the same
+/// time, nor two of either. It comes before the model lock, which comes
+/// before the service's locks (see `crate::install`, "Locks").
+///
+/// # Errors
+/// Another install or uninstall holds it ("another scand install or
+/// uninstall is running"), or its file cannot be opened.
+pub fn command_lock(home: &Path) -> Result<File, String> {
+    folder::take_lock(home, folder::COMMAND_LOCK_FILE)
+}
+
 /// The start of `scand uninstall`, after its folder check (which refuses
 /// a support or model folder that is not a real folder of this user, one
-/// check for install and uninstall): take the model lock for the whole
-/// uninstall (not in a dry run, nor when there is no support folder to
-/// remove anything from). The model lock comes before the service's locks
-/// (see `crate::install`, "Locks").
+/// check for install and uninstall) and the command lock: take the model
+/// lock for the whole uninstall (not in a dry run; a missing support folder
+/// is no reason to skip it: an install may be about to make it). The model
+/// lock comes before the service's locks (see `crate::install`, "Locks").
 ///
 /// # Errors
 /// An install or uninstall runs, or the lock cannot be opened.
 pub fn begin_uninstall(home: &Path, dry_run: bool) -> Result<Option<File>, String> {
-    let models = models_dir(home);
-    let support = models.parent().unwrap_or(&models);
-    if dry_run || fs::symlink_metadata(support).is_err() {
+    if dry_run {
         return Ok(None);
     }
     folder::lock(home).map(Some)

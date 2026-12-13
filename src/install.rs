@@ -100,15 +100,17 @@
 //!
 //! # Locks
 //!
-//! Two kinds, never held in the opposite order: the model lock
-//! (`~/Library/Caches/scand/.scand-models.lock`, taken without waiting by
-//! the install's model step and by the whole uninstall) comes first; the
-//! service's locks in the spool (`.daemon.lock`, held by the daemon, and
-//! `.worker.lock`, the worker lease) come second, and install and uninstall
-//! only look at them (a shared `flock` that does not wait, let go at once),
-//! never hold them. The install lets go of the model lock before it looks at
-//! the service's locks; the daemon, the job worker and the engines never
-//! take the model lock.
+//! Taken in this order, never the opposite: the command lock
+//! (`~/Library/Caches/scand/.scand-command.lock`, taken without waiting
+//! first by `install`, not by a dry run, and by `uninstall`, and held to the
+//! end of the command: a second install or uninstall fails at once, saying
+//! that another one is running); then the model lock beside it
+//! (`.scand-models.lock`, taken without waiting by the install's model step
+//! and by the whole uninstall); then the service's locks in the spool
+//! (`.daemon.lock`, held by the daemon, and `.worker.lock`, the worker
+//! lease), which install and uninstall only look at (a shared `flock` that
+//! does not wait, let go at once), never hold. `status` takes none; the
+//! daemon, the job worker and the engines take neither of the first two.
 //!
 //! # Signing
 //!
@@ -1337,6 +1339,13 @@ fn dry_run(
 #[allow(clippy::too_many_lines)] // the steps in order
 pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Result<(), String> {
     let layout = Layout::below(&opts.home);
+    // The command lock first, held to the end: no uninstall and no other
+    // install runs meanwhile (a dry run changes nothing and takes none).
+    let _command = if opts.dry_run {
+        None
+    } else {
+        Some(crate::models::command_lock(&opts.home)?)
+    };
     // 1. Everything that can be checked, before anything changes.
     check_managed(&layout)?;
     let programs = programs(opts, &layout, out)?;
@@ -1545,17 +1554,23 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
     // 7. Started, and seen running.
     let mut pid = None;
     if opts.launchd && opts.start {
+        // Only a service this install bootstrapped is booted out on failure,
+        // never one it merely finds loaded.
+        let mut bootstrapped = false;
         let started = no_other_daemon(&spool, None)
             .and_then(|()| {
                 sys.bootstrap(&layout.agent.plist_path)
                     .map_err(|why| format!("the service could not be started: {why}"))
             })
-            .and_then(|()| confirm_started(sys, opts.waits));
+            .and_then(|()| {
+                bootstrapped = true;
+                confirm_started(sys, opts.waits)
+            });
         match started {
             Ok(started) => pid = Some(started),
             Err(why) => {
                 // The new service is unloaded before the old one comes back.
-                if sys.loaded().map_or(true, Agent::is_loaded) {
+                if bootstrapped && sys.loaded().map_or(true, Agent::is_loaded) {
                     let _ = sys.bootout();
                     let _ = wait_unloaded(sys, stop_wait);
                 }
@@ -1793,10 +1808,16 @@ pub fn uninstall(
     out: &mut dyn Write,
 ) -> Result<(), String> {
     let layout = Layout::below(&opts.home);
-    // Before anything is removed: the folders are scand's (the same check as
-    // the install's), and no install may be working on the models (the
-    // model lock, held to the end; taken before the service's locks are
-    // looked at).
+    // Before anything is removed: no install or other uninstall runs (the
+    // command lock, held to the end), the folders are scand's (the same
+    // check as the install's), and no install may be working on the models
+    // (the model lock, held to the end; taken before the service's locks
+    // are looked at). A dry run takes neither lock.
+    let _command = if opts.dry_run {
+        None
+    } else {
+        Some(crate::models::command_lock(&opts.home)?)
+    };
     check_managed(&layout)?;
     let _models_lock = crate::models::begin_uninstall(&opts.home, opts.dry_run)?;
     let spool = layout.spool();

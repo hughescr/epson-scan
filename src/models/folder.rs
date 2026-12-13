@@ -4,9 +4,10 @@
 //! - **The lock.** The model step of `scand install` and the whole of
 //!   `scand uninstall` hold one lock, `~/Library/Caches/scand/
 //!   .scand-models.lock` (`flock`, not blocking: a second run is refused at
-//!   once). It is outside every folder that is removed, and it is never
-//!   removed; after taking it, a run checks that the path still names the
-//!   file it locked.
+//!   once), after the command lock beside it (`.scand-command.lock`, held
+//!   by the whole install or uninstall). Both are outside every folder that
+//!   is removed, and never removed; after taking one, a run checks that the
+//!   path still names the file it locked.
 //! - **Verification.** Each pinned file is opened (a link is followed),
 //!   hashed through that descriptor, and its [`Identity`] taken from the same
 //!   descriptor before and after (a file that changes while it is hashed is
@@ -42,19 +43,34 @@ pub(crate) const LOCK_FILE: &str = ".scand-models.lock";
 /// How many times the lock is taken again if its file was replaced.
 const LOCK_TRIES: u32 = 8;
 
+/// The command lock's name, in `~/Library/Caches/scand/`: held by the
+/// whole of `scand install` (not a dry run) and `scand uninstall`, before
+/// the model lock.
+pub(crate) const COMMAND_LOCK_FILE: &str = ".scand-command.lock";
+
 /// Take the model lock of `home` (not waiting).
 ///
 /// # Errors
 /// Another install or uninstall holds it, or its file cannot be opened.
 pub(crate) fn lock(home: &Path) -> Result<File, String> {
+    take_lock(home, LOCK_FILE)
+}
+
+/// Take the lock `name` in `home`'s `Library/Caches/scand/` (not waiting):
+/// the file is made if missing (never removed), and must still be the one
+/// named there once locked.
+///
+/// # Errors
+/// Another install or uninstall holds it, or its file cannot be opened.
+pub(crate) fn take_lock(home: &Path, name: &str) -> Result<File, String> {
     let path = crate::vision::cache::caches_root(home)
         .join("scand")
-        .join(LOCK_FILE);
+        .join(name);
     for _ in 0..LOCK_TRIES {
         let file = crate::vision::cache::open_in_exe_dir(
             home,
             std::ffi::OsStr::new("scand"),
-            std::ffi::OsStr::new(LOCK_FILE),
+            std::ffi::OsStr::new(name),
         )
         .map_err(|e| e.to_string())?;
         if flock(&file, FlockOperation::NonBlockingLockExclusive).is_err() {

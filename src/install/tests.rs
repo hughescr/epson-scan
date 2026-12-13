@@ -37,6 +37,9 @@ struct Fake {
     scand: PathBuf,
     fail_bootout: bool,
     fail_bootstrap: bool,
+    /// The next bootstrap fails because another service was loaded just
+    /// before it (by someone else).
+    other_loads_at_bootstrap: bool,
     /// A started service shows no process (it ends at once).
     starts_dead: bool,
     /// The worker lease to take when the service is stopped (a worker
@@ -65,6 +68,7 @@ impl Fake {
             scand,
             fail_bootout: false,
             fail_bootstrap: false,
+            other_loads_at_bootstrap: false,
             starts_dead: false,
             lease_at_bootout: None,
             held: None,
@@ -112,6 +116,11 @@ impl System for Fake {
         if self.fail_bootstrap {
             self.fail_bootstrap = false;
             return Err("Bootstrap failed: 5: Input/output error".to_owned());
+        }
+        if self.other_loads_at_bootstrap {
+            self.other_loads_at_bootstrap = false;
+            self.loaded = Agent::Running(999);
+            return Err("Bootstrap failed: 37: Operation already in progress".to_owned());
         }
         self.loaded = if self.starts_dead {
             self.starts_dead = false;
@@ -515,6 +524,73 @@ fn a_first_install_whose_start_fails_leaves_nothing_behind() {
     assert!(!r.layout.agent.plist_path.exists());
     assert!(!r.layout.config.exists());
     assert!(!r.layout.manifest.exists());
+}
+
+#[test]
+fn a_failed_start_never_boots_out_a_service_this_install_did_not_bootstrap() {
+    // The bootstrap fails because a service is loaded by then (not by this
+    // install): the error handler leaves it alone.
+    let mut r = rig();
+    r.install(&r.options()).unwrap();
+    r.rebuild("#!/bin/sh\necho scand two\n");
+    r.fake.events.clear();
+    r.fake.other_loads_at_bootstrap = true;
+    let err = r.install(&r.options()).unwrap_err();
+    assert!(err.contains("could not be started"), "{err}");
+    assert_eq!(
+        r.fake.events.iter().filter(|e| *e == "bootout").count(),
+        1,
+        "only the stop of the old service: {:?}",
+        r.fake.events
+    );
+    assert_eq!(r.installed_text(), "#!/bin/sh\necho scand one\n");
+}
+
+#[test]
+fn a_second_install_or_uninstall_is_refused_while_one_runs() {
+    let mut r = rig();
+    r.install(&r.options()).unwrap();
+    r.rebuild("#!/bin/sh\necho scand two\n");
+    r.fake.events.clear();
+    // Another install or uninstall holds the command lock.
+    let held = crate::models::command_lock(&r.home).unwrap();
+    let err = r.install(&r.options()).unwrap_err();
+    assert!(
+        err.contains("another scand install or uninstall is running"),
+        "{err}"
+    );
+    let err = r.uninstall(&r.uninstall_options()).unwrap_err();
+    assert!(
+        err.contains("another scand install or uninstall is running"),
+        "{err}"
+    );
+    assert!(r.fake.events.is_empty(), "{:?}", r.fake.events);
+    assert_eq!(r.installed_text(), "#!/bin/sh\necho scand one\n");
+    // A dry run takes no lock.
+    let mut opts = r.options();
+    opts.dry_run = true;
+    r.install(&opts).unwrap();
+    drop(held);
+    r.install(&r.options()).unwrap();
+    assert_eq!(r.installed_text(), "#!/bin/sh\necho scand two\n");
+}
+
+#[test]
+fn an_uninstall_with_no_support_folder_still_takes_the_model_lock() {
+    // An install may be about to make the folder: the uninstall waits for
+    // nobody and removes nothing it would make.
+    let mut r = rig();
+    assert!(!r.layout.support.exists());
+    let model_lock = crate::models::begin_uninstall(&r.home, false)
+        .unwrap()
+        .unwrap();
+    let err = r.uninstall(&r.uninstall_options()).unwrap_err();
+    assert!(
+        err.contains("another scand install or uninstall is running"),
+        "{err}"
+    );
+    drop(model_lock);
+    r.uninstall(&r.uninstall_options()).unwrap();
 }
 
 #[test]
