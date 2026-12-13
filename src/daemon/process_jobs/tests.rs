@@ -1,30 +1,33 @@
 //! The job worker's life as the daemon runs it, with fake worker processes:
-//! when a worker is started, which worker a job goes to, when the worker is
-//! released, and what happens when it ends at the wrong moment.
+//! when a worker is started and greeted, which worker a job goes to, when
+//! the worker is released, and what happens when it ends or speaks at the
+//! wrong moment.
 
 use std::collections::VecDeque;
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{Launch, Link, ProcessJobs, Received, Startup};
 use crate::daemon::testkit::scanned_ok;
-use crate::daemon::worker::{FromWorker, PROTOCOL, job_line};
+use crate::daemon::worker::{FromWorker, PROTOCOL, STARTUP_LINE, job_line};
 use crate::daemon::{JobEnd, JobRunner, JobTarget, Log, StartError};
-use crate::scan::outcome::{Failure, NoDocument, ScanEnd};
+use crate::scan::outcome::{Failure, ScanEnd};
+
+/// The configuration line the rig's daemon sends.
+const CONFIG: &str = r#"{"type":"config","config":{},"log_file":null}"#;
 
 /// What a fake worker was told and what it says.
 // Each flag is one thing that happened to it.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Default)]
 struct Worker {
-    startup: bool,
     /// Lines the daemon wrote to it.
     sent: Vec<String>,
     /// Lines it writes; `None`: its output closes.
-    says: VecDeque<Option<String>>,
+    says: VecDeque<Option<Received>>,
     input_closed: bool,
     stopped: bool,
     killed: bool,
@@ -32,6 +35,22 @@ struct Worker {
     ended: Option<String>,
     /// It ends as soon as its input closes (else the test ends it).
     ends_on_close: bool,
+}
+
+impl Worker {
+    /// Whether it was sent the start-up work.
+    fn startup(&self) -> bool {
+        self.sent.iter().any(|l| l == STARTUP_LINE)
+    }
+
+    /// The jobs it was sent.
+    fn jobs(&self) -> Vec<String> {
+        self.sent
+            .iter()
+            .filter(|l| l.contains(r#""type":"job""#))
+            .cloned()
+            .collect()
+    }
 }
 
 type Shared = Arc<Mutex<Worker>>;
@@ -51,7 +70,7 @@ impl Link for FakeLink {
     fn recv(&mut self, wait: Duration) -> Received {
         let next = self.0.lock().unwrap().says.pop_front();
         match next {
-            Some(Some(line)) => Received::Line(line),
+            Some(Some(received)) => received,
             Some(None) => Received::Closed,
             None => {
                 std::thread::sleep(wait.min(Duration::from_millis(2)));
@@ -84,21 +103,45 @@ impl Link for FakeLink {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Launcher {
     workers: Arc<Mutex<Vec<Shared>>>,
     /// Workers end as soon as their input closes.
     prompt_exit: Arc<AtomicBool>,
-    fail: Arc<AtomicBool>,
+    /// Launches that fail (counted down).
+    fail: Arc<AtomicUsize>,
+    /// The protocol of each new worker's hello; `None`: it says nothing.
+    hello: Arc<Mutex<Option<u64>>>,
+}
+
+impl Default for Launcher {
+    fn default() -> Self {
+        Self {
+            workers: Arc::default(),
+            prompt_exit: Arc::default(),
+            fail: Arc::default(),
+            hello: Arc::new(Mutex::new(Some(PROTOCOL))),
+        }
+    }
 }
 
 impl Launch for Launcher {
-    fn launch(&mut self, startup: bool) -> io::Result<Box<dyn Link>> {
-        if self.fail.load(Ordering::SeqCst) {
+    fn launch(&mut self) -> io::Result<Box<dyn Link>> {
+        if self
+            .fail
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
             return Err(io::ErrorKind::NotFound.into());
         }
+        let mut says = VecDeque::new();
+        if let Some(protocol) = *self.hello.lock().unwrap() {
+            says.push_back(Some(Received::Line(
+                FromWorker::Hello { protocol }.to_line(),
+            )));
+        }
         let worker = Arc::new(Mutex::new(Worker {
-            startup,
+            says,
             ends_on_close: self.prompt_exit.load(Ordering::SeqCst),
             ..Worker::default()
         }));
@@ -117,11 +160,15 @@ impl Launcher {
     }
 
     fn say(&self, n: usize, message: &FromWorker) {
+        self.say_raw(n, Received::Line(message.to_line()));
+    }
+
+    fn say_raw(&self, n: usize, received: Received) {
         self.worker(n)
             .lock()
             .unwrap()
             .says
-            .push_back(Some(message.to_line()));
+            .push_back(Some(received));
     }
 
     fn end_output(&self, n: usize) {
@@ -130,6 +177,17 @@ impl Launcher {
 
     fn sent(&self, n: usize) -> Vec<String> {
         self.worker(n).lock().unwrap().sent.clone()
+    }
+
+    fn jobs(&self, n: usize) -> Vec<String> {
+        self.worker(n).lock().unwrap().jobs()
+    }
+
+    /// Wait (on another thread) for worker `n` to exist.
+    fn wait_for(&self, n: usize) {
+        while self.count() <= n {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 
@@ -149,6 +207,9 @@ impl Lines {
 }
 
 const IDLE: Duration = Duration::from_secs(60);
+
+/// The hello wait of the rig.
+const HELLO: Duration = Duration::from_millis(200);
 
 fn secs(s: u64) -> Duration {
     Duration::from_secs(s)
@@ -176,9 +237,11 @@ fn rig() -> Rig {
     let jobs = ProcessJobs::new(
         Box::new(launcher.clone()),
         IDLE,
+        CONFIG.to_owned(),
         Box::new(move || seen.load(Ordering::SeqCst)),
         log.clone(),
-    );
+    )
+    .with_hello_wait(HELLO);
     Rig {
         launcher,
         jobs,
@@ -198,27 +261,41 @@ fn ended_well() -> FromWorker {
 fn one_job(rig: &mut Rig, now: Duration, n: usize) {
     rig.jobs.tick(now);
     rig.jobs.start(&target()).unwrap();
-    rig.launcher
-        .say(n, &FromWorker::Hello { protocol: PROTOCOL });
     rig.launcher.say(n, &ended_well());
     let end = rig.jobs.try_result().expect("the job's end");
     assert_eq!(end, JobEnd::Done(Box::new(scanned_ok())));
     rig.jobs.tick(now);
 }
 
+/// The end of a job that failed because its worker was lost.
+fn assert_lost(end: Option<JobEnd>, rig: &Rig, reason_part: &str) {
+    let Some(JobEnd::Done(result)) = end else {
+        panic!("no end")
+    };
+    assert!(matches!(result.scan, ScanEnd::Failed(Failure::Protocol(_))));
+    assert_eq!(result.after_job(), None, "the scanner's state is unknown");
+    assert!(!rig.jobs.is_busy());
+    assert!(!rig.jobs.has_worker());
+    let reason = rig.jobs.restart_reason().lock().unwrap().clone().unwrap();
+    assert!(reason.contains(reason_part), "{reason}");
+}
+
 #[test]
-fn a_job_starts_a_worker_and_its_end_comes_back() {
+fn a_job_starts_a_worker_that_is_greeted_first_and_its_end_comes_back() {
     let mut r = rig();
     assert!(!r.jobs.has_worker());
     r.jobs.tick(secs(0));
     r.jobs.start(&target()).unwrap();
     assert!(r.jobs.is_busy());
     assert_eq!(r.launcher.count(), 1);
-    assert!(!r.launcher.worker(0).lock().unwrap().startup);
-    assert_eq!(r.launcher.sent(0), vec![job_line(&target())]);
+    assert!(!r.launcher.worker(0).lock().unwrap().startup());
+    // Its configuration after its hello, then the job.
+    assert_eq!(
+        r.launcher.sent(0),
+        vec![CONFIG.to_owned(), job_line(&target())]
+    );
     assert_eq!(r.jobs.start(&target()), Err(StartError::Busy));
     assert!(r.jobs.try_result().is_none(), "still running");
-    r.launcher.say(0, &FromWorker::Hello { protocol: PROTOCOL });
     r.launcher.say(0, &ended_well());
     assert_eq!(
         r.jobs.try_result(),
@@ -252,7 +329,8 @@ fn a_job_within_the_idle_time_reuses_the_loaded_worker_and_starts_the_idle_time_
     one_job(&mut r, secs(10), 0);
     one_job(&mut r, secs(65), 0);
     assert_eq!(r.launcher.count(), 1, "one worker for both jobs");
-    assert_eq!(r.launcher.sent(0).len(), 2);
+    assert_eq!(r.launcher.jobs(0).len(), 2);
+    assert_eq!(r.launcher.sent(0)[0], CONFIG, "greeted once");
     r.jobs.tick(secs(124));
     assert!(
         r.jobs.has_worker(),
@@ -292,8 +370,8 @@ fn a_job_that_comes_while_the_last_worker_ends_goes_to_a_new_worker_and_succeeds
     r.jobs.tick(secs(60));
     r.jobs.start(&target()).unwrap();
     assert_eq!(r.launcher.count(), 2, "a new worker for the new job");
-    assert_eq!(r.launcher.sent(0).len(), 1, "nothing more to the old one");
-    assert_eq!(r.launcher.sent(1), vec![job_line(&target())]);
+    assert_eq!(r.launcher.jobs(0).len(), 1, "nothing more to the old one");
+    assert_eq!(r.launcher.jobs(1), vec![job_line(&target())]);
     // The old one ends meanwhile; the new job is not affected.
     r.launcher.worker(0).lock().unwrap().ended = Some("exit status: 0".to_owned());
     r.jobs.tick(secs(61));
@@ -328,7 +406,7 @@ fn a_worker_that_ended_on_its_own_while_idle_is_replaced_by_the_next_job() {
     assert!(r.log.has("the job worker had ended"));
     r.jobs.start(&target()).unwrap();
     assert_eq!(r.launcher.count(), 2);
-    assert_eq!(r.launcher.sent(1), vec![job_line(&target())]);
+    assert_eq!(r.launcher.jobs(1), vec![job_line(&target())]);
 }
 
 #[test]
@@ -339,19 +417,78 @@ fn a_worker_whose_input_is_gone_at_dispatch_is_replaced_once() {
     r.launcher.worker(0).lock().unwrap().input_closed = true;
     r.jobs.start(&target()).unwrap();
     assert_eq!(r.launcher.count(), 2);
-    assert_eq!(r.launcher.sent(1), vec![job_line(&target())]);
+    assert_eq!(r.launcher.jobs(1), vec![job_line(&target())]);
     assert!(r.launcher.worker(0).lock().unwrap().killed);
 }
 
 #[test]
 fn a_worker_that_cannot_be_started_fails_the_start() {
     let mut r = rig();
-    r.launcher.fail.store(true, Ordering::SeqCst);
+    r.launcher.fail.store(1, Ordering::SeqCst);
     assert_eq!(
         r.jobs.start(&target()),
         Err(StartError::Spawn(io::ErrorKind::NotFound))
     );
     assert!(!r.jobs.is_busy());
+}
+
+#[test]
+fn a_worker_that_says_no_hello_in_time_is_ended_and_sent_nothing() {
+    let mut r = rig();
+    *r.launcher.hello.lock().unwrap() = None;
+    let started = Instant::now();
+    assert_eq!(
+        r.jobs.start(&target()),
+        Err(StartError::Spawn(io::ErrorKind::TimedOut))
+    );
+    assert!(started.elapsed() >= HELLO, "it waited for the hello");
+    assert!(started.elapsed() < HELLO * 10, "and not longer");
+    let w = r.launcher.worker(0);
+    assert!(
+        w.lock().unwrap().sent.is_empty(),
+        "no job, no configuration"
+    );
+    assert!(w.lock().unwrap().killed);
+    assert!(!r.jobs.is_busy());
+    assert!(r.log.has("said no hello"));
+}
+
+#[test]
+fn a_worker_that_ends_before_its_hello_fails_the_start() {
+    let mut r = rig();
+    *r.launcher.hello.lock().unwrap() = None;
+    let launcher = r.launcher.clone();
+    let ends = std::thread::spawn(move || {
+        launcher.wait_for(0);
+        launcher.worker(0).lock().unwrap().ended = Some("exit status: 2".to_owned());
+        launcher.end_output(0);
+    });
+    assert!(r.jobs.start(&target()).is_err());
+    ends.join().unwrap();
+    assert!(r.launcher.sent(0).is_empty());
+}
+
+#[test]
+fn a_worker_of_another_version_is_ended_before_it_is_sent_anything_and_the_daemon_restarts() {
+    let mut r = rig();
+    *r.launcher.hello.lock().unwrap() = Some(PROTOCOL + 1);
+    r.jobs.start(&target()).unwrap();
+    let Some(JobEnd::Done(result)) = r.jobs.try_result() else {
+        panic!("no end")
+    };
+    assert!(matches!(
+        result.scan,
+        ScanEnd::Failed(Failure::NotStarted(_))
+    ));
+    let w = r.launcher.worker(0);
+    assert!(
+        w.lock().unwrap().sent.is_empty(),
+        "no configuration and no job reached it"
+    );
+    assert!(w.lock().unwrap().killed);
+    let reason = r.jobs.restart_reason().lock().unwrap().clone().unwrap();
+    assert!(reason.contains("installed program changed"), "{reason}");
+    assert!(!r.jobs.has_worker());
 }
 
 #[test]
@@ -361,15 +498,45 @@ fn a_worker_that_ends_during_a_job_fails_the_job_and_asks_for_a_restart() {
     r.jobs.start(&target()).unwrap();
     r.launcher.worker(0).lock().unwrap().ended = Some("signal: 6 (SIGABRT)".to_owned());
     r.launcher.end_output(0);
-    let Some(JobEnd::Done(result)) = r.jobs.try_result() else {
-        panic!("no end")
-    };
-    assert!(matches!(result.scan, ScanEnd::Failed(Failure::Protocol(_))));
-    assert_eq!(result.after_job(), None, "the scanner's state is unknown");
-    assert!(!r.jobs.is_busy());
-    assert!(!r.jobs.has_worker());
-    let reason = r.jobs.restart_reason().lock().unwrap().clone().unwrap();
-    assert!(reason.contains("ended during a job"), "{reason}");
+    let end = r.jobs.try_result();
+    assert_lost(end, &r, "ended during a job");
+}
+
+#[test]
+fn a_damaged_end_ends_the_worker_fails_the_job_and_asks_for_a_restart() {
+    let mut r = rig();
+    r.jobs.start(&target()).unwrap();
+    r.launcher
+        .say_raw(0, Received::Line("{not json".to_owned()));
+    let end = r.jobs.try_result();
+    assert_lost(end, &r, "damaged message");
+    assert!(r.launcher.worker(0).lock().unwrap().killed);
+}
+
+#[test]
+fn an_oversized_or_cut_line_ends_the_worker_fails_the_job_and_asks_for_a_restart() {
+    let mut r = rig();
+    r.jobs.start(&target()).unwrap();
+    r.launcher
+        .say_raw(0, Received::Damaged("a line longer than 4 MiB".to_owned()));
+    let end = r.jobs.try_result();
+    assert_lost(end, &r, "longer than 4 MiB");
+    assert!(r.launcher.worker(0).lock().unwrap().killed);
+}
+
+#[test]
+fn a_message_out_of_turn_during_a_job_ends_the_worker() {
+    let mut r = rig();
+    r.jobs.start(&target()).unwrap();
+    r.launcher.say(
+        0,
+        &FromWorker::Ready {
+            refused: None,
+            restart: None,
+        },
+    );
+    let end = r.jobs.try_result();
+    assert_lost(end, &r, "out of turn");
 }
 
 #[test]
@@ -393,38 +560,21 @@ fn a_worker_that_needs_a_fresh_process_makes_the_daemon_restart() {
 }
 
 #[test]
-fn a_worker_of_another_version_is_refused_and_the_daemon_restarts() {
-    let mut r = rig();
-    r.jobs.start(&target()).unwrap();
-    r.launcher.say(
-        0,
-        &FromWorker::Hello {
-            protocol: PROTOCOL + 1,
-        },
-    );
-    let Some(JobEnd::Done(result)) = r.jobs.try_result() else {
-        panic!("no end")
-    };
-    assert!(matches!(
-        result.scan,
-        ScanEnd::Failed(Failure::NotStarted(_))
-    ));
-    assert!(r.launcher.worker(0).lock().unwrap().killed);
-    assert!(r.jobs.restart_reason().lock().unwrap().is_some());
-}
-
-#[test]
-fn the_start_up_worker_is_waited_for_and_then_takes_the_jobs() {
+fn the_start_up_worker_is_greeted_again_after_each_repair_and_then_takes_the_jobs() {
     let mut r = rig();
     let stop = AtomicBool::new(false);
-    // The worker restarted itself once for a repair: two hellos.
+    // The worker restarted itself once for a repair: a second hello.
     let launcher = r.launcher.clone();
     let says = std::thread::spawn(move || {
-        while launcher.count() == 0 {
+        launcher.wait_for(0);
+        // Its first configuration and start-up came before the restart.
+        while launcher.sent(0).len() < 2 {
             std::thread::sleep(Duration::from_millis(1));
         }
         launcher.say(0, &FromWorker::Hello { protocol: PROTOCOL });
-        launcher.say(0, &FromWorker::Hello { protocol: PROTOCOL });
+        while launcher.sent(0).len() < 4 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         launcher.say(
             0,
             &FromWorker::Ready {
@@ -441,10 +591,55 @@ fn the_start_up_worker_is_waited_for_and_then_takes_the_jobs() {
         }
     );
     says.join().unwrap();
-    assert!(r.launcher.worker(0).lock().unwrap().startup);
+    assert_eq!(
+        r.launcher.sent(0),
+        [CONFIG, STARTUP_LINE, CONFIG, STARTUP_LINE]
+    );
     assert!(r.jobs.has_worker());
     one_job(&mut r, secs(1), 0);
     assert_eq!(r.launcher.count(), 1, "the first job went to it");
+}
+
+#[test]
+fn a_start_up_worker_that_says_no_hello_or_another_version_gets_nothing() {
+    let mut r = rig();
+    let stop = AtomicBool::new(false);
+    *r.launcher.hello.lock().unwrap() = None;
+    let outcome = r.jobs.startup(&stop, secs(5));
+    assert!(
+        matches!(&outcome, Startup::Lost(how) if how.contains("no hello")),
+        "{outcome:?}"
+    );
+    assert!(r.launcher.sent(0).is_empty());
+    assert!(r.launcher.worker(0).lock().unwrap().killed);
+
+    *r.launcher.hello.lock().unwrap() = Some(PROTOCOL + 1);
+    assert_eq!(r.jobs.startup(&stop, secs(5)), Startup::Changed);
+    assert!(r.launcher.sent(1).is_empty(), "no start-up work was sent");
+    assert!(r.launcher.worker(1).lock().unwrap().killed);
+    assert!(r.jobs.restart_reason().lock().unwrap().is_some());
+    assert!(!r.jobs.has_worker());
+}
+
+#[test]
+fn a_start_up_worker_that_is_ready_before_its_hello_is_refused() {
+    let mut r = rig();
+    let stop = AtomicBool::new(false);
+    *r.launcher.hello.lock().unwrap() = None;
+    let launcher = r.launcher.clone();
+    let says = std::thread::spawn(move || {
+        launcher.wait_for(0);
+        launcher.say(
+            0,
+            &FromWorker::Ready {
+                refused: None,
+                restart: None,
+            },
+        );
+    });
+    let outcome = r.jobs.startup(&stop, secs(5));
+    says.join().unwrap();
+    assert!(matches!(outcome, Startup::Lost(_)), "{outcome:?}");
 }
 
 #[test]
@@ -464,9 +659,7 @@ fn a_start_up_worker_that_ends_early_is_reported_lost() {
     let stop = AtomicBool::new(false);
     let launcher = r.launcher.clone();
     let ends = std::thread::spawn(move || {
-        while launcher.count() == 0 {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        launcher.wait_for(0);
         launcher.worker(0).lock().unwrap().ended = Some("exit status: 2".to_owned());
         launcher.end_output(0);
     });
@@ -477,12 +670,54 @@ fn a_start_up_worker_that_ends_early_is_reported_lost() {
 }
 
 #[test]
+fn a_failed_start_up_is_tried_again_after_each_wait_and_then_reported() {
+    let mut r = rig();
+    let stop = AtomicBool::new(false);
+    let waits = [Duration::from_millis(20), Duration::from_millis(40)];
+    // Every launch fails: three tries, then the failure.
+    r.launcher.fail.store(3, Ordering::SeqCst);
+    let started = Instant::now();
+    let outcome = r.jobs.startup_retrying(&stop, secs(5), &waits);
+    assert_eq!(outcome, Startup::Failed(io::ErrorKind::NotFound));
+    assert!(started.elapsed() >= Duration::from_millis(60));
+    assert!(r.log.has("trying again in 0.02 s"));
+    assert!(r.log.has("trying again in 0.04 s"));
+    // Two failures, then a worker that finishes: ready on the third try.
+    r.launcher.fail.store(2, Ordering::SeqCst);
+    let launcher = r.launcher.clone();
+    let says = std::thread::spawn(move || {
+        launcher.wait_for(0);
+        while launcher.sent(0).len() < 2 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        launcher.say(
+            0,
+            &FromWorker::Ready {
+                refused: None,
+                restart: None,
+            },
+        );
+    });
+    let outcome = r.jobs.startup_retrying(&stop, secs(5), &waits);
+    says.join().unwrap();
+    assert!(matches!(outcome, Startup::Ready { .. }), "{outcome:?}");
+    // A stop ends the waits.
+    r.launcher.fail.store(5, Ordering::SeqCst);
+    let stopping = AtomicBool::new(true);
+    let started = Instant::now();
+    let outcome = r.jobs.startup_retrying(&stopping, secs(5), &[secs(30)]);
+    assert!(matches!(outcome, Startup::Failed(_)));
+    assert!(started.elapsed() < secs(5));
+}
+
+#[test]
 fn a_refused_model_refuses_jobs_before_they_scan_until_the_program_or_cache_changes() {
     let mut r = rig();
     let stop = AtomicBool::new(false);
     let launcher = r.launcher.clone();
     let says = std::thread::spawn(move || {
-        while launcher.count() == 0 {
+        launcher.wait_for(0);
+        while launcher.sent(0).len() < 2 {
             std::thread::sleep(Duration::from_millis(1));
         }
         launcher.say(
@@ -512,7 +747,7 @@ fn a_refused_model_refuses_jobs_before_they_scan_until_the_program_or_cache_chan
         ScanEnd::Failed(Failure::NotStarted("the model is damaged".to_owned()))
     );
     assert!(
-        r.launcher.sent(0).is_empty(),
+        r.launcher.jobs(0).is_empty(),
         "the scanner was not contacted"
     );
     // `scand doctor --repair` changed the cache: the next job runs, in a
@@ -520,7 +755,7 @@ fn a_refused_model_refuses_jobs_before_they_scan_until_the_program_or_cache_chan
     r.fingerprint.store(2, Ordering::SeqCst);
     r.jobs.start(&target()).unwrap();
     assert_eq!(r.launcher.count(), 2);
-    assert_eq!(r.launcher.sent(1), vec![job_line(&target())]);
+    assert_eq!(r.launcher.jobs(1), vec![job_line(&target())]);
     assert!(r.launcher.worker(0).lock().unwrap().input_closed);
 }
 
@@ -560,26 +795,81 @@ fn dropping_the_runner_closes_the_workers_input() {
 }
 
 #[test]
-fn a_damaged_line_is_logged_and_the_job_goes_on() {
+fn before_the_daemon_executes_itself_every_worker_is_closed_waited_for_and_reaped() {
     let mut r = rig();
-    r.jobs.start(&target()).unwrap();
-    r.launcher
-        .worker(0)
-        .lock()
-        .unwrap()
-        .says
-        .push_back(Some("{not json".to_owned()));
-    assert!(r.jobs.try_result().is_none());
-    assert!(r.log.has("does not read"));
-    r.launcher.say(
-        0,
-        &FromWorker::End {
-            end: JobEnd::Done(Box::new(crate::scan::outcome::JobResult {
-                document: crate::scan::outcome::Document::NotPublished(NoDocument::Deferred),
-                ..scanned_ok()
-            })),
-            restart: None,
-        },
+    r.launcher.prompt_exit.store(false, Ordering::SeqCst);
+    // A retiring worker that ends a moment after it is closed, and a current
+    // one that does not end: it is killed after the bound.
+    one_job(&mut r, secs(0), 0);
+    r.jobs.tick(secs(60));
+    assert_eq!(r.jobs.retiring(), 1);
+    one_job(&mut r, secs(60), 1);
+    assert_eq!(r.jobs.retiring(), 1);
+    let launcher = r.launcher.clone();
+    let ends = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(30));
+        launcher.worker(0).lock().unwrap().ended = Some("exit status: 0".to_owned());
+    });
+    let started = Instant::now();
+    r.jobs.reap_all(Duration::from_millis(100));
+    ends.join().unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(100));
+    let (old, new) = (r.launcher.worker(0), r.launcher.worker(1));
+    assert!(old.lock().unwrap().input_closed && !old.lock().unwrap().killed);
+    assert!(new.lock().unwrap().input_closed && new.lock().unwrap().killed);
+    assert!(new.lock().unwrap().ended.is_some(), "reaped");
+    assert!(!r.jobs.has_worker());
+    assert_eq!(r.jobs.retiring(), 0);
+    assert!(r.log.has("did not end within"));
+}
+
+/// The lines a real worker's output pump hands over.
+fn pumped(bytes: Vec<u8>) -> Vec<Result<String, String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    super::pump_messages(io::Cursor::new(bytes), &tx);
+    drop(tx);
+    rx.into_iter().collect()
+}
+
+#[test]
+fn the_output_pump_hands_over_whole_lines_and_stops_at_a_damaged_one() {
+    assert_eq!(
+        pumped(b"{\"a\":1}\n\n {\"b\":2} \n".to_vec()),
+        [Ok("{\"a\":1}".to_owned()), Ok("{\"b\":2}".to_owned())]
     );
-    assert!(r.jobs.try_result().is_some());
+    // Cut short by the end of the output: damaged, not a message.
+    assert_eq!(
+        pumped(b"{\"a\":1}\n{\"type\":\"en".to_vec()),
+        [
+            Ok("{\"a\":1}".to_owned()),
+            Err("a line cut short".to_owned())
+        ]
+    );
+    // Longer than the bound: damaged, and nothing after it is read.
+    let mut long = vec![b'x'; (4 << 20) + 10];
+    long.extend_from_slice(b"\n{\"after\":1}\n");
+    assert_eq!(pumped(long), [Err("a line longer than 4 MiB".to_owned())]);
+    assert_eq!(
+        pumped(b"\xff\xfe\n".to_vec()),
+        [Err("a line that is not UTF-8".to_owned())]
+    );
+}
+
+#[test]
+fn the_worker_s_log_lines_are_relayed_one_by_one_and_a_long_one_in_pieces() {
+    let log = Lines::default();
+    let mut bytes = b"2026-12-12T10:00:00-08:00 one\r\n\n2026-12-12T10:00:01-08:00 two\n".to_vec();
+    bytes.extend(vec![b'y'; 64 * 1024 + 5]);
+    super::relay_log(io::Cursor::new(bytes), &log);
+    let lines = log.0.lock().unwrap().clone();
+    assert_eq!(
+        lines.len(),
+        4,
+        "{:?}",
+        lines.iter().map(String::len).collect::<Vec<_>>()
+    );
+    assert_eq!(lines[0], "2026-12-12T10:00:00-08:00 one");
+    assert_eq!(lines[1], "2026-12-12T10:00:01-08:00 two");
+    assert_eq!(lines[2].len(), 64 * 1024);
+    assert_eq!(lines[3].len(), 5);
 }

@@ -14,7 +14,8 @@ use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 pub const ENGINE: &str = "paddle";
 pub const PROTOCOL: u32 = 1;
@@ -432,6 +433,76 @@ pub fn serve<R: Read, W: Write>(
             }
         }
     }
+}
+
+// ---------------------------------------------------------- stdin watcher
+
+/// How long a server whose stdin has closed may go on (loading its model, or
+/// in the middle of a request) before it ends itself.
+pub const ORPHAN_GRACE: Duration = Duration::from_secs(2);
+
+/// The server's input, read on a thread of its own from the start (see
+/// [`watch_input`]); the bytes come through it in order, and its end is the
+/// input's end.
+pub struct WatchedInput {
+    chunks: mpsc::Receiver<Vec<u8>>,
+    current: Vec<u8>,
+    at: usize,
+}
+
+impl Read for WatchedInput {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while self.at == self.current.len() {
+            match self.chunks.recv() {
+                Ok(chunk) => {
+                    self.current = chunk;
+                    self.at = 0;
+                }
+                Err(_) => return Ok(0),
+            }
+        }
+        let n = buf.len().min(self.current.len() - self.at);
+        buf[..n].copy_from_slice(&self.current[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
+/// Read `input` on a thread of its own and hand its bytes over through the
+/// returned reader (for [`serve`]). Once `input` ends (the client closed it,
+/// ended or was killed), the reader ends too, and `on_end` is called `grace`
+/// later, whatever the server is doing then: a server that is loading its
+/// model or in the middle of a request when its client goes away does not
+/// outlive it by more than `grace` (`paddle-serve` passes a call that ends
+/// the process). An idle server sees the end first and returns from
+/// [`serve`] on its own.
+pub fn watch_input<R: Read + Send + 'static>(
+    mut input: R,
+    grace: Duration,
+    on_end: impl FnOnce() + Send + 'static,
+) -> WatchedInput {
+    let (tx, chunks) = mpsc::channel();
+    // Without a thread the sender is dropped with it: an empty input, and
+    // the server ends at once.
+    let _ = std::thread::Builder::new().name("stdin-watch".into()).spawn(move || {
+        let mut buf = vec![0_u8; 64 * 1024];
+        loop {
+            match input.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        drop(tx);
+        std::thread::sleep(grace);
+        on_end();
+    });
+    WatchedInput { chunks, current: Vec::new(), at: 0 }
 }
 
 // ------------------------------------------------------------- model hash

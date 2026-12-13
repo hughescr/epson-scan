@@ -406,11 +406,15 @@ notifier, log), so tests drive it with a virtual clock and scripted timelines.
   engine batch starts, and a job that has just named its document stops before
   anything is staged. The job worker, in a process group of its own (so a
   Ctrl-C at the terminal reaches only the daemon), gets the stop from the
-  daemon as one `SIGTERM` and acts the same way. However the daemon returns (a normal end, a spent shutdown
-  wait, an error), it closes the worker's input: an idle worker ends at once
-  and kills and reaps its engine servers, one that still runs a job ends
-  after it. A second signal ends the daemon at once; the worker then sees its
-  input close.
+  daemon as one `SIGTERM` and acts the same way. However the daemon returns
+  (a normal end, a spent shutdown wait, an error, a crash), the worker's
+  input closes, and the worker, which reads its input on a thread of its own
+  from its start, takes that as the same stop (a closed input never counts
+  towards the worker's own "second signal ends at once"): an idle worker
+  ends at once and kills and reaps its engine servers; one that still runs a
+  job finishes the scan, leaves the pages for start-up recovery, and ends,
+  holding the worker lease (see The job worker) until it has. A second
+  signal ends the daemon at once; the worker then sees its input close.
 - **Config.** `~/Library/Application Support/scand/config.json` holds the
   settings, so the background program needs no flags. Defaults come first,
   then the file, then the flags. An unknown key or a wrong type is an error.
@@ -427,7 +431,12 @@ notifier, log), so tests drive it with a virtual clock and scripted timelines.
   `engine_dir`, `paddle_max_dpi`, `paddle_min_pixels`, `paddle_strip_lines`,
   `paddle_request_items`, `ovis_max_pixels`, `ovis_glyph_px`,
   `ovis_compact` and `ovis_spec` (see Local model
-  engines) and the acquisition limits below.
+  engines) and the acquisition limits below. The daemon resolves it once, as
+  it starts, and passes that snapshot to every job worker over the worker's
+  pipe (a worker never reads the file), so the watcher and every worker of
+  one daemon run with the same settings; a change takes effect when the
+  daemon starts again, and `scand status` says when the file is newer than
+  the running daemon (the daemon lock's time, see The job worker).
 - **Acquisition limits.** A scan that reaches any of these stops cleanly,
   releases the scanner and keeps the sides already complete. The daemon takes
   the values from the config file; `scand scan` uses the defaults.
@@ -456,56 +465,109 @@ notifier, log), so tests drive it with a virtual clock and scripted timelines.
   name) is written as printable ASCII, with every other byte as `\xNN`, and cut
   to at most 64 characters. The log writer also escapes every control
   character, so a CR or LF can never start a second line.
-- **Log file.** Under launchd, standard output and error are
-  `~/Library/Logs/scand/scand.log`, which the job worker and the engine
-  servers share. With `--log-file` naming it (the agent passes it), the
-  daemon looks at the file's size after each line, and past 10 MiB renames
-  it to `scand.log.1` (replacing the older one), opens a new one (mode 0600,
-  not through a link) and `dup2`s it onto its standard output and error:
-  bounded to about 20 MiB, and no line is cut or lost. It does so only if its
-  standard error is that very file (device and inode). A worker already
-  running writes on into the renamed file until it ends.
+- **Log file.** With `--log-file FILE` (the agent passes
+  `~/Library/Logs/scand/scand.log`; the plist names no standard output or
+  error) the daemon opens the file itself as it starts, before it loads its
+  configuration (`src/daemon/logfile.rs`): the folder created 0700 if
+  missing and refused if it is not the owner's or others may write it; the
+  file created 0600, opened without following a link and without blocking,
+  and refused unless it is a regular file of the owner's with one link (a
+  wider mode is narrowed); then `dup2`ed onto standard output and error. The
+  daemon is the file's one writer: the job worker's standard error is a pipe
+  the daemon reads line by line (lines past 64 KiB in pieces) and writes
+  through the same writer, under one lock, one write per line; the engine
+  servers' output reaches the log through the worker. After each line the
+  daemon looks at the file's size, and past 10 MiB creates the next file
+  under a temporary name, renames the file to `scand.log.1` (replacing the
+  older one) and the new one to `scand.log`, and `dup2`s it onto its
+  standard output and error: bounded to about 20 MiB, and no line is cut,
+  interleaved or lost. A failed step moves nothing (or puts the old file
+  back) and is tried again at the next line. It rotates only if its
+  standard error is that very file (device and inode). A worker whose
+  daemon is gone (it has a new parent) opens the file itself for its last
+  lines. `scand status` shows the last lines from a bounded read of the
+  file's end (64 KiB), without following a link or blocking, and only of a
+  regular file.
 - **Install.** `./install.sh` builds `scand` (and `scand-apple-name`),
   `paddle-serve` and `ovis-serve` and runs `scand install`
-  (`src/install.rs`): first the engines' models are found, verified and
-  referred to, or downloaded with consent (see Models under Local model
-  engines; a failure there, or a model that the configured readers load from
-  scand's folder and that is still missing, stops the install before
-  anything else changes);
-  the programs go to `~/Library/Application
+  (`src/install.rs`). The programs go to `~/Library/Application
   Support/scand/bin` and `…/engines` (stable paths, the executable keeps the
-  name `scand`); they are staged beside their destinations and, with a
-  code-signing identity (`--sign`, `SCAND_SIGN_IDENTITY`, or one named
-  `scand local signing` in the keychain), signed under fixed identifiers;
-  the running agent is stopped (`launchctl bootout`, which lets a scan
-  finish); each program is renamed into place; a configuration is written
-  only if there is none (`engine:paddle`, `engine:ovis`, `engine_dir`; no
-  scanner address) and must load; the plist is written and the agent
-  started (`launchctl enable`, `bootstrap gui/<uid>`). A record of the
-  installed programs' source hashes and signing identity
-  (`.installed.json`) makes a second run with nothing new a no-op.
-  `scand uninstall` boots the agent out and removes the plist, programs and
-  what is scand's in its model folder (its recorded clones and links,
-  records and marked staging folders; anything else is kept and listed),
-  keeping the
-  configuration, pin, spool and logs (`--purge` removes all but a spool that
-  holds jobs); `scand status` shows what runs, the models and the log's last
-  lines. `--home DIR` installs below another folder and never runs
-  `launchctl`; the tests use it and a fake launchd.
+  name `scand`). The threat it guards against is accident and stale state on
+  a one-user Mac, not another process of the same user (which could do
+  anything anyway). In order: (1) checks that change nothing: `HOME`
+  absolute; the managed folders (the service's folder, `bin`, `engines`, `models`, also
+  not writable by others; the log folder, `LaunchAgents`) and the plist not
+  links and the owner's, one check shared with uninstall; each program a
+  regular executable, each destination named once and not a link or
+  folder; the signing identity; launchd's state, which is three-valued
+  (loaded, explicitly absent: `print` exit status 113 or "Could not find
+  service", or unknown: anything else), and unknown stops every command.
+  (2) The model step: the engines' models are found, verified and referred
+  to, or downloaded with consent (see Models under Local model engines),
+  under the model lock; a failure there, a configuration that is not JSON,
+  or a model that the configured readers load from scand's folder and that
+  is still missing stops the install before anything else changes. It runs
+  on every install, also an up-to-date one, and launchd is asked again
+  after it. (3) The preflight, after the programs are staged beside their
+  destinations and, with a code-signing identity, signed under fixed
+  identifiers: the configuration as it will be (the existing file, or the
+  default to be written, resolved against a private folder of hard links to
+  the staged engine servers when it names the installed engine folder) must
+  load, and no daemon but the agent's may hold the spool's
+  daemon lock. (4) It waits (at most 600 s) for the worker lease to be free, stops the agent
+  (`launchctl bootout`, which lets a scan finish within the shutdown wait),
+  waits for launchd to say it is gone (an unclear answer is not "gone"), and
+  waits for the lease again: a scan still running is never cut off; the
+  install then restarts the old agent and fails without replacing anything.
+  Each program is renamed into place with the previous one kept aside (a
+  hard link), an obsolete name helper is moved aside, a configuration is
+  written only if there is none (`engine:paddle`, `engine:ovis`,
+  `engine_dir`; no scanner address), the plist is written and the agent
+  started (`launchctl enable`, `bootstrap gui/<uid>`) and must be seen
+  running with the same process a second later. Any failure after the stop
+  puts back the previous programs, plist and configuration state and starts
+  the old agent again. Only then is the record (`.installed.json`: each
+  program's source hash and installed hash after signing, and the identity
+  by name and SHA-1) written, through a private temporary file synced and
+  renamed into place (read back only as a bounded regular file, never
+  through a link); a second run is a no-op only if the installed bytes
+  match it, the configuration is there and loads, no obsolete helper is
+  left, the plist is unchanged and the agent runs. Signing uses `security
+  find-identity -v -p codesigning` (valid identities only) and signs with
+  the identity's hash; an explicit identity must match exactly one, and a
+  keychain that cannot be asked is an error then and a stated fall-back to
+  the ad hoc signature otherwise. `scand uninstall` makes the same folder
+  check, takes the model lock for its whole run, waits for the lease the
+  same way, boots the agent out and removes the plist and programs by their
+  fixed names and what is scand's in its model folder (its recorded clones
+  and links, records and marked staging folders; anything else is kept and
+  listed), keeping the configuration, pin, spool and logs (`--purge`
+  removes all but a spool that holds jobs); `scand status` shows what runs,
+  whether the configuration changed after the daemon started, the models
+  and the log's last lines. Locks: the model lock
+  (`~/Library/Caches/scand/.scand-models.lock`) is always taken before the
+  service's locks are looked at, and install and uninstall only probe the
+  daemon lock and the worker lease (a shared `flock` that does not wait),
+  never hold them; the daemon, the worker and the engines never take the
+  model lock, so no path takes the two in the opposite order. `--home DIR`
+  installs below another folder and never runs `launchctl`; the tests use
+  it and a fake launchd. `install.sh` gives each build `--target-dir
+  target` (the paths it installs from) and clears `CDPATH`.
 - **LaunchAgent.** `~/Library/LaunchAgents/com.hughescr.scand.plist` runs
   `scand daemon --log-file …` with `RunAtLoad`, `KeepAlive`
   `{SuccessfulExit = false}` (started again after a crash or an error exit,
   not after a clean stop), `ThrottleInterval` 30 (a daemon that cannot start
   is tried twice a minute), `ProcessType` `Interactive` (launchd's default
   for an agent throttles CPU and I/O, and the reading is work the owner
-  waits for), `LimitLoadToSessionType` `Aqua`, output to the log file, and
+  waits for), `LimitLoadToSessionType` `Aqua`, no output paths (the daemon
+  opens its log file itself), and
   `ExitTimeOut` the effective shutdown wait plus 30 seconds, so launchd does
   not kill a job that is still releasing the scanner. The plist is written
   with mode 0600 through a new, uniquely named temporary file that is then
   renamed into place. A path that is not valid UTF-8 or holds a control
   character is refused, and so is a `~/Library/LaunchAgents` or log folder
   that is not owned by the owner or is writable by group or others, or a log
-  file that is a symbolic link.
+  file that is a symbolic link; the log folder is made 0700.
 - **Sleep and network changes.** Nothing in the daemon depends on the
   network being there: three failed status polls make the scanner gone and
   the polls back off to 30 s, so a scanner that comes back is seen within
@@ -536,13 +598,43 @@ jobs by ending that process.
   chosen over restarting the daemon itself after each idle period, which
   would also have lost the daemon's state (the verified address, the feeder
   reading) between jobs.
-- **Lines.** One JSON object per line: the daemon sends `{"type":"job",
-  "addr":…}`; the worker answers `hello` (with the protocol version; a worker
-  of another version is killed and the daemon restarts itself, since the
-  installed program changed), `ready` after its start-up work, and `end`
-  with the whole `JobResult` (`src/scan/outcome/wire.rs`, which round-trips
-  every field) or the spool it left, and why it needs a fresh process, if it
-  does. The worker shares the daemon's standard error (the log).
+- **Lines.** One JSON object per line. The worker says `hello` first, with
+  the protocol version (2); the daemon sends nothing until that hello has
+  come (within 30 s) with its own version. A worker of another version (the
+  installed program changed) is killed unread, before it touched the scanner
+  or the spool: a job is refused (paper stays in the feeder), a start-up is
+  `Changed`, and the daemon restarts itself. Then the daemon sends `config`
+  (its resolved configuration in the file's format, and its log file), and
+  then `startup` or `job` (`"addr":…`). The worker answers `ready` after its
+  start-up work and `end` with the whole `JobResult`
+  (`src/scan/outcome/wire.rs`, which round-trips every field) or the spool
+  it left, and why it needs a fresh process, if it does. The worker writes
+  its messages to a copy of the standard output it was started with and
+  points its standard output at its standard error, so that nothing else it
+  or a child prints can be taken for a message. A line from the worker that
+  cannot be a message (longer than 4 MiB, cut short, not UTF-8, not JSON, or
+  a message out of turn) ends that worker: during a job the job fails (the
+  scanner's state unknown) and the daemon restarts, so start-up recovery
+  finishes whatever the job left (a published document is recognised by its
+  publish intent and not published again). The worker's standard error is a
+  pipe the daemon relays into its log.
+- **The worker lease and the daemon lock** (`src/daemon/lease.rs`, `flock`s
+  on `.worker.lock` and `.daemon.lock` in the spool folder, close-on-exec
+  and close-on-fork, regular files of the owner's opened without following
+  a link, released by the system when the holder ends). A worker holds the
+  lease from before a job contacts the scanner until its end is sent, and
+  around start-up recovery; one that ends while it works holds it until the
+  process has ended. A job that cannot take it within 3 s is refused before
+  the scanner is contacted; a start-up worker waits for it (stop-aware)
+  before recovery, so a job an earlier worker still holds (its daemon's stop
+  wait ran out, or its daemon died) is finished as soon as that worker has
+  ended rather than skipped as busy until the next start; `scand install`
+  and `uninstall` wait for it (at most 600 s each time) before and after
+  they stop the agent and refuse rather than proceed. The daemon (not
+  `--observe-only`) holds the daemon lock, with its process id, while it
+  runs, so a second daemon on the same spool refuses to start and the
+  installer can tell another daemon from the agent's own without reading
+  process lists.
 - **Loading while the scan runs.** When the scanner accepts the job's
   connection (`JobHooks::scan_starts`), the worker tells each reader to get
   ready on a thread of its own (`Reader::warm_up`: an engine reader starts
@@ -554,7 +646,22 @@ jobs by ending that process.
 - **Idle time.** After the last job's end the daemon waits
   `idle_unload_seconds` (default 60), then closes the worker's input; the
   worker ends, killing its engine servers. A released worker that has not
-  ended after 30 s is killed.
+  ended after 30 s is killed. Each engine server also reads its stdin on a
+  thread of its own from its start and ends itself 2 s after it closes,
+  even while loading its model or inside a request, so a server never
+  outlives a worker that was killed or crashed by more than that.
+- **Time limits.** A new worker's hello is waited for at most 30 s. A
+  start-up worker that ends before it is done, says no hello or writes
+  something it should not is tried again after 2 s and 10 s; after the
+  third failure the daemon ends with exit status 1 and launchd starts it
+  again. The start-up work and a running job have no time limit of their
+  own: a job of hundreds of pages, or a recovery of several, legitimately
+  takes many minutes, and no fixed limit could tell that from a hang; their
+  steps are bounded where they wait on something outside (the scan by
+  `scan_deadline_seconds`, each Vision read by its watchdog, each reader
+  request by `reader_timeout_seconds`). Before the daemon executes itself
+  again it closes every worker's input, waits at most 10 s, kills the ones
+  still there (no job runs then) and reaps them all.
 - **Hand-over.** Every decision about the worker is taken on the daemon's
   loop thread, so they are ordered: the worker is released only while no
   job runs and none has for the idle time, and releasing moves it out of the
@@ -567,33 +674,37 @@ jobs by ending that process.
   failed job (scanner state unknown, so the daemon polls) and makes the
   daemon restart once the job is reported, so start-up recovery finishes its
   pages.
-- **Start-up.** The daemon's first worker (`--startup`) checks Vision with
-  the repairs and runs start-up recovery before discovery starts, then stays
-  as the job worker until the idle time has passed.
+- **Start-up.** The daemon's first worker is sent `startup`: it takes the
+  worker lease (waiting for an earlier worker, see above), checks Vision with
+  the repairs (a repair restarts the worker, which says hello again and is
+  sent its configuration and `startup` again) and runs start-up recovery
+  before discovery starts, then stays as the job worker until the idle time
+  has passed.
 - **Measured** (`src/daemon/measure.rs`, ignored by default: the real
   daemon, Vision and both engines against a TLS status server and an ESC/I-2
   server on loopback serving six synthetic 300 dpi pages, one side every
-  4 s, idle time 20 s; M3 Max, 2026-12-12):
+  4 s, idle time 20 s; M3 Max, 2026-12-12, with the worker lease, the
+  handshake and the relayed log; the pages are `page_letter`, `page_dense`,
+  `page_codes`, `page_small`, `page_table` and `page_ids` of
+  `tools/synth/pages/render.zsh` as JPEG quality 90):
 
   | Job | Scan | Scan end to PDF | Scan start to PDF |
   |---|---|---|---|
-  | 1, after the release (nothing loaded) | 25.2 s | 31.7 s | 57.0 s |
-  | 2, within the idle time (all loaded) | 25.3 s | 32.3 s | 57.6 s |
-  | 3, after the release | 25.2 s | 32.4 s | 57.6 s |
-  | 4, all loaded | 25.2 s | 31.1 s | 56.3 s |
-  | 5, paper loaded as the worker was released | 25.2 s | 31.4 s | 56.5 s |
+  | 1, after the release (nothing loaded) | 26.0 s | 26.6 s | 52.6 s |
+  | 2, within the idle time (all loaded) | 25.9 s | 26.7 s | 52.6 s |
+  | 3, after the release | 25.9 s | 26.4 s | 52.2 s |
+  | 4, all loaded | 25.9 s | 26.7 s | 52.6 s |
+  | 5, paper loaded as the worker was released | 25.9 s | 26.5 s | 52.4 s |
 
-  A second run of the same scenario on the final code gave 31.0 and 31.4 s
-  after the release, 31.2 and 31.8 s loaded, and 31.0 s at the release. The
-  first job after the release was no slower than one with everything
-  loaded (the spread between runs, about 1 s, is larger than any
-  difference): the engine servers were ready 0.16 to 0.22 s and Vision 0.56
-  to 0.62 s after the scan began, all inside the 25 s scan. Job 5 started
-  2 s after the release in a new worker and published normally. Memory
-  (footprint, resident): the daemon alone while idle 2.8 to 3.0 MB, 10 MB
-  resident, before any job and after each release; with the worker loaded
-  between jobs, the worker 853 MB (1.1 GB resident), `ovis-serve` 252 MB,
-  `paddle-serve` 205 MB; peaks during a job about 1.1 GB, 3.1 GB and 1.3 GB.
+  The first job after the release was no slower than one with everything
+  loaded: the engine servers were ready 0.16 to 0.38 s and Vision 0.58 to
+  0.78 s after the scan began, all inside the 26 s scan. Job 5 started just
+  after the release in a new worker and published normally. Memory
+  (footprint, resident): the daemon alone while idle 2.9 MB (10 MB resident)
+  before any job and 3.2 MB (11 MB) after each release; with the worker
+  loaded between jobs, the worker 875 MB (1.0 GB resident), `ovis-serve`
+  255 MB, `paddle-serve` 211 MB; peaks during a job about 1.1 GB, 3.1 GB and
+  1.4 GB.
   The engines read their weights from files the system had cached; after a
   long idle on a busy Mac a first load may also read them from disk.
 

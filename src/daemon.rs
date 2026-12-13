@@ -12,7 +12,8 @@
 //! * [`jobs`]: the job body, and the observe-only runner.
 //! * [`recover`]: start-up recovery of spools an earlier run left behind
 //!   (run by the start-up worker).
-//! * [`logfile`]: the log file's rotation.
+//! * [`lease`]: the worker lease and the daemon lock in the spool folder.
+//! * [`logfile`]: the log file, opened by the daemon, and its rotation.
 //! * [`cli`]: the command line (`daemon`; the service is installed by
 //!   [`crate::install`]).
 //!
@@ -58,6 +59,7 @@
 
 pub mod cli;
 pub mod jobs;
+pub mod lease;
 pub mod logfile;
 #[cfg(test)]
 mod measure;
@@ -96,6 +98,13 @@ pub const TICK: Duration = Duration::from_millis(200);
 pub trait Log: Send + Sync {
     /// One line, without a trailing newline.
     fn line(&self, text: &str);
+
+    /// A line another process of this program wrote to its log (the job
+    /// worker's, already time-stamped), written as it is. The default logs
+    /// it as a line of its own.
+    fn relay(&self, text: &str) {
+        self.line(text);
+    }
 
     /// One state machine step. The default writes it as a line; a test
     /// collects them.

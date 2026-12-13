@@ -725,6 +725,12 @@ this protocol is the whole contract. Version 1.
   failed (or stdout can no longer be written, the parent being gone). 2:
   command line, `framing` or `too-large`. 3: the engine panicked (after the
   `exiting` reply). Malformed input never panics.
+- **A closed stdin ends the server.** Stdin is read on a thread of its own
+  from the start (`serve::watch_input`); once it ends, a server still
+  loading its model or inside a request ends itself `serve::ORPHAN_GRACE`
+  (2 s) later, with status 0 and the stderr line `stdin closed while busy:
+  ending`. So a server never outlives its client (killed, crashed) by more
+  than that; a client closes stdin only once it wants no more replies.
 - **stderr.** `paddle-serve: model loaded in 0.12 s`; per request, a line of
   phase timings (`paddle-serve: timings: 48 crops, 1 batches, 31584 patches,
   190 steps, 1270 tokens, 0 regrows; preprocess 0.016, vision 2.970 (wait

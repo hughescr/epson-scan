@@ -5,42 +5,79 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use super::{
-    Agent, DEFAULT_IDENTITY, Layout, Options, Sign, System, UninstallOptions, configured_readers,
-    default_config, install, status, uninstall,
+    Agent, DEFAULT_IDENTITY, Identity, Layout, Options, Sign, System, UninstallOptions, Waits,
+    configured_readers, default_config, home_of, install, parse_identities, parse_print, status,
+    uninstall,
 };
+use crate::daemon::lease;
 use crate::testdir::Scratch;
 
 /// A launchd, keychain and `codesign` that only remember.
+// Each flag is one way it can misbehave.
+#[allow(clippy::struct_excessive_bools)]
 struct Fake {
     events: Vec<String>,
     loaded: Agent,
-    identities: Vec<String>,
+    identities: Vec<Identity>,
+    /// The keychain cannot be asked.
+    keychain_fails: bool,
+    /// launchd cannot say what it has (every query fails).
+    unknown: bool,
+    /// How many queries fail after each stop, before it says gone.
+    flaky_after_stop: usize,
+    /// Queries still to fail.
+    unknown_after_bootout: usize,
+    /// Queries made.
+    queries: usize,
     /// The installed `scand`'s bytes when the service was stopped.
     at_bootout: Option<Vec<u8>>,
     scand: PathBuf,
     fail_bootout: bool,
-    others: Vec<u32>,
+    fail_bootstrap: bool,
+    /// A started service shows no process (it ends at once).
+    starts_dead: bool,
+    /// The worker lease to take when the service is stopped (a worker
+    /// whose daemon's wait ran out, still scanning).
+    lease_at_bootout: Option<PathBuf>,
+    held: Option<lease::Held>,
 }
 
 impl Fake {
     fn new(scand: PathBuf) -> Self {
         Self {
             events: Vec::new(),
-            loaded: Agent::Unloaded,
+            loaded: Agent::Absent,
             identities: Vec::new(),
+            keychain_fails: false,
+            unknown: false,
+            flaky_after_stop: 0,
+            unknown_after_bootout: 0,
+            queries: 0,
             at_bootout: None,
             scand,
             fail_bootout: false,
-            others: Vec::new(),
+            fail_bootstrap: false,
+            starts_dead: false,
+            lease_at_bootout: None,
+            held: None,
         }
     }
 }
 
 impl System for Fake {
-    fn loaded(&mut self) -> Agent {
-        self.loaded
+    fn loaded(&mut self) -> Result<Agent, String> {
+        self.queries += 1;
+        if self.unknown {
+            return Err("launchctl print ended with status 5: Input/output error".to_owned());
+        }
+        if self.unknown_after_bootout > 0 {
+            self.unknown_after_bootout -= 1;
+            return Err("launchctl print ended with a signal".to_owned());
+        }
+        Ok(self.loaded)
     }
 
     fn bootout(&mut self) -> Result<(), String> {
@@ -49,18 +86,36 @@ impl System for Fake {
             return Err("Boot-out failed: 5: Input/output error".to_owned());
         }
         self.at_bootout = fs::read(&self.scand).ok();
-        self.loaded = Agent::Unloaded;
+        self.unknown_after_bootout = self.flaky_after_stop;
+        if let Some(path) = &self.lease_at_bootout {
+            self.held = lease::try_take(path).unwrap();
+        }
+        self.loaded = Agent::Absent;
         Ok(())
     }
 
     fn bootstrap(&mut self, plist: &Path) -> Result<(), String> {
-        self.events.push(format!("bootstrap {}", plist.display()));
-        self.loaded = Agent::Running(4242);
+        let text = fs::read_to_string(plist).unwrap_or_default();
+        let program = if text.contains("/old/") { "old" } else { "new" };
+        self.events.push(format!("bootstrap {program}"));
+        if self.fail_bootstrap {
+            self.fail_bootstrap = false;
+            return Err("Bootstrap failed: 5: Input/output error".to_owned());
+        }
+        self.loaded = if self.starts_dead {
+            self.starts_dead = false;
+            Agent::Loaded
+        } else {
+            Agent::Running(4242)
+        };
         Ok(())
     }
 
-    fn identities(&mut self) -> Vec<String> {
-        self.identities.clone()
+    fn identities(&mut self) -> Result<Vec<Identity>, String> {
+        if self.keychain_fails {
+            return Err("security: SecKeychainSearchCopyNext: keychain locked".to_owned());
+        }
+        Ok(self.identities.clone())
     }
 
     fn sign(&mut self, file: &Path, identity: &str, identifier: &str) -> Result<(), String> {
@@ -68,10 +123,6 @@ impl System for Fake {
         self.events
             .push(format!("sign {name} as {identifier} with {identity}"));
         Ok(())
-    }
-
-    fn other_daemons(&mut self, _agent: Option<u32>) -> Vec<u32> {
-        self.others.clone()
     }
 }
 
@@ -87,6 +138,34 @@ struct Rig {
 fn executable(path: &Path, text: &str) {
     fs::write(path, text).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A paddle model's files in `dir` (enough for a configuration naming it to
+/// load; the default model folders are below the real `HOME`, which tests
+/// do not use).
+fn paddle_model(dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    for file in ["config.json", "preprocessor_config.json", "tokenizer.json"] {
+        fs::write(dir.join(file), "{}").unwrap();
+    }
+    let mut weights = 2u64.to_le_bytes().to_vec();
+    weights.extend_from_slice(b"{}weights");
+    fs::write(dir.join("model.safetensors"), weights).unwrap();
+}
+
+/// A private configuration with `text` (its folder made owner only).
+fn configuration(layout: &Layout, text: &str) {
+    fs::create_dir_all(&layout.support).unwrap();
+    fs::set_permissions(&layout.support, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(&layout.config, text).unwrap();
+    fs::set_permissions(&layout.config, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn identity(hash: char, name: &str) -> Identity {
+    Identity {
+        hash: hash.to_string().repeat(40),
+        name: name.to_owned(),
+    }
 }
 
 fn rig() -> Rig {
@@ -114,9 +193,8 @@ fn rig() -> Rig {
 }
 
 impl Rig {
-    /// Install options: the programs without the engines (a configuration
-    /// with engine readers would look for their models below the real
-    /// home), launchd used.
+    /// Install options: the programs without the engines, launchd used,
+    /// short waits.
     fn options(&self) -> Options {
         Options {
             from: self.build.clone(),
@@ -127,12 +205,46 @@ impl Rig {
             home: self.home.clone(),
             launchd: true,
             models: None,
+            waits: Waits {
+                lease: Duration::from_millis(300),
+                start: Duration::from_millis(300),
+                settle: Duration::from_millis(5),
+                stop: Some(Duration::from_secs(2)),
+            },
+        }
+    }
+
+    fn uninstall_options(&self) -> UninstallOptions {
+        UninstallOptions {
+            purge: false,
+            dry_run: false,
+            home: self.home.clone(),
+            launchd: true,
+            lease_wait: Duration::from_millis(300),
         }
     }
 
     fn install(&mut self, opts: &Options) -> Result<String, String> {
         let mut out = Vec::new();
         install(opts, &mut self.fake, &mut out).map(|()| String::from_utf8(out).unwrap())
+    }
+
+    fn uninstall(&mut self, opts: &UninstallOptions) -> Result<String, String> {
+        let mut out = Vec::new();
+        uninstall(opts, &mut self.fake, &mut out).map(|()| String::from_utf8(out).unwrap())
+    }
+
+    fn installed_text(&self) -> String {
+        fs::read_to_string(self.layout.scand()).unwrap()
+    }
+
+    fn spool(&self) -> PathBuf {
+        self.layout.support.join("spool")
+    }
+
+    /// A new build of `scand`.
+    fn rebuild(&self, text: &str) {
+        executable(&self.build.join("scand"), text);
     }
 }
 
@@ -141,10 +253,7 @@ fn a_first_install_puts_everything_in_place_and_starts_the_service() {
     let mut r = rig();
     let out = r.install(&r.options()).unwrap();
     let l = &r.layout;
-    assert_eq!(
-        fs::read_to_string(l.scand()).unwrap(),
-        "#!/bin/sh\necho scand one\n"
-    );
+    assert_eq!(r.installed_text(), "#!/bin/sh\necho scand one\n");
     assert!(l.bin.join("scand-apple-name").is_file());
     assert_eq!(
         fs::metadata(l.scand()).unwrap().permissions().mode() & 0o777,
@@ -154,7 +263,7 @@ fn a_first_install_puts_everything_in_place_and_starts_the_service() {
         fs::metadata(&l.support).unwrap().permissions().mode() & 0o777,
         0o700
     );
-    // No staged copy is left behind.
+    // No staged or kept copy is left behind.
     assert_eq!(r.scratch.names_in(&l.bin), ["scand", "scand-apple-name"]);
     // A configuration: no engines installed, so no readers and no address.
     assert_eq!(fs::read_to_string(&l.config).unwrap().trim(), "{}");
@@ -168,10 +277,7 @@ fn a_first_install_puts_everything_in_place_and_starts_the_service() {
         "{plist}"
     );
     assert!(plist.contains("--log-file"), "{plist}");
-    assert_eq!(
-        r.fake.events,
-        [format!("bootstrap {}", l.agent.plist_path.display())]
-    );
+    assert_eq!(r.fake.events, ["bootstrap new"]);
     assert!(out.contains("running, process 4242"), "{out}");
     assert!(
         out.contains(&l.agent.log_file().display().to_string()),
@@ -180,6 +286,16 @@ fn a_first_install_puts_everything_in_place_and_starts_the_service() {
     assert!(out.contains("tail -f"), "{out}");
     assert!(out.contains("Local Network"), "{out}");
     assert!(out.contains("signed ad hoc"), "{out}");
+    // The manifest: a private regular file with the installed hashes.
+    let meta = fs::symlink_metadata(&l.manifest).unwrap();
+    assert!(meta.is_file());
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    let manifest: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&l.manifest).unwrap()).unwrap();
+    assert!(
+        manifest["files"]["bin/scand"]["installed"].is_string(),
+        "{manifest}"
+    );
 }
 
 #[test]
@@ -198,23 +314,62 @@ fn installing_twice_changes_nothing_the_second_time() {
 }
 
 #[test]
+fn up_to_date_needs_the_configuration_and_the_installed_bytes_as_recorded() {
+    let mut r = rig();
+    r.install(&r.options()).unwrap();
+    // The configuration was deleted: it is written again.
+    fs::remove_file(&r.layout.config).unwrap();
+    let out = r.install(&r.options()).unwrap();
+    assert!(!out.contains("up to date"), "{out}");
+    assert!(r.layout.config.is_file());
+    assert!(out.contains("written now"), "{out}");
+    // The installed program was changed: it is installed again.
+    fs::write(r.layout.scand(), "#!/bin/sh\necho tampered\n").unwrap();
+    let out = r.install(&r.options()).unwrap();
+    assert!(!out.contains("up to date"), "{out}");
+    assert_eq!(r.installed_text(), "#!/bin/sh\necho scand one\n");
+    // Not executable any more: again.
+    fs::set_permissions(r.layout.scand(), fs::Permissions::from_mode(0o644)).unwrap();
+    let out = r.install(&r.options()).unwrap();
+    assert!(!out.contains("up to date"), "{out}");
+    // Now it is.
+    let out = r.install(&r.options()).unwrap();
+    assert!(out.contains("up to date"), "{out}");
+}
+
+#[test]
+fn an_unusable_configuration_is_refused_before_anything_changes() {
+    let mut r = rig();
+    r.install(&r.options()).unwrap();
+    r.fake.events.clear();
+    fs::write(&r.layout.config, "{\"dpi\": 123}").unwrap();
+    // Even with nothing else to do.
+    let err = r.install(&r.options()).unwrap_err();
+    assert!(err.contains("not usable") && err.contains("dpi"), "{err}");
+    r.rebuild("#!/bin/sh\necho scand two\n");
+    let err = r.install(&r.options()).unwrap_err();
+    assert!(err.contains("nothing was changed"), "{err}");
+    assert_eq!(r.installed_text(), "#!/bin/sh\necho scand one\n");
+    assert!(r.fake.events.is_empty(), "{:?}", r.fake.events);
+}
+
+#[test]
 fn an_update_stops_the_old_service_before_the_programs_are_replaced() {
     let mut r = rig();
     r.install(&r.options()).unwrap();
-    executable(&r.build.join("scand"), "#!/bin/sh\necho scand two\n");
+    r.rebuild("#!/bin/sh\necho scand two\n");
     r.fake.events.clear();
     r.install(&r.options()).unwrap();
-    assert_eq!(r.fake.events.len(), 2, "{:?}", r.fake.events);
-    assert_eq!(r.fake.events[0], "bootout");
-    assert!(r.fake.events[1].starts_with("bootstrap"));
+    assert_eq!(r.fake.events, ["bootout", "bootstrap new"]);
     // While the old service stopped, the old program was still in place.
     assert_eq!(
         r.fake.at_bootout.as_deref(),
         Some(&b"#!/bin/sh\necho scand one\n"[..])
     );
+    assert_eq!(r.installed_text(), "#!/bin/sh\necho scand two\n");
     assert_eq!(
-        fs::read_to_string(r.layout.scand()).unwrap(),
-        "#!/bin/sh\necho scand two\n"
+        r.scratch.names_in(&r.layout.bin),
+        ["scand", "scand-apple-name"]
     );
 }
 
@@ -222,18 +377,236 @@ fn an_update_stops_the_old_service_before_the_programs_are_replaced() {
 fn a_service_that_cannot_be_stopped_leaves_the_old_programs_in_place() {
     let mut r = rig();
     r.install(&r.options()).unwrap();
-    executable(&r.build.join("scand"), "#!/bin/sh\necho scand two\n");
+    r.rebuild("#!/bin/sh\necho scand two\n");
     r.fake.fail_bootout = true;
     let err = r.install(&r.options()).unwrap_err();
     assert!(err.contains("could not be stopped"), "{err}");
+    assert_eq!(r.installed_text(), "#!/bin/sh\necho scand one\n");
     assert_eq!(
-        fs::read_to_string(r.layout.scand()).unwrap(),
-        "#!/bin/sh\necho scand one\n"
+        r.scratch.names_in(&r.layout.bin),
+        ["scand", "scand-apple-name"]
+    );
+}
+
+#[test]
+fn an_unknown_launchd_state_stops_every_command_before_it_changes_anything() {
+    let mut r = rig();
+    r.install(&r.options()).unwrap();
+    r.rebuild("#!/bin/sh\necho scand two\n");
+    r.fake.events.clear();
+    r.fake.unknown = true;
+    let err = r.install(&r.options()).unwrap_err();
+    assert!(err.contains("cannot tell"), "{err}");
+    assert_eq!(r.installed_text(), "#!/bin/sh\necho scand one\n");
+    let err = r.uninstall(&r.uninstall_options()).unwrap_err();
+    assert!(err.contains("cannot tell"), "{err}");
+    assert!(r.layout.scand().exists());
+    assert!(r.fake.events.is_empty(), "{:?}", r.fake.events);
+    let mut out = Vec::new();
+    status(&r.home, true, &mut r.fake, &mut out);
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("Service:       unknown"), "{text}");
+}
+
+#[test]
+fn an_unclear_answer_after_the_stop_is_not_taken_for_stopped() {
+    let mut r = rig();
+    r.install(&r.options()).unwrap();
+    r.rebuild("#!/bin/sh\necho scand two\n");
+    // launchd cannot say, twice, after the stop: the install asks again
+    // until it says the service is gone.
+    r.fake.flaky_after_stop = 2;
+    r.fake.queries = 0;
+    let at_bootout = |events: &[String]| events.iter().filter(|e| *e == "bootout").count();
+    r.install(&r.options()).unwrap();
+    assert_eq!(at_bootout(&r.fake.events), 1);
+    // One before the stop, two unclear, one clear, then the start's.
+    assert!(r.fake.queries >= 4, "{}", r.fake.queries);
+    assert_eq!(r.installed_text(), "#!/bin/sh\necho scand two\n");
+    // Never clear within the wait: nothing is replaced.
+    r.rebuild("#!/bin/sh\necho scand three\n");
+    r.fake.flaky_after_stop = 1000;
+    let mut opts = r.options();
+    opts.waits.stop = Some(Duration::from_millis(600));
+    let err = r.install(&opts).unwrap_err();
+    assert!(err.contains("not seen stopped"), "{err}");
+    assert!(err.contains("nothing was replaced"), "{err}");
+    assert_eq!(r.installed_text(), "#!/bin/sh\necho scand two\n");
+}
+
+#[test]
+fn a_start_that_is_not_seen_running_puts_the_previous_version_back_and_restarts_it() {
+    let mut r = rig();
+    // The previous version: an older plist naming /old/ is enough to tell
+    // which one is started.
+    r.install(&r.options()).unwrap();
+    let old_plist = fs::read_to_string(&r.layout.agent.plist_path)
+        .unwrap()
+        .replace(
+            &r.layout.scand().to_string_lossy().into_owned(),
+            "/old/scand",
+        );
+    fs::write(&r.layout.agent.plist_path, &old_plist).unwrap();
+    r.rebuild("#!/bin/sh\necho scand two\n");
+    r.fake.events.clear();
+    r.fake.starts_dead = true;
+    let err = r.install(&r.options()).unwrap_err();
+    assert!(err.contains("not seen running"), "{err}");
+    assert!(
+        err.contains("put back") && err.contains("started again"),
+        "{err}"
+    );
+    assert_eq!(
+        r.fake.events,
+        ["bootout", "bootstrap new", "bootout", "bootstrap old"]
+    );
+    assert_eq!(r.installed_text(), "#!/bin/sh\necho scand one\n");
+    assert_eq!(
+        fs::read_to_string(&r.layout.agent.plist_path).unwrap(),
+        old_plist
     );
     assert_eq!(
         r.scratch.names_in(&r.layout.bin),
         ["scand", "scand-apple-name"]
     );
+    // The manifest still records the previous set: the next install tries
+    // again.
+    r.fake.events.clear();
+    let out = r.install(&r.options()).unwrap();
+    assert!(!out.contains("up to date"), "{out}");
+    assert_eq!(r.installed_text(), "#!/bin/sh\necho scand two\n");
+}
+
+#[test]
+fn a_failed_bootstrap_puts_the_previous_version_back() {
+    let mut r = rig();
+    r.install(&r.options()).unwrap();
+    r.rebuild("#!/bin/sh\necho scand two\n");
+    r.fake.events.clear();
+    r.fake.fail_bootstrap = true;
+    let err = r.install(&r.options()).unwrap_err();
+    assert!(err.contains("could not be started"), "{err}");
+    assert_eq!(r.installed_text(), "#!/bin/sh\necho scand one\n");
+    // Its own failed start, then the old service again.
+    assert_eq!(r.fake.events, ["bootout", "bootstrap new", "bootstrap new"]);
+}
+
+#[test]
+fn a_first_install_whose_start_fails_leaves_nothing_behind() {
+    let mut r = rig();
+    r.fake.fail_bootstrap = true;
+    let err = r.install(&r.options()).unwrap_err();
+    assert!(err.contains("could not be started"), "{err}");
+    assert!(!r.layout.scand().exists());
+    assert!(!r.layout.agent.plist_path.exists());
+    assert!(!r.layout.config.exists());
+    assert!(!r.layout.manifest.exists());
+}
+
+#[test]
+fn a_scan_in_progress_is_waited_for_and_never_cut_off() {
+    let mut r = rig();
+    r.install(&r.options()).unwrap();
+    r.rebuild("#!/bin/sh\necho scand two\n");
+    r.fake.events.clear();
+    // A worker holds the lease the whole time: the service is not even
+    // stopped, and nothing changes.
+    let held = lease::try_take(&lease::worker_lease(&r.spool()))
+        .unwrap()
+        .unwrap();
+    let err = r.install(&r.options()).unwrap_err();
+    assert!(err.contains("still in progress"), "{err}");
+    assert!(err.contains("service runs on"), "{err}");
+    assert!(r.fake.events.is_empty(), "{:?}", r.fake.events);
+    assert_eq!(r.installed_text(), "#!/bin/sh\necho scand one\n");
+    assert_eq!(
+        r.scratch.names_in(&r.layout.bin),
+        ["scand", "scand-apple-name"]
+    );
+    // It ends during the wait: the install goes on.
+    let mut opts = r.options();
+    opts.waits.lease = Duration::from_secs(5);
+    let letting_go = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(held);
+    });
+    let out = r.install(&opts).unwrap();
+    letting_go.join().unwrap();
+    assert!(out.contains("waiting for it to end"), "{out}");
+    assert_eq!(r.installed_text(), "#!/bin/sh\necho scand two\n");
+}
+
+#[test]
+fn a_scan_still_running_after_the_stop_keeps_the_old_programs_and_restarts_the_old_service() {
+    let mut r = rig();
+    r.install(&r.options()).unwrap();
+    r.rebuild("#!/bin/sh\necho scand two\n");
+    r.fake.events.clear();
+    // The daemon's wait ran out: its worker still scans after the stop.
+    r.fake.lease_at_bootout = Some(lease::worker_lease(&r.spool()));
+    let err = r.install(&r.options()).unwrap_err();
+    assert!(err.contains("still in progress"), "{err}");
+    assert!(err.contains("nothing was replaced"), "{err}");
+    assert!(err.contains("started again"), "{err}");
+    assert_eq!(r.fake.events, ["bootout", "bootstrap new"]);
+    assert_eq!(r.installed_text(), "#!/bin/sh\necho scand one\n");
+    assert_eq!(
+        r.scratch.names_in(&r.layout.bin),
+        ["scand", "scand-apple-name"]
+    );
+}
+
+#[test]
+fn another_daemon_on_the_spool_is_refused_before_anything_changes() {
+    let mut r = rig();
+    // A `scand daemon` run by hand (this process stands in for it).
+    let _other = lease::try_take(&lease::daemon_lock(&r.spool()))
+        .unwrap()
+        .unwrap();
+    let err = r.install(&r.options()).unwrap_err();
+    assert!(err.contains("another `scand daemon`"), "{err}");
+    assert!(
+        err.contains(&format!("process {}", std::process::id())),
+        "{err}"
+    );
+    assert!(!r.layout.scand().exists());
+    assert!(r.fake.events.is_empty());
+}
+
+#[test]
+fn the_agent_s_own_daemon_holding_the_lock_is_not_another() {
+    /// The fake, with a daemon whose lock goes when the service stops.
+    struct Ending<'a>(&'a mut Fake, Option<lease::Held>);
+    impl System for Ending<'_> {
+        fn loaded(&mut self) -> Result<Agent, String> {
+            self.0.loaded()
+        }
+        fn bootout(&mut self) -> Result<(), String> {
+            self.1 = None;
+            self.0.bootout()
+        }
+        fn bootstrap(&mut self, plist: &Path) -> Result<(), String> {
+            self.0.bootstrap(plist)
+        }
+        fn identities(&mut self) -> Result<Vec<Identity>, String> {
+            self.0.identities()
+        }
+        fn sign(&mut self, f: &Path, i: &str, n: &str) -> Result<(), String> {
+            self.0.sign(f, i, n)
+        }
+    }
+    let mut r = rig();
+    r.install(&r.options()).unwrap();
+    r.rebuild("#!/bin/sh\necho scand two\n");
+    let pid = std::process::id();
+    r.fake.loaded = Agent::Running(pid);
+    let held = lease::try_take(&lease::daemon_lock(&r.spool()))
+        .unwrap()
+        .unwrap();
+    let opts = r.options();
+    let mut ending = Ending(&mut r.fake, Some(held));
+    install(&opts, &mut ending, &mut Vec::new()).unwrap();
+    assert_eq!(r.installed_text(), "#!/bin/sh\necho scand two\n");
 }
 
 #[test]
@@ -250,16 +623,27 @@ fn an_existing_configuration_is_never_overwritten() {
 }
 
 #[test]
-fn a_configuration_that_does_not_load_installs_the_programs_but_starts_nothing() {
+fn a_manifest_that_is_a_link_to_the_configuration_never_overwrites_it() {
     let mut r = rig();
     fs::create_dir_all(&r.layout.support).unwrap();
     fs::set_permissions(&r.layout.support, fs::Permissions::from_mode(0o700)).unwrap();
-    fs::write(&r.layout.config, "{\"dpi\": 123}").unwrap();
+    let mine = "{\"dpi\": 600}\n";
+    fs::write(&r.layout.config, mine).unwrap();
     fs::set_permissions(&r.layout.config, fs::Permissions::from_mode(0o600)).unwrap();
-    let err = r.install(&r.options()).unwrap_err();
-    assert!(err.contains("not usable") && err.contains("dpi"), "{err}");
-    assert!(r.layout.scand().is_file());
-    assert!(r.fake.events.is_empty(), "{:?}", r.fake.events);
+    std::os::unix::fs::symlink(&r.layout.config, &r.layout.manifest).unwrap();
+    r.install(&r.options()).unwrap();
+    assert_eq!(fs::read_to_string(&r.layout.config).unwrap(), mine);
+    let meta = fs::symlink_metadata(&r.layout.manifest).unwrap();
+    assert!(
+        meta.is_file(),
+        "the link was replaced by the manifest itself"
+    );
+    // A hard link to the configuration: the same.
+    fs::remove_file(&r.layout.manifest).unwrap();
+    fs::hard_link(&r.layout.config, &r.layout.manifest).unwrap();
+    r.rebuild("#!/bin/sh\necho scand two\n");
+    r.install(&r.options()).unwrap();
+    assert_eq!(fs::read_to_string(&r.layout.config).unwrap(), mine);
 }
 
 #[test]
@@ -288,12 +672,10 @@ fn the_default_configuration_names_the_installed_engines_and_their_folder() {
 #[test]
 fn engine_servers_go_to_their_own_folder_and_other_names_are_refused() {
     let mut r = rig();
+    configuration(&r.layout, "{}\n");
     let mut opts = r.options();
     opts.engines = vec![r.engines.join("paddle-serve")];
-    opts.start = false;
-    // The configuration with engine readers is checked against the models
-    // below the real home; this test only looks at where the files go.
-    let _ = r.install(&opts);
+    r.install(&opts).unwrap();
     assert!(r.layout.engines.join("paddle-serve").is_file());
     executable(&r.engines.join("evil-serve"), "#!/bin/sh\n");
     opts.engines = vec![r.engines.join("evil-serve")];
@@ -322,16 +704,11 @@ fn the_model_step_runs_first_and_without_consent_downloads_nothing() {
         again.contains("Models (pinned") && again.contains("up to date"),
         "{again}"
     );
-    let opts = UninstallOptions {
-        purge: false,
-        dry_run: false,
-        home: r.home.clone(),
-        launchd: false,
-    };
-    let mut out = Vec::new();
-    uninstall(&opts, &mut r.fake, &mut out).unwrap();
+    let mut opts = r.uninstall_options();
+    opts.launchd = false;
+    let out = r.uninstall(&opts).unwrap();
     assert!(!r.layout.support.join("models").exists());
-    assert!(String::from_utf8(out).unwrap().contains("never touched"));
+    assert!(out.contains("never touched"), "{out}");
 }
 
 #[test]
@@ -357,7 +734,7 @@ fn engine_readers_without_their_models_stop_the_install_before_the_programs() {
         format!(r#"{{"readers": ["engine:ovis#{}"]}}"#, own.display()),
     )
     .unwrap();
-    let readers = configured_readers(&r.layout, &[]);
+    let readers = configured_readers(&r.layout, &[]).unwrap();
     assert!(crate::reader::engine::default_model_engines(&readers).is_empty());
     assert_eq!(
         crate::reader::engine::default_model_engines(&[
@@ -371,6 +748,119 @@ fn engine_readers_without_their_models_stop_the_install_before_the_programs() {
 }
 
 #[test]
+fn a_kept_configuration_naming_the_installed_engines_is_checked_with_the_staged_ones() {
+    // After an uninstall the configuration stays and names the engine
+    // folder, which is gone: the install puts the engines back.
+    let mut r = rig();
+    let model = r.scratch.path("paddle-model");
+    paddle_model(&model);
+    configuration(
+        &r.layout,
+        &serde_json::json!({
+            "readers": [format!("engine:paddle#{}", model.display())],
+            "engine_dir": r.layout.engines,
+        })
+        .to_string(),
+    );
+    let mut opts = r.options();
+    opts.engines = vec![r.engines.join("paddle-serve")];
+    r.install(&opts).unwrap();
+    r.uninstall(&r.uninstall_options()).unwrap();
+    assert!(r.layout.config.exists() && !r.layout.engines.exists());
+    r.install(&opts).unwrap();
+    assert!(r.layout.engines.join("paddle-serve").is_file());
+    // An engine the configuration names but this install does not bring
+    // is refused, naming the engine folder.
+    fs::remove_file(r.layout.engines.join("paddle-serve")).unwrap();
+    opts.engines.clear();
+    let err = r.install(&opts).unwrap_err();
+    assert!(
+        err.contains(&r.layout.engines.join("paddle-serve").display().to_string()),
+        "{err}"
+    );
+    assert!(!err.contains(".check-"), "{err}");
+}
+
+#[test]
+fn the_same_engine_given_twice_is_refused_before_anything_is_staged() {
+    let mut r = rig();
+    let mut opts = r.options();
+    let other = r.scratch.path("other");
+    fs::create_dir(&other).unwrap();
+    executable(&other.join("paddle-serve"), "#!/bin/sh\n");
+    opts.engines = vec![r.engines.join("paddle-serve"), other.join("paddle-serve")];
+    let err = r.install(&opts).unwrap_err();
+    assert!(err.contains("given twice"), "{err}");
+    assert!(!r.layout.support.exists());
+    assert!(r.fake.events.is_empty());
+}
+
+#[test]
+fn a_destination_that_is_a_link_or_a_folder_is_refused() {
+    let mut r = rig();
+    r.install(&r.options()).unwrap();
+    let elsewhere = r.scratch.path("elsewhere");
+    executable(&elsewhere, "#!/bin/sh\necho not ours\n");
+    fs::remove_file(r.layout.scand()).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, r.layout.scand()).unwrap();
+    r.rebuild("#!/bin/sh\necho scand two\n");
+    let err = r.install(&r.options()).unwrap_err();
+    assert!(err.contains("not a regular file"), "{err}");
+    assert_eq!(
+        fs::read_to_string(&elsewhere).unwrap(),
+        "#!/bin/sh\necho not ours\n"
+    );
+}
+
+#[test]
+fn a_managed_folder_that_is_a_link_is_refused_by_install_and_uninstall() {
+    let mut r = rig();
+    r.install(&r.options()).unwrap();
+    // `bin` made a link to another program folder.
+    let other = r.scratch.path("other-bin");
+    fs::create_dir(&other).unwrap();
+    executable(&other.join("scand"), "#!/bin/sh\necho another scand\n");
+    for name in r.scratch.names_in(&r.layout.bin) {
+        fs::remove_file(r.layout.bin.join(name)).unwrap();
+    }
+    fs::remove_dir(&r.layout.bin).unwrap();
+    std::os::unix::fs::symlink(&other, &r.layout.bin).unwrap();
+    let err = r.uninstall(&r.uninstall_options()).unwrap_err();
+    assert!(err.contains("symbolic link"), "{err}");
+    let err = r.install(&r.options()).unwrap_err();
+    assert!(err.contains("symbolic link"), "{err}");
+    assert!(
+        other.join("scand").exists(),
+        "the other folder is untouched"
+    );
+    // The log folder too, for a purge.
+    fs::remove_file(&r.layout.bin).unwrap();
+    let logs_elsewhere = r.scratch.path("logs-elsewhere");
+    fs::create_dir(&logs_elsewhere).unwrap();
+    fs::write(logs_elsewhere.join("scand.log"), "not ours\n").unwrap();
+    fs::remove_dir_all(&r.layout.agent.log_dir).unwrap();
+    std::os::unix::fs::symlink(&logs_elsewhere, &r.layout.agent.log_dir).unwrap();
+    let mut opts = r.uninstall_options();
+    opts.purge = true;
+    assert!(r.uninstall(&opts).unwrap_err().contains("symbolic link"));
+    assert!(logs_elsewhere.join("scand.log").exists());
+}
+
+#[test]
+fn a_build_without_the_name_helper_removes_the_installed_one() {
+    let mut r = rig();
+    r.install(&r.options()).unwrap();
+    fs::remove_file(r.build.join("scand-apple-name")).unwrap();
+    let out = r.install(&r.options()).unwrap();
+    assert!(out.contains("default name"), "{out}");
+    assert!(!r.layout.bin.join("scand-apple-name").exists());
+    assert_eq!(r.scratch.names_in(&r.layout.bin), ["scand"]);
+    // Then nothing to do.
+    let out = r.install(&r.options()).unwrap();
+    assert!(out.contains("up to date"), "{out}");
+}
+
+#[test]
 fn a_missing_build_is_refused_before_anything_is_touched() {
     let mut r = rig();
     fs::remove_file(r.build.join("scand")).unwrap();
@@ -381,11 +871,11 @@ fn a_missing_build_is_refused_before_anything_is_touched() {
 }
 
 #[test]
-fn the_default_signing_identity_is_used_when_the_keychain_has_it() {
+fn the_default_signing_identity_is_used_by_its_hash_when_the_keychain_has_one() {
     let mut r = rig();
     r.fake.identities = vec![
-        "Apple Development: x".to_owned(),
-        DEFAULT_IDENTITY.to_owned(),
+        identity('A', "Apple Development: x"),
+        identity('B', DEFAULT_IDENTITY),
     ];
     let out = r.install(&r.options()).unwrap();
     let signs: Vec<&String> = r
@@ -395,8 +885,9 @@ fn the_default_signing_identity_is_used_when_the_keychain_has_it() {
         .filter(|e| e.starts_with("sign"))
         .collect();
     assert_eq!(signs.len(), 2, "{:?}", r.fake.events);
+    let hash = "B".repeat(40);
     assert!(
-        signs[0].contains("as com.hughescr.scand with scand local signing"),
+        signs[0].contains(&format!("as com.hughescr.scand with {hash}")),
         "{signs:?}"
     );
     assert!(
@@ -416,13 +907,113 @@ fn the_default_signing_identity_is_used_when_the_keychain_has_it() {
 }
 
 #[test]
-fn a_named_identity_that_is_not_in_the_keychain_is_refused() {
+fn automatic_signing_says_why_it_falls_back_to_the_linker_s_signature() {
+    let mut r = rig();
+    r.fake.keychain_fails = true;
+    let out = r.install(&r.options()).unwrap();
+    assert!(out.contains("could not be asked"), "{out}");
+    assert!(out.contains("signed ad hoc"), "{out}");
+    assert!(r.fake.events.iter().all(|e| !e.starts_with("sign")));
+    // Two identities of the default name: neither is picked.
+    let mut r = rig();
+    r.fake.identities = vec![
+        identity('B', DEFAULT_IDENTITY),
+        identity('C', DEFAULT_IDENTITY),
+    ];
+    let out = r.install(&r.options()).unwrap();
+    assert!(out.contains("2 code-signing identities"), "{out}");
+    assert!(r.fake.events.iter().all(|e| !e.starts_with("sign")));
+}
+
+#[test]
+fn a_named_identity_must_match_exactly_one_and_the_keychain_must_answer() {
     let mut r = rig();
     let mut opts = r.options();
     opts.sign = Sign::Identity("Nobody".to_owned());
     let err = r.install(&opts).unwrap_err();
     assert!(err.contains("Nobody"), "{err}");
     assert!(!r.layout.support.exists());
+    // Two by that name: refused, with their hashes.
+    r.fake.identities = vec![identity('B', "Dev"), identity('C', "Dev")];
+    opts.sign = Sign::Identity("Dev".to_owned());
+    let err = r.install(&opts).unwrap_err();
+    assert!(err.contains(&"C".repeat(40)), "{err}");
+    // By its hash: the one.
+    opts.sign = Sign::Identity("c".repeat(40));
+    r.install(&opts).unwrap();
+    assert!(
+        r.fake.events.iter().any(|e| e.contains(&"C".repeat(40))),
+        "{:?}",
+        r.fake.events
+    );
+    // A keychain that cannot be asked is an error when signing was asked.
+    let mut r = rig();
+    r.fake.keychain_fails = true;
+    let err = r.install(&opts).unwrap_err();
+    assert!(err.contains("could not be asked"), "{err}");
+}
+
+#[test]
+fn the_keychain_s_and_launchd_s_answers_are_read_strictly() {
+    let listed = "  1) 0123456789ABCDEF0123456789ABCDEF01234567 \"Apple Development: A (T1)\"\n\
+                  \x20 2) 89abcdef0123456789abcdef0123456789abcdef \"scand local signing\"\n\
+                  \x20    2 valid identities found\n";
+    assert_eq!(
+        parse_identities(listed),
+        vec![
+            Identity {
+                hash: "0123456789ABCDEF0123456789ABCDEF01234567".to_owned(),
+                name: "Apple Development: A (T1)".to_owned(),
+            },
+            Identity {
+                hash: "89ABCDEF0123456789ABCDEF0123456789ABCDEF".to_owned(),
+                name: "scand local signing".to_owned(),
+            },
+        ]
+    );
+    assert!(parse_identities("     0 valid identities found\n").is_empty());
+    assert_eq!(
+        parse_print(Some(0), "\tstate = running\n\tpid = 501\n", ""),
+        Ok(Agent::Running(501))
+    );
+    assert_eq!(
+        parse_print(Some(0), "\tstate = waiting\n", ""),
+        Ok(Agent::Loaded)
+    );
+    assert_eq!(
+        parse_print(
+            Some(113),
+            "",
+            "Could not find service \"com.hughescr.scand\" in domain for user gui: 501"
+        ),
+        Ok(Agent::Absent)
+    );
+    assert!(parse_print(Some(5), "", "Input/output error").is_err());
+    assert!(parse_print(None, "", "").is_err());
+}
+
+#[test]
+fn a_home_that_is_empty_or_relative_is_refused() {
+    let env = |home: Option<&str>| crate::daemon::cli::Env {
+        home: home.map(PathBuf::from),
+        exe: PathBuf::from("/x/scand"),
+        uid: 501,
+    };
+    assert!(home_of(None, &env(None)).is_err());
+    assert!(home_of(None, &env(Some(""))).unwrap_err().contains("empty"));
+    assert!(
+        home_of(None, &env(Some("relative/home")))
+            .unwrap_err()
+            .contains("not an absolute path")
+    );
+    assert_eq!(
+        home_of(None, &env(Some("/Users/someone"))).unwrap(),
+        (PathBuf::from("/Users/someone"), true)
+    );
+    assert_eq!(
+        home_of(Some(PathBuf::from("/tmp/h")), &env(Some(""))).unwrap(),
+        (PathBuf::from("/tmp/h"), false)
+    );
 }
 
 #[test]
@@ -448,18 +1039,8 @@ fn with_another_home_launchd_is_never_asked() {
     opts.launchd = false;
     let out = r.install(&opts).unwrap();
     assert!(r.fake.events.is_empty(), "{:?}", r.fake.events);
+    assert_eq!(r.fake.queries, 0);
     assert!(out.contains("launchd is not used"), "{out}");
-}
-
-#[test]
-fn another_daemon_not_started_by_the_agent_is_pointed_out() {
-    let mut r = rig();
-    r.fake.others = vec![777];
-    let out = r.install(&r.options()).unwrap();
-    assert!(
-        out.contains("another `scand daemon` is running (process 777)"),
-        "{out}"
-    );
 }
 
 #[test]
@@ -471,15 +1052,7 @@ fn uninstall_removes_the_agent_and_programs_and_keeps_the_owners_data() {
     fs::create_dir_all(r.layout.support.join("spool/20261206-143012-ab12")).unwrap();
     fs::write(r.layout.agent.log_file(), "a line\n").unwrap();
     r.fake.events.clear();
-    let mut out = Vec::new();
-    let opts = UninstallOptions {
-        purge: false,
-        dry_run: false,
-        home: r.home.clone(),
-        launchd: true,
-    };
-    uninstall(&opts, &mut r.fake, &mut out).unwrap();
-    let out = String::from_utf8(out).unwrap();
+    let out = r.uninstall(&r.uninstall_options()).unwrap();
     assert_eq!(r.fake.events, ["bootout"]);
     assert!(!r.layout.agent.plist_path.exists());
     assert!(!r.layout.bin.exists());
@@ -489,17 +1062,39 @@ fn uninstall_removes_the_agent_and_programs_and_keeps_the_owners_data() {
 
     // --purge: the configuration, the pin and the logs go; a spool that holds
     // a job stays.
-    let opts = UninstallOptions {
-        purge: true,
-        ..opts
-    };
-    let mut out = Vec::new();
-    uninstall(&opts, &mut r.fake, &mut out).unwrap();
+    let mut opts = r.uninstall_options();
+    opts.purge = true;
+    r.uninstall(&opts).unwrap();
     assert!(!r.layout.config.exists() && !pin.exists());
     assert!(!r.layout.agent.log_dir.exists());
     assert!(r.layout.support.join("spool/20261206-143012-ab12").is_dir());
     // Again: nothing left to remove, still fine.
-    uninstall(&opts, &mut r.fake, &mut Vec::new()).unwrap();
+    r.uninstall(&opts).unwrap();
+    // An empty spool with only its locks goes with --purge.
+    fs::remove_dir(r.layout.support.join("spool/20261206-143012-ab12")).unwrap();
+    drop(lease::try_take(&lease::worker_lease(&r.spool())).unwrap());
+    r.uninstall(&opts).unwrap();
+    assert!(!r.layout.support.exists());
+}
+
+#[test]
+fn uninstall_waits_for_a_scan_in_progress_and_removes_nothing_while_it_runs() {
+    let mut r = rig();
+    r.install(&r.options()).unwrap();
+    r.fake.events.clear();
+    let held = lease::try_take(&lease::worker_lease(&r.spool()))
+        .unwrap()
+        .unwrap();
+    let err = r.uninstall(&r.uninstall_options()).unwrap_err();
+    assert!(err.contains("still in progress"), "{err}");
+    assert!(r.fake.events.is_empty(), "the service was not stopped");
+    assert!(r.layout.scand().exists());
+    // Still held after the stop (a worker whose daemon's wait ran out).
+    drop(held);
+    r.fake.lease_at_bootout = Some(lease::worker_lease(&r.spool()));
+    let err = r.uninstall(&r.uninstall_options()).unwrap_err();
+    assert!(err.contains("nothing was removed"), "{err}");
+    assert!(r.layout.scand().exists());
 }
 
 #[test]
@@ -529,4 +1124,39 @@ fn status_says_what_is_installed_and_shows_the_logs_last_lines() {
         text.contains("line 14") && !text.contains("line 4\n"),
         "{text}"
     );
+    assert!(!text.contains("changed after"), "{text}");
+}
+
+#[test]
+fn status_says_when_the_configuration_changed_after_the_daemon_started() {
+    let mut r = rig();
+    r.install(&r.options()).unwrap();
+    // The running daemon's lock, taken before the configuration changed.
+    let _daemon = lease::try_take(&lease::daemon_lock(&r.spool()))
+        .unwrap()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    fs::write(&r.layout.config, "{\"dpi\": 600}\n").unwrap();
+    let mut out = Vec::new();
+    status(&r.home, true, &mut r.fake, &mut out);
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        text.contains("changed after the running daemon started"),
+        "{text}"
+    );
+}
+
+#[test]
+fn status_never_follows_a_log_that_is_a_link() {
+    let mut r = rig();
+    r.install(&r.options()).unwrap();
+    let elsewhere = r.scratch.path("private-notes");
+    fs::write(&elsewhere, "not a log line\n").unwrap();
+    let _ = fs::remove_file(r.layout.agent.log_file());
+    std::os::unix::fs::symlink(&elsewhere, r.layout.agent.log_file()).unwrap();
+    let mut out = Vec::new();
+    status(&r.home, true, &mut r.fake, &mut out);
+    let text = String::from_utf8(out).unwrap();
+    assert!(!text.contains("not a log line"), "{text}");
+    assert!(text.contains("not shown"), "{text}");
 }

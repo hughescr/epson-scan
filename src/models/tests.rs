@@ -1494,6 +1494,7 @@ fn uninstall_refuses_linked_scand_folders_and_removes_nothing() {
                 dry_run: false,
                 home: r.home.clone(),
                 launchd: false,
+                lease_wait: std::time::Duration::from_millis(100),
             };
             let mut sys = NoLaunchd;
             assert!(crate::install::uninstall(&opts, &mut sys, &mut Vec::new()).is_err());
@@ -1506,8 +1507,8 @@ fn uninstall_refuses_linked_scand_folders_and_removes_nothing() {
 struct NoLaunchd;
 
 impl crate::install::System for NoLaunchd {
-    fn loaded(&mut self) -> crate::install::Agent {
-        crate::install::Agent::Unloaded
+    fn loaded(&mut self) -> Result<crate::install::Agent, String> {
+        unreachable!()
     }
     fn bootout(&mut self) -> Result<(), String> {
         unreachable!()
@@ -1515,14 +1516,11 @@ impl crate::install::System for NoLaunchd {
     fn bootstrap(&mut self, _: &Path) -> Result<(), String> {
         unreachable!()
     }
-    fn identities(&mut self) -> Vec<String> {
-        Vec::new()
+    fn identities(&mut self) -> Result<Vec<crate::install::Identity>, String> {
+        Ok(Vec::new())
     }
     fn sign(&mut self, _: &Path, _: &str, _: &str) -> Result<(), String> {
         unreachable!()
-    }
-    fn other_daemons(&mut self, _: Option<u32>) -> Vec<u32> {
-        Vec::new()
     }
 }
 

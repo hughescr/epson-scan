@@ -45,6 +45,13 @@ fn emit(header: &[u8]) {
 }
 
 fn main() -> ExitCode {
+    // Stdin is watched from the start: a client that goes away (closes it,
+    // ends or is killed) ends this server within the grace, even while the
+    // model loads or a request runs.
+    let input = serve::watch_input(std::io::stdin(), serve::ORPHAN_GRACE, || {
+        log("stdin closed while busy: ending");
+        std::process::exit(i32::from(Exit::Clean.code()));
+    });
     let model_dir = match serve::parse_args(std::env::args_os().skip(1)) {
         Ok(dir) => dir.unwrap_or_else(default_model_dir),
         Err(msg) => {
@@ -95,6 +102,6 @@ fn main() -> ExitCode {
         log(&timings_line(&stats));
         serve::map_read_results(results)
     };
-    let exit = serve::serve(std::io::stdin().lock(), std::io::stdout().lock(), &hello, log, handler);
+    let exit = serve::serve(input, std::io::stdout().lock(), &hello, log, handler);
     ExitCode::from(exit.code())
 }

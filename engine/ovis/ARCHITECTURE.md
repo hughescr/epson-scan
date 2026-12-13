@@ -825,6 +825,12 @@ Version 1.
   failed (or stdout can no longer be written, the parent being gone). 2:
   command line, `framing` or `too-large`. 3: the engine panicked (after the
   `exiting` reply). Malformed input never panics.
+- **A closed stdin ends the server.** Stdin is read on a thread of its own
+  from the start (`serve::watch_input`); once it ends, a server still
+  loading its model or inside a request ends itself `serve::ORPHAN_GRACE`
+  (2 s) later, with status 0 and the stderr line `stdin closed while busy:
+  ending`. So a server never outlives its client (killed, crashed) by more
+  than that; a client closes stdin only once it wants no more replies.
 - **stderr.** `ovis-serve: model loaded in 0.12 s`; per request, a line of
   phase timings (`ovis-serve: timings: 8 pages, 8 rows, 1342 steps, 5674
   tokens; prep 0.700 (wait 0.090), vision 9.080, embed 0.000, prefill 4.300,

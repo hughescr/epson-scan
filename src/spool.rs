@@ -1091,7 +1091,7 @@ impl OpenSide {
 
 /// `O_CLOFORK` of Darwin's `<sys/fcntl.h>`: the descriptor is not copied into
 /// a child that `fork` makes. Neither rustix nor libc names it.
-const O_CLOFORK: u32 = 0x0800_0000;
+pub(crate) const O_CLOFORK: u32 = 0x0800_0000;
 
 /// Open the job directory (never through a symlink) and take its exclusive
 /// lock without waiting.

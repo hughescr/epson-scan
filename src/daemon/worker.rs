@@ -17,22 +17,36 @@
 //!
 //! # What the worker does
 //!
-//! It loads the same configuration as the daemon (the daemon's own
-//! arguments, after `worker`) and says hello. Started with `--startup` (by
-//! the daemon at its own start), it first checks Apple Vision's model as the
-//! daemon did ([`health::startup`], repairing by restarting itself) and runs
-//! start-up recovery ([`super::recover`]), and reports both. Then it reads
-//! jobs, one line each, and runs them one at a time ([`real_job`]): when a
+//! It says hello and waits for the daemon's configuration: the daemon's own,
+//! resolved once when the daemon started, sent over the pipe (the worker
+//! never reads the config file, so every worker of one daemon runs with the
+//! same settings). Then it does what the daemon sends. The start-up work
+//! (sent once, by the daemon at its own start): it takes the worker lease
+//! ([`super::lease`], waiting while an earlier worker still holds it, so
+//! that the job that worker leaves is finished now and not skipped as busy),
+//! checks Apple Vision's model as the daemon did ([`health::startup`],
+//! repairing by restarting itself) and runs start-up recovery
+//! ([`super::recover`]), and reports both. Jobs, one line each, run one at a
+//! time ([`real_job`]), each under the lease from before the scanner is
+//! contacted until its end is sent (a job that cannot take the lease within
+//! [`JOB_LEASE_WAIT`] is refused before the scanner is contacted): when a
 //! job starts, while the scanner is still feeding the first sheet, each
 //! reader is told to get ready on a thread of its own (an engine reader
 //! starts its server, which loads its model: [`crate::reader::Reader::warm_up`]) and
 //! Vision's check (which loads Vision's model) runs on another, so the
 //! loading is over before the pages are; once the pages are on disk the job
-//! waits for that check ([`health::before_pages`]) and reads them. It ends
-//! when its input closes (the daemon releases it, or the daemon ended), on
-//! `SIGTERM` or `SIGINT` (as the daemon's stop: a running scan is finished
-//! and its processing left for start-up recovery), and after a job that
-//! needs a fresh process.
+//! waits for that check ([`health::before_pages`]) and reads them.
+//!
+//! It ends when its input closes, on `SIGTERM` or `SIGINT`, and after a job
+//! that needs a fresh process. Its input is read on a thread of its own from
+//! the start, so a closed input is seen at any moment, during the start-up
+//! work and during a job too: the daemon released the worker, ended after
+//! its wait for the job ran out, or died. It counts as a stop, like the
+//! signals: a running scan is finished (never cut off), the job's
+//! processing is left for start-up recovery, and the worker ends after the
+//! job; a worker that ends while it works keeps the lease until it has
+//! ended. If the daemon is gone (the worker has a new parent), the worker
+//! writes its remaining lines to the log file itself, as the daemon named it.
 //!
 //! # A fresh process
 //!
@@ -44,31 +58,38 @@
 //!
 //! # The lines
 //!
-//! One JSON object per line, in both directions. To the worker:
-//! `{"type":"job","addr":"192.0.2.10:1865"}`. From it:
-//! `{"type":"hello","protocol":1}` first (again after a restart for a
+//! One JSON object per line, in both directions. From the worker:
+//! `{"type":"hello","protocol":2}` first (again after a restart for a
 //! repair), `{"type":"ready","refused":null,"restart":null}` after the
 //! start-up work, and `{"type":"end",...}` after each job, with the job's
 //! result ([`crate::scan::outcome::wire`]) or the spool it left, and the
-//! reason it needs a fresh process, if it does. Log lines go to standard
-//! error, which the worker shares with the daemon.
+//! reason it needs a fresh process, if it does. To the worker, only after a
+//! hello of this [`PROTOCOL`]: `{"type":"config","config":{...},"log_file":...}`
+//! (the configuration in the file's own format, [`config_line`]), then
+//! `{"type":"startup"}` or `{"type":"job","addr":"192.0.2.10:1865"}`.
+//!
+//! The messages from the worker go to a descriptor of their own (a copy of
+//! the standard output it was started with); its standard output is then
+//! pointed at its standard error, so that nothing else the process prints (a
+//! library, a child that inherits it) can be taken for a message. Log lines
+//! go to standard error, which the daemon reads and writes to its log.
 
 use std::ffi::OsString;
 use std::io::{self, BufRead, Write};
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
-use std::time::Instant;
+use std::sync::{Arc, OnceLock, mpsc};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::cli::{Env, WriterLog, make_notifier, register_signals};
-use super::jobs::{JobSettings, LineLog, real_job};
+use super::cli::{Env, WriterLog, make_notifier};
+use super::jobs::{JobSettings, LineLog, real_job, refused_end};
+use super::lease;
 use super::recover::recover;
 use super::{JobEnd, JobTarget, Log};
-use crate::config::{load, parse_flags};
+use crate::config::{Config, Raw};
 use crate::notify::{Notice, Notifier};
 use crate::pipeline::cli::vision_recognize_until;
 use crate::reader::ReadError;
@@ -76,19 +97,28 @@ use crate::scan::outcome::wire;
 use crate::vision::{self, health};
 
 /// The version of the lines; a worker of another version is refused.
-pub const PROTOCOL: u64 = 1;
+pub const PROTOCOL: u64 = 2;
 
 /// The command that runs a worker (`scand worker`).
 pub const COMMAND: &str = "worker";
 
-/// The flag that makes it the start-up worker.
-pub const STARTUP: &str = "--startup";
+/// The line that sends the start-up work.
+pub const STARTUP_LINE: &str = r#"{"type":"startup"}"#;
+
+/// How long a worker waits for its configuration after its hello.
+pub const CONFIG_WAIT: Duration = Duration::from_secs(60);
+
+/// How long a job waits for the worker lease before it is refused.
+pub const JOB_LEASE_WAIT: Duration = Duration::from_secs(3);
 
 /// Exit status of a worker whose arguments or configuration are refused.
 const EXIT_USAGE: u8 = 2;
 
-/// The longest line read from the daemon.
-const MAX_LINE: u64 = 64 * 1024;
+/// The longest line read from the daemon (the configuration is the longest).
+const MAX_LINE: u64 = 1 << 20;
+
+/// The log file the daemon named, for a worker whose daemon is gone.
+static LOG_FILE: OnceLock<PathBuf> = OnceLock::new();
 
 /// Vision's check has been made, or begun, in this process.
 static VISION_CHECKED: AtomicBool = AtomicBool::new(false);
@@ -182,6 +212,57 @@ pub fn job_line(target: &JobTarget) -> String {
     json!({"type": "job", "addr": target.addr.to_string()}).to_string()
 }
 
+/// The line that sends a worker the daemon's configuration: `config_json`
+/// ([`Config::to_json`], the file's own format) and the log file the daemon
+/// writes, if it names one.
+#[must_use]
+pub fn config_line(config_json: &str, log_file: Option<&Path>) -> String {
+    let config: Value = serde_json::from_str(config_json).unwrap_or(Value::Null);
+    json!({
+        "type": "config",
+        "config": config,
+        "log_file": log_file.map(|p| p.to_string_lossy().into_owned()),
+    })
+    .to_string()
+}
+
+/// A line from the daemon.
+#[derive(Debug, PartialEq)]
+pub enum ToWorker {
+    /// The configuration (as the file's JSON text) and the daemon's log file.
+    Config {
+        config: String,
+        log_file: Option<PathBuf>,
+    },
+    Startup,
+    Job(JobTarget),
+}
+
+/// A line from the daemon back as its message.
+///
+/// # Errors
+/// What in the line is not a message the daemon writes.
+pub fn parse_to_worker(line: &str) -> Result<ToWorker, String> {
+    let value: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
+    match value.get("type").and_then(Value::as_str) {
+        Some("config") => {
+            let config = match value.get("config") {
+                Some(config @ Value::Object(_)) => config.to_string(),
+                _ => return Err("the configuration is not an object".to_owned()),
+            };
+            let log_file = match value.get("log_file") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(path)) => Some(PathBuf::from(path)),
+                Some(_) => return Err("the log file is not a path".to_owned()),
+            };
+            Ok(ToWorker::Config { config, log_file })
+        }
+        Some("startup") => Ok(ToWorker::Startup),
+        Some("job") => parse_job(line).map(ToWorker::Job),
+        _ => Err("not a message from the daemon".to_owned()),
+    }
+}
+
 /// A job line back as its target.
 ///
 /// # Errors
@@ -209,86 +290,59 @@ fn send(out: &mut dyn Write, message: &FromWorker) -> io::Result<()> {
     out.flush()
 }
 
-/// Run `scand worker [--startup] <the daemon's arguments>`: the daemon starts
-/// it; it is not a command for people.
-pub fn run(args: &[OsString], env: &Env, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
-    let (startup, rest) = match args.first() {
-        Some(first) if first == STARTUP => (true, &args[1..]),
-        _ => (false, args),
-    };
-    let config = match parse_flags(rest).and_then(|parsed| load(&parsed, env.home.as_deref())) {
-        Ok(config) => config,
+/// Run `scand worker` as the daemon starts it ([`super::process_jobs`]):
+/// the messages get a descriptor of their own (a copy of standard output),
+/// and standard output becomes standard error, so that nothing else this
+/// process prints is taken for a message. Then [`run`].
+pub fn run_process(args: &[OsString], env: &Env, _out: &mut dyn Write, err: &mut dyn Write) -> u8 {
+    let protocol = match rustix::io::fcntl_dupfd_cloexec(io::stdout(), 3) {
+        Ok(fd) => fd,
         Err(e) => {
-            let _ = writeln!(err, "scand worker: {e}");
-            return EXIT_USAGE;
+            let _ = writeln!(err, "scand worker: cannot set up its messages: {e}");
+            return 1;
         }
     };
-    let settings = match config.job_settings() {
-        Ok(settings) => Arc::new(settings),
-        Err(e) => {
-            let _ = writeln!(err, "scand worker: {e}");
-            return EXIT_USAGE;
-        }
-    };
-    let stop = Arc::new(AtomicBool::new(false));
-    if let Err(e) = register_signals(&stop) {
-        let _ = writeln!(err, "scand worker: cannot install the signal handlers: {e}");
+    if let Err(e) = rustix::stdio::dup2_stdout(io::stderr()) {
+        let _ = writeln!(err, "scand worker: cannot set up its messages: {e}");
         return 1;
     }
-    let log: Arc<dyn Log> = Arc::new(WriterLog::new(io::stderr()));
-    health::refuse_restart_when(Arc::clone(&stop));
-    vision::watch::set_timeout_seconds(config.vision_timeout.as_secs());
-    if config.allow_damaged_vision {
-        health::set_on_damage(health::OnDamage::Continue);
-    }
-    if send(out, &FromWorker::Hello { protocol: PROTOCOL }).is_err() {
-        return 0;
-    }
-    if startup {
-        VISION_CHECKED.store(true, Ordering::SeqCst);
-        let refused = check_at_start(config.notify, &log).err();
-        if refused.is_some() {
-            log.line("start-up recovery skipped: any interrupted job stays in the spool");
-        } else {
-            let mut notifier = make_notifier(config.notify, &log);
-            let recognize = |images: &[Vec<u8>]| vision_recognize_until(images, &stop);
-            recover(
-                &config.spool_dir,
-                &settings,
-                &recognize,
-                &stop,
-                &mut notifier,
-                &*log,
-            );
-        }
-        let restart = hang_reason();
-        let ended = restart.is_some();
-        if send(out, &FromWorker::Ready { refused, restart }).is_err() || ended {
-            return 0;
-        }
-    }
-    serve(&settings, &stop, &log, out);
-    0
+    let mut out = std::fs::File::from(protocol);
+    run(args, env, &mut out, err)
 }
 
-/// Read jobs until the input closes or a stop comes, and run each.
-fn serve(
-    settings: &Arc<JobSettings>,
-    stop: &Arc<AtomicBool>,
-    log: &Arc<dyn Log>,
-    out: &mut dyn Write,
-) {
+/// `SIGTERM` and `SIGINT` set `stop`; a second signal ends the process at
+/// once. Only signals count towards that second one: a closed input sets
+/// `stop` too, and a single signal that comes with it (the daemon passes its
+/// stop on and then, its wait over, closes the input) must not end a scan.
+fn register_worker_signals(stop: &Arc<AtomicBool>) -> io::Result<()> {
+    use signal_hook::consts::{SIGINT, SIGTERM};
+    use signal_hook::flag;
+    let signalled = Arc::new(AtomicBool::new(false));
+    for signal in [SIGTERM, SIGINT] {
+        // Registered first, so that it sees the flag the next registration
+        // sets: the first signal only sets the flags, the second exits.
+        flag::register_conditional_shutdown(signal, 1, Arc::clone(&signalled))?;
+        flag::register(signal, Arc::clone(&signalled))?;
+        flag::register(signal, Arc::clone(stop))?;
+    }
+    Ok(())
+}
+
+/// The daemon's lines, read on a thread of their own from the start. A
+/// closed input (the daemon released this worker, ended, or died) sets
+/// `stop`; if the daemon is gone, this process's log lines then go to the
+/// log file the daemon named.
+fn read_input(stop: Arc<AtomicBool>) -> io::Result<mpsc::Receiver<String>> {
     let (lines, inbox) = mpsc::channel::<String>();
-    // Standard input is read on a thread of its own, so that a stop is seen
-    // while no job runs.
-    let reader = std::thread::Builder::new()
+    let parent = rustix::process::getppid();
+    std::thread::Builder::new()
         .name("scand-worker-input".to_owned())
         .spawn(move || {
             let mut input = io::stdin().lock();
             loop {
                 let mut line = Vec::new();
                 match io::Read::take(&mut input, MAX_LINE).read_until(b'\n', &mut line) {
-                    Ok(0) | Err(_) => return,
+                    Ok(0) | Err(_) => break,
                     Ok(_) => {
                         let text = String::from_utf8_lossy(&line).trim().to_owned();
                         if lines.send(text).is_err() {
@@ -297,51 +351,259 @@ fn serve(
                     }
                 }
             }
-        });
-    if reader.is_err() {
-        log.line("the job worker cannot read its input; it ends");
-        return;
-    }
+            stop.store(true, Ordering::SeqCst);
+            drop(lines);
+            // The daemon may take a moment to end after it closed the
+            // input; once this process has a new parent, nobody reads its
+            // standard error any more.
+            let until = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < until {
+                if rustix::process::getppid() != parent {
+                    if let Some(path) = LOG_FILE.get() {
+                        let _ = super::logfile::open_own(path);
+                    }
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        })?;
+    Ok(inbox)
+}
+
+/// The next line from the daemon, waiting at most `wait` if given (and only
+/// while no stop came); `None` at a stop, a closed input or the end of the
+/// wait.
+fn next_line(
+    inbox: &mpsc::Receiver<String>,
+    stop: &AtomicBool,
+    wait: Option<Duration>,
+) -> Option<String> {
+    let until = wait.map(|w| Instant::now() + w);
     loop {
         if stop.load(Ordering::SeqCst) {
-            return;
+            return None;
         }
-        let line = match inbox.recv_timeout(super::TICK) {
-            Ok(line) => line,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return,
-        };
-        if line.is_empty() {
-            continue;
+        let left = until.map_or(super::TICK, |t| t.saturating_duration_since(Instant::now()));
+        if left.is_zero() {
+            return None;
         }
-        let target = match parse_job(&line) {
-            Ok(target) => target,
-            Err(why) => {
-                log.line(&format!(
-                    "the job worker got a line it does not know ({why})"
-                ));
+        match inbox.recv_timeout(left.min(super::TICK)) {
+            Ok(line) if line.is_empty() => {}
+            Ok(line) => return Some(line),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
+/// The worker's settings, from the daemon's configuration message.
+struct Setup {
+    config: Config,
+    settings: Arc<JobSettings>,
+}
+
+/// The configuration message, resolved as the daemon resolved it.
+fn setup(line: &str, env: &Env) -> Result<Setup, String> {
+    let ToWorker::Config { config, log_file } = parse_to_worker(line)? else {
+        return Err("the first message is not the configuration".to_owned());
+    };
+    let config = Raw::from_json(&config)
+        .and_then(|raw| Config::resolve(raw, env.home.as_deref()))
+        .map_err(|e| e.to_string())?;
+    let settings = Arc::new(config.job_settings().map_err(|e| e.to_string())?);
+    if let Some(path) = log_file {
+        let _ = LOG_FILE.set(path);
+    }
+    Ok(Setup { config, settings })
+}
+
+/// Run `scand worker`: the daemon starts it; it is not a command for people.
+/// `out` takes the messages to the daemon; the daemon's arrive on standard
+/// input.
+pub fn run(args: &[OsString], env: &Env, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
+    if !args.is_empty() {
+        let _ = writeln!(
+            err,
+            "scand worker: no arguments: the daemon starts it and sends its configuration"
+        );
+        return EXIT_USAGE;
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    if let Err(e) = register_worker_signals(&stop) {
+        let _ = writeln!(err, "scand worker: cannot install the signal handlers: {e}");
+        return 1;
+    }
+    let log: Arc<dyn Log> = Arc::new(WriterLog::new(io::stderr()));
+    health::refuse_restart_when(Arc::clone(&stop));
+    let inbox = match read_input(Arc::clone(&stop)) {
+        Ok(inbox) => inbox,
+        Err(e) => {
+            let _ = writeln!(err, "scand worker: cannot read its input: {e}");
+            return 1;
+        }
+    };
+    if send(out, &FromWorker::Hello { protocol: PROTOCOL }).is_err() {
+        return 0;
+    }
+    let Some(line) = next_line(&inbox, &stop, Some(CONFIG_WAIT)) else {
+        return 0;
+    };
+    let Setup { config, settings } = match setup(&line, env) {
+        Ok(setup) => setup,
+        Err(e) => {
+            let _ = writeln!(err, "scand worker: {e}");
+            return EXIT_USAGE;
+        }
+    };
+    vision::watch::set_timeout_seconds(config.vision_timeout.as_secs());
+    if config.allow_damaged_vision {
+        health::set_on_damage(health::OnDamage::Continue);
+    }
+    serve(&config, &settings, &stop, &log, &inbox, out);
+    0
+}
+
+/// Do what the daemon sends until the input closes, a stop comes, or a job
+/// or the start-up needs a fresh process.
+fn serve(
+    config: &Config,
+    settings: &Arc<JobSettings>,
+    stop: &Arc<AtomicBool>,
+    log: &Arc<dyn Log>,
+    inbox: &mpsc::Receiver<String>,
+    out: &mut dyn Write,
+) {
+    let lease_path = lease::worker_lease(&config.spool_dir);
+    while let Some(line) = next_line(inbox, stop, None) {
+        let (message, lease, restart) = match parse_to_worker(&line) {
+            Ok(ToWorker::Startup) => {
+                let (ready, lease) = start_up(config, settings, stop, log, &lease_path);
+                let Some(ready) = ready else {
+                    // Stopped while it waited for the lease.
+                    return;
+                };
+                let restart = match &ready {
+                    FromWorker::Ready { restart, .. } => restart.clone(),
+                    _ => None,
+                };
+                (ready, lease, restart)
+            }
+            Ok(ToWorker::Job(target)) => {
+                let (end, restart, lease) = run_one(settings, stop, &target, log, &lease_path);
+                if let Some(why) = &restart {
+                    log.line(&format!("the job worker ends after this job: {why}"));
+                }
+                let message = FromWorker::End {
+                    end,
+                    restart: restart.clone(),
+                };
+                (message, lease, restart)
+            }
+            Ok(ToWorker::Config { .. }) | Err(_) => {
+                log.line("the job worker got a line it does not know; it is ignored");
                 continue;
             }
         };
-        let (end, restart) = run_one(settings, stop, &target, log);
-        if let Some(why) = &restart {
-            log.line(&format!("the job worker ends after this job: {why}"));
+        // A worker that ends now keeps the lease until the process has
+        // ended; one that goes on lets go of it before it reports, so that
+        // the daemon, told, finds it free.
+        let ending = restart.is_some() || stop.load(Ordering::SeqCst);
+        if let Some(held) = lease {
+            if ending {
+                held.until_exit();
+            } else {
+                drop(held);
+            }
         }
-        let ended = restart.is_some();
-        if send(out, &FromWorker::End { end, restart }).is_err() || ended {
+        if send(out, &message).is_err() || ending {
             return;
         }
     }
 }
 
-/// One job, with its readers and Vision getting ready while the scan runs.
-/// Returns the job's end and why the worker must end after it, if it must.
+/// Take the worker lease at `path` for a job, waiting at most
+/// [`JOB_LEASE_WAIT`]; the reason the job is refused if it cannot be had.
+fn job_lease(path: &Path, stop: &AtomicBool) -> Result<lease::Held, String> {
+    let mut holder = None;
+    match lease::take_waiting(path, stop, Some(Instant::now() + JOB_LEASE_WAIT), |pid| {
+        holder = pid;
+    }) {
+        Ok(Some(held)) => Ok(held),
+        Ok(None) => Err(format!(
+            "another scand job worker{} holds the scanner and the spool; this job does not \
+             start (the paper stays in the feeder)",
+            holder.map_or_else(String::new, |pid| format!(" (process {pid})"))
+        )),
+        Err(e) => Err(format!(
+            "the worker lease cannot be taken ({e}); this job does not start"
+        )),
+    }
+}
+
+/// The start-up work, under the worker lease: the Vision check (with
+/// repairs) and start-up recovery. `None` if a stop came while it waited for
+/// the lease.
+fn start_up(
+    config: &Config,
+    settings: &Arc<JobSettings>,
+    stop: &Arc<AtomicBool>,
+    log: &Arc<dyn Log>,
+    lease_path: &Path,
+) -> (Option<FromWorker>, Option<lease::Held>) {
+    let lease = match lease::take_waiting(lease_path, stop, None, |pid| {
+        log.line(&format!(
+            "another job worker{} still holds the worker lease (a scan or its processing is \
+             not over); start-up recovery waits for it",
+            pid.map_or_else(String::new, |pid| format!(" (process {pid})"))
+        ));
+    }) {
+        Ok(Some(held)) => Some(held),
+        Ok(None) => return (None, None),
+        Err(e) => {
+            log.line(&format!(
+                "the worker lease cannot be taken ({e}); start-up recovery is skipped and any \
+                 interrupted job stays in the spool"
+            ));
+            None
+        }
+    };
+    VISION_CHECKED.store(true, Ordering::SeqCst);
+    let refused = check_at_start(config.notify, log).err();
+    if refused.is_some() {
+        log.line("start-up recovery skipped: any interrupted job stays in the spool");
+    } else if lease.is_some() {
+        let mut notifier = make_notifier(config.notify, log);
+        let recognize = |images: &[Vec<u8>]| vision_recognize_until(images, stop);
+        recover(
+            &config.spool_dir,
+            settings,
+            &recognize,
+            stop,
+            &mut notifier,
+            &**log,
+        );
+    }
+    let restart = hang_reason();
+    (Some(FromWorker::Ready { refused, restart }), lease)
+}
+
+/// One job, under the worker lease, with its readers and Vision getting
+/// ready while the scan runs. Returns the job's end, why the worker must end
+/// after it (if it must), and the lease.
 fn run_one(
     settings: &Arc<JobSettings>,
     stop: &Arc<AtomicBool>,
     target: &JobTarget,
     log: &Arc<dyn Log>,
-) -> (JobEnd, Option<String>) {
+    lease_path: &Path,
+) -> (JobEnd, Option<String>, Option<lease::Held>) {
+    let held = match job_lease(lease_path, stop) {
+        Ok(held) => held,
+        Err(why) => {
+            log.line(&why);
+            return (refused_end(why), None, None);
+        }
+    };
     let mut scan_starts = || warm_up(settings, stop, log);
     let mut refused: Option<String> = None;
     let mut before_pages = || {
@@ -373,7 +635,7 @@ fn run_one(
         &**log,
     );
     let restart = refused.or_else(hang_reason);
-    (end, restart)
+    (end, restart, Some(held))
 }
 
 /// Start getting every reader and Vision ready, each on a thread of its own

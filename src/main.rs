@@ -1,6 +1,6 @@
 use std::any::Any;
 use std::ffi::{OsStr, OsString};
-use std::io;
+use std::io::{self, Write};
 use std::panic;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -50,7 +50,14 @@ fn panic_report(
 fn install_panic_hook(show_text: bool) {
     panic::set_hook(Box::new(move |info| {
         let location = info.location().map(|l| (l.file(), l.line()));
-        eprintln!("{}", panic_report(location, info.payload(), show_text));
+        // Never `eprintln!`: standard error may be a pipe nobody reads any
+        // more (a job worker whose daemon is gone), and a failed print would
+        // panic inside the panic hook.
+        let _ = writeln!(
+            io::stderr(),
+            "{}",
+            panic_report(location, info.payload(), show_text)
+        );
     }));
 }
 
@@ -61,7 +68,7 @@ fn agent_command(args: &[OsString]) -> Option<u8> {
     let run: fn(&[OsString], &daemon::cli::Env, &mut dyn io::Write, &mut dyn io::Write) -> u8 =
         match command {
             "daemon" => daemon::cli::run_daemon,
-            daemon::worker::COMMAND => daemon::worker::run,
+            daemon::worker::COMMAND => daemon::worker::run_process,
             "install" => scand::install::run_install,
             "uninstall" => scand::install::run_uninstall,
             "status" => scand::install::run_status,
