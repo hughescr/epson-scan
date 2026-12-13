@@ -1347,6 +1347,28 @@ pub fn load_as(args: &DaemonArgs, home: Option<&Path>, uid: u32) -> Result<Confi
     Config::resolve(from_file.overlaid(args.flags.clone()), home)
 }
 
+/// The configuration file at `path` (which must exist), read and parsed as
+/// [`load`] reads it, with the same checks and the same refusals (an
+/// untrusted file or folder, text that is not UTF-8, JSON that is not a
+/// configuration), but not resolved: what `scand install` reads before the
+/// models that the file's readers need are there.
+///
+/// # Errors
+/// As [`load`] for that file.
+pub fn read_raw(path: &Path) -> Result<Raw, ConfigError> {
+    match read_trusted(path, current_uid()) {
+        Ok(text) => Raw::from_json(&text),
+        Err(ReadError::Io(e)) => Err(ConfigError::Read {
+            path: path.to_path_buf(),
+            kind: e.kind(),
+        }),
+        Err(ReadError::Untrusted(why)) => Err(ConfigError::Untrusted {
+            path: path.to_path_buf(),
+            why,
+        }),
+    }
+}
+
 enum ReadError {
     Io(std::io::Error),
     Untrusted(String),

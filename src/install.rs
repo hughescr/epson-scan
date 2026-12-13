@@ -748,10 +748,8 @@ fn configured_readers(layout: &Layout, programs: &[Program]) -> Result<Vec<Strin
         Err(e) => return Err(format!("{}: {e}", layout.config.display())),
         Ok(_) => {}
     }
-    let bytes = read_regular_nofollow(&layout.config, crate::config::MAX_CONFIG_BYTES)
-        .map_err(|e| format!("{}: {e}", layout.config.display()))?;
-    let raw = Raw::from_json(&String::from_utf8_lossy(&bytes))
-        .map_err(|e| format!("{}: {e}", layout.config.display()))?;
+    // Read as the real load reads it (and refused as it would be).
+    let raw = crate::config::read_raw(&layout.config).map_err(|e| e.to_string())?;
     Ok(raw.readers.unwrap_or_default())
 }
 
@@ -849,9 +847,8 @@ fn config_plan(
         }
         Err(e) => Err(format!("{}: {e}", layout.config.display())),
         Ok(_) => {
-            let named = read_regular_nofollow(&layout.config, crate::config::MAX_CONFIG_BYTES)
+            let named = crate::config::read_raw(&layout.config)
                 .ok()
-                .and_then(|bytes| Raw::from_json(&String::from_utf8_lossy(&bytes)).ok())
                 .map(|raw| raw.engine_dir);
             let mut flags = no_flags();
             let mut hint = String::new();

@@ -851,6 +851,26 @@ fn launchd_that_cannot_say_or_a_broken_configuration_stops_before_the_model_step
 }
 
 #[test]
+fn a_configuration_the_load_refuses_is_refused_before_the_model_step() {
+    // Invalid UTF-8 inside a JSON string, and a configuration others may
+    // write: the load refuses both, so the read before the model step does.
+    let mut r = rig();
+    let mut opts = r.options();
+    opts.models = Some(crate::models::Download::No);
+    opts.launchd = false;
+    configuration(&r.layout, "");
+    fs::write(&r.layout.config, b"{\"scanner_name\": \"\xff\"}").unwrap();
+    let why = r.install(&opts).unwrap_err();
+    assert!(why.contains("not UTF-8"), "{why}");
+    assert!(!crate::models::models_dir(&r.home).exists(), "{why}");
+    fs::write(&r.layout.config, "{}").unwrap();
+    fs::set_permissions(&r.layout.config, fs::Permissions::from_mode(0o666)).unwrap();
+    let why = r.install(&opts).unwrap_err();
+    assert!(why.contains("writable by group or others"), "{why}");
+    assert!(!crate::models::models_dir(&r.home).exists(), "{why}");
+}
+
+#[test]
 fn the_model_lock_comes_before_the_service_s_locks() {
     // The install lets go of it before it stages, signs and looks at the
     // service; the uninstall holds it while it stops the service.
