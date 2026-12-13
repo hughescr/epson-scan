@@ -2167,7 +2167,7 @@ From a checkout, one command builds everything, installs or updates it, and
 ./install.sh --dry-run       # say what it would do; change nothing
 ./install.sh --yes           # download the models without asking, if needed
 ./install.sh --no-download   # never download the models
-./install.sh --home /tmp/try --no-download   # try it below another folder, without launchd
+mkdir -p /tmp/try && ./install.sh --home /tmp/try --no-download   # try it below another folder, without launchd
 ```
 
 `install.sh` builds `scand` (with its name helper `scand-apple-name`),
@@ -2175,7 +2175,10 @@ From a checkout, one command builds everything, installs or updates it, and
 folder beside its sources whatever `CARGO_TARGET_DIR` says, and runs `scand
 install` with them. That command:
 
-1. checks, before it changes anything: `HOME` is an absolute path; the
+1. takes the command lock (`~/Library/Caches/scand/.scand-command.lock`,
+   kept there): while another `scand install` or `scand uninstall` runs, it
+   fails at once, saying so (a dry run takes no lock). Then it checks,
+   before it changes anything: `HOME` is an absolute path; the
    folders it manages (`~/Library/Application Support/scand` and its `bin`,
    `engines` and `models`, `~/Library/Logs/scand`, `~/Library/LaunchAgents`)
    and the plist are not symbolic links and are yours, and others may not
@@ -2187,56 +2190,82 @@ install` with them. That command:
 2. finds the engines' models and verifies them, refers to them from
    `~/Library/Application Support/scand/models/` without copying them, and
    downloads those it finds nowhere if you agree (see **Models** below). This
-   step runs every time. If it fails, if the configuration is not a JSON
-   configuration file, or if a model that the configured readers load from
-   scand's model folder (`engine:paddle`, `engine:ovis` without `#dir`) is
-   still not there (a download declined, `--no-download`, or no terminal to
-   ask on), the command stops with an error and nothing else is changed;
-3. copies the programs beside their places under temporary names and signs
+   step runs every time. If it fails, if the configuration cannot be read as
+   the daemon reads it (not UTF-8, not a JSON configuration, or a file or
+   folder that others may write), or if a model that the configured readers
+   load from scand's model folder (`engine:paddle`, `engine:ovis` without
+   `#dir`) is still not there (a download declined, `--no-download`, or no
+   terminal to ask on), the command stops with an error; the programs, the
+   configuration and the service are not changed (a model made ready stays);
+3. checks the configuration as the installed service will load it (yours,
+   or the one it would write), with the engine servers the service will have
+   (copies, in a private temporary folder outside the home, of those it
+   brings and of the installed ones it keeps), the models now in place, and,
+   for a configuration that names no `engine_dir`, the installed daemon's own
+   folder `bin` (never the folder of the program running the install). One
+   that does not load stops the install, saying why; this check comes before
+   the "up to date" answer below, and a dry run makes it too;
+4. copies the programs beside their places under temporary names and signs
    them there with your code-signing identity, if there is one; then checks
-   that the configuration as it will be loads (yours, or the one it would
-   write, checked with the engines it brings and the models now in place)
-   and that no `scand daemon` that the agent did not start (one you run by
-   hand) holds the spool. If either fails, nothing is changed but the models;
-4. waits until no scan is in progress (no job worker holds the worker
-   lease; at most 600 s, saying so), then stops the running service, if any
-   (`launchctl bootout`: the daemon finishes a scan that started meanwhile,
-   within its shutdown wait), waits until launchd says it is gone, and waits
-   for the lease again (a worker whose daemon's wait ran out finishes its
-   scan on its own). A scan still running after that wait is never cut off:
-   nothing is replaced, the old service is started again, and the install
-   fails, saying so; run it again later;
-5. moves the new programs into place, each in one step, keeping the previous
+   the configuration again with those copies, and that no `scand daemon` that
+   the agent did not start (one you run by hand) holds a daemon lock in any
+   spool folder a running daemon may use: the one the installed service runs
+   with (recorded at the install), the configured one and the default one;
+   with `--home` and `--no-start` too. If either fails, the programs, the
+   configuration and the service are not changed;
+5. waits until no scan is in progress (no job worker holds the worker lease
+   in those spool folders; at most 600 s, saying so), then stops the running
+   service, if any (`launchctl bootout`: the daemon finishes a scan that
+   started meanwhile, within its shutdown wait), waits until launchd says it
+   is gone, and waits for the lease again (a worker whose daemon's wait ran
+   out finishes its scan on its own); then no daemon at all may hold a daemon
+   lock there (one you started by hand meanwhile would run the programs about
+   to be replaced). A scan still running after that wait is never cut off,
+   and such a daemon is never run over: the programs, the configuration and
+   the plist are not replaced, the old service is started again, and the
+   install fails, saying so (stop that daemon, or wait for the scan, and run
+   it again);
+6. moves the new programs into place, each in one step, keeping the previous
    ones aside, and removes an installed name helper the new build does not
    have (`~/Library/Application Support/scand/bin/`: `scand` and
    `scand-apple-name`, which must sit beside it; `…/engines/`:
    `paddle-serve`, `ovis-serve`). The paths stay the same from one update to
    the next, and the executable keeps its name, `scand` (Apple Vision's
    compiled model is kept under it);
-6. writes `~/Library/Application Support/scand/config.json` if there is none:
+7. writes `~/Library/Application Support/scand/config.json` if there is none:
    the readers `engine:paddle` and `engine:ovis` and the engines' folder
    (`engine_dir`), nothing else; the scanner is found by its Bonjour
    announcement, so no address is needed (`scanner_address` stays optional).
    An existing configuration is never changed;
-7. writes `~/Library/LaunchAgents/com.hughescr.scand.plist`, starts the
+8. writes `~/Library/LaunchAgents/com.hughescr.scand.plist`, starts the
    service (`launchctl enable`, `launchctl bootstrap gui/<uid>`) and waits
    (at most 10 s) to see it running, with the same process a second later.
-   If it does not start, or any step after the stop fails, the previous
-   programs, plist and configuration are put back and the old service is
-   started again; the install fails, saying what happened (the models stay:
-   they are the pinned ones either way). Only a confirmed start writes the
-   record of the install (`.installed.json`, through a new private file
-   renamed into place) and drops the previous programs;
-8. prints what is installed, where the configuration and the log are, and
+   If it does not start, or a step after the stop fails before that, the
+   previous programs and plist are put back, a configuration it wrote is
+   removed (it counts as written from the moment the file is made), a
+   service it bootstrapped is stopped again (never one it merely finds
+   loaded), and the old service, if it was loaded, is started again; the
+   install fails, saying what happened (the models stay: they are the pinned
+   ones either way). Only then is the record of the install written
+   (`.installed.json`, through a new private file renamed into place: the
+   programs' hashes, the signing identity and the spool folder the service
+   runs with) and the previous programs dropped. A record that cannot be
+   written is not rolled back: the new version stays (running, or in place
+   with `--no-start`), and the install fails, saying that the record is stale
+   and to run it again;
+9. prints what is installed, where the configuration and the log are, and
    which macOS questions to expect.
 
 When the programs (each installed file's bytes match the record, which
 holds their hashes after signing), their signing identity, the plist and an
-existing, loading configuration are what was installed last time, nothing
-is left to remove, and the service runs, it changes nothing and says so:
-running it twice is harmless. A deleted configuration is written again, and
-a changed installed program is installed again. To update: `git pull &&
-./install.sh`.
+existing configuration that loads as the installed service will load it (step
+3) are what was installed last time, nothing is left to remove, and the
+service runs, it says "scand is up to date: nothing changed" (or, if the model
+step changed the models, that the programs, the configuration and the service
+were not changed): running it twice is harmless, and a model folder verified
+again as it was keeps its record untouched. A deleted configuration is written
+again, and a changed installed program is installed again. To update: `git
+pull && ./install.sh`.
 
 The first install on a Mac where you ran `scand daemon` by hand: stop that
 daemon first (Ctrl-C in its terminal). A daemon of an earlier version holds
@@ -2261,29 +2290,44 @@ tail -f ~/Library/Logs/scand/scand.log                      # follow the log
 ~/Library/Application\ Support/scand/bin/scand uninstall --purge
 ```
 
-`scand uninstall` makes the same folder checks as the install, then waits
-until no scan is in progress, stops the service, removes the plist, the
+`scand uninstall` takes the same command lock as the install (a second one
+fails at once) and makes the same folder checks, then looks at the service's
+locks in the same spool folders (the recorded, the configured and the default
+one; a configuration it cannot read is said, and the other two are still
+looked at): a `scand daemon` you started by hand that holds a daemon lock stops
+it before anything is removed (stop that daemon first); otherwise it waits
+until no scan is in progress, stops the service, waits for the lease again,
+checks again that no daemon holds a daemon lock, removes the plist, the
 programs and what is scand's in its model folder (see **Models**), and keeps
 the configuration, the certificate pin, the spool and the logs. `--purge`
-also removes the configuration, the pin and the logs; a spool that still
-holds jobs is always kept (their pages are not published yet). It removes
-files only by their fixed names, in folders that are not symbolic links; a
-scan still running after the stop leaves everything in place (run it
-again). Your documents, LM Studio's folders and the Hugging Face cache are
-never touched. Both take `--dry-run`. `scand status` reads at most the log's
-last 64 KiB, never through a symbolic link, and shows nothing of a file that
-is not a regular file.
+also removes the configuration, the pin and the logs, and the default spool
+folder with its lock files if it holds no job and neither lock is held (a held
+lock file is never removed); a spool that still holds jobs is always kept
+(their pages are not published yet). What is kept is listed, with each of
+those spool folders that is there and its jobs. It removes files only by
+their fixed names, in folders that are not symbolic links; a scan still
+running after the stop leaves everything in place (run it again). Your
+documents, LM Studio's folders and the Hugging Face cache are never touched.
+Both take `--dry-run`. `scand status` takes no lock; it reads at most the
+log's last 64 KiB, never through a symbolic link, and shows nothing of a file
+that is not a regular file; when launchd cannot say whether the service is
+loaded, it says "unknown" and goes on.
 
 `scand install` takes `--from DIR` (where the built `scand` is; default:
 beside the running program), `--engine FILE` (repeated; `paddle-serve` or
 `ovis-serve`), `--sign IDENTITY` or `--no-sign`, `--yes` or
 `--no-download`, `--no-start`, `--dry-run`, and `--home DIR`, which installs
-below another folder to try it out and never touches launchd (`uninstall`
-and `status` take it too). With `--home` every path derives from that
-folder: the configuration and its engine readers' default model folders
-(and a model folder written `~/...`), the models, which are looked for and
-downloaded below it only (the Hugging Face variables are ignored), the
-locks, the log and the plist; `HOME` is not used.
+below another folder (which must exist) to try it out and never touches
+launchd (`uninstall` and `status` take it too). With `--home` every default
+path derives from that folder: the configuration and its engine readers'
+default model folders (and a model folder written `~/...`), the models, which
+are looked for and downloaded below it only (the Hugging Face variables are
+ignored), the locks, the default spool folder, the log and the plist; `HOME`
+is not used, and every command that the install, `status` and `uninstall`
+name in a hint carries `--home DIR`. `--home` selects the defaults; it does
+not confine the configuration: an absolute path written in it (`spool_dir`,
+`engine_dir`, a model folder `engine:<name>#/path`) is used as written, also
+outside DIR.
 
 What the agent does: launchd starts `scand daemon --log-file
 ~/Library/Logs/scand/scand.log` at login (`RunAtLoad`), in your graphical
@@ -2417,8 +2461,9 @@ there is no mirror.
 `scand status` shows each model: ready (as APFS clones, links, or files put
 there by hand, and where from), missing, or broken (a missing file, a link
 whose target is gone, a wrong size or revision, a file changed since the
-install, as the engines check it), with the fix: run `./install.sh` again,
-which finds the files again or downloads them. `scand status --verify` also
+install, as the engines check it), with the fix: run `./install.sh` again
+(with `--home DIR` when `status` was given it), which finds the files again
+or downloads them. `scand status --verify` also
 hashes every file (measured: 0.4 s for both models, about 2.1 GB, with the
 files in the file cache; the install hashes the same way). `scand doctor`
 prints the same short report.
@@ -2430,13 +2475,15 @@ that is then empty. A file put there by hand, or anything else, is kept and
 listed. It refuses, before removing anything at all, when scand's support
 folder or model folder is a symbolic link or not a folder of yours (the
 install's folder check). LM Studio's folders and the Hugging Face cache are
-never touched. An install's model step and an uninstall exclude each other
-(a lock in `~/Library/Caches/scand/`, which stays): the install holds it
-only while it provides the models, before it touches the service; the
-uninstall holds it from its start to its end. The service's own locks (the
-daemon's and the job worker's, in the spool folder) are only looked at by
-install and uninstall, after that lock, never held, so the two kinds are
-never taken in the opposite order.
+never touched. An install and an uninstall exclude each other as wholes:
+each holds the command lock (`~/Library/Caches/scand/.scand-command.lock`,
+which stays) from its start to its end, and a second one fails at once. The
+model lock beside it (`.scand-models.lock`, which stays too) comes after it:
+the install holds it while it provides the models, the uninstall from its
+start to its end. The service's own locks (the daemon's and the job worker's,
+in the spool folders) are only looked at by install and uninstall, after
+those two, never held, so no two locks are ever taken in the opposite order;
+`scand status` takes none.
 
 ### Logs
 

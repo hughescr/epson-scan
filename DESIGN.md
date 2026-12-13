@@ -494,74 +494,112 @@ notifier, log), so tests drive it with a virtual clock and scripted timelines.
   Support/scand/bin` and `…/engines` (stable paths, the executable keeps the
   name `scand`). The threat it guards against is accident and stale state on
   a one-user Mac, not another process of the same user (which could do
-  anything anyway). In order: (1) checks that change nothing: `HOME`
-  absolute; the managed folders (the service's folder, `bin`, `engines`,
-  `models`, the log folder, `LaunchAgents`) and the plist not links and the
-  owner's, the folders not writable by others (what the steps that write
-  into them require, checked before anything changes), one check shared
-  with uninstall; each program a
+  anything anyway). In order: (0) the command lock
+  (`~/Library/Caches/scand/.scand-command.lock`, exclusive `flock`, not
+  waiting, never removed), held to the end by install (not a dry run) and
+  uninstall, so the two never overlap, nor two of either; a second one fails
+  at once. (1) Checks that change nothing: `HOME` absolute; the managed
+  folders (the service's folder, `bin`, `engines`, `models`, the log folder,
+  `LaunchAgents`) and the plist not links and the owner's, the folders not
+  writable by others (what the steps that write into them require, checked
+  before anything changes), one check shared with uninstall; each program a
   regular executable, each destination named once and not a link or
   folder; the signing identity; launchd's state, which is three-valued
   (loaded, explicitly absent: `print` exit status 113 or "Could not find
-  service", or unknown: anything else), and unknown stops every command.
-  (2) The model step: the engines' models are found, verified and referred
-  to, or downloaded with consent (see Models under Local model engines),
-  under the model lock; a failure there, a configuration that is not JSON,
-  or a model that the configured readers load from scand's folder and that
-  is still missing stops the install before anything else changes. It runs
-  on every install, also an up-to-date one, and launchd is asked again
-  after it. (3) The preflight, after the programs are staged beside their
-  destinations and, with a code-signing identity, signed under fixed
-  identifiers: the configuration as it will be (the existing file, or the
-  default to be written, resolved against a private folder of hard links to
-  the staged engine servers when it names the installed engine folder, and
-  against the installed `bin` when it names none, where the installed
-  daemon will look) must load, and no daemon but the agent's may hold the spool's
-  daemon lock. (4) It waits (at most 600 s) for the worker lease to be free, stops the agent
-  (`launchctl bootout`, which lets a scan finish within the shutdown wait),
-  waits for launchd to say it is gone (an unclear answer is not "gone"), and
-  waits for the lease again: a scan still running is never cut off; the
-  install then restarts the old agent and fails without replacing anything.
-  Each program is renamed into place with the previous one kept aside (a
-  hard link), an obsolete name helper is moved aside, a configuration is
-  written only if there is none (`engine:paddle`, `engine:ovis`,
-  `engine_dir`; no scanner address), the plist is written and the agent
+  service", or unknown: anything else); unknown stops install and
+  uninstall, and `status` shows it and goes on. (2) The model step: the
+  engines' models are found, verified and referred to, or downloaded with
+  consent (see Models under Local model engines), under the model lock; a
+  failure there, a configuration that the load would refuse (read before
+  the step through the load's own reading: strict UTF-8, the file and folder
+  checks), or a model that the configured readers load from scand's folder
+  and that is still missing stops the install with the programs, the
+  configuration and the service unchanged. It runs on every install, also an
+  up-to-date one (a copy verified again as it was keeps its record
+  untouched), and launchd is asked again after it. (3) The configuration as
+  the installed service will load it (the existing file, or the default to
+  be written), resolved against a private temporary folder outside the home
+  holding copies of the engine servers the service will have (those being
+  installed, from their sources, and the installed ones kept) when it names
+  the installed engine folder, and against the installed `bin` when it names
+  none (where the installed daemon looks; never the folder of the running
+  program), must load: before the up-to-date answer and in a dry run. (4)
+  The preflight, after the programs are staged beside their destinations
+  and, with a code-signing identity, signed under fixed identifiers: the
+  same check against a private folder of hard links to the staged engine
+  servers, and no daemon but the agent's may hold a daemon lock in any of
+  the spool folders a live daemon or worker may use (the one recorded in
+  `.installed.json`, the configured one, the default one), with `--home` and
+  `--no-start` too. (5) It waits (at most 600 s) for the worker lease in
+  those folders to be free, stops the agent (`launchctl bootout`, which lets
+  a scan finish within the shutdown wait), waits for launchd to say it is
+  gone (an unclear answer is not "gone"), waits for the lease again, and
+  then requires that no daemon at all holds a daemon lock there: a scan
+  still running is never cut off and a daemon started by hand is never run
+  over; the install then restarts the old agent and fails without replacing
+  anything. Each program is renamed into place with the previous one kept
+  aside (a hard link), an obsolete name helper is moved aside, a
+  configuration is written only if there is none (`engine:paddle`,
+  `engine:ovis`, `engine_dir`; no scanner address; registered for the
+  rollback as soon as the file is made), the plist is written and the agent
   started (`launchctl enable`, `bootstrap gui/<uid>`) and must be seen
-  running with the same process a second later. Any failure after the stop
-  puts back the previous programs, plist and configuration state and starts
-  the old agent again. Only then is the record (`.installed.json`: each
-  program's source hash and installed hash after signing, and the identity
-  by name and SHA-1) written, through a private temporary file synced and
-  renamed into place (read back only as a bounded regular file, never
-  through a link); a second run is a no-op only if the installed bytes
-  match it, the configuration is there and loads, no obsolete helper is
-  left, the plist is unchanged and the agent runs. A first install (no
+  running with the same process a second later. A failure after the stop
+  and before the record puts back the previous programs and plist, removes a
+  configuration it wrote, boots out a service only if this install
+  bootstrapped it, and starts the old agent again if it was loaded. Then
+  the record (`.installed.json`: each program's source hash and installed
+  hash after signing, the identity by name and SHA-1, and the spool folder
+  the service runs with) is written, through a private temporary file
+  synced and renamed into place (read back only as a bounded regular file,
+  never through a link); a record that cannot be written leaves the new
+  version in place and running, and the install fails saying that the
+  record is stale and to run it again. A second run is a no-op only if the
+  installed bytes match the record, the configuration is there and loads as
+  in (3), no obsolete helper is left, the plist is unchanged and the agent
+  runs. Each failure says what it left as it was: "nothing was changed"
+  only before the model step and staging; after them, that the programs,
+  the configuration and the service were not changed, and whether the
+  models were checked or provided; after the stop, that the programs, the
+  configuration and the plist were not replaced. A first install (no
   record before) that started the agent tells the owner to stop a daemon
   started by hand: one of an earlier version holds no daemon lock, and the
   install does not list processes. Signing uses `security
   find-identity -v -p codesigning` (valid identities only) and signs with
   the identity's hash; an explicit identity must match exactly one, and a
   keychain that cannot be asked is an error then and a stated fall-back to
-  the ad hoc signature otherwise. `scand uninstall` makes the same folder
-  check, takes the model lock for its whole run, waits for the lease the
-  same way, boots the agent out and removes the plist and programs by their
-  fixed names and what is scand's in its model folder (its recorded clones
-  and links, records and marked staging folders; anything else is kept and
-  listed), keeping the configuration, pin, spool and logs (`--purge`
-  removes all but a spool that holds jobs); `scand status` shows what runs,
-  whether the configuration changed after the daemon started, the models
-  and the log's last lines. Locks: the model lock
-  (`~/Library/Caches/scand/.scand-models.lock`) is always taken before the
-  service's locks are looked at, and install and uninstall only probe the
-  daemon lock and the worker lease (a shared `flock` that does not wait),
-  never hold them; the daemon, the worker and the engines never take the
-  model lock, so no path takes the two in the opposite order. `--home DIR`
-  installs below another folder and never runs `launchctl`; every path
-  derives from DIR, the configuration's engine readers too (the resolved
-  configuration carries its home, and the `engine:` readers resolve their
-  default model folders and `~/` below it, not below `$HOME`); the tests use
-  it and a fake launchd. `install.sh` gives each build `--target-dir
-  target` (the paths it installs from) and clears `CDPATH`.
+  the ad hoc signature otherwise. `scand uninstall` takes the command lock,
+  makes the same folder check, takes the model lock for its whole run
+  (whether or not the support folder is there), looks at the service's locks
+  in the same spool folders (reading only `spool_dir` from the
+  configuration, and saying so when it cannot read it), refuses while a
+  daemon that is not the agent's holds a daemon lock, waits for the lease the
+  same way, boots the agent out, refuses while any daemon holds a daemon lock,
+  and removes the plist and programs by their fixed names and what is
+  scand's in its model folder (its recorded clones and links, records and
+  marked staging folders; anything else is kept and listed), keeping the
+  configuration, pin, spool and logs (`--purge` removes all but a spool that
+  holds jobs, and the default spool's lock files only when neither lock is
+  held); what it keeps lists each of the spool folders that is there, with
+  its jobs. `scand status` takes no lock and shows what runs, whether the
+  configuration changed after the daemon started, the models and the log's
+  last lines. Locks, in this order and never the opposite: the command lock,
+  the model lock (`~/Library/Caches/scand/.scand-models.lock`, by the
+  install's model step and the whole uninstall), then the service's locks,
+  which install and uninstall only probe (a shared `flock` that does not
+  wait), never hold; the daemon, the worker and the engines take neither of
+  the first two. `--home DIR` (DIR must exist) installs below another folder
+  and never runs `launchctl`; every default path derives from DIR, the
+  configuration's engine readers too (the resolved configuration carries its
+  home, and the `engine:` readers resolve their default model folders and
+  `~/` below it, not below `$HOME`), and every hint that install, status and
+  uninstall print names `--home DIR`. It selects defaults and does not
+  confine the configuration: an absolute `spool_dir`, `engine_dir` or model
+  folder written in it is used as written. An empty or relative home is no
+  home: the resolved configuration keeps none, and an engine reader that
+  needs its default model folder then says so (the engines' load check also
+  takes only an absolute `HOME`). The tests use `--home` and a fake launchd.
+  `install.sh` gives each build `--target-dir target` (the paths it
+  installs from) and clears `CDPATH`.
 - **LaunchAgent.** `~/Library/LaunchAgents/com.hughescr.scand.plist` runs
   `scand daemon --log-file …` with `RunAtLoad`, `KeepAlive`
   `{SuccessfulExit = false}` (started again after a crash or an error exit,
@@ -4044,15 +4082,21 @@ same time and a changed upstream, not a hostile process of the same user.
   removing anything, if the support or model folder is a symbolic link or
   not an owned folder (the install's folder check, shared; the removal
   checks the same again where it removes).
-- **One lock.** The install's model step and the whole uninstall take one
-  `flock` (not waiting), `~/Library/Caches/scand/.scand-models.lock`, outside
-  every removed folder and never removed; after taking a lock (this one, or
-  a hub blob lock) the holder checks that the path still names the locked
-  file. It comes before the service's locks (the daemon lock and the worker
-  lease, which install and uninstall only probe): the install lets go of it
-  before it stages anything or looks at the service, the uninstall holds it
-  from before it stops the service to its end, and nothing that holds a
-  service lock takes it.
+- **Two locks, in order.** The whole install (not a dry run) and the whole
+  uninstall take the command lock, `~/Library/Caches/scand/
+  .scand-command.lock`; then the install's model step and the whole
+  uninstall take the model lock beside it, `.scand-models.lock` (both
+  `flock`, not waiting, outside every removed folder and never removed;
+  after taking a lock, this one or a hub blob lock, the holder checks that
+  the path still names the locked file). Both come before the service's
+  locks (the daemon lock and the worker lease, which install and uninstall
+  only probe): the install lets go of the model lock before it stages
+  anything or looks at the service but keeps the command lock to its end,
+  the uninstall holds both from before it stops the service to its end, and
+  nothing that holds a service lock takes either.
+- **No write when nothing changed.** A copy in scand's folder that verifies
+  again as it was keeps its record: the record is written only if it would
+  say something other than the one there, apart from when it was written.
 - **Download.** Only for a model found nowhere, only by `scand install`, after
   it says how much and where and the owner agrees (`--yes`, `--no-download`;
   no terminal and no `--yes`: no download). The size counts only blobs whose
