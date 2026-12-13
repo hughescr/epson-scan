@@ -50,6 +50,7 @@ pub mod imageio;
 pub mod install;
 pub mod layout;
 pub mod missed;
+pub mod models;
 pub mod namegen;
 pub mod notify;
 pub mod orient;

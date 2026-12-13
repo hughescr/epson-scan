@@ -1,0 +1,1163 @@
+//! Model provisioning below a temporary home, with small made-up models and
+//! a fake hub: nothing here reads the real home folder or the network
+//! (except the one ignored test at the end, which reads LM Studio's folders
+//! and writes nothing).
+
+use std::collections::{HashMap, VecDeque};
+use std::ffi::OsString;
+use std::fs;
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+use serde_json::json;
+
+use super::fetch::{Fetch, FetchError, Sink};
+use super::manifest::{self, PinnedModel};
+use super::{
+    Download, How, Ops, Outcome, Paths, Place, RECORD, Step, clone, hub, model_status, models_dir,
+    provision, report_models, uninstall_models,
+};
+use crate::testdir::Scratch;
+
+/// The bytes of one made-up file.
+fn content(model: &str, path: &str, len: usize) -> Vec<u8> {
+    let seed = format!("{model}/{path}:");
+    seed.bytes().cycle().take(len).collect()
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    let mut h = super::Hasher::new();
+    h.update(bytes);
+    h.hex()
+}
+
+/// Two made-up models: `alpha` (a small config, not in LFS, and a 3 MB
+/// weights file in LFS) and `beta` (one LFS file in a subfolder).
+fn models() -> Vec<PinnedModel> {
+    let spec = [
+        (
+            "alpha",
+            "owner/alpha-mlx",
+            vec![
+                ("config.json", 300, false),
+                ("model.safetensors", 3_000_000, true),
+            ],
+        ),
+        (
+            "beta",
+            "other/beta",
+            vec![("sub/weights.bin", 70_000, true)],
+        ),
+    ];
+    let list: Vec<_> = spec
+        .iter()
+        .enumerate()
+        .map(|(i, (name, repo, files))| {
+            let files: Vec<_> = files
+                .iter()
+                .enumerate()
+                .map(|(j, (path, len, lfs))| {
+                    let sha = sha256(&content(name, path, *len));
+                    let blob = if *lfs {
+                        sha.clone()
+                    } else {
+                        format!("{:040x}", 0xb10b_0000 + i * 16 + j)
+                    };
+                    json!({"path": path, "size": len, "sha256": sha, "blob": blob})
+                })
+                .collect();
+            json!({
+                "name": name,
+                "repo": repo,
+                "revision": format!("{:040x}", 0xc0ff_ee00 + i),
+                "licence": "Apache-2.0",
+                "files": files,
+            })
+        })
+        .collect();
+    manifest::parse(&json!({ "models": list }).to_string()).unwrap()
+}
+
+/// Write `model`'s files into `dir` (`tamper`: change one byte of the
+/// largest).
+fn put_files(dir: &Path, model: &PinnedModel, tamper: bool) {
+    let largest = model.files.iter().map(|f| f.size).max().unwrap();
+    for f in &model.files {
+        let path = dir.join(&f.path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut bytes = content(&model.name, &f.path, usize::try_from(f.size).unwrap());
+        if tamper && f.size == largest {
+            bytes[1000] ^= 1;
+        }
+        fs::write(path, bytes).unwrap();
+    }
+}
+
+/// Put `model` into a hub cache as `huggingface_hub` does: blobs, and
+/// relative links in the snapshot.
+fn put_in_hub(cache: &Path, model: &PinnedModel) {
+    let blobs = hub::repo_dir(cache, model).join("blobs");
+    fs::create_dir_all(&blobs).unwrap();
+    let snapshot = hub::snapshot_dir(cache, model);
+    for f in &model.files {
+        fs::write(
+            blobs.join(&f.blob),
+            content(&model.name, &f.path, usize::try_from(f.size).unwrap()),
+        )
+        .unwrap();
+        let entry = snapshot.join(&f.path);
+        fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        let depth = f.path.split('/').count();
+        std::os::unix::fs::symlink(
+            format!("{}blobs/{}", "../".repeat(depth + 1), f.blob),
+            entry,
+        )
+        .unwrap();
+    }
+}
+
+/// A Hugging Face that serves `models` from memory.
+struct FakeHub {
+    files: HashMap<String, Vec<u8>>,
+    /// Breaks: the next fetch of a URL that ends with the text breaks off
+    /// after that many bytes (each used once, in order).
+    cuts: VecDeque<(&'static str, usize)>,
+    /// Every fetch: URL and offset.
+    calls: Vec<(String, u64)>,
+}
+
+impl FakeHub {
+    fn new(models: &[PinnedModel]) -> Self {
+        let mut files = HashMap::new();
+        for m in models {
+            let tree: Vec<_> = m
+                .files
+                .iter()
+                .map(|f| {
+                    if f.is_lfs() {
+                        json!({"type": "file", "path": f.path, "size": f.size,
+                               "oid": "0123456789abcdef0123456789abcdef01234567",
+                               "lfs": {"oid": f.sha256, "size": f.size, "pointerSize": 134}})
+                    } else {
+                        json!({"type": "file", "path": f.path, "size": f.size, "oid": f.blob})
+                    }
+                })
+                .chain([json!({"type": "file", "path": "README.md", "size": 10, "oid": "x"})])
+                .collect();
+            files.insert(
+                format!(
+                    "https://huggingface.co/api/models/{}/tree/{}",
+                    m.repo, m.revision
+                ),
+                serde_json::to_vec(&tree).unwrap(),
+            );
+            for f in &m.files {
+                files.insert(
+                    format!(
+                        "https://huggingface.co/{}/resolve/{}/{}",
+                        m.repo, m.revision, f.path
+                    ),
+                    content(&m.name, &f.path, usize::try_from(f.size).unwrap()),
+                );
+            }
+        }
+        Self {
+            files,
+            cuts: VecDeque::new(),
+            calls: Vec::new(),
+        }
+    }
+
+    fn resolve_calls(&self) -> Vec<(String, u64)> {
+        self.calls
+            .iter()
+            .filter(|(u, _)| u.contains("/resolve/"))
+            .cloned()
+            .collect()
+    }
+}
+
+impl Fetch for FakeHub {
+    fn fetch(&mut self, url: &str, offset: u64, sink: &mut Sink<'_>) -> Result<(), FetchError> {
+        self.calls.push((url.to_owned(), offset));
+        let Some(bytes) = self.files.get(url) else {
+            return Err(FetchError::NotFound(404));
+        };
+        let rest = &bytes[usize::try_from(offset).unwrap()..];
+        let cut = self
+            .cuts
+            .iter()
+            .position(|(end, _)| url.contains("/resolve/") && url.ends_with(end))
+            .and_then(|i| self.cuts.remove(i))
+            .map(|(_, n)| n);
+        let end = cut.map_or(rest.len(), |c| c.min(rest.len()));
+        for chunk in rest[..end].chunks(64 * 1024) {
+            sink(chunk).map_err(FetchError::Refused)?;
+        }
+        if cut.is_some() {
+            return Err(FetchError::Failed("connection reset by peer".to_owned()));
+        }
+        Ok(())
+    }
+}
+
+struct Rig {
+    _scratch: Scratch,
+    home: PathBuf,
+    paths: Paths,
+    models: Vec<PinnedModel>,
+    hub: FakeHub,
+    out: Vec<u8>,
+}
+
+fn rig() -> Rig {
+    let scratch = Scratch::new("models");
+    let home = scratch.path("home");
+    fs::create_dir(&home).unwrap();
+    let models = models();
+    let hub = FakeHub::new(&models);
+    Rig {
+        paths: Paths::below(&home),
+        _scratch: scratch,
+        home,
+        models,
+        hub,
+        out: Vec::new(),
+    }
+}
+
+impl Rig {
+    fn lm_studio(&self, model: &PinnedModel) -> PathBuf {
+        let (owner, name) = model.owner_and_name();
+        self.home.join(".lmstudio/models").join(owner).join(name)
+    }
+
+    fn cache(&self) -> PathBuf {
+        self.paths.hub[0].clone()
+    }
+
+    fn run_with(
+        &mut self,
+        download: Download,
+        dry_run: bool,
+        ops: Ops,
+    ) -> Result<Vec<Outcome>, String> {
+        self.run_asking(download, dry_run, ops, &mut |_, _| panic!("asked"))
+    }
+
+    fn run_asking(
+        &mut self,
+        download: Download,
+        dry_run: bool,
+        ops: Ops,
+        ask: &mut dyn FnMut(&str, &mut dyn io::Write) -> bool,
+    ) -> Result<Vec<Outcome>, String> {
+        self.out.clear();
+        let step = Step {
+            models: &self.models,
+            paths: &self.paths,
+            download,
+            dry_run,
+            ops,
+        };
+        provision(&step, &mut self.hub, ask, &mut self.out)
+    }
+
+    fn run(&mut self) -> Result<Vec<Outcome>, String> {
+        self.run_with(Download::Yes, false, Ops::REAL)
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.out).into_owned()
+    }
+
+    fn scand_dir(&self, i: usize) -> PathBuf {
+        models_dir(&self.home).join(&self.models[i].name)
+    }
+
+    /// The model's files in scand's folder have the pinned bytes.
+    fn assert_served(&self, i: usize) {
+        let m = &self.models[i];
+        for f in &m.files {
+            let bytes = fs::read(self.scand_dir(i).join(&f.path)).unwrap();
+            assert_eq!(sha256(&bytes), f.sha256, "{}/{}", m.name, f.path);
+        }
+    }
+
+    fn record(&self, i: usize) -> serde_json::Value {
+        serde_json::from_slice(&fs::read(self.scand_dir(i).join(RECORD)).unwrap()).unwrap()
+    }
+}
+
+fn place_of(outcome: &Outcome) -> Option<Place> {
+    match outcome {
+        Outcome::Ready { place, .. } | Outcome::Found { place, .. } => Some(*place),
+        Outcome::Missing => None,
+    }
+}
+
+fn hows_of(outcome: &Outcome) -> Vec<How> {
+    match outcome {
+        Outcome::Ready { hows, .. } | Outcome::Found { hows, .. } => hows.clone(),
+        Outcome::Missing => Vec::new(),
+    }
+}
+
+fn no_clone(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::Error::from_raw_os_error(18)) // EXDEV
+}
+
+#[allow(clippy::unnecessary_wraps)] // the signature of `Ops::shares`
+fn never_shared(_: &Path, _: &Path, _: u64) -> io::Result<bool> {
+    Ok(false)
+}
+
+// ---- the manifest ----------------------------------------------------------------------------
+
+#[test]
+fn the_pinned_manifest_names_exactly_the_files_each_engine_loads() {
+    use crate::reader::engine::EngineKind;
+    let pinned = manifest::pinned();
+    assert_eq!(pinned.len(), 2);
+    for kind in [EngineKind::Paddle, EngineKind::Ovis] {
+        let model = manifest::model(kind.name()).unwrap();
+        let mut want: Vec<&str> = kind.model_files().to_vec();
+        let mut got: Vec<&str> = model.files.iter().map(|f| f.path.as_str()).collect();
+        want.sort_unstable();
+        got.sort_unstable();
+        assert_eq!(got, want, "{}", kind.name());
+        assert_eq!(model.licence, "Apache-2.0");
+    }
+    assert_eq!(
+        manifest::model("paddle").unwrap().repo,
+        "mlx-community/PaddleOCR-VL-1.8-8bit"
+    );
+    assert_eq!(
+        manifest::model("ovis").unwrap().repo,
+        "sahilchachra/ovisocr2-int8-mlx"
+    );
+}
+
+#[test]
+fn a_manifest_with_an_unsafe_path_or_name_is_refused() {
+    let good = json!({"path": "config.json", "size": 3,
+        "sha256": "a".repeat(64), "blob": "b".repeat(40)});
+    let model = |name: &str, repo: &str, revision: &str, file: serde_json::Value| {
+        json!({"models": [{"name": name, "repo": repo, "revision": revision,
+            "licence": "x", "files": [file]}]})
+        .to_string()
+    };
+    let rev = "c".repeat(40);
+    assert!(manifest::parse(&model("ok", "o/r", &rev, good.clone())).is_ok());
+    for path in [
+        "../x",
+        "/etc/passwd",
+        "a//b",
+        ".",
+        "a/../b",
+        "a/./b",
+        "",
+        "a b",
+        "a\\b",
+    ] {
+        let mut file = good.clone();
+        file["path"] = json!(path);
+        assert!(
+            manifest::parse(&model("ok", "o/r", &rev, file)).is_err(),
+            "{path:?}"
+        );
+    }
+    for name in ["", "Up", "a/b", "..", "a b"] {
+        assert!(
+            manifest::parse(&model(name, "o/r", &rev, good.clone())).is_err(),
+            "{name:?}"
+        );
+    }
+    for repo in ["o", "o/r/x", "../r", "o/..", "/r", ".o/r"] {
+        assert!(
+            manifest::parse(&model("ok", repo, &rev, good.clone())).is_err(),
+            "{repo:?}"
+        );
+    }
+    for revision in ["main", &"C".repeat(40), &"c".repeat(39)] {
+        assert!(
+            manifest::parse(&model("ok", "o/r", revision, good.clone())).is_err(),
+            "{revision}"
+        );
+    }
+    let mut bad_hash = good;
+    bad_hash["sha256"] = json!("z".repeat(64));
+    assert!(manifest::parse(&model("ok", "o/r", &rev, bad_hash)).is_err());
+}
+
+#[test]
+fn the_hub_cache_follows_huggingface_hubs_variables() {
+    let home = Path::new("/Users/someone");
+    let env = |pairs: &'static [(&'static str, &'static str)]| {
+        move |name: &str| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| OsString::from(v))
+        }
+    };
+    let default = home.join(".cache/huggingface/hub");
+    assert_eq!(Paths::from_env(home, &env(&[])).hub, vec![default.clone()]);
+    assert_eq!(
+        Paths::from_env(
+            home,
+            &env(&[("HF_HUB_CACHE", "/data/hub"), ("HF_HOME", "/x")])
+        )
+        .hub,
+        vec![PathBuf::from("/data/hub"), default.clone()]
+    );
+    assert_eq!(
+        Paths::from_env(home, &env(&[("HF_HOME", "/data/hf")])).hub,
+        vec![PathBuf::from("/data/hf/hub"), default.clone()]
+    );
+    assert_eq!(
+        Paths::from_env(home, &env(&[("XDG_CACHE_HOME", "/c")])).hub,
+        vec![PathBuf::from("/c/huggingface/hub"), default.clone()]
+    );
+    assert_eq!(
+        Paths::from_env(
+            home,
+            &env(&[("HF_HUB_CACHE", "relative/hub"), ("HF_HOME", "")])
+        )
+        .hub,
+        vec![default]
+    );
+}
+
+// ---- found copies ------------------------------------------------------------------------------
+
+#[test]
+fn a_copy_in_lm_studio_is_cloned_and_shares_its_storage() {
+    let mut r = rig();
+    for m in r.models.clone() {
+        put_files(&r.lm_studio(&m), &m, false);
+    }
+    let outcomes = r.run().unwrap();
+    assert!(r.hub.calls.is_empty(), "nothing fetched");
+    for (i, outcome) in outcomes.iter().enumerate() {
+        assert_eq!(place_of(outcome), Some(Place::LmStudio), "{}", r.text());
+        assert!(hows_of(outcome).iter().all(|&h| h == How::Clone));
+        r.assert_served(i);
+        let m = &r.models[i];
+        for f in &m.files {
+            let entry = r.scand_dir(i).join(&f.path);
+            let source = r.lm_studio(m).join(&f.path);
+            let meta = fs::symlink_metadata(&entry).unwrap();
+            assert!(meta.is_file(), "a clone is a file of its own");
+            assert_ne!(meta.ino(), fs::metadata(&source).unwrap().ino());
+            assert!(clone::shares_storage(&entry, &source, f.size).unwrap());
+        }
+        assert_eq!(r.record(i)["place"], "lm-studio");
+        assert_eq!(r.record(i)["files"][&m.files[0].path], "clone");
+    }
+    // A clone written to does not change the copy it came from.
+    let entry = r.scand_dir(0).join("model.safetensors");
+    let mut bytes = fs::read(&entry).unwrap();
+    bytes[0] ^= 0xff;
+    fs::write(&entry, bytes).unwrap();
+    let source = fs::read(r.lm_studio(&r.models[0]).join("model.safetensors")).unwrap();
+    assert_eq!(sha256(&source), r.models[0].files[1].sha256);
+}
+
+#[test]
+fn copies_in_the_older_lm_studio_folder_and_the_hub_cache_are_found() {
+    let mut r = rig();
+    let (alpha, beta) = (r.models[0].clone(), r.models[1].clone());
+    put_files(
+        &r.home.join(".cache/lm-studio/models/owner/alpha-mlx"),
+        &alpha,
+        false,
+    );
+    put_in_hub(&r.cache(), &beta);
+    let outcomes = r.run().unwrap();
+    assert_eq!(place_of(&outcomes[0]), Some(Place::LmStudioOld));
+    assert_eq!(place_of(&outcomes[1]), Some(Place::HubCache));
+    r.assert_served(0);
+    r.assert_served(1);
+    // The clone of a hub file is of its blob (the snapshot entry is a link).
+    let entry = r.scand_dir(1).join("sub/weights.bin");
+    assert!(fs::symlink_metadata(&entry).unwrap().is_file());
+    assert!(r.hub.calls.is_empty());
+}
+
+#[test]
+fn a_hub_cache_named_by_a_variable_is_searched_first() {
+    let mut r = rig();
+    let custom = r.home.join("elsewhere/hub");
+    let home = r.home.clone();
+    r.paths = Paths::from_env(&home, &|name| {
+        (name == "HF_HUB_CACHE").then(|| custom.clone().into_os_string())
+    });
+    for m in r.models.clone() {
+        put_in_hub(&custom, &m);
+    }
+    let outcomes = r.run().unwrap();
+    for (i, o) in outcomes.iter().enumerate() {
+        assert_eq!(place_of(o), Some(Place::HubCache));
+        r.assert_served(i);
+    }
+    assert_eq!(
+        r.record(0)["source"],
+        hub::snapshot_dir(&custom, &r.models[0]).to_str().unwrap()
+    );
+}
+
+#[test]
+fn a_copy_with_a_wrong_checksum_is_not_used() {
+    let mut r = rig();
+    let alpha = r.models[0].clone();
+    put_files(&r.lm_studio(&alpha), &alpha, true);
+    put_in_hub(&r.cache(), &alpha);
+    let outcomes = r.run_with(Download::No, false, Ops::REAL).unwrap();
+    assert_eq!(
+        place_of(&outcomes[0]),
+        Some(Place::HubCache),
+        "{}",
+        r.text()
+    );
+    assert!(
+        r.text()
+            .contains("model.safetensors differs from the pinned SHA-256"),
+        "{}",
+        r.text()
+    );
+    r.assert_served(0);
+    // Same size, wrong bytes, nowhere else: not used, and nothing is left
+    // in scand's folder.
+    let mut r = rig();
+    let alpha = r.models[0].clone();
+    put_files(&r.lm_studio(&alpha), &alpha, true);
+    let outcomes = r.run_with(Download::No, false, Ops::REAL).unwrap();
+    assert!(matches!(outcomes[0], Outcome::Missing));
+    assert!(fs::symlink_metadata(r.scand_dir(0)).is_err());
+    assert_eq!(
+        fs::read_dir(models_dir(&r.home))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name() != ".lock")
+            .count(),
+        0,
+        "no staging folder left"
+    );
+}
+
+#[test]
+fn without_a_clone_the_entries_are_links_and_no_copy_is_left() {
+    for ops in [
+        Ops {
+            clone: no_clone,
+            shares: clone::shares_storage,
+        },
+        Ops {
+            clone: clone::clone_file,
+            shares: never_shared,
+        },
+    ] {
+        let mut r = rig();
+        for m in r.models.clone() {
+            put_files(&r.lm_studio(&m), &m, false);
+        }
+        let outcomes = r.run_with(Download::No, false, ops).unwrap();
+        for (i, o) in outcomes.iter().enumerate() {
+            assert!(hows_of(o).iter().all(|&h| h == How::Link), "{}", r.text());
+            r.assert_served(i);
+            let m = &r.models[i];
+            for f in &m.files {
+                let entry = r.scand_dir(i).join(&f.path);
+                assert!(
+                    fs::symlink_metadata(&entry)
+                        .unwrap()
+                        .file_type()
+                        .is_symlink()
+                );
+                assert_eq!(fs::read_link(&entry).unwrap(), r.lm_studio(m).join(&f.path));
+            }
+        }
+        assert!(r.text().contains("symbolic links"), "{}", r.text());
+    }
+}
+
+#[test]
+fn a_second_run_changes_nothing() {
+    let mut r = rig();
+    for m in r.models.clone() {
+        put_files(&r.lm_studio(&m), &m, false);
+    }
+    r.run().unwrap();
+    let inode = fs::metadata(r.scand_dir(0).join("model.safetensors"))
+        .unwrap()
+        .ino();
+    let outcomes = r.run().unwrap();
+    for o in &outcomes {
+        assert!(
+            matches!(
+                o,
+                Outcome::Ready {
+                    changed: false,
+                    place: Place::LmStudio,
+                    ..
+                }
+            ),
+            "{o:?}"
+        );
+        assert!(hows_of(o).iter().all(|&h| h == How::Clone));
+    }
+    assert_eq!(
+        inode,
+        fs::metadata(r.scand_dir(0).join("model.safetensors"))
+            .unwrap()
+            .ino()
+    );
+    assert!(r.hub.calls.is_empty());
+    // Still ready when LM Studio's copy is gone: the clones keep the bytes.
+    fs::remove_dir_all(r.home.join(".lmstudio")).unwrap();
+    let outcomes = r.run_with(Download::No, false, Ops::REAL).unwrap();
+    assert!(matches!(outcomes[0], Outcome::Ready { changed: false, .. }));
+    r.assert_served(0);
+}
+
+#[test]
+fn a_damaged_folder_is_replaced_in_one_step_from_a_good_copy() {
+    let mut r = rig();
+    for m in r.models.clone() {
+        put_files(&r.lm_studio(&m), &m, false);
+    }
+    r.run().unwrap();
+    // A clone changed in place (sizes still match) and a stray file.
+    let entry = r.scand_dir(0).join("model.safetensors");
+    let mut bytes = fs::read(&entry).unwrap();
+    bytes[3] ^= 1;
+    fs::write(&entry, bytes).unwrap();
+    fs::write(r.scand_dir(0).join("stray"), b"x").unwrap();
+    let outcomes = r.run().unwrap();
+    assert!(
+        matches!(
+            outcomes[0],
+            Outcome::Ready {
+                changed: true,
+                place: Place::LmStudio,
+                ..
+            }
+        ),
+        "{}",
+        r.text()
+    );
+    assert!(
+        r.text().contains("scand's model folder"),
+        "the own copy is noted: {}",
+        r.text()
+    );
+    r.assert_served(0);
+    assert!(
+        !r.scand_dir(0).join("stray").exists(),
+        "the old folder went as a whole"
+    );
+    let names: Vec<String> = fs::read_dir(models_dir(&r.home))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with('.') && n != ".lock")
+        .collect();
+    assert!(names.is_empty(), "no staging folder left: {names:?}");
+}
+
+#[test]
+fn a_dry_run_verifies_in_place_and_writes_nothing() {
+    let mut r = rig();
+    let alpha = r.models[0].clone();
+    put_files(&r.lm_studio(&alpha), &alpha, false);
+    let outcomes = r.run_with(Download::Yes, true, Ops::REAL).unwrap();
+    assert!(
+        matches!(&outcomes[0], Outcome::Found { place: Place::LmStudio, hows, .. }
+        if hows.iter().all(|&h| h == How::Clone))
+    );
+    assert!(matches!(outcomes[1], Outcome::Missing));
+    assert!(r.text().contains("dry run: not done"), "{}", r.text());
+    assert!(r.hub.calls.is_empty());
+    assert!(
+        !r.home.join("Library").exists(),
+        "nothing below the home folder"
+    );
+    assert!(!r.home.join(".cache").exists());
+}
+
+// ---- downloads ---------------------------------------------------------------------------------
+
+#[test]
+fn a_model_found_nowhere_is_downloaded_into_the_hub_layout_and_cloned() {
+    let mut r = rig();
+    let outcomes = r.run().unwrap();
+    for (i, o) in outcomes.iter().enumerate() {
+        assert_eq!(place_of(o), Some(Place::HubCache), "{}", r.text());
+        assert!(hows_of(o).iter().all(|&h| h == How::Clone));
+        r.assert_served(i);
+        let m = &r.models[i];
+        let repo = hub::repo_dir(&r.cache(), m);
+        for f in &m.files {
+            let blob = repo.join("blobs").join(&f.blob);
+            assert_eq!(sha256(&fs::read(&blob).unwrap()), f.sha256);
+            let entry = hub::snapshot_dir(&r.cache(), m).join(&f.path);
+            let target = fs::read_link(&entry).unwrap();
+            assert!(
+                target.is_relative() && target.starts_with(".."),
+                "{}",
+                target.display()
+            );
+            assert_eq!(
+                fs::canonicalize(&entry).unwrap(),
+                fs::canonicalize(&blob).unwrap()
+            );
+            assert!(
+                !repo
+                    .join("blobs")
+                    .join(format!("{}.incomplete", f.blob))
+                    .exists()
+            );
+        }
+        assert!(
+            !repo.join("refs").exists(),
+            "no ref is claimed for a commit"
+        );
+    }
+    // The file list is checked before any file is fetched.
+    let first_resolve = r
+        .hub
+        .calls
+        .iter()
+        .position(|(u, _)| u.contains("/resolve/"))
+        .unwrap();
+    assert!(
+        r.hub.calls[..first_resolve]
+            .iter()
+            .any(|(u, _)| u.contains("/api/models/owner/alpha-mlx/tree/"))
+    );
+    assert!(
+        r.text().contains("To download from https://huggingface.co"),
+        "{}",
+        r.text()
+    );
+    // A second run finds the downloaded files and fetches nothing.
+    let calls = r.hub.calls.len();
+    let outcomes = r.run().unwrap();
+    assert!(
+        outcomes
+            .iter()
+            .all(|o| matches!(o, Outcome::Ready { changed: false, .. }))
+    );
+    assert_eq!(r.hub.calls.len(), calls);
+}
+
+#[test]
+fn an_interrupted_download_resumes_where_it_stopped() {
+    let mut r = rig();
+    r.hub.cuts = VecDeque::from([("model.safetensors", 1_000_000)]);
+    let outcomes = r.run().unwrap();
+    assert!(
+        outcomes
+            .iter()
+            .all(|o| place_of(o) == Some(Place::HubCache)),
+        "{}",
+        r.text()
+    );
+    let weights: Vec<u64> = r
+        .hub
+        .resolve_calls()
+        .iter()
+        .filter(|(u, _)| u.ends_with("model.safetensors"))
+        .map(|(_, offset)| *offset)
+        .collect();
+    assert_eq!(weights, [0, 1_000_000], "{}", r.text());
+    r.assert_served(0);
+}
+
+#[test]
+fn a_download_that_keeps_failing_keeps_its_bytes_for_the_next_run() {
+    let mut r = rig();
+    r.hub.cuts = VecDeque::from([
+        ("config.json", 10),
+        ("config.json", 10),
+        ("config.json", 10),
+        ("config.json", 10),
+        ("model.safetensors", 500_000),
+        ("model.safetensors", 500_000),
+        ("model.safetensors", 500_000),
+    ]);
+    let alpha = r.models[0].clone();
+    let blobs = hub::repo_dir(&r.cache(), &alpha).join("blobs");
+    let why = r.run().unwrap_err();
+    assert!(why.contains("run the install again to resume"), "{why}");
+    assert!(
+        fs::symlink_metadata(r.scand_dir(0)).is_err(),
+        "nothing unverified for the engines"
+    );
+    let weights = &alpha.files[1];
+    assert!(
+        !blobs.join(&weights.blob).exists(),
+        "no blob under its final name"
+    );
+    // The config (4 x 10 bytes = 40 of 300) is kept as a partial download.
+    let partial = blobs.join(format!("{}.incomplete", alpha.files[0].blob));
+    assert_eq!(fs::metadata(&partial).unwrap().len(), 40);
+    let before = r.hub.resolve_calls().len();
+    let outcomes = r.run().unwrap();
+    assert!(
+        outcomes
+            .iter()
+            .all(|o| place_of(o) == Some(Place::HubCache))
+    );
+    assert_eq!(
+        r.hub.resolve_calls()[before].1,
+        40,
+        "resumed at the kept bytes"
+    );
+    r.assert_served(0);
+}
+
+#[test]
+fn a_partial_download_that_does_not_verify_is_fetched_again_from_the_start() {
+    let mut r = rig();
+    let alpha = r.models[0].clone();
+    let blobs = hub::repo_dir(&r.cache(), &alpha).join("blobs");
+    fs::create_dir_all(&blobs).unwrap();
+    let weights = &alpha.files[1];
+    fs::write(
+        blobs.join(format!("{}.incomplete", weights.blob)),
+        vec![0_u8; 2_000_000],
+    )
+    .unwrap();
+    // And a corrupt blob under its final name is replaced, not trusted.
+    let config = &alpha.files[0];
+    fs::write(blobs.join(&config.blob), vec![b'x'; 300]).unwrap();
+    r.run().unwrap();
+    let offsets: Vec<u64> = r
+        .hub
+        .resolve_calls()
+        .iter()
+        .filter(|(u, _)| u.ends_with("model.safetensors"))
+        .map(|(_, o)| *o)
+        .collect();
+    assert_eq!(offsets, [2_000_000, 0], "{}", r.text());
+    r.assert_served(0);
+    assert_eq!(
+        sha256(&fs::read(blobs.join(&config.blob)).unwrap()),
+        config.sha256
+    );
+}
+
+#[test]
+fn a_changed_upstream_is_an_error_that_names_the_repository_and_revision() {
+    // The file list says another size: nothing is fetched.
+    let mut r = rig();
+    let alpha = r.models[0].clone();
+    let tree_url = format!(
+        "https://huggingface.co/api/models/{}/tree/{}",
+        alpha.repo, alpha.revision
+    );
+    let tree = r.hub.files.get_mut(&tree_url).unwrap();
+    *tree = String::from_utf8(tree.clone())
+        .unwrap()
+        .replace("3000000", "3000001")
+        .into_bytes();
+    let why = r.run().unwrap_err();
+    assert!(
+        why.contains(&alpha.repo) && why.contains(&alpha.revision),
+        "{why}"
+    );
+    assert!(why.contains("model.safetensors differs"), "{why}");
+    assert!(r.hub.resolve_calls().is_empty());
+    // The list matches but the bytes served do not.
+    let mut r = rig();
+    let url = format!(
+        "https://huggingface.co/{}/resolve/{}/model.safetensors",
+        alpha.repo, alpha.revision
+    );
+    r.hub.files.get_mut(&url).unwrap()[5] ^= 1;
+    let why = r.run().unwrap_err();
+    assert!(
+        why.contains(&alpha.repo) && why.contains(&alpha.revision),
+        "{why}"
+    );
+    assert!(why.contains("different SHA-256"), "{why}");
+    let blobs = hub::repo_dir(&r.cache(), &alpha).join("blobs");
+    let weights = &alpha.files[1].blob;
+    assert!(!blobs.join(weights).exists());
+    assert!(
+        !blobs.join(format!("{weights}.incomplete")).exists(),
+        "bad bytes are not kept"
+    );
+    assert!(fs::symlink_metadata(r.scand_dir(0)).is_err());
+    // More bytes than pinned.
+    let mut r = rig();
+    r.hub.files.get_mut(&url).unwrap().push(0);
+    let why = r.run().unwrap_err();
+    assert!(why.contains("not the pinned size"), "{why}");
+}
+
+#[test]
+fn a_deleted_upstream_is_an_error_that_names_the_repository_and_revision() {
+    let mut r = rig();
+    let alpha = r.models[0].clone();
+    r.hub.files.clear();
+    let why = r.run().unwrap_err();
+    assert!(
+        why.contains(&alpha.repo) && why.contains(&alpha.revision),
+        "{why}"
+    );
+    assert!(why.contains("not on Hugging Face any more"), "{why}");
+}
+
+#[test]
+fn no_download_without_consent() {
+    let mut r = rig();
+    let outcomes = r.run_with(Download::No, false, Ops::REAL).unwrap();
+    assert!(outcomes.iter().all(|o| matches!(o, Outcome::Missing)));
+    assert!(r.hub.calls.is_empty());
+    assert!(r.text().contains("--no-download"), "{}", r.text());
+    assert!(r.text().contains("install.sh"), "{}", r.text());
+    let mut asked = Vec::new();
+    let outcomes = r
+        .run_asking(Download::Ask, false, Ops::REAL, &mut |q, _| {
+            asked.push(q.to_owned());
+            false
+        })
+        .unwrap();
+    assert!(outcomes.iter().all(|o| matches!(o, Outcome::Missing)));
+    assert!(r.hub.calls.is_empty());
+    assert_eq!(asked.len(), 1);
+    assert!(
+        asked[0].contains("3.07"),
+        "the size is in the question: {asked:?}"
+    );
+    let outcomes = r
+        .run_asking(Download::Ask, false, Ops::REAL, &mut |_, _| true)
+        .unwrap();
+    assert!(
+        outcomes
+            .iter()
+            .all(|o| place_of(o) == Some(Place::HubCache))
+    );
+}
+
+#[test]
+fn nothing_is_written_through_a_link_in_the_hub_tree() {
+    let mut r = rig();
+    let alpha = r.models[0].clone();
+    let outside = r.home.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let repo = hub::repo_dir(&r.cache(), &alpha);
+    fs::create_dir_all(&repo).unwrap();
+    std::os::unix::fs::symlink(&outside, repo.join("blobs")).unwrap();
+    let why = r.run().unwrap_err();
+    assert!(why.contains("symbolic link"), "{why}");
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    // A partial download that is a link is not written through either.
+    let mut r = rig();
+    let blobs = hub::repo_dir(&r.cache(), &alpha).join("blobs");
+    fs::create_dir_all(&blobs).unwrap();
+    let victim = r.home.join("victim");
+    fs::write(&victim, b"keep").unwrap();
+    std::os::unix::fs::symlink(
+        &victim,
+        blobs.join(format!("{}.incomplete", alpha.files[0].blob)),
+    )
+    .unwrap();
+    assert!(r.run().is_err());
+    assert_eq!(fs::read(&victim).unwrap(), b"keep");
+}
+
+// ---- status and uninstall ----------------------------------------------------------------------
+
+#[test]
+fn status_says_missing_ready_or_broken_and_verifies_on_request() {
+    let mut r = rig();
+    let line = |r: &Rig, i: usize, verify: bool| model_status(&r.home, &r.models[i], verify);
+    assert!(
+        line(&r, 0, false).contains("missing: run ./install.sh"),
+        "{}",
+        line(&r, 0, false)
+    );
+    for m in r.models.clone() {
+        put_files(&r.lm_studio(&m), &m, false);
+    }
+    r.run().unwrap();
+    let ready = line(&r, 0, false);
+    assert!(
+        ready.contains("ready: APFS clones") && ready.contains("LM Studio"),
+        "{ready}"
+    );
+    assert!(ready.contains("SHA-256 checked at install"), "{ready}");
+    assert!(line(&r, 0, true).contains("SHA-256 checked now"));
+    // A changed clone: sizes still match, only --verify sees it.
+    let entry = r.scand_dir(0).join("model.safetensors");
+    let mut bytes = fs::read(&entry).unwrap();
+    bytes[7] ^= 1;
+    fs::write(&entry, bytes).unwrap();
+    assert!(line(&r, 0, false).contains("ready"));
+    let verified = line(&r, 0, true);
+    assert!(
+        verified.contains("broken") && verified.contains("model.safetensors"),
+        "{verified}"
+    );
+    // Links whose target is gone: broken, and the install repairs it.
+    let mut r = rig();
+    let beta = r.models[1].clone();
+    let disk = r.home.join("Volumes/External");
+    put_files(&disk, &beta, false);
+    let lm = r.lm_studio(&beta);
+    fs::create_dir_all(lm.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&disk, &lm).unwrap();
+    r.run_with(
+        Download::No,
+        false,
+        Ops {
+            clone: no_clone,
+            shares: clone::shares_storage,
+        },
+    )
+    .unwrap();
+    assert!(
+        line(&r, 1, false).contains("ready: symbolic links"),
+        "{}",
+        line(&r, 1, false)
+    );
+    fs::rename(&disk, r.home.join("Volumes/Unplugged")).unwrap();
+    let broken = line(&r, 1, false);
+    assert!(
+        broken.contains("broken") && broken.contains("not there"),
+        "{broken}"
+    );
+    assert!(
+        broken.contains("external disk") && broken.contains("install.sh"),
+        "{broken}"
+    );
+    let mut out = Vec::new();
+    report_models(&r.models, &r.home, false, &mut out);
+    assert!(String::from_utf8_lossy(&out).contains("broken"));
+    fs::rename(r.home.join("Volumes/Unplugged"), &disk).unwrap();
+    assert!(line(&r, 1, false).contains("ready"));
+}
+
+#[test]
+fn uninstall_removes_only_scands_clones_and_links() {
+    let mut r = rig();
+    let (alpha, beta) = (r.models[0].clone(), r.models[1].clone());
+    put_files(&r.lm_studio(&alpha), &alpha, false);
+    put_in_hub(&r.cache(), &beta);
+    r.run().unwrap();
+    // beta through links instead.
+    let mut r2 = rig();
+    put_files(&r2.lm_studio(&alpha), &alpha, false);
+    r2.run_with(
+        Download::No,
+        false,
+        Ops {
+            clone: no_clone,
+            shares: clone::shares_storage,
+        },
+    )
+    .unwrap();
+    for rig in [&r, &r2] {
+        let mut out = Vec::new();
+        uninstall_models(&rig.models, &rig.home, true, &mut out).unwrap();
+        assert!(rig.scand_dir(0).exists(), "a dry run removes nothing");
+        uninstall_models(&rig.models, &rig.home, false, &mut out).unwrap();
+        assert!(
+            !models_dir(&rig.home).exists(),
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
+        for f in &alpha.files {
+            let kept = fs::read(rig.lm_studio(&alpha).join(&f.path)).unwrap();
+            assert_eq!(sha256(&kept), f.sha256, "LM Studio's copy is untouched");
+        }
+    }
+    for f in &beta.files {
+        let kept = fs::read(hub::snapshot_dir(&r.cache(), &beta).join(&f.path)).unwrap();
+        assert_eq!(sha256(&kept), f.sha256, "the hub cache is untouched");
+    }
+    // A model folder that is itself a link (made by hand): only the link goes.
+    let r3 = rig();
+    put_files(&r3.lm_studio(&alpha), &alpha, false);
+    fs::create_dir_all(models_dir(&r3.home)).unwrap();
+    std::os::unix::fs::symlink(r3.lm_studio(&alpha), r3.scand_dir(0)).unwrap();
+    uninstall_models(&r3.models, &r3.home, false, &mut Vec::new()).unwrap();
+    assert!(fs::symlink_metadata(r3.scand_dir(0)).is_err());
+    assert!(r3.lm_studio(&alpha).join("model.safetensors").is_file());
+}
+
+/// The real check, read-only: this Mac's LM Studio copies verify against
+/// the pinned manifest. Writes nothing (a dry run, and scand's model folder
+/// is a scratch folder). Run with `cargo test real_lm_studio -- --ignored`.
+#[test]
+#[ignore = "reads the real home folder's LM Studio models (about 2 GB)"]
+fn real_lm_studio_copies_verify_against_the_manifest() {
+    let scratch = Scratch::new("models-real");
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let mut paths = Paths::from_env(&home, &|name| std::env::var_os(name));
+    paths.models = scratch.path("models");
+    let step = Step {
+        models: manifest::pinned(),
+        paths: &paths,
+        download: Download::No,
+        dry_run: true,
+        ops: Ops::REAL,
+    };
+    let mut out = Vec::new();
+    let started = std::time::Instant::now();
+    let outcomes = provision(&step, &mut FakeHub::new(&[]), &mut |_, _| false, &mut out).unwrap();
+    let text = String::from_utf8_lossy(&out);
+    println!("{text}checked in {:.1} s", started.elapsed().as_secs_f64());
+    for o in &outcomes {
+        assert_eq!(place_of(o), Some(Place::LmStudio), "{text}");
+    }
+    assert!(!paths.models.exists());
+}
+
+/// The real hub through the real `curl`, a few kilobytes: the pinned
+/// revisions' file lists match the manifest, and each small (non-LFS) file
+/// fetched has the pinned SHA-256. Writes nothing. Run with
+/// `cargo test real_hub -- --ignored` (needs the network).
+#[test]
+#[ignore = "fetches a few kilobytes from huggingface.co"]
+fn real_hub_serves_the_pinned_revisions() {
+    let mut curl = super::Curl;
+    for model in manifest::pinned() {
+        hub::check_upstream(model, &mut curl).unwrap();
+        for file in model.files.iter().filter(|f| !f.is_lfs()) {
+            let url = format!(
+                "https://huggingface.co/{}/resolve/{}/{}",
+                model.repo, model.revision, file.path
+            );
+            let mut bytes = Vec::new();
+            curl.fetch(&url, 0, &mut |b: &[u8]| {
+                bytes.extend_from_slice(b);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(sha256(&bytes), file.sha256, "{url}");
+            // And a resumed fetch gives the rest.
+            let mut tail = Vec::new();
+            curl.fetch(&url, 100, &mut |b: &[u8]| {
+                tail.extend_from_slice(b);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(tail, bytes[100..], "{url}");
+        }
+    }
+    let gone = manifest::parse(
+        &json!({"models": [{"name": "x", "repo": "mlx-community/PaddleOCR-VL-1.8-8bit",
+            "revision": "0".repeat(40), "licence": "x",
+            "files": [{"path": "config.json", "size": 1, "sha256": "a".repeat(64),
+                "blob": "b".repeat(40)}]}]})
+        .to_string(),
+    )
+    .unwrap();
+    let why = hub::check_upstream(&gone[0], &mut curl).unwrap_err();
+    assert!(why.contains("not on Hugging Face any more"), "{why}");
+}

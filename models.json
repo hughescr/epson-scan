@@ -1,0 +1,63 @@
+{
+  "comment": "The model files the engines load, pinned: the Hugging Face repository, the commit (revision) the files come from, and each file's size, SHA-256 and Hugging Face blob id (the LFS SHA-256, or the git blob id of a small file). These are the files every accuracy figure was measured on. scand install uses a copy only if every file matches; see README, Install.",
+  "models": [
+    {
+      "name": "paddle",
+      "repo": "mlx-community/PaddleOCR-VL-1.8-8bit",
+      "revision": "4c7db27f2445ca044fd9fca33096ad1e1733e166",
+      "licence": "Apache-2.0",
+      "files": [
+        {
+          "path": "config.json",
+          "size": 2701,
+          "sha256": "63d6979def77caac26a6cbf9798764d06a534878723c8e84681dbeb29a520cc5",
+          "blob": "077c19ca77553a5a4390329acc7e590dcab50d89"
+        },
+        {
+          "path": "preprocessor_config.json",
+          "size": 641,
+          "sha256": "111872ab1e8bb7fd040ac5087bfced7ab8f011f02139b088cba294964c3b1d0e",
+          "blob": "d873cd63d04d9e6243999759fc30f7752dab3222"
+        },
+        {
+          "path": "tokenizer.json",
+          "size": 11189060,
+          "sha256": "c8a215a59183d0d0781adc33bacd3ce6162716f7fd568fb30234a74d69803a7d",
+          "blob": "c8a215a59183d0d0781adc33bacd3ce6162716f7fd568fb30234a74d69803a7d"
+        },
+        {
+          "path": "model.safetensors",
+          "size": 1088866630,
+          "sha256": "c20ee2be998256854822389cc1e0876b9e316b7df058197ee49de44cc03535e1",
+          "blob": "c20ee2be998256854822389cc1e0876b9e316b7df058197ee49de44cc03535e1"
+        }
+      ]
+    },
+    {
+      "name": "ovis",
+      "repo": "sahilchachra/ovisocr2-int8-mlx",
+      "revision": "71dfdc08b4991118294da313c865e556c8d5d406",
+      "licence": "Apache-2.0",
+      "files": [
+        {
+          "path": "config.json",
+          "size": 3112,
+          "sha256": "be287fbd6f3549b1ca08a61d69833e48f72d884a0957084f4cbc7b5e3eac23db",
+          "blob": "9bb95955e9161e75b13366fc2e367934f87c108e"
+        },
+        {
+          "path": "tokenizer.json",
+          "size": 19989325,
+          "sha256": "06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523",
+          "blob": "06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523"
+        },
+        {
+          "path": "model.safetensors",
+          "size": 1001176400,
+          "sha256": "30971210227e1f0f2af39c59f569a2defbf85c5aa112e8eb5abb6f4ef1e33cec",
+          "blob": "30971210227e1f0f2af39c59f569a2defbf85c5aa112e8eb5abb6f4ef1e33cec"
+        }
+      ]
+    }
+  ]
+}
