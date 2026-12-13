@@ -46,6 +46,12 @@ struct Fake {
     /// whose daemon's wait ran out, still scanning).
     lease_at_bootout: Option<PathBuf>,
     held: Option<lease::Held>,
+    /// The agent's daemon's lock: let go when the service is stopped.
+    agents_daemon: Option<lease::Held>,
+    /// The daemon lock that a daemon started by hand takes when the
+    /// service is stopped.
+    daemon_at_bootout: Option<PathBuf>,
+    daemon_held: Option<lease::Held>,
     /// The home whose model lock is tried when a program is signed and when
     /// the service is stopped.
     model_lock_home: Option<PathBuf>,
@@ -72,6 +78,9 @@ impl Fake {
             starts_dead: false,
             lease_at_bootout: None,
             held: None,
+            agents_daemon: None,
+            daemon_at_bootout: None,
+            daemon_held: None,
             model_lock_home: None,
             model_lock_free: Vec::new(),
         }
@@ -100,6 +109,10 @@ impl System for Fake {
         self.unknown_after_bootout = self.flaky_after_stop;
         if let Some(path) = &self.lease_at_bootout {
             self.held = lease::try_take(path).unwrap();
+        }
+        self.agents_daemon = None;
+        if let Some(path) = &self.daemon_at_bootout {
+            self.daemon_held = lease::try_take(path).unwrap();
         }
         if let Some(home) = &self.model_lock_home {
             self.model_lock_free
@@ -806,6 +819,64 @@ fn the_agent_s_own_daemon_holding_the_lock_is_not_another() {
     let mut ending = Ending(&mut r.fake, Some(held));
     install(&opts, &mut ending, &mut Vec::new()).unwrap();
     assert_eq!(r.installed_text(), "#!/bin/sh\necho scand two\n");
+}
+
+#[test]
+fn a_daemon_started_by_hand_stops_install_and_uninstall_before_anything_is_replaced() {
+    // With --home and with --no-start too.
+    let mut r = rig();
+    r.install(&r.options()).unwrap();
+    r.rebuild("#!/bin/sh\necho scand two\n");
+    let hand = lease::try_take(&lease::daemon_lock(&r.spool()))
+        .unwrap()
+        .unwrap();
+    r.fake.events.clear();
+    for (launchd, start) in [(false, true), (true, false)] {
+        let mut opts = r.options();
+        opts.launchd = launchd;
+        opts.start = start;
+        let err = r.install(&opts).unwrap_err();
+        assert!(err.contains("another `scand daemon`"), "{err}");
+        assert_eq!(r.installed_text(), "#!/bin/sh\necho scand one\n");
+    }
+    // The uninstall, with --purge: nothing is removed, and the held lock
+    // file stays.
+    let mut opts = r.uninstall_options();
+    opts.purge = true;
+    let err = r.uninstall(&opts).unwrap_err();
+    assert!(err.contains("another `scand daemon`"), "{err}");
+    assert!(r.layout.scand().exists() && r.layout.config.exists());
+    assert!(lease::daemon_lock(&r.spool()).is_file());
+    assert!(r.fake.events.is_empty(), "{:?}", r.fake.events);
+    drop(hand);
+
+    // One that starts while the service is stopped: nothing is replaced or
+    // removed, and the old service is started again by the install.
+    r.fake.loaded = Agent::Running(4242);
+    r.fake.daemon_at_bootout = Some(lease::daemon_lock(&r.spool()));
+    let err = r.install(&r.options()).unwrap_err();
+    assert!(
+        err.contains("another `scand daemon`") && err.contains("nothing was replaced"),
+        "{err}"
+    );
+    assert!(err.contains("started again"), "{err}");
+    assert_eq!(r.installed_text(), "#!/bin/sh\necho scand one\n");
+    r.fake.daemon_held = None;
+    let err = r.uninstall(&r.uninstall_options()).unwrap_err();
+    assert!(
+        err.contains("another `scand daemon`") && err.contains("nothing was removed"),
+        "{err}"
+    );
+    assert!(r.layout.scand().exists());
+    r.fake.daemon_at_bootout = None;
+    r.fake.daemon_held = None;
+
+    // The agent's own daemon holding the lock is not another: it goes with
+    // the service.
+    r.fake.loaded = Agent::Running(std::process::id());
+    r.fake.agents_daemon = lease::try_take(&lease::daemon_lock(&r.spool())).unwrap();
+    r.uninstall(&r.uninstall_options()).unwrap();
+    assert!(!r.layout.scand().exists());
 }
 
 #[test]

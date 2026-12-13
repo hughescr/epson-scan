@@ -69,15 +69,20 @@
 //!    rest is checked before the service is touched: the configuration as
 //!    it will be (the existing file, or the default one to be written, with
 //!    the staged engine servers and the models now in place) must load, and
-//!    no `scand daemon` that is not the agent's may hold the spool's daemon
-//!    lock ([`crate::daemon::lease`]).
+//!    no `scand daemon` that is not the agent's may hold a daemon lock
+//!    ([`crate::daemon::lease`]) in any of the spool folders a live daemon
+//!    or worker may use: the one the installed service runs with (recorded
+//!    in `.installed.json`), the configured one and the default one.
 //! 5. A scan in progress is never cut off: the install waits (at most
-//!    [`LEASE_WAIT`]) until no job worker holds the worker lease, then stops
-//!    the running service (`launchctl bootout`), waits until launchd says it
-//!    is gone, and waits for the lease again (a worker whose daemon's
-//!    shutdown wait ran out finishes its scan on its own). If the lease is
-//!    still held, nothing is replaced: the old service is started again and
-//!    the install fails, saying so.
+//!    [`LEASE_WAIT`]) until no job worker holds the worker lease in those
+//!    folders, then stops the running service (`launchctl bootout`), waits
+//!    until launchd says it is gone, and waits for the lease again (a worker
+//!    whose daemon's shutdown wait ran out finishes its scan on its own);
+//!    then no daemon at all may hold a daemon lock there (one started by
+//!    hand would run the programs about to be replaced; with `--home` and
+//!    `--no-start` too). If the lease or a daemon lock is still held,
+//!    nothing is replaced: the old service is started again and the install
+//!    fails, saying so.
 //! 6. The new programs are renamed into place, each in one step, the
 //!    previous ones kept aside; an obsolete name helper (the build has none)
 //!    is moved aside too. A configuration is written if there is none (the
@@ -100,11 +105,18 @@
 //!
 //! # Uninstall
 //!
-//! The same folder check as the install; then the model lock is taken for
-//! the whole uninstall ([`crate::models::begin_uninstall`]), launchd is
-//! asked, a scan in progress is waited for, the service is stopped, the
-//! lease is waited for again, and only then are the plist, the programs and
-//! what is scand's in `models/` removed ([`crate::models::uninstall`]).
+//! The command lock, then the same folder check as the install; then the
+//! model lock is taken for the whole uninstall
+//! ([`crate::models::begin_uninstall`]), launchd is asked, and the service's
+//! locks are looked at in the same spool folders as the install's (a
+//! configuration that cannot be read is said, and the recorded and default
+//! folders are still looked at): no daemon but the agent's may hold a daemon
+//! lock, a scan in progress is waited for, the service is stopped, the lease
+//! is waited for again, no daemon at all may hold a daemon lock, and only
+//! then are the plist, the programs and what is scand's in `models/` removed
+//! ([`crate::models::uninstall`]). `--purge` removes the default spool
+//! folder's lock files only if neither lock is held; what is kept lists each
+//! of the spool folders that is there, with its jobs.
 //!
 //! # Locks
 //!
@@ -1148,20 +1160,30 @@ fn wait_for_lease(spools: &[PathBuf], limit: Duration, out: &mut dyn Write) -> R
     }
 }
 
-/// No `scand daemon` other than the agent's (`agent`, its process) holds
-/// the daemon lock of `spool`.
-fn no_other_daemon(spool: &Path, agent: Option<u32>) -> Result<(), String> {
-    match lease::probe(&lease::daemon_lock(spool)) {
-        Ok(lease::State::Free) => Ok(()),
-        Ok(lease::State::Held(pid)) if pid.is_some() && pid == agent => Ok(()),
-        Ok(lease::State::Held(pid)) => Err(format!(
-            "another `scand daemon`{} is running with the spool folder {}, not started by the \
-             agent; stop it first (both would watch the scanner)",
-            pid.map_or_else(String::new, |p| format!(" (process {p})")),
-            spool.display()
-        )),
-        Err(e) => Err(format!("the daemon's lock cannot be looked at: {e}")),
+/// No `scand daemon` other than the agent's (`agent`, its process; `None`:
+/// none counts as the agent's) holds the daemon lock of any of `spools`.
+fn no_other_daemon(spools: &[PathBuf], agent: Option<u32>) -> Result<(), String> {
+    for spool in spools {
+        match lease::probe(&lease::daemon_lock(spool)) {
+            Ok(lease::State::Free) => {}
+            Ok(lease::State::Held(pid)) if pid.is_some() && pid == agent => {}
+            Ok(lease::State::Held(pid)) => {
+                return Err(format!(
+                    "another `scand daemon`{} is running with the spool folder {}, not started \
+                     by the agent; stop it first (Ctrl-C in its terminal)",
+                    pid.map_or_else(String::new, |p| format!(" (process {p})")),
+                    spool.display()
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "the daemon's lock in {} cannot be looked at: {e}",
+                    spool.display()
+                ));
+            }
+        }
     }
+    Ok(())
 }
 
 /// The daemon's shutdown wait from the configuration as it is (600 s if it
@@ -1618,9 +1640,12 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
     let spools = layout.spools(Some(&spool));
     let (xml, exit_timeout) =
         plist_for(plan.config().shutdown_wait.as_secs()).inspect_err(|_| clean(&ready))?;
-    if opts.launchd && opts.start {
-        no_other_daemon(&spool, running).inspect_err(|_| clean(&ready))?;
-    }
+    // No daemon but the agent's (with --home and --no-start too: none) may
+    // hold a daemon lock, before the service is touched.
+    no_other_daemon(&spools, running).map_err(|why| {
+        clean(&ready);
+        format!("{why}; {}", not_changed(models_said))
+    })?;
 
     // 5. A scan in progress ends first; then the service stops.
     wait_for_lease(&spools, opts.waits.lease, out).map_err(|why| {
@@ -1649,7 +1674,12 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
             ));
         }
     }
-    if let Err(why) = wait_for_lease(&spools, opts.waits.lease, out) {
+    // With the service stopped (or none loaded), no daemon at all may hold
+    // a daemon lock: one started by hand would run the programs about to be
+    // replaced.
+    if let Err(why) =
+        wait_for_lease(&spools, opts.waits.lease, out).and_then(|()| no_other_daemon(&spools, None))
+    {
         clean(&ready);
         let restarted = restart_old(&layout, state, sys);
         return Err(format!("{why}; nothing was replaced{restarted}"));
@@ -1682,7 +1712,7 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
         // Only a service this install bootstrapped is booted out on failure,
         // never one it merely finds loaded.
         let mut bootstrapped = false;
-        let started = no_other_daemon(&spool, None)
+        let started = no_other_daemon(&spools, None)
             .and_then(|()| {
                 sys.bootstrap(&layout.agent.plist_path)
                     .map_err(|why| format!("the service could not be started: {why}"))
@@ -1934,6 +1964,67 @@ fn remove_file(path: &Path, dry_run: bool, out: &mut dyn Write) -> Result<(), St
     Ok(())
 }
 
+/// The uninstall up to its first removal: no daemon but the agent's holds a
+/// daemon lock in `spools`, a scan in progress is waited for, the service
+/// (`state`) is stopped, the lease is waited for again, and then no daemon
+/// at all may hold a daemon lock (one started by hand runs the programs
+/// about to be removed). A dry run says what it would do. Returns whether
+/// the uninstall goes on (a dry run that would stop here says so and ends).
+///
+/// # Errors
+/// What stopped it, and what was done.
+fn stop_for_uninstall(
+    opts: &UninstallOptions,
+    layout: &Layout,
+    sys: &mut dyn System,
+    state: Agent,
+    spools: &[PathBuf],
+    out: &mut dyn Write,
+) -> Result<bool, String> {
+    if let Err(why) = no_other_daemon(spools, state.pid()) {
+        if opts.dry_run {
+            let _ = writeln!(
+                out,
+                "Dry run: nothing is changed. An uninstall would stop here: {why}"
+            );
+            return Ok(false);
+        }
+        return Err(format!("{why}; nothing was changed"));
+    }
+    if opts.dry_run {
+        let _ = writeln!(out, "Dry run: nothing is changed. An uninstall would:");
+        let _ = writeln!(out, "  wait for a scan in progress, if any, to end");
+    } else {
+        wait_for_lease(spools, opts.lease_wait, out)
+            .map_err(|why| format!("{why}; nothing was changed: run the uninstall again later"))?;
+    }
+    if state.is_loaded() {
+        let wait = agent::EXIT_MARGIN + shutdown_wait(layout) + 30;
+        let _ = writeln!(
+            out,
+            "  stop the service (a scan in progress finishes first; up to {wait} s)"
+        );
+        if !opts.dry_run {
+            sys.bootout()
+                .map_err(|why| format!("the service could not be stopped: {why}"))?;
+            wait_unloaded(sys, Duration::from_secs(wait))
+                .map_err(|why| format!("{why}; nothing was removed"))?;
+        }
+    }
+    if !opts.dry_run {
+        wait_for_lease(spools, opts.lease_wait, out).map_err(|why| {
+            format!(
+                "{why}; the service is stopped, but nothing was removed: run the uninstall again \
+                 once the scan has ended"
+            )
+        })?;
+        no_other_daemon(spools, None).map_err(|why| {
+            format!("{why}; nothing was removed: run the uninstall again once it has ended")
+        })?;
+    }
+    Ok(true)
+}
+
 /// The spool folder the configuration names (`None`: none named, or no
 /// configuration: the default one). The file is read as the load reads it,
 /// but only `spool_dir` is taken (an engine reader whose programs are gone
@@ -2020,33 +2111,8 @@ pub fn uninstall(
     } else {
         Agent::Absent
     };
-    if opts.dry_run {
-        let _ = writeln!(out, "Dry run: nothing is changed. An uninstall would:");
-        let _ = writeln!(out, "  wait for a scan in progress, if any, to end");
-    } else {
-        wait_for_lease(&spools, opts.lease_wait, out)
-            .map_err(|why| format!("{why}; nothing was changed: run the uninstall again later"))?;
-    }
-    if state.is_loaded() {
-        let wait = agent::EXIT_MARGIN + shutdown_wait(&layout) + 30;
-        let _ = writeln!(
-            out,
-            "  stop the service (a scan in progress finishes first; up to {wait} s)"
-        );
-        if !opts.dry_run {
-            sys.bootout()
-                .map_err(|why| format!("the service could not be stopped: {why}"))?;
-            wait_unloaded(sys, Duration::from_secs(wait))
-                .map_err(|why| format!("{why}; nothing was removed"))?;
-        }
-    }
-    if !opts.dry_run {
-        wait_for_lease(&spools, opts.lease_wait, out).map_err(|why| {
-            format!(
-                "{why}; the service is stopped, but nothing was removed: run the uninstall again \
-                 once the scan has ended"
-            )
-        })?;
+    if !stop_for_uninstall(opts, &layout, sys, state, &spools, out)? {
+        return Ok(());
     }
     remove_file(&layout.agent.plist_path, opts.dry_run, out)?;
     for file in [layout.scand(), layout.bin.join(HELPER)]
