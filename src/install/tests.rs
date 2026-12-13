@@ -518,6 +518,65 @@ fn a_first_install_whose_start_fails_leaves_nothing_behind() {
 }
 
 #[test]
+fn an_earlier_versions_folder_with_no_service_installs_and_keeps_its_configuration() {
+    // The first install on a Mac that ran `scand daemon` by hand: no agent,
+    // a configuration, a certificate pin and a spool with an unpublished
+    // job from earlier versions, engine servers named in a build folder.
+    let mut r = rig();
+    let old_engines = r.scratch.path("checkout-engines");
+    fs::create_dir(&old_engines).unwrap();
+    executable(&old_engines.join("paddle-serve"), "#!/bin/sh\n");
+    let model = r.scratch.path("lm-studio-paddle");
+    paddle_model(&model);
+    let config = serde_json::json!({
+        "readers": [format!("engine:paddle#{}", model.display())],
+        "engine_dir": old_engines,
+        "dpi": 300,
+    })
+    .to_string();
+    configuration(&r.layout, &config);
+    let spool = r.layout.support.join("spool");
+    let job = spool.join("20250101-120000-1");
+    fs::create_dir_all(&job).unwrap();
+    fs::set_permissions(&spool, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(job.join("side-0001.jpg"), b"pages").unwrap();
+    let pin = r.layout.support.join("escl-pin.json");
+    fs::write(&pin, "{}").unwrap();
+    let mut opts = r.options();
+    opts.engines = vec![r.engines.join("paddle-serve"), r.engines.join("ovis-serve")];
+
+    let out = r.install(&opts).unwrap();
+    assert_eq!(r.fake.events, ["bootstrap new"], "nothing was stopped");
+    assert_eq!(fs::read_to_string(&r.layout.config).unwrap(), config);
+    assert!(out.contains("yours, unchanged"), "{out}");
+    assert!(job.join("side-0001.jpg").is_file() && pin.is_file());
+    assert!(out.contains("ran `scand daemon` by hand"), "{out}");
+    let again = r.install(&opts).unwrap();
+    assert!(again.contains("up to date"), "{again}");
+    assert!(!again.contains("by hand"), "{again}");
+
+    // A configuration of an earlier version that names engine readers but
+    // no engine_dir: the installed daemon would look beside itself, in
+    // `bin`, so it is refused before anything changes, saying what to add.
+    let mut r = rig();
+    let old = serde_json::json!({
+        "readers": [format!("engine:paddle#{}", model.display())],
+    })
+    .to_string();
+    configuration(&r.layout, &old);
+    let mut opts = r.options();
+    opts.engines = vec![r.engines.join("paddle-serve"), r.engines.join("ovis-serve")];
+    let err = r.install(&opts).unwrap_err();
+    assert!(err.contains("add \"engine_dir\""), "{err}");
+    assert!(
+        err.contains(&r.layout.engines.display().to_string()),
+        "{err}"
+    );
+    assert!(r.fake.events.is_empty() && !r.layout.scand().exists());
+    assert_eq!(fs::read_to_string(&r.layout.config).unwrap(), old);
+}
+
+#[test]
 fn a_scan_in_progress_is_waited_for_and_never_cut_off() {
     let mut r = rig();
     r.install(&r.options()).unwrap();

@@ -848,21 +848,43 @@ fn config_plan(
         }
         Err(e) => Err(format!("{}: {e}", layout.config.display())),
         Ok(_) => {
-            let names_installed =
-                read_regular_nofollow(&layout.config, crate::config::MAX_CONFIG_BYTES)
-                    .ok()
-                    .and_then(|bytes| Raw::from_json(&String::from_utf8_lossy(&bytes)).ok())
-                    .is_some_and(|raw| raw.engine_dir.as_deref() == Some(layout.engines.as_path()));
+            let named = read_regular_nofollow(&layout.config, crate::config::MAX_CONFIG_BYTES)
+                .ok()
+                .and_then(|bytes| Raw::from_json(&String::from_utf8_lossy(&bytes)).ok())
+                .map(|raw| raw.engine_dir);
             let mut flags = no_flags();
-            if names_installed {
-                flags.flags.engine_dir = Some(check.0.clone());
+            let mut hint = String::new();
+            match named {
+                Some(Some(dir)) if dir == layout.engines => {
+                    flags.flags.engine_dir = Some(check.0.clone());
+                }
+                // None named (a configuration of an earlier version): the
+                // installed daemon looks beside itself, in `bin`, not beside
+                // the program running this install.
+                Some(None) => {
+                    flags.flags.engine_dir = Some(layout.bin.clone());
+                    hint = format!(
+                        " (it names no engine_dir, so the installed daemon looks for the engine \
+                         servers beside itself in {}; the installed ones are in {}: add \
+                         \"engine_dir\": \"{}\")",
+                        layout.bin.display(),
+                        layout.engines.display(),
+                        layout.engines.display()
+                    );
+                }
+                _ => {}
             }
             load(&flags, Some(&layout.home))
                 .map(ConfigPlan::Existing)
                 .map_err(|e| {
+                    let hint = if e.to_string().contains("engine server") {
+                        hint.as_str()
+                    } else {
+                        ""
+                    };
                     format!(
-                        "the configuration {} is not usable: {e}; fix it and run the install \
-                         again (nothing was changed)",
+                        "the configuration {} is not usable: {e}{hint}; fix it and run the \
+                         install again (nothing was changed)",
                         layout.config.display()
                     )
                 })
@@ -1393,8 +1415,10 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
     let previous_plist = read_regular_nofollow(&layout.agent.plist_path, 1 << 20)
         .ok()
         .and_then(|b| String::from_utf8(b).ok());
-    let same_files = read_manifest(&layout)
-        .is_some_and(|m| installed_as_recorded(&m, &programs, &layout, identity.as_ref()));
+    let previous = read_manifest(&layout);
+    let same_files = previous
+        .as_ref()
+        .is_some_and(|m| installed_as_recorded(m, &programs, &layout, identity.as_ref()));
     let up_to_date = same_files
         && matches!(current, Some(Ok(_)))
         && obsolete.is_empty()
@@ -1433,7 +1457,7 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
         return Ok(());
     }
 
-    // 3. Stage every program beside its destination, signed.
+    // 4. Stage every program beside its destination, signed.
     program_dir(&layout.support, 0o700)?;
     program_dir(&layout.bin, 0o755)?;
     if programs.iter().any(|p| p.dest.starts_with(&layout.engines)) {
@@ -1466,7 +1490,7 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
         no_other_daemon(&spool, running).inspect_err(|_| clean(&ready))?;
     }
 
-    // 4. A scan in progress ends first; then the service stops.
+    // 5. A scan in progress ends first; then the service stops.
     wait_for_lease(&spool, opts.waits.lease, out).map_err(|why| {
         clean(&ready);
         format!("{why}; nothing was changed and the service runs on: run the install again later")
@@ -1499,7 +1523,7 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
         return Err(format!("{why}; nothing was replaced{restarted}"));
     }
 
-    // 5. Into place, keeping the previous set until the new one runs.
+    // 6. Into place, keeping the previous set until the new one runs.
     let mut undo = Undo::default();
     let placed = place(
         &programs,
@@ -1520,7 +1544,7 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
         ));
     }
 
-    // 6. Started, and seen running.
+    // 7. Started, and seen running.
     let mut pid = None;
     if opts.launchd && opts.start {
         let started = no_other_daemon(&spool, None)
@@ -1567,10 +1591,20 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
         opts,
         out,
     );
+    if previous.is_none() && pid.is_some() {
+        // The first install: a daemon started by hand from an earlier
+        // version holds no daemon lock, so the check above cannot see it.
+        let _ = writeln!(
+            out,
+            "\nIf you ran `scand daemon` by hand before, stop it now (Ctrl-C in its terminal): \
+             a daemon of an earlier version holds no daemon lock, so this install cannot see \
+             it, and both would watch the scanner."
+        );
+    }
     Ok(())
 }
 
-/// Step 5: the programs into place, the obsolete ones aside, the
+/// Step 6: the programs into place, the obsolete ones aside, the
 /// configuration if there is none, the plist; each recorded in `undo`.
 #[allow(clippy::too_many_arguments)]
 fn place(

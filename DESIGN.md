@@ -514,8 +514,9 @@ notifier, log), so tests drive it with a virtual clock and scripted timelines.
   destinations and, with a code-signing identity, signed under fixed
   identifiers: the configuration as it will be (the existing file, or the
   default to be written, resolved against a private folder of hard links to
-  the staged engine servers when it names the installed engine folder) must
-  load, and no daemon but the agent's may hold the spool's
+  the staged engine servers when it names the installed engine folder, and
+  against the installed `bin` when it names none, where the installed
+  daemon will look) must load, and no daemon but the agent's may hold the spool's
   daemon lock. (4) It waits (at most 600 s) for the worker lease to be free, stops the agent
   (`launchctl bootout`, which lets a scan finish within the shutdown wait),
   waits for launchd to say it is gone (an unclear answer is not "gone"), and
@@ -534,7 +535,10 @@ notifier, log), so tests drive it with a virtual clock and scripted timelines.
   renamed into place (read back only as a bounded regular file, never
   through a link); a second run is a no-op only if the installed bytes
   match it, the configuration is there and loads, no obsolete helper is
-  left, the plist is unchanged and the agent runs. Signing uses `security
+  left, the plist is unchanged and the agent runs. A first install (no
+  record before) that started the agent tells the owner to stop a daemon
+  started by hand: one of an earlier version holds no daemon lock, and the
+  install does not list processes. Signing uses `security
   find-identity -v -p codesigning` (valid identities only) and signs with
   the identity's hash; an explicit identity must match exactly one, and a
   keychain that cannot be asked is an error then and a stated fall-back to

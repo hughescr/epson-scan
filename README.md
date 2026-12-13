@@ -2237,6 +2237,21 @@ running it twice is harmless. A deleted configuration is written again, and
 a changed installed program is installed again. To update: `git pull &&
 ./install.sh`.
 
+The first install on a Mac where you ran `scand daemon` by hand: stop that
+daemon first (Ctrl-C in its terminal). A daemon of an earlier version holds
+no daemon lock, so the install cannot see it, and both would watch the
+scanner; a first install says so again at its end. The configuration, the
+certificate pin and the spool already in `~/Library/Application
+Support/scand/` stay as they are. Two things in an earlier configuration
+matter: engine readers without `#dir` now load from scand's model folder,
+which the install fills (from LM Studio's copy if it has the pinned files);
+and a configuration with engine readers but no `engine_dir` is refused
+before anything changes, because the installed daemon would look for the
+engine servers beside itself in `bin`: add `"engine_dir"` with the full path
+of `~/Library/Application Support/scand/engines` (the install's message
+gives it). One that names a build folder keeps using the engine servers
+there.
+
 ```sh
 ~/Library/Application\ Support/scand/bin/scand status       # what runs, the models, the log's last lines
 ~/Library/Application\ Support/scand/bin/scand status --verify   # and the models' SHA-256
