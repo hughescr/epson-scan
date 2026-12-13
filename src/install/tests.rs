@@ -706,6 +706,56 @@ fn a_scan_still_running_after_the_stop_keeps_the_old_programs_and_restarts_the_o
 }
 
 #[test]
+fn a_scan_in_the_spool_folder_the_service_started_with_is_waited_for_after_spool_dir_changed() {
+    let mut r = rig();
+    let first = r.scratch.path("spool-a");
+    configuration(
+        &r.layout,
+        &serde_json::json!({ "spool_dir": first }).to_string(),
+    );
+    r.install(&r.options()).unwrap();
+    let manifest: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&r.layout.manifest).unwrap()).unwrap();
+    assert_eq!(manifest["spool"], first.to_string_lossy().as_ref());
+    // spool_dir changed while the service runs with the first folder, whose
+    // worker scans: install and uninstall wait for it all the same.
+    fs::write(
+        &r.layout.config,
+        serde_json::json!({ "spool_dir": r.scratch.path("spool-b") }).to_string(),
+    )
+    .unwrap();
+    let held = lease::try_take(&lease::worker_lease(&first))
+        .unwrap()
+        .unwrap();
+    r.rebuild("#!/bin/sh\necho scand two\n");
+    r.fake.events.clear();
+    let err = r.install(&r.options()).unwrap_err();
+    assert!(err.contains("still in progress"), "{err}");
+    assert!(r.fake.events.is_empty(), "{:?}", r.fake.events);
+    assert_eq!(r.installed_text(), "#!/bin/sh\necho scand one\n");
+    let err = r.uninstall(&r.uninstall_options()).unwrap_err();
+    assert!(err.contains("still in progress"), "{err}");
+    assert!(r.layout.scand().exists());
+    // A configuration that does not load is said, and the recorded folder
+    // is still looked at.
+    fs::write(&r.layout.config, "{ not json").unwrap();
+    let mut out = Vec::new();
+    let err = super::uninstall(&r.uninstall_options(), &mut r.fake, &mut out).unwrap_err();
+    let out = String::from_utf8(out).unwrap();
+    assert!(err.contains("still in progress"), "{err}");
+    assert!(out.contains("cannot be used"), "{out}");
+    assert!(r.layout.scand().exists());
+    drop(held);
+    // The kept report covers the recorded folder too, with its jobs.
+    fs::create_dir(first.join("20261206-143012-ab12")).unwrap();
+    let out = r.uninstall(&r.uninstall_options()).unwrap();
+    assert!(
+        out.contains(&format!("{} (1 job(s) not yet published", first.display())),
+        "{out}"
+    );
+}
+
+#[test]
 fn another_daemon_on_the_spool_is_refused_before_anything_changes() {
     let mut r = rig();
     // A `scand daemon` run by hand (this process stands in for it).

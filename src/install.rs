@@ -257,12 +257,40 @@ impl Layout {
         dirs
     }
 
-    /// The spool folder, as the configuration names it (the default if the
-    /// configuration cannot be read): where the daemon's lock and the worker
-    /// lease are.
-    fn spool(&self) -> PathBuf {
-        load(&no_flags(), Some(&self.home))
-            .map_or_else(|_| self.support.join("spool"), |c| c.spool_dir)
+    /// The default spool folder.
+    fn default_spool(&self) -> PathBuf {
+        self.support.join("spool")
+    }
+
+    /// The spool folder the installed service was started with, as the
+    /// manifest records it.
+    fn recorded_spool(&self) -> Option<PathBuf> {
+        read_manifest(self)?["spool"]
+            .as_str()
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    }
+
+    /// The spool folders whose locks (the daemon's lock, the worker lease)
+    /// install and uninstall look at: the one the installed service was
+    /// started with, `configured` (the configuration's, when it loads), and
+    /// the default one; each once. A live daemon or worker uses one of them
+    /// even when `spool_dir` was changed after it started.
+    fn spools(&self, configured: Option<&Path>) -> Vec<PathBuf> {
+        let mut set: Vec<PathBuf> = Vec::new();
+        for dir in [
+            self.recorded_spool(),
+            configured.map(Path::to_path_buf),
+            Some(self.default_spool()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !set.contains(&dir) {
+                set.push(dir);
+            }
+        }
+        set
     }
 }
 
@@ -630,13 +658,15 @@ fn manifest_key(dest: &Path, layout: &Layout) -> String {
 }
 
 /// The record of an install: each installed file's source hash and the hash
-/// of the file as installed (after signing), and the identity it was signed
-/// with.
+/// of the file as installed (after signing), the identity it was signed
+/// with, and the spool folder the installed service runs with (where its
+/// locks are, whatever the configuration says later).
 fn manifest_json(
     programs: &[Program],
     installed: &[String],
     layout: &Layout,
     identity: Option<&Identity>,
+    spool: &Path,
 ) -> Value {
     let files: serde_json::Map<String, Value> = programs
         .iter()
@@ -652,6 +682,7 @@ fn manifest_json(
         "files": files,
         "identity": identity.map(|i| i.name.clone()),
         "identity_hash": identity.map(|i| i.hash.clone()),
+        "spool": spool.to_string_lossy(),
         "version": env!("CARGO_PKG_VERSION"),
     })
 }
@@ -1070,28 +1101,42 @@ fn wait_unloaded(sys: &mut dyn System, limit: Duration) -> Result<(), String> {
 }
 
 /// Wait (at most `limit`) until no job worker holds the worker lease of
-/// `spool`: no scan is feeding and no job's pages are being processed.
-fn wait_for_lease(spool: &Path, limit: Duration, out: &mut dyn Write) -> Result<(), String> {
-    let path = lease::worker_lease(spool);
+/// any of `spools`: no scan is feeding and no job's pages are being
+/// processed.
+fn wait_for_lease(spools: &[PathBuf], limit: Duration, out: &mut dyn Write) -> Result<(), String> {
     let until = Instant::now() + limit;
     let mut told = false;
     loop {
-        match lease::probe(&path) {
-            Ok(lease::State::Free) => return Ok(()),
-            Ok(lease::State::Held(pid)) => {
-                if !told {
-                    told = true;
-                    let _ = writeln!(
-                        out,
-                        "A scan or its processing is in progress (job worker{}); waiting for it \
-                         to end (up to {} s)...",
-                        pid.map_or_else(String::new, |p| format!(" process {p}")),
-                        limit.as_secs()
-                    );
-                    let _ = out.flush();
+        let mut held = None;
+        for spool in spools {
+            match lease::probe(&lease::worker_lease(spool)) {
+                Ok(lease::State::Free) => {}
+                Ok(lease::State::Held(pid)) => {
+                    held = Some((spool, pid));
+                    break;
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "the worker lease in {} cannot be looked at: {e}",
+                        spool.display()
+                    ));
                 }
             }
-            Err(e) => return Err(format!("the worker lease cannot be looked at: {e}")),
+        }
+        let Some((spool, pid)) = held else {
+            return Ok(());
+        };
+        if !told {
+            told = true;
+            let _ = writeln!(
+                out,
+                "A scan or its processing is in progress (job worker{}, spool folder {}); \
+                 waiting for it to end (up to {} s)...",
+                pid.map_or_else(String::new, |p| format!(" process {p}")),
+                spool.display(),
+                limit.as_secs()
+            );
+            let _ = out.flush();
         }
         if Instant::now() >= until {
             return Err(format!(
@@ -1568,6 +1613,9 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
             format!("{why} ({})", not_changed(models_said))
         })?;
     let spool = plan.config().spool_dir.clone();
+    // The locks are looked at in every folder a live daemon or worker may
+    // use: the recorded one, the configured one, the default one.
+    let spools = layout.spools(Some(&spool));
     let (xml, exit_timeout) =
         plist_for(plan.config().shutdown_wait.as_secs()).inspect_err(|_| clean(&ready))?;
     if opts.launchd && opts.start {
@@ -1575,7 +1623,7 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
     }
 
     // 5. A scan in progress ends first; then the service stops.
-    wait_for_lease(&spool, opts.waits.lease, out).map_err(|why| {
+    wait_for_lease(&spools, opts.waits.lease, out).map_err(|why| {
         clean(&ready);
         format!("{why}; nothing was changed and the service runs on: run the install again later")
     })?;
@@ -1601,7 +1649,7 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
             ));
         }
     }
-    if let Err(why) = wait_for_lease(&spool, opts.waits.lease, out) {
+    if let Err(why) = wait_for_lease(&spools, opts.waits.lease, out) {
         clean(&ready);
         let restarted = restart_old(&layout, state, sys);
         return Err(format!("{why}; nothing was replaced{restarted}"));
@@ -1666,6 +1714,7 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
             &installed,
             &layout,
             identity.as_ref(),
+            &spool,
         ))
         .unwrap_or_default()
         .as_bytes(),
@@ -1885,6 +1934,49 @@ fn remove_file(path: &Path, dry_run: bool, out: &mut dyn Write) -> Result<(), St
     Ok(())
 }
 
+/// The spool folder the configuration names (`None`: none named, or no
+/// configuration: the default one). The file is read as the load reads it,
+/// but only `spool_dir` is taken (an engine reader whose programs are gone
+/// does not hide it); a file that cannot be read, or a `spool_dir` that the
+/// load would refuse, is said on `out`, not taken for the default.
+fn configured_spool(layout: &Layout, out: &mut dyn Write) -> Option<PathBuf> {
+    let unknown = |why: &str, out: &mut dyn Write| {
+        let _ = writeln!(
+            out,
+            "warning: the configuration {} cannot be used ({why}), so the spool folder it names \
+             is not known; the recorded and the default ones are looked at",
+            layout.config.display()
+        );
+        None
+    };
+    match crate::config::read_raw(&layout.config) {
+        Ok(raw) => match raw.spool_dir {
+            Some(dir) if dir.is_absolute() => Some(dir),
+            Some(dir) => unknown(
+                &format!("spool_dir {} is not an absolute path", dir.display()),
+                out,
+            ),
+            None => None,
+        },
+        Err(crate::config::ConfigError::Read {
+            kind: io::ErrorKind::NotFound,
+            ..
+        }) => None,
+        Err(e) => unknown(&e.to_string(), out),
+    }
+}
+
+/// The jobs (not yet published) in the spool folder `dir`: its entries
+/// whose names do not start with a dot.
+fn spool_jobs(dir: &Path) -> usize {
+    fs::read_dir(dir).map_or(0, |entries| {
+        entries
+            .filter_map(Result::ok)
+            .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+            .count()
+    })
+}
+
 /// Remove `dir` if it is empty.
 fn remove_empty_dir(dir: &Path, dry_run: bool) {
     if !dry_run {
@@ -1916,7 +2008,11 @@ pub fn uninstall(
     };
     check_managed(&layout)?;
     let _models_lock = crate::models::begin_uninstall(&opts.home, opts.dry_run)?;
-    let spool = layout.spool();
+    // Every spool folder a live daemon or worker may use: the recorded one
+    // (read before the manifest goes), the configured one, the default. A
+    // configuration that does not load is said, not taken for the default.
+    let configured = configured_spool(&layout, out);
+    let spools = layout.spools(configured.as_deref());
     let state = if opts.launchd {
         sys.loaded().map_err(|e| {
             format!("cannot tell whether the service is loaded ({e}); nothing was changed")
@@ -1928,7 +2024,7 @@ pub fn uninstall(
         let _ = writeln!(out, "Dry run: nothing is changed. An uninstall would:");
         let _ = writeln!(out, "  wait for a scan in progress, if any, to end");
     } else {
-        wait_for_lease(&spool, opts.lease_wait, out)
+        wait_for_lease(&spools, opts.lease_wait, out)
             .map_err(|why| format!("{why}; nothing was changed: run the uninstall again later"))?;
     }
     if state.is_loaded() {
@@ -1945,7 +2041,7 @@ pub fn uninstall(
         }
     }
     if !opts.dry_run {
-        wait_for_lease(&spool, opts.lease_wait, out).map_err(|why| {
+        wait_for_lease(&spools, opts.lease_wait, out).map_err(|why| {
             format!(
                 "{why}; the service is stopped, but nothing was removed: run the uninstall again \
                  once the scan has ended"
@@ -1963,60 +2059,77 @@ pub fn uninstall(
     remove_empty_dir(&layout.bin, opts.dry_run);
     remove_empty_dir(&layout.engines, opts.dry_run);
     crate::models::uninstall(&opts.home, opts.dry_run, out)?;
-    let log = layout.agent.log_file();
     let pin = layout.support.join("escl-pin.json");
-    let spool_dir = layout.support.join("spool");
-    let jobs = fs::read_dir(&spool_dir).map_or(0, |entries| {
-        entries
-            .filter_map(Result::ok)
-            .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
-            .count()
-    });
-    if opts.purge {
-        for file in [
-            layout.config.clone(),
-            pin.clone(),
-            log.clone(),
-            crate::daemon::logfile::old_path(&log),
-        ] {
-            remove_file(&file, opts.dry_run, out)?;
-        }
-        remove_empty_dir(&layout.agent.log_dir, opts.dry_run);
-        if jobs == 0 && fs::symlink_metadata(&spool_dir).is_ok_and(|m| m.is_dir()) {
-            // Its locks first (nothing holds them now), then the folder if
-            // it is empty.
-            for name in [lease::DAEMON_LOCK, lease::WORKER_LEASE] {
-                remove_file(&spool_dir.join(name), opts.dry_run, &mut io::sink())?;
-            }
-            remove_empty_dir(&spool_dir, opts.dry_run);
-            let _ = writeln!(out, "  removed {}", spool_dir.display());
-        }
-        remove_empty_dir(&layout.support, opts.dry_run);
-    }
+    let purged = opts.purge && purge(&layout, &pin, opts.dry_run, out)?;
     let kept: &[&Path] = if opts.purge {
         &[]
     } else {
         &[&layout.config, &pin, &layout.agent.log_dir]
     };
-    list_kept(kept, &spool_dir, jobs, opts.purge, out);
+    let default_spool = layout.default_spool();
+    let spools: Vec<&Path> = spools
+        .iter()
+        .map(PathBuf::as_path)
+        .filter(|dir| !(purged && *dir == default_spool))
+        .collect();
+    list_kept(kept, &spools, out);
     Ok(())
 }
 
-/// What an uninstall leaves: `kept` (those there), the spool folder (with
-/// its unpublished jobs, or unless purged), and what is never touched.
-fn list_kept(kept: &[&Path], spool_dir: &Path, jobs: usize, purge: bool, out: &mut dyn Write) {
+/// What `--purge` removes besides: the configuration, the certificate pin
+/// `pin`, the logs, and the default spool folder if it holds no job and no
+/// process holds either of its locks (a held lock file is never unlinked):
+/// its locks, then the folder if it is empty. Only the default spool folder
+/// is scand's to remove. Returns whether it was removed.
+fn purge(layout: &Layout, pin: &Path, dry_run: bool, out: &mut dyn Write) -> Result<bool, String> {
+    let log = layout.agent.log_file();
+    for file in [
+        layout.config.clone(),
+        pin.to_path_buf(),
+        log.clone(),
+        crate::daemon::logfile::old_path(&log),
+    ] {
+        remove_file(&file, dry_run, out)?;
+    }
+    remove_empty_dir(&layout.agent.log_dir, dry_run);
+    let spool = layout.default_spool();
+    let free = |name: &str| matches!(lease::probe(&spool.join(name)), Ok(lease::State::Free));
+    let removed = spool_jobs(&spool) == 0
+        && fs::symlink_metadata(&spool).is_ok_and(|m| m.is_dir())
+        && free(lease::DAEMON_LOCK)
+        && free(lease::WORKER_LEASE);
+    if removed {
+        for name in [lease::DAEMON_LOCK, lease::WORKER_LEASE] {
+            remove_file(&spool.join(name), dry_run, &mut io::sink())?;
+        }
+        remove_empty_dir(&spool, dry_run);
+        let _ = writeln!(out, "  removed {}", spool.display());
+    }
+    remove_empty_dir(&layout.support, dry_run);
+    Ok(removed)
+}
+
+/// What an uninstall leaves: `kept` (those there), the spool folders
+/// (those there, each with its unpublished jobs), and what is never
+/// touched.
+fn list_kept(kept: &[&Path], spools: &[&Path], out: &mut dyn Write) {
     let _ = writeln!(out, "\nKept:");
     for path in kept.iter().filter(|p| p.exists()) {
         let _ = writeln!(out, "  {}", path.display());
     }
-    if jobs > 0 {
-        let _ = writeln!(
-            out,
-            "  {} ({jobs} job(s) not yet published: their pages are kept)",
-            spool_dir.display()
-        );
-    } else if !purge && spool_dir.exists() {
-        let _ = writeln!(out, "  {}", spool_dir.display());
+    for dir in spools.iter().filter(|d| d.exists()) {
+        match spool_jobs(dir) {
+            0 => {
+                let _ = writeln!(out, "  {}", dir.display());
+            }
+            jobs => {
+                let _ = writeln!(
+                    out,
+                    "  {} ({jobs} job(s) not yet published: their pages are kept)",
+                    dir.display()
+                );
+            }
+        }
     }
     let _ = writeln!(out, "  your documents (never touched)");
     let _ = writeln!(
@@ -2058,7 +2171,13 @@ pub fn status(home: &Path, launchd: bool, sys: &mut dyn System, out: &mut dyn Wr
         "not looked at (--home)".to_owned()
     };
     let _ = writeln!(out, "Service:       {service}");
-    let since = lease::held_since(&lease::daemon_lock(&layout.spool()));
+    // The running daemon's start: its lock, in whichever of the spool
+    // folders it may use.
+    let configured = configured_spool(&layout, &mut io::sink());
+    let since = layout
+        .spools(configured.as_deref())
+        .iter()
+        .find_map(|dir| lease::held_since(&lease::daemon_lock(dir)));
     let changed = fs::symlink_metadata(&layout.config)
         .ok()
         .and_then(|m| m.modified().ok())
