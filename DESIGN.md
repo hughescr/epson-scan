@@ -893,7 +893,13 @@ for the faint sides (below) and keeps the SHA-256 of the bytes it judged. A stop
 check (the pixel rule, Vision's reads, the show-through check) reads no
 more sides, drops none, records none as dropped and warns of none (the job
 is left for the next start). A side that
-cannot be judged, or a failed Vision call, keeps the side. The constants are
+cannot be judged, or a failed Vision call, keeps the side. Each side gets one
+line on stderr (the daemon's log) with what the check measured and decided:
+its paper level, the share of its pixels darker than the candidate threshold
+(and than the show-through threshold where that was asked), whether it is a
+candidate and has a partner, Vision's word count and how many of the words
+were judged bleed-through, the own-mark guard's result, and the branch that
+kept or dropped it; numbers and counts only (`scan/job.rs`, `Decided`). The constants are
 chosen from the geometry of a legal-size page at 300 dpi and are not yet tuned
 on real blank sides. A full-page flat tint looks blank to the rule and Vision
 does not catch it either.

@@ -67,19 +67,23 @@ use crate::vision;
 /// quarter of it.
 pub const SHOW_THROUGH_DARK_RATIO: f64 = 0.4;
 
+/// The pixel rule's settings for the pre-check ([`may_be_show_through`]):
+/// `params` with [`SHOW_THROUGH_DARK_RATIO`] in place of a larger dark
+/// ratio.
+#[must_use]
+pub fn faint_params(params: &Params) -> Params {
+    Params {
+        dark_ratio: params.dark_ratio.min(SHOW_THROUGH_DARK_RATIO),
+        ..*params
+    }
+}
+
 /// Whether a side (its grey thumbnail) may be blank apart from show-through:
-/// the pixel rule with [`SHOW_THROUGH_DARK_RATIO`] in place of the dark
-/// ratio calls it blank. A side the plain pixel rule calls blank always may.
+/// the pixel rule with [`faint_params`] calls it blank. A side the plain
+/// pixel rule calls blank always may.
 #[must_use]
 pub fn may_be_show_through(thumb: &GrayImage, params: &Params) -> bool {
-    assess(
-        thumb,
-        &Params {
-            dark_ratio: params.dark_ratio.min(SHOW_THROUGH_DARK_RATIO),
-            ..*params
-        },
-    )
-    .is_blank()
+    assess(thumb, &faint_params(params)).is_blank()
 }
 
 /// What the check found on one side.
@@ -119,6 +123,44 @@ impl Check {
             Self::InkLeft => Some("ink of its own"),
             Self::OwnMarks => Some("darkness show-through does not account for"),
             Self::NotJudged(_) => Some("could not be judged"),
+        }
+    }
+}
+
+/// What the own-mark guard ([`Cleared::own_marks`]) found on a side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Guard {
+    /// It was not asked: the outcome did not depend on it.
+    NotRun,
+    /// No mark of the side's own.
+    Clear,
+    /// A mark the show-through does not account for.
+    Marks,
+    /// The show-through relation could not be measured.
+    Failed,
+}
+
+/// A side's check with the counts behind it, for the log (counts only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SideCheck {
+    /// What the check found.
+    pub check: Check,
+    /// Vision's words on the side that the bleed-through rule confirmed as
+    /// show-through (0 when its sheet was not cleared).
+    pub confirmed: usize,
+    /// What the own-mark guard found.
+    pub guard: Guard,
+}
+
+impl SideCheck {
+    /// `check`, with no word confirmed and no guard: a side whose sheet was
+    /// not cleared.
+    #[must_use]
+    pub fn without_counts(check: Check) -> Self {
+        Self {
+            check,
+            confirmed: 0,
+            guard: Guard::NotRun,
         }
     }
 }
@@ -299,24 +341,40 @@ pub fn clear(files: [&[u8]; 2], pages: [&vision::Page; 2], dpi: f64) -> Cleared 
 
 /// Both sides of one sheet checked: a sheet that is not [`judgeable`] is not
 /// judged; else the sheet [`clear`]ed, and each side [`check_side`]d with its
-/// guard and the pixel rule's `params`.
+/// guard and the pixel rule's `params`; with the count of each side's words
+/// confirmed as show-through and what its guard found.
 #[must_use]
 pub fn check_sheet(
     files: [&[u8]; 2],
     pages: [&vision::Page; 2],
     dpi: f64,
     params: &Params,
-) -> [Check; 2] {
+) -> [SideCheck; 2] {
     if let Err(why) = judgeable(files, pages) {
-        return [0, 1].map(|_| Check::NotJudged(why.clone()));
+        return [0, 1].map(|_| SideCheck::without_counts(Check::NotJudged(why.clone())));
     }
     let cleared = clear(files, pages, dpi);
     [0, 1].map(|k| {
-        check_side(
-            &cleared.results[k],
-            || cleared.own_marks(k, params),
+        let guard = std::cell::Cell::new(Guard::NotRun);
+        let result = &cleared.results[k];
+        let check = check_side(
+            result,
+            || {
+                let marks = cleared.own_marks(k, params);
+                guard.set(match marks {
+                    Ok(true) => Guard::Marks,
+                    Ok(false) => Guard::Clear,
+                    Err(_) => Guard::Failed,
+                });
+                marks
+            },
             |bytes| passes_pixel_rule(bytes, params),
-        )
+        );
+        SideCheck {
+            check,
+            confirmed: result.removed.iter().filter(|&&removed| removed).count(),
+            guard: guard.get(),
+        }
     })
 }
 

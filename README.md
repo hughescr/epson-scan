@@ -1236,7 +1236,24 @@ read one after another), with the same verdicts in side order as one at a
 time, while the sides being decoded fit in 1 GiB of decoded pixels and
 256 MiB of file bytes; a side larger than that is tested alone. A failed
 test or a failed OCR keeps the side. The count and numbers of dropped sides
-go to stderr. A stop asked for during the pixel test, during or between
+go to stderr, and one line per side says what the check measured and
+decided, numbers and counts only:
+
+```
+side 2: blank check: paper 243, 0.0420 % darker than 80 % of it (a candidate is under 0.0100 %), 0.0000 % darker than 40 %, not a candidate, partner side 1, Vision 0 words, 0 judged bleed-through, kept: no Vision words to place the other side by
+```
+
+that is the paper level (the median grey level, 0 to 255), the share of
+pixels darker than the candidate threshold and the share a candidate must
+stay under, the share darker than the show-through threshold (40 %, asked
+only of a side that is not a candidate, with the show-through rule on),
+whether it is a candidate, its partner on the sheet (with the show-through
+rule on), how many words Vision found on it (when Vision read it), how many
+of them were judged bleed-through and what the own-mark guard found (where
+the show-through check judged it), and why it was kept or dropped (`kept:
+not a candidate`, `kept: Vision found words`, `kept: no word judged
+bleed-through`, `dropped: blank`, `dropped: show-through only`, and so on).
+No line is written when a stop ends the check. A stop asked for during the pixel test, during or between
 Vision's confirmation batches (at most 8 sides each) or during the
 show-through check ends the check: nothing is dropped or recorded as
 dropped, and the job is left for the next start. A batch whose answers are

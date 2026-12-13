@@ -84,7 +84,8 @@
 //! judged is kept, and so is a sheet whose side files are no longer the
 //! bytes Vision read and the pixel rule judged, or whose Vision answers do
 //! not match its pages one for one. Only side indices, counts and kinds are
-//! reported, never anything read from a page. A stop asked for during the
+//! reported, never anything read from a page; each side gets one line with
+//! what the check measured and decided (`Decided`). A stop asked for during the
 //! pixel rule, during or between the Vision reads or before a sheet's
 //! show-through check ends the check: nothing is dropped or recorded as
 //! dropped, and the job is deferred. The pages Vision read as scanned in the
@@ -238,6 +239,31 @@ enum Pixels {
     /// Ink of its own.
     Ink,
 }
+
+/// What the pixel rule measured on a side, for its log line.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Measured {
+    /// The rule with the run's settings ([`crate::blank::assess`]).
+    plain: blank::Verdict,
+    /// The rule with the show-through dark ratio
+    /// ([`show_through::faint_params`]), when it was asked: with the
+    /// show-through rule on, for a side that is not a candidate.
+    faint: Option<blank::Verdict>,
+}
+
+/// The pixel rule's answer on one side: what it says, the digest of the
+/// bytes judged (with the show-through rule on), and what it measured.
+type Judgement = (Pixels, Option<reuse::Digest>, Measured);
+
+/// The pixel rule's verdicts sorted ([`Job::sort_verdicts`]): the blank
+/// candidates, the faint sides, the digests of the bytes judged and what was
+/// measured, by side index.
+type Sorted = (
+    Vec<usize>,
+    Vec<usize>,
+    HashMap<usize, reuse::Digest>,
+    HashMap<usize, Measured>,
+);
 
 /// What the blank check decided.
 #[derive(Default)]
@@ -642,6 +668,7 @@ impl Job<'_, '_> {
     /// # Errors
     /// The message of a side whose Vision read did not answer in time (its
     /// reader may still be stuck: the job fails, see `vision::watch`).
+    #[allow(clippy::too_many_lines)] // the check's steps in order
     fn drop_blank_sides(&mut self, recognize: Recognize<'_>) -> Result<Checked, String> {
         if self.settings.blank_threshold <= 0.0 {
             return Ok(Checked::default());
@@ -669,8 +696,25 @@ impl Job<'_, '_> {
         if self.stopping() {
             return Ok(Checked::default());
         }
-        let (candidates, faint, judged_bytes) = self.sort_verdicts(&sides, verdicts);
+        let (candidates, faint, judged_bytes, measured) = self.sort_verdicts(&sides, verdicts);
         if self.settings.blank_check == BlankCheck::Pixels {
+            let none = HashMap::new();
+            self.say_decided(
+                &sides,
+                &params,
+                &Decided {
+                    pixels_only: true,
+                    show_through: false,
+                    measured: &measured,
+                    candidates: &candidates,
+                    faint: &[],
+                    partners: &HashMap::new(),
+                    pages: &none,
+                    blank: &candidates,
+                    checks: &HashMap::new(),
+                    dropped: &[],
+                },
+            );
             return Ok(Checked {
                 blank: candidates,
                 ..Checked::default()
@@ -717,7 +761,7 @@ impl Job<'_, '_> {
             .collect();
         // A stop asked for while Vision read: the job is deferred (the
         // caller sees the flag), nothing more is judged.
-        let dropped = if show_through && !self.stopping() && !judged.is_empty() {
+        let (dropped, checks) = if show_through && !self.stopping() && !judged.is_empty() {
             let found = Found {
                 judged: &judged,
                 pages: &pages,
@@ -726,8 +770,32 @@ impl Job<'_, '_> {
             };
             self.show_through_drops(&sides, &sheets, &found, &params)
         } else {
-            Vec::new()
+            (Vec::new(), HashMap::new())
         };
+        // One line per side, unless a stop came: what it found may be
+        // partial, and the next start checks again.
+        if !self.stopping() {
+            let partners: HashMap<usize, usize> = sides
+                .iter()
+                .filter_map(|s| Some((s.index, partner(s.index)?)))
+                .collect();
+            self.say_decided(
+                &sides,
+                &params,
+                &Decided {
+                    pixels_only: false,
+                    show_through,
+                    measured: &measured,
+                    candidates: &candidates,
+                    faint: &faint,
+                    partners: &partners,
+                    pages: &pages,
+                    blank: &blank,
+                    checks: &checks,
+                    dropped: &dropped,
+                },
+            );
+        }
         let read = pages
             .into_iter()
             .filter(|(i, _)| !blank.contains(i) && !dropped.contains(i))
@@ -740,25 +808,35 @@ impl Job<'_, '_> {
         })
     }
 
+    /// One line per side of `sides` on stderr: what the blank check found
+    /// and decided ([`Decided::line`]).
+    fn say_decided(&mut self, sides: &[SideRecord], params: &blank::Params, decided: &Decided<'_>) {
+        for side in sides {
+            self.say(&decided.line(side.index, params));
+        }
+    }
+
     /// The pixel rule's `verdicts` on `sides` (one each, in order) sorted:
-    /// the blank candidates and the faint sides, by index, and the digests
+    /// the blank candidates and the faint sides, by index, the digests
     /// of the bytes judged (the show-through rule), which the show-through
-    /// check binds its verdict to. A side that could not be judged is said
-    /// and kept.
+    /// check binds its verdict to, and what it measured on each side it
+    /// judged. A side that could not be judged is said and kept.
     fn sort_verdicts(
         &mut self,
         sides: &[SideRecord],
-        verdicts: Vec<Result<(Pixels, Option<reuse::Digest>), String>>,
-    ) -> (Vec<usize>, Vec<usize>, HashMap<usize, reuse::Digest>) {
+        verdicts: Vec<Result<Judgement, String>>,
+    ) -> Sorted {
         let mut candidates = Vec::new();
         let mut faint = Vec::new();
         let mut judged_bytes: HashMap<usize, reuse::Digest> = HashMap::new();
+        let mut measured: HashMap<usize, Measured> = HashMap::new();
         for (side, judged) in sides.iter().zip(verdicts) {
             match judged {
-                Ok((pixels, digest)) => {
+                Ok((pixels, digest, found)) => {
                     if let Some(digest) = digest {
                         judged_bytes.insert(side.index, digest);
                     }
+                    measured.insert(side.index, found);
                     match pixels {
                         Pixels::Blank => candidates.push(side.index),
                         Pixels::Faint => faint.push(side.index),
@@ -771,7 +849,7 @@ impl Job<'_, '_> {
                 )),
             }
         }
-        (candidates, faint, judged_bytes)
+        (candidates, faint, judged_bytes, measured)
     }
 
     /// Vision's page of each side of `wanted` (by index, in batches of
@@ -878,16 +956,18 @@ impl Job<'_, '_> {
     /// pipeline clears it and the side judged; [`show_through::drops`] keeps
     /// a sheet whole. A side that cannot be judged is kept; a stop asked for
     /// before a sheet or during the check judges no more and drops nothing.
-    /// The counts and kinds of what was found go to stderr.
+    /// The counts and kinds of what was found go to stderr. Returns the
+    /// sides to drop, and each judged side's check with its counts.
     fn show_through_drops(
         &mut self,
         sides: &[SideRecord],
         sheets: &[(usize, usize)],
         found_so_far: &Found<'_>,
         params: &blank::Params,
-    ) -> Vec<usize> {
+    ) -> (Vec<usize>, HashMap<usize, show_through::SideCheck>) {
         let Found { judged, blank, .. } = *found_so_far;
         let mut found: Vec<show_through::Judged> = Vec::new();
+        let mut counted: HashMap<usize, show_through::SideCheck> = HashMap::new();
         for &(front, back) in sheets {
             let wanted: Vec<usize> = [front, back]
                 .into_iter()
@@ -897,22 +977,23 @@ impl Job<'_, '_> {
                 continue;
             }
             if self.stopping() {
-                return Vec::new();
+                return (Vec::new(), HashMap::new());
             }
             let checks = self.check_sheet(sides, [front, back], &wanted, found_so_far, params);
-            for (k, (side, check)) in [front, back].into_iter().zip(checks).enumerate() {
+            for (k, (side, checked)) in [front, back].into_iter().zip(checks).enumerate() {
                 if wanted.contains(&side) {
                     found.push(show_through::Judged {
                         side,
                         partner: [front, back][1 - k],
-                        check,
+                        check: checked.check.clone(),
                     });
+                    counted.insert(side, checked);
                 }
             }
         }
         // A stop asked for during the check: nothing is dropped.
         if self.stopping() {
-            return Vec::new();
+            return (Vec::new(), HashMap::new());
         }
         let dropped = show_through::drops(&found, blank);
         let mut kinds: Vec<(&str, usize)> = Vec::new();
@@ -938,7 +1019,7 @@ impl Job<'_, '_> {
                 format!(", kept: {}", kept.join("; "))
             }
         ));
-        dropped
+        (dropped, counted)
     }
 
     /// The checks of a sheet's two sides (`sheet`: front, back, by index),
@@ -954,8 +1035,14 @@ impl Job<'_, '_> {
         wanted: &[usize],
         found: &Found<'_>,
         params: &blank::Params,
-    ) -> [show_through::Check; 2] {
-        let not_judged = |why: &str| sheet.map(|_| show_through::Check::NotJudged(why.to_owned()));
+    ) -> [show_through::SideCheck; 2] {
+        let not_judged = |why: &str| {
+            sheet.map(|_| {
+                show_through::SideCheck::without_counts(show_through::Check::NotJudged(
+                    why.to_owned(),
+                ))
+            })
+        };
         let [Some((front_read, front)), Some((back_read, back))] =
             sheet.map(|i| found.pages.get(&i))
         else {
@@ -968,7 +1055,8 @@ impl Job<'_, '_> {
             .zip(worded)
             .any(|(i, worded)| worded && wanted.contains(i))
         {
-            return sheet.map(|_| show_through::Check::NoWords);
+            return sheet
+                .map(|_| show_through::SideCheck::without_counts(show_through::Check::NoWords));
         }
         let mut files = Vec::with_capacity(2);
         for index in sheet {
@@ -1465,6 +1553,193 @@ impl Job<'_, '_> {
     }
 }
 
+/// What the blank check found and decided, for one log line per side
+/// ([`Decided::line`]): numbers and counts only, never page text.
+struct Decided<'a> {
+    /// `--blank-check pixels`: the pixel rule alone decided.
+    pixels_only: bool,
+    /// The show-through rule was on (`--blank-check show-through` with
+    /// `--bleed-through remove`).
+    show_through: bool,
+    /// What the pixel rule measured, by side index (none: it could not run).
+    measured: &'a HashMap<usize, Measured>,
+    /// The blank candidates.
+    candidates: &'a [usize],
+    /// The sides that are not candidates but have no ink darker than
+    /// show-through can be.
+    faint: &'a [usize],
+    /// The other face of each side's sheet, with the show-through rule on.
+    partners: &'a HashMap<usize, usize>,
+    /// Vision's page of each side it read.
+    pages: &'a HashMap<usize, (reuse::Digest, vision::Page)>,
+    /// The sides dropped as blank.
+    blank: &'a [usize],
+    /// The show-through check of each side it judged.
+    checks: &'a HashMap<usize, show_through::SideCheck>,
+    /// The sides dropped as blank apart from show-through.
+    dropped: &'a [usize],
+}
+
+impl Decided<'_> {
+    /// The log line of side `index`: the paper level, the share of pixels
+    /// darker than the candidate threshold (and than the show-through
+    /// threshold where it was asked), whether it is a candidate, its partner
+    /// (with the show-through rule on), Vision's word count and how many of
+    /// them were judged bleed-through, the own-mark guard where it ran, and
+    /// why it was kept or dropped.
+    fn line(&self, index: usize, params: &blank::Params) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        match self.measured.get(&index) {
+            Some(measured) => {
+                parts.extend(measures(measured, params));
+                parts.push(
+                    if self.candidates.contains(&index) {
+                        "candidate"
+                    } else {
+                        "not a candidate"
+                    }
+                    .to_owned(),
+                );
+            }
+            None => parts.push("not measured".to_owned()),
+        }
+        if self.show_through {
+            parts.push(match self.partners.get(&index) {
+                Some(partner) => format!("partner side {partner}"),
+                None => "no partner".to_owned(),
+            });
+        }
+        if let Some((_, page)) = self.pages.get(&index) {
+            let n: usize = page.lines.iter().map(|l| l.words.len()).sum();
+            parts.push(format!("Vision {n} {}", plural(n, "word", "words")));
+        }
+        if let Some(check) = self.checks.get(&index) {
+            parts.push(format!("{} judged bleed-through", check.confirmed));
+            match check.guard {
+                show_through::Guard::NotRun => {}
+                show_through::Guard::Clear => parts.push("guard: nothing of its own".to_owned()),
+                show_through::Guard::Marks => parts.push("guard: a mark of its own".to_owned()),
+                show_through::Guard::Failed => parts.push("guard: could not measure".to_owned()),
+            }
+        }
+        parts.push(self.reason(index));
+        format!("side {index}: blank check: {}", parts.join(", "))
+    }
+
+    /// Why side `index` was kept or dropped, in plain words, from the
+    /// branches the check took.
+    fn reason(&self, index: usize) -> String {
+        let Some(measured) = self.measured.get(&index) else {
+            return "kept: the pixel rule could not run".to_owned();
+        };
+        let candidate = self.candidates.contains(&index);
+        if self.pixels_only {
+            return if candidate {
+                "dropped: blank (the pixel rule alone)"
+            } else {
+                "kept: not a candidate"
+            }
+            .to_owned();
+        }
+        if self.blank.contains(&index) {
+            return "dropped: blank".to_owned();
+        }
+        if self.dropped.contains(&index) {
+            return "dropped: show-through only".to_owned();
+        }
+        let partner = self.partners.get(&index).filter(|_| self.show_through);
+        if !candidate && !self.faint.contains(&index) {
+            return if measured.faint.is_some() {
+                "kept: not a candidate, ink darker than show-through can be"
+            } else {
+                "kept: not a candidate"
+            }
+            .to_owned();
+        }
+        if !candidate && partner.is_none() {
+            return "kept: not a candidate, no partner side to judge show-through by".to_owned();
+        }
+        if !self.pages.contains_key(&index) {
+            return "kept: Vision could not read it".to_owned();
+        }
+        let Some(partner) = partner else {
+            return "kept: Vision found words".to_owned();
+        };
+        let Some(check) = self.checks.get(&index) else {
+            return "kept: not judged for show-through".to_owned();
+        };
+        match &check.check {
+            show_through::Check::Clean if self.blank.contains(partner) => {
+                "kept: show-through only, but its other side is dropped as blank".to_owned()
+            }
+            show_through::Check::Clean => {
+                "kept: show-through only, but so is its other side".to_owned()
+            }
+            show_through::Check::NoWords => {
+                "kept: no Vision words to place the other side by".to_owned()
+            }
+            show_through::Check::NoneConfirmed => "kept: no word judged bleed-through".to_owned(),
+            show_through::Check::InkLeft => {
+                "kept: ink left once the show-through is painted out".to_owned()
+            }
+            show_through::Check::OwnMarks => {
+                "kept: the own-mark guard found a mark of its own".to_owned()
+            }
+            show_through::Check::NotJudged(why) => {
+                format!("kept: the show-through check could not judge it ({why})")
+            }
+        }
+    }
+}
+
+/// What the pixel rule measured on a side, in words: the paper level, the
+/// share of the interior darker than the candidate threshold against the
+/// largest share a candidate may have, and the share darker than the
+/// show-through threshold where it was asked.
+fn measures(measured: &Measured, params: &blank::Params) -> Vec<String> {
+    let fraction = |verdict: &blank::Verdict| match *verdict {
+        blank::Verdict::Blank { dark_fraction, .. }
+        | blank::Verdict::Keep(blank::KeepReason::Ink { dark_fraction, .. }) => Some(dark_fraction),
+        blank::Verdict::Keep(_) => None,
+    };
+    let percent = |share: f64| share * 100.0;
+    match measured.plain {
+        blank::Verdict::Keep(blank::KeepReason::NoInterior) => {
+            vec!["no interior to measure".to_owned()]
+        }
+        blank::Verdict::Keep(blank::KeepReason::NotPaper { level }) => vec![
+            format!("paper {level}"),
+            format!("under {}: not paper", params.min_paper_level),
+        ],
+        blank::Verdict::Blank {
+            level,
+            dark_fraction,
+        }
+        | blank::Verdict::Keep(blank::KeepReason::Ink {
+            level,
+            dark_fraction,
+        }) => {
+            let mut parts = vec![
+                format!("paper {level}"),
+                format!(
+                    "{:.4} % darker than {:.0} % of it (a candidate is under {:.4} %)",
+                    percent(dark_fraction),
+                    percent(params.dark_ratio),
+                    percent(params.max_dark_fraction)
+                ),
+            ];
+            if let Some(faint) = measured.faint.as_ref().and_then(fraction) {
+                parts.push(format!(
+                    "{:.4} % darker than {:.0} %",
+                    percent(faint),
+                    percent(show_through::faint_params(params).dark_ratio)
+                ));
+            }
+            parts
+        }
+    }
+}
+
 /// The pixel rule ([`judge`]) on every side of `sides`, one verdict per side
 /// in their order, or why a side could not be judged. The sides are read
 /// from `spool` here, one after another, and judged (a decode and a
@@ -1478,7 +1753,7 @@ fn judge_sides(
     show_through: bool,
     workers: usize,
     stop: Option<&AtomicBool>,
-) -> Vec<Result<(Pixels, Option<reuse::Digest>), String>> {
+) -> Vec<Result<Judgement, String>> {
     judging::judge_sides_with(
         sides,
         &mut |side| spool.read_side(side).map_err(|e| e.to_string()),
@@ -1495,24 +1770,27 @@ fn judge_sides(
 /// or not. With `show_through` (the show-through rule is on) also whether a side
 /// that is not one has no ink darker than show-through can be (one decode
 /// and one thumbnail serve both), and the digest of the bytes judged, which
-/// the show-through check binds its verdict to.
-fn judge(
-    bytes: &[u8],
-    params: &blank::Params,
-    show_through: bool,
-) -> Result<(Pixels, Option<reuse::Digest>), String> {
+/// the show-through check binds its verdict to. With what it measured.
+fn judge(bytes: &[u8], params: &blank::Params, show_through: bool) -> Result<Judgement, String> {
     let image = DecodedImage::decode(bytes).map_err(|e| e.to_string())?;
     let thumb = image
         .thumbnail_gray(THUMB_SIDE)
         .map_err(|e| e.to_string())?;
-    let pixels = if blank::assess(&thumb, params).is_blank() {
+    let plain = blank::assess(&thumb, params);
+    let faint = (show_through && !plain.is_blank())
+        .then(|| blank::assess(&thumb, &show_through::faint_params(params)));
+    let pixels = if plain.is_blank() {
         Pixels::Blank
-    } else if show_through && show_through::may_be_show_through(&thumb, params) {
+    } else if faint.is_some_and(|f| f.is_blank()) {
         Pixels::Faint
     } else {
         Pixels::Ink
     };
-    Ok((pixels, show_through.then(|| reuse::digest(bytes))))
+    Ok((
+        pixels,
+        show_through.then(|| reuse::digest(bytes)),
+        Measured { plain, faint },
+    ))
 }
 
 /// The text of the first page, line by line: Vision's words as corrected,

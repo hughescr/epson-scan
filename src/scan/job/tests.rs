@@ -397,8 +397,16 @@ fn blank_sides_are_dropped_before_missed_word_recovery_which_never_sees_them() {
         .collect();
     assert_eq!(reported.len(), 2, "{}", on.stderr);
     assert!(!off.stderr.contains("missed words"), "{}", off.stderr);
+    // A dropped side has its blank check's line and no page summary.
     for blank in ["side 2:", "side 4:"] {
-        assert!(!on.stderr.contains(blank), "{}", on.stderr);
+        assert!(
+            on.stderr
+                .lines()
+                .filter(|l| l.starts_with(blank))
+                .all(|l| l.contains(": blank check: ") && l.ends_with("dropped: blank")),
+            "{}",
+            on.stderr
+        );
     }
 }
 
@@ -650,6 +658,127 @@ fn show_through_mode_drops_a_back_whose_only_words_are_the_front_showing_through
     let sides = manifest_in(dir).sides;
     assert!(!sides[0].blank && !sides[0].show_through);
     assert!(sides[1].blank && sides[1].show_through);
+}
+
+/// The line the blank check wrote for `side` (`side N: blank check: ...`).
+fn blank_line(stderr: &str, side: usize) -> &str {
+    let start = format!("side {side}: blank check: ");
+    let mut lines = stderr.lines().filter(|l| l.starts_with(&start));
+    let line = lines
+        .next()
+        .unwrap_or_else(|| panic!("no line for side {side}:\n{stderr}"));
+    assert!(lines.next().is_none(), "one line per side:\n{stderr}");
+    line
+}
+
+#[test]
+fn the_blank_check_logs_each_sides_numbers_and_why() {
+    // Show-through mode: the front is ink and kept; the back is a
+    // candidate, its words are the front showing through, the guard finds
+    // nothing, and it is dropped.
+    let (front, back) = sheet_with_show_through();
+    let vision = show_through_vision(&front, &back);
+    let d = dirs();
+    let spool = spool_with(&d.scratch, &[&front, &back], false);
+    let ran = run(spool, complete(), &show_through_settings(&d.out), &vision);
+    let first = blank_line(&ran.stderr, 1);
+    let second = blank_line(&ran.stderr, 2);
+    for (line, wanted) in [
+        (
+            first,
+            &[
+                "side 1: blank check: paper ",
+                " % darker than 80 % of it (a candidate is under 0.0100 %), ",
+                " % darker than 40 %, not a candidate, partner side 2, Vision 1 word, kept: not \
+                 a candidate, ink darker than show-through can be",
+            ][..],
+        ),
+        (
+            second,
+            &[
+                "side 2: blank check: paper ",
+                ", candidate, partner side 1, Vision 3 words, 3 judged bleed-through, guard: \
+                 nothing of its own, dropped: show-through only",
+            ][..],
+        ),
+    ] {
+        for part in wanted {
+            assert!(line.contains(part), "{part:?} in\n{line}");
+        }
+    }
+    // A candidate is not measured again at 40 %.
+    assert!(!second.contains("40 %"), "{second}");
+
+    // Strong show-through: not a candidate, but nothing darker than 40 % of
+    // the paper; Vision finds no word on it, so nothing places the front
+    // behind it, and it is kept.
+    let (front, back) = sheet_showing_through(0.3);
+    let vision = show_through_vision_seeing(
+        &front,
+        Sees::Lines(vec!["front".to_owned()]),
+        &back,
+        Sees::Lines(Vec::new()),
+    );
+    let d = dirs();
+    let ran = run(
+        spool_with(&d.scratch, &[&front, &back], false),
+        complete(),
+        &show_through_settings(&d.out),
+        &vision,
+    );
+    let second = blank_line(&ran.stderr, 2);
+    assert!(
+        second.contains(
+            " % darker than 40 %, not a candidate, partner side 1, Vision 0 words, \
+             0 judged bleed-through, kept: no Vision words to place the other side by"
+        ),
+        "{second}"
+    );
+
+    // `ocr`: no partner is named, and a candidate Vision finds words on is
+    // kept for them.
+    let (front, back) = sheet_with_show_through();
+    let vision = show_through_vision(&front, &back);
+    let d = dirs();
+    let mut ocr = show_through_settings(&d.out);
+    ocr.blank_check = BlankCheck::Ocr;
+    let ran = run(
+        spool_with(&d.scratch, &[&front, &back], false),
+        complete(),
+        &ocr,
+        &vision,
+    );
+    let second = blank_line(&ran.stderr, 2);
+    assert!(
+        second.ends_with(", candidate, Vision 3 words, kept: Vision found words"),
+        "{second}"
+    );
+    assert!(
+        blank_line(&ran.stderr, 1).ends_with(", not a candidate, kept: not a candidate"),
+        "{}",
+        ran.stderr
+    );
+
+    // `pixels`: the rule alone.
+    let d = dirs();
+    let mut pixels = settings(&d.out);
+    pixels.blank_check = BlankCheck::Pixels;
+    let ran = run(
+        spool_with(&d.scratch, &[TEXT_A, BLANK], false),
+        complete(),
+        &pixels,
+        &FakeVision::standard(),
+    );
+    assert!(
+        blank_line(&ran.stderr, 2).ends_with(", candidate, dropped: blank (the pixel rule alone)"),
+        "{}",
+        ran.stderr
+    );
+    assert!(
+        blank_line(&ran.stderr, 1).ends_with(", not a candidate, kept: not a candidate"),
+        "{}",
+        ran.stderr
+    );
 }
 
 #[test]
@@ -931,8 +1060,9 @@ fn a_removed_word_whose_place_could_not_all_be_painted_keeps_the_side() {
     assert_eq!(partly.report.kept_unpainted, 3);
     assert!(partly.painted.is_some());
     let params = crate::blank::Params::default();
-    let [_, check] =
+    let [_, checked] =
         show_through::check_sheet([&front, &back], [&pages[0], &pages[1]], 300.0, &params);
+    let check = checked.check;
     assert!(
         matches!(&check, show_through::Check::NotJudged(why) if why.contains("not all painted")),
         "{check:?}"
@@ -3056,7 +3186,7 @@ fn the_pixel_rule_judges_sides_in_parallel_with_the_verdicts_of_one_thread_in_or
         assert!(serial[2].is_err(), "{serial:?}");
         let pixels: Vec<super::Pixels> = serial
             .iter()
-            .filter_map(|v| v.as_ref().ok().map(|(p, _)| *p))
+            .filter_map(|v| v.as_ref().ok().map(|(p, _, _)| *p))
             .collect();
         assert!(pixels.contains(&super::Pixels::Blank), "{pixels:?}");
         assert!(pixels.contains(&super::Pixels::Ink), "{pixels:?}");
@@ -3064,7 +3194,7 @@ fn the_pixel_rule_judges_sides_in_parallel_with_the_verdicts_of_one_thread_in_or
         // faint sides, no digests.
         let digests = serial
             .iter()
-            .filter(|v| v.as_ref().is_ok_and(|(_, d)| d.is_some()))
+            .filter(|v| v.as_ref().is_ok_and(|(_, d, _)| d.is_some()))
             .count();
         if show_through {
             assert_eq!(digests, 11);
