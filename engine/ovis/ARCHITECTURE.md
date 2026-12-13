@@ -20,7 +20,8 @@ Speed and remaining work: sections 3.3, 4 and 6.
 
 ## 1. What the model is
 
-The checkpoint (`sahilchachra/ovisocr2-int8-mlx` in the LM Studio store,
+The checkpoint (`sahilchachra/ovisocr2-int8-mlx` at the revision pinned in
+the repository's `models.json`,
 `config.json` `architectures = Qwen3_5ForConditionalGeneration`) is a plain
 **Qwen3.5-0.8B** vision-language model after OCR post-training (SFT, RL,
 on-policy distillation; arXiv 2607.13639). It has **no Ovis visual embedding
@@ -1571,8 +1572,9 @@ $S/venv/bin/python -I ref/ovis_ref.py crossdecode $F/page_letter.jpg $F/page_den
   --vision-dir $S/vis_mixed --ref $S/refdump/bf16
 ```
 
-`OVIS_MODEL_DIR` overrides the model directory (default: the LM Studio store,
-opened read-only); `OVIS_REF_DIR` overrides the dump directory (default:
+`OVIS_MODEL_DIR` overrides the model directory (default: scand's model
+folder, `~/Library/Application Support/scand/models/ovis`, which
+`./install.sh` provisions; opened read-only); `OVIS_REF_DIR` overrides the dump directory (default:
 `engine-ovis/refdump` in the system temporary directory, the `$S/refdump`
 above). The reference dumps are not in the repository: they are made by the
 `ref/ovis_ref.py dump ... --f32` line above, which needs the Python oracle and

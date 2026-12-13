@@ -86,7 +86,8 @@ Built, with tests:
   status polling, the trigger driver, start-up recovery, the config file, a
   notifier, the job worker that holds what jobs load and ends after an idle
   time (`src/daemon/worker.rs`, `src/daemon/process_jobs.rs`), log rotation,
-  and the install, update and uninstall commands (`src/install.rs`);
+  and the install, update and uninstall commands (`src/install.rs`), with
+  the engines' pinned models (`models.json`, `src/models.rs`);
 - both local model engines (`engine/`), and their use as readers
   (`engine:paddle`, `engine:ovis`; `src/reader/engine.rs`, the batch lane in
   `src/pipeline/lane.rs`; see Local model engines);
@@ -466,7 +467,10 @@ notifier, log), so tests drive it with a virtual clock and scripted timelines.
   running writes on into the renamed file until it ends.
 - **Install.** `./install.sh` builds `scand` (and `scand-apple-name`),
   `paddle-serve` and `ovis-serve` and runs `scand install`
-  (`src/install.rs`): the programs go to `~/Library/Application
+  (`src/install.rs`): first the engines' models are found, verified and
+  referred to, or downloaded with consent (see Models under Local model
+  engines; a failure there stops the install before anything else changes);
+  the programs go to `~/Library/Application
   Support/scand/bin` and `…/engines` (stable paths, the executable keeps the
   name `scand`); they are staged beside their destinations and, with a
   code-signing identity (`--sign`, `SCAND_SIGN_IDENTITY`, or one named
@@ -478,10 +482,11 @@ notifier, log), so tests drive it with a virtual clock and scripted timelines.
   started (`launchctl enable`, `bootstrap gui/<uid>`). A record of the
   installed programs' source hashes and signing identity
   (`.installed.json`) makes a second run with nothing new a no-op.
-  `scand uninstall` boots the agent out and removes the plist and programs,
-  keeping the configuration, pin, spool and logs (`--purge` removes all but
-  a spool that holds jobs); `scand status` shows what runs and the log's
-  last lines. `--home DIR` installs below another folder and never runs
+  `scand uninstall` boots the agent out and removes the plist, programs and
+  scand's model folder (its clones and links only), keeping the
+  configuration, pin, spool and logs (`--purge` removes all but a spool that
+  holds jobs); `scand status` shows what runs, the models and the log's last
+  lines. `--home DIR` installs below another folder and never runs
   `launchctl`; the tests use it and a fake launchd.
 - **LaunchAgent.** `~/Library/LaunchAgents/com.hughescr.scand.plist` runs
   `scand daemon --log-file …` with `RunAtLoad`, `KeepAlive`
@@ -3521,10 +3526,12 @@ library) that the parity tests compare against. It is debt to retire.
 
 The reader specs are `engine:paddle` (block scope, prompt `OCR:`) and
 `engine:ovis` (page scope, the model card's prompt), each with an optional
-`#model-dir` after it. They are opt-in. The default model directory is where
-LM Studio downloads the model. LM Studio need not be installed or running when
-only engine readers are used; `lmstudio:` readers still work, and both kinds
-can be mixed (`src/reader/engine.rs`).
+`#model-dir` after it. They are opt-in. The default model directory is
+scand's model folder, `~/Library/Application Support/scand/models/<engine>`,
+which `scand install` provisions (see Models below); a missing one is a
+start-up error that names the fix (`./install.sh`). LM Studio need not be
+installed or running when only engine readers are used; `lmstudio:` readers
+still work, and both kinds can be mixed (`src/reader/engine.rs`).
 
 - **A child process.** Each engine is its own program, `paddle-serve` or
   `ovis-serve`, built from its GPL crate and never linked into `scand`. One
@@ -3843,6 +3850,63 @@ can be mixed (`src/reader/engine.rs`).
   exits without it; see The daemon). After a stop, no new batch starts and the
   queued items fail without a call.
 
+### Models (built)
+
+`models.json` pins each engine's model: the Hugging Face repository, the
+commit, and each file the engine loads with its size, SHA-256 and Hugging
+Face blob id (`mlx-community/PaddleOCR-VL-1.8-8bit` at `4c7db27f…`,
+`sahilchachra/ovisocr2-int8-mlx` at `71dfdc08…`). Those are the files in LM
+Studio's folders on the development Mac, on which every accuracy figure was
+measured: their SHA-256 match the LFS ids, and their git blob ids the small
+files' ids, of those revisions' file lists (`/api/models/<repo>/tree/<rev>`;
+for Ovis the two later commits list the same files, and the pin is the
+latest, which LM Studio downloaded). `scand install` provisions them
+(`src/models.rs`, `src/models/hub.rs`):
+
+- **One set of files.** It looks in scand's model folder, then LM Studio's
+  (`~/.lmstudio/models`, then `~/.cache/lm-studio/models`), then the Hugging
+  Face caches (`$HF_HUB_CACHE`, `$HF_HOME/hub`, `$XDG_CACHE_HOME/…`,
+  `~/.cache/huggingface/hub`; the pinned snapshot first). The first copy whose
+  every file has the pinned size and SHA-256 is used; scand's folder refers to
+  it file by file: an APFS clone (`clonefile`) on the same volume, kept only if
+  `F_LOG2PHYS_EXT` shows that it shares the source's blocks at its first,
+  middle and last byte, else a symbolic link (another volume, or no clones).
+  A clone survives the other tool deleting its copy; a link does not, and
+  `scand status` reports it broken. A clone is hashed after it is made, a
+  link's target in place; the entries are built in `.<name>.new-<pid>` and
+  swapped in with `renamex_np(RENAME_SWAP)`; `.scand-source.json` in the
+  folder records where they came from and how. The two models are searched
+  and hashed on two threads; the hashing (4 MiB reads, `ring`) took 0.4 s for
+  2.1 GB with the files in the file cache.
+- **Download.** Only for a model found nowhere, only by `scand install`, after
+  it says how much and where and the owner agrees (`--yes`, `--no-download`;
+  no terminal and no `--yes`: no download). The file list at the pinned
+  revision is checked first (a missing revision or a changed file is an error
+  naming the repository and revision; no mirror), and the free space. Files go
+  into the first hub cache in `huggingface_hub`'s layout (`blobs/<id>`,
+  relative `snapshots/<rev>/<path>` links; no ref for a commit), each under
+  the same `flock` that `huggingface_hub` takes (`.locks/…/<id>.lock`), through
+  `<id>.incomplete` (opened with `O_NOFOLLOW`, never through a link; the
+  tree's folders are refused if they are links), counted and hashed as the
+  bytes arrive and renamed only when size and SHA-256 match. `/usr/bin/curl`
+  runs with a fixed argument vector: `-q` (no `.curlrc`), `--fail`,
+  `--proto =https --proto-redir =https --tlsv1.2`, `--continue-at` to
+  resume, output to a pipe this program reads; no token is read or sent, and
+  trust comes from the pinned SHA-256, not from the host. Up to four
+  attempts per file, resuming; a resumed file that does not verify is fetched
+  again from the start once; a fresh one that does not verify is deleted and
+  is an "upstream changed" error. An interrupted run keeps the partial file
+  for the next one.
+- **Status, uninstall.** `scand status` (and `scand doctor`) check entries,
+  link targets, sizes and the recorded revision; `--verify` hashes too.
+  `scand uninstall` removes scand's model folder without following a link
+  (`remove_dir_all` does not), so LM Studio's files and the Hugging Face cache
+  are never touched.
+- **Manifest safety.** Model names, repositories and file paths are checked
+  when the manifest is read (relative, `/`-separated parts of letters, digits,
+  `.`, `_`, `-`, no `.` or `..`), since each becomes a path that is written
+  or a URL that is fetched.
+
 ### PaddleOCR-VL engine
 
 Built end to end: preprocessing, vision tower, projector and batched decoding,
@@ -3872,7 +3936,7 @@ crop below the model's documented minimum of 112,896 pixels) shortens one page
 of 12 letter blocks from about 3.0 s to 1.9 s at `--scale 0.6667` (about 200
 dpi) and 1.8 s at `--scale 0.5` (about 150 dpi). The capped timings for jobs of
 4 and 16 pages have not been re-measured. The engine's peak memory on a
-12-block page is 773 MB, because the weights are mapped from LM Studio's file;
+12-block page is 773 MB, because the weights are mapped from the model file;
 mlx-vlm peaks at 2203 MB. Load time is 0.05–0.19 s against 0.41 s
 (`engine/paddle/ARCHITECTURE.md`, section 6).
 

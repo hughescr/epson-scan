@@ -877,7 +877,8 @@ over a pipe and never linked into it; see
 Put `paddle-serve` and `ovis-serve` in the directory that holds `scand`, or
 name their directory with `--engine-dir DIR` (config key `engine_dir`, an
 absolute path; an empty or relative one is refused). A missing program or
-model is an error at start-up that names the path it looked for. The program
+model is an error at start-up that names the path it looked for (and, for
+the default model folder, the fix: run `./install.sh`). The program
 may be a symbolic link; it is resolved, and the resolved file must be a
 regular executable file owned by you or by root and not writable by its group
 or by others, in a directory with the same ownership and permissions.
@@ -887,10 +888,11 @@ or by others, in a directory with the same ownership and permissions.
     scand process --out out.pdf --engine-dir ~/bin/scand-engines \
         --reader engine:paddle --reader engine:ovis page1.jpg page2.jpg
 
-The model directory is the engine's default, where LM Studio downloads it
-(`~/.lmstudio/models/mlx-community/PaddleOCR-VL-1.8-8bit`,
-`~/.lmstudio/models/sahilchachra/ovisocr2-int8-mlx`), or another one after a
-`#`: `engine:ovis#/opt/models/ovisocr2-int8-mlx`. The directory needs
+The model directory is the engine's default, scand's model folder
+(`~/Library/Application Support/scand/models/paddle` and `…/models/ovis`),
+which `./install.sh` fills with the pinned files without copying them (see
+**Models** under "Install, update, uninstall"), or another one after a
+`#`: `engine:ovis#/opt/models/ovisocr2-int8-mlx`, used as it is. The directory needs
 `config.json`, `model.safetensors` and `tokenizer.json` (and, for PaddleOCR-VL,
 `preprocessor_config.json`); each must be a regular file (a symbolic link to
 one is followed; a FIFO or a device is refused), and is checked at start-up.
@@ -2124,31 +2126,38 @@ From a checkout, one command builds everything, installs or updates it, and
 ```sh
 ./install.sh                 # install, or update after `git pull`
 ./install.sh --dry-run       # say what it would do; change nothing
+./install.sh --yes           # download the models without asking, if needed
+./install.sh --no-download   # never download the models
 ```
 
 `install.sh` builds `scand` (with its name helper `scand-apple-name`),
 `paddle-serve` and `ovis-serve` in release mode and runs `scand install` with
 them. That command:
 
-1. puts the programs in `~/Library/Application Support/scand/bin/` (`scand`
+1. finds the engines' models and verifies them, refers to them from
+   `~/Library/Application Support/scand/models/` without copying them, and
+   downloads those it finds nowhere if you agree (see **Models** below). This
+   step runs every time, and if it fails nothing else is changed;
+2. puts the programs in `~/Library/Application Support/scand/bin/` (`scand`
    and `scand-apple-name`, which must sit beside it) and `…/engines/`
    (`paddle-serve`, `ovis-serve`). The paths stay the same from one update to
    the next, and the executable keeps its name, `scand` (Apple Vision's
    compiled model is kept under it);
-2. signs them with your code-signing identity, if there is one (see
+3. signs them with your code-signing identity, if there is one (see
    **Signing** below);
-3. stops the running service, if any (`launchctl bootout`): the daemon
+4. stops the running service, if any (`launchctl bootout`): the daemon
    finishes a scan in progress first, within its shutdown wait;
-4. moves the new programs into place, each in one step;
-5. writes `~/Library/Application Support/scand/config.json` if there is none:
+5. moves the new programs into place, each in one step;
+6. writes `~/Library/Application Support/scand/config.json` if there is none:
    the readers `engine:paddle` and `engine:ovis` and the engines' folder
    (`engine_dir`), nothing else; the scanner is found by its Bonjour
    announcement, so no address is needed (`scanner_address` stays optional).
    An existing configuration is never changed. Either way it must load, or
-   the service is not started and the command says what is wrong;
-6. writes `~/Library/LaunchAgents/com.hughescr.scand.plist` and starts the
+   the service is not started and the command says what is wrong (as it
+   does when the readers' models are missing);
+7. writes `~/Library/LaunchAgents/com.hughescr.scand.plist` and starts the
    service (`launchctl enable`, `launchctl bootstrap gui/<uid>`);
-7. prints what is installed, where the configuration and the log are, and
+8. prints what is installed, where the configuration and the log are, and
    which macOS questions to expect. It also warns if another `scand daemon`
    is running that the agent did not start (one you run by hand): stop it,
    or both watch the scanner.
@@ -2158,13 +2167,16 @@ installed last time and the service runs, it changes nothing and says so:
 running it twice is harmless. To update: `git pull && ./install.sh`.
 
 ```sh
-~/Library/Application\ Support/scand/bin/scand status       # what runs, the log's last lines
+~/Library/Application\ Support/scand/bin/scand status       # what runs, the models, the log's last lines
+~/Library/Application\ Support/scand/bin/scand status --verify   # and the models' SHA-256
 tail -f ~/Library/Logs/scand/scand.log                      # follow the log
 ~/Library/Application\ Support/scand/bin/scand uninstall    # remove the agent and the programs
 ~/Library/Application\ Support/scand/bin/scand uninstall --purge
 ```
 
-`scand uninstall` stops the service, removes the plist and the programs, and
+`scand uninstall` stops the service, removes the plist, the programs and
+scand's model folder (its clones and links; never the files a link points
+to, LM Studio's folders or the Hugging Face cache), and
 keeps the configuration, the certificate pin, the spool and the logs.
 `--purge` also removes the configuration, the pin and the logs; a spool that
 still holds jobs is always kept (their pages are not published yet). Your
@@ -2172,9 +2184,12 @@ documents are never touched. Both take `--dry-run`.
 
 `scand install` takes `--from DIR` (where the built `scand` is; default:
 beside the running program), `--engine FILE` (repeated; `paddle-serve` or
-`ovis-serve`), `--sign IDENTITY` or `--no-sign`, `--no-start`, `--dry-run`,
-and `--home DIR`, which installs below another folder to try it out and
-never touches launchd (`uninstall` and `status` take it too).
+`ovis-serve`), `--sign IDENTITY` or `--no-sign`, `--yes` or
+`--no-download`, `--no-start`, `--dry-run`, and `--home DIR`, which installs
+below another folder to try it out and never touches launchd (`uninstall`
+and `status` take it too); with `--home` the models are looked for and
+downloaded below that folder only, and the Hugging Face variables are
+ignored.
 
 What the agent does: launchd starts `scand daemon --log-file
 ~/Library/Logs/scand/scand.log` at login (`RunAtLoad`), in your graphical
@@ -2195,6 +2210,85 @@ a path that is not valid UTF-8 or holds a control character is refused,
 not altered; and `~/Library/LaunchAgents` or the log folder that is not
 owned by you or is writable by group or others, or a log file that is a
 symbolic link, is refused.
+
+### Models
+
+The engines read their models from `~/Library/Application
+Support/scand/models/paddle` and `…/models/ovis`. Which files, from which
+Hugging Face repository and commit, with which sizes and SHA-256, is pinned
+in [`models.json`](models.json); these are the files every accuracy figure
+in this README and in DESIGN.md was measured on:
+
+| Engine | Repository | Revision | Files | Size |
+|---|---|---|---|---|
+| `paddle` | `mlx-community/PaddleOCR-VL-1.8-8bit` | `4c7db27f2445` | `config.json`, `preprocessor_config.json`, `tokenizer.json`, `model.safetensors` | 1.10 GB |
+| `ovis` | `sahilchachra/ovisocr2-int8-mlx` | `71dfdc08b499` | `config.json`, `tokenizer.json`, `model.safetensors` | 1.02 GB |
+
+The files take about 2 GB and other tools often have them, so the install
+keeps one set on disk. Before it downloads anything it looks, in this order,
+for a copy whose every file has the pinned size and SHA-256:
+
+1. scand's model folder (an earlier install);
+2. LM Studio's folder, `~/.lmstudio/models/<owner>/<repo>`;
+3. LM Studio's older folder, `~/.cache/lm-studio/models/<owner>/<repo>`;
+4. the Hugging Face cache, `models--<owner>--<repo>/snapshots/<revision>/`
+   (the pinned revision first, then any other) in `$HF_HUB_CACHE`, else
+   `$HF_HOME/hub`, else `$XDG_CACHE_HOME/huggingface/hub`, else
+   `~/.cache/huggingface/hub` (searched as well when a variable names
+   another cache).
+
+A copy with any other bytes (another revision, a damaged or partial file) is
+not used, and the install says which file differs. llama.cpp's GGUF files
+are another format and are not looked for.
+
+A copy found elsewhere is not copied. On the same volume, each file in
+scand's folder is an APFS clone of the found file: a file of its own whose
+data blocks are the found file's, so the model takes no more space, and that
+keeps working if LM Studio deletes its copy or the Hugging Face cache is
+cleaned (the blocks are then scand's alone). `clonefile` never falls back to
+copying bytes, and the install keeps a clone only after the file system
+confirms that it shares the source's storage (`F_LOG2PHYS_EXT` at the first,
+middle and last byte): a silent second gigabyte cannot happen. On another
+volume (a copy on an external disk), or where cloning is impossible, the
+entry is a symbolic link to the found file: no extra space either, but it
+breaks when the disk is not attached or the file moves. A clone is hashed
+after it is made (the bytes checked are the bytes the engine reads), a
+link's target in place. The new entries are built beside the old folder and
+swapped in in one step, so an engine never sees a half-made folder.
+
+A model found nowhere is downloaded from huggingface.co at the pinned
+revision, and only by `scand install`: the daemon, its job worker and the
+engines never fetch anything. The install first says how much (about 2.1 GB
+for both models) and where, and asks; `--yes` downloads without asking (for
+scripts), `--no-download` never downloads, and without a terminal to ask on
+and without `--yes` nothing is downloaded. The files go into the Hugging Face
+cache in its own layout (`blobs/<id>`, and `snapshots/<revision>/<file>`
+linking to them; no `refs/` entry, as `huggingface_hub` does for a commit),
+so other tools reuse them, and scand's folder then clones them like any found
+copy. The install checks free space and upstream's file list at the pinned
+revision before it fetches a byte. Each file is fetched with `/usr/bin/curl`
+(HTTPS only, also after the redirect to Hugging Face's download network; no
+`~/.curlrc`, token or cookie) into `<id>.incomplete`, counted and hashed as
+it arrives, and gets its final name only when its size and SHA-256 are the
+pinned ones, so no tool ever reads an unverified file. An interrupted
+download resumes where it stopped on the next run (and is tried again a few
+times at once); a partial file that does not verify is fetched again from the
+start. A revision that is gone, or a file that is not the pinned one, is an
+error that names the repository and revision: there is no mirror. The trust
+is in the pinned SHA-256, not in the host.
+
+`scand status` shows each model: ready (as APFS clones, links, or files put
+there by hand, and where from), missing, or broken (a missing file, a link
+whose target is gone, a wrong size or revision), with the fix: run
+`./install.sh` again, which finds the files again or downloads them. It
+checks entries, link targets and sizes only; `scand status --verify` also
+hashes every file (measured: 0.4 s for both models, about 2.1 GB, with the
+files in the file cache; the install hashes the same way). `scand doctor`
+prints the same short report.
+
+`scand uninstall` (with or without `--purge`) removes scand's model folder:
+its clones and links, never what a link points to, never LM Studio's folders
+or the Hugging Face cache.
 
 ### Logs
 
@@ -3830,13 +3924,15 @@ Work this repository uses or adapts (the notices the licences require are in
 | Norbert Juffa's erff, <https://stackoverflow.com/a/35148199> | CC BY-SA 4.0 | through MLX, the erf of both engines' GELU |
 
 Models. The repository contains no model weights. The engines read weights
-that are downloaded separately (for example by LM Studio) and are governed by
-their own licences:
+that another tool such as LM Studio has downloaded, or that `scand install`
+downloads from Hugging Face, at the revisions pinned in
+[`models.json`](models.json) (see **Models** under "Install, update,
+uninstall"); they are governed by their own licences:
 
-- `sahilchachra/ovisocr2-int8-mlx` (Apache-2.0,
+- `sahilchachra/ovisocr2-int8-mlx` at revision `71dfdc08b499` (Apache-2.0,
   <https://huggingface.co/sahilchachra/ovisocr2-int8-mlx>), a conversion of
   `ATH-MaaS/OvisOCR2` (Apache-2.0), based on `Qwen/Qwen3.5-0.8B` (Apache-2.0,
   <https://huggingface.co/Qwen/Qwen3.5-0.8B>).
-- `mlx-community/PaddleOCR-VL-1.8-8bit` (Apache-2.0,
-  <https://huggingface.co/mlx-community/PaddleOCR-VL-1.8-8bit>), a conversion
-  of `PaddlePaddle/PaddleOCR-VL-1.8` (Baidu, Apache-2.0).
+- `mlx-community/PaddleOCR-VL-1.8-8bit` at revision `4c7db27f2445`
+  (Apache-2.0, <https://huggingface.co/mlx-community/PaddleOCR-VL-1.8-8bit>),
+  a conversion of `PaddlePaddle/PaddleOCR-VL-1.8` (Baidu, Apache-2.0).

@@ -79,8 +79,9 @@ erff polynomial, Norbert Juffa
 Models (not part of this repository)
 ------------------------------------
 
-The engines read model weights that are downloaded separately and are
-governed by their own licences:
+The engines read model weights that are downloaded separately (by another
+tool, or by scand install from Hugging Face at the revisions pinned in
+models.json) and are governed by their own licences:
 
   sahilchachra/ovisocr2-int8-mlx (Apache-2.0), a conversion of
   ATH-MaaS/OvisOCR2 (Apache-2.0), based on Qwen/Qwen3.5-0.8B (Apache-2.0).

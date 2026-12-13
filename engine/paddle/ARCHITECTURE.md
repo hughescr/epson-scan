@@ -10,9 +10,11 @@ techniques follow it. `scand` runs the engine as a separate process over a
 pipe (`paddle-serve`) and links none of its code. Other credits are in the
 repository's `NOTICE`.
 
-Model: `mlx-community/PaddleOCR-VL-1.8-8bit` as stored by LM Studio
-(`~/.lmstudio/models/mlx-community/PaddleOCR-VL-1.8-8bit`, read-only, mapped
-in place). 0.9 B parameters: a SigLIP-style vision tower (27 layers), a 2x2
+Model: `mlx-community/PaddleOCR-VL-1.8-8bit` at the revision pinned in the
+repository's `models.json`, by default from scand's model folder
+(`~/Library/Application Support/scand/models/paddle`, which `./install.sh`
+provisions; `PADDLE_MODEL_DIR` or `--model-dir` names another), read-only,
+mapped in place. 0.9 B parameters: a SigLIP-style vision tower (27 layers), a 2x2
 patch-merging projector, and an ERNIE-4.5-0.3B-style decoder (18 layers).
 
 ## 1. Forward pass, exactly as implemented
