@@ -1574,7 +1574,11 @@ $S/venv/bin/python -I ref/ovis_ref.py crossdecode $F/page_letter.jpg $F/page_den
 
 `OVIS_MODEL_DIR` overrides the model directory (default: scand's model
 folder, `~/Library/Application Support/scand/models/ovis`, which
-`./install.sh` provisions; opened read-only); `OVIS_REF_DIR` overrides the dump directory (default:
+`./install.sh` provisions; opened read-only, each pinned file once, and
+read and mapped from those descriptors; in scand's model folder each is
+first checked against what the install verified, by scand's
+`src/models/pin.rs` compiled in as `pin`, and a changed file is refused,
+naming `./install.sh`); `OVIS_REF_DIR` overrides the dump directory (default:
 `engine-ovis/refdump` in the system temporary directory, the `$S/refdump`
 above). The reference dumps are not in the repository: they are made by the
 `ref/ovis_ref.py dump ... --f32` line above, which needs the Python oracle and

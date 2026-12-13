@@ -469,7 +469,9 @@ notifier, log), so tests drive it with a virtual clock and scripted timelines.
   `paddle-serve` and `ovis-serve` and runs `scand install`
   (`src/install.rs`): first the engines' models are found, verified and
   referred to, or downloaded with consent (see Models under Local model
-  engines; a failure there stops the install before anything else changes);
+  engines; a failure there, or a model that the configured readers load from
+  scand's folder and that is still missing, stops the install before
+  anything else changes);
   the programs go to `~/Library/Application
   Support/scand/bin` and `…/engines` (stable paths, the executable keeps the
   name `scand`); they are staged beside their destinations and, with a
@@ -483,7 +485,9 @@ notifier, log), so tests drive it with a virtual clock and scripted timelines.
   installed programs' source hashes and signing identity
   (`.installed.json`) makes a second run with nothing new a no-op.
   `scand uninstall` boots the agent out and removes the plist, programs and
-  scand's model folder (its clones and links only), keeping the
+  what is scand's in its model folder (its recorded clones and links,
+  records and marked staging folders; anything else is kept and listed),
+  keeping the
   configuration, pin, spool and logs (`--purge` removes all but a spool that
   holds jobs); `scand status` shows what runs, the models and the log's last
   lines. `--home DIR` installs below another folder and never runs
@@ -3861,51 +3865,108 @@ measured: their SHA-256 match the LFS ids, and their git blob ids the small
 files' ids, of those revisions' file lists (`/api/models/<repo>/tree/<rev>`;
 for Ovis the two later commits list the same files, and the pin is the
 latest, which LM Studio downloaded). `scand install` provisions them
-(`src/models.rs`, `src/models/hub.rs`):
+(`src/models.rs`, `src/models/folder.rs`, `src/models/hub.rs`), and the
+engines check them when they load (`src/models/pin.rs`). The threat model
+is one user's Mac: accidents, stale state, ordinary tools working at the
+same time and a changed upstream, not a hostile process of the same user.
 
 - **One set of files.** It looks in scand's model folder, then LM Studio's
   (`~/.lmstudio/models`, then `~/.cache/lm-studio/models`), then the Hugging
-  Face caches (`$HF_HUB_CACHE`, `$HF_HOME/hub`, `$XDG_CACHE_HOME/…`,
-  `~/.cache/huggingface/hub`; the pinned snapshot first). The first copy whose
-  every file has the pinned size and SHA-256 is used; scand's folder refers to
-  it file by file: an APFS clone (`clonefile`) on the same volume, kept only if
-  `F_LOG2PHYS_EXT` shows that it shares the source's blocks at its first,
-  middle and last byte, else a symbolic link (another volume, or no clones).
-  A clone survives the other tool deleting its copy; a link does not, and
-  `scand status` reports it broken. A clone is hashed after it is made, a
-  link's target in place; the entries are built in `.<name>.new-<pid>` and
-  swapped in with `renamex_np(RENAME_SWAP)`; `.scand-source.json` in the
-  folder records where they came from and how. The two models are searched
-  and hashed on two threads; the hashing (4 MiB reads, `ring`) took 0.4 s for
-  2.1 GB with the files in the file cache.
+  Face caches (`$HF_HUB_CACHE`, `$HUGGINGFACE_HUB_CACHE`, `$HF_HOME/hub`,
+  `$XDG_CACHE_HOME/…`, `~/.cache/huggingface/hub`; the pinned snapshot
+  first; a cache inside scand's model folder is refused). The first copy
+  whose every file has the pinned size and SHA-256 is used; scand's folder
+  refers to it file by file: an APFS clone (`clonefile`, which never copies
+  bytes) on the same volume, else a symbolic link (another volume, or no
+  clones). `F_LOG2PHYS_EXT` at the first, middle and last byte of clone and
+  source is a sanity check, not a proof (a clone is kept only if those are
+  the same valid device offsets; unsampled blocks are not looked at). A clone
+  survives the other tool deleting its copy; a link does not, and `scand
+  status` reports it broken. Each entry is hashed through the descriptor of
+  the file the engine will open (the clone, or the link's target, with the
+  link checked to lead to it), and the descriptor's identity before and after
+  (size, `mtime`, device, inode; a file that changes while hashed is
+  refused) goes into `.scand-source.json` with the revision and each
+  SHA-256. The entries are built in `.<name>.new-<pid>` (holding the marker
+  `.scand-staging`) and swapped in with `renamex_np(RENAME_SWAP)`. The two
+  models are searched and hashed on two threads; the hashing (4 MiB reads,
+  `ring`) took 0.4 s for 2.1 GB with the files in the file cache. Only "no
+  valid copy found" leads to the download question: a folder of scand's that
+  cannot be made, exchanged or recorded, or a panic in the search, is an
+  error before anything is asked or fetched.
+- **Fail closed.** The readers of the configuration (or of the one an install
+  writes) that load from scand's folder (`engine:<name>` without `#dir`)
+  name the models the install must provide; one still missing (declined,
+  `--no-download`, no terminal) stops `scand install` before the programs or
+  the service are touched. An engine loading from scand's model folder
+  (however `--model-dir` names it) opens each pinned file once, compares the
+  record with the compiled manifest and each opened descriptor's identity
+  with the record (`fstat`, no hashing), and maps and reads those same
+  descriptors; any difference refuses the load, naming `./install.sh`. It
+  costs about 20 µs per model (measured: 44/33 µs to open the Paddle/Ovis
+  files, 62/50 µs to open and check them). `engine:<name>#dir`,
+  `PADDLE_MODEL_DIR` and `OVIS_MODEL_DIR` opt out of the pin.
+- **Only what is scand's.** The install replaces a model folder, and
+  uninstall removes entries from it, only when they are scand's: an entry
+  the record marks as a clone (a regular file with the recorded device and
+  inode) or a link (a symbolic link with the recorded target), the record
+  and its temporary copies, and a staging folder with the strict name
+  `.<model>.new-<digits>` that holds the marker. Files put there by hand
+  (recorded as `own` when they verify) and anything else are left and
+  listed; a model folder holding them is not replaced (the install stops
+  with an error naming them). Nothing is removed recursively, a folder only
+  when empty, and a failed removal is an error. Uninstall refuses, before
+  removing anything, if the support or model folder is a symbolic link or
+  not an owned folder.
+- **One lock.** The install's model step and the whole uninstall take one
+  `flock` (not waiting), `~/Library/Caches/scand/.scand-models.lock`, outside
+  every removed folder and never removed; after taking a lock (this one, or
+  a hub blob lock) the holder checks that the path still names the locked
+  file.
 - **Download.** Only for a model found nowhere, only by `scand install`, after
   it says how much and where and the owner agrees (`--yes`, `--no-download`;
-  no terminal and no `--yes`: no download). The file list at the pinned
-  revision is checked first (a missing revision or a changed file is an error
-  naming the repository and revision; no mirror), and the free space. Files go
-  into the first hub cache in `huggingface_hub`'s layout (`blobs/<id>`,
-  relative `snapshots/<rev>/<path>` links; no ref for a commit), each under
-  the same `flock` that `huggingface_hub` takes (`.locks/…/<id>.lock`), through
-  `<id>.incomplete` (opened with `O_NOFOLLOW`, never through a link; the
-  tree's folders are refused if they are links), counted and hashed as the
-  bytes arrive and renamed only when size and SHA-256 match. `/usr/bin/curl`
-  runs with a fixed argument vector: `-q` (no `.curlrc`), `--fail`,
-  `--proto =https --proto-redir =https --tlsv1.2`, `--continue-at` to
-  resume, output to a pipe this program reads; no token is read or sent, and
-  trust comes from the pinned SHA-256, not from the host. Up to four
-  attempts per file, resuming; a resumed file that does not verify is fetched
-  again from the start once; a fresh one that does not verify is deleted and
-  is an "upstream changed" error. An interrupted run keeps the partial file
-  for the next one.
-- **Status, uninstall.** `scand status` (and `scand doctor`) check entries,
-  link targets, sizes and the recorded revision; `--verify` hashes too.
-  `scand uninstall` removes scand's model folder without following a link
-  (`remove_dir_all` does not), so LM Studio's files and the Hugging Face cache
-  are never touched.
+  no terminal and no `--yes`: no download). The size counts only blobs whose
+  size and SHA-256 verify, less scand's resumable partial bytes; a blob that is
+  there and is not the pinned file is an error naming it, never overwritten. A
+  snapshot whose blobs all verify and that only lacks its links is relinked
+  without the network or a question. Free space is checked (an unknown figure
+  is stated) and again before each file. The file list at the pinned revision
+  is checked first (a missing revision or a changed file is an error naming
+  the repository and revision; no mirror). Files go into the first hub cache
+  in `huggingface_hub`'s layout (`blobs/<id>`, relative `snapshots/<rev>/<path>`
+  links; no ref for a commit), each fetched and linked under the same `flock`
+  that `huggingface_hub` takes (`.locks/…/<id>.lock`), held until the
+  snapshot entry is in place. The tree's folders, the two lock folders
+  included, are refused if they are links (a concurrent `mkdir` is fine). The
+  partial file is scand's own, `<id>.scand-partial` (never `huggingface_hub`'s
+  `.incomplete`): created exclusively, resumed only while it is a regular file
+  of this user with one link, renamed to the blob (never over one) only when
+  size and SHA-256 match and the path still names it. A snapshot entry
+  already leading to the pinned bytes (a link or a regular file) is kept; a
+  link that points nowhere, or a hub-made link to another blob, is replaced
+  through a new link renamed over it; anything else is an error.
+- **curl.** `/usr/bin/curl` runs with a fixed argument vector: `-q` (no
+  `.curlrc`), `--fail`, `--proto =https --proto-redir =https --tlsv1.2`,
+  `--max-time` (120 s plus one per 50 kB expected), `--continue-at` to
+  resume, output to a pipe this program reads; no token, cookie or `.netrc`.
+  Redirects may lead to any HTTPS host (no allow-list): content counts only
+  with the pinned SHA-256. The environment's proxy variables are honoured, as
+  `curl` does. A watchdog thread owns the child and kills and reaps it at the
+  limit (plus 15 s), when the sink refuses or fails, or on SIGINT/SIGTERM
+  during a transfer (handled only then; otherwise they keep their default
+  action). A failed local write (a full disk) is a local error that keeps the
+  partial file. Up to four failed transfers per file, resuming (a restart
+  from the start after a resumed file did not verify is not counted, and
+  happens once; it is asked first when it discards 16 MiB or more); a fresh
+  file that does not verify is deleted and is an "upstream changed" error.
+- **Status.** `scand status` (and `scand doctor`) check entries, link targets,
+  sizes, the recorded revision and the identities, as the engines do;
+  `--verify` hashes too.
 - **Manifest safety.** Model names, repositories and file paths are checked
   when the manifest is read (relative, `/`-separated parts of letters, digits,
-  `.`, `_`, `-`, no `.` or `..`), since each becomes a path that is written
-  or a URL that is fetched.
+  `.`, `_`, `-`, no `.` or `..`, no part beginning with `.scand-`, no two paths
+  equal or one the other's folder when case is ignored), since each becomes a
+  path that is written or a URL that is fetched.
 
 ### PaddleOCR-VL engine
 

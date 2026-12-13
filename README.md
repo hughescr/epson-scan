@@ -896,6 +896,10 @@ which `./install.sh` fills with the pinned files without copying them (see
 `config.json`, `model.safetensors` and `tokenizer.json` (and, for PaddleOCR-VL,
 `preprocessor_config.json`); each must be a regular file (a symbolic link to
 one is followed; a FIFO or a device is refused), and is checked at start-up.
+When the engine loads from scand's model folder, it also checks each file
+against what the install verified (see **Models**) and refuses one that
+changed since then, naming the fix (`./install.sh`); a folder named after a
+`#` is not checked against the pinned files.
 
 `scand` identifies the model by a fingerprint of its `config.json` and of the
 header of its `model.safetensors` (not the weights). The fingerprint is
@@ -2137,7 +2141,11 @@ them. That command:
 1. finds the engines' models and verifies them, refers to them from
    `~/Library/Application Support/scand/models/` without copying them, and
    downloads those it finds nowhere if you agree (see **Models** below). This
-   step runs every time, and if it fails nothing else is changed;
+   step runs every time. If it fails, or if a model that the configured
+   readers load from scand's model folder (`engine:paddle`, `engine:ovis`
+   without `#dir`) is still not there (a download declined, `--no-download`,
+   or no terminal to ask on), the command stops with an error and nothing
+   else is changed;
 2. puts the programs in `~/Library/Application Support/scand/bin/` (`scand`
    and `scand-apple-name`, which must sit beside it) and `…/engines/`
    (`paddle-serve`, `ovis-serve`). The paths stay the same from one update to
@@ -2153,8 +2161,7 @@ them. That command:
    (`engine_dir`), nothing else; the scanner is found by its Bonjour
    announcement, so no address is needed (`scanner_address` stays optional).
    An existing configuration is never changed. Either way it must load, or
-   the service is not started and the command says what is wrong (as it
-   does when the readers' models are missing);
+   the service is not started and the command says what is wrong;
 7. writes `~/Library/LaunchAgents/com.hughescr.scand.plist` and starts the
    service (`launchctl enable`, `launchctl bootstrap gui/<uid>`);
 8. prints what is installed, where the configuration and the log are, and
@@ -2175,8 +2182,7 @@ tail -f ~/Library/Logs/scand/scand.log                      # follow the log
 ```
 
 `scand uninstall` stops the service, removes the plist, the programs and
-scand's model folder (its clones and links; never the files a link points
-to, LM Studio's folders or the Hugging Face cache), and
+what is scand's in its model folder (see **Models**), and
 keeps the configuration, the certificate pin, the spool and the logs.
 `--purge` also removes the configuration, the pin and the logs; a spool that
 still holds jobs is always kept (their pages are not published yet). Your
@@ -2228,14 +2234,15 @@ The files take about 2 GB and other tools often have them, so the install
 keeps one set on disk. Before it downloads anything it looks, in this order,
 for a copy whose every file has the pinned size and SHA-256:
 
-1. scand's model folder (an earlier install);
+1. scand's model folder (an earlier install, or files you put there);
 2. LM Studio's folder, `~/.lmstudio/models/<owner>/<repo>`;
 3. LM Studio's older folder, `~/.cache/lm-studio/models/<owner>/<repo>`;
 4. the Hugging Face cache, `models--<owner>--<repo>/snapshots/<revision>/`
    (the pinned revision first, then any other) in `$HF_HUB_CACHE`, else
-   `$HF_HOME/hub`, else `$XDG_CACHE_HOME/huggingface/hub`, else
-   `~/.cache/huggingface/hub` (searched as well when a variable names
-   another cache).
+   `$HUGGINGFACE_HUB_CACHE`, else `$HF_HOME/hub`, else
+   `$XDG_CACHE_HOME/huggingface/hub`, else `~/.cache/huggingface/hub`
+   (searched as well when a variable names another cache). A cache inside
+   scand's model folder is refused.
 
 A copy with any other bytes (another revision, a damaged or partial file) is
 not used, and the install says which file differs. llama.cpp's GGUF files
@@ -2246,49 +2253,97 @@ scand's folder is an APFS clone of the found file: a file of its own whose
 data blocks are the found file's, so the model takes no more space, and that
 keeps working if LM Studio deletes its copy or the Hugging Face cache is
 cleaned (the blocks are then scand's alone). `clonefile` never falls back to
-copying bytes, and the install keeps a clone only after the file system
-confirms that it shares the source's storage (`F_LOG2PHYS_EXT` at the first,
-middle and last byte): a silent second gigabyte cannot happen. On another
-volume (a copy on an external disk), or where cloning is impossible, the
-entry is a symbolic link to the found file: no extra space either, but it
-breaks when the disk is not attached or the file moves. A clone is hashed
-after it is made (the bytes checked are the bytes the engine reads), a
-link's target in place. The new entries are built beside the old folder and
-swapped in in one step, so an engine never sees a half-made folder.
+copying bytes; that is what keeps a second gigabyte from appearing. As a
+sanity check, the install also asks the file system where the first, middle
+and last byte of the clone and of the source are on the disk
+(`F_LOG2PHYS_EXT`) and keeps the clone only if those are the same valid
+places; blocks in between are not looked at. On another volume (a copy on an
+external disk), or where cloning is impossible, the entry is a symbolic link
+to the found file: no extra space either, but it breaks when the disk is not
+attached or the file moves. Each entry is hashed through the file the engine
+will open (the clone itself, or the link's target), and its identity at that
+moment (size, modification time, device and inode) is written in the
+folder's record, `.scand-source.json`. The new entries are built in a
+staging folder beside the old one and swapped in in one step, so an engine
+never sees a half-made folder.
+
+When an engine loads from scand's model folder, it opens each file once,
+compares the identity of what it opened with the record and the pinned
+revision, and then loads from those same open files. A file changed,
+replaced or touched since the install (an LM Studio file that a link points
+to and that was replaced, say), a record of another revision, or no record is
+refused with the fix, `./install.sh`. This costs about 20 µs per model
+(measured on the two pinned models: opening the files took 44 µs and 33 µs,
+opening and checking them 62 µs and 50 µs); the full SHA-256 stays with the
+install and `scand status --verify`. It guards against accidents and stale
+files, not against a program that rewrites a file and restores its
+modification time. A folder named in the reader (`engine:<name>#/path`) or
+in `PADDLE_MODEL_DIR` / `OVIS_MODEL_DIR` is not checked.
+
+The install changes only what is scand's in that folder: it replaces a
+model's folder only if everything in it is a clone or link that scand made
+(as its record says) or the record itself. A model folder that holds files
+put there by hand that do not verify, or anything else scand did not make,
+or that is a symbolic link, stops the install with an error that names
+them; nothing in it is removed or replaced.
 
 A model found nowhere is downloaded from huggingface.co at the pinned
 revision, and only by `scand install`: the daemon, its job worker and the
-engines never fetch anything. The install first says how much (about 2.1 GB
-for both models) and where, and asks; `--yes` downloads without asking (for
-scripts), `--no-download` never downloads, and without a terminal to ask on
-and without `--yes` nothing is downloaded. The files go into the Hugging Face
-cache in its own layout (`blobs/<id>`, and `snapshots/<revision>/<file>`
-linking to them; no `refs/` entry, as `huggingface_hub` does for a commit),
-so other tools reuse them, and scand's folder then clones them like any found
-copy. The install checks free space and upstream's file list at the pinned
-revision before it fetches a byte. Each file is fetched with `/usr/bin/curl`
-(HTTPS only, also after the redirect to Hugging Face's download network; no
-`~/.curlrc`, token or cookie) into `<id>.incomplete`, counted and hashed as
-it arrives, and gets its final name only when its size and SHA-256 are the
-pinned ones, so no tool ever reads an unverified file. An interrupted
-download resumes where it stopped on the next run (and is tried again a few
-times at once); a partial file that does not verify is fetched again from the
-start. A revision that is gone, or a file that is not the pinned one, is an
-error that names the repository and revision: there is no mirror. The trust
-is in the pinned SHA-256, not in the host.
+engines never fetch anything. The install first says how much and where, and
+asks; `--yes` downloads without asking (for scripts), `--no-download` never
+downloads, and without a terminal to ask on and without `--yes` nothing is
+downloaded. The figure counts only what is not in the cache already: a blob
+counts as there only once its size and SHA-256 are checked, and a partial
+download of scand's counts with the bytes it holds. If the free space cannot
+be found out, the install says so; each file's space is checked again before
+it is fetched. A cache whose files are all there and verify, and whose
+snapshot only lacks its links, is linked again without the network or a
+question.
+
+The files go into the Hugging Face cache in its own layout (`blobs/<id>`,
+and `snapshots/<revision>/<file>` linking to them; no `refs/` entry, as
+`huggingface_hub` does for a commit), so other tools reuse them, and scand's
+folder then clones them like any found copy. scand never replaces a file in
+the cache: a blob or snapshot entry that is there and is not the pinned file
+is an error that names it, and only a snapshot link that points nowhere (or
+a hub-made link to another blob) is replaced, in one step. Each file is
+fetched with `/usr/bin/curl` (HTTPS only, also after redirects; no
+`~/.curlrc`, token, cookie or `.netrc`) into `<id>.scand-partial`, scand's
+own partial file (never another tool's), counted and hashed as it arrives,
+and gets its final name only when its size and SHA-256 are the pinned ones,
+so no tool ever reads an unverified file. Redirects may go to any HTTPS host
+(there is no list of hosts): what arrives counts only if it has the pinned
+SHA-256, so the trust is in the pin, not in the host. `curl` honours the
+proxy variables of the environment (`https_proxy`, `HTTPS_PROXY`,
+`ALL_PROXY`, `NO_PROXY`), with any credentials in them. Each transfer has a
+time limit in proportion to its size (two minutes plus a second per 50 kB),
+and Ctrl-C or `SIGTERM` during a transfer stops `curl` and keeps what was
+downloaded. An interrupted download resumes where it stopped on the next run
+(and is tried again at once, up to four failed transfers per file); a
+resumed file that does not verify is fetched again from the start once
+(asked first when that discards more than 16 MiB). A write that fails here
+(a full disk) keeps the partial file. A revision that is gone, or a file that
+is not the pinned one, is an error that names the repository and revision:
+there is no mirror.
 
 `scand status` shows each model: ready (as APFS clones, links, or files put
 there by hand, and where from), missing, or broken (a missing file, a link
-whose target is gone, a wrong size or revision), with the fix: run
-`./install.sh` again, which finds the files again or downloads them. It
-checks entries, link targets and sizes only; `scand status --verify` also
+whose target is gone, a wrong size or revision, a file changed since the
+install, as the engines check it), with the fix: run `./install.sh` again,
+which finds the files again or downloads them. `scand status --verify` also
 hashes every file (measured: 0.4 s for both models, about 2.1 GB, with the
 files in the file cache; the install hashes the same way). `scand doctor`
 prints the same short report.
 
-`scand uninstall` (with or without `--purge`) removes scand's model folder:
-its clones and links, never what a link points to, never LM Studio's folders
-or the Hugging Face cache.
+`scand uninstall` (with or without `--purge`) removes, from scand's model
+folder, only the clones and links its records say scand made (never what a
+link points to), its records, and its own staging folders, then each folder
+that is then empty. A file put there by hand, or anything else, is kept and
+listed. It refuses, before removing anything at all, when scand's support
+folder or model folder is a symbolic link or not a folder of yours. LM
+Studio's folders and the Hugging Face cache are never touched. An install's
+model step and an uninstall exclude each other (a lock in
+`~/Library/Caches/scand/`, which stays).
 
 ### Logs
 
