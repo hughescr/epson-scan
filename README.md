@@ -112,7 +112,15 @@ Vision's own, in block order. A per-page summary goes to stderr: words,
 replaced, disputed (and how many on a count), held (by the digit rule, or as dissimilar), discarded
 readings and why, readings kept re-ordered, the crops cut, and per reader the
 scope, calls made, calls failed, readings the guardrail dropped, readings kept
-re-ordered, and wall time. Details are in the module
+re-ordered, and wall time. A page reader is not asked about a page on which
+Vision found no word once the bleed-through step is done, when the page is
+sent to it after Vision answers (a side whose other side is checked for
+bleed-through, a turned or tagged page, a reader of reshaped pages): its
+reading could only confirm or dispute words the page does not have. Its
+line then says `not asked: Vision found no words to confirm or dispute`,
+which is no failure, and the other pages go in the same batches. A page
+sent while Vision reads it (stored upright, no other side to check) is read
+as before. Details are in the module
 docs of `src/pipeline.rs`.
 
 Stage timings go to stderr too (and to the daemon's log), numbers and reader

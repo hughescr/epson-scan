@@ -26,7 +26,12 @@
 //!    threads (see [`prepare`]), except the calls of a reader that takes
 //!    whole-document batches ([`Reader::batch_limit`], the local model
 //!    engines): it gets all of the document's items of its scope in batches,
-//!    on one extra thread that runs one batch at a time. Each reading is
+//!    on one extra thread that runs one batch at a time. A page that Vision
+//!    found no word on once the bleed-through step is done is left out of
+//!    the page items queued after Vision answers (`Run::wordless`): a page
+//!    reading only confirms or disputes Vision's words, so it could add
+//!    nothing; its summary says the reader was not asked
+//!    ([`ReaderStats::skipped`]: no call, no failure). Each reading is
 //!    cleaned by [`sanitise`] and
 //!    becomes a [`correct::Reading`]: a page reading spans every word, a block
 //!    reading only its block's words. A call that fails (or a crop that cannot
@@ -360,6 +365,11 @@ pub struct ReaderStats {
     /// page reader, the one call's time; for a block reader the calls
     /// overlap).
     pub wall: Duration,
+    /// The page reader was not asked about this page: Vision found no word
+    /// on it (after the bleed-through step), and a page reading can only
+    /// confirm or dispute Vision's words. Not a failure: no call, no
+    /// reading, no vote.
+    pub skipped: bool,
 }
 
 /// What cutting a page's block crops cost.
@@ -717,6 +727,14 @@ impl PageSummary {
             write!(f, "\n  page input ({}): {}", input.reader, input.detail)?;
         }
         for r in &self.readers {
+            if r.skipped {
+                write!(
+                    f,
+                    "\n  reader {} ({}): not asked: Vision found no words to confirm or dispute",
+                    r.reader, r.scope
+                )?;
+                continue;
+            }
             write!(
                 f,
                 "\n  reader {} ({}): calls {}, failed {}, discarded {}, re-ordered {}, wall {:.2}s",
@@ -1437,6 +1455,7 @@ fn reader_stats(
                 wall: first
                     .zip(last)
                     .map_or(Duration::ZERO, |(first, last)| last.saturating_sub(first)),
+                skipped: false,
             }
         })
         .collect()
@@ -2196,12 +2215,26 @@ struct Run<'q, 'a> {
     hints: &'q [Arc<PageHint>],
     /// Per reader position, whether it wants hints ([`Reader::wants_hints`]).
     wants_hints: &'q [bool],
+    /// Per page, whether Vision read it and found no word on it once the
+    /// bleed-through step was done: a page reading can only confirm or
+    /// dispute Vision's words (an insertion is never applied, and the
+    /// missed-words stage takes an `engine:ovis` reading as a witness only
+    /// next to a word of the text layer), so the page items queued from here
+    /// on leave such a page out. The items queued before Vision answered
+    /// are already on their way.
+    wordless: &'q [bool],
 }
 
 impl Run<'_, '_> {
     /// [`hint_for`] page `page` and reader `reader` of this run.
     fn hint(&self, reader: usize, page: usize) -> Option<Arc<PageHint>> {
         hint_for(self.hints, self.wants_hints, reader, page)
+    }
+
+    /// Whether `page` is [wordless](Run::wordless): its page readers are not
+    /// asked about it.
+    fn wordless(&self, page: usize) -> bool {
+        self.wordless.get(page).copied().unwrap_or(false)
     }
 }
 
@@ -2455,6 +2488,9 @@ struct PageNotes {
     strips: Vec<BlockStrips>,
     /// What each reader that asked for reshaped pages was sent.
     inputs: Vec<PageInput>,
+    /// The page readers not asked about the page (by position): Vision
+    /// found no word on it ([`Run::wordless`]).
+    skipped: Vec<usize>,
 }
 
 /// What each reader wants of its pages: its [`PagePolicy`], if it takes
@@ -3034,6 +3070,13 @@ where
         }
         drop(to_planner);
         let bytes = upright.all();
+        let wordless: Vec<bool> = recognized
+            .iter()
+            .map(|r| {
+                r.as_ref()
+                    .is_ok_and(|page| page.lines.iter().all(|l| l.words.is_empty()))
+            })
+            .collect();
 
         let run = Run {
             queue: &queue,
@@ -3048,6 +3091,7 @@ where
             bytes: &bytes,
             hints: &shown_hints,
             wants_hints: &wants_hints,
+            wordless: &wordless,
         };
         let shown_failed = if recognized.len() == images.len() {
             queue_shown_pages(
@@ -3061,6 +3105,20 @@ where
             Vec::new()
         };
         let mut notes: Vec<PageNotes> = images.iter().map(|_| PageNotes::default()).collect();
+        // The page readers each wordless page was not sent to: those that
+        // would have been sent it as shown or late, and every reader of
+        // reshaped pages.
+        for (page, note) in notes.iter_mut().enumerate() {
+            if !run.wordless(page) {
+                continue;
+            }
+            if recognized.len() == images.len() && (upright.shown[page] || upright.late[page]) {
+                note.skipped
+                    .extend(page_readers.iter().chain(&page_batchers));
+            }
+            note.skipped
+                .extend(reshaped_pages.iter().map(|&(reader, _, _)| reader));
+        }
         // The reshaping of the opted-in readers' pages runs beside the
         // cutting of the other readers' blocks (its own thread and its own
         // feed of the lane), so neither waits for the other.
@@ -3573,7 +3631,7 @@ fn queue_shown_pages<'a, B: AsRef<[u8]>>(
         return failed;
     }
     for (page, image) in images.iter().enumerate() {
-        if !(run.upright.shown[page] || run.upright.late[page]) {
+        if !(run.upright.shown[page] || run.upright.late[page]) || run.wordless(page) {
             continue;
         }
         let payload = match page_payload(page, image.as_ref(), run, &mut || feed.flush()) {
@@ -3682,6 +3740,11 @@ fn assemble(
                     prepared.summary.crops = crops;
                     prepared.summary.strips = notes.strips;
                     prepared.summary.page_inputs = notes.inputs;
+                    for &reader in &notes.skipped {
+                        if let Some(stats) = prepared.summary.readers.get_mut(reader) {
+                            stats.skipped = true;
+                        }
+                    }
                     prepared.summary.orientation = orientations.get(page).copied();
                     prepared.summary.bleed = bleed.get_mut(page).and_then(Option::take);
                     // The added words join the lines after the correction,

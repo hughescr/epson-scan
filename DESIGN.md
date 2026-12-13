@@ -2285,7 +2285,18 @@ forced turn). The superseded call still runs; its hint cell is closed when
 Vision answers, and the call as shown gets a cell of its own with the
 hint. A tagged or turned page is sent as shown, made by
 decoding it again; its working bytes (8 bytes a pixel) are reserved from
-the run's crop budget while it is made. `scan --blank-check ocr` (and
+the run's crop budget while it is made. A page that Vision read and found
+no word on once the bleed-through step is done is not sent to the page
+readers that would be sent it from then on (a page whose other side is
+checked for bleed-through, a tagged or turned page, and every page of a
+reader that asks for reshaped pages): a page reading can only confirm or
+dispute Vision's words (an insertion is never applied, and the
+missed-words stage takes an `engine:ovis` reading as a witness only next
+to a word of the text layer), so it could add nothing. The page summary's
+line for such a reader says `not asked: Vision found no words to confirm
+or dispute`; it counts no call and no failure, and the other pages go in
+the same batches. A page sent before Vision answered is read as before.
+`scan --blank-check ocr` (and
 `show-through`, the default) confirms a
 blank side with its first Vision pass, before the upside-down look: a side
 the pixel rule calls blank whose few marks Vision reads only the right way

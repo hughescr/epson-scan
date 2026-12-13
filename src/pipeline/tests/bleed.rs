@@ -321,6 +321,133 @@ fn the_painted_pages_are_kept_for_the_tiebreaker_only_when_asked_for() {
     }
 }
 
+/// A page reader: as a batch reader (as `engine:ovis` is) it records the
+/// first byte of each item of each batch call; as a reader of the pool it
+/// records the first byte of each page it reads. With a policy it asks for
+/// its pages reshaped (which the sheet cutter cannot do: they go as they
+/// are).
+struct Pages {
+    name: &'static str,
+    batch: Option<usize>,
+    policy: Option<crate::reader::PagePolicy>,
+    seen: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl Pages {
+    fn new(name: &'static str, batch: Option<usize>) -> Self {
+        Self {
+            name,
+            batch,
+            policy: None,
+            seen: Arc::default(),
+        }
+    }
+}
+
+impl Reader for Pages {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn scope(&self) -> Scope {
+        Scope::Page
+    }
+    fn batch_limit(&self) -> Option<usize> {
+        self.batch
+    }
+    fn page_policy(&self) -> Option<crate::reader::PagePolicy> {
+        self.policy
+    }
+    fn read(&self, image: &[u8], _media_type: &str) -> Result<String, ReadError> {
+        self.seen.lock().unwrap().push(vec![image[0]]);
+        Ok("alpha beta".to_owned())
+    }
+    fn read_batch(&self, items: &[crate::reader::BatchItem<'_>]) -> Vec<Result<String, ReadError>> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push(items.iter().map(|i| i.image[0]).collect());
+        items.iter().map(|_| Ok("alpha beta".to_owned())).collect()
+    }
+}
+
+#[test]
+fn a_page_with_no_words_left_after_the_bleed_through_step_is_not_sent_to_the_page_readers() {
+    // Two sheets: the first back's only word is the front showing through,
+    // the second back has a word of its own too. After the step the first
+    // back has no word: a page reading could only confirm or dispute words
+    // it does not have, so no page reader is asked about it (a batch reader,
+    // a reader of the pool, a batch reader of reshaped pages); the other
+    // three pages still go to each batch reader in one call.
+    let mut four = pages();
+    four.push(four[0].clone());
+    four.push(four[1].clone());
+    if let Ok(page) = &mut four[1] {
+        page.lines.retain(|l| l.text == "ghost");
+    }
+    let batcher = Pages::new("batcher", Some(8));
+    let pooled = Pages::new("pooled", None);
+    let reshaped = Pages {
+        policy: Some(crate::reader::PagePolicy {
+            compact: true,
+            glyph_px: 0,
+            max_pixels: 1 << 24,
+        }),
+        ..Pages::new("reshaped", Some(8))
+    };
+    let (batch_log, pool_log, reshape_log) = (
+        Arc::clone(&batcher.seen),
+        Arc::clone(&pooled.seen),
+        Arc::clone(&reshaped.seen),
+    );
+    let readers: Vec<Box<dyn Reader>> =
+        vec![Box::new(batcher), Box::new(pooled), Box::new(reshaped)];
+    let options = Options {
+        dpi: 300.0,
+        bleed_through: Some(Pairing::consecutive(4)),
+        ..Options::default()
+    };
+    let images = [vec![1u8], vec![2u8], vec![1u8], vec![2u8]];
+    let cutter = SheetCutter::new();
+    let prepared = prepare_with(&images, || four, &readers, &options, &cutter).unwrap();
+    assert!(words(&prepared[1]).is_empty());
+    assert_eq!(words(&prepared[3]), ["real"]);
+    // One batch call of the other three pages (the fronts as scanned, the
+    // second back as painted); the pool read the same three.
+    assert_eq!(*batch_log.lock().unwrap(), [vec![1, 1, PAINTED]]);
+    assert_eq!(*reshape_log.lock().unwrap(), [vec![1, 1, PAINTED]]);
+    let mut pooled_pages = pool_log.lock().unwrap().concat();
+    pooled_pages.sort_unstable();
+    assert_eq!(pooled_pages, [1, 1, PAINTED]);
+    for (n, page) in prepared.iter().enumerate() {
+        let readers = &page.summary.readers;
+        assert_eq!(readers.len(), 3);
+        if n == 1 {
+            // Not asked: no call, no failure, no reading.
+            assert!(
+                readers
+                    .iter()
+                    .all(|r| r.skipped && r.calls == 0 && r.failed == 0)
+            );
+            assert!(page.summary.discarded.is_empty());
+            let text = page.summary.to_string();
+            assert!(
+                text.contains(
+                    "reader batcher (page): not asked: Vision found no words to confirm or dispute"
+                ),
+                "{text}"
+            );
+            assert!(text.contains("reader pooled (page): not asked"), "{text}");
+        } else {
+            assert!(
+                readers
+                    .iter()
+                    .all(|r| !r.skipped && r.calls == 1 && r.failed == 0),
+                "{n}: {readers:?}"
+            );
+        }
+    }
+}
+
 /// The back's report, with its time taken out.
 fn back_report(pages: &[PreparedPage]) -> Report {
     Report {

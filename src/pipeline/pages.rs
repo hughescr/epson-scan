@@ -24,7 +24,8 @@
 //! found nothing safe to do, or the page could not be decoded or encoded) is
 //! sent exactly as the other page readers get it (its file, or the page as
 //! shown when its file is not shown as stored or it was turned); what was
-//! done to each page is noted for its summary.
+//! done to each page is noted for its summary. A page Vision found no word
+//! on is not sent at all ([`super::Run::wordless`]).
 //!
 //! Once the run's stop flag is set no further page is started: a page that
 //! was not started is handed to the lane as scanned, which fails it as
@@ -246,7 +247,8 @@ pub(super) fn queue_reshaped_pages<'a, B: AsRef<[u8]> + Sync>(
     notes: &mut [PageNotes],
 ) -> Vec<Done> {
     let threads = run.options.workers.clamp(1, MAX_THREADS);
-    let pages: Vec<usize> = (0..images.len()).collect();
+    // A page Vision found no word on is not sent ([`Run::wordless`]).
+    let pages: Vec<usize> = (0..images.len()).filter(|&p| !run.wordless(p)).collect();
     let mut failed = Vec::new();
     for &(reader, ref name, policy) in policed {
         for group in pages.chunks(feed.limit(reader).min(MAX_GROUP)) {

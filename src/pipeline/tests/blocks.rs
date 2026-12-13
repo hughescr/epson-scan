@@ -260,6 +260,7 @@ fn reader_stats_count_calls_failures_and_discards_and_time_the_wall() {
             discarded: 0,
             reordered: 0,
             wall: ms(40),
+            skipped: false,
         }
     );
     // Calls overlap: from the first start (10) to the last end (45).
@@ -273,6 +274,7 @@ fn reader_stats_count_calls_failures_and_discards_and_time_the_wall() {
             discarded: 0,
             reordered: 0,
             wall: ms(35),
+            skipped: false,
         }
     );
     // The garbage reading of block 0 is dropped by the guardrail; the call
@@ -287,6 +289,7 @@ fn reader_stats_count_calls_failures_and_discards_and_time_the_wall() {
             discarded: 1,
             reordered: 0,
             wall: ms(43),
+            skipped: false,
         }
     );
 }
@@ -315,6 +318,7 @@ fn a_configured_reader_with_no_calls_on_a_page_is_still_listed_with_its_scope() 
                 discarded: 0,
                 reordered: 0,
                 wall: Duration::ZERO,
+                skipped: false,
             },
             ReaderStats {
                 reader: "pg".into(),
@@ -324,6 +328,7 @@ fn a_configured_reader_with_no_calls_on_a_page_is_still_listed_with_its_scope() 
                 discarded: 0,
                 reordered: 0,
                 wall: Duration::ZERO,
+                skipped: false,
             },
         ]
     );
