@@ -1894,8 +1894,11 @@ runs until it gets `SIGTERM` or `SIGINT` (Ctrl-C) and does this:
    with a warning in the log.
 3. **Recovers.** Before discovery starts, in the start-up job worker, which
    a stop request interrupts between jobs and between processing phases, it
-   finishes the jobs that an earlier run of the daemon left in the spool. The
-   rules:
+   finishes the jobs that an earlier run of the daemon left in the spool. If
+   a job worker of an earlier run is still at work (a scan whose stop wait
+   ran out, see 6), it first waits for that worker to end, and the log says
+   so: the job that worker leaves is then finished at once, not left until
+   the next start. The rules:
    - Only jobs the daemon made (`origin` `daemon`) whose state is `open`
      are processed, each with the output folder, name and failure policy
      recorded in its own manifest. Jobs made by `scand scan`, and jobs that
@@ -1949,8 +1952,12 @@ runs until it gets `SIGTERM` or `SIGINT` (Ctrl-C) and does this:
    dispatched). A running scan is allowed to finish and release the scanner
    (up to `--shutdown-wait`, default and maximum 600 seconds); if it has not
    been processed yet, its spool stays on disk and the next start finishes
-   it. The job worker gets the stop too and ends after the job. A second
-   signal ends the process at once.
+   it. The job worker gets the stop too and ends after the job. A scan is
+   never cut off: if the wait runs out, the daemon ends and the worker goes
+   on alone (it takes its lost daemon as the same stop), finishes feeding,
+   leaves the pages for start-up recovery, and ends. A job worker that loses
+   its daemon in any other way (the daemon crashed or was killed) does the
+   same. A second signal ends the process at once.
 7. **Restarts when a job needs a fresh process.** Each Vision read has the
    time limit described in "When Vision does not answer" (`--vision-timeout`,
    config `vision_timeout_seconds`). A job whose read did not answer twice
@@ -1965,13 +1972,32 @@ runs until it gets `SIGTERM` or `SIGINT` (Ctrl-C) and does this:
    that ended during a job. If paper is still in the feeder, the restart
    waits until the feeder has been emptied, and the log says so. The new
    daemon's start-up worker finishes the job from the spool (see 3); a job
-   that hangs Vision twice is quarantined. If the restart itself fails, the
-   daemon ends with exit status 8, and launchd starts it again.
+   that hangs Vision twice is quarantined. Before it executes itself again
+   the daemon waits (at most 10 s) for its job workers to end and reaps
+   them. If the restart itself fails, the daemon ends with exit status 8,
+   and launchd starts it again.
+
+**One at a time.** While it works (from before a job contacts the scanner
+until its result is sent, and during start-up recovery) a job worker holds
+the *worker lease*, a lock file in the spool folder (`.worker.lock`); a
+worker that ends while it works holds it until it has ended. A job worker
+that cannot take it within 3 s does not contact the scanner (the job is
+refused, and the paper stays in the feeder); a start-up worker waits for it
+before recovery; `scand install` and `scand uninstall` wait for it before
+they stop or replace anything. The daemon holds a second lock there
+(`.daemon.lock`, with its process id) for as long as it runs, so a second
+daemon on the same spool refuses to start. Both are released by the system
+when their process ends, so a crash leaves no stale lock.
 
 **Models are loaded only while needed.** The daemon itself never loads Apple
 Vision or an engine. Every job runs in the job worker, a second process of
 the same executable (`scand worker`, which the daemon starts; it is not a
-command for people). When the scanner accepts a job's connection, the worker
+command for people). A new worker is sent nothing until it has said hello
+with the daemon's protocol version (within 30 s; a worker of another
+version, after the installed program was replaced, is ended unread and the
+daemon restarts); then it gets the daemon's configuration, as the daemon
+resolved it when it started, and its first job. When the scanner accepts a
+job's connection, the worker
 starts both engine servers and loads and checks Vision's model on threads
 of their own, so that all of it is ready while the scanner still feeds the
 first sheet; the job waits for nothing (a batch that came before its server
@@ -1987,13 +2013,14 @@ ahead of the pages in 0.56 s`) and when the worker ends (`no job for 60 s:
 the job worker ends, and with it the models it loaded`). Measured with the
 synthetic pages (six pages, a scanner on loopback sending a side every 4 s,
 both engines, idle time 20 s): the first job after the worker was released
-took 31.7 and 32.4 s from the end of the scan to the published PDF, a job
-with everything loaded 32.3 and 31.1 s, and one whose paper was loaded just
-as the worker was released 31.4 s and published normally; the engines were
-ready 0.2 s and Vision 0.6 s after the scan began. Idle, the daemon alone
-runs, with a footprint of 3 MB (10 MB resident); during a job the worker
-peaked at about 1.1 GB, `ovis-serve` at 3.1 GB and `paddle-serve` at 1.3 GB,
-all of it gone after the release (DESIGN.md, "The job worker").
+took 26.6 and 26.4 s from the end of the scan to the published PDF, a job
+with everything loaded 26.7 and 26.7 s, and one whose paper was loaded just
+as the worker was released 26.5 s and published normally; the engines were
+ready 0.2 to 0.4 s and Vision 0.6 to 0.8 s after the scan began. Idle, the
+daemon alone runs, with a footprint of about 3 MB (10 MB resident); during
+a job the worker peaked at about 1.1 GB, `ovis-serve` at 3.1 GB and
+`paddle-serve` at 1.4 GB, all of it gone after the release (DESIGN.md, "The
+job worker").
 
 **The certificate.** The scanner's HTTPS certificate is self-signed. The status
 client does not check names, dates or a certificate authority. Instead it
@@ -2116,6 +2143,14 @@ by you, not writable by group or others, and at most 256 KiB; its directory
 must be owned by you and not writable by group or others. Otherwise it is
 refused, not read.
 
+The daemon reads the file once, as it starts, and every job worker it starts
+gets that same configuration from it (a worker never reads the file). A
+change takes effect when the daemon starts again (its own restarts count):
+stop it with `launchctl kill TERM gui/$(id -u)/com.hughescr.scand` (a scan
+in progress finishes first) and start it again with `launchctl kickstart
+gui/$(id -u)/com.hughescr.scand`; logging out and in does the same. `scand
+status` says when the file changed after the running daemon started.
+
 ### Install, update, uninstall
 
 From a checkout, one command builds everything, installs or updates it, and
@@ -2127,35 +2162,62 @@ From a checkout, one command builds everything, installs or updates it, and
 ```
 
 `install.sh` builds `scand` (with its name helper `scand-apple-name`),
-`paddle-serve` and `ovis-serve` in release mode and runs `scand install` with
-them. That command:
+`paddle-serve` and `ovis-serve` in release mode, each into the `target`
+folder beside its sources whatever `CARGO_TARGET_DIR` says, and runs `scand
+install` with them. That command:
 
-1. puts the programs in `~/Library/Application Support/scand/bin/` (`scand`
-   and `scand-apple-name`, which must sit beside it) and `…/engines/`
-   (`paddle-serve`, `ovis-serve`). The paths stay the same from one update to
+1. checks everything it can before it touches the service, and changes
+   nothing if any of it fails: `HOME` is an absolute path; the folders it
+   manages (`~/Library/Application Support/scand` and its `bin`, `engines`
+   and `models`, `~/Library/Logs/scand`, `~/Library/LaunchAgents`) and the
+   plist are not symbolic links and are yours; the programs are executable
+   files and each is named once (the same engine twice is refused); no
+   destination is a link or a folder; the signing identity (see **Signing**
+   below); launchd answers clearly whether the service is loaded (an answer
+   it cannot give stops the install); the configuration as it will be loads
+   (yours, or the one it would write, checked with the engines it brings);
+   and no `scand daemon` that the agent did not start (one you run by hand)
+   holds the spool;
+2. copies the programs beside their places under temporary names and signs
+   them there with your code-signing identity, if there is one;
+3. waits until no scan is in progress (no job worker holds the worker
+   lease; at most 600 s, saying so), then stops the running service, if any
+   (`launchctl bootout`: the daemon finishes a scan that started meanwhile,
+   within its shutdown wait), waits until launchd says it is gone, and waits
+   for the lease again (a worker whose daemon's wait ran out finishes its
+   scan on its own). A scan still running after that wait is never cut off:
+   nothing is replaced, the old service is started again, and the install
+   fails, saying so; run it again later;
+4. moves the new programs into place, each in one step, keeping the previous
+   ones aside, and removes an installed name helper the new build does not
+   have (`~/Library/Application Support/scand/bin/`: `scand` and
+   `scand-apple-name`, which must sit beside it; `…/engines/`:
+   `paddle-serve`, `ovis-serve`). The paths stay the same from one update to
    the next, and the executable keeps its name, `scand` (Apple Vision's
    compiled model is kept under it);
-2. signs them with your code-signing identity, if there is one (see
-   **Signing** below);
-3. stops the running service, if any (`launchctl bootout`): the daemon
-   finishes a scan in progress first, within its shutdown wait;
-4. moves the new programs into place, each in one step;
 5. writes `~/Library/Application Support/scand/config.json` if there is none:
    the readers `engine:paddle` and `engine:ovis` and the engines' folder
    (`engine_dir`), nothing else; the scanner is found by its Bonjour
    announcement, so no address is needed (`scanner_address` stays optional).
-   An existing configuration is never changed. Either way it must load, or
-   the service is not started and the command says what is wrong;
-6. writes `~/Library/LaunchAgents/com.hughescr.scand.plist` and starts the
-   service (`launchctl enable`, `launchctl bootstrap gui/<uid>`);
+   An existing configuration is never changed;
+6. writes `~/Library/LaunchAgents/com.hughescr.scand.plist`, starts the
+   service (`launchctl enable`, `launchctl bootstrap gui/<uid>`) and waits
+   (at most 10 s) to see it running, with the same process a second later.
+   If it does not start, or any step after the stop fails, the previous
+   programs, plist and configuration are put back and the old service is
+   started again; the install fails, saying what happened. Only a confirmed
+   start writes the record of the install (`.installed.json`, through a new
+   private file renamed into place) and drops the previous programs;
 7. prints what is installed, where the configuration and the log are, and
-   which macOS questions to expect. It also warns if another `scand daemon`
-   is running that the agent did not start (one you run by hand): stop it,
-   or both watch the scanner.
+   which macOS questions to expect.
 
-When the programs, their signing identity and the plist are what was
-installed last time and the service runs, it changes nothing and says so:
-running it twice is harmless. To update: `git pull && ./install.sh`.
+When the programs (each installed file's bytes match the record, which
+holds their hashes after signing), their signing identity, the plist and an
+existing, loading configuration are what was installed last time, nothing
+is left to remove, and the service runs, it changes nothing and says so:
+running it twice is harmless. A deleted configuration is written again, and
+a changed installed program is installed again. To update: `git pull &&
+./install.sh`.
 
 ```sh
 ~/Library/Application\ Support/scand/bin/scand status       # what runs, the log's last lines
@@ -2164,11 +2226,17 @@ tail -f ~/Library/Logs/scand/scand.log                      # follow the log
 ~/Library/Application\ Support/scand/bin/scand uninstall --purge
 ```
 
-`scand uninstall` stops the service, removes the plist and the programs, and
-keeps the configuration, the certificate pin, the spool and the logs.
-`--purge` also removes the configuration, the pin and the logs; a spool that
-still holds jobs is always kept (their pages are not published yet). Your
-documents are never touched. Both take `--dry-run`.
+`scand uninstall` waits until no scan is in progress, stops the service,
+removes the plist and the programs, and keeps the configuration, the
+certificate pin, the spool and the logs. `--purge` also removes the
+configuration, the pin and the logs; a spool that still holds jobs is always
+kept (their pages are not published yet). It removes files only by their
+fixed names, in folders that are not symbolic links, after the same checks
+as the install; a scan still running after the stop leaves everything in
+place (run it again). Your documents are never touched. Both take
+`--dry-run`. `scand status` reads at most the log's last 64 KiB, never
+through a symbolic link, and shows nothing of a file that is not a regular
+file.
 
 `scand install` takes `--from DIR` (where the built `scand` is; default:
 beside the running program), `--engine FILE` (repeated; `paddle-serve` or
@@ -2178,8 +2246,8 @@ never touches launchd (`uninstall` and `status` take it too).
 
 What the agent does: launchd starts `scand daemon --log-file
 ~/Library/Logs/scand/scand.log` at login (`RunAtLoad`), in your graphical
-session only (`LimitLoadToSessionType` `Aqua`), with standard output and
-error in that file. It starts it again after a crash or an error exit, at
+session only (`LimitLoadToSessionType` `Aqua`); the daemon opens that file
+itself (see **Logs**). It starts it again after a crash or an error exit, at
 most once every 30 seconds (`KeepAlive` with `SuccessfulExit` false,
 `ThrottleInterval` 30); after a clean stop (a `SIGTERM`, exit status 0) it
 stays stopped. `ProcessType` is `Interactive`: launchd's default for an
@@ -2206,13 +2274,23 @@ Bonjour name) is logged as printable ASCII, with every other byte written as
 `\xNN` and at most 64 characters; the log writer also escapes every control
 character, so CR and LF never reach the file raw and one message is one
 line. In
-the foreground the lines go to stderr; under launchd they land in
-`~/Library/Logs/scand/scand.log`, together with the job worker's lines. With
-`--log-file FILE` naming that file (the agent passes it), the daemon keeps it
-to a bounded size: once it passes 10 MiB it becomes `scand.log.1` (an older
-`scand.log.1` is replaced) and a new `scand.log` begins, so the logs take at
-most about 20 MiB and no line is lost. A job worker that was running then
-writes its last lines to `scand.log.1`.
+the foreground the lines go to stderr. With `--log-file FILE` (the agent
+passes `~/Library/Logs/scand/scand.log`) the daemon opens that file itself
+as it starts, before it reads its configuration: the folder is created owner
+only (0700) if missing and must be yours and not writable by others; the
+file is created mode 0600, never opened through a symbolic link, and must be
+a regular file of yours with no other name (a wider mode is narrowed). A
+file that fails these checks stops the daemon with exit status 1.
+
+The daemon is the file's only writer: the job worker's lines (and the
+engine servers', which reach the worker) come to it through a pipe, and it
+writes each as one line. Once the file passes 10 MiB the daemon creates the
+next one first, then renames the file to `scand.log.1` (an older
+`scand.log.1` is replaced) and the new one to `scand.log`; each line is
+written whole before that, so the logs take at most about 20 MiB and no
+line is lost or split. If a step fails nothing moves, and the next line
+tries again. A job worker whose daemon is gone writes its last lines to
+the file itself.
 
 ### macOS permissions
 
@@ -2257,16 +2335,22 @@ name an identity, and otherwise keeps the linker's signature:
 
 - `--sign "NAME"`, or `SCAND_SIGN_IDENTITY="NAME"` in the environment (put it
   in your shell profile so that every `./install.sh` signs), uses that
-  identity from your keychain. `security find-identity -p codesigning` lists
-  them. An Apple Development certificate (free with an Apple ID in Xcode) or
-  a Developer ID Application certificate is the kind Apple says local network
+  identity from your keychain. `security find-identity -v -p codesigning`
+  lists the valid ones, which are the only ones considered. NAME must match
+  exactly one of them (or be its SHA-1 hash, the 40 hex digits that command
+  shows: use that when two identities share a name); the program is signed
+  with that hash. A keychain that cannot be asked is an error here. An
+  Apple Development certificate (free with an Apple ID in Xcode) or a
+  Developer ID Application certificate is the kind Apple says local network
   privacy tracks reliably.
 - Without either, an identity named `scand local signing` is used if your
-  keychain has one. No developer account is needed to make it, once: in
-  Keychain Access, Certificate Assistant, Create a Certificate…, name `scand
-  local signing`, identity type Self Signed Root, certificate type Code
-  Signing. Whether macOS's local network privacy honours a self-signed
-  identity as it does an Apple-issued one is not documented.
+  keychain has exactly one. No developer account is needed to make it, once:
+  in Keychain Access, Certificate Assistant, Create a Certificate…, name
+  `scand local signing`, identity type Self Signed Root, certificate type
+  Code Signing. Whether macOS's local network privacy honours a self-signed
+  identity as it does an Apple-issued one is not documented. If the keychain
+  cannot be asked, or has several by that name, the install says so and
+  keeps the linker's signature.
 - `--no-sign` keeps the linker's signature.
 
 The install never creates an identity or changes a system setting. After an
