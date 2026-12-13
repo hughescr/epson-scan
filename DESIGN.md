@@ -1060,10 +1060,13 @@ A published document is `YYYY-MM-DD <description>.pdf`. The date is
 the local calendar day on which the scan was made: the job's start, kept in
 its manifest, so a job a restart finishes keeps the day it was scanned and a
 scan finished after midnight keeps the day before. The description is a
-language model's answer: `<Sender> - <Title>` (`Northgate Federal Savings -
-Change to Branch Hours`), or `<Title>` when there is no sender in the name;
+language model's answer: `<Source> - <Title>` (`Northgate Federal Savings -
+Change to Branch Hours`), or `<Title>` when there is no source in the name;
 Apple's model on this Mac unless `--name-model` says otherwise (`none` turns it
-off). "Sender - Title" is shorter than "Title from Sender", and the hyphen
+off). The source is the organisation or person the document comes from: the
+sender of a letter, the shop of a receipt, the bank of a statement (often
+nothing is sent, so it is not called the sender). "Source - Title" is
+shorter than "Title from Source", and the hyphen
 between spaces breaks the two visibly. Whenever the model cannot name the
 document (off, unavailable, failed, refused, timed out, a rejected title, too
 little text, text too long for the model) there is no description and the
@@ -1077,12 +1080,12 @@ is removed from its title (Model-written names, below).
 The name is chosen after OCR and correction, and is the first of these that
 applies:
 
-1. The name the job already recorded in its manifest (its text, the sender
-   a model named, and its source: `explicit`, `model` or `default`), used
+1. The name the job already recorded in its manifest (its text, the source
+   a model named, and where the name came from: `explicit`, `model` or `default`), used
    exactly. A job recovered after a restart takes this path.
 2. `--name`, if given (refused if empty, holding `/`, `:` or a control
    character, starting with a dot, or over 200 bytes). No model is called.
-3. Unless `--name-model none`, the model's sender and title, which are the
+3. Unless `--name-model none`, the model's source and title, which are the
    description.
 4. No description: `YYYY-MM-DD Scan`.
 
@@ -1104,39 +1107,92 @@ keeps it within `DESCRIPTION_SOFT`, 45 (`scan::name::soft_room`; the file
 name's own room when that is smaller). The model is asked for a short title;
 a title over 45 characters is shortened, the model asked for at most 30
 (Model-written names, below); and only then, with the title final, the
-sender is placed beside it by code (`namegen::sender::place`): whole when
-`<Sender> - <Title>` is within 45 characters, else its short form when that
-is (`sender::short_form`: legal forms such as `Inc.`, `LLC`, `Ltd`, `GmbH`,
+source is placed beside it by code (`namegen::source::place`): whole when
+`<Source> - <Title>` is within 45 characters, else its short form when that
+is (`source::short_form`: legal forms such as `Inc.`, `LLC`, `Ltd`, `GmbH`,
 `P.C.` dropped from its end, nothing else changed, so `Department of Labor
 and Industries` has none), else none. The title always wins over the
-sender.
+source.
+
+**Generic titles.** A title that only says what kind of paper it is
+(`Statement`, `Receipt`, `Invoice 4471`) is of little use without the
+organisation it came from, so its source gets more room. The rule is
+`namegen::title::is_generic`, by words, letter case and punctuation aside
+and no model asked: a title is generic when it has at least one word of
+`title::KINDS` (words that name a kind of document: `statement`, `receipt`,
+`invoice`, `bill`, `notice`, `letter`, `order`, `summary`, `confirmation`,
+`reminder`, `minutes`, `stub` and the like, 73 in all) and every other word
+is a word of `title::QUALIFIERS` (words any organisation's document of that
+kind could have: `account`, `monthly`, `annual`, `purchase`, `payment`,
+`sales`, `customer`, `important`, `past`, `due`, `your`, `no` and the like,
+62 in all), a connecting word (`of`, `for`, `the`) or a number of digits
+only, but not a number right after `form` (`Form 1098` names which form).
+So `Statement of account`, `Receipt for purchase`, `Order Confirmation`,
+`Invoice No. 2025-118` and `Remittance stub` are generic; `Credit Card
+Statement`, `Disconnection Notice`, `Earnings statement`, `Form 1099-INT`
+(`int`), `Notice CP2000` (`cp2000`) and a title in another language
+(`Facture`) are not. The lists are English and short on purpose: a word
+they lack makes a title specific, so the rule errs towards the 45
+characters. Beside a generic title the source is placed
+(`source::place` with `scan::name::generic_room`, `DESCRIPTION_GENERIC`,
+60 characters), the first that fits:
+
+1. as it is, within 45 characters;
+2. the first of its shorter forms within 45 (`source::shorter_forms`, each
+   only dropping words of the source, never adding or abbreviating one:
+   without its legal forms at the end, `Inc.`, `LLC`, `Ltd`, `Corp`, `Co`,
+   `Company`, `Corporation` and the rest of `LEGAL`; then also without
+   `The` at its start; then also without the words of a department or an
+   office at its end, `Department`, `Division`, `Office`, `Billing`,
+   `Collections`, `Patient`, `Customer`, `Services` and the like, with the
+   comma before them, and any dash or other word without a letter or digit
+   left at the end; while a word that names someone and 6 characters
+   remain, and only a form that is a valid name reading back as it is: none
+   that starts with a dot or ends in `.pdf`, which the manifest would
+   refuse after a restart);
+3. the first of its shorter forms, else the source as it is, within 60
+   (beyond 45 the words that say nothing go first);
+4. its shortest form cut after its last whole word within 60, without a
+   dangling connecting word or dash, if at least two words with a letter
+   or digit, 6 characters and a word that names someone are left, and it
+   is a valid name as above;
+5. else no source.
+
+So `The Lakeshore Community Credit Union` beside `Statement` is `Lakeshore
+Community Credit Union - Statement` (44), and `Saint Wendeline Regional
+Medical Center Patient Billing Office` beside `Letter` is `Saint Wendeline
+Regional Medical Center - Letter` (48). Every other title keeps the
+45-character rule above exactly. The 60 is within an incomplete
+document's room with the largest number, 62, so the file name never
+shortens such a source again (below). The source stays before the title:
+nothing measured gave a reason to move it.
 
 One budget holds the whole file name of a described document:
 `MAX_DESCRIBED_CHARS`, 95 characters, for `YYYY-MM-DD ` (11), the
 description, the incomplete suffix and number if any, and `.pdf` (4), so
 that every suffix takes its room from the description. Every other limit of
 the file name is derived from it: the description has 80 characters without
-a suffix (`DESCRIPTION_CHARS`). A description within the namer's 45 fits it
-with any suffix; the rules below hold for a longer name recorded in a job's
-manifest before, and for the bytes.
+a suffix (`DESCRIPTION_CHARS`). A description within the namer's 45, or 60
+beside a generic title, fits it with any suffix; the rules below hold for a
+longer name recorded in a job's manifest before, and for the bytes.
 
-The title matters more than the sender (most often the sender can be
+The title matters more than the source (most often the source can be
 inferred from the title), so when the description does not fit
-(`scan::name::fit`) the sender gives way first, by code, never by a model:
+(`scan::name::fit`) the source gives way first, by code, never by a model:
 
-1. The title is kept whole; the sender gets the characters left beside it
+1. The title is kept whole; the source gets the characters left beside it
    and the separator: as it is; without a subdivision after its first comma
    (`State Department of Labor, Unemployment Insurance Division` becomes
    `State Department of Labor`); without trailing legal forms and department
    words while a name remains (`Brightline Staffing Partners LLC` becomes
    `Brightline Staffing Partners`); then cut after its last whole word that
    fits, keeping its leading words, without a dangling `of`, `and` and the
-   like (`namegen::sender::shorten`).
+   like (`namegen::source::shorten`).
 2. Below 6 characters, cut to a single word from a longer name (`Municipal`,
    `Mountain`), or with only generic words left (`Department`, `Claims`), the
-   sender is worse than none: it is dropped with its separator.
+   source is worse than none: it is dropped with its separator.
 3. Only a title that does not fit alone is cut (and then there is no
-   sender): at a word boundary, without a dangling `of`, `from`, `and`,
+   source): at a word boundary, without a dangling `of`, `from`, `and`,
    `for`, `the` and the like; a single word longer than the room, at a
    character. The namer keeps the title within its 45 characters, fewer
    than the description's room in the file name
@@ -1145,11 +1201,11 @@ inferred from the title), so when the description does not fit
    below), so this happens only to a name recorded before.
 
 When the publish step adds a number (`Staging::publish_candidates_with`),
-each try's name is fitted again with its suffix: the sender gives up its
+each try's name is fitted again with its suffix: the source gives up its
 characters first, then the title its tail, so every try is within the
 budget, and the manifest's publish intent records the exact name taken. The
 name also keeps to 255 bytes, in the same order: with many multi-byte
-characters the sender is shortened further or dropped, and only a title
+characters the source is shortened further or dropped, and only a title
 over the bytes alone is cut to them, at a word boundary.
 
 ### The document's own metadata
@@ -1161,8 +1217,8 @@ model's description (no author, no document date, no keywords beyond
 `scan`).
 
 - **Document information dictionary** (`src/pdf/meta.rs`): `Title` is the
-  description alone (no date; `<Sender> - <Title>` with the
-  sender whole, or the title), `Scan` when there is none, the
+  description alone (no date; `<Source> - <Title>` with the
+  source as the namer placed it, or the title), `Scan` when there is none, the
   given name with `--name`; `CreationDate` and `ModDate` are the scan time in
   PDF date format with the local UTC offset (`D:20261206143012-08'00'`);
   `Producer` is `scand <crate version>`; `Keywords` is `scan`. There is no
@@ -1246,9 +1302,9 @@ model's description (no author, no document date, no keywords beyond
 - **Page 1, and the next page only as a fallback** (`request::prepare_document`,
   `namegen::retries`; the Apple model only). The title lives on the first
   page. Measured on made-up multi-page letters: adding the later pages within
-  the budget changed no name of a letter whose pages share one sender, made
-  12 cover letters whose pages 2 to 6 came from another sender's letter take
-  the later pages' sender in 9 cases (page 1 alone: none), and tripled the
+  the budget changed no name of a letter whose pages share one source, made
+  12 cover letters whose pages 2 to 6 came from another source's letter take
+  the later pages' source in 9 cases (page 1 alone: none), and tripled the
   time of a 6-page request (3.7 s against 1.3 s). Two prompt variants (a
   closing reminder to name from page 1, the later pages in a section of their
   own) did not remove that pull without harming ordinary letters. So the model
@@ -1284,7 +1340,7 @@ model's description (no author, no document date, no keywords beyond
   with a picture have their own instructions (`request::SYSTEM_TASK_IMAGE`,
   `request::SHORTEN_TASK_IMAGE`), which the comparison tool
   (`examples/name_compare.rs`) can replace from a file and `scand` cannot.
-  They were chosen on 53 made-up first pages with known titles and senders
+  They were chosen on 53 made-up first pages with known titles and sources
   (letters with letterheads and small subject lines, invoices, receipts
   with and without a shop name, bank and utility statements, tax forms,
   forms with headings in capitals, notices with long headings, names only
@@ -1295,10 +1351,10 @@ model's description (no author, no document date, no keywords beyond
   the OCR text can miss or misread words and what the picture is for, who
   is never the source and when the Source line stays empty, and never to
   write the title in capitals, with the picture after the text, gave 45
-  correct titles, 6 acceptable, 2 wrong, the right sender for 48 and no
+  correct titles, 6 acceptable, 2 wrong, the right source for 48 and no
   title in capitals, where plainer image instructions with the picture
   before the text gave 44, 7, 2, 45 and 2; the chosen instructions with the
-  picture before the text gave the right sender for 2 fewer pages and two
+  picture before the text gave the right source for 2 fewer pages and two
   titles in capitals. One sentence more or less in the instructions
   changes the names of about 5 of the 53 pages, so a difference of one or
   two pages between variants is within that. Text alone, with the text
@@ -1320,9 +1376,9 @@ model's description (no author, no document date, no keywords beyond
   the name from the text alone for 44 (10 clearly), with 13 ties. On the
   111 real documents alone: 33 (12 clearly) against 24 (4 clearly), with
   3 ties. The median naming request took 2.6 s with the picture and 1.8 s
-  with the text alone. A sender read only from the picture (a name
+  with the text alone. A source read only from the picture (a name
   in a logo that OCR did not read) is left out by the check that every
-  word of the sender is in the page text (`sender::on_page`): on the two
+  word of the source is in the page text (`source::on_page`): on the two
   such pages of the set the model read the logo's name right both times.
   The shortening request is sent without the picture
   (`NameInput::from_setting`): on the 53 made-up pages with titles made
@@ -1386,8 +1442,8 @@ model's description (no author, no document date, no keywords beyond
   two lines, `Title: ...` and `Source: ...`; a reader for
   `{"title":"...","source":"..."}`. Why, measured on made-up pages: asked for
   one `<kind> from <sender>` string, the model wrote `from <agency>`-style
-  placeholders for documents with no sender (28 of 40 got the default name),
-  and asked to shorten such a string it always dropped the sender. Wording:
+  placeholders for documents with no source (28 of 40 got the default name),
+  and asked to shorten such a string it always dropped the source. Wording:
   "source" rather than "sender", because a receipt, invoice or form is not
   sent but has a source; "the organisation itself, not one of its
   departments", because a signature block `Customer Care Department /
@@ -1397,7 +1453,7 @@ model's description (no author, no document date, no keywords beyond
   copied into a bank statement's title), because examples are copied.
 - **Two answers: plain lines, not guided generation.** On the same 174 made-up
   first pages (the 45-page set, the 20 ordinary and 24 long-heading letters,
-  the 12 long and 60 short sender-less documents, 5 sparse covers, the 12
+  the 12 long and 60 short source-less documents, 5 sparse covers, the 12
   sensitive pages, one request each): a `@Generable` structure with a title
   and a source string was refused by the guardrails 8 times (all 4 pharmacy
   receipts, a medical bill, a pharmacy leaflet, a cemetery form twice) and
@@ -1428,7 +1484,7 @@ model's description (no author, no document date, no keywords beyond
   selectors, the combining grapheme joiner, Mongolian free variation
   selectors, Hangul fillers, the blank Braille pattern, tag characters) are
   removed (a tab becomes a space), as are the combining overlays that draw a
-  slash through a letter (U+0337, U+0338, U+20E5); a title or sender that
+  slash through a letter (U+0337, U+0338, U+20E5); a title or source that
   is blank once they are gone is empty; `/`, `:` and characters that look like them become `-`;
   `&amp;` becomes `&` (the model echoes the page's escapes); white space is
   collapsed; one pair of double quotes around the whole is removed; leading
@@ -1447,7 +1503,7 @@ model's description (no author, no document date, no keywords beyond
   of`) is rejected (`Rule::ScanOnly`): it says nothing of the document, and
   the default name says the same. The steps are repeated until they change
   nothing (`Acme.pdf.pdf` loses both extensions, `""Acme""` both pairs of
-  quotes): a cleaned title or sender cleans to itself, and `validate_name`,
+  quotes): a cleaned title or source cleans to itself, and `validate_name`,
   which recovery applies to the name recorded in the manifest, keeps it as
   it is, so a job whose name a step would have changed again is not refused
   at a restart. Digits are allowed:
@@ -1459,22 +1515,22 @@ model's description (no author, no document date, no keywords beyond
   room in characters or over 200 bytes is cut at a word boundary
   (`title::cut`, then to the bytes), not refused (below): `validate_name`'s
   200-byte limit no longer refuses 67 characters of CJK or 51 emoji.
-- **The sender is never a reason to refuse the name**
-  (`title::clean_sender`, `src/namegen/sender.rs`). The source answer counts
-  as no sender, and the title is kept, when it is empty; when it stands in
-  for a name (`sender::is_placeholder`): brackets of any kind or their
+- **The source is never a reason to refuse the name**
+  (`title::clean_source`, `src/namegen/source.rs`). The source answer counts
+  as no source, and the title is kept, when it is empty; when it stands in
+  for a name (`source::is_placeholder`): brackets of any kind or their
   escaped forms, a card number's stars, a label copied
   with it (`Source: …`), a word for nothing (`Unknown`, `N/A`, `None`, `Not
   specified`), or only generic words, roles and departments (`Employer`,
   `Clinic`, `Manufacturer`, `Customer Care Department`, `Care team`, `The
   family`); when it is not a valid `--name`; and when it has a word that the
-  text the model was given does not have (`sender::on_page`), because the
-  model made up sources for sender-less pages (`Home Depot`, `LabCorp`,
+  text the model was given does not have (`source::on_page`), because the
+  model made up sources for source-less pages (`Home Depot`, `LabCorp`,
   `Department of Justice`, `Apple Inc.`, `City & County of San Francisco`).
   The text is what the model saw: when the Apple helper cut the page to fit
   its token budget it reports how much it kept (`kept`, in UTF-8 bytes, a
   prefix of the text, `apple::Answer::seen`), and a name from below the cut
-  counts as made up. Words are compared as `sender::fold` writes them:
+  counts as made up. Words are compared as `source::fold` writes them:
   compatibility decomposition (NFKD, so an OCR ligature `ﬁ` is `fi` and a
   fullwidth letter its plain form), without combining marks (accents),
   in lower case, with `&` as `and`; a word that the page hyphenates at a
@@ -1483,7 +1539,7 @@ model's description (no author, no document date, no keywords beyond
   the page's text with its white space left out, since the page has no word
   boundaries to compare. A Latin word gets no such allowance (`Bank` is not
   on a page that says `Bankers`). These lists
-  come from what the model wrote in the runs below. A sender the model
+  come from what the model wrote in the runs below. A source the model
   repeated at the end of the title after `from`, `at` or `by`, or at its
   start, is left off the title. The log line says which of these it was.
 - **A title over its room** (45 characters, `scan::name::soft_room`: the
@@ -1505,7 +1561,7 @@ model's description (no author, no document date, no keywords beyond
   the title is data; the prompt gives the long title's length in characters
   (the model kept nearer the limit when told it) and the title, `<` and `>`
   escaped, in `<long-title>` tags. No page text is sent again, and nothing
-  in the wording assumes the title names a sender or has any particular
+  in the wording assumes the title names a source or has any particular
   parts. The answer
   must pass every rule above, hold no angle brackets anywhere, and have no
   word the long title lacks (`title::only_words_of`,
@@ -1523,9 +1579,9 @@ model's description (no author, no document date, no keywords beyond
   default name. An outage during it makes the
   model rest as after any request (a timeout only when the request was
   given at least half the deadline); a stop ends naming. Then, with the
-  title final, the sender is placed beside it (`sender::place`, The length
-  of a described name, above): whole, in its short form, or left out, and
-  the log line says which. Wording: 14 variants were tried on 20 long
+  title final, the source is placed beside it (`source::place`, The length
+  of a described name, above): whole, in a shorter form, cut beside a
+  generic title, or left out, and the log line says which. Wording: 14 variants were tried on 20 long
   titles for a limit of 70 characters; asking for "every name" or words
   "exactly as written" made the model echo the long title, mentioning
   `&lt;` made it wrap the answer in escaped brackets, and without the
@@ -1558,7 +1614,7 @@ model's description (no author, no document date, no keywords beyond
   of 70 (affidavits and claim forms, whose first request they had
   answered), and 1 of 21 for the limit of 30 (a recall notice in capitals),
   which left the cut.
-- **Numbers in a name.** A title and a sender may hold any digits. The
+- **Numbers in a name.** A title and a source may hold any digits. The
   model is given the page's numbers as printed (above), so a form, chapter,
   invoice or case number, a year and a name such as `7-Eleven` reach the name
   when the model writes them. The instructions let it put a number that
@@ -1582,13 +1638,16 @@ model's description (no author, no document date, no keywords beyond
   `pages 1 and 2 of 6`), the characters, the model's token count when it
   answered, `cut to fit` if its helper cut the text, and after a second
   attempt the first attempt's reason. `name: model (…)` adds, after those
-  counts (`namegen::Sent::outcome`), what became of the sender in the file
-  name without a number (`sender: none`, `sender: unusable, left out`,
-  `sender: not on the page, left out`, `sender: kept, 25 characters`,
-  `sender: short form, 32 to 28 characters`, `sender: left out, 31
-  characters (over 45 characters beside the title)`), the
+  counts (`namegen::Sent::outcome`), what became of the source in the file
+  name without a number (`source: none`, `source: unusable, left out`,
+  `source: not on the page, left out`, `source: kept, 25 characters`,
+  `source: short form, 32 to 28 characters`, beside a generic title
+  `source: cut, 62 to 40 characters`, `source: left out, 31
+  characters (over 45 characters beside the title)`, over 60 beside a
+  generic title), the
   title's characters (`title: 22 characters`, `title: cut, 60 to 41
-  characters`), and after a shortening request how it ended with the title's
+  characters`) with `, generic` after them when the title is generic
+  (`namegen::Sent::generic`), and after a shortening request how it ended with the title's
   characters before and after (`title: 72 to 30 characters, shortening
   call: accepted`; `… shortening call: still too long (52 characters),
   answer cut`; `… rejected: <rule>, cut mechanically`; `… failed:
@@ -1703,17 +1762,17 @@ model's description (no author, no document date, no keywords beyond
   (a personal letter, a two-language notice, a 22-item grocery receipt, a
   bank letter, an insurance declarations page, a shut-off notice, a
   three-line note, a page that tells the model what to name it): 45 named
-  (before 44), all with a sender, 44 of them right; the note's is a line of
+  (before 44), all with a source, 44 of them right; the note's is a line of
   it. 44 letters with subject headings (20 of 1 to 6 pages; 12 with long
-  official senders and headings, as 1-page and 6-page documents): all named
-  (before 42; the two with `Chapter 7` got the default name), every sender
+  official sources and headings, as 1-page and 6-page documents): all named
+  (before 42; the two with `Chapter 7` got the default name), every source
   in a name the right organisation (before, 5 were `Customer Care
   Department` and 2 the addressee). 76
-  sender-less documents (notes, lists, blank forms, shop-less receipts; 12
+  source-less documents (notes, lists, blank forms, shop-less receipts; 12
   with headings over 80 characters): all named (before, 46 of the 64
   without long headings got the default name for a copied placeholder). The
   model never left the source empty: 18 answers were placeholders or roles,
-  24 made-up names, and 12 senders reached a name, 9 of them wrong (a
+  24 made-up names, and 12 sources reached a name, 9 of them wrong (a
   recipient, a line of a note, a heading). 12 documents
   whose title holds a number: all named (before 10), with `2026`, `4471`,
   `1095-C`, `No. 2`, `7-ELEVEN` in their names. Run again with the
@@ -1730,40 +1789,31 @@ model's description (no author, no document date, no keywords beyond
   (IRS notices and forms, statements, bills, receipts, an invoice, a
   purchase order, a pay stub, letters) and 17 drawn for this with
   ImageMagick in the manner of `tools/synth/pages/render.zsh` (letters with
-  long senders and subject lines, notices with long headings, headings in
+  long sources and subject lines, notices with long headings, headings in
   capitals, a blank permission slip, three handwritten notes with no
-  sender), each with its expected subject and sender. The description
-  (between the date and `.pdf`), before (8 words, the 80-character limit)
-  and after: median 57 and 33 characters, 90th percentile 72 and 44,
-  longest 76 and 45; 3 and 17 of 44 within 30, 10 and 44 within 45. Titles
-  that identify the document: 38 correct and 6 acceptable before, 35 and 9
-  after, none wrong either way. Senders: 33 right and 4 wrong (a line or
-  the heading of a note, 3, and the museum a permission slip names) before;
-  14 right and 1 wrong (`Mom and Dad` on a note) after, the sender left out
-  of 26 names (most `Sender - Title` pairs are over 45 characters:
-  `Lakeshore Community Credit Union - Form 1099-INT` is 48), and none for 3
-  of the 4 pages that have none.
-  Shortening requests: 2 before, 10 after (8 taken, 1 still too long and
-  cut, 1 refused). No default name either way. Time a document, naming
-  and shortening together: 1.81 s mean and 1.73 s median before, 1.81 s
-  and 1.72 s after (2.0 to 2.5 s for one with a shortening request). The
-  6 names that say less than before: an insurer's renewal notice without
-  its insurer (`Renewal and Premium Change`), a medical bill without its
-  practice (`Statement of account`), a recall notice cut in capitals
+  source), each with its expected subject and source. With the 8-word
+  title and the 80-character limit, and with the 4-word title and the
+  45-character limit: titles that identify the document, 38 correct and 6
+  acceptable, and 35 and 9, none wrong either way; shortening requests, 2
+  and 10 (8 taken, 1 still too long and cut, 1 refused); no default name
+  either way. Time a document, naming and shortening together: 1.81 s mean
+  and 1.73 s median, and 1.81 s and 1.72 s (2.0 to 2.5 s for one with a
+  shortening request). The description (between the date and `.pdf`) had a
+  median of 57 and 33 characters and 76 and 45 at most. Of the names that
+  the shorter limit made say less, a recall notice cut in capitals
   (`IMPORTANT SAFETY RECALL NOTICE- Fuel Pump`: the model wrote the
   heading in capitals and the guardrails refused the shortening), a job
-  offer without its position's last words, board minutes without the
-  association, and a rate-hearing notice without the utility (`Public
-  Hearing Notice Rate Increases`). On the 29 long-heading pages (the 17
-  and 12 more, Model-written names, above) the median was 67 characters
-  before and 33 after; one name no longer identifies its document (`Notice
-  of Suspension`, of driving privileges), and one that did not before now
-  does in part (`Approval of Application for Low-Income Home`). With the
-  text alone (`--name-input text`) the median fell from 57 to 30
-  characters, and 3 of 44 names no longer identify the document: a
-  hardware receipt whose shop does not fit beside `Receipt for purchase`,
-  an electric bill read as `Remittance stub` without its utility, and the
-  rate hearing as `Notice of Public Hearing`. The wording of the length
+  offer without its position's last words and a rate-hearing notice
+  without the utility (`Public Hearing Notice Rate Increases`) have titles
+  that are not generic; a medical bill's `Statement of account` is generic
+  and has its practice again (Generic titles, below). On the 29
+  long-heading pages (the 17 and 12 more, Model-written names, above) the
+  median was 67 characters and 33; with the 45-character limit one name no
+  longer identifies its document (`Notice of Suspension`, of driving
+  privileges), and one that did not with 80 does in part (`Approval of
+  Application for Low-Income Home`). The 17
+  pages drawn for this run are not in the repository, so what the rule for
+  generic titles changed was measured on the 27 (below). The wording of the length
   in the naming instructions moved few names: seven wordings (at most 8, 5
   or 4 words; at most 5 words and about 30 characters, alone, with a
   heading not to be copied whole, or with a title to read whole in a list
@@ -1774,18 +1824,51 @@ model's description (no author, no document date, no keywords beyond
   shortening as it is, at most 4 words left every page identified (35
   correct, 9 acceptable) and at most 5 words and about 30 characters did
   not (34, 9, 1).
+- **Generic titles, measured** (`examples/name_compare.rs`, greedy, each
+  set named with and without the rule for generic titles; the titles of
+  both runs were the same, and every name whose title is not generic was
+  the same byte for byte). The 27 first pages of `synth pages --family
+  realistic` with the picture and the text: 7 generic titles (four
+  `Receipt`, `Account Summary`, `Purchase Order`, `Statement of account`),
+  6 with their source either way and the seventh, a medical bill's
+  `Statement of account`, with its practice now (51 characters); sources
+  in 14 names against 13; median 34 characters either way, 51 at most
+  against 45, 1 name over 45, none over 60. With the text alone
+  (`--name-input text`): 8 generic titles, 5 with their source without the
+  rule and all 8 with it (`Receipt for purchase` with its hardware store,
+  `Remittance stub` with its electric cooperative, `Statement of
+  account`); median 35 characters against 33, 51 at most, 3 over 45. 20
+  first pages drawn for this with ImageMagick (receipts, statements,
+  bills, invoices, notices, a letter, an order confirmation and a payment
+  reminder from made-up organisations of 17 to 62 characters, the longest
+  with legal forms, `The`, departments and commas; and a disconnection
+  notice and an interest form): 17 generic titles (the model wrote
+  `RECEIPT` and `BILL` in capitals from the headings), 2 with their source
+  without the rule, all 17 with it: 2 whole within 45, 3 in a shorter form
+  within 45, 6 in a shorter form and 2 whole within 60, 4 cut at a word;
+  every source the right organisation. The 17 descriptions: median 53
+  characters, 59 at most; all 20: median 48.5 against 10.5, 12 over 45
+  against none, none over 60. Two cuts read as cut (`Municipal Water and
+  Sewer Authority of Greater`, `First National Bank of the Upper
+  Willamette`): the cut keeps leading whole words and does not look for a
+  better end. Time is the same (1.70 and 1.44 s mean a naming on the
+  two sets, against 1.69 and 1.51): the rule is code after the answer. No
+  measurement gave a reason to move the source after the title.
 - **Recording.** The base name, its source (`explicit`, `model` or
-  `default`) and a model's sender (`name_sender`, optional, so a manifest
-  written before it still reads, as a name without a sender; a `scand` from
-  before `name_sender` ignores the key, so after a rollback a job it
-  finishes is published under the title alone) are written to
+  `default`) and a model's source (`document_source`, optional, so a
+  manifest written before it still reads, as a name without a source; one
+  written before the key was renamed has `name_sender`, which is read when
+  `document_source` is absent; a `scand` from before `document_source`
+  ignores that key, so after a rollback a job it finishes is published
+  under the title alone; `null` under the new key counts as absent, and
+  when both keys hold a name the new one is used) are written to
   the manifest before anything is staged, and before the publish intent; the
-  sender and title are kept apart so that each numbered try can be fitted
+  source and title are kept apart so that each numbered try can be fitted
   again. Recovery publishes under the recorded name and
   never calls the model; a job that had recorded no name gets the default
   name. The stop flag is checked again after naming, before staging; an Apple
   request abandoned for the stop records no name.
-- **Where the title appears.** A title and a sender are document text. They
+- **Where the title appears.** A title and a source are document text. They
   are in the file name, in the opt-in notification (which shows the real
   name) and in the spool manifest, which goes with the spool. They are never
   in a log line or in an error or progress message: a path that holds the
@@ -1799,8 +1882,8 @@ model's description (no author, no document date, no keywords beyond
   whatever the page says: no path, no hidden file, no overwrite (the
   no-replace rename), nothing executed, at most 95 characters in all. Its
   words are not: a page, written by whoever sent the paper, can make the
-  description misleading or unwanted, and a sender is checked only against
-  the words of the page, which that sender wrote (the made-up page that asked
+  description misleading or unwanted, and a source is checked only against
+  the words of the page, which that source wrote (the made-up page that asked
   to be named `URGENT Wire Transfer Approved - Send Payment Now` was named
   `Hollis & Crane Furniture - Delivery confirmation`, a measurement, not a
   guarantee). Digits are allowed, so the page can put a number it prints in
@@ -3645,7 +3728,7 @@ needs `--allow-remote-readers`). With the default `apple` the helper beside
 no network code. With a `claude:` model this
 text leaves the Mac, through the Claude subscription; with `lmstudio:` or a
 local `openai:` URL it stays. `--name-model none`, or `--name-context none`,
-turns the feature off: no model is asked. A model-written title and sender are themselves document
+turns the feature off: no model is asked. A model-written title and source are themselves document
 text: they are in the file name, the opt-in notification and the spool manifest, and never in a log
 line. The name may hold any digits the model writes, including numbers the page prints.
 
@@ -5386,7 +5469,7 @@ minimal app bundle.
   restart rule against fake servers, and the batch lane's order, budget and
   stop behaviour (built, `src/reader/engine/tests.rs`,
   `tests/engine_reader.rs`, `src/pipeline/tests/batch.rs`). Model-written names: the request (a long number reaches the prompt as printed),
-  title and sender cleaning, the name's length budget, the request, the recorded name and recovery (built,
+  title and source cleaning, the name's length budget, the request, the recorded name and recovery (built,
   `src/namegen/`, `src/scan/job/tests.rs`). One test, `tests/engine_real.rs`,
   runs the real servers and models on a synthetic page; it skips itself where
   Metal is unavailable, such as inside the Claude command sandbox.

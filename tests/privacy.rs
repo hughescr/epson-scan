@@ -312,7 +312,7 @@ fn the_readme_says_exactly_what_name_model_sends_and_to_whom() {
         // Numbers may be in a name, and the model reads the page's numbers.
         "Numbers are allowed in the name",
         "nothing checks which number it picks, so an account or policy number can still reach the name",
-        "The title and the sender are text from your document",
+        "The title and the source are text from your document",
     ] {
         assert!(readme.contains(needed), "the README lacks: {needed}");
     }
