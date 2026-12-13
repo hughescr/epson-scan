@@ -516,6 +516,12 @@ pub struct EngineOptions {
     /// Whether `engine:ovis` asks its server for speculative decoding, with
     /// each page's text from Vision as a hint ([`DEFAULT_OVIS_SPEC`]).
     pub ovis_spec: bool,
+    /// Only in `scand install --dry-run`: the models its model step reports
+    /// an install would provide in scand's model folder. A reader that
+    /// loads one of them from its default folder counts it as there: its
+    /// files are checked in the copy the install would refer to, if there
+    /// is one, else not at all. Empty everywhere else.
+    pub provided: Vec<crate::models::Provided>,
 }
 
 impl Default for EngineOptions {
@@ -531,6 +537,7 @@ impl Default for EngineOptions {
             ovis_glyph_px: DEFAULT_OVIS_GLYPH_PX,
             ovis_compact: DEFAULT_OVIS_COMPACT,
             ovis_spec: DEFAULT_OVIS_SPEC,
+            provided: Vec::new(),
         }
     }
 }
@@ -563,7 +570,8 @@ impl EngineOptions {
 pub struct EngineSpec {
     /// The engine.
     pub kind: EngineKind,
-    /// The model directory, canonical.
+    /// The model directory, canonical (in an install's dry run, for a model
+    /// it would provide: the default folder, which is not there yet).
     pub model_dir: PathBuf,
     /// The model directory as written in the spec, for the label; `None`
     /// for the default.
@@ -707,12 +715,31 @@ pub(super) fn parse(
             why
         },
     };
-    let model_dir = dir.canonicalize().map_err(|e| model_error(e.to_string()))?;
-    if !model_dir.is_dir() {
-        return Err(model_error("it is not a directory".to_owned()));
-    }
-    check_model_files(&model_dir, kind).map_err(model_error)?;
-    let model_hash = model_hash(&model_dir).map_err(model_error)?;
+    // In an install's dry run, a model its model step would provide in the
+    // default folder counts as there: checked in the copy it would refer
+    // to, if there is one.
+    let provided = options
+        .provided
+        .iter()
+        .find(|p| written.is_none() && p.name == kind.name());
+    let (model_dir, model_hash) = if let Some(provided) = provided {
+        let identity = match &provided.source {
+            Some(source) => {
+                check_model_files(source, kind).map_err(model_error)?;
+                model_hash(source).map_err(model_error)?
+            }
+            None => format!("provided by the install: {}", kind.name()),
+        };
+        (dir.clone(), identity)
+    } else {
+        let model_dir = dir.canonicalize().map_err(|e| model_error(e.to_string()))?;
+        if !model_dir.is_dir() {
+            return Err(model_error("it is not a directory".to_owned()));
+        }
+        check_model_files(&model_dir, kind).map_err(model_error)?;
+        let model_hash = model_hash(&model_dir).map_err(model_error)?;
+        (model_dir, model_hash)
+    };
     Ok(EngineSpec {
         kind,
         model_dir,

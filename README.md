@@ -2273,7 +2273,11 @@ install` with them. That command:
    for a configuration that names no `engine_dir`, the installed daemon's own
    folder `bin` (never the folder of the program running the install). One
    that does not load stops the install, saying why; this check comes before
-   the "up to date" answer below, and a dry run makes it too;
+   the "up to date" answer below, and a dry run makes it too, counting a
+   model that its model step would provide (found and verified, rebuilt
+   from the Hugging Face cache, or downloaded unless `--no-download`) as in
+   place, since a dry run puts nothing there: it says it would refuse only
+   for a model that would still be missing after the install;
 4. copies the programs beside their places under temporary names and signs
    them there with your code-signing identity, if there is one; then checks
    the configuration again with those copies, and that no `scand daemon` that

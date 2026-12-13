@@ -309,14 +309,14 @@ impl Rig {
 fn place_of(outcome: &Outcome) -> Option<Place> {
     match outcome {
         Outcome::Ready { place, .. } | Outcome::Found { place, .. } => Some(*place),
-        Outcome::Missing => None,
+        Outcome::Rebuildable | Outcome::Missing => None,
     }
 }
 
 fn hows_of(outcome: &Outcome) -> Vec<How> {
     match outcome {
         Outcome::Ready { hows, .. } | Outcome::Found { hows, .. } => hows.clone(),
-        Outcome::Missing => Vec::new(),
+        Outcome::Rebuildable | Outcome::Missing => Vec::new(),
     }
 }
 

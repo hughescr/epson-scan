@@ -413,6 +413,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
         ovis_glyph_px: ovis_glyph_px.unwrap_or(DEFAULT_OVIS_GLYPH_PX),
         ovis_compact,
         ovis_spec: ovis_spec.unwrap_or(crate::reader::engine::DEFAULT_OVIS_SPEC),
+        provided: Vec::new(),
     };
     engines.check()?;
     let reader_specs = specs

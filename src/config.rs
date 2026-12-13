@@ -783,8 +783,23 @@ impl Config {
     /// # Errors
     /// [`ConfigError::Value`] naming the key; [`ConfigError::NoHome`] if a
     /// default needs a home directory and `home` is `None`.
-    #[allow(clippy::too_many_lines)] // one check per key
     pub fn resolve(raw: Raw, home: Option<&Path>) -> Result<Self, ConfigError> {
+        Self::resolve_providing(raw, home, &[])
+    }
+
+    /// [`Config::resolve`] as `scand install --dry-run` checks the
+    /// configuration an install would run with: the models of `provided`,
+    /// which its model step reports an install would provide, count as in
+    /// their default folders ([`EngineOptions::provided`]).
+    ///
+    /// # Errors
+    /// As [`Config::resolve`].
+    #[allow(clippy::too_many_lines)] // one check per key
+    pub fn resolve_providing(
+        raw: Raw,
+        home: Option<&Path>,
+        provided: &[crate::models::Provided],
+    ) -> Result<Self, ConfigError> {
         let below_home = |relative: &str| -> Result<PathBuf, ConfigError> {
             home.map(|h| h.join(relative)).ok_or(ConfigError::NoHome)
         };
@@ -1132,7 +1147,7 @@ impl Config {
             .map_err(|why| bad("paddle_strip_lines", why))?;
         // The reader specs are checked now, so a bad one is found at start-up
         // and not at the first scan.
-        config.reader_lists()?;
+        config.reader_lists_providing(provided)?;
         config.build_name_model()?;
         Ok(config)
     }
@@ -1172,13 +1187,26 @@ impl Config {
             ovis_glyph_px: self.ovis_glyph_px,
             ovis_compact: self.ovis_compact,
             ovis_spec: self.ovis_spec,
+            provided: Vec::new(),
         }
     }
 
     /// The readers and tiebreak tiers, built from their specs.
     fn reader_lists(&self) -> Result<ReaderLists, ConfigError> {
+        self.reader_lists_providing(&[])
+    }
+
+    /// [`Config::reader_lists`] with the models of `provided` counted as in
+    /// their default folders ([`Config::resolve_providing`]).
+    fn reader_lists_providing(
+        &self,
+        provided: &[crate::models::Provided],
+    ) -> Result<ReaderLists, ConfigError> {
         let options = self.spec_options();
-        let engines = self.engine_options();
+        let engines = EngineOptions {
+            provided: provided.to_vec(),
+            ..self.engine_options()
+        };
         let specs = self
             .readers
             .iter()
@@ -1323,6 +1351,29 @@ pub fn load(args: &DaemonArgs, home: Option<&Path>) -> Result<Config, ConfigErro
 /// # Errors
 /// [`ConfigError`].
 pub fn load_as(args: &DaemonArgs, home: Option<&Path>, uid: u32) -> Result<Config, ConfigError> {
+    load_providing_as(args, home, uid, &[])
+}
+
+/// [`load`] as `scand install --dry-run` checks the configuration an
+/// install would run with: the models of `provided` count as in their
+/// default folders ([`Config::resolve_providing`]).
+///
+/// # Errors
+/// [`ConfigError`].
+pub fn load_providing(
+    args: &DaemonArgs,
+    home: Option<&Path>,
+    provided: &[crate::models::Provided],
+) -> Result<Config, ConfigError> {
+    load_providing_as(args, home, current_uid(), provided)
+}
+
+fn load_providing_as(
+    args: &DaemonArgs,
+    home: Option<&Path>,
+    uid: u32,
+    provided: &[crate::models::Provided],
+) -> Result<Config, ConfigError> {
     let file = match (&args.config, home) {
         (Some(path), _) => Some((path.clone(), true)),
         (None, Some(home)) => Some((home.join(CONFIG_RELATIVE), false)),
@@ -1344,7 +1395,7 @@ pub fn load_as(args: &DaemonArgs, home: Option<&Path>, uid: u32) -> Result<Confi
             Err(ReadError::Untrusted(why)) => return Err(ConfigError::Untrusted { path, why }),
         },
     };
-    Config::resolve(from_file.overlaid(args.flags.clone()), home)
+    Config::resolve_providing(from_file.overlaid(args.flags.clone()), home, provided)
 }
 
 /// The configuration file at `path` (which must exist), read and parsed as

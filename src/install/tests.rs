@@ -1746,6 +1746,92 @@ fn a_dry_run_changes_nothing() {
     assert!(r.fake.events.is_empty());
 }
 
+/// The files of `model` (one of [`engine_models`]) in LM Studio's folder
+/// below `home`, where the model step finds them.
+fn in_lm_studio(home: &Path, model: &crate::models::manifest::PinnedModel) {
+    let dir = home.join(".lmstudio/models").join(&model.repo);
+    fs::create_dir_all(&dir).unwrap();
+    for f in &model.files {
+        let bytes = if f.path == "model.safetensors" {
+            let mut w = 2u64.to_le_bytes().to_vec();
+            w.extend_from_slice(b"{}weights");
+            w
+        } else {
+            b"{}".to_vec()
+        };
+        fs::write(dir.join(&f.path), bytes).unwrap();
+    }
+}
+
+#[test]
+fn a_dry_run_on_a_fresh_mac_counts_the_models_it_would_provide() {
+    // No installation and no configuration: the configuration an install
+    // would write names both engine readers, whose models are not in
+    // scand's folder yet. The model step finds and verifies both in LM
+    // Studio's folder: the dry run does not refuse, and creates nothing.
+    let mut r = rig();
+    let models = engine_models();
+    for m in models {
+        in_lm_studio(&r.home, m);
+    }
+    let mut opts = r.options();
+    opts.engines = vec![r.engines.join("paddle-serve"), r.engines.join("ovis-serve")];
+    opts.models = Some(crate::models::Download::No);
+    opts.pinned = models;
+    opts.launchd = false;
+    opts.sign = Sign::Off;
+    opts.dry_run = true;
+    let before = r.scratch.names_in(&r.home);
+    let out = r.install(&opts).unwrap();
+    assert!(out.contains("found in LM Studio"), "{out}");
+    assert!(!out.contains("refuse"), "{out}");
+    assert!(out.contains("\"engine:paddle\""), "{out}");
+    assert_eq!(r.scratch.names_in(&r.home), before, "nothing created");
+    assert!(!r.layout.support.exists());
+
+    // A needed model found nowhere, with no download allowed: an install
+    // would refuse the configuration, and the dry run says so, naming the
+    // missing model's folder.
+    let mut r = rig();
+    in_lm_studio(&r.home, &models[0]);
+    let out = r.install(&opts.clone_for(&r)).unwrap();
+    assert!(out.contains("refuse: "), "{out}");
+    let ovis = crate::models::models_dir(&r.home).join("ovis");
+    assert!(out.contains(&ovis.display().to_string()), "{out}");
+    assert!(
+        !out.contains(
+            &crate::models::models_dir(&r.home)
+                .join("paddle")
+                .display()
+                .to_string()
+        ),
+        "{out}"
+    );
+    assert!(!r.layout.support.exists());
+
+    // Found nowhere, but the download is agreed to (`--yes`): an install
+    // would provide both, and the dry run does not refuse.
+    let mut r = rig();
+    let mut yes = opts.clone_for(&r);
+    yes.models = Some(crate::models::Download::Yes);
+    let out = r.install(&yes).unwrap();
+    assert!(out.contains("dry run: not done"), "{out}");
+    assert!(!out.contains("refuse"), "{out}");
+    assert!(!r.layout.support.exists() && !r.home.join(".cache").exists());
+}
+
+impl Options {
+    /// These options for the rig `r` (its home and build folders).
+    fn clone_for(&self, r: &Rig) -> Self {
+        Self {
+            from: r.build.clone(),
+            engines: vec![r.engines.join("paddle-serve"), r.engines.join("ovis-serve")],
+            home: r.home.clone(),
+            ..self.clone()
+        }
+    }
+}
+
 #[test]
 fn with_another_home_launchd_is_never_asked() {
     let mut r = rig();

@@ -396,8 +396,36 @@ pub enum Outcome {
         source: PathBuf,
         hows: Vec<How>,
     },
+    /// Dry run: in no folder, but every file is in the hub cache and
+    /// verifies: an install would rebuild its snapshot and refer to it,
+    /// without a download.
+    Rebuildable,
     /// Found nowhere (or only copies that did not verify).
     Missing,
+}
+
+/// A model that a dry run's model step reports an install would provide in
+/// scand's model folder: found and verified elsewhere, its snapshot rebuilt
+/// from the hub cache, or downloaded with consent. A dry run's check of the
+/// configuration counts it as there ([`crate::reader::engine::EngineOptions::provided`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Provided {
+    /// The model's name: the engine's (`paddle`, `ovis`).
+    pub name: String,
+    /// The verified copy the install would refer to, if there is one on
+    /// this Mac (`None`: rebuilt or downloaded).
+    pub source: Option<PathBuf>,
+}
+
+/// What the model step of `scand install` did ([`install_step`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Provisioned {
+    /// scand's model folder was changed (made, or a model in it made or
+    /// its record written).
+    pub changed: bool,
+    /// In a dry run, the needed models an install would provide (and that
+    /// are not in scand's folder yet); empty otherwise.
+    pub provided: Vec<Provided>,
 }
 
 /// Why a copy could not be referred to.
@@ -771,6 +799,12 @@ fn outcome_line(model: &PinnedModel, outcome: &Outcome, dir: &Path) -> String {
                 "symbolic links"
             }
         ),
+        Outcome::Rebuildable => format!(
+            "  {:7} {}: every file is in the hub cache and verifies: its snapshot would be \
+             rebuilt, without a download",
+            model.name,
+            model.label()
+        ),
         Outcome::Missing => format!(
             "  {:7} {}: not found ({} files, {})",
             model.name,
@@ -1049,6 +1083,7 @@ fn rebuild_complete(
                 model.name,
                 cache.display()
             );
+            outcomes[i] = Outcome::Rebuildable;
         } else {
             let snapshot = hub::publish(cache, model, out)?;
             outcomes[i] = refer_to(model, snapshot, &paths.models, ops)?;
@@ -1107,7 +1142,10 @@ pub struct InstallStep<'a> {
 /// terminal. `needed`: the models that the configured readers load from
 /// scand's folder; one of them still not ready afterwards stops the install
 /// (a dry run says so instead). Returns whether scand's model folder was
-/// changed (made, or a model in it made or its record written).
+/// changed (made, or a model in it made or its record written), and in a
+/// dry run the needed models an install would provide and that are not in
+/// scand's folder yet: found and verified elsewhere, rebuilt from the hub
+/// cache, or downloaded unless the download is refused ([`Download::No`]).
 ///
 /// # Errors
 /// As [`provision`], or a needed model is not ready.
@@ -1115,7 +1153,7 @@ pub fn install_step(
     asked: &InstallStep<'_>,
     needed: &[&str],
     out: &mut dyn Write,
-) -> Result<bool, String> {
+) -> Result<Provisioned, String> {
     let paths = if asked.use_env {
         Paths::from_env(asked.home, &|name| std::env::var_os(name))
     } else {
@@ -1136,7 +1174,43 @@ pub fn install_step(
             || outcomes
                 .iter()
                 .any(|o| matches!(o, Outcome::Ready { changed: true, .. })));
-    require(asked.models, &outcomes, needed, asked.dry_run, out).map(|()| changed)
+    require(asked.models, &outcomes, needed, asked.dry_run, out)?;
+    let provided = if asked.dry_run {
+        would_provide(asked.models, &outcomes, needed, asked.download)
+    } else {
+        Vec::new()
+    };
+    Ok(Provisioned { changed, provided })
+}
+
+/// Of a dry run's `outcomes` (one per model of `models`), the models in
+/// `needed` that an install would provide and that are not in scand's
+/// folder yet: found and verified elsewhere, rebuilt from the hub cache, or
+/// downloaded unless `download` is [`Download::No`] (the dry run has said
+/// that an install asks first, or stops without consent).
+fn would_provide(
+    models: &[PinnedModel],
+    outcomes: &[Outcome],
+    needed: &[&str],
+    download: Download,
+) -> Vec<Provided> {
+    models
+        .iter()
+        .zip(outcomes)
+        .filter(|(m, _)| needed.contains(&m.name.as_str()))
+        .filter_map(|(m, outcome)| {
+            let source = match outcome {
+                Outcome::Found { source, .. } => Some(source.clone()),
+                Outcome::Rebuildable => None,
+                Outcome::Missing if download != Download::No => None,
+                Outcome::Ready { .. } | Outcome::Missing => return None,
+            };
+            Some(Provided {
+                name: m.name.clone(),
+                source,
+            })
+        })
+        .collect()
 }
 
 /// Fail if a model in `needed` is [`Outcome::Missing`] (a dry run only

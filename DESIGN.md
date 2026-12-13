@@ -523,7 +523,13 @@ notifier, log), so tests drive it with a virtual clock and scripted timelines.
   installed, from their sources, and the installed ones kept) when it names
   the installed engine folder, and against the installed `bin` when it names
   none (where the installed daemon looks; never the folder of the running
-  program), must load: before the up-to-date answer and in a dry run. (4)
+  program), must load: before the up-to-date answer and in a dry run. A
+  dry run provides no model, so a model its model step reports an install
+  would provide (found and verified elsewhere, rebuilt from the hub cache,
+  or downloaded unless `--no-download`) counts as in its default folder for
+  this check, its files checked in the copy the install would refer to
+  when there is one (`models::Provided`, `EngineOptions::provided`); a model
+  that would still be missing makes the dry run say it would refuse. (4)
   The preflight, after the programs are staged beside their destinations
   and, with a code-signing identity, signed under fixed identifiers: the
   same check against a private folder of hard links to the staged engine

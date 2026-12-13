@@ -59,7 +59,9 @@
 //!    of the installed ones it keeps), and with `bin` as the engine folder
 //!    when the file names none (never the folder of the program running the
 //!    install). One that does not load stops the install, saying why (a dry
-//!    run says it would refuse). If the programs are what was installed last
+//!    run says it would refuse; it counts the models its model step reports
+//!    an install would provide as in place, [`crate::models::Provided`]).
+//!    If the programs are what was installed last
 //!    time (`.installed.json` records each one's source hash and the hash of
 //!    the file as installed, after signing, and these match the files in
 //!    place), the configuration is there and loads, no obsolete helper is
@@ -170,8 +172,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::agent::{self, Plan, plist_xml, shell_quote};
-use crate::config::{CONFIG_RELATIVE, Config, DaemonArgs, Raw, load};
+use crate::config::{CONFIG_RELATIVE, Config, DaemonArgs, Raw, load, load_providing};
 use crate::daemon::lease;
+use crate::models::Provided;
 use crate::publish::{
     check_private_dir, create_private_file, current_uid, read_regular_nofollow, sync_dir,
 };
@@ -943,7 +946,9 @@ impl Drop for EngineCheck {
 /// servers of `check` standing in for the engine folder as it will be. A
 /// configuration that names no `engine_dir` is checked as the installed
 /// daemon sees it: with the engine servers beside itself, in `bin` (never
-/// beside the program running the install).
+/// beside the program running the install). The models of `provided` (a
+/// dry run's: those its model step reports an install would provide) count
+/// as in scand's model folder, which a dry run does not change.
 ///
 /// # Errors
 /// Why it does not load, naming the engine folder (not `check`'s).
@@ -952,6 +957,7 @@ fn config_plan(
     programs: &[Program],
     check: &EngineCheck,
     home_arg: &str,
+    provided: &[Provided],
 ) -> Result<ConfigPlan, String> {
     match fs::symlink_metadata(&layout.config) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -961,7 +967,7 @@ fn config_plan(
                     if raw.engine_dir.is_some() {
                         raw.engine_dir = Some(check.0.clone());
                     }
-                    Config::resolve(raw, Some(&layout.home))
+                    Config::resolve_providing(raw, Some(&layout.home), provided)
                 })
                 .map_err(|e| {
                     format!(
@@ -998,7 +1004,7 @@ fn config_plan(
                 }
                 _ => {}
             }
-            load(&flags, Some(&layout.home))
+            load_providing(&flags, Some(&layout.home), provided)
                 .map(ConfigPlan::Existing)
                 .map_err(|e| {
                     let hint = if e.to_string().contains("engine server") {
@@ -1519,6 +1525,9 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
     // and that is not there, leaves the running service and the installed
     // programs as they were. The model lock is held only within this step.
     let mut models_changed = false;
+    // A dry run's: the models an install would provide, which the dry run's
+    // check of the configuration counts as there.
+    let mut provided: Vec<Provided> = Vec::new();
     if let Some(download) = opts.models {
         let readers = match configured_readers(&layout, &programs) {
             Ok(readers) => readers,
@@ -1546,7 +1555,9 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
             download,
             dry_run: opts.dry_run,
         };
-        models_changed = crate::models::install_step(&asked, &needed, out)?;
+        let step = crate::models::install_step(&asked, &needed, out)?;
+        models_changed = step.changed;
+        provided = step.provided;
         let _ = writeln!(out);
         // The model step may take long (a download): launchd is asked again.
         state = ask_launchd(sys, (!opts.dry_run).then_some(models_changed))?;
@@ -1558,9 +1569,10 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
     // The configuration as the installed service will load it (with the
     // engine servers it will have, and `bin` for a configuration that names
     // no engine folder): checked before the "up to date" answer and in a dry
-    // run. Checked again with the staged programs below.
+    // run (with the models it would provide counted as there). Checked again
+    // with the staged programs below.
     let preview = EngineCheck::preview(&layout, &programs)
-        .and_then(|check| config_plan(&layout, &programs, &check, &opts.home_arg()));
+        .and_then(|check| config_plan(&layout, &programs, &check, &opts.home_arg(), &provided));
     let preview = match preview {
         Ok(plan) => Ok(plan),
         Err(why) if opts.dry_run => Err(why),
@@ -1663,7 +1675,7 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
     // The configuration as it will be (with the staged engine servers), and
     // no other daemon: still before the service is touched.
     let plan = EngineCheck::staged(&layout, &programs, &ready)
-        .and_then(|check| config_plan(&layout, &programs, &check, &opts.home_arg()))
+        .and_then(|check| config_plan(&layout, &programs, &check, &opts.home_arg(), &[]))
         .map_err(|why| {
             clean(&ready);
             format!("{why} ({})", not_changed(models_said, true))
