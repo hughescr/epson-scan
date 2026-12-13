@@ -159,11 +159,12 @@ pub fn pinned(name: &str) -> Result<Pin, String> {
 }
 
 /// scand's model folder for the engine `name` below `$HOME`; `None` without
-/// a home.
+/// a home (an empty or relative `HOME` is none).
 #[must_use]
 pub fn scand_folder(name: &str) -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
-    Some(Path::new(&home).join(MODELS_RELATIVE).join(name))
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    home.is_absolute()
+        .then(|| home.join(MODELS_RELATIVE).join(name))
 }
 
 /// Whether `dir` and `folder` are the same folder (both resolved); `false`

@@ -735,7 +735,8 @@ pub struct Config {
     pub engine_dir: Option<PathBuf>,
     /// The home folder the defaults were resolved below: also where the
     /// `engine:` readers' default model folders and `~/` are (not a key of
-    /// the file; `scand install --home DIR` resolves below DIR).
+    /// the file; `scand install --home DIR` resolves below DIR). Only an
+    /// absolute path: an empty or relative home is `None`.
     pub home: Option<PathBuf>,
     /// The resolution cap of `engine:paddle`, in dots per inch.
     pub paddle_max_dpi: u32,
@@ -1113,7 +1114,9 @@ impl Config {
             idle_unload: Duration::from_secs(idle_unload_seconds),
             limits,
             engine_dir,
-            home: home.map(Path::to_path_buf),
+            // An empty or relative home is no home: the engine readers then
+            // say that there is no home to find a default model in.
+            home: home.filter(|h| h.is_absolute()).map(Path::to_path_buf),
             paddle_max_dpi,
             paddle_min_pixels,
             paddle_strip_lines,

@@ -668,15 +668,22 @@ pub(super) fn parse(
     };
     let kind = EngineKind::parse(name).ok_or_else(|| SpecError::UnknownEngine(name.to_owned()))?;
     options.check().map_err(SpecError::EngineOptions)?;
-    let home = options.home.clone().or_else(|| {
-        std::env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .map(PathBuf::from)
-    });
+    // Only an absolute home counts: an empty or relative one is no home.
+    let home = options
+        .home
+        .clone()
+        .filter(|h| h.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|h| h.is_absolute())
+        });
     let dir = match written {
         Some("") => return Err(SpecError::MissingModel(spec.to_owned())),
+        // `~//x` is below the home too: the slashes after `~/` are dropped,
+        // so that the join cannot discard the home.
         Some(dir) => match (dir.strip_prefix("~/"), &home) {
-            (Some(below), Some(home)) => home.join(below),
+            (Some(below), Some(home)) => home.join(below.trim_start_matches('/')),
             _ => PathBuf::from(dir),
         },
         None => kind

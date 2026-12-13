@@ -919,6 +919,38 @@ fn with_home_the_configurations_engine_readers_are_checked_below_that_folder() {
 }
 
 #[test]
+fn an_empty_or_relative_home_is_no_home_and_tilde_slashes_stay_below_the_home() {
+    let r = rig();
+    for home in ["", "relative/home"] {
+        let config = crate::config::Config::resolve(
+            crate::config::Raw::from_json(
+                r#"{"spool_dir": "/s", "out_dir": "/o", "pin_file": "/p"}"#,
+            )
+            .unwrap(),
+            Some(Path::new(home)),
+        )
+        .unwrap();
+        assert_eq!(config.home, None, "{home:?}");
+    }
+    // `~//own` is below the home, not `/own`.
+    let json = serde_json::json!({
+        "readers": ["engine:paddle#~//own"],
+        "engine_dir": r.engines,
+    })
+    .to_string();
+    let resolve = || {
+        crate::config::Config::resolve(crate::config::Raw::from_json(&json).unwrap(), Some(&r.home))
+    };
+    let err = resolve().unwrap_err().to_string();
+    assert!(
+        err.contains(&r.home.join("own").display().to_string()),
+        "{err}"
+    );
+    paddle_model(&r.home.join("own"));
+    resolve().unwrap();
+}
+
+#[test]
 fn a_kept_configuration_naming_the_installed_engines_is_checked_with_the_staged_ones() {
     // After an uninstall the configuration stays and names the engine
     // folder, which is gone: the install puts the engines back.

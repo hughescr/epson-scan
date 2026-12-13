@@ -127,6 +127,28 @@ fn print_config_applies_the_file_then_the_flags() {
 }
 
 #[test]
+fn an_empty_or_relative_home_is_no_home_for_the_engine_readers_default_model() {
+    // Not a model folder relative to the working directory, which the load
+    // check of the engines would not recognise as scand's.
+    let home = Home::new("empty-home");
+    for value in ["", "relative/home"] {
+        let o = Command::new(BIN)
+            .args(["daemon", "--print-config", "--reader", "engine:paddle"])
+            .env("HOME", value)
+            .current_dir(&home.0)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(2), "HOME={value:?}: {}", out(&o));
+        assert!(
+            err(&o).contains("there is no home directory to find the default model in"),
+            "HOME={value:?}: {}",
+            err(&o)
+        );
+    }
+}
+
+#[test]
 fn an_unknown_key_in_the_file_is_a_usage_error_naming_the_key() {
     let home = Home::new("print-unknown");
     let dir = home.path("Library/Application Support/scand");
