@@ -920,6 +920,166 @@ fn a_reader_models_long_title_is_cut_without_a_second_request_and_without_a_sour
     assert_eq!(sent.title_chars, Some(raw.chars().count()));
 }
 
+// ---- generic titles -----------------------------------------------------------------------------------------
+
+#[test]
+fn a_title_of_a_kind_and_its_qualifiers_alone_is_generic() {
+    for generic in [
+        "Statement",
+        "STATEMENT",
+        "Receipt",
+        "Invoice",
+        "Bill",
+        "Notice",
+        "Letter",
+        "Monthly Statement",
+        "Account Statement",
+        "Statement of account",
+        "Receipt for purchase",
+        "Sales Receipt",
+        "Invoice 4471",
+        "Invoice No. 2025-118",
+        "Order Confirmation",
+        "Payment Reminder",
+        "Important Notice",
+        "Past Due Notice",
+        "Account Summary",
+        "Purchase Order",
+        "Meeting Minutes",
+        "Remittance stub",
+        "Your Monthly Bill",
+    ] {
+        assert!(title::is_generic(generic), "{generic}");
+    }
+}
+
+#[test]
+fn a_title_with_a_word_that_tells_it_apart_is_not_generic() {
+    for specific in [
+        "Credit Card Statement",
+        "Disconnection Notice",
+        "Form 1099-INT",
+        "Form 1098",
+        "Form W-2",
+        "Notice CP2000",
+        "Letter 5071C",
+        "Earnings statement",
+        "Explanation of Benefits",
+        "Residential electric service bill",
+        "Invoice BW-2025-004417",
+        "Change to Branch Hours",
+        "Notice of Annual Meeting 2026 for Willow Bend",
+        // Another language: no word is known, so not generic.
+        "Facture",
+        // A qualifier or a number alone names no kind.
+        "Monthly",
+        "2026",
+        "",
+    ] {
+        assert!(!title::is_generic(specific), "{specific}");
+    }
+}
+
+/// A page that prints both sources the tests below name.
+const LETTERHEAD: &str = "The Lakeshore Community Credit Union\nTamsworth County Employees \
+                          Federal Credit Union\nStatement for the period";
+
+#[test]
+fn a_generic_titles_source_is_kept_and_the_log_line_says_generic() {
+    // 9 + 3 + 36 = 48: a title that is not generic would lose its source
+    // (below); `Statement` keeps it without `The`.
+    let reply = r#"{"title":"Statement","source":"The Lakeshore Community Credit Union"}"#;
+    let model = Scripted::answering(reply);
+    let namer = model.namer();
+    let name = namer.suggest(LETTERHEAD).unwrap();
+    assert_eq!(name.title, "Statement");
+    assert_eq!(
+        name.source.as_deref(),
+        Some("Lakeshore Community Credit Union")
+    );
+    let sent = namer.sent().unwrap();
+    assert_eq!(sent.generic, Some(60));
+    assert_eq!(sent.placed, Some(source::Placed::ShortForm(36, 32)));
+    let recorded = crate::spool::RecordedName {
+        base: name.title,
+        source: crate::spool::NameSource::Model,
+        document_source: name.source,
+    };
+    let fitted = crate::scan::name::fit_for(&recorded, "");
+    assert_eq!(fitted.text, "Lakeshore Community Credit Union - Statement");
+    assert_eq!(
+        sent.outcome(&fitted),
+        "source: short form, 36 to 32 characters; title: 9 characters, generic"
+    );
+    // A title that is not generic, beside the same source: 45 characters,
+    // and the source is left out as before.
+    let reply = r#"{"title":"Savings Statement","source":"The Lakeshore Community Credit Union"}"#;
+    let model = Scripted::answering(reply);
+    let namer = model.namer();
+    let name = namer.suggest(LETTERHEAD).unwrap();
+    assert_eq!(name.source, None);
+    let sent = namer.sent().unwrap();
+    assert_eq!(sent.generic, None);
+    assert_eq!(sent.placed, Some(source::Placed::LeftOut(36)));
+}
+
+#[test]
+fn a_generic_titles_source_may_be_cut_up_to_60_characters() {
+    let reply = r#"{"title":"Account Statement",
+                    "source":"Tamsworth County Employees Federal Credit Union"}"#;
+    let model = Scripted::answering(reply);
+    let namer = model.namer();
+    let name = namer.suggest(LETTERHEAD).unwrap();
+    assert_eq!(
+        name.source.as_deref(),
+        Some("Tamsworth County Employees Federal")
+    );
+    let sent = namer.sent().unwrap();
+    let recorded = crate::spool::RecordedName {
+        base: name.title,
+        source: crate::spool::NameSource::Model,
+        document_source: name.source,
+    };
+    // The file name keeps it as the namer placed it, at 54 characters, for
+    // an incomplete document with a number too.
+    let fitted = crate::scan::name::fit_for(&recorded, "");
+    assert_eq!(fitted.text.chars().count(), 54);
+    assert_eq!(
+        sent.outcome(&fitted),
+        "source: cut, 47 to 34 characters; title: 17 characters, generic"
+    );
+    let suffix = crate::scan::name::suffix(true, 9999);
+    assert_eq!(
+        crate::scan::name::fit_for(&recorded, &suffix).text,
+        fitted.text
+    );
+}
+
+#[test]
+fn a_generic_title_in_a_smaller_room_keeps_to_it() {
+    // An incomplete document's room is 67 characters, more than 60; a
+    // room below 60 is the limit of a generic title too.
+    let reply = r#"{"title":"Statement","source":"The Lakeshore Community Credit Union"}"#;
+    let model = Scripted::answering(reply);
+    let namer = model.namer();
+    let name = namer
+        .suggest_within(&[LETTERHEAD.to_owned()], None, 30)
+        .unwrap();
+    assert_eq!(name.source, None);
+    let sent = namer.sent().unwrap();
+    assert_eq!(sent.generic, Some(30));
+    let recorded = crate::spool::RecordedName {
+        base: name.title,
+        source: crate::spool::NameSource::Model,
+        document_source: None,
+    };
+    assert_eq!(
+        sent.outcome(&crate::scan::name::fit_for(&recorded, "")),
+        "source: left out, 36 characters (over 30 characters beside the title); title: 9 \
+         characters, generic"
+    );
+}
+
 #[test]
 fn angle_brackets_around_a_name_are_removed() {
     for (raw, cleaned) in [

@@ -1,5 +1,6 @@
 use super::{
     MIN_CHARS, Placed, cut_words, has_name, is_placeholder, on_page, place, short_form, shorten,
+    shorter_forms,
 };
 
 #[test]
@@ -282,12 +283,12 @@ fn the_source_is_placed_beside_the_final_title_or_left_out() {
     assert_eq!(source.chars().count(), 32);
     // 10 + 3 + 32 = 45: whole.
     assert_eq!(
-        place(source, "Offer 2025", 45),
+        place(source, "Offer 2025", 45, None),
         (Some(source.to_owned()), Placed::Whole)
     );
     // 11 + 3 + 32 = 46, 11 + 3 + 28 = 42: its short form.
     assert_eq!(
-        place(source, "Job Offer 2", 45),
+        place(source, "Job Offer 2", 45, None),
         (
             Some("Brightline Staffing Partners".to_owned()),
             Placed::ShortForm(32, 28)
@@ -295,11 +296,16 @@ fn the_source_is_placed_beside_the_final_title_or_left_out() {
     );
     // 15 + 3 + 28 = 46: left out; the title is never cut for a source.
     assert_eq!(
-        place(source, "Offer of Employ", 45),
+        place(source, "Offer of Employ", 45, None),
         (None, Placed::LeftOut(32))
     );
     assert_eq!(
-        place("Department of Labor and Industries", "Claim Decision", 45),
+        place(
+            "Department of Labor and Industries",
+            "Claim Decision",
+            45,
+            None
+        ),
         (None, Placed::LeftOut(34))
     );
     // Characters, not bytes.
@@ -307,11 +313,239 @@ fn the_source_is_placed_beside_the_final_title_or_left_out() {
         place(
             "\u{6771}\u{4eac}\u{96fb}\u{529b}",
             "\u{8acb}\u{6c42}\u{66f8}",
-            10
+            10,
+            None
         ),
         (
             Some("\u{6771}\u{4eac}\u{96fb}\u{529b}".to_owned()),
             Placed::Whole
         )
+    );
+}
+
+#[test]
+fn shorter_forms_only_drop_words_from_least_to_most() {
+    // Legal forms, spelled out or not, then `The`, then the words of a
+    // department or an office.
+    assert_eq!(
+        shorter_forms("The Fernwick Pottery Company Customer Service Department"),
+        [
+            "Fernwick Pottery Company Customer Service Department",
+            "Fernwick Pottery",
+        ]
+    );
+    assert_eq!(
+        shorter_forms("Smith & Co. Holdings Pty Ltd"),
+        ["Smith & Co. Holdings"]
+    );
+    assert_eq!(
+        shorter_forms("Ashford Lane Home Furnishings Direct, Inc."),
+        ["Ashford Lane Home Furnishings Direct"]
+    );
+    assert_eq!(
+        shorter_forms("Saint Wendeline Regional Medical Center Patient Billing Office"),
+        ["Saint Wendeline Regional Medical Center"]
+    );
+    assert_eq!(
+        shorter_forms("The Lakeshore Community Credit Union"),
+        ["Lakeshore Community Credit Union"]
+    );
+    // A subdivision after a comma goes when it is a department's; one that
+    // ends in a name stays.
+    assert_eq!(
+        shorter_forms("State of Westmark Department of Revenue, Collections Division"),
+        ["State of Westmark Department of Revenue"]
+    );
+    assert_eq!(
+        shorter_forms("Kessler, Ambrose & Whitcombe Architects LLP"),
+        ["Kessler, Ambrose & Whitcombe Architects"]
+    );
+    // A kind of organisation is part of the name: `Bank`, `Association`,
+    // `Center` stay.
+    assert_eq!(
+        shorter_forms("Pinecrest Valley Homeowners Association, Inc."),
+        ["Pinecrest Valley Homeowners Association"]
+    );
+    // Every form is the source with words dropped, never a word added or
+    // abbreviated.
+    for source in [
+        "The Fernwick Pottery Company Customer Service Department",
+        "Saint Wendeline Regional Medical Center Patient Billing Office",
+        "Pinecrest Valley Homeowners Association, Inc.",
+    ] {
+        for form in shorter_forms(source) {
+            assert!(
+                crate::namegen::title::only_words_of(&form, source),
+                "{form}"
+            );
+        }
+    }
+    // Nothing that names no one, nor too little, nor nothing dropped.
+    assert!(shorter_forms("Bank of the Lakes Region").is_empty());
+    assert!(shorter_forms("The Bank").is_empty());
+    assert!(shorter_forms("Acme Ltd").is_empty());
+    assert!(shorter_forms("Copperleaf Bakery").is_empty());
+}
+
+#[test]
+fn a_generic_titles_source_is_whole_within_45() {
+    // (a) 9 + 3 + 33 = 45.
+    let source = "Harbor Lantern Savings Bank, N.A.";
+    assert_eq!(source.chars().count(), 33);
+    assert_eq!(
+        place(source, "Statement", 45, Some(60)),
+        (Some(source.to_owned()), Placed::Whole)
+    );
+}
+
+#[test]
+fn then_a_shorter_form_within_45() {
+    // (b) 9 + 3 + 36 = 48; without `The`, 9 + 3 + 32 = 44.
+    assert_eq!(
+        place(
+            "The Lakeshore Community Credit Union",
+            "Statement",
+            45,
+            Some(60)
+        ),
+        (
+            Some("Lakeshore Community Credit Union".to_owned()),
+            Placed::ShortForm(36, 32)
+        )
+    );
+    // 7 + 3 + 48 = 58; without its department, 7 + 3 + 20 = 30.
+    assert_eq!(
+        place(
+            "Ridgeline Outfitters Customer Service Department",
+            "Receipt",
+            45,
+            Some(60)
+        ),
+        (
+            Some("Ridgeline Outfitters".to_owned()),
+            Placed::ShortForm(48, 20)
+        )
+    );
+}
+
+#[test]
+fn then_the_whole_source_or_a_shorter_form_within_60() {
+    // (c) 7 + 3 + 44 = 54: nothing to drop, and the whole is within 60.
+    let source = "Brightline Industrial Staffing Partners Plus";
+    assert_eq!(source.chars().count(), 44);
+    assert_eq!(
+        place(source, "Invoice", 45, Some(60)),
+        (Some(source.to_owned()), Placed::Whole)
+    );
+    // 6 + 3 + 44 = 53 is within 60, but beyond 45 a legal form goes
+    // first: 6 + 3 + 39 = 48.
+    assert_eq!(
+        place(
+            "Pinecrest Valley Homeowners Association, Inc",
+            "Notice",
+            45,
+            Some(60)
+        ),
+        (
+            Some("Pinecrest Valley Homeowners Association".to_owned()),
+            Placed::ShortForm(44, 39)
+        )
+    );
+    // 4 + 3 + 56 = 63; without `N.A.`, 4 + 3 + 50 = 57.
+    let bank = "First National Bank of the Upper Willamette Valley, N.A.";
+    assert_eq!(bank.chars().count(), 56);
+    assert_eq!(
+        place(bank, "Bill", 45, Some(60)),
+        (
+            Some("First National Bank of the Upper Willamette Valley".to_owned()),
+            Placed::ShortForm(56, 50)
+        )
+    );
+    // 4 + 3 + 62 = 69; without its office, 4 + 3 + 39 = 46: over 45, within
+    // 60.
+    assert_eq!(
+        place(
+            "Saint Wendeline Regional Medical Center Patient Billing Office",
+            "Bill",
+            45,
+            Some(60)
+        ),
+        (
+            Some("Saint Wendeline Regional Medical Center".to_owned()),
+            Placed::ShortForm(62, 39)
+        )
+    );
+}
+
+#[test]
+fn then_the_shortest_form_cut_at_a_word_within_60() {
+    // (d) 17 + 3 + 47 = 67, no word to drop: cut within 40 characters.
+    assert_eq!(
+        place(
+            "Tamsworth County Employees Federal Credit Union",
+            "Account Statement",
+            45,
+            Some(60)
+        ),
+        (
+            Some("Tamsworth County Employees Federal".to_owned()),
+            Placed::Cut(47, 34)
+        )
+    );
+    // A cut that leaves too little (here nothing: the first word is over
+    // the room) leaves the source out.
+    assert_eq!(
+        place(
+            "Supercalifragilisticexpialidocious Holdings Unlimited",
+            "Monthly Account Statement",
+            45,
+            Some(60)
+        ),
+        (None, Placed::LeftOut(53))
+    );
+}
+
+#[test]
+fn a_form_or_a_cut_is_a_name_that_reads_back_and_ends_in_a_word() {
+    // Without `The`, the name would start with a dot, which the manifest
+    // refuses on reading: the source stays whole within 60.
+    assert!(shorter_forms("The .NET Foundation Research Center").is_empty());
+    assert_eq!(
+        place(
+            "The .NET Foundation Research Center",
+            "Statement",
+            45,
+            Some(60)
+        ),
+        (
+            Some("The .NET Foundation Research Center".to_owned()),
+            Placed::Whole
+        )
+    );
+    // A dash left at the end when the department goes goes with it.
+    assert_eq!(
+        shorter_forms("Evergreen Outfitters \u{2013} Customer Service Department"),
+        ["Evergreen Outfitters"]
+    );
+    // A cut that keeps one word and a dash keeps one word: no source.
+    assert_eq!(
+        place(
+            "Evergreen \u{2013} Telecommunications International",
+            "Monthly Account Statement 2026",
+            45,
+            Some(60)
+        ),
+        (None, Placed::LeftOut(44))
+    );
+}
+
+#[test]
+fn a_title_that_is_not_generic_keeps_its_45() {
+    // `None`: the rule of every other title, whatever `place` could do
+    // with 60.
+    let source = "The Lakeshore Community Credit Union";
+    assert_eq!(
+        place(source, "Statement", 45, None),
+        (None, Placed::LeftOut(36))
     );
 }

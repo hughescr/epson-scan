@@ -97,7 +97,7 @@ fn the_apple_model_names_made_up_documents() {
             assert!(!part.to_lowercase().ends_with(".pdf"), "{what}: {part}");
         }
         assert!(
-            description(&got).chars().count() <= name::DESCRIPTION_SOFT,
+            description(&got).chars().count() <= limit(&got),
             "{what}: {file}"
         );
         assert!(
@@ -120,6 +120,16 @@ fn described(got: &namegen::Named) -> String {
         .and_then(|utc| chrono::TimeZone::with_ymd_and_hms(&utc, 2026, 12, 10, 12, 0, 0).single())
         .expect("a time");
     name::file_name(&recorded, when, false, 0)
+}
+
+/// The most characters of the description of a document named `got`: 45,
+/// or 60 for a generic title, whose source matters more.
+fn limit(got: &namegen::Named) -> usize {
+    if namegen::title::is_generic(&got.title) {
+        name::DESCRIPTION_GENERIC
+    } else {
+        name::DESCRIPTION_SOFT
+    }
 }
 
 /// The description of a document named `got`: `<Source> - <Title>`, or the
@@ -202,10 +212,7 @@ fn the_apple_model_names_a_six_page_letter_from_its_first_page() {
         took.as_secs_f64()
     );
     assert!(took < Duration::from_secs(15), "{took:?}");
-    assert!(
-        description(&got).chars().count() <= name::DESCRIPTION_SOFT,
-        "{file}"
-    );
+    assert!(description(&got).chars().count() <= limit(&got), "{file}");
     assert!(file.chars().count() <= name::MAX_DESCRIBED_CHARS, "{file}");
     assert!(!got.title.contains(['/', ':', '<', '>']), "{file}");
     assert_eq!(sent.of, 6);
@@ -258,10 +265,7 @@ fn the_apple_model_shortens_its_own_long_title() {
     let shortening = sent.shortening.expect("a shortening request was made");
     assert!(shortening.before > name::DESCRIPTION_SOFT, "{sent}");
     assert_eq!(shortening.after, got.title.chars().count());
-    assert!(
-        description(&got).chars().count() <= name::DESCRIPTION_SOFT,
-        "{file}"
-    );
+    assert!(description(&got).chars().count() <= limit(&got), "{file}");
     assert!(!got.title.contains(['/', ':', '<', '>']), "{file}");
     // Two requests, each within the deadline.
     assert!(took < 2 * namegen::APPLE_TIMEOUT, "{took:?}");

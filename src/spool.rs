@@ -840,7 +840,10 @@ const OLD_DOCUMENT_SOURCE: &str = "name_sender";
 const DOCUMENT_SOURCE: &str = "document_source";
 
 /// The manifest's document source: [`DOCUMENT_SOURCE`], or the older
-/// [`OLD_DOCUMENT_SOURCE`] when that is absent.
+/// [`OLD_DOCUMENT_SOURCE`] when that is absent or `null` (the writer writes
+/// `null` for a name without a source, and never the older key, so both
+/// are present only in a manifest edited by hand; then the new key wins and
+/// the older is not looked at).
 fn document_source_from_json(doc: &Value) -> Result<Option<String>, SpoolError> {
     match optional_string(doc, DOCUMENT_SOURCE)? {
         Some(source) => Ok(Some(source)),

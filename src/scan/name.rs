@@ -29,7 +29,10 @@
 //! short enough to read whole in a directory listing, and keeps it within
 //! [`DESCRIPTION_SOFT`] (45, [`soft_room`]): a longer title is shortened to
 //! it, and the source is in the name only when `<Source> - <Title>` stays
-//! within it ([`crate::namegen`]). Those are the namer's limits. The file
+//! within it ([`crate::namegen`]); beside a generic title (`Statement`), the
+//! source, without which it says little, may take the name to
+//! [`DESCRIPTION_GENERIC`] (60, [`generic_room`]). Those are the namer's
+//! limits. The file
 //! name's own limit is wider: a file name with a description has at most
 //! [`MAX_DESCRIBED_CHARS`] characters, every suffix and `.pdf` included; the
 //! date is never shortened. The title matters more than the source, so when
@@ -119,6 +122,15 @@ pub const DESCRIPTION_TARGET: usize = 30;
 /// stays the limit of the file name itself.
 pub const DESCRIPTION_SOFT: usize = 45;
 
+/// The most characters the namer lets a description have when its title is
+/// generic ([`crate::namegen::title::is_generic`]: `Statement`, `Receipt`),
+/// so that the source, without which such a name says little, has room
+/// beside it ([`crate::namegen::source::place`]; [`generic_room`]). Every
+/// other description keeps to [`DESCRIPTION_SOFT`]. Within the room of an
+/// incomplete document's description with the largest number, so that the
+/// file name never shortens such a source to fit.
+pub const DESCRIPTION_GENERIC: usize = 60;
+
 /// Between the source and the title.
 pub const SEPARATOR: &str = " - ";
 
@@ -136,6 +148,14 @@ pub fn description_room(incomplete: bool) -> usize {
 #[must_use]
 pub fn soft_room(room: usize) -> usize {
     DESCRIPTION_SOFT.min(room)
+}
+
+/// The characters the namer lets a description with a generic title have in
+/// a file name whose description has `room` ([`description_room`]):
+/// [`DESCRIPTION_GENERIC`], or `room` when that is smaller.
+#[must_use]
+pub fn generic_room(room: usize) -> usize {
+    DESCRIPTION_GENERIC.min(room)
 }
 
 /// What became of the source when a description was fitted ([`fit`]):

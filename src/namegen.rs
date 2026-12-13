@@ -122,7 +122,15 @@
 //! any request. Then, with the title final, the source is placed beside it
 //! ([`source::place`]): whole when `<Source> - <Title>` is within the room,
 //! else in its short form without a legal form such as `LLC` or `Inc.`
-//! ([`source::short_form`]) when that is, else not at all. The file name
+//! ([`source::short_form`]) when that is, else not at all. A generic title
+//! ([`title::is_generic`]: only a kind of document and words any
+//! organisation's could have, such as `Statement` or `Purchase Receipt`)
+//! says little without its source, so its source is placed with more room:
+//! whole within 45 characters, else the first of its shorter forms within
+//! 45 (words dropped by rule, [`source::shorter_forms`]), else the first of
+//! them, else the whole, within 60
+//! ([`crate::scan::name::DESCRIPTION_GENERIC`]), else its shortest form cut
+//! at a word boundary within 60, else not at all. The file name
 //! fits the whole again to its own wider limit, with a number if the name
 //! is taken ([`crate::scan::name::fit`]). The log line says what became of
 //! both and how a shortening ended ([`Sent::outcome`]).
@@ -155,7 +163,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::reader::{MultiRequest, ReadError, Reader, SpecError, SpecOptions, parse_spec};
-use crate::scan::name::{Fitted, SourceFit, soft_room};
+use crate::scan::name::{Fitted, SourceFit, generic_room, soft_room};
 use apple::{Bridge, BridgeError};
 pub use request::InputMode;
 pub use title::{Rule, SourceAnswer};
@@ -395,6 +403,10 @@ pub struct Sent {
     /// together ([`crate::scan::name::soft_room`] of
     /// [`crate::scan::name::description_room`]).
     pub room: usize,
+    /// When the final title is generic ([`title::is_generic`]), the
+    /// description's room in characters its source was placed within
+    /// ([`crate::scan::name::generic_room`]); `None` for any other title.
+    pub generic: Option<usize>,
     /// The cleaned title was over its room or
     /// [`MAX_NAME_BYTES`](crate::scan::name::MAX_NAME_BYTES), so it was
     /// shortened.
@@ -549,8 +561,10 @@ pub struct Named {
     /// room ([`crate::scan::name::soft_room`]) in characters.
     pub title: String,
     /// The source (the person or organisation it comes from or was issued
-    /// by), whole or in its short form ([`source::place`]): the source, the
-    /// separator and the title are within the soft room. Not yet fitted to
+    /// by), whole, in a shorter form or cut ([`source::place`]): the source,
+    /// the separator and the title are within the soft room, or with a
+    /// generic title within [`crate::scan::name::generic_room`]. Not yet
+    /// fitted to
     /// the file name
     /// ([`crate::scan::name::fit`]). `None` when the model named no usable
     /// source or it does not fit beside the title.
@@ -692,7 +706,11 @@ impl Sent {
     /// `source: left out, 31 characters (over 45 characters beside the
     /// title); title: 22 characters`, `source: none; title: 96 to 28
     /// characters, shortening call: accepted`, `source: unusable, left out;
-    /// title: ...`.
+    /// title: ...`. A generic title ([`title::is_generic`]) adds `, generic`
+    /// to the title's part, its source may be `cut, 62 to 40 characters`,
+    /// and one left out is over the [`generic`](Self::generic) room:
+    /// `source: short form, 47 to 36 characters; title: 9 characters,
+    /// generic`.
     #[must_use]
     pub fn outcome(&self, fitted: &Fitted) -> String {
         let source = match self.source {
@@ -702,13 +720,21 @@ impl Sent {
             Some(SourceAnswer::Found(_)) => match (self.placed, fitted.source) {
                 (Some(source::Placed::LeftOut(chars)), _) => format!(
                     "source: left out, {chars} characters (over {} characters beside the title)",
-                    self.room
+                    self.generic.unwrap_or(self.room)
                 ),
                 (Some(source::Placed::ShortForm(before, after)), SourceFit::Kept(_)) => {
                     format!("source: short form, {before} to {after} characters")
                 }
+                (Some(source::Placed::Cut(before, after)), SourceFit::Kept(_)) => {
+                    format!("source: cut, {before} to {after} characters")
+                }
                 (_, fit) => Self::fitted_source(fit),
             },
+        };
+        let generic = if self.generic.is_some() {
+            ", generic"
+        } else {
+            ""
         };
         let before = self.title_chars.unwrap_or(fitted.title_before);
         let after = fitted.title_after;
@@ -722,7 +748,7 @@ impl Sent {
         } else {
             ""
         };
-        format!("{source}; {title}{lead_in}")
+        format!("{source}; {title}{generic}{lead_in}")
     }
 
     /// What the file name made of a source the namer kept ([`SourceFit`]).
@@ -994,7 +1020,9 @@ impl NameModel {
     /// shortened (Apple's model is asked to, [`request::shorten_task`]; a
     /// reader's title is cut, [`title::cut`]). The source is then placed
     /// beside the final title within the same room, whole, in its short
-    /// form, or not at all ([`source::place`]).
+    /// form, or not at all; beside a generic title ([`title::is_generic`])
+    /// within 60 characters, whole, in a shorter form or cut at a word
+    /// boundary ([`source::place`]).
     ///
     /// # Errors
     /// The [`Failure`] category; the caller names the document without a
@@ -1066,7 +1094,7 @@ impl NameModel {
         stop: Option<&AtomicBool>,
         room: usize,
     ) -> Result<Named, Failure> {
-        let room = soft_room(room);
+        let (room, wide) = (soft_room(room), generic_room(room));
         match &self.backend {
             Backend::Reader(reader) => {
                 let first = pages.first().map_or("", String::as_str);
@@ -1089,7 +1117,7 @@ impl NameModel {
                 let (source, cleaned) =
                     self.clean_answer(&raw_title, raw_source.as_deref(), &text, room)?;
                 // A reader's long title is cut: no second request.
-                Ok(self.with_source(cleaned.title, source, room))
+                Ok(self.with_source(cleaned.title, source, room, wide))
             }
             Backend::Apple(bridge) => {
                 let document = request::prepare_document(pages).ok_or(Failure::TooLittleText)?;
@@ -1101,6 +1129,7 @@ impl NameModel {
                     deadline: Instant::now() + self.budget,
                     stop,
                     room,
+                    wide,
                     image: Cell::new(match image {
                         Some(path) => Ok(path),
                         None => Err(ImageFallback::NoImage),
@@ -1206,16 +1235,27 @@ impl NameModel {
             None => cleaned.title,
             Some(long) => self.shorten_apple(call, &long, cleaned.title)?,
         };
-        Ok(self.with_source(title, source, call.room))
+        Ok(self.with_source(title, source, call.room, call.wide))
     }
 
     /// The name of the final `title` with `source`, the model's usable
-    /// source, placed beside it within `room` characters ([`source::place`]:
-    /// whole, in its short form, or left out); what became of it is
-    /// recorded for the log line.
-    fn with_source(&self, title: String, source: Option<String>, room: usize) -> Named {
+    /// source, placed beside it within `room` characters, or `wide` when the
+    /// title is generic ([`title::is_generic`]; [`source::place`]: whole, in
+    /// a shorter form, cut, or left out); what became of it, and whether the
+    /// title is generic, is recorded for the log line.
+    fn with_source(
+        &self,
+        title: String,
+        source: Option<String>,
+        room: usize,
+        wide: usize,
+    ) -> Named {
+        let generic = title::is_generic(&title).then_some(wide);
+        if let Some(sent) = locked(&self.sent).as_mut() {
+            sent.generic = generic;
+        }
         let source = source.and_then(|source| {
-            let (kept, placed) = source::place(&source, &title, room);
+            let (kept, placed) = source::place(&source, &title, room, generic);
             if let Some(sent) = locked(&self.sent).as_mut() {
                 sent.placed = Some(placed);
             }
@@ -1467,13 +1507,14 @@ impl NameModel {
 
 /// What every request of one naming with Apple's model shares: the bridge,
 /// the naming deadline, the stop flag, the description's soft room in
-/// characters ([`crate::scan::name::soft_room`]) and
-/// the page's picture.
+/// characters ([`crate::scan::name::soft_room`]) and with a generic title
+/// ([`crate::scan::name::generic_room`]), and the page's picture.
 struct Call<'a> {
     bridge: &'a dyn Bridge,
     deadline: Instant,
     stop: Option<&'a AtomicBool>,
     room: usize,
+    wide: usize,
     /// The picture of the first page for the requests with image input, or
     /// why there is none: the caller gave none, or a request with it failed
     /// for this reason and the rest of the naming goes without it.

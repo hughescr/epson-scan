@@ -3,11 +3,11 @@ use std::cell::Cell;
 use chrono::{DateTime, FixedOffset, Local, TimeZone, Utc};
 
 use super::{
-    DESCRIPTION_CHARS, DESCRIPTION_SOFT, DESCRIPTION_TARGET, INCOMPLETE_SUFFIX,
-    MAX_DESCRIBED_CHARS, MAX_FILE_NAME_BYTES, MAX_NAME_BYTES, NameError, NameSuggester,
-    NoSuggestion, SEPARATOR, SourceFit, base_name, date_of, description_room, file_name, fit,
-    fit_description, fit_for, local_now, pdf_file_name, soft_room, suffix, suggested_description,
-    title_of, validate_name,
+    DESCRIPTION_CHARS, DESCRIPTION_GENERIC, DESCRIPTION_SOFT, DESCRIPTION_TARGET,
+    INCOMPLETE_SUFFIX, MAX_DESCRIBED_CHARS, MAX_FILE_NAME_BYTES, MAX_NAME_BYTES, NameError,
+    NameSuggester, NoSuggestion, SEPARATOR, SourceFit, base_name, date_of, description_room,
+    file_name, fit, fit_description, fit_for, generic_room, local_now, pdf_file_name, soft_room,
+    suffix, suggested_description, title_of, validate_name,
 };
 use crate::spool::{NameSource, RecordedName};
 
@@ -347,16 +347,25 @@ fn an_incomplete_documents_description_has_less_room() {
 // room with or without a suffix.
 const _: () = assert!(DESCRIPTION_TARGET < DESCRIPTION_SOFT);
 const _: () = assert!(DESCRIPTION_SOFT < DESCRIPTION_CHARS - INCOMPLETE_SUFFIX.len());
+// A generic title's longer room is within an incomplete document's room
+// with the largest number, so the file name never shortens its source.
+const _: () = assert!(DESCRIPTION_SOFT < DESCRIPTION_GENERIC);
+const _: () =
+    assert!(DESCRIPTION_GENERIC + "-9999".len() <= DESCRIPTION_CHARS - INCOMPLETE_SUFFIX.len());
 
 #[test]
 fn the_namer_aims_short_within_the_file_names_room() {
     assert_eq!(DESCRIPTION_TARGET, 30);
     assert_eq!(DESCRIPTION_SOFT, 45);
+    assert_eq!(DESCRIPTION_GENERIC, 60);
     // Both rooms of a file name are more than the soft room; a smaller one
     // is the limit.
     assert_eq!(soft_room(description_room(false)), DESCRIPTION_SOFT);
     assert_eq!(soft_room(description_room(true)), DESCRIPTION_SOFT);
     assert_eq!(soft_room(20), 20);
+    assert_eq!(generic_room(description_room(false)), DESCRIPTION_GENERIC);
+    assert_eq!(generic_room(description_room(true)), DESCRIPTION_GENERIC);
+    assert_eq!(generic_room(50), 50);
 }
 
 #[test]

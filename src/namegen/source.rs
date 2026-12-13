@@ -239,17 +239,99 @@ pub fn short_form(source: &str) -> Option<String> {
     (words.len() < whole).then(|| trim_dangling(&words))
 }
 
+/// Words that end a legal form spelled out or abbreviated, which a generic
+/// title's source loses first ([`shorter_forms`]), beside [`LEGAL`].
+const SPELLED_LEGAL: [&str; 3] = ["co", "company", "corporation"];
+
+/// Words of a department, an office or the people it serves, which may end
+/// an organisation's name on a letterhead (`Patient Billing Office`,
+/// `Customer Service Department`): a generic title's source loses them
+/// ([`shorter_forms`]), beside [`TRAILING`].
+const DEPARTMENT: [&str; 12] = [
+    "accounting",
+    "client",
+    "clients",
+    "customer",
+    "customers",
+    "member",
+    "members",
+    "patient",
+    "patients",
+    "relations",
+    "service",
+    "services",
+];
+
+/// The shorter forms of `source` for a name with a generic title
+/// ([`super::title::is_generic`]), from the one that loses least to the one
+/// that loses most; each only drops words of `source`, so none is an
+/// abbreviation that is not on the page. In order, each step applied to
+/// the form before it:
+///
+/// 1. without the legal forms at its end ([`LEGAL`], `Co`, `Company`,
+///    `Corporation`: `Ashford Lane Home Furnishings Direct, Inc.` is
+///    `Ashford Lane Home Furnishings Direct`);
+/// 2. without `The` at its start;
+/// 3. without the words of a department or an office at its end
+///    ([`TRAILING`], [`DEPARTMENT`]: `Saint Wendeline Regional Medical
+///    Center Patient Billing Office` is `Saint Wendeline Regional Medical
+///    Center`, `State of Westmark Department of Revenue, Collections
+///    Division` is `State of Westmark Department of Revenue`).
+///
+/// Words are dropped only while a word that names someone remains
+/// ([`has_name`]), with the connecting words and punctuation they leave at
+/// the end; a form is kept only with at least [`MIN_CHARS`] characters.
+/// Empty when `source` has nothing to drop.
+#[must_use]
+pub fn shorter_forms(source: &str) -> Vec<String> {
+    let mut words: Vec<&str> = source.split_whitespace().collect();
+    let mut forms: Vec<String> = Vec::new();
+    let mut keep = |words: &mut Vec<&str>| {
+        let form = without_bare_end(&trim_dangling(words));
+        words.truncate(form.split_whitespace().count());
+        let last = forms.last().map_or(source, String::as_str);
+        if form != last && usable_form(&form) {
+            forms.push(form);
+        }
+    };
+    let drop_end = |words: &mut Vec<&str>, list: &dyn Fn(&str) -> bool| {
+        while words.len() > 1
+            && list(&bare(words[words.len() - 1]))
+            && has_name(&words[..words.len() - 1].join(" "))
+        {
+            words.pop();
+        }
+    };
+    let legal = |w: &str| LEGAL.contains(&w) || SPELLED_LEGAL.contains(&w);
+    drop_end(&mut words, &legal);
+    keep(&mut words);
+    if words.len() > 1 && bare(words[0]) == "the" && has_name(&words[1..].join(" ")) {
+        words.remove(0);
+        keep(&mut words);
+    }
+    drop_end(&mut words, &|w: &str| {
+        TRAILING.contains(&w) || DEPARTMENT.contains(&w) || legal(w)
+    });
+    keep(&mut words);
+    forms
+}
+
 /// What became of a source beside the final title ([`place`]): a category
 /// and counts only, never text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Placed {
     /// `<Source> - <Title>` is within the room: the source is kept whole.
     Whole,
-    /// The source is too long, its short form ([`short_form`]) is not: the
-    /// short form, from the first count of characters to the second.
+    /// The source is too long, a shorter form of it ([`short_form`]; for a
+    /// generic title [`shorter_forms`]) is not: that form, from the first
+    /// count of characters to the second.
     ShortForm(usize, usize),
-    /// Neither fits beside the title: the name has no source (it had this
-    /// many characters).
+    /// A generic title's source that does not fit in any form, cut after
+    /// its last whole word that fits ([`cut_words`]), from the first count
+    /// of characters to the second.
+    Cut(usize, usize),
+    /// Nothing of it fits beside the title: the name has no source (it had
+    /// this many characters).
     LeftOut(usize),
 }
 
@@ -257,21 +339,97 @@ pub enum Placed {
 /// at most `room` characters ([`crate::scan::name::soft_room`]): `source`
 /// when `<Source> - <Title>` is within `room`, else its short form
 /// ([`short_form`]) when that is, else none. The title always wins.
+///
+/// With `generic`, the room of a description with a generic title
+/// ([`super::title::is_generic`], [`crate::scan::name::generic_room`]),
+/// the source is wanted more, since the title says little without it. In
+/// order, the first that fits: (a) `source` within `room`; (b) the first of
+/// its shorter forms ([`shorter_forms`]) within `room`; (c) the first of its
+/// shorter forms within `generic`, else `source` within `generic` (beyond
+/// `room` the words that say nothing, such as `Inc.`, go first); (d) its
+/// shortest form cut after
+/// its last whole word that fits `generic` ([`cut_words`]), keeping at
+/// least [`MIN_CUT_WORDS`] words, [`MIN_CHARS`] characters and a word that
+/// names someone; else none.
 #[must_use]
-pub fn place(source: &str, title: &str, room: usize) -> (Option<String>, Placed) {
+pub fn place(
+    source: &str,
+    title: &str,
+    room: usize,
+    generic: Option<usize>,
+) -> (Option<String>, Placed) {
     let beside = title.chars().count() + crate::scan::name::SEPARATOR.len();
-    let fits = |s: &str| beside + s.chars().count() <= room;
+    let fits = |s: &str, room: usize| beside + s.chars().count() <= room;
     let chars = source.chars().count();
-    if fits(source) {
+    let Some(wide) = generic else {
+        if fits(source, room) {
+            return (Some(source.to_owned()), Placed::Whole);
+        }
+        return match short_form(source).filter(|short| !short.is_empty() && fits(short, room)) {
+            Some(short) => {
+                let after = short.chars().count();
+                (Some(short), Placed::ShortForm(chars, after))
+            }
+            None => (None, Placed::LeftOut(chars)),
+        };
+    };
+    let forms = shorter_forms(source);
+    let short = |within: usize| {
+        forms.iter().find(|form| fits(form, within)).map(|form| {
+            let after = form.chars().count();
+            (Some(form.clone()), Placed::ShortForm(chars, after))
+        })
+    };
+    if fits(source, room) {
         return (Some(source.to_owned()), Placed::Whole);
     }
-    match short_form(source).filter(|short| !short.is_empty() && fits(short)) {
-        Some(short) => {
-            let after = short.chars().count();
-            (Some(short), Placed::ShortForm(chars, after))
-        }
-        None => (None, Placed::LeftOut(chars)),
+    if let Some(placed) = short(room).or_else(|| short(wide)) {
+        return placed;
     }
+    if fits(source, wide) {
+        return (Some(source.to_owned()), Placed::Whole);
+    }
+    let shortest = forms.last().map_or(source, String::as_str);
+    let cut = without_bare_end(&cut_words(shortest, wide.saturating_sub(beside)));
+    let words = cut
+        .split_whitespace()
+        .filter(|word| word.chars().any(char::is_alphanumeric))
+        .count();
+    if words >= MIN_CUT_WORDS && usable_form(&cut) {
+        let after = cut.chars().count();
+        return (Some(cut), Placed::Cut(chars, after));
+    }
+    (None, Placed::LeftOut(chars))
+}
+
+/// `text` without the words at its end that have no letter or digit (a
+/// dash `–` or `·` left behind when the words after it went), and the
+/// connecting words and punctuation that leaves at the end.
+fn without_bare_end(text: &str) -> String {
+    let mut words: Vec<&str> = text.split_whitespace().collect();
+    loop {
+        match words.last() {
+            Some(last) if !last.chars().any(char::is_alphanumeric) => {
+                words.pop();
+            }
+            _ => break,
+        }
+        let kept = trim_dangling(&words);
+        words.truncate(kept.split_whitespace().count());
+    }
+    trim_dangling(&words)
+}
+
+/// Whether `form`, a shorter form or a cut of a generic title's source, can
+/// be the source in a name: [`MIN_CHARS`] characters, a word that names
+/// someone ([`has_name`]), and a valid document name that reads back as it
+/// is (`.NET Foundation` without its `The` starts with a dot; a cut can
+/// leave a `.pdf` at the end), so that the job's manifest, which records
+/// it, reads after a restart.
+fn usable_form(form: &str) -> bool {
+    form.chars().count() >= MIN_CHARS
+        && has_name(form)
+        && crate::scan::name::validate_name(form).as_deref() == Ok(form)
 }
 
 /// `word` in lower case without the punctuation around it.

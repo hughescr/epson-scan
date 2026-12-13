@@ -2235,7 +2235,7 @@ fn an_apple_title_rejected_from_the_first_page_is_asked_again_with_the_next() {
         ran.stderr.contains(
             "name: model (sent pages 1 and 2 of 2, 125 characters, 600 tokens; picture: sent; \
              second attempt, page 1 alone failed: rejected title: angle brackets; source: kept, \
-             13 characters; title: 9 characters)"
+             13 characters; title: 9 characters, generic)"
         ),
         "{}",
         ran.stderr
@@ -2410,7 +2410,7 @@ fn a_readers_and_apples_source_and_title_make_the_same_name() {
         );
         assert!(
             ran.stderr
-                .contains("; source: kept, 9 characters; title: 7 characters)"),
+                .contains("; source: kept, 9 characters; title: 7 characters, generic)"),
             "{}",
             ran.stderr
         );

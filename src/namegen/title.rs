@@ -616,6 +616,183 @@ pub fn only_words_of(short: &str, long: &str) -> bool {
     words(short).iter().all(|w| allowed.contains(w))
 }
 
+/// Words that name a kind of document and nothing more, in lower case: a
+/// title made of these says what sort of paper it is, not whose or about
+/// what ([`is_generic`]).
+pub const KINDS: [&str; 73] = [
+    "acknowledgement",
+    "acknowledgment",
+    "advice",
+    "agenda",
+    "agreement",
+    "alert",
+    "announcement",
+    "application",
+    "approval",
+    "authorisation",
+    "authorization",
+    "bill",
+    "bills",
+    "booklet",
+    "brochure",
+    "card",
+    "catalog",
+    "catalogue",
+    "certificate",
+    "confirmation",
+    "contract",
+    "correspondence",
+    "coupon",
+    "disclosure",
+    "document",
+    "documents",
+    "enrollment",
+    "enrolment",
+    "estimate",
+    "flyer",
+    "form",
+    "forms",
+    "guide",
+    "invitation",
+    "invoice",
+    "invoices",
+    "leaflet",
+    "letter",
+    "letters",
+    "list",
+    "memo",
+    "memorandum",
+    "message",
+    "minutes",
+    "newsletter",
+    "note",
+    "notice",
+    "notices",
+    "notification",
+    "offer",
+    "order",
+    "plan",
+    "policy",
+    "proposal",
+    "quotation",
+    "quote",
+    "receipt",
+    "receipts",
+    "record",
+    "records",
+    "registration",
+    "reminder",
+    "renewal",
+    "report",
+    "request",
+    "schedule",
+    "sheet",
+    "slip",
+    "statement",
+    "statements",
+    "stub",
+    "summary",
+    "update",
+];
+
+/// Words that qualify a kind of document without saying whose it is or what
+/// it is about, in lower case: any organisation's statement can be monthly,
+/// its receipt a purchase's, its notice important ([`is_generic`]).
+pub const QUALIFIERS: [&str; 62] = [
+    "account",
+    "accounts",
+    "activity",
+    "amended",
+    "annual",
+    "balance",
+    "billing",
+    "board",
+    "change",
+    "changes",
+    "client",
+    "copy",
+    "courtesy",
+    "customer",
+    "date",
+    "detail",
+    "detailed",
+    "details",
+    "due",
+    "duplicate",
+    "final",
+    "first",
+    "friendly",
+    "general",
+    "important",
+    "information",
+    "itemised",
+    "itemized",
+    "meeting",
+    "member",
+    "membership",
+    "monthly",
+    "my",
+    "new",
+    "no",
+    "number",
+    "official",
+    "original",
+    "our",
+    "overdue",
+    "past",
+    "payment",
+    "payments",
+    "personal",
+    "purchase",
+    "purchases",
+    "quarterly",
+    "ref",
+    "reference",
+    "remittance",
+    "revised",
+    "sales",
+    "second",
+    "service",
+    "services",
+    "thank",
+    "transaction",
+    "transactions",
+    "updated",
+    "urgent",
+    "you",
+    "your",
+];
+
+/// Whether `title` is generic: it says what kind of document it is and
+/// nothing that tells it apart from the same kind of document from anyone
+/// else, so it is of little use without its source. That is, letter case
+/// and punctuation aside, it has at least one word of [`KINDS`] and every
+/// other word is a word of [`QUALIFIERS`], a connecting word ([`DANGLING`])
+/// or a number (digits only) that does not follow `Form` (after `Form` a
+/// number says which form it is: `Form 1098`). `Statement`, `Monthly
+/// Statement`, `Statement of account`, `Receipt for purchase`, `Invoice
+/// 4471`, `Order Confirmation` are generic; `Credit Card Statement`,
+/// `Disconnection Notice`, `Form 1098`, `Form 1099-INT` (`int` is no such
+/// word), `Notice CP2000` are not, and neither is a title in another
+/// language (`Facture`).
+#[must_use]
+pub fn is_generic(title: &str) -> bool {
+    let mut kind = false;
+    let mut after_form = false;
+    for word in words(title) {
+        let number = word.chars().all(|c| c.is_ascii_digit());
+        if KINDS.contains(&word.as_str()) {
+            kind = true;
+        } else if (number && after_form)
+            || !(number || QUALIFIERS.contains(&word.as_str()) || DANGLING.contains(&word.as_str()))
+        {
+            return false;
+        }
+        after_form = word == "form";
+    }
+    kind
+}
+
 /// `text` in lower case without what it has between angle brackets, written
 /// as such or as `&lt;` and `&gt;`.
 fn without_placeholders(text: &str) -> String {

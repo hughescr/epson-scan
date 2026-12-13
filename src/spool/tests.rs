@@ -778,7 +778,7 @@ fn the_document_source_is_written_under_its_name_and_read_under_the_old_one_too(
     };
     spool.set_name(name.clone()).unwrap();
     let text = fs::read_to_string(job_dir(&scratch).join(MANIFEST_NAME)).unwrap();
-    let mut doc: Value = serde_json::from_str(&text).unwrap();
+    let doc: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(
         doc["document_source"],
         Value::from("Willow Bend Homeowners Association")
@@ -786,11 +786,25 @@ fn the_document_source_is_written_under_its_name_and_read_under_the_old_one_too(
     assert!(doc.get("name_sender").is_none(), "{doc}");
     // A manifest written before the key was renamed: its `name_sender` is
     // the source.
-    let object = doc.as_object_mut().unwrap();
+    let mut old = doc.clone();
+    let object = old.as_object_mut().unwrap();
     let kept = object.remove("document_source").unwrap();
-    object.insert("name_sender".to_owned(), kept);
+    object.insert("name_sender".to_owned(), kept.clone());
     assert_eq!(
-        Manifest::from_json(&doc.to_string()).unwrap().name,
+        Manifest::from_json(&old.to_string()).unwrap().name,
+        Some(name.clone())
+    );
+    // `null` under the new key counts as absent; a string under it wins
+    // over the older key, which is then not looked at.
+    old["document_source"] = Value::Null;
+    assert_eq!(
+        Manifest::from_json(&old.to_string()).unwrap().name,
+        Some(name.clone())
+    );
+    old["document_source"] = kept;
+    old["name_sender"] = Value::from("a/b");
+    assert_eq!(
+        Manifest::from_json(&old.to_string()).unwrap().name,
         Some(name)
     );
 }
