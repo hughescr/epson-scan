@@ -1081,6 +1081,70 @@ fn a_kept_configuration_naming_the_installed_engines_is_checked_with_the_staged_
 }
 
 #[test]
+fn the_up_to_date_answer_checks_the_configuration_as_the_installed_daemon_loads_it() {
+    // A configuration with no engine_dir: the installed daemon looks for
+    // the engine servers beside itself, in `bin` (here put there by hand),
+    // never beside the program running the install.
+    let mut r = rig();
+    let model = r.scratch.path("paddle-model");
+    paddle_model(&model);
+    configuration(
+        &r.layout,
+        &serde_json::json!({ "readers": [format!("engine:paddle#{}", model.display())] })
+            .to_string(),
+    );
+    fs::create_dir_all(&r.layout.bin).unwrap();
+    executable(&r.layout.bin.join("paddle-serve"), "#!/bin/sh\n");
+    r.install(&r.options()).unwrap();
+    r.fake.events.clear();
+    let out = r.install(&r.options()).unwrap();
+    assert!(out.contains("up to date: nothing changed"), "{out}");
+    assert!(r.fake.events.is_empty(), "{:?}", r.fake.events);
+    // Gone from `bin`: the installed daemon could not load it, and the up
+    // to date install says so, changing nothing.
+    fs::remove_file(r.layout.bin.join("paddle-serve")).unwrap();
+    let err = r.install(&r.options()).unwrap_err();
+    assert!(err.contains("add \"engine_dir\""), "{err}");
+    assert!(err.contains("nothing was changed"), "{err}");
+    assert!(r.fake.events.is_empty(), "{:?}", r.fake.events);
+}
+
+#[test]
+fn a_dry_run_checks_the_configuration_with_the_engines_it_would_install() {
+    // A kept configuration naming the engine folder, before the engines
+    // are there: a dry run checks it with the ones it would install, and
+    // creates nothing below the home.
+    let mut r = rig();
+    let model = r.scratch.path("paddle-model");
+    paddle_model(&model);
+    configuration(
+        &r.layout,
+        &serde_json::json!({
+            "readers": [format!("engine:paddle#{}", model.display())],
+            "engine_dir": r.layout.engines,
+        })
+        .to_string(),
+    );
+    let mut opts = r.options();
+    opts.engines = vec![r.engines.join("paddle-serve")];
+    opts.dry_run = true;
+    let before = r.scratch.names_in(&r.layout.support);
+    let out = r.install(&opts).unwrap();
+    assert!(!out.contains("refuse"), "{out}");
+    assert_eq!(r.scratch.names_in(&r.layout.support), before);
+    // Without the engine it names, it would refuse, naming the engine
+    // folder (not the temporary one).
+    opts.engines.clear();
+    let out = r.install(&opts).unwrap();
+    assert!(out.contains("refuse"), "{out}");
+    assert!(
+        out.contains(&r.layout.engines.join("paddle-serve").display().to_string()),
+        "{out}"
+    );
+    assert!(!out.contains("scand-engine-check"), "{out}");
+}
+
+#[test]
 fn the_same_engine_given_twice_is_refused_before_anything_is_staged() {
     let mut r = rig();
     let mut opts = r.options();

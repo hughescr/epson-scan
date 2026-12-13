@@ -51,11 +51,19 @@
 //!    not JSON, or a model that the configured readers load from `models/`
 //!    and that is still missing, stops the install before anything else is
 //!    changed.
-//! 3. If the programs are what was installed last time (`.installed.json`
-//!    records each one's source hash and the hash of the file as installed,
-//!    after signing, and these match the files in place), the configuration
-//!    is there and loads, no obsolete helper is left, the plist is unchanged
-//!    and the service runs, there is nothing more to do.
+//! 3. The configuration is checked as the installed service will load it:
+//!    the file there, or the default one an install would write, with the
+//!    engine servers the service will have (copies, in a private temporary
+//!    folder outside the home, of those this install would put in place and
+//!    of the installed ones it keeps), and with `bin` as the engine folder
+//!    when the file names none (never the folder of the program running the
+//!    install). One that does not load stops the install, saying why (a dry
+//!    run says it would refuse). If the programs are what was installed last
+//!    time (`.installed.json` records each one's source hash and the hash of
+//!    the file as installed, after signing, and these match the files in
+//!    place), the configuration is there and loads, no obsolete helper is
+//!    left, the plist is unchanged and the service runs, there is nothing
+//!    more to do.
 //! 4. Each program is copied beside its destination under a temporary name
 //!    and, when a code-signing identity is used, signed there. Then the
 //!    rest is checked before the service is touched: the configuration as
@@ -780,14 +788,17 @@ impl ConfigPlan {
     }
 }
 
-/// A private folder holding, under their installed names, the staged engine
-/// servers and the installed ones this install keeps: the engine folder as
-/// it will be, to check a configuration against before anything is put in
-/// place. Removed when dropped.
+/// A private folder holding, under their installed names, the engine
+/// servers the installed service will have (those this install puts in
+/// place, and the installed ones it keeps): the engine folder as it will
+/// be, to check a configuration against before anything is put in place.
+/// Removed when dropped.
 struct EngineCheck(PathBuf);
 
 impl EngineCheck {
-    fn new(layout: &Layout, programs: &[Program], staged: &[PathBuf]) -> Result<Self, String> {
+    /// Beside the engine folder: hard links of the staged copies (signed,
+    /// as they will be installed) and of the installed engines kept.
+    fn staged(layout: &Layout, programs: &[Program], staged: &[PathBuf]) -> Result<Self, String> {
         let dir = beside(&layout.engines, "check");
         let _ = fs::remove_dir_all(&dir);
         DirBuilder::new()
@@ -809,6 +820,47 @@ impl EngineCheck {
         }
         Ok(check)
     }
+
+    /// In a private temporary folder outside the home: copies (APFS clones
+    /// where the volume makes them) of the engines this install would put
+    /// in place, from their sources, and of the installed ones it keeps.
+    /// For the check before anything is staged (before the "up to date"
+    /// answer, and in a dry run), which changes nothing below the home.
+    fn preview(layout: &Layout, programs: &[Program]) -> Result<Self, String> {
+        static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "scand-engine-check-{}-{}",
+            std::process::id(),
+            SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+        // The name the engine readers will see (the temporary folder may be
+        // reached through a link), so that messages can name the engine
+        // folder instead.
+        let check = Self(match fs::canonicalize(&dir) {
+            Ok(resolved) => resolved,
+            Err(e) => {
+                let _ = fs::remove_dir(&dir);
+                return Err(format!("{}: {e}", dir.display()));
+            }
+        });
+        for name in ENGINE_PROGRAMS {
+            let dest = layout.engines.join(name);
+            let from = programs
+                .iter()
+                .find(|p| p.dest == dest)
+                .map_or(dest.clone(), |p| p.source.clone());
+            if fs::symlink_metadata(&from).is_ok_and(|m| m.file_type().is_file()) {
+                fs::copy(&from, check.0.join(name))
+                    .map_err(|e| format!("{}: {e}", from.display()))?;
+            }
+        }
+        Ok(check)
+    }
 }
 
 impl Drop for EngineCheck {
@@ -817,17 +869,20 @@ impl Drop for EngineCheck {
     }
 }
 
-/// The configuration as it will be, checked before the service is touched:
-/// the file there (which must load), or the default one to be written. The
-/// engine servers this install puts in place are not there yet, so a
-/// configuration whose engine folder is the installed one is checked
-/// against an [`EngineCheck`] folder instead.
+/// The configuration as the installed service will load it: the file there
+/// (which must load), or the default one to be written, with the engine
+/// servers of `check` standing in for the engine folder as it will be. A
+/// configuration that names no `engine_dir` is checked as the installed
+/// daemon sees it: with the engine servers beside itself, in `bin` (never
+/// beside the program running the install).
+///
+/// # Errors
+/// Why it does not load, naming the engine folder (not `check`'s).
 fn config_plan(
     layout: &Layout,
     programs: &[Program],
-    staged: &[PathBuf],
+    check: &EngineCheck,
 ) -> Result<ConfigPlan, String> {
-    let check = EngineCheck::new(layout, programs, staged)?;
     match fs::symlink_metadata(&layout.config) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let value = default_config(programs, layout);
@@ -840,8 +895,7 @@ fn config_plan(
                 })
                 .map_err(|e| {
                     format!(
-                        "the configuration this install would write ({}) does not load: {e}; \
-                         nothing was changed",
+                        "the configuration this install would write ({}) does not load: {e}",
                         layout.config.display()
                     )
                 })?;
@@ -884,7 +938,7 @@ fn config_plan(
                     };
                     format!(
                         "the configuration {} is not usable: {e}{hint}; fix it and run the \
-                         install again (nothing was changed)",
+                         install again",
                         layout.config.display()
                     )
                 })
@@ -1318,11 +1372,7 @@ fn dry_run(
         }
         DryConfig::Kept => {}
         DryConfig::Unusable(why) => {
-            let _ = writeln!(
-                out,
-                "  refuse: the configuration {} is not usable: {why}",
-                layout.config.display()
-            );
+            let _ = writeln!(out, "  refuse: {why}");
         }
     }
     let _ = writeln!(out, "  write {}:\n{xml}", layout.agent.plist_path.display());
@@ -1401,10 +1451,20 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
         state = ask_launchd(sys)?;
     }
 
-    // The configuration as it is now (`None`: there is none).
-    let current = fs::symlink_metadata(&layout.config)
-        .is_ok()
-        .then(|| load(&no_flags(), Some(&layout.home)));
+    // What a failure from here on leaves as it was.
+    let models_said = (opts.models.is_some() && !opts.dry_run).then_some(models_changed);
+
+    // The configuration as the installed service will load it (with the
+    // engine servers it will have, and `bin` for a configuration that names
+    // no engine folder): checked before the "up to date" answer and in a dry
+    // run. Checked again with the staged programs below.
+    let preview = EngineCheck::preview(&layout, &programs)
+        .and_then(|check| config_plan(&layout, &programs, &check));
+    let preview = match preview {
+        Ok(plan) => Ok(plan),
+        Err(why) if opts.dry_run => Err(why),
+        Err(why) => return Err(format!("{why} ({})", not_changed(models_said))),
+    };
     let obsolete = obsolete(&programs, &layout);
     let plist_for = |shutdown_wait: u64| {
         layout
@@ -1413,10 +1473,13 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
             .map(|spec| (plist_xml(&spec), spec.exit_timeout))
             .map_err(|e| e.to_string())
     };
-    let (xml, _) = plist_for(match &current {
-        Some(Ok(config)) => config.shutdown_wait.as_secs(),
-        _ => crate::config::MAX_SHUTDOWN_SECONDS,
-    })?;
+    let (xml, _) = plist_for(
+        preview
+            .as_ref()
+            .map_or(crate::config::MAX_SHUTDOWN_SECONDS, |plan| {
+                plan.config().shutdown_wait.as_secs()
+            }),
+    )?;
     let running = state.pid();
 
     // 3. Nothing more to do?
@@ -1428,7 +1491,7 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
         .as_ref()
         .is_some_and(|m| installed_as_recorded(m, &programs, &layout, identity.as_ref()));
     let up_to_date = same_files
-        && matches!(current, Some(Ok(_)))
+        && matches!(preview, Ok(ConfigPlan::Existing(_)))
         && obsolete.is_empty()
         && previous_plist.as_deref() == Some(xml.as_str())
         && (running.is_some() || !opts.start || !opts.launchd);
@@ -1454,10 +1517,10 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
         return Ok(());
     }
     if opts.dry_run {
-        let config = match &current {
-            None => DryConfig::Default(default_config(&programs, &layout)),
-            Some(Ok(_)) => DryConfig::Kept,
-            Some(Err(e)) => DryConfig::Unusable(e.to_string()),
+        let config = match preview {
+            Ok(ConfigPlan::Default(value, _)) => DryConfig::Default(value),
+            Ok(ConfigPlan::Existing(_)) => DryConfig::Kept,
+            Err(why) => DryConfig::Unusable(why),
         };
         dry_run(
             opts,
@@ -1498,7 +1561,12 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
     }
     // The configuration as it will be (with the staged engine servers), and
     // no other daemon: still before the service is touched.
-    let plan = config_plan(&layout, &programs, &ready).inspect_err(|_| clean(&ready))?;
+    let plan = EngineCheck::staged(&layout, &programs, &ready)
+        .and_then(|check| config_plan(&layout, &programs, &check))
+        .map_err(|why| {
+            clean(&ready);
+            format!("{why} ({})", not_changed(models_said))
+        })?;
     let spool = plan.config().spool_dir.clone();
     let (xml, exit_timeout) =
         plist_for(plan.config().shutdown_wait.as_secs()).inspect_err(|_| clean(&ready))?;
@@ -1666,6 +1734,25 @@ fn restart_old(layout: &Layout, state: Agent, sys: &mut dyn System) -> String {
     match sys.bootstrap(&layout.agent.plist_path) {
         Ok(()) => " and the old service was started again".to_owned(),
         Err(why) => format!("; the old service could not be started again ({why})"),
+    }
+}
+
+/// What an install that stops before it touches the service leaves as it
+/// was. `models`: `None` if the model step did not run (nothing at all was
+/// changed), else whether it changed scand's model folder.
+fn not_changed(models: Option<bool>) -> String {
+    match models {
+        None => "nothing was changed".to_owned(),
+        Some(false) => {
+            "the programs, the configuration and the service were not changed; the models were \
+             checked"
+                .to_owned()
+        }
+        Some(true) => {
+            "the programs, the configuration and the service were not changed; the models were \
+             provided (see above)"
+                .to_owned()
+        }
     }
 }
 
