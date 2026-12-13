@@ -5,8 +5,8 @@
 # ~/Library/Application Support/scand and (re)start the LaunchAgent.
 # Updating is `git pull` and this again; running it twice is harmless.
 # Arguments go to `scand install` (for example --dry-run, --yes,
-# --no-download, --no-start, --sign IDENTITY, --no-sign); see README.md,
-# "Install".
+# --no-download, --no-start, --sign IDENTITY, --no-sign, or --home DIR to
+# install below another folder, without launchd); see README.md, "Install".
 set -eu
 # A CDPATH would make `cd` go elsewhere (and print where it went).
 unset CDPATH

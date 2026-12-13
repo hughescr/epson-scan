@@ -9,18 +9,27 @@
 //! job runs, and after the worker was released; and it checks that a job
 //! that comes just as the worker is released still publishes.
 //!
+//! The engines read their models from their default folder, scand's model
+//! folder below `HOME`, so that their load-time check runs as in service. A
+//! scratch home prepared by the install provides it (the models found in
+//! that home's `.lmstudio/models`, which may be APFS clones of the real
+//! ones, and referred to without a copy):
+//!
 //! ```sh
-//! cp target/release/scand "$DIR/bin/scandm"    # another name: its own Vision cache
-//! SCAND_MEASURE_BIN="$DIR/bin/scandm" SCAND_MEASURE_ENGINES="$DIR/engines" \
-//! SCAND_MEASURE_PAGES="$DIR/pages" cargo test --release --lib measure_idle_unloading \
-//!     -- --ignored --nocapture
+//! ./install.sh --home "$H" --no-download --no-sign
+//! S="$H/Library/Application Support/scand"
+//! mkdir -p "$H/m" && cp "$S/bin/scand" "$H/m/scandm" && cp "$S/bin/scand-apple-name" "$H/m/"
+//! HOME="$H" "$H/m/scandm" doctor --repair          # another name: its own Vision model
+//! cargo test --release --lib --no-run              # then run the test binary itself:
+//! HOME="$H" SCAND_MEASURE_BIN="$H/m/scandm" SCAND_MEASURE_ENGINES="$S/engines" \
+//! SCAND_MEASURE_PAGES="$DIR/pages" target/release/deps/scand-<hash> \
+//!     measure_idle_unloading --ignored --nocapture
 //! ```
 //!
 //! Optional: `SCAND_MEASURE_IDLE` (the idle time, seconds, default 20) and
 //! `SCAND_MEASURE_SIDE_SECONDS` (how long the fake scanner takes per side,
-//! default 4). The engines read their models from the default places. It
-//! runs `footprint` and `ps` on its own children only. Run it outside any
-//! sandbox (Vision and Metal), with no other engine at work.
+//! default 4). It runs `footprint` and `ps` on its own children only. Run it
+//! outside any sandbox (Vision and Metal), with no other engine at work.
 
 use std::fs;
 use std::io::{Read, Write};

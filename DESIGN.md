@@ -643,7 +643,8 @@ jobs by ending that process.
   `--observe-only`) holds the daemon lock, with its process id, while it
   runs, so a second daemon on the same spool refuses to start and the
   installer can tell another daemon from the agent's own without reading
-  process lists.
+  process lists (a daemon of an earlier version holds no such lock: a first
+  install says to stop one started by hand).
 - **Loading while the scan runs.** When the scanner accepts the job's
   connection (`JobHooks::scan_starts`), the worker tells each reader to get
   ready on a thread of its own (`Reader::warm_up`: an engine reader starts
@@ -692,28 +693,32 @@ jobs by ending that process.
 - **Measured** (`src/daemon/measure.rs`, ignored by default: the real
   daemon, Vision and both engines against a TLS status server and an ESC/I-2
   server on loopback serving six synthetic 300 dpi pages, one side every
-  4 s, idle time 20 s; M3 Max, 2026-12-12, with the worker lease, the
-  handshake and the relayed log; the pages are `page_letter`, `page_dense`,
-  `page_codes`, `page_small`, `page_table` and `page_ids` of
-  `tools/synth/pages/render.zsh` as JPEG quality 90):
+  4 s, idle time 20 s; M3 Max, 2026-12-12, after the merge of the service
+  and the pinned models: the programs and models installed with `scand
+  install --home` into a scratch home whose LM Studio folder held APFS
+  clones of the pinned files, so the engines loaded from their default
+  model folder with the load-time check; the pages are `page_letter`,
+  `page_dense`, `page_codes`, `page_small`, `page_table` and `page_ids` of
+  `engine/ovis/ref/fixtures`):
 
   | Job | Scan | Scan end to PDF | Scan start to PDF |
   |---|---|---|---|
-  | 1, after the release (nothing loaded) | 26.0 s | 26.6 s | 52.6 s |
-  | 2, within the idle time (all loaded) | 25.9 s | 26.7 s | 52.6 s |
-  | 3, after the release | 25.9 s | 26.4 s | 52.2 s |
-  | 4, all loaded | 25.9 s | 26.7 s | 52.6 s |
-  | 5, paper loaded as the worker was released | 25.9 s | 26.5 s | 52.4 s |
+  | 1, after the release (nothing loaded) | 26.7 s | 23.6 s | 50.3 s |
+  | 2, within the idle time (all loaded) | 26.6 s | 23.8 s | 50.4 s |
+  | 3, after the release | 26.7 s | 23.4 s | 50.1 s |
+  | 4, all loaded | 26.7 s | 23.9 s | 50.6 s |
+  | 5, paper loaded as the worker was released | 26.7 s | 23.7 s | 50.4 s |
 
   The first job after the release was no slower than one with everything
-  loaded: the engine servers were ready 0.16 to 0.38 s and Vision 0.58 to
-  0.78 s after the scan began, all inside the 26 s scan. Job 5 started just
-  after the release in a new worker and published normally. Memory
-  (footprint, resident): the daemon alone while idle 2.9 MB (10 MB resident)
-  before any job and 3.2 MB (11 MB) after each release; with the worker
-  loaded between jobs, the worker 875 MB (1.0 GB resident), `ovis-serve`
-  255 MB, `paddle-serve` 211 MB; peaks during a job about 1.1 GB, 3.1 GB and
-  1.4 GB.
+  loaded: the engine servers, load-time check included, were ready 0.17 to
+  0.38 s and Vision 0.59 to 0.61 s after the scan began, all inside the
+  27 s scan (the check itself costs about 45 µs per model). Job 5 started
+  just after the release in a new worker and published normally. Memory
+  (footprint, resident): the daemon alone while idle 2.8 MB (10 MB resident)
+  before any job and 3.1 MB (11 MB) after each release; with the worker
+  loaded between jobs, the worker 836 MB (921 MB resident), `ovis-serve`
+  254 MB, `paddle-serve` 213 MB; peaks during a job 0.95 to 1.09 GB, 3.1 GB
+  and 1.4 GB.
   The engines read their weights from files the system had cached; after a
   long idle on a busy Mac a first load may also read them from disk.
 
@@ -4037,12 +4042,17 @@ same time and a changed upstream, not a hostile process of the same user.
   with an error naming them). Nothing is removed recursively, a folder only
   when empty, and a failed removal is an error. Uninstall refuses, before
   removing anything, if the support or model folder is a symbolic link or
-  not an owned folder.
+  not an owned folder (the install's folder check, shared; the removal
+  checks the same again where it removes).
 - **One lock.** The install's model step and the whole uninstall take one
   `flock` (not waiting), `~/Library/Caches/scand/.scand-models.lock`, outside
   every removed folder and never removed; after taking a lock (this one, or
   a hub blob lock) the holder checks that the path still names the locked
-  file.
+  file. It comes before the service's locks (the daemon lock and the worker
+  lease, which install and uninstall only probe): the install lets go of it
+  before it stages anything or looks at the service, the uninstall holds it
+  from before it stops the service to its end, and nothing that holds a
+  service lock takes it.
 - **Download.** Only for a model found nowhere, only by `scand install`, after
   it says how much and where and the owner agrees (`--yes`, `--no-download`;
   no terminal and no `--yes`: no download). The size counts only blobs whose

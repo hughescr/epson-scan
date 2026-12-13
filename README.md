@@ -2018,15 +2018,15 @@ ready ahead of the pages in 0.18 s`, `vision: model loaded and checked
 ahead of the pages in 0.56 s`) and when the worker ends (`no job for 60 s:
 the job worker ends, and with it the models it loaded`). Measured with the
 synthetic pages (six pages, a scanner on loopback sending a side every 4 s,
-both engines, idle time 20 s): the first job after the worker was released
-took 26.6 and 26.4 s from the end of the scan to the published PDF, a job
-with everything loaded 26.7 and 26.7 s, and one whose paper was loaded just
-as the worker was released 26.5 s and published normally; the engines were
-ready 0.2 to 0.4 s and Vision 0.6 to 0.8 s after the scan began. Idle, the
-daemon alone runs, with a footprint of about 3 MB (10 MB resident); during
-a job the worker peaked at about 1.1 GB, `ovis-serve` at 3.1 GB and
-`paddle-serve` at 1.4 GB, all of it gone after the release (DESIGN.md, "The
-job worker").
+both engines loading from scand's model folder with their load-time check,
+idle time 20 s): the first job after the worker was released took 23.6 and
+23.4 s from the end of the scan to the published PDF, a job with everything
+loaded 23.8 and 23.9 s, and one whose paper was loaded just as the worker
+was released 23.7 s and published normally; the engines were ready 0.2 to
+0.4 s and Vision 0.6 s after the scan began. Idle, the daemon alone runs,
+with a footprint of about 3 MB (10 MB resident); during a job the worker
+peaked at about 1.1 GB, `ovis-serve` at 3.1 GB and `paddle-serve` at 1.4
+GB, all of it gone after the release (DESIGN.md, "The job worker").
 
 **The certificate.** The scanner's HTTPS certificate is self-signed. The status
 client does not check names, dates or a certificate authority. Instead it
@@ -2167,6 +2167,7 @@ From a checkout, one command builds everything, installs or updates it, and
 ./install.sh --dry-run       # say what it would do; change nothing
 ./install.sh --yes           # download the models without asking, if needed
 ./install.sh --no-download   # never download the models
+./install.sh --home /tmp/try --no-download   # try it below another folder, without launchd
 ```
 
 `install.sh` builds `scand` (with its name helper `scand-apple-name`),
@@ -2427,10 +2428,15 @@ folder, only the clones and links its records say scand made (never what a
 link points to), its records, and its own staging folders, then each folder
 that is then empty. A file put there by hand, or anything else, is kept and
 listed. It refuses, before removing anything at all, when scand's support
-folder or model folder is a symbolic link or not a folder of yours. LM
-Studio's folders and the Hugging Face cache are never touched. An install's
-model step and an uninstall exclude each other (a lock in
-`~/Library/Caches/scand/`, which stays).
+folder or model folder is a symbolic link or not a folder of yours (the
+install's folder check). LM Studio's folders and the Hugging Face cache are
+never touched. An install's model step and an uninstall exclude each other
+(a lock in `~/Library/Caches/scand/`, which stays): the install holds it
+only while it provides the models, before it touches the service; the
+uninstall holds it from its start to its end. The service's own locks (the
+daemon's and the job worker's, in the spool folder) are only looked at by
+install and uninstall, after that lock, never held, so the two kinds are
+never taken in the opposite order.
 
 ### Logs
 
@@ -4039,15 +4045,24 @@ REQUIRE_VISION=1 cargo test  # the test binaries (each checks itself)
 they start; their log shows the verdict. A binary copied or linked under a
 new name compiles a new model on first use, so check it again.
 
-The daemon's idle unloading is measured by an ignored test that runs a copy
-of the release `scand` (under another name, so that it has its own Vision
-model; run `doctor` on it first), both engines and a scanner on loopback
-(DESIGN.md, "The job worker"):
+The daemon's idle unloading is measured by an ignored test that runs the
+release `scand`, both engines and a scanner on loopback (DESIGN.md, "The job
+worker"), with the engines loading from their default model folder, load-time
+check included. A scratch home installed with `--home` provides the programs
+and the models (put the pinned files, or APFS clones of them, in that home's
+`.lmstudio/models` first; `cp -c` clones). The daemon runs as a copy under
+another name, so that it has its own Vision model (under `HOME` overridden,
+`doctor --repair` could not get a sound model for one named `scand`):
 
 ```sh
-SCAND_MEASURE_BIN=/path/to/bin/scandm SCAND_MEASURE_ENGINES=/path/to/engines \
-SCAND_MEASURE_PAGES=/path/to/jpegs cargo test --release --lib measure_idle_unloading \
-    -- --ignored --nocapture
+./install.sh --home "$H" --no-download --no-sign
+S="$H/Library/Application Support/scand"
+mkdir -p "$H/m" && cp "$S/bin/scand" "$H/m/scandm" && cp "$S/bin/scand-apple-name" "$H/m/"
+HOME="$H" "$H/m/scandm" doctor --repair
+cargo test --release --lib --no-run    # prints the test binary's path
+HOME="$H" SCAND_MEASURE_BIN="$H/m/scandm" SCAND_MEASURE_ENGINES="$S/engines" \
+SCAND_MEASURE_PAGES=/path/to/jpegs target/release/deps/scand-<hash> \
+    measure_idle_unloading --ignored --nocapture
 ```
 
 ## Credits and licences
