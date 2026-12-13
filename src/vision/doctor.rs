@@ -41,6 +41,11 @@ pub fn run(args: &[OsString], out: &mut dyn Write) -> u8 {
         &apple::ProcessBridge::beside_exe(namegen::APPLE_TIMEOUT),
         out,
     );
+    // The engines' models, checked cheaply (entries, link targets, sizes):
+    // information too, not part of the verdict.
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        crate::models::report(std::path::Path::new(&home), false, out);
+    }
     let cache_dir = describe_paths(out);
     let report = health::check();
     describe_probes(&report, out);

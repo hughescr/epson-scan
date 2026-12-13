@@ -185,9 +185,11 @@ fn a_value_option_refuses_an_empty_value_or_the_next_option() {
 // ---- the agent ----------------------------------------------------------------------------------------------
 
 /// A built tree to install from (this test binary's `scand`, and two engine
-/// servers that are shell scripts) and the engines' model files below the
-/// temporary home, so that the default configuration loads. `--home` keeps
-/// launchd out of it.
+/// servers that are shell scripts) and stand-in model files in scand's model
+/// folder below the temporary home, so that the default configuration
+/// loads (they are not the pinned files, so the install says that it would
+/// download those, and `--no-download` keeps it from doing so). `--home`
+/// keeps launchd out of it.
 fn install_args(home: &Home) -> Vec<String> {
     let engines = home.path("engines-build");
     fs::create_dir_all(&engines).unwrap();
@@ -198,11 +200,11 @@ fn install_args(home: &Home) -> Vec<String> {
     }
     for (dir, files) in [
         (
-            ".lmstudio/models/mlx-community/PaddleOCR-VL-1.8-8bit",
+            "Library/Application Support/scand/models/paddle",
             &["config.json", "preprocessor_config.json", "tokenizer.json"][..],
         ),
         (
-            ".lmstudio/models/sahilchachra/ovisocr2-int8-mlx",
+            "Library/Application Support/scand/models/ovis",
             &["config.json", "tokenizer.json"],
         ),
     ] {
@@ -227,6 +229,7 @@ fn install_args(home: &Home) -> Vec<String> {
         "--engine",
         engines.join("ovis-serve").to_str().unwrap(),
         "--no-sign",
+        "--no-download",
     ]
     .iter()
     .map(|s| (*s).to_owned())
@@ -270,6 +273,10 @@ fn install_puts_the_service_below_home_runs_twice_harmlessly_and_uninstalls() {
     let text = out(&o);
     assert!(text.contains("launchd is not used"), "{text}");
     assert!(text.contains("Library/Logs/scand/scand.log"), "{text}");
+    assert!(
+        text.contains("Models (pinned") && text.contains("Not downloading (--no-download)"),
+        "{text}"
+    );
 
     // The installed daemon loads the configuration the install wrote.
     let printed = Command::new(&scand)
@@ -288,10 +295,13 @@ fn install_puts_the_service_below_home_runs_twice_harmlessly_and_uninstalls() {
     let o = run(&home, &["status", "--home", &home_arg]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     assert!(out(&o).contains("Installed:     scand"), "{}", out(&o));
+    // The stand-in model files are not the pinned ones.
+    assert!(out(&o).contains("paddle  broken"), "{}", out(&o));
 
     let o = run(&home, &["uninstall", "--home", &home_arg]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     assert!(!scand.exists() && !plist.exists());
+    assert!(!support.join("models").exists(), "{}", out(&o));
     assert!(
         support.join("config.json").exists(),
         "the configuration stays"

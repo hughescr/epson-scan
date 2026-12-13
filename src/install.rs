@@ -3,9 +3,9 @@
 //!
 //! ```text
 //! scand install [--from DIR] [--engine FILE]... [--sign IDENTITY | --no-sign]
-//!               [--no-start] [--dry-run] [--home DIR]
+//!               [--yes | --no-download] [--no-start] [--dry-run] [--home DIR]
 //! scand uninstall [--purge] [--dry-run] [--home DIR]
-//! scand status [--home DIR]
+//! scand status [--verify] [--home DIR]
 //! ```
 //!
 //! `./install.sh` in the checkout builds the release programs and runs
@@ -26,6 +26,11 @@
 //!
 //! # Install, step by step
 //!
+//! 0. The engines' models are found, verified and referred to from
+//!    `models/`, or downloaded with consent (`--yes`, `--no-download`; see
+//!    [`crate::models`]). This runs every time, also when the programs are
+//!    up to date, and a failure stops the install before anything else is
+//!    changed.
 //! 1. The programs to install are checked (regular, executable files) and
 //!    hashed. If they are what was installed last time (recorded in
 //!    `.installed.json`), the plist is unchanged and the service runs, there
@@ -305,6 +310,9 @@ pub struct Options {
     pub home: PathBuf,
     /// Whether launchd is used (not with `--home`).
     pub launchd: bool,
+    /// The model step ([`crate::models`]): whether a model found nowhere is
+    /// downloaded; `None` skips the step.
+    pub models: Option<crate::models::Download>,
 }
 
 /// One program to install.
@@ -544,6 +552,12 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
     let layout = Layout::below(&opts.home);
     let programs = programs(opts, &layout, out)?;
     let identity = choose_identity(&opts.sign, sys)?;
+    // The models first: a download that fails leaves the running service
+    // and the installed programs as they were.
+    if let Some(download) = opts.models {
+        crate::models::install_step(&opts.home, opts.launchd, download, opts.dry_run, out)?;
+        let _ = writeln!(out);
+    }
     let wanted = manifest_json(&programs, &layout, identity.as_deref());
     let spec = layout
         .agent
@@ -860,6 +874,7 @@ pub fn uninstall(
     }
     remove_empty_dir(&layout.bin, opts.dry_run);
     remove_empty_dir(&layout.engines, opts.dry_run);
+    crate::models::uninstall(&opts.home, opts.dry_run, out)?;
     let log = layout.agent.log_file();
     let pin = layout.support.join("escl-pin.json");
     let spool = layout.support.join("spool");
@@ -898,6 +913,10 @@ pub fn uninstall(
         let _ = writeln!(out, "  {}", spool.display());
     }
     let _ = writeln!(out, "  your documents (never touched)");
+    let _ = writeln!(
+        out,
+        "  the model files in LM Studio's folders and the Hugging Face cache (never touched)"
+    );
     Ok(())
 }
 
@@ -957,9 +976,9 @@ pub fn status(home: &Path, launchd: bool, sys: &mut dyn System, out: &mut dyn Wr
 // ---- the commands ----------------------------------------------------------------------------------
 
 const INSTALL_USAGE: &str = "usage: scand install [--from DIR] [--engine FILE]... \
-[--sign IDENTITY | --no-sign] [--no-start] [--dry-run] [--home DIR]";
+[--sign IDENTITY | --no-sign] [--yes | --no-download] [--no-start] [--dry-run] [--home DIR]";
 const UNINSTALL_USAGE: &str = "usage: scand uninstall [--purge] [--dry-run] [--home DIR]";
-const STATUS_USAGE: &str = "usage: scand status [--home DIR]";
+const STATUS_USAGE: &str = "usage: scand status [--verify] [--home DIR]";
 
 /// Exit status of a wrong command line.
 const EXIT_USAGE: u8 = 2;
@@ -1006,6 +1025,7 @@ pub fn run_install(
         .map_or(Sign::Auto, Sign::Identity);
     let (mut start, mut dry_run) = (true, false);
     let mut home = None;
+    let mut download = crate::models::Download::Ask;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         let option = arg.to_str().unwrap_or("");
@@ -1032,6 +1052,17 @@ pub fn run_install(
                 dry_run = true;
                 Ok(())
             }
+            "--yes" | "--no-download" if download != crate::models::Download::Ask => {
+                Err("--yes and --no-download cannot be used together".to_owned())
+            }
+            "--yes" => {
+                download = crate::models::Download::Yes;
+                Ok(())
+            }
+            "--no-download" => {
+                download = crate::models::Download::No;
+                Ok(())
+            }
             _ => Err(format!("unexpected {}", arg.to_string_lossy())),
         };
         if let Err(why) = parsed {
@@ -1053,6 +1084,7 @@ pub fn run_install(
         dry_run,
         home,
         launchd,
+        models: Some(download),
     };
     match install(&opts, &mut MacSystem { uid: env.uid }, out) {
         Ok(()) => 0,
@@ -1115,11 +1147,15 @@ pub fn run_status(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> u8 {
-    let mut home = None;
+    let (mut home, mut verify) = (None, false);
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         let parsed = match arg.to_str().unwrap_or("") {
             "--home" => path_value("--home", rest.next()).map(|p| home = Some(p)),
+            "--verify" => {
+                verify = true;
+                Ok(())
+            }
             _ => Err(format!("unexpected {}", arg.to_string_lossy())),
         };
         if let Err(why) = parsed {
@@ -1131,6 +1167,8 @@ pub fn run_status(
         Err(why) => return usage(err, "status", &why, STATUS_USAGE),
     };
     status(&home, launchd, &mut MacSystem { uid: env.uid }, out);
+    let _ = writeln!(out);
+    crate::models::report(&home, verify, out);
     0
 }
 

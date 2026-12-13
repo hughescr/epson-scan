@@ -119,13 +119,13 @@ fn engine_kinds_know_their_programs_models_and_scopes() {
     assert_eq!(
         EngineKind::Paddle.default_model_dir(Some(home)),
         Some(PathBuf::from(
-            "/Users/Shared/.lmstudio/models/mlx-community/PaddleOCR-VL-1.8-8bit"
+            "/Users/Shared/Library/Application Support/scand/models/paddle"
         ))
     );
     assert_eq!(
         EngineKind::Ovis.default_model_dir(Some(home)),
         Some(PathBuf::from(
-            "/Users/Shared/.lmstudio/models/sahilchachra/ovisocr2-int8-mlx"
+            "/Users/Shared/Library/Application Support/scand/models/ovis"
         ))
     );
     assert_eq!(EngineKind::Ovis.default_model_dir(None), None);

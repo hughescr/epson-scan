@@ -107,8 +107,12 @@ fn main() -> ExitCode {
 
     let t = Instant::now();
     // With `spec` on, the tokenizer of live proposals loads beside the model.
-    let engine = if no_spec { Engine::load(&model_dir) } else { Engine::load_with_tokenizer(&model_dir) };
-    let loaded = engine.map_err(|e| e.to_string()).and_then(|engine| {
+    let engine = match ovis_engine::missing_model_hint(&model_dir) {
+        Some(hint) => Err(hint),
+        None if no_spec => Engine::load(&model_dir).map_err(|e| e.to_string()),
+        None => Engine::load_with_tokenizer(&model_dir).map_err(|e| e.to_string()),
+    };
+    let loaded = engine.and_then(|engine| {
         let hash = serve::model_hash(&model_dir).map_err(|e| e.to_string())?;
         let dir = std::fs::canonicalize(&model_dir).unwrap_or_else(|_| model_dir.clone());
         Ok((engine, Hello { dir: dir.to_string_lossy().into_owned(), hash, spec: !no_spec }))

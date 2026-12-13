@@ -57,12 +57,23 @@ pub const KERNELS: &[&str] = &[
     "argmax_rows",
 ];
 
-/// Default model location (LM Studio's store; read-only).
+/// Default model location: `PADDLE_MODEL_DIR`, else scand's model folder,
+/// which scand's `./install.sh` fills (read-only here).
 pub fn default_model_dir() -> PathBuf {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     std::env::var_os("PADDLE_MODEL_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".lmstudio/models/mlx-community/PaddleOCR-VL-1.8-8bit"))
+        .unwrap_or_else(|| home.join("Library/Application Support/scand/models/paddle"))
+}
+
+/// What to do about a model folder that is not there, if it is not.
+pub fn missing_model_hint(dir: &Path) -> Option<String> {
+    (!dir.is_dir()).then(|| {
+        format!(
+            "the model folder {} is missing: run ./install.sh in the scand checkout to install the models, or pass --model-dir",
+            dir.display()
+        )
+    })
 }
 
 pub struct Engine {

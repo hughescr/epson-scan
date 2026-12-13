@@ -50,7 +50,7 @@ unsafe impl Sync for Mmap {}
 
 impl Mmap {
     /// Maps `path` read-only. The file must not be truncated or rewritten
-    /// while mapped (the LM Studio store is treated as immutable).
+    /// while mapped (the model files are treated as immutable).
     pub fn open(path: &Path) -> std::io::Result<Mmap> {
         let file = File::open(path)?;
         let len = usize::try_from(file.metadata()?.len()).map_err(|_| std::io::Error::other("file too large"))?;

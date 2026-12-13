@@ -1,6 +1,6 @@
 //! Parity against the mlx-vlm reference dumps (ref/dump_reference.py).
 //!
-//! Needs the model (LM Studio store, or PADDLE_MODEL_DIR), the dumps
+//! Needs the model (scand's model folder, or PADDLE_MODEL_DIR), the dumps
 //! (PADDLE_REF_DIR, default the scratch path below) and a Metal GPU. When the
 //! dumps or model are missing the tests fail, unless ENGINE_SKIP_GPU_TESTS=1:
 //! then they print SKIPPED and pass.

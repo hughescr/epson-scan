@@ -36,15 +36,22 @@ pub use pipeline::{Engine, Error, PageText, ReadOptions, Timings, read_pages};
 /// helpers defined in vision.metal).
 pub const KERNELS: &str = concat!(include_str!("kernels/vision.metal"), "\n", include_str!("kernels/text.metal"));
 
-/// Default model directory (LM Studio store, read-only).
+/// Default model directory: `OVIS_MODEL_DIR`, else scand's model folder,
+/// which scand's `./install.sh` fills (read-only here).
 pub fn default_model_dir() -> PathBuf {
     std::env::var_os("OVIS_MODEL_DIR").map_or_else(
         || {
             let home = std::env::var_os("HOME").unwrap_or_default();
-            Path::new(&home).join(".lmstudio/models/sahilchachra/ovisocr2-int8-mlx")
+            Path::new(&home).join("Library/Application Support/scand/models/ovis")
         },
         PathBuf::from,
     )
+}
+
+/// What to do about a model folder that is not there, if it is not.
+pub fn missing_model_hint(dir: &Path) -> Option<String> {
+    (!dir.is_dir())
+        .then(|| format!("the model folder {} is missing: run ./install.sh in the scand checkout to install the models, or pass --model-dir", dir.display()))
 }
 
 /// Loaded model: device, mmapped weights, config and vision encoder.

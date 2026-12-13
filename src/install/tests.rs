@@ -126,6 +126,7 @@ impl Rig {
             dry_run: false,
             home: self.home.clone(),
             launchd: true,
+            models: None,
         }
     }
 
@@ -298,6 +299,39 @@ fn engine_servers_go_to_their_own_folder_and_other_names_are_refused() {
     opts.engines = vec![r.engines.join("evil-serve")];
     let err = r.install(&opts).unwrap_err();
     assert!(err.contains("paddle-serve or ovis-serve"), "{err}");
+}
+
+#[test]
+fn the_model_step_runs_first_and_without_consent_downloads_nothing() {
+    let mut r = rig();
+    let mut opts = r.options();
+    opts.models = Some(crate::models::Download::No);
+    opts.launchd = false;
+    let out = r.install(&opts).unwrap();
+    let models = out.find("Models (pinned").expect(&out);
+    assert!(models < out.find("Installed").expect(&out), "{out}");
+    assert!(
+        out.contains("not found") && out.contains("--no-download"),
+        "{out}"
+    );
+    assert!(r.layout.support.join("models").is_dir());
+    assert!(!r.home.join(".cache").exists(), "nothing downloaded");
+    // Programs up to date: the model step still runs.
+    let again = r.install(&opts).unwrap();
+    assert!(
+        again.contains("Models (pinned") && again.contains("up to date"),
+        "{again}"
+    );
+    let opts = UninstallOptions {
+        purge: false,
+        dry_run: false,
+        home: r.home.clone(),
+        launchd: false,
+    };
+    let mut out = Vec::new();
+    uninstall(&opts, &mut r.fake, &mut out).unwrap();
+    assert!(!r.layout.support.join("models").exists());
+    assert!(String::from_utf8(out).unwrap().contains("never touched"));
 }
 
 #[test]

@@ -452,18 +452,17 @@ impl EngineKind {
         }
     }
 
-    /// The model directory below the home directory `home`: where LM Studio
-    /// keeps the model (`~/.lmstudio/models/...`). `None` without a home.
+    /// The model directory below the home directory `home`: scand's model
+    /// folder, which `scand install` provisions
+    /// (`~/Library/Application Support/scand/models/<name>`, see
+    /// [`crate::models`]). `None` without a home.
     #[must_use]
     pub fn default_model_dir(self, home: Option<&Path>) -> Option<PathBuf> {
         Some(home?.join(self.default_model_relative()))
     }
 
-    fn default_model_relative(self) -> &'static str {
-        match self {
-            Self::Paddle => ".lmstudio/models/mlx-community/PaddleOCR-VL-1.8-8bit",
-            Self::Ovis => ".lmstudio/models/sahilchachra/ovisocr2-int8-mlx",
-        }
+    fn default_model_relative(self) -> PathBuf {
+        Path::new(crate::models::MODELS_RELATIVE).join(self.name())
     }
 }
 
@@ -662,9 +661,18 @@ pub(super) fn parse(
             })?,
     };
     let program = server_program(kind, options.dir.as_deref())?;
+    // The default folder is provisioned by the install: say so.
     let model_error = |why: String| SpecError::EngineModel {
         path: dir.clone(),
-        why,
+        why: if written.is_none() {
+            format!(
+                "{why}; {} to install the models, or name a folder: engine:{}#/path",
+                crate::models::FIX,
+                kind.name()
+            )
+        } else {
+            why
+        },
     };
     let model_dir = dir.canonicalize().map_err(|e| model_error(e.to_string()))?;
     if !model_dir.is_dir() {

@@ -1,7 +1,9 @@
 //! The engine readers as `scand` builds them, with every option at its
 //! default except the directory of the server programs, against the real
 //! servers and models: `engine/paddle` and `engine/ovis` built in release
-//! mode, and the models in their default directories below `~/.lmstudio`.
+//! mode, and the models in their default directories, scand's model folder
+//! (`~/Library/Application Support/scand/models`, provisioned by
+//! `./install.sh`).
 //!
 //! The image is the synthetic test page of `tests/fixtures/vision`.
 //!

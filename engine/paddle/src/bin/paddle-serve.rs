@@ -60,7 +60,11 @@ fn main() -> ExitCode {
     }));
 
     let t = Instant::now();
-    let loaded = Engine::load(&model_dir).map_err(|e| e.to_string()).and_then(|engine| {
+    let loaded = match paddle_engine::missing_model_hint(&model_dir) {
+        Some(hint) => Err(hint),
+        None => Ok(()),
+    };
+    let loaded = loaded.and_then(|()| Engine::load(&model_dir).map_err(|e| e.to_string())).and_then(|engine| {
         let hash = serve::model_hash(&model_dir).map_err(|e| e.to_string())?;
         let dir = std::fs::canonicalize(&model_dir).unwrap_or_else(|_| model_dir.clone());
         Ok((engine, Hello { dir: dir.to_string_lossy().into_owned(), hash }))
