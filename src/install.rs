@@ -24,22 +24,50 @@
 //! to; the executable keeps its name, `scand`, which Apple Vision's compiled
 //! model is kept under.
 //!
+//! # Before anything is done
+//!
+//! `HOME` must be an absolute path (or `--home DIR` given). The folders the
+//! commands manage (the service's folder, `bin`, `engines`, `models` if
+//! there is one, the log folder, `LaunchAgents`) and the plist must not be
+//! symbolic links and must be this user's; files are removed only by their
+//! fixed names inside those folders. launchd's answer must be clear: loaded,
+//! or explicitly not loaded; a `launchctl` that cannot say stops every
+//! command before it changes anything (and a wait for the service to stop
+//! does not count an unclear answer as stopped).
+//!
 //! # Install, step by step
 //!
-//! 1. The programs to install are checked (regular, executable files) and
-//!    hashed. If they are what was installed last time (recorded in
-//!    `.installed.json`), the plist is unchanged and the service runs, there
-//!    is nothing to do, and nothing is touched.
-//! 2. Each program is copied beside its destination under a temporary name
+//! 1. Everything that can be checked is checked before the service is
+//!    touched: the programs (regular, executable files, each destination
+//!    named once and not a link or a folder), the signing identity, the
+//!    configuration as it will be (the existing file, or the default one to
+//!    be written) must load, and no `scand daemon` that is not the agent's
+//!    may hold the spool's daemon lock ([`crate::daemon::lease`]).
+//! 2. If the programs are what was installed last time (`.installed.json`
+//!    records each one's source hash and the hash of the file as installed,
+//!    after signing, and these match the files in place), the configuration
+//!    is there and loads, no obsolete helper is left, the plist is unchanged
+//!    and the service runs, there is nothing to do, and nothing is touched.
+//! 3. Each program is copied beside its destination under a temporary name
 //!    and, when a code-signing identity is used, signed there.
-//! 3. A running service is stopped (`launchctl bootout`): the daemon finishes
-//!    a scan in progress first, within its shutdown wait.
-//! 4. The new programs are renamed into place, each in one step.
-//! 5. A configuration is written if there is none (the engine readers of the
-//!    engines installed, and their directory); an existing one is never
-//!    changed. Either way it must load, or the service is not started.
-//! 6. The plist is written, and the service is started (`launchctl enable`,
-//!    `launchctl bootstrap`) unless `--no-start`.
+//! 4. A scan in progress is never cut off: the install waits (at most
+//!    [`LEASE_WAIT`]) until no job worker holds the worker lease, then stops
+//!    the running service (`launchctl bootout`), waits until launchd says it
+//!    is gone, and waits for the lease again (a worker whose daemon's
+//!    shutdown wait ran out finishes its scan on its own). If the lease is
+//!    still held, nothing is replaced: the old service is started again and
+//!    the install fails, saying so.
+//! 5. The new programs are renamed into place, each in one step, the
+//!    previous ones kept aside; an obsolete name helper (the build has none)
+//!    is moved aside too. A configuration is written if there is none (the
+//!    engine readers of the engines installed, and their directory); an
+//!    existing one is never changed. The plist is written.
+//! 6. The service is started (`launchctl enable`, `launchctl bootstrap`)
+//!    unless `--no-start`, and must be seen running, with the same process a
+//!    moment later. Only then are the manifest written (through a private
+//!    temporary file, renamed into place) and the previous programs removed.
+//!    If any step after the stop fails, the previous programs, plist and
+//!    configuration state are put back and the old service is started again.
 //!
 //! `--dry-run` says what would be done and does nothing. `--home DIR`
 //! installs below another folder (to try it out) and never touches launchd.
@@ -50,16 +78,22 @@
 //! its own hash, so each build is a new program to macOS, which may ask for
 //! the Desktop and Local Network permissions again after an update. With a
 //! code-signing identity in the keychain, each installed program is signed
-//! with it instead (`codesign --sign`), under a fixed identifier
-//! (`com.hughescr.scand`, ...), so updates keep one identity. `--sign NAME`
-//! uses that identity, and so does `SCAND_SIGN_IDENTITY` ([`SIGN_VAR`]) when
-//! neither flag is given; otherwise an identity named [`DEFAULT_IDENTITY`]
-//! is used if the keychain has one; `--no-sign` keeps the linker's
+//! with it instead (`codesign --sign` with the identity's SHA-1 hash), under
+//! a fixed identifier (`com.hughescr.scand`, ...), so updates keep one
+//! identity. The keychain is asked with `security find-identity -v -p
+//! codesigning` (valid identities only). `--sign NAME` (a name, or a SHA-1
+//! hash) uses that identity, and so does `SCAND_SIGN_IDENTITY` ([`SIGN_VAR`])
+//! when neither flag is given: it must match exactly one valid identity, and
+//! a keychain that cannot be asked is an error. Otherwise an identity named
+//! [`DEFAULT_IDENTITY`] is used if the keychain has exactly one; if the
+//! keychain cannot be asked, or has several by that name, the install says
+//! so and keeps the linker's signature. `--no-sign` keeps the linker's
 //! signature. This program never creates an identity (README, "Signing").
 
+use std::collections::HashSet;
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -67,14 +101,20 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::agent::{self, Plan, plist_xml, shell_quote};
-use crate::config::{CONFIG_RELATIVE, DaemonArgs, Raw, load};
-use crate::publish::{check_private_dir, current_uid};
+use crate::config::{CONFIG_RELATIVE, Config, DaemonArgs, Raw, load};
+use crate::daemon::lease;
+use crate::publish::{
+    check_private_dir, create_private_file, current_uid, read_regular_nofollow, sync_dir,
+};
 
 /// The service's folder below the home folder.
 pub const SUPPORT_RELATIVE: &str = "Library/Application Support/scand";
 
 /// The record of what was installed, in the service's folder.
 pub const MANIFEST: &str = ".installed.json";
+
+/// The largest manifest read.
+const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 
 /// The code-signing identity used when the keychain has one by this name.
 pub const DEFAULT_IDENTITY: &str = "scand local signing";
@@ -89,8 +129,37 @@ pub const ENGINE_PROGRAMS: [&str; 2] = ["paddle-serve", "ovis-serve"];
 /// The name helper's file name.
 const HELPER: &str = crate::namegen::apple::HELPER_NAME;
 
-/// How long a started service may take to show a process.
-const START_WAIT: Duration = Duration::from_secs(10);
+/// How long `install` and `uninstall` wait, each time, for a scan in
+/// progress (the worker lease) to end: as long as the longest shutdown
+/// wait.
+pub const LEASE_WAIT: Duration = Duration::from_secs(crate::config::MAX_SHUTDOWN_SECONDS);
+
+/// The waits of an install.
+#[derive(Debug, Clone, Copy)]
+pub struct Waits {
+    /// For a scan in progress to end, each time.
+    pub lease: Duration,
+    /// For a started service to show a process.
+    pub start: Duration,
+    /// For that process to stay the same, to count as started.
+    pub settle: Duration,
+    /// For the stopped service to be gone; `None`: the daemon's shutdown
+    /// wait and launchd's margin, plus 30 s.
+    pub stop: Option<Duration>,
+}
+
+impl Waits {
+    /// The waits of the real commands.
+    pub const REAL: Self = Self {
+        lease: LEASE_WAIT,
+        start: Duration::from_secs(10),
+        settle: Duration::from_secs(1),
+        stop: None,
+    };
+}
+
+/// `launchctl print`'s exit status for a service that is not loaded.
+const LAUNCHCTL_NO_SUCH_SERVICE: i32 = 113;
 
 /// Where everything goes below one home folder.
 #[derive(Debug, Clone)]
@@ -124,12 +193,36 @@ impl Layout {
     pub fn scand(&self) -> PathBuf {
         self.bin.join("scand")
     }
+
+    /// The folders the commands manage (see the module documentation).
+    fn managed_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = vec![
+            self.support.clone(),
+            self.bin.clone(),
+            self.engines.clone(),
+            self.support.join("models"),
+            self.agent.log_dir.clone(),
+        ];
+        if let Some(agents) = self.agent.plist_path.parent() {
+            dirs.push(agents.to_path_buf());
+        }
+        dirs
+    }
+
+    /// The spool folder, as the configuration names it (the default if the
+    /// configuration cannot be read): where the daemon's lock and the worker
+    /// lease are.
+    fn spool(&self) -> PathBuf {
+        load(&no_flags(), Some(&self.home))
+            .map_or_else(|_| self.support.join("spool"), |c| c.spool_dir)
+    }
 }
 
 /// What launchd has of the agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Agent {
-    Unloaded,
+    /// launchd says it has no such service.
+    Absent,
     /// Loaded, with no process right now.
     Loaded,
     Running(u32),
@@ -138,7 +231,7 @@ pub enum Agent {
 impl Agent {
     #[must_use]
     pub fn is_loaded(self) -> bool {
-        self != Self::Unloaded
+        self != Self::Absent
     }
 
     #[must_use]
@@ -150,10 +243,22 @@ impl Agent {
     }
 }
 
+/// A valid code-signing identity in the keychain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    /// Its certificate's SHA-1 hash, in hex: what is passed to `codesign`.
+    pub hash: String,
+    pub name: String,
+}
+
 /// launchd, the keychain and `codesign`: everything outside the files.
 pub trait System {
     /// What launchd has of the agent.
-    fn loaded(&mut self) -> Agent;
+    ///
+    /// # Errors
+    /// launchd could not say (the state is unknown): every caller stops
+    /// rather than guess.
+    fn loaded(&mut self) -> Result<Agent, String>;
     /// Stop the agent and unload it.
     ///
     /// # Errors
@@ -164,15 +269,16 @@ pub trait System {
     /// # Errors
     /// What `launchctl` said.
     fn bootstrap(&mut self, plist: &Path) -> Result<(), String>;
-    /// The names of the code-signing identities in the keychain.
-    fn identities(&mut self) -> Vec<String>;
-    /// Sign `file` with `identity` under `identifier`.
+    /// The valid code-signing identities in the keychain.
+    ///
+    /// # Errors
+    /// The keychain could not be asked.
+    fn identities(&mut self) -> Result<Vec<Identity>, String>;
+    /// Sign `file` with `identity` (a SHA-1 hash) under `identifier`.
     ///
     /// # Errors
     /// What `codesign` said.
     fn sign(&mut self, file: &Path, identity: &str, identifier: &str) -> Result<(), String>;
-    /// Processes of a `scand daemon` that are not the agent's (`agent`).
-    fn other_daemons(&mut self, agent: Option<u32>) -> Vec<u32>;
 }
 
 /// The real [`System`]: `launchctl` in the user's GUI domain, `security`
@@ -209,15 +315,59 @@ impl MacSystem {
     }
 }
 
-impl System for MacSystem {
-    fn loaded(&mut self) -> Agent {
-        let Ok(text) = run_tool("/bin/launchctl", &["print", &self.target()]) else {
-            return Agent::Unloaded;
-        };
-        text.lines()
+/// What `launchctl print` said, as the agent's state.
+///
+/// # Errors
+/// Anything but a printed service or launchd's "no such service".
+fn parse_print(code: Option<i32>, stdout: &str, stderr: &str) -> Result<Agent, String> {
+    if code == Some(0) {
+        return Ok(stdout
+            .lines()
             .find_map(|l| l.trim().strip_prefix("pid = "))
             .and_then(|pid| pid.trim().parse().ok())
-            .map_or(Agent::Loaded, Agent::Running)
+            .map_or(Agent::Loaded, Agent::Running));
+    }
+    if code == Some(LAUNCHCTL_NO_SUCH_SERVICE) || stderr.contains("Could not find service") {
+        return Ok(Agent::Absent);
+    }
+    Err(format!(
+        "launchctl print ended with {}: {}",
+        code.map_or_else(|| "a signal".to_owned(), |c| format!("status {c}")),
+        stderr.trim()
+    ))
+}
+
+/// The identities `security find-identity -v` listed: lines such as
+/// `  1) 0123...CDEF "Apple Development: Name (TEAM)"`.
+fn parse_identities(text: &str) -> Vec<Identity> {
+    text.lines()
+        .filter_map(|line| {
+            let (_, rest) = line.split_once(") ")?;
+            let (hash, name) = rest.trim_start().split_once(' ')?;
+            if hash.len() != 40 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            let start = name.find('"')?;
+            let end = name.rfind('"')?;
+            (end > start).then(|| Identity {
+                hash: hash.to_ascii_uppercase(),
+                name: name[start + 1..end].to_owned(),
+            })
+        })
+        .collect()
+}
+
+impl System for MacSystem {
+    fn loaded(&mut self) -> Result<Agent, String> {
+        let out = Command::new("/bin/launchctl")
+            .args(["print", &self.target()])
+            .output()
+            .map_err(|e| format!("launchctl: {e}"))?;
+        parse_print(
+            out.status.code(),
+            &String::from_utf8_lossy(&out.stdout),
+            &String::from_utf8_lossy(&out.stderr),
+        )
     }
 
     fn bootout(&mut self) -> Result<(), String> {
@@ -234,18 +384,12 @@ impl System for MacSystem {
         .map(drop)
     }
 
-    fn identities(&mut self) -> Vec<String> {
-        let Ok(text) = run_tool("/usr/bin/security", &["find-identity", "-p", "codesigning"])
-        else {
-            return Vec::new();
-        };
-        text.lines()
-            .filter_map(|l| {
-                let start = l.find('"')?;
-                let end = l.rfind('"')?;
-                (end > start).then(|| l[start + 1..end].to_owned())
-            })
-            .collect()
+    fn identities(&mut self) -> Result<Vec<Identity>, String> {
+        run_tool(
+            "/usr/bin/security",
+            &["find-identity", "-v", "-p", "codesigning"],
+        )
+        .map(|text| parse_identities(&text))
     }
 
     fn sign(&mut self, file: &Path, identity: &str, identifier: &str) -> Result<(), String> {
@@ -264,30 +408,15 @@ impl System for MacSystem {
         )
         .map(drop)
     }
-
-    fn other_daemons(&mut self, agent: Option<u32>) -> Vec<u32> {
-        let Ok(text) = run_tool("/bin/ps", &["-axo", "pid=,command="]) else {
-            return Vec::new();
-        };
-        text.lines()
-            .filter_map(|line| {
-                let mut words = line.split_whitespace();
-                let pid: u32 = words.next()?.parse().ok()?;
-                let program = words.next()?;
-                let is_daemon = Path::new(program).file_name().is_some_and(|n| n == "scand")
-                    && words.next() == Some("daemon");
-                (is_daemon && Some(pid) != agent).then_some(pid)
-            })
-            .collect()
-    }
 }
 
 /// How the programs are signed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Sign {
-    /// With [`DEFAULT_IDENTITY`] if the keychain has it, else as built.
+    /// With [`DEFAULT_IDENTITY`] if the keychain has exactly one, else as
+    /// built.
     Auto,
-    /// With this identity.
+    /// With this identity (a name or a SHA-1 hash).
     Identity(String),
     /// As built (the linker's ad hoc signature).
     Off,
@@ -305,6 +434,7 @@ pub struct Options {
     pub home: PathBuf,
     /// Whether launchd is used (not with `--home`).
     pub launchd: bool,
+    pub waits: Waits,
 }
 
 /// One program to install.
@@ -350,11 +480,34 @@ fn check_program(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The programs `opts` installs, checked and hashed.
+/// What is at an installed program's destination: nothing, or a regular
+/// file (never a link or a folder).
+fn check_destination(dest: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(dest) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", dest.display())),
+        Ok(meta) if meta.file_type().is_file() => Ok(()),
+        Ok(_) => Err(format!(
+            "{}: not a regular file (a link or a folder); refused: move it away first",
+            dest.display()
+        )),
+    }
+}
+
+/// The programs `opts` installs, checked and hashed; each destination may
+/// be named once.
 fn programs(opts: &Options, layout: &Layout, out: &mut dyn Write) -> Result<Vec<Program>, String> {
     let mut list = Vec::new();
+    let mut seen = HashSet::new();
     let mut add = |source: PathBuf, dest: PathBuf, identifier: String| -> Result<(), String> {
+        if !seen.insert(dest.clone()) {
+            return Err(format!(
+                "{} is given twice; each program is installed once",
+                source.display()
+            ));
+        }
         check_program(&source)?;
+        check_destination(&dest)?;
         let hash = sha256_file(&source).map_err(|e| format!("{}: {e}", source.display()))?;
         list.push(Program {
             source,
@@ -403,31 +556,121 @@ fn programs(opts: &Options, layout: &Layout, out: &mut dyn Write) -> Result<Vec<
     Ok(list)
 }
 
-/// The record of an install: each installed file's source hash, and the
-/// identity it was signed with.
-fn manifest_json(programs: &[Program], layout: &Layout, identity: Option<&str>) -> Value {
+/// Installed programs this install does not replace and must not leave: the
+/// name helper, when the build has none (the daemon would still find the
+/// old one beside `scand`).
+fn obsolete(programs: &[Program], layout: &Layout) -> Vec<PathBuf> {
+    let helper = layout.bin.join(HELPER);
+    let replaced = programs.iter().any(|p| p.dest == helper);
+    let present = fs::symlink_metadata(&helper).is_ok();
+    if present && !replaced {
+        vec![helper]
+    } else {
+        Vec::new()
+    }
+}
+
+/// The manifest's key for a destination.
+fn manifest_key(dest: &Path, layout: &Layout) -> String {
+    dest.strip_prefix(&layout.support)
+        .unwrap_or(dest)
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// The record of an install: each installed file's source hash and the hash
+/// of the file as installed (after signing), and the identity it was signed
+/// with.
+fn manifest_json(
+    programs: &[Program],
+    installed: &[String],
+    layout: &Layout,
+    identity: Option<&Identity>,
+) -> Value {
     let files: serde_json::Map<String, Value> = programs
         .iter()
-        .map(|p| {
-            let key = p
-                .dest
-                .strip_prefix(&layout.support)
-                .unwrap_or(&p.dest)
-                .to_string_lossy()
-                .into_owned();
-            (key, json!(p.hash))
+        .zip(installed)
+        .map(|(p, done)| {
+            (
+                manifest_key(&p.dest, layout),
+                json!({"source": p.hash, "installed": done}),
+            )
         })
         .collect();
-    json!({"files": files, "identity": identity, "version": env!("CARGO_PKG_VERSION")})
+    json!({
+        "files": files,
+        "identity": identity.map(|i| i.name.clone()),
+        "identity_hash": identity.map(|i| i.hash.clone()),
+        "version": env!("CARGO_PKG_VERSION"),
+    })
 }
 
+/// The manifest, if there is one: a regular file (never through a link) of
+/// at most [`MAX_MANIFEST_BYTES`].
 fn read_manifest(layout: &Layout) -> Option<Value> {
-    serde_json::from_slice(&fs::read(&layout.manifest).ok()?).ok()
+    serde_json::from_slice(&read_regular_nofollow(&layout.manifest, MAX_MANIFEST_BYTES).ok()?).ok()
 }
 
-/// The configuration written when there is none: the engine readers of the
-/// engines installed, and their folder. No scanner address: the daemon finds
-/// the scanner by its Bonjour announcement.
+/// Write `bytes` to `path` whole: to a private temporary file beside it,
+/// created exclusively, synced, then renamed over `path` (never written
+/// through whatever `path` is).
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let name = path
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let temp = path.with_file_name(format!(
+        ".{name}.new-{}-{}",
+        std::process::id(),
+        SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let written = create_private_file(&temp)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(&temp, path));
+    if let Err(e) = written {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("{}: {e}", path.display()));
+    }
+    if let Some(dir) = path.parent() {
+        let _ = sync_dir(dir);
+    }
+    Ok(())
+}
+
+/// The installed files are the ones `manifest` records for `programs`
+/// (sources and installed bytes alike), signed with `identity`: each
+/// destination a regular, executable file whose hash is the recorded one.
+fn installed_as_recorded(
+    manifest: &Value,
+    programs: &[Program],
+    layout: &Layout,
+    identity: Option<&Identity>,
+) -> bool {
+    if manifest["identity"] != json!(identity.map(|i| i.name.clone()))
+        || manifest["identity_hash"] != json!(identity.map(|i| i.hash.clone()))
+    {
+        return false;
+    }
+    let files = &manifest["files"];
+    if files.as_object().map(serde_json::Map::len) != Some(programs.len()) {
+        return false;
+    }
+    programs.iter().all(|p| {
+        let record = &files[manifest_key(&p.dest, layout)];
+        let regular = fs::symlink_metadata(&p.dest)
+            .is_ok_and(|m| m.file_type().is_file() && m.mode() & 0o111 != 0);
+        regular
+            && record["source"] == json!(p.hash)
+            && sha256_file(&p.dest).is_ok_and(|h| record["installed"] == json!(h))
+    })
+}
+
+/// The configuration when there is none: the engine readers of the engines
+/// installed, and their folder. No scanner address: the daemon finds the
+/// scanner by its Bonjour announcement.
 fn default_config(programs: &[Program], layout: &Layout) -> Value {
     let readers: Vec<String> = ENGINE_PROGRAMS
         .iter()
@@ -438,6 +681,161 @@ fn default_config(programs: &[Program], layout: &Layout) -> Value {
         return json!({});
     }
     json!({"readers": readers, "engine_dir": layout.engines.to_string_lossy()})
+}
+
+/// The configuration the service will run with.
+enum ConfigPlan {
+    /// The file there, which loads.
+    Existing(Config),
+    /// None there: this one is written, and loads.
+    Default(Value, Config),
+}
+
+impl ConfigPlan {
+    fn config(&self) -> &Config {
+        match self {
+            Self::Existing(config) | Self::Default(_, config) => config,
+        }
+    }
+}
+
+/// A private folder holding, under their installed names, the staged engine
+/// servers and the installed ones this install keeps: the engine folder as
+/// it will be, to check a configuration against before anything is put in
+/// place. Removed when dropped.
+struct EngineCheck(PathBuf);
+
+impl EngineCheck {
+    fn new(layout: &Layout, programs: &[Program], staged: &[PathBuf]) -> Result<Self, String> {
+        let dir = beside(&layout.engines, "check");
+        let _ = fs::remove_dir_all(&dir);
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+        let check = Self(dir);
+        for name in ENGINE_PROGRAMS {
+            let dest = layout.engines.join(name);
+            let from = programs
+                .iter()
+                .zip(staged)
+                .find(|(p, _)| p.dest == dest)
+                .map_or(dest.clone(), |(_, copy)| copy.clone());
+            if fs::symlink_metadata(&from).is_ok_and(|m| m.file_type().is_file()) {
+                fs::hard_link(&from, check.0.join(name))
+                    .map_err(|e| format!("{}: {e}", from.display()))?;
+            }
+        }
+        Ok(check)
+    }
+}
+
+impl Drop for EngineCheck {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The configuration as it will be, checked before the service is touched:
+/// the file there (which must load), or the default one to be written. The
+/// engine servers this install puts in place are not there yet, so a
+/// configuration whose engine folder is the installed one is checked
+/// against an [`EngineCheck`] folder instead.
+fn config_plan(
+    layout: &Layout,
+    programs: &[Program],
+    staged: &[PathBuf],
+) -> Result<ConfigPlan, String> {
+    let check = EngineCheck::new(layout, programs, staged)?;
+    match fs::symlink_metadata(&layout.config) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let value = default_config(programs, layout);
+            let config = Raw::from_json(&value.to_string())
+                .and_then(|mut raw| {
+                    if raw.engine_dir.is_some() {
+                        raw.engine_dir = Some(check.0.clone());
+                    }
+                    Config::resolve(raw, Some(&layout.home))
+                })
+                .map_err(|e| {
+                    format!(
+                        "the configuration this install would write ({}) does not load: {e}; \
+                         nothing was changed",
+                        layout.config.display()
+                    )
+                })?;
+            Ok(ConfigPlan::Default(value, config))
+        }
+        Err(e) => Err(format!("{}: {e}", layout.config.display())),
+        Ok(_) => {
+            let names_installed =
+                read_regular_nofollow(&layout.config, crate::config::MAX_CONFIG_BYTES)
+                    .ok()
+                    .and_then(|bytes| Raw::from_json(&String::from_utf8_lossy(&bytes)).ok())
+                    .is_some_and(|raw| raw.engine_dir.as_deref() == Some(layout.engines.as_path()));
+            let mut flags = no_flags();
+            if names_installed {
+                flags.flags.engine_dir = Some(check.0.clone());
+            }
+            load(&flags, Some(&layout.home))
+                .map(ConfigPlan::Existing)
+                .map_err(|e| {
+                    format!(
+                        "the configuration {} is not usable: {e}; fix it and run the install \
+                         again (nothing was changed)",
+                        layout.config.display()
+                    )
+                })
+        }
+    }
+    // Messages name the engine folder, not the check folder.
+    .map_err(|e| {
+        e.replace(
+            &*check.0.to_string_lossy(),
+            &layout.engines.to_string_lossy(),
+        )
+    })
+}
+
+/// The folders the commands manage, and the plist, are not links and are
+/// this user's (see the module documentation). Missing ones are fine.
+fn check_managed(layout: &Layout) -> Result<(), String> {
+    let uid = current_uid();
+    let refused = |path: &Path, why: &str| {
+        Err(format!(
+            "{}: {why}; refused: scand manages it and does not follow it elsewhere",
+            path.display()
+        ))
+    };
+    let mut entries: Vec<(PathBuf, bool)> = layout
+        .managed_dirs()
+        .into_iter()
+        .map(|dir| (dir, true))
+        .collect();
+    entries.push((layout.agent.plist_path.clone(), false));
+    for (path, is_dir) in entries {
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        if meta.file_type().is_symlink() {
+            return refused(&path, "is a symbolic link");
+        }
+        if is_dir && !meta.is_dir() {
+            return refused(&path, "is not a folder");
+        }
+        if !is_dir && !meta.is_file() {
+            return refused(&path, "is not a regular file");
+        }
+        if meta.uid() != uid {
+            return refused(
+                &path,
+                &format!("is owned by user id {}, not by you", meta.uid()),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// A folder for programs: created if missing (owner only for the service's
@@ -453,10 +851,15 @@ fn program_dir(dir: &Path, mode: u32) -> Result<(), String> {
 
 /// The staged copy beside `dest`.
 fn staged(dest: &Path) -> PathBuf {
-    let name = dest
+    beside(dest, "new")
+}
+
+/// A name beside `path` for `what` (`new`, `old`).
+fn beside(path: &Path, what: &str) -> PathBuf {
+    let name = path
         .file_name()
         .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-    dest.with_file_name(format!(".{name}.new-{}", std::process::id()))
+    path.with_file_name(format!(".{name}.{what}-{}", std::process::id()))
 }
 
 fn copy_staged(program: &Program) -> Result<PathBuf, String> {
@@ -476,17 +879,73 @@ fn copy_staged(program: &Program) -> Result<PathBuf, String> {
     Ok(to)
 }
 
-/// Wait until the agent is no longer loaded.
-fn wait_unloaded(sys: &mut dyn System, limit: Duration) -> bool {
+/// Wait until launchd says the agent is gone; an answer that is not clear
+/// is not taken for gone.
+fn wait_unloaded(sys: &mut dyn System, limit: Duration) -> Result<(), String> {
     let until = Instant::now() + limit;
     loop {
-        if !sys.loaded().is_loaded() {
-            return true;
-        }
+        let last = match sys.loaded() {
+            Ok(Agent::Absent) => return Ok(()),
+            Ok(_) => "it is still loaded".to_owned(),
+            Err(e) => format!("launchd cannot say: {e}"),
+        };
         if Instant::now() >= until {
-            return false;
+            return Err(format!(
+                "the service was not seen stopped within {} s ({last})",
+                limit.as_secs()
+            ));
         }
         std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Wait (at most `limit`) until no job worker holds the worker lease of
+/// `spool`: no scan is feeding and no job's pages are being processed.
+fn wait_for_lease(spool: &Path, limit: Duration, out: &mut dyn Write) -> Result<(), String> {
+    let path = lease::worker_lease(spool);
+    let until = Instant::now() + limit;
+    let mut told = false;
+    loop {
+        match lease::probe(&path) {
+            Ok(lease::State::Free) => return Ok(()),
+            Ok(lease::State::Held(pid)) => {
+                if !told {
+                    told = true;
+                    let _ = writeln!(
+                        out,
+                        "A scan or its processing is in progress (job worker{}); waiting for it \
+                         to end (up to {} s)...",
+                        pid.map_or_else(String::new, |p| format!(" process {p}")),
+                        limit.as_secs()
+                    );
+                    let _ = out.flush();
+                }
+            }
+            Err(e) => return Err(format!("the worker lease cannot be looked at: {e}")),
+        }
+        if Instant::now() >= until {
+            return Err(format!(
+                "a scan or its processing was still in progress after {} s",
+                limit.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// No `scand daemon` other than the agent's (`agent`, its process) holds
+/// the daemon lock of `spool`.
+fn no_other_daemon(spool: &Path, agent: Option<u32>) -> Result<(), String> {
+    match lease::probe(&lease::daemon_lock(spool)) {
+        Ok(lease::State::Free) => Ok(()),
+        Ok(lease::State::Held(pid)) if pid.is_some() && pid == agent => Ok(()),
+        Ok(lease::State::Held(pid)) => Err(format!(
+            "another `scand daemon`{} is running with the spool folder {}, not started by the \
+             agent; stop it first (both would watch the scanner)",
+            pid.map_or_else(String::new, |p| format!(" (process {p})")),
+            spool.display()
+        )),
+        Err(e) => Err(format!("the daemon's lock cannot be looked at: {e}")),
     }
 }
 
@@ -509,28 +968,250 @@ fn no_flags() -> DaemonArgs {
     }
 }
 
-/// The identity to sign with, if any.
+/// The identity to sign with, if any, and what to tell about the choice.
 ///
 /// # Errors
-/// The identity asked for is not in the keychain.
-fn choose_identity(sign: &Sign, sys: &mut dyn System) -> Result<Option<String>, String> {
+/// An identity asked for (`--sign`, [`SIGN_VAR`]) that does not match
+/// exactly one valid identity, or a keychain that cannot be asked for it.
+fn choose_identity(
+    sign: &Sign,
+    sys: &mut dyn System,
+) -> Result<(Option<Identity>, Option<String>), String> {
     match sign {
-        Sign::Off => Ok(None),
-        Sign::Auto => Ok(sys
-            .identities()
-            .into_iter()
-            .any(|n| n == DEFAULT_IDENTITY)
-            .then(|| DEFAULT_IDENTITY.to_owned())),
-        Sign::Identity(name) => {
-            if sys.identities().iter().any(|n| n == name) {
-                Ok(Some(name.clone()))
-            } else {
-                Err(format!(
-                    "there is no code-signing identity named {name:?} in the keychain \
-                     (`security find-identity -p codesigning` lists them)"
-                ))
+        Sign::Off => Ok((None, None)),
+        Sign::Auto => match sys.identities() {
+            Err(e) => Ok((
+                None,
+                Some(format!(
+                    "warning: the keychain could not be asked for code-signing identities \
+                     ({e}); the programs keep the linker's ad hoc signature"
+                )),
+            )),
+            Ok(all) => {
+                let found: Vec<Identity> = all
+                    .into_iter()
+                    .filter(|i| i.name == DEFAULT_IDENTITY)
+                    .collect();
+                match found.len() {
+                    0 => Ok((None, None)),
+                    1 => Ok((found.into_iter().next(), None)),
+                    n => Ok((
+                        None,
+                        Some(format!(
+                            "warning: {n} code-signing identities are named \
+                             {DEFAULT_IDENTITY:?}; the programs keep the linker's ad hoc \
+                             signature (remove the extra ones, or pass --sign with the SHA-1 \
+                             hash of the one to use)"
+                        )),
+                    )),
+                }
+            }
+        },
+        Sign::Identity(wanted) => {
+            let all = sys.identities().map_err(|e| {
+                format!("the keychain could not be asked for code-signing identities: {e}")
+            })?;
+            let found: Vec<Identity> = all
+                .into_iter()
+                .filter(|i| i.name == *wanted || i.hash.eq_ignore_ascii_case(wanted))
+                .collect();
+            match found.len() {
+                0 => Err(format!(
+                    "there is no valid code-signing identity named {wanted:?} in the keychain \
+                     (`security find-identity -v -p codesigning` lists them)"
+                )),
+                1 => Ok((found.into_iter().next(), None)),
+                n => Err(format!(
+                    "{n} valid code-signing identities are named {wanted:?}: pass --sign with \
+                     the SHA-1 hash of the one to use ({})",
+                    found
+                        .iter()
+                        .map(|i| i.hash.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )),
             }
         }
+    }
+}
+
+/// What an install did after the service was stopped, so that it can be
+/// put back.
+#[derive(Default)]
+struct Undo {
+    /// Destinations replaced, with the previous file's name aside (`None`:
+    /// there was none).
+    replaced: Vec<(PathBuf, Option<PathBuf>)>,
+    /// Files moved aside (obsolete), with their name aside.
+    removed: Vec<(PathBuf, PathBuf)>,
+    /// The configuration, written now.
+    config: Option<PathBuf>,
+    /// The plist was written; what it was before (`None`: there was none).
+    plist_written: bool,
+    previous_plist: Option<String>,
+}
+
+impl Undo {
+    /// Put `staged` in place of `dest`, keeping the previous file aside.
+    fn replace(&mut self, staged: &Path, dest: &Path) -> Result<(), String> {
+        let kept = if fs::symlink_metadata(dest).is_ok() {
+            let aside = beside(dest, "old");
+            let _ = fs::remove_file(&aside);
+            fs::hard_link(dest, &aside).map_err(|e| format!("{}: {e}", dest.display()))?;
+            Some(aside)
+        } else {
+            None
+        };
+        if let Err(e) = fs::rename(staged, dest) {
+            if let Some(aside) = &kept {
+                let _ = fs::remove_file(aside);
+            }
+            return Err(format!("{}: {e}", dest.display()));
+        }
+        self.replaced.push((dest.to_path_buf(), kept));
+        Ok(())
+    }
+
+    /// Move `path` aside.
+    fn remove(&mut self, path: &Path) -> Result<(), String> {
+        let aside = beside(path, "old");
+        fs::rename(path, &aside).map_err(|e| format!("{}: {e}", path.display()))?;
+        self.removed.push((path.to_path_buf(), aside));
+        Ok(())
+    }
+
+    /// Put back everything (in reverse).
+    fn roll_back(self, plan: &Plan) {
+        if self.plist_written {
+            let _ = match self.previous_plist {
+                Some(text) => agent::write_plist(plan, &text).map_err(|e| e.to_string()),
+                None => agent::remove_plist(plan)
+                    .map(drop)
+                    .map_err(|e| e.to_string()),
+            };
+        }
+        if let Some(config) = self.config {
+            let _ = fs::remove_file(config);
+        }
+        for (path, aside) in self.removed.into_iter().rev() {
+            let _ = fs::rename(aside, path);
+        }
+        for (dest, kept) in self.replaced.into_iter().rev() {
+            match kept {
+                Some(aside) => {
+                    let _ = fs::rename(aside, dest);
+                }
+                None => {
+                    let _ = fs::remove_file(dest);
+                }
+            }
+        }
+    }
+
+    /// The new set stays: the previous files go.
+    fn commit(self) {
+        for (_, kept) in self.replaced {
+            if let Some(aside) = kept {
+                let _ = fs::remove_file(aside);
+            }
+        }
+        for (_, aside) in self.removed {
+            let _ = fs::remove_file(aside);
+        }
+    }
+}
+
+/// Wait until the started service shows a process (at most `waits.start`)
+/// that is still the same `waits.settle` later.
+fn confirm_started(sys: &mut dyn System, waits: Waits) -> Result<u32, String> {
+    let settle = waits.settle;
+    let until = Instant::now() + waits.start + settle;
+    let mut seen: Option<u32> = None;
+    let mut last = String::from("no process");
+    loop {
+        match sys.loaded() {
+            Ok(Agent::Running(pid)) if seen == Some(pid) => return Ok(pid),
+            Ok(Agent::Running(pid)) => {
+                seen = Some(pid);
+                if Instant::now() < until {
+                    std::thread::sleep(settle);
+                    continue;
+                }
+            }
+            Ok(state) => {
+                seen = None;
+                last = format!("{state:?}");
+            }
+            Err(e) => last = format!("launchd cannot say: {e}"),
+        }
+        if Instant::now() >= until {
+            return Err(format!(
+                "the service was not seen running within {} s ({last}); see the log",
+                (waits.start + settle).as_secs_f64()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// What a dry run says of the configuration.
+enum DryConfig {
+    /// None there: this one would be written.
+    Default(Value),
+    /// The file there, which loads, stays.
+    Kept,
+    /// The file there does not load (why): the install would refuse.
+    Unusable(String),
+}
+
+/// The dry run's account of what an install would do.
+#[allow(clippy::too_many_arguments)]
+fn dry_run(
+    opts: &Options,
+    layout: &Layout,
+    programs: &[Program],
+    obsolete: &[PathBuf],
+    identity: Option<&Identity>,
+    state: Agent,
+    config: &DryConfig,
+    xml: &str,
+    out: &mut dyn Write,
+) {
+    let _ = writeln!(out, "Dry run: nothing is changed. An install would:");
+    for p in programs {
+        let _ = writeln!(out, "  copy {} to {}", p.source.display(), p.dest.display());
+    }
+    if let Some(id) = identity {
+        let _ = writeln!(out, "  sign them with {:?} ({})", id.name, id.hash);
+    }
+    for path in obsolete {
+        let _ = writeln!(out, "  remove {} (the build has none)", path.display());
+    }
+    let _ = writeln!(out, "  wait for a scan in progress, if any, to end");
+    if state.is_loaded() {
+        let _ = writeln!(out, "  stop the running service (launchctl bootout)");
+    }
+    match config {
+        DryConfig::Default(value) => {
+            let _ = writeln!(
+                out,
+                "  write {}:\n{}",
+                layout.config.display(),
+                serde_json::to_string_pretty(value).unwrap_or_default()
+            );
+        }
+        DryConfig::Kept => {}
+        DryConfig::Unusable(why) => {
+            let _ = writeln!(
+                out,
+                "  refuse: the configuration {} is not usable: {why}",
+                layout.config.display()
+            );
+        }
+    }
+    let _ = writeln!(out, "  write {}:\n{xml}", layout.agent.plist_path.display());
+    if opts.launchd && opts.start {
+        let _ = writeln!(out, "  start the service (launchctl bootstrap)");
     }
 }
 
@@ -542,151 +1223,260 @@ fn choose_identity(sign: &Sign, sys: &mut dyn System) -> Result<Option<String>, 
 #[allow(clippy::too_many_lines)] // the steps in order
 pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Result<(), String> {
     let layout = Layout::below(&opts.home);
+    // 1. Everything that can be checked, before anything changes.
+    check_managed(&layout)?;
     let programs = programs(opts, &layout, out)?;
-    let identity = choose_identity(&opts.sign, sys)?;
-    let wanted = manifest_json(&programs, &layout, identity.as_deref());
-    let spec = layout
-        .agent
-        .spec(&layout.scand(), None, shutdown_wait(&layout))
-        .map_err(|e| e.to_string())?;
-    let xml = plist_xml(&spec);
+    let (identity, note) = choose_identity(&opts.sign, sys)?;
+    if let Some(note) = note {
+        let _ = writeln!(out, "{note}");
+    }
+    // The configuration as it is now (`None`: there is none).
+    let current = fs::symlink_metadata(&layout.config)
+        .is_ok()
+        .then(|| load(&no_flags(), Some(&layout.home)));
+    let obsolete = obsolete(&programs, &layout);
+    let plist_for = |shutdown_wait: u64| {
+        layout
+            .agent
+            .spec(&layout.scand(), None, shutdown_wait)
+            .map(|spec| (plist_xml(&spec), spec.exit_timeout))
+            .map_err(|e| e.to_string())
+    };
+    let (xml, _) = plist_for(match &current {
+        Some(Ok(config)) => config.shutdown_wait.as_secs(),
+        _ => crate::config::MAX_SHUTDOWN_SECONDS,
+    })?;
     let state = if opts.launchd {
-        sys.loaded()
+        sys.loaded().map_err(|e| {
+            format!("cannot tell whether the service is loaded ({e}); nothing was changed")
+        })?
     } else {
-        Agent::Unloaded
+        Agent::Absent
     };
     let running = state.pid();
+
+    // 2. Nothing to do?
+    let previous_plist = read_regular_nofollow(&layout.agent.plist_path, 1 << 20)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok());
     let same_files = read_manifest(&layout)
-        .is_some_and(|m| m["files"] == wanted["files"] && m["identity"] == wanted["identity"])
-        && programs.iter().all(|p| p.dest.is_file());
-    let same_plist = fs::read_to_string(&layout.agent.plist_path).is_ok_and(|t| t == xml);
-    if same_files && same_plist && (running.is_some() || !opts.start || !opts.launchd) {
+        .is_some_and(|m| installed_as_recorded(&m, &programs, &layout, identity.as_ref()));
+    let up_to_date = same_files
+        && matches!(current, Some(Ok(_)))
+        && obsolete.is_empty()
+        && previous_plist.as_deref() == Some(xml.as_str())
+        && (running.is_some() || !opts.start || !opts.launchd);
+    if up_to_date {
         let _ = writeln!(out, "scand is up to date: nothing changed.");
         summary(
             &layout,
             &programs,
-            identity.as_deref(),
+            identity.as_ref(),
             running,
             false,
             opts,
-            sys,
             out,
         );
         return Ok(());
     }
     if opts.dry_run {
-        let _ = writeln!(out, "Dry run: nothing is changed. An install would:");
-        for p in &programs {
-            let _ = writeln!(out, "  copy {} to {}", p.source.display(), p.dest.display());
-        }
-        if let Some(id) = &identity {
-            let _ = writeln!(out, "  sign them with {id:?}");
-        }
-        if state.is_loaded() {
-            let _ = writeln!(out, "  stop the running service (launchctl bootout)");
-        }
-        if !layout.config.exists() {
-            let _ = writeln!(
-                out,
-                "  write {}:\n{}",
-                layout.config.display(),
-                serde_json::to_string_pretty(&default_config(&programs, &layout))
-                    .unwrap_or_default()
-            );
-        }
-        let _ = writeln!(out, "  write {}:\n{xml}", layout.agent.plist_path.display());
-        if opts.launchd && opts.start {
-            let _ = writeln!(out, "  start the service (launchctl bootstrap)");
-        }
+        let config = match &current {
+            None => DryConfig::Default(default_config(&programs, &layout)),
+            Some(Ok(_)) => DryConfig::Kept,
+            Some(Err(e)) => DryConfig::Unusable(e.to_string()),
+        };
+        dry_run(
+            opts,
+            &layout,
+            &programs,
+            &obsolete,
+            identity.as_ref(),
+            state,
+            &config,
+            &xml,
+            out,
+        );
         return Ok(());
     }
 
-    // Stage every program beside its destination, signed.
+    // 3. Stage every program beside its destination, signed.
     program_dir(&layout.support, 0o700)?;
     program_dir(&layout.bin, 0o755)?;
     if programs.iter().any(|p| p.dest.starts_with(&layout.engines)) {
         program_dir(&layout.engines, 0o755)?;
     }
     let mut ready = Vec::new();
+    let mut installed = Vec::new();
     for p in &programs {
         let copy = copy_staged(p).inspect_err(|_| clean(&ready))?;
         ready.push(copy.clone());
         if let Some(id) = &identity
-            && let Err(why) = sys.sign(&copy, id, &p.identifier)
+            && let Err(why) = sys.sign(&copy, &id.hash, &p.identifier)
         {
             clean(&ready);
             return Err(format!("signing {} failed: {why}", p.dest.display()));
         }
+        let hash = sha256_file(&copy).map_err(|e| {
+            clean(&ready);
+            format!("{}: {e}", copy.display())
+        })?;
+        installed.push(hash);
+    }
+    // The configuration as it will be (with the staged engine servers), and
+    // no other daemon: still before the service is touched.
+    let plan = config_plan(&layout, &programs, &ready).inspect_err(|_| clean(&ready))?;
+    let spool = plan.config().spool_dir.clone();
+    let (xml, exit_timeout) =
+        plist_for(plan.config().shutdown_wait.as_secs()).inspect_err(|_| clean(&ready))?;
+    if opts.launchd && opts.start {
+        no_other_daemon(&spool, running).inspect_err(|_| clean(&ready))?;
     }
 
-    // Stop the running service: a scan in progress finishes first.
+    // 4. A scan in progress ends first; then the service stops.
+    wait_for_lease(&spool, opts.waits.lease, out).map_err(|why| {
+        clean(&ready);
+        format!("{why}; nothing was changed and the service runs on: run the install again later")
+    })?;
+    let stop_wait = opts
+        .waits
+        .stop
+        .unwrap_or_else(|| Duration::from_secs(exit_timeout + 30));
     if state.is_loaded() {
-        let wait = spec.exit_timeout + 30;
         let _ = writeln!(
             out,
-            "Stopping the running service (a scan in progress finishes first; up to {wait} s)..."
+            "Stopping the running service (a scan in progress finishes first; up to {} s)...",
+            stop_wait.as_secs()
         );
         let _ = out.flush();
         if let Err(why) = sys.bootout() {
             clean(&ready);
             return Err(format!("the running service could not be stopped: {why}"));
         }
-        if !wait_unloaded(sys, Duration::from_secs(wait)) {
+        if let Err(why) = wait_unloaded(sys, stop_wait) {
             clean(&ready);
-            return Err(format!("the running service did not stop within {wait} s"));
+            return Err(format!(
+                "{why}; nothing was replaced (see `scand status`, then run the install again)"
+            ));
         }
     }
-
-    // Into place, each program in one step.
-    for (p, copy) in programs.iter().zip(&ready) {
-        fs::rename(copy, &p.dest).map_err(|e| format!("{}: {e}", p.dest.display()))?;
+    if let Err(why) = wait_for_lease(&spool, opts.waits.lease, out) {
+        clean(&ready);
+        let restarted = restart_old(&layout, state, sys);
+        return Err(format!("{why}; nothing was replaced{restarted}"));
     }
-    fs::write(
-        &layout.manifest,
-        serde_json::to_string_pretty(&wanted).unwrap_or_default(),
-    )
-    .map_err(|e| format!("{}: {e}", layout.manifest.display()))?;
 
-    // The configuration: written only if there is none.
-    let wrote_config = if layout.config.exists() {
-        false
-    } else {
-        write_config(&layout.config, &default_config(&programs, &layout))?;
-        true
-    };
-    if let Err(e) = load(&no_flags(), Some(&layout.home)) {
-        agent::write_plist(&layout.agent, &xml).map_err(|e| e.to_string())?;
+    // 5. Into place, keeping the previous set until the new one runs.
+    let mut undo = Undo::default();
+    let placed = place(
+        &programs,
+        &ready,
+        &obsolete,
+        &plan,
+        &layout,
+        &xml,
+        previous_plist,
+        &mut undo,
+    );
+    if let Err(why) = placed {
+        clean(&ready);
+        undo.roll_back(&layout.agent);
+        let restarted = restart_old(&layout, state, sys);
         return Err(format!(
-            "the programs are installed, but the configuration {} is not usable: {e}; fix it \
-             and run the install again (the service was not started)",
-            layout.config.display()
+            "{why}; what was installed before was put back{restarted}"
         ));
     }
-    agent::write_plist(&layout.agent, &xml).map_err(|e| e.to_string())?;
 
+    // 6. Started, and seen running.
     let mut pid = None;
     if opts.launchd && opts.start {
-        sys.bootstrap(&layout.agent.plist_path)
-            .map_err(|why| format!("the service could not be started: {why}"))?;
-        let until = Instant::now() + START_WAIT;
-        while pid.is_none() && Instant::now() < until {
-            pid = sys.loaded().pid();
-            if pid.is_none() {
-                std::thread::sleep(Duration::from_millis(200));
+        let started = no_other_daemon(&spool, None)
+            .and_then(|()| {
+                sys.bootstrap(&layout.agent.plist_path)
+                    .map_err(|why| format!("the service could not be started: {why}"))
+            })
+            .and_then(|()| confirm_started(sys, opts.waits));
+        match started {
+            Ok(started) => pid = Some(started),
+            Err(why) => {
+                // The new service is unloaded before the old one comes back.
+                if sys.loaded().map_or(true, Agent::is_loaded) {
+                    let _ = sys.bootout();
+                    let _ = wait_unloaded(sys, stop_wait);
+                }
+                undo.roll_back(&layout.agent);
+                let restarted = restart_old(&layout, state, sys);
+                return Err(format!(
+                    "{why}; what was installed before was put back{restarted}"
+                ));
             }
         }
     }
+    write_atomic(
+        &layout.manifest,
+        serde_json::to_string_pretty(&manifest_json(
+            &programs,
+            &installed,
+            &layout,
+            identity.as_ref(),
+        ))
+        .unwrap_or_default()
+        .as_bytes(),
+    )?;
+    let wrote_config = undo.config.is_some();
+    undo.commit();
     summary(
         &layout,
         &programs,
-        identity.as_deref(),
+        identity.as_ref(),
         pid,
         wrote_config,
         opts,
-        sys,
         out,
     );
     Ok(())
+}
+
+/// Step 5: the programs into place, the obsolete ones aside, the
+/// configuration if there is none, the plist; each recorded in `undo`.
+#[allow(clippy::too_many_arguments)]
+fn place(
+    programs: &[Program],
+    ready: &[PathBuf],
+    obsolete: &[PathBuf],
+    plan: &ConfigPlan,
+    layout: &Layout,
+    xml: &str,
+    previous_plist: Option<String>,
+    undo: &mut Undo,
+) -> Result<(), String> {
+    for (p, copy) in programs.iter().zip(ready) {
+        undo.replace(copy, &p.dest)?;
+    }
+    for path in obsolete {
+        undo.remove(path)?;
+    }
+    if let ConfigPlan::Default(value, _) = plan {
+        write_config(&layout.config, value)?;
+        undo.config = Some(layout.config.clone());
+    }
+    undo.plist_written = true;
+    undo.previous_plist = previous_plist;
+    agent::write_plist(&layout.agent, xml).map_err(|e| e.to_string())
+}
+
+/// Start the old service again if it was loaded (`state`) and its plist is
+/// there; what to add to the error.
+fn restart_old(layout: &Layout, state: Agent, sys: &mut dyn System) -> String {
+    if !state.is_loaded() {
+        return String::new();
+    }
+    if !layout.agent.plist_path.is_file() {
+        return "; the old service has no plist to start from and stays stopped".to_owned();
+    }
+    match sys.bootstrap(&layout.agent.plist_path) {
+        Ok(()) => " and the old service was started again".to_owned(),
+        Err(why) => format!("; the old service could not be started again ({why})"),
+    }
 }
 
 fn clean(files: &[PathBuf]) {
@@ -714,20 +1504,18 @@ fn write_config(path: &Path, value: &Value) -> Result<(), String> {
 }
 
 /// What is installed and where, and what to expect.
-#[allow(clippy::too_many_arguments)]
 fn summary(
     layout: &Layout,
     programs: &[Program],
-    identity: Option<&str>,
+    identity: Option<&Identity>,
     pid: Option<u32>,
     wrote_config: bool,
     opts: &Options,
-    sys: &mut dyn System,
     out: &mut dyn Write,
 ) {
     let signed = identity.map_or_else(
         || "signed ad hoc by the linker".to_owned(),
-        |id| format!("signed with {id:?}"),
+        |id| format!("signed with {:?}", id.name),
     );
     let _ = writeln!(out, "\nInstalled ({signed}):");
     for p in programs {
@@ -743,6 +1531,10 @@ fn summary(
             "yours, unchanged"
         }
     );
+    let _ = writeln!(
+        out,
+        "               (a change takes effect when the service starts again)"
+    );
     let _ = writeln!(out, "Agent:         {}", layout.agent.plist_path.display());
     let log = layout.agent.log_file();
     let _ = writeln!(out, "Log:           {}", log.display());
@@ -750,7 +1542,7 @@ fn summary(
         (false, _, _) => "not started (--home: launchd is not used)".to_owned(),
         (true, false, _) => "not started (--no-start)".to_owned(),
         (true, true, Some(pid)) => format!("running, process {pid}"),
-        (true, true, None) => "loaded, but no process yet: see the log".to_owned(),
+        (true, true, None) => "running".to_owned(),
     };
     let _ = writeln!(out, "Service:       {service}");
     let scand = shell_quote(&layout.scand().to_string_lossy());
@@ -759,21 +1551,6 @@ fn summary(
         "\n  see the log:   tail -f {}\n  status:        {scand} status\n  update:        git pull && ./install.sh\n  uninstall:     {scand} uninstall   (--purge also removes the configuration and logs)",
         shell_quote(&log.to_string_lossy())
     );
-    if opts.launchd {
-        let others = sys.other_daemons(pid);
-        if !others.is_empty() {
-            let _ = writeln!(
-                out,
-                "\nwarning: another `scand daemon` is running (process {}), not started by this \
-                 agent; stop it, or both will watch the scanner.",
-                others
-                    .iter()
-                    .map(u32::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-        }
-    }
     let _ = writeln!(
         out,
         "\nmacOS asks once, the first time the service needs it:\n  \
@@ -800,12 +1577,23 @@ pub struct UninstallOptions {
     pub dry_run: bool,
     pub home: PathBuf,
     pub launchd: bool,
+    /// How long to wait, each time, for a scan in progress ([`LEASE_WAIT`]).
+    pub lease_wait: Duration,
 }
 
-/// Remove `path` if it is a file; say so.
+/// Remove the file `path` (a symbolic link itself, never what it points
+/// to); say so.
 fn remove_file(path: &Path, dry_run: bool, out: &mut dyn Write) -> Result<(), String> {
-    if !path.is_file() && !path.is_symlink() {
-        return Ok(());
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+        Ok(meta) if meta.is_dir() => {
+            return Err(format!(
+                "{}: a folder where a file was expected",
+                path.display()
+            ));
+        }
+        Ok(_) => {}
     }
     if !dry_run {
         fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -833,10 +1621,23 @@ pub fn uninstall(
     out: &mut dyn Write,
 ) -> Result<(), String> {
     let layout = Layout::below(&opts.home);
+    check_managed(&layout)?;
+    let spool = layout.spool();
+    let state = if opts.launchd {
+        sys.loaded().map_err(|e| {
+            format!("cannot tell whether the service is loaded ({e}); nothing was changed")
+        })?
+    } else {
+        Agent::Absent
+    };
     if opts.dry_run {
         let _ = writeln!(out, "Dry run: nothing is changed. An uninstall would:");
+        let _ = writeln!(out, "  wait for a scan in progress, if any, to end");
+    } else {
+        wait_for_lease(&spool, opts.lease_wait, out)
+            .map_err(|why| format!("{why}; nothing was changed: run the uninstall again later"))?;
     }
-    if opts.launchd && sys.loaded().is_loaded() {
+    if state.is_loaded() {
         let wait = agent::EXIT_MARGIN + shutdown_wait(&layout) + 30;
         let _ = writeln!(
             out,
@@ -845,10 +1646,17 @@ pub fn uninstall(
         if !opts.dry_run {
             sys.bootout()
                 .map_err(|why| format!("the service could not be stopped: {why}"))?;
-            if !wait_unloaded(sys, Duration::from_secs(wait)) {
-                return Err(format!("the service did not stop within {wait} s"));
-            }
+            wait_unloaded(sys, Duration::from_secs(wait))
+                .map_err(|why| format!("{why}; nothing was removed"))?;
         }
+    }
+    if !opts.dry_run {
+        wait_for_lease(&spool, opts.lease_wait, out).map_err(|why| {
+            format!(
+                "{why}; the service is stopped, but nothing was removed: run the uninstall again \
+                 once the scan has ended"
+            )
+        })?;
     }
     remove_file(&layout.agent.plist_path, opts.dry_run, out)?;
     for file in [layout.scand(), layout.bin.join(HELPER)]
@@ -862,8 +1670,13 @@ pub fn uninstall(
     remove_empty_dir(&layout.engines, opts.dry_run);
     let log = layout.agent.log_file();
     let pin = layout.support.join("escl-pin.json");
-    let spool = layout.support.join("spool");
-    let jobs = fs::read_dir(&spool).map_or(0, Iterator::count);
+    let spool_dir = layout.support.join("spool");
+    let jobs = fs::read_dir(&spool_dir).map_or(0, |entries| {
+        entries
+            .filter_map(Result::ok)
+            .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+            .count()
+    });
     if opts.purge {
         for file in [
             layout.config.clone(),
@@ -874,9 +1687,14 @@ pub fn uninstall(
             remove_file(&file, opts.dry_run, out)?;
         }
         remove_empty_dir(&layout.agent.log_dir, opts.dry_run);
-        if jobs == 0 && spool.is_dir() {
-            remove_empty_dir(&spool, opts.dry_run);
-            let _ = writeln!(out, "  removed {}", spool.display());
+        if jobs == 0 && fs::symlink_metadata(&spool_dir).is_ok_and(|m| m.is_dir()) {
+            // Its locks first (nothing holds them now), then the folder if
+            // it is empty.
+            for name in [lease::DAEMON_LOCK, lease::WORKER_LEASE] {
+                remove_file(&spool_dir.join(name), opts.dry_run, &mut io::sink())?;
+            }
+            remove_empty_dir(&spool_dir, opts.dry_run);
+            let _ = writeln!(out, "  removed {}", spool_dir.display());
         }
         remove_empty_dir(&layout.support, opts.dry_run);
     }
@@ -892,10 +1710,10 @@ pub fn uninstall(
         let _ = writeln!(
             out,
             "  {} ({jobs} job(s) not yet published: their pages are kept)",
-            spool.display()
+            spool_dir.display()
         );
-    } else if !opts.purge && spool.exists() {
-        let _ = writeln!(out, "  {}", spool.display());
+    } else if !opts.purge && spool_dir.exists() {
+        let _ = writeln!(out, "  {}", spool_dir.display());
     }
     let _ = writeln!(out, "  your documents (never touched)");
     Ok(())
@@ -925,31 +1743,46 @@ pub fn status(home: &Path, launchd: bool, sys: &mut dyn System, out: &mut dyn Wr
     }
     let service = if launchd {
         match sys.loaded() {
-            Agent::Unloaded => "not loaded".to_owned(),
-            Agent::Loaded => "loaded, not running".to_owned(),
-            Agent::Running(pid) => format!("running, process {pid}"),
+            Ok(Agent::Absent) => "not loaded".to_owned(),
+            Ok(Agent::Loaded) => "loaded, not running".to_owned(),
+            Ok(Agent::Running(pid)) => format!("running, process {pid}"),
+            Err(e) => format!("unknown: {e}"),
         }
     } else {
         "not looked at (--home)".to_owned()
     };
     let _ = writeln!(out, "Service:       {service}");
+    let since = lease::held_since(&lease::daemon_lock(&layout.spool()));
+    let changed = fs::symlink_metadata(&layout.config)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .zip(since)
+        .is_some_and(|(config, daemon)| config > daemon);
     let _ = writeln!(
         out,
         "Configuration: {}{}",
         layout.config.display(),
-        if layout.config.exists() {
-            ""
-        } else {
+        if !layout.config.exists() {
             " (none)"
+        } else if changed {
+            " (changed after the running daemon started: it takes effect when the daemon \
+             starts again)"
+        } else {
+            ""
         }
     );
     let log = layout.agent.log_file();
     let _ = writeln!(out, "Log:           {}", log.display());
-    if let Ok(text) = fs::read_to_string(&log) {
-        let lines: Vec<&str> = text.lines().collect();
-        let _ = writeln!(out, "\nThe log's last lines:");
-        for line in &lines[lines.len().saturating_sub(10)..] {
-            let _ = writeln!(out, "  {line}");
+    match crate::daemon::logfile::tail(&log, crate::daemon::logfile::TAIL_BYTES, 10) {
+        Ok(Some(lines)) => {
+            let _ = writeln!(out, "\nThe log's last lines:");
+            for line in &lines {
+                let _ = writeln!(out, "  {line}");
+            }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            let _ = writeln!(out, "  (not shown: {e})");
         }
     }
 }
@@ -976,18 +1809,25 @@ fn path_value(option: &str, value: Option<&std::ffi::OsString>) -> Result<PathBu
     std::path::absolute(value).map_err(|e| format!("{option}: {e}"))
 }
 
-/// The home folder: `--home DIR` (launchd then is not used) or `HOME`.
+/// The home folder: `--home DIR` (launchd then is not used) or `HOME`,
+/// which must be an absolute path.
 fn home_of(
     given: Option<PathBuf>,
     env: &crate::daemon::cli::Env,
 ) -> Result<(PathBuf, bool), String> {
-    match given {
-        Some(home) => Ok((home, false)),
-        None => env
-            .home
-            .clone()
-            .map(|home| (home, true))
-            .ok_or_else(|| "there is no home directory (HOME is not set)".to_owned()),
+    if let Some(home) = given {
+        return Ok((home, false));
+    }
+    match env.home.clone() {
+        None => Err("there is no home directory (HOME is not set)".to_owned()),
+        Some(home) if home.as_os_str().is_empty() => {
+            Err("there is no home directory (HOME is empty)".to_owned())
+        }
+        Some(home) if !home.is_absolute() => Err(format!(
+            "HOME is not an absolute path ({}); refused",
+            home.display()
+        )),
+        Some(home) => Ok((home, true)),
     }
 }
 
@@ -1053,6 +1893,7 @@ pub fn run_install(
         dry_run,
         home,
         launchd,
+        waits: Waits::REAL,
     };
     match install(&opts, &mut MacSystem { uid: env.uid }, out) {
         Ok(()) => 0,
@@ -1098,6 +1939,7 @@ pub fn run_uninstall(
         dry_run,
         home,
         launchd,
+        lease_wait: LEASE_WAIT,
     };
     match uninstall(&opts, &mut MacSystem { uid: env.uid }, out) {
         Ok(()) => 0,

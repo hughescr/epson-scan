@@ -5,10 +5,15 @@
 # harmless. Arguments go to `scand install` (for example --dry-run,
 # --no-start, --sign IDENTITY, --no-sign); see README.md, "Install".
 set -eu
-cd "$(dirname "$0")"
-cargo build --release --bin scand
-(cd engine/paddle && cargo build --release --bin paddle-serve)
-(cd engine/ovis && cargo build --release --bin ovis-serve)
+# A CDPATH would make `cd` go elsewhere (and print where it went).
+unset CDPATH
+cd -- "$(dirname -- "$0")"
+# Each build names its target folder, so that a CARGO_TARGET_DIR or a
+# build.target-dir setting cannot send the programs elsewhere while older
+# ones here get installed.
+cargo build --release --bin scand --target-dir target
+(cd engine/paddle && cargo build --release --bin paddle-serve --target-dir target)
+(cd engine/ovis && cargo build --release --bin ovis-serve --target-dir target)
 exec target/release/scand install \
     --engine engine/paddle/target/release/paddle-serve \
     --engine engine/ovis/target/release/ovis-serve \
