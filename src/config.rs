@@ -733,6 +733,10 @@ pub struct Config {
     pub limits: SpoolLimits,
     /// The directory of the engine server programs; `None`: beside `scand`.
     pub engine_dir: Option<PathBuf>,
+    /// The home folder the defaults were resolved below: also where the
+    /// `engine:` readers' default model folders and `~/` are (not a key of
+    /// the file; `scand install --home DIR` resolves below DIR).
+    pub home: Option<PathBuf>,
     /// The resolution cap of `engine:paddle`, in dots per inch.
     pub paddle_max_dpi: u32,
     /// The minimum input size of `engine:paddle`, in pixels.
@@ -1109,6 +1113,7 @@ impl Config {
             idle_unload: Duration::from_secs(idle_unload_seconds),
             limits,
             engine_dir,
+            home: home.map(Path::to_path_buf),
             paddle_max_dpi,
             paddle_min_pixels,
             paddle_strip_lines,
@@ -1155,6 +1160,7 @@ impl Config {
     fn engine_options(&self) -> EngineOptions {
         EngineOptions {
             dir: self.engine_dir.clone(),
+            home: self.home.clone(),
             paddle_max_dpi: self.paddle_max_dpi,
             paddle_min_pixels: self.paddle_min_pixels,
             paddle_strip_lines: self.paddle_strip_lines,

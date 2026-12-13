@@ -2263,9 +2263,11 @@ beside the running program), `--engine FILE` (repeated; `paddle-serve` or
 `ovis-serve`), `--sign IDENTITY` or `--no-sign`, `--yes` or
 `--no-download`, `--no-start`, `--dry-run`, and `--home DIR`, which installs
 below another folder to try it out and never touches launchd (`uninstall`
-and `status` take it too); with `--home` the models are looked for and
-downloaded below that folder only, and the Hugging Face variables are
-ignored.
+and `status` take it too). With `--home` every path derives from that
+folder: the configuration and its engine readers' default model folders
+(and a model folder written `~/...`), the models, which are looked for and
+downloaded below it only (the Hugging Face variables are ignored), the
+locks, the log and the plist; `HOME` is not used.
 
 What the agent does: launchd starts `scand daemon --log-file
 ~/Library/Logs/scand/scand.log` at login (`RunAtLoad`), in your graphical

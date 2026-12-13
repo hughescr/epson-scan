@@ -404,6 +404,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
     };
     let engines = EngineOptions {
         dir: engine_dir,
+        home: None,
         paddle_max_dpi: paddle_max_dpi.unwrap_or(DEFAULT_PADDLE_MAX_DPI),
         paddle_min_pixels: paddle_min_pixels.unwrap_or(DEFAULT_PADDLE_MIN_PIXELS),
         paddle_strip_lines: paddle_strip_lines.unwrap_or(DEFAULT_PADDLE_STRIP_LINES),

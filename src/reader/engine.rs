@@ -489,6 +489,9 @@ pub struct EngineOptions {
     /// The directory of the server programs, absolute; `None`: beside the
     /// running executable.
     pub dir: Option<PathBuf>,
+    /// The home folder that the default model folders and a model folder
+    /// written `~/...` are below; `None`: `$HOME`.
+    pub home: Option<PathBuf>,
     /// The resolution cap of `engine:paddle`, in dots per inch.
     pub paddle_max_dpi: u32,
     /// The minimum input size of `engine:paddle`, in pixels
@@ -519,6 +522,7 @@ impl Default for EngineOptions {
     fn default() -> Self {
         Self {
             dir: None,
+            home: None,
             paddle_max_dpi: DEFAULT_PADDLE_MAX_DPI,
             paddle_min_pixels: DEFAULT_PADDLE_MIN_PIXELS,
             paddle_strip_lines: DEFAULT_PADDLE_STRIP_LINES,
@@ -664,9 +668,11 @@ pub(super) fn parse(
     };
     let kind = EngineKind::parse(name).ok_or_else(|| SpecError::UnknownEngine(name.to_owned()))?;
     options.check().map_err(SpecError::EngineOptions)?;
-    let home = std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from);
+    let home = options.home.clone().or_else(|| {
+        std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from)
+    });
     let dir = match written {
         Some("") => return Err(SpecError::MissingModel(spec.to_owned())),
         Some(dir) => match (dir.strip_prefix("~/"), &home) {

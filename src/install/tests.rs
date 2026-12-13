@@ -156,8 +156,7 @@ fn executable(path: &Path, text: &str) {
 }
 
 /// A paddle model's files in `dir` (enough for a configuration naming it to
-/// load; the default model folders are below the real `HOME`, which tests
-/// do not use).
+/// load, not the pinned files).
 fn paddle_model(dir: &Path) {
     fs::create_dir_all(dir).unwrap();
     for file in ["config.json", "preprocessor_config.json", "tokenizer.json"] {
@@ -817,6 +816,42 @@ fn the_model_lock_comes_before_the_service_s_locks() {
     r.uninstall(&r.uninstall_options()).unwrap();
     assert_eq!(r.fake.model_lock_free, [("bootout", false)]);
     assert!(crate::models::model_lock_free(&r.home), "let go at the end");
+}
+
+#[test]
+fn with_home_the_configurations_engine_readers_are_checked_below_that_folder() {
+    // The default model folder and `~/` are below the install's home, not
+    // below `$HOME` (which the tests never change).
+    let mut r = rig();
+    let default = crate::models::models_dir(&r.home).join("paddle");
+    assert!(!std::env::var_os("HOME").is_some_and(|h| r.home.starts_with(h)));
+    configuration(
+        &r.layout,
+        &serde_json::json!({
+            "readers": ["engine:paddle", "engine:ovis#~/own-ovis"],
+            "engine_dir": r.layout.engines,
+        })
+        .to_string(),
+    );
+    let mut opts = r.options();
+    opts.engines = vec![r.engines.join("paddle-serve"), r.engines.join("ovis-serve")];
+    opts.launchd = false;
+    // Neither model there: refused before anything is changed, naming the
+    // folders below the install's home.
+    let err = r.install(&opts).unwrap_err();
+    assert!(
+        err.contains(&default.display().to_string()) || err.contains("own-ovis"),
+        "{err}"
+    );
+    assert!(!r.layout.scand().exists(), "nothing was installed");
+    paddle_model(&default);
+    let own = r.home.join("own-ovis");
+    paddle_model(&own);
+    let out = r.install(&opts).unwrap();
+    assert!(out.contains("yours, unchanged"), "{out}");
+    assert!(r.layout.engines.join("ovis-serve").is_file());
+    let loaded = crate::config::load(&super::no_flags(), Some(&r.home)).unwrap();
+    assert_eq!(loaded.home.as_deref(), Some(r.home.as_path()));
 }
 
 #[test]

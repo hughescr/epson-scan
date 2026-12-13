@@ -83,7 +83,11 @@
 //!    The models are not rolled back: they are the pinned ones either way.
 //!
 //! `--dry-run` says what would be done and does nothing. `--home DIR`
-//! installs below another folder (to try it out) and never touches launchd.
+//! installs below another folder (to try it out) and never touches launchd:
+//! every path derives from DIR (the configuration, the engine readers'
+//! default model folders and `~/` in a model folder, the models and the
+//! model lock, the spool's locks, the log, the plist), and the Hugging Face
+//! variables are not read.
 //!
 //! # Uninstall
 //!

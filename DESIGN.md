@@ -552,7 +552,10 @@ notifier, log), so tests drive it with a virtual clock and scripted timelines.
   daemon lock and the worker lease (a shared `flock` that does not wait),
   never hold them; the daemon, the worker and the engines never take the
   model lock, so no path takes the two in the opposite order. `--home DIR`
-  installs below another folder and never runs `launchctl`; the tests use
+  installs below another folder and never runs `launchctl`; every path
+  derives from DIR, the configuration's engine readers too (the resolved
+  configuration carries its home, and the `engine:` readers resolve their
+  default model folders and `~/` below it, not below `$HOME`); the tests use
   it and a fake launchd. `install.sh` gives each build `--target-dir
   target` (the paths it installs from) and clears `CDPATH`.
 - **LaunchAgent.** `~/Library/LaunchAgents/com.hughescr.scand.plist` runs
