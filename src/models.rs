@@ -1087,46 +1087,56 @@ fn refer_to(
     })
 }
 
+/// What the model step of `scand install` is asked.
+#[derive(Debug, Clone, Copy)]
+pub struct InstallStep<'a> {
+    pub home: &'a Path,
+    /// The pinned models: the compiled manifest ([`pinned`]), or the
+    /// tests' own.
+    pub models: &'a [PinnedModel],
+    /// Whether the hub cache's environment variables are read (not with
+    /// `--home`, nor in the tests).
+    pub use_env: bool,
+    /// What the commands named in hints take ([`home_arg`]).
+    pub home_arg: &'a str,
+    pub download: Download,
+    pub dry_run: bool,
+}
+
 /// The model step of `scand install`: [`provision`] with `curl` and the
-/// terminal. `use_env`: read the hub cache's environment variables (not
-/// with `--home`). `needed`: the models that the configured readers load
-/// from scand's folder; one of them still not ready afterwards stops the
-/// install (a dry run says so instead). Returns whether scand's model
-/// folder was changed (made, or a model in it made or its record written).
+/// terminal. `needed`: the models that the configured readers load from
+/// scand's folder; one of them still not ready afterwards stops the install
+/// (a dry run says so instead). Returns whether scand's model folder was
+/// changed (made, or a model in it made or its record written).
 ///
 /// # Errors
 /// As [`provision`], or a needed model is not ready.
 pub fn install_step(
-    home: &Path,
-    use_env: bool,
-    download: Download,
-    dry_run: bool,
+    asked: &InstallStep<'_>,
     needed: &[&str],
     out: &mut dyn Write,
 ) -> Result<bool, String> {
-    let paths = if use_env {
-        Paths::from_env(home, &|name| std::env::var_os(name))
+    let paths = if asked.use_env {
+        Paths::from_env(asked.home, &|name| std::env::var_os(name))
     } else {
-        Paths::below(home)
+        Paths::below(asked.home)
     };
-    // Without the environment, the install runs with --home.
-    let home_arg = home_arg(home, !use_env);
     let step = Step {
-        models: pinned(),
+        models: asked.models,
         paths: &paths,
-        download,
-        dry_run,
+        download: asked.download,
+        dry_run: asked.dry_run,
         ops: Ops::REAL,
-        home_arg: &home_arg,
+        home_arg: asked.home_arg,
     };
     let existed = fs::symlink_metadata(&paths.models).is_ok();
     let outcomes = provision(&step, &mut Curl::system(), &mut ask_terminal, out)?;
-    let changed = !dry_run
+    let changed = !asked.dry_run
         && (!existed
             || outcomes
                 .iter()
                 .any(|o| matches!(o, Outcome::Ready { changed: true, .. })));
-    require(pinned(), &outcomes, needed, dry_run, out).map(|()| changed)
+    require(asked.models, &outcomes, needed, asked.dry_run, out).map(|()| changed)
 }
 
 /// Fail if a model in `needed` is [`Outcome::Missing`] (a dry run only

@@ -241,6 +241,8 @@ impl Rig {
             home: self.home.clone(),
             launchd: true,
             models: None,
+            pinned: crate::models::manifest::pinned(),
+            model_env: false,
             waits: Waits {
                 lease: Duration::from_millis(300),
                 start: Duration::from_millis(300),
@@ -639,6 +641,97 @@ fn an_uninstall_with_no_support_folder_still_takes_the_model_lock() {
     r.uninstall(&r.uninstall_options()).unwrap();
 }
 
+/// Two made-up models named as the engines, with the files their readers
+/// check (not the pinned ones), in a manifest of their own: what a fake
+/// local source (LM Studio's folder below the test's home) provides.
+fn engine_models() -> &'static [crate::models::manifest::PinnedModel] {
+    let mut weights = 2u64.to_le_bytes().to_vec();
+    weights.extend_from_slice(b"{}weights");
+    let file = |path: &str, bytes: &[u8]| {
+        let mut h = crate::models::Hasher::new();
+        h.update(bytes);
+        let sha = h.hex();
+        serde_json::json!({"path": path, "size": bytes.len(), "sha256": sha, "blob": sha})
+    };
+    let model = |name: &str, n: u8, files: &[&str]| {
+        let mut list: Vec<serde_json::Value> = files.iter().map(|f| file(f, b"{}")).collect();
+        list.push(file("model.safetensors", &weights));
+        serde_json::json!({
+            "name": name,
+            "repo": format!("test/{name}-model"),
+            "revision": format!("{n}").repeat(40),
+            "licence": "Apache-2.0",
+            "files": list,
+        })
+    };
+    let text = serde_json::json!({ "models": [
+        model("paddle", 1, &["config.json", "preprocessor_config.json", "tokenizer.json"]),
+        model("ovis", 2, &["config.json", "tokenizer.json"]),
+    ]})
+    .to_string();
+    Box::leak(
+        crate::models::manifest::parse(&text)
+            .unwrap()
+            .into_boxed_slice(),
+    )
+}
+
+#[test]
+fn a_first_install_writes_the_default_configuration_and_provides_its_models() {
+    // No configuration: the install writes one with both engine readers and
+    // their folder (no scanner address), and provides their models from a
+    // copy found on this Mac, as `./install.sh --home DIR --no-download`
+    // would.
+    let mut r = rig();
+    let models = engine_models();
+    for m in models {
+        let dir = r.home.join(".lmstudio/models").join(&m.repo);
+        fs::create_dir_all(&dir).unwrap();
+        for f in &m.files {
+            let bytes = if f.path == "model.safetensors" {
+                let mut w = 2u64.to_le_bytes().to_vec();
+                w.extend_from_slice(b"{}weights");
+                w
+            } else {
+                b"{}".to_vec()
+            };
+            fs::write(dir.join(&f.path), bytes).unwrap();
+        }
+    }
+    let mut opts = r.options();
+    opts.engines = vec![r.engines.join("paddle-serve"), r.engines.join("ovis-serve")];
+    opts.models = Some(crate::models::Download::No);
+    opts.pinned = models;
+    opts.launchd = false;
+    opts.sign = Sign::Off;
+    let out = r.install(&opts).unwrap();
+    assert!(out.contains("written now with the engine readers"), "{out}");
+    let config: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&r.layout.config).unwrap()).unwrap();
+    assert_eq!(
+        config,
+        serde_json::json!({
+            "readers": ["engine:paddle", "engine:ovis"],
+            "engine_dir": r.layout.engines.to_string_lossy(),
+        })
+    );
+    for m in models {
+        let dir = crate::models::models_dir(&r.home).join(&m.name);
+        assert!(dir.join(crate::models::RECORD).is_file(), "{out}");
+    }
+    assert!(!r.home.join(".cache").exists(), "nothing downloaded");
+    // The installed daemon loads it below the home: the installed engines,
+    // the models in their default folders.
+    let loaded = crate::config::load(&super::no_flags(), Some(&r.home)).unwrap();
+    assert_eq!(
+        loaded.engine_dir.as_deref(),
+        Some(r.layout.engines.as_path())
+    );
+    // Again: nothing changed, models included.
+    let again = r.install(&opts).unwrap();
+    assert!(again.contains("up to date: nothing changed"), "{again}");
+}
+
 #[test]
 fn an_earlier_versions_folder_with_no_service_installs_and_keeps_its_configuration() {
     // The first install on a Mac that ran `scand daemon` by hand: no agent,
@@ -666,15 +759,19 @@ fn an_earlier_versions_folder_with_no_service_installs_and_keeps_its_configurati
     fs::write(&pin, "{}").unwrap();
     let mut opts = r.options();
     opts.engines = vec![r.engines.join("paddle-serve"), r.engines.join("ovis-serve")];
+    // The model step runs as in the real command: the configured readers
+    // name their own folders, so none of scand's is needed.
+    opts.models = Some(crate::models::Download::No);
 
     let out = r.install(&opts).unwrap();
+    assert!(out.contains("Models (pinned"), "{out}");
     assert_eq!(r.fake.events, ["bootstrap new"], "nothing was stopped");
     assert_eq!(fs::read_to_string(&r.layout.config).unwrap(), config);
     assert!(out.contains("yours, unchanged"), "{out}");
     assert!(job.join("side-0001.jpg").is_file() && pin.is_file());
     assert!(out.contains("ran `scand daemon` by hand"), "{out}");
     let again = r.install(&opts).unwrap();
-    assert!(again.contains("up to date"), "{again}");
+    assert!(again.contains("up to date: nothing changed"), "{again}");
     assert!(!again.contains("by hand"), "{again}");
 
     // A configuration of an earlier version that names engine readers but
@@ -1160,10 +1257,10 @@ fn the_model_lock_comes_before_the_service_s_locks() {
 #[test]
 fn with_home_the_configurations_engine_readers_are_checked_below_that_folder() {
     // The default model folder and `~/` are below the install's home, not
-    // below `$HOME` (which the tests never change).
+    // below `$HOME` (which the tests never change; the scratch home may be
+    // anywhere, below `$HOME` too, and is never `$HOME` itself).
     let mut r = rig();
     let default = crate::models::models_dir(&r.home).join("paddle");
-    assert!(!std::env::var_os("HOME").is_some_and(|h| r.home.starts_with(h)));
     configuration(
         &r.layout,
         &serde_json::json!({
@@ -1176,14 +1273,17 @@ fn with_home_the_configurations_engine_readers_are_checked_below_that_folder() {
     opts.engines = vec![r.engines.join("paddle-serve"), r.engines.join("ovis-serve")];
     opts.launchd = false;
     // Neither model there: refused before anything is changed, naming the
-    // folders below the install's home.
+    // folders below the install's home (paddle's, the first reader).
     let err = r.install(&opts).unwrap_err();
-    assert!(
-        err.contains(&default.display().to_string()) || err.contains("own-ovis"),
-        "{err}"
-    );
+    assert!(err.contains(&default.display().to_string()), "{err}");
     assert!(!r.layout.scand().exists(), "nothing was installed");
     paddle_model(&default);
+    // Then ovis's, `~/` below the install's home.
+    let err = r.install(&opts).unwrap_err();
+    assert!(
+        err.contains(&r.home.join("own-ovis").display().to_string()),
+        "{err}"
+    );
     let own = r.home.join("own-ovis");
     paddle_model(&own);
     let out = r.install(&opts).unwrap();

@@ -520,6 +520,8 @@ pub enum Sign {
 }
 
 /// What `scand install` was asked.
+// Each flag is one of the command's options, or what one of them implies.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone)]
 pub struct Options {
     /// The folder of the built `scand` and its name helper.
@@ -534,6 +536,12 @@ pub struct Options {
     /// The model step ([`crate::models`]): whether a model found nowhere is
     /// downloaded; `None` skips the step.
     pub models: Option<crate::models::Download>,
+    /// The models the step provides: the compiled manifest (the tests'
+    /// own in the tests).
+    pub pinned: &'static [crate::models::manifest::PinnedModel],
+    /// Whether the step reads the Hugging Face variables (the real command:
+    /// not with `--home`; the tests: never).
+    pub model_env: bool,
     pub waits: Waits,
 }
 
@@ -1530,14 +1538,15 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
             }
         };
         let needed = crate::reader::engine::default_model_engines(&readers);
-        models_changed = crate::models::install_step(
-            &opts.home,
-            opts.launchd,
+        let asked = crate::models::InstallStep {
+            home: &opts.home,
+            models: opts.pinned,
+            use_env: opts.model_env,
+            home_arg: &opts.home_arg(),
             download,
-            opts.dry_run,
-            &needed,
-            out,
-        )?;
+            dry_run: opts.dry_run,
+        };
+        models_changed = crate::models::install_step(&asked, &needed, out)?;
         let _ = writeln!(out);
         // The model step may take long (a download): launchd is asked again.
         state = ask_launchd(sys, (!opts.dry_run).then_some(models_changed))?;
@@ -2442,6 +2451,8 @@ pub fn run_install(
         home,
         launchd,
         models: Some(download),
+        pinned: crate::models::manifest::pinned(),
+        model_env: launchd,
         waits: Waits::REAL,
     };
     match install(&opts, &mut MacSystem { uid: env.uid }, out) {

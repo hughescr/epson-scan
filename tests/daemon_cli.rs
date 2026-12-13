@@ -327,7 +327,8 @@ fn install_puts_the_service_below_home_runs_twice_harmlessly_and_uninstalls() {
         "{text}"
     );
 
-    // The installed daemon loads the configuration the install wrote.
+    // The installed daemon loads the configuration, which the install kept
+    // as it was.
     let printed = Command::new(&scand)
         .args(["daemon", "--print-config"])
         .env("HOME", &home.0)
@@ -358,6 +359,35 @@ fn install_puts_the_service_below_home_runs_twice_harmlessly_and_uninstalls() {
     let o = run(&home, &["uninstall", "--home", &home_arg, "--purge"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     assert!(!support.exists(), "{}", out(&o));
+}
+
+#[test]
+fn an_install_or_uninstall_is_refused_while_another_runs() {
+    let home = Home::new("install-locked");
+    let args = install_args(&home);
+    // Another install or uninstall holds the command lock (this process
+    // stands in for it).
+    let held = scand::models::command_lock(&home.0).unwrap();
+    let o = run_owned(&home, &args);
+    assert_eq!(o.status.code(), Some(1), "{}", out(&o));
+    assert!(
+        err(&o).contains("another scand install or uninstall is running"),
+        "{}",
+        err(&o)
+    );
+    let home_arg = home.0.to_str().unwrap().to_owned();
+    let o = run(&home, &["uninstall", "--home", &home_arg]);
+    assert_eq!(o.status.code(), Some(1), "{}", out(&o));
+    assert!(
+        err(&o).contains("another scand install or uninstall is running"),
+        "{}",
+        err(&o)
+    );
+    let support = home.path("Library/Application Support/scand");
+    assert!(!support.join("bin").exists() && !support.join("models").exists());
+    drop(held);
+    let o = run_owned(&home, &args);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
 }
 
 #[test]
