@@ -1,6 +1,6 @@
 [package]
 name = "ovis-engine"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "Single-purpose Rust + Metal inference engine for OvisOCR2 (Qwen3.5-0.8B architecture, MLX int8 weights) on Apple Silicon"
