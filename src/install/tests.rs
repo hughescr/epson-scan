@@ -909,6 +909,11 @@ fn with_home_the_configurations_engine_readers_are_checked_below_that_folder() {
     let out = r.install(&opts).unwrap();
     assert!(out.contains("yours, unchanged"), "{out}");
     assert!(r.layout.engines.join("ovis-serve").is_file());
+    // The commands it names act on that folder too.
+    assert!(
+        out.contains("status --home") && out.contains("uninstall --home"),
+        "{out}"
+    );
     let loaded = crate::config::load(&super::no_flags(), Some(&r.home)).unwrap();
     assert_eq!(loaded.home.as_deref(), Some(r.home.as_path()));
 }

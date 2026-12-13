@@ -31,9 +31,10 @@
 //! log folder, `LaunchAgents`) and the plist must not be symbolic links and
 //! must be this user's, and the folders must not be writable by others (as
 //! the steps that write into them require; checked first, so that such a
-//! folder stops the command before anything changes). Files are removed only by their fixed names inside those folders. One
-//! check ([`check_managed`]) does this for install and uninstall alike. launchd's answer must be
-//! clear: loaded, or explicitly not loaded; a `launchctl` that cannot say
+//! folder stops the command before anything changes). Files are removed
+//! only by their fixed names inside those folders. One check
+//! ([`check_managed`]) does this for install and uninstall alike. launchd's
+//! answer must be clear: loaded, or explicitly not loaded; a `launchctl` that cannot say
 //! stops every command before it changes anything (and a wait for the
 //! service to stop does not count an unclear answer as stopped).
 //!
@@ -1714,9 +1715,15 @@ fn summary(
     };
     let _ = writeln!(out, "Service:       {service}");
     let scand = shell_quote(&layout.scand().to_string_lossy());
+    // With --home, every command named here needs it too.
+    let home = if opts.launchd {
+        String::new()
+    } else {
+        format!(" --home {}", shell_quote(&layout.home.to_string_lossy()))
+    };
     let _ = writeln!(
         out,
-        "\n  see the log:   tail -f {}\n  status:        {scand} status\n  update:        git pull && ./install.sh\n  uninstall:     {scand} uninstall   (--purge also removes the configuration and logs)",
+        "\n  see the log:   tail -f {}\n  status:        {scand} status{home}\n  update:        git pull && ./install.sh{home}\n  uninstall:     {scand} uninstall{home}   (--purge also removes the configuration and logs)",
         shell_quote(&log.to_string_lossy())
     );
     let _ = writeln!(
