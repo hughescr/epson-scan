@@ -15,6 +15,12 @@
 //! pipeline turned upright carries its turn in that tag, so its PDF page is
 //! upright.
 //!
+//! A page whose sheet scand placed itself ([`crate::geometry`]) is the
+//! rendered page's size, and [`PdfWriter::add_placed_page`] draws the
+//! scanner's JPEG on it, untouched, through the plan's map ([`Placement`])
+//! composed with the page's upright turn, clipped to the page: the text
+//! layer is in the rendered page's pixels as shown, so it lines up.
+//!
 //! # Lines
 //!
 //! The text layer is built from [`Line`]s, not loose words. A viewer rebuilds
@@ -69,6 +75,7 @@ use jpeg::{JpegError, Process};
 use meta::Metadata;
 use text::Codec;
 
+use crate::geometry::Affine;
 use crate::orient::{self, Orientation};
 use crate::pageimage;
 
@@ -193,6 +200,72 @@ pub struct Page<'a> {
     pub lines: &'a [Line],
 }
 
+/// Where a scanner's JPEG goes on a page that [`crate::geometry`] made: the
+/// rendered page's size in pixels (before any upright turn) and the map
+/// from the JPEG's pixels, as its own orientation tag shows them (the
+/// frame the plan was made from), to the rendered page's
+/// ([`crate::geometry::FacePlan::to_page`]), and the paper's colour the
+/// rendered page fills where no frame pixel lands
+/// ([`crate::geometry::FacePlan::paper_rgb`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Placement {
+    /// The rendered page's width in pixels.
+    pub width: u32,
+    /// The rendered page's height in pixels.
+    pub height: u32,
+    /// Frame pixels to page pixels (origin top-left, y down).
+    pub to_page: Affine,
+    /// The colour the page is filled with before the JPEG is drawn, so a
+    /// part of the page the JPEG does not cover shows as on the rendered
+    /// page.
+    pub paper_rgb: [u8; 3],
+}
+
+impl Placement {
+    /// The matrix that draws a JPEG (the unit square of PDF image space)
+    /// of `stored` pixels with orientation tag `own` on a page of
+    /// `page_pt` points that shows the rendered page as `shown` says.
+    fn image_matrix(
+        &self,
+        stored: (u32, u32),
+        own: Orientation,
+        shown: Orientation,
+        page_pt: (f64, f64),
+    ) -> Affine {
+        let from_array = |m: [f64; 6]| Affine {
+            a: m[0],
+            b: m[1],
+            c: m[2],
+            d: m[3],
+            tx: m[4],
+            ty: m[5],
+        };
+        // The unit square to the frame as shown, y up, then y down.
+        let (fw, fh) = own.shown_size(stored.0, stored.1);
+        let to_frame = from_array(own.pdf_matrix(f64::from(fw), f64::from(fh)));
+        let y_down = Affine {
+            d: -1.0,
+            ty: f64::from(fh),
+            ..Affine::IDENTITY
+        };
+        // The rendered page's pixels to its unit square (y up), then to the
+        // page as shown.
+        let (w, h) = (f64::from(self.width), f64::from(self.height));
+        let to_unit = Affine {
+            a: 1.0 / w,
+            d: -1.0 / h,
+            ty: 1.0,
+            ..Affine::IDENTITY
+        };
+        let to_points = from_array(shown.pdf_matrix(page_pt.0, page_pt.1));
+        to_frame
+            .then(&y_down)
+            .then(&self.to_page)
+            .then(&to_unit)
+            .then(&to_points)
+    }
+}
+
 /// What [`PdfWriter::add_page`] did with a page.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PageReport {
@@ -251,6 +324,9 @@ pub enum PdfError {
     BadInkMask,
     /// The resolution is zero, negative or not finite.
     InvalidDpi(f64),
+    /// A placed page ([`Placement`]) has no size, or its map is not a
+    /// finite, invertible affine map.
+    BadPlacement,
     /// The document has no pages, or too many object numbers were used.
     NoPages,
     /// The document would need more objects than a PDF can number.
@@ -297,6 +373,10 @@ impl fmt::Display for PdfError {
                  8 bits, or a mask outside the page"
             ),
             Self::InvalidDpi(d) => write!(f, "invalid resolution {d} dpi"),
+            Self::BadPlacement => write!(
+                f,
+                "a placed page has no size or a map that is not finite and invertible"
+            ),
             Self::NoPages => write!(f, "a PDF needs at least one page"),
             Self::TooManyPages => write!(f, "too many pages for one PDF"),
             Self::Io(e) => write!(f, "writing the PDF failed: {e}"),
@@ -321,6 +401,7 @@ impl PdfError {
                 | Self::LayersOutsidePage
                 | Self::BadInkMask
                 | Self::InvalidDpi(_)
+                | Self::BadPlacement
         )
     }
 }
@@ -491,9 +572,44 @@ impl<W: Write> PdfWriter<W> {
     /// [`PdfError::InvalidDpi`]) leaves the output untouched; [`PdfError::Io`]
     /// means the output is now incomplete.
     pub fn add_page(&mut self, page: &Page<'_>) -> Result<PageReport, PdfError> {
+        self.add_jpeg_page(page, None)
+    }
+
+    /// Write one page whose sheet [`crate::geometry`] placed: the page is
+    /// `placement`'s rendered page as `shown` (the orientation the page
+    /// pipeline gave its rendered copy, [`crate::orient`]) shows it, and
+    /// `page.jpeg`, the scanner's JPEG, untouched, is drawn on it through
+    /// the placement's map composed with that turn (and with the JPEG's own
+    /// orientation tag), clipped to the page, over the placement's paper
+    /// colour (so a part of the page the JPEG does not reach shows as on
+    /// the rendered page). `page.lines` are in the
+    /// rendered page's pixels as shown, as for [`add_page`](Self::add_page).
+    ///
+    /// # Errors
+    /// As [`add_page`](Self::add_page); [`PdfError::BadPlacement`] for a
+    /// placement with no size or an unusable map, and nothing is written.
+    pub fn add_placed_page(
+        &mut self,
+        page: &Page<'_>,
+        placement: &Placement,
+        shown: Orientation,
+    ) -> Result<PageReport, PdfError> {
+        self.add_jpeg_page(page, Some((placement, shown)))
+    }
+
+    /// [`add_page`](Self::add_page), or with `placed`
+    /// [`add_placed_page`](Self::add_placed_page).
+    fn add_jpeg_page(
+        &mut self,
+        page: &Page<'_>,
+        placed: Option<(&Placement, Orientation)>,
+    ) -> Result<PageReport, PdfError> {
         // Validate everything before the first byte of the page is written.
         if !(page.dpi.is_finite() && page.dpi > 0.0) {
             return Err(PdfError::InvalidDpi(page.dpi));
+        }
+        if placed.is_some_and(|(p, _)| p.width == 0 || p.height == 0 || !p.to_page.is_usable()) {
+            return Err(PdfError::BadPlacement);
         }
         let info = jpeg::parse_header(page.jpeg)?;
         if let Process::Other(marker) = info.process {
@@ -515,10 +631,29 @@ impl<W: Write> PdfWriter<W> {
         let orientation = orient::exif::read(page.jpeg)
             .and_then(|tag| Orientation::from_tag(u32::from(tag)))
             .unwrap_or_default();
-        let (shown_width, shown_height) = orientation.shown_size(info.width, info.height);
-        let (width_pt, height_pt) = layout::page_size(shown_width, shown_height, page.dpi);
-        let counts =
-            self.build_content(page, height_pt, orientation.pdf_matrix(width_pt, height_pt));
+        let (width_pt, height_pt, matrix, fill) = match placed {
+            None => {
+                let (shown_width, shown_height) = orientation.shown_size(info.width, info.height);
+                let (w, h) = layout::page_size(shown_width, shown_height, page.dpi);
+                (w, h, orientation.pdf_matrix(w, h), None)
+            }
+            Some((placement, shown)) => {
+                let (shown_width, shown_height) =
+                    shown.shown_size(placement.width, placement.height);
+                let (w, h) = layout::page_size(shown_width, shown_height, page.dpi);
+                let matrix =
+                    placement.image_matrix((info.width, info.height), orientation, shown, (w, h));
+                // The drawing matrix maps the unit square onto the page in
+                // points, so its scale is the page's size: only finite and
+                // invertible is asked of it (the pixel map's scale is
+                // checked above).
+                if !is_finite_and_invertible(&matrix) {
+                    return Err(PdfError::BadPlacement);
+                }
+                (w, h, matrix.to_array(), Some(placement.paper_rgb))
+            }
+        };
+        let counts = self.build_content(page, (width_pt, height_pt), matrix, fill);
 
         // Page object.
         let mut chunk = Chunk::new();
@@ -762,11 +897,38 @@ impl<W: Write> PdfWriter<W> {
     /// Fill `self.content` with the page's content stream: the image, then
     /// one text object of invisible text per line.
     /// `image` is the matrix that draws the image (the unit square) on the
-    /// page, which is `height_pt` high.
-    fn build_content(&mut self, page: &Page<'_>, height_pt: f64, image: [f64; 6]) -> Counts {
+    /// page, which is `size_pt` (width, height); with `fill` (a placed page)
+    /// the page is clipped to itself and filled with that colour, and then
+    /// the image is drawn, clipped to the page.
+    fn build_content(
+        &mut self,
+        page: &Page<'_>,
+        size_pt: (f64, f64),
+        image: [f64; 6],
+        fill: Option<[u8; 3]>,
+    ) -> Counts {
+        let (width_pt, height_pt) = size_pt;
         let buf = &mut self.content;
         buf.clear();
         buf.extend_from_slice(b"q\n");
+        if let Some(rgb) = fill {
+            let rect = |buf: &mut Vec<u8>| {
+                buf.extend_from_slice(b"0 0 ");
+                push_num(buf, width_pt);
+                buf.push(b' ');
+                push_num(buf, height_pt);
+                buf.extend_from_slice(b" re");
+            };
+            rect(buf);
+            buf.extend_from_slice(b" W n\n");
+            for value in rgb {
+                push_fixed(buf, f64::from(value) / 255.0, 4);
+                buf.push(b' ');
+            }
+            buf.extend_from_slice(b"rg\n");
+            rect(buf);
+            buf.extend_from_slice(b" f\n");
+        }
         for (n, value) in image.into_iter().enumerate() {
             if n > 0 {
                 buf.push(b' ');
@@ -1346,6 +1508,13 @@ fn to_f32(value: f64) -> f32 {
 /// Append `value` with at most three decimals and no trailing zeros.
 fn push_num(buf: &mut Vec<u8>, value: f64) {
     push_fixed(buf, value, 3);
+}
+
+/// Whether `m` and its inverse are finite (so it is invertible), at any
+/// scale.
+fn is_finite_and_invertible(m: &Affine) -> bool {
+    let finite = |m: &Affine| m.to_array().iter().all(|v| v.is_finite());
+    finite(m) && finite(&m.inverse())
 }
 
 /// Append `value` with at most `decimals` decimals and no trailing zeros.
@@ -2217,5 +2386,194 @@ mod tests {
             }
         }
         assert!(matches!(PdfWriter::new(Broken), Err(PdfError::Io(_))));
+    }
+
+    /// The centre of the pixels darker than half of `image`, or `None`.
+    #[allow(clippy::cast_precision_loss)] // pixel indices of a small page
+    fn dark_centre(image: &crate::imageio::RgbaImage) -> Option<(f64, f64)> {
+        let w = image.width() as usize;
+        let (mut n, mut sx, mut sy) = (0.0, 0.0, 0.0);
+        for (k, p) in image.pixels().as_chunks::<4>().0.iter().enumerate() {
+            if p[1] < 128 {
+                n += 1.0;
+                sx += (k % w) as f64 + 0.5;
+                sy += (k / w) as f64 + 0.5;
+            }
+        }
+        (n > 0.0).then(|| (sx / n, sy / n))
+    }
+
+    #[test]
+    fn a_placed_page_draws_the_jpeg_through_the_map_and_the_turn_clipped_to_the_page() {
+        use crate::imageio::{jpeg_of_pixels, render_pdf_page};
+        // A 400 x 600 frame at 72 dpi (a pixel a point), white with a black
+        // 20 x 20 square at (100, 200); the map moves it by (-50, -40) onto
+        // a 300 x 500 page, so the square's centre lands at (60, 170).
+        let (fw, fh) = (400_u32, 600_u32);
+        let mut px = vec![255_u8; (fw * fh * 4) as usize];
+        for y in 200..220 {
+            for x in 100..120 {
+                let k = ((y * fw + x) * 4) as usize;
+                px[k..k + 3].fill(0);
+            }
+        }
+        let jpeg = jpeg_of_pixels(&px, fw, fh, 4, 0.95).unwrap();
+        let placement = Placement {
+            width: 300,
+            height: 500,
+            to_page: Affine {
+                tx: -50.0,
+                ty: -40.0,
+                ..Affine::IDENTITY
+            },
+            paper_rgb: [255, 255, 255],
+        };
+        for (shown, size, centre) in [
+            (Orientation::Up, (300.0, 500.0), (60.0, 170.0)),
+            (Orientation::Down, (300.0, 500.0), (240.0, 330.0)),
+            (Orientation::Right, (500.0, 300.0), (330.0, 60.0)),
+        ] {
+            let mut w = PdfWriter::new(Vec::new()).unwrap();
+            let page = Page {
+                jpeg: &jpeg,
+                dpi: 72.0,
+                lines: &[],
+            };
+            let report = w.add_placed_page(&page, &placement, shown).unwrap();
+            assert_eq!((report.width_pt, report.height_pt), size, "{shown}");
+            let pdf = w.finish().unwrap();
+            let clip = format!("0 0 {} {} re W n", size.0, size.1);
+            assert!(find(&pdf, clip.as_bytes()).is_some(), "{shown}: clipped");
+            // The JPEG is embedded as received.
+            assert!(find(&pdf, &jpeg).is_some(), "{shown}: untouched");
+            let drawn = render_pdf_page(&pdf, 0, 1.0).unwrap();
+            let (x, y) = dark_centre(&drawn).unwrap();
+            assert!(
+                (x - centre.0).abs() < 1.0 && (y - centre.1).abs() < 1.0,
+                "{shown}: ({x:.1}, {y:.1}) not ({}, {})",
+                centre.0,
+                centre.1
+            );
+        }
+        // A placement with no size or an unusable map is refused, and
+        // nothing is written.
+        for bad in [
+            Placement {
+                width: 0,
+                ..placement
+            },
+            Placement {
+                to_page: Affine {
+                    a: 0.0,
+                    d: 0.0,
+                    ..Affine::IDENTITY
+                },
+                ..placement
+            },
+        ] {
+            let mut w = PdfWriter::new(Vec::new()).unwrap();
+            let page = Page {
+                jpeg: &jpeg,
+                dpi: 72.0,
+                lines: &[],
+            };
+            let e = w.add_placed_page(&page, &bad, Orientation::Up).unwrap_err();
+            assert!(matches!(e, PdfError::BadPlacement) && e.is_validation());
+            assert!(matches!(w.finish(), Err(PdfError::NoPages)));
+        }
+    }
+
+    #[test]
+    fn a_natural_page_larger_than_a_thousand_points_is_placed() {
+        use crate::imageio::jpeg_of_pixels;
+        // A 1275 x 3750 frame at 150 dpi placed at life size: a 612 x 1800
+        // point page, whose drawing matrix scales the unit square by more
+        // than 1000. The pixel map is the identity, well within its cap.
+        let (fw, fh) = (1275_u32, 3750_u32);
+        let mut px = vec![238_u8; (fw * fh * 4) as usize];
+        px[..400].fill(0);
+        let jpeg = jpeg_of_pixels(&px, fw, fh, 4, 0.5).unwrap();
+        let placement = Placement {
+            width: fw,
+            height: fh,
+            to_page: Affine::IDENTITY,
+            paper_rgb: [238, 238, 238],
+        };
+        let page = Page {
+            jpeg: &jpeg,
+            dpi: 150.0,
+            lines: &[],
+        };
+        let mut w = PdfWriter::new(Vec::new()).unwrap();
+        let report = w
+            .add_placed_page(&page, &placement, Orientation::Up)
+            .unwrap();
+        assert_eq!((report.width_pt, report.height_pt), (612.0, 1800.0));
+        let pdf = w.finish().unwrap();
+        assert!(find(&pdf, &jpeg).is_some());
+        // A pixel map beyond its cap is still refused.
+        let mut w = PdfWriter::new(Vec::new()).unwrap();
+        let huge = Placement {
+            to_page: Affine {
+                a: 2000.0,
+                d: 2000.0,
+                ..Affine::IDENTITY
+            },
+            ..placement
+        };
+        let e = w
+            .add_placed_page(&page, &huge, Orientation::Up)
+            .unwrap_err();
+        assert!(matches!(e, PdfError::BadPlacement));
+    }
+
+    #[test]
+    fn a_placed_page_is_paper_coloured_where_the_jpeg_does_not_reach() {
+        use crate::imageio::{jpeg_of_pixels, render_pdf_page};
+        // A 400 x 600 white frame at 72 dpi reduced to half size at the top
+        // left of a 400 x 600 page: the page's lower right is not covered
+        // by the JPEG and shows the paper's colour, as the rendered page
+        // fills it.
+        let (fw, fh) = (400_u32, 600_u32);
+        let px = vec![255_u8; (fw * fh * 4) as usize];
+        let jpeg = jpeg_of_pixels(&px, fw, fh, 4, 0.95).unwrap();
+        let paper = [200_u8, 180, 120];
+        let placement = Placement {
+            width: fw,
+            height: fh,
+            to_page: Affine {
+                a: 0.5,
+                d: 0.5,
+                ..Affine::IDENTITY
+            },
+            paper_rgb: paper,
+        };
+        let page = Page {
+            jpeg: &jpeg,
+            dpi: 72.0,
+            lines: &[],
+        };
+        let mut w = PdfWriter::new(Vec::new()).unwrap();
+        w.add_placed_page(&page, &placement, Orientation::Up)
+            .unwrap();
+        let pdf = w.finish().unwrap();
+        let drawn = render_pdf_page(&pdf, 0, 1.0).unwrap();
+        let at = |x: u32, y: u32| {
+            let k = ((y * drawn.width() + x) * 4) as usize;
+            [
+                drawn.pixels()[k],
+                drawn.pixels()[k + 1],
+                drawn.pixels()[k + 2],
+            ]
+        };
+        for (x, y) in [(390, 590), (390, 10), (10, 590)] {
+            let p = at(x, y);
+            assert!(
+                p.iter().zip(paper).all(|(a, b)| a.abs_diff(b) <= 3),
+                "({x}, {y}): {p:?}"
+            );
+        }
+        // The JPEG covers the top left quarter.
+        assert!(at(100, 150).iter().all(|&v| v >= 250), "{:?}", at(100, 150));
     }
 }

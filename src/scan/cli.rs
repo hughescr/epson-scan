@@ -2,6 +2,9 @@
 //!
 //! ```text
 //! scand scan <host> [--port 1865] [--dpi 300] [--out-dir DIR] [--spool-dir DIR]
+//!            [--page-geometry mac|scanner|none] [--paper-size letter|legal|a4]
+//!            [--scanner-jpeg-quality N] [--scanner-adf-flag CODE]...
+//!            [--scanner-para-extra TOKENS] [--scanner-idle-poll-ms N]
 //!            [--name NAME] [--record FILE] [--keep-spool]
 //!            [--on-failure publish-partial|keep-spool]
 //!            [--blank-threshold X]
@@ -27,12 +30,17 @@
 //! those of `scand process`
 //! (see [`crate::pipeline::cli`]); the scan knows which sides are the two
 //! faces of one sheet ([`crate::spool::sheet_pairs`]), so
-//! `--bleed-through remove` (the default) needs no `--duplex`. `--blank-check`
+//! `--bleed-through remove` (the default) needs no
+//! `--duplex`. `--blank-check`
 //! is `show-through` by default: a blank side is dropped as under `ocr`, and a
 //! side of a duplex sheet is dropped too when it is blank apart from the
 //! other side showing through ([`crate::blank::show_through`]); `ocr` and
 //! `pixels` skip that rule. `--name-model` (Apple's model on this Mac
 //! by default; `none` turns it off) asks a model for the document's title and source; see [`crate::namegen`] for what it sends.
+//! `--page-geometry` and `--paper-size` are the config keys `page_geometry`
+//! and `paper_size` (see [`crate::config`]): by default (`mac`, `letter`)
+//! the scanner returns an 11 in frame, untouched, and each sheet is placed
+//! on an exact Letter page before the blank check ([`crate::geometry`]).
 //! The order of events, and why:
 //!
 //! 1. Parse the command line (a usage error exits 2 before anything else).
@@ -72,8 +80,12 @@ use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset};
 
-use super::acquire::{ADF_DPIS, Acquired, acquire, scan_params};
-use super::job::{BlankCheck, OnFailure, Settings, finish};
+use super::acquire::{
+    ADF_DPIS, Acquired, DEFAULT_IDLE_POLL_MS, IDLE_POLL_MS, JPEG_QUALITIES, JPEG_QUALITY,
+    RequestExtras, acquire, parse_adf_flags, parse_para_extra, scan_limits_for, scan_params_extra,
+    sleep_for,
+};
+use super::job::{BlankCheck, OnFailure, PageGeometry, Settings, finish};
 use super::name::{self, NameSuggester, NoSuggestion};
 use super::outcome::{
     Document, EXIT_FAILED, EXIT_USAGE, Failure, JobResult, Link, ScanEnd, ScannerStatus,
@@ -81,8 +93,10 @@ use super::outcome::{
 use super::scanner_name::{self, Named};
 use crate::blank::{MAX_DARK_FRACTION, MAX_THRESHOLD};
 use crate::bleed;
-use crate::esci2::session::{ScanLimits, sleep_idle};
+use crate::esci2::session::ScanLimits;
+use crate::esci2::token::ParaParams;
 use crate::esci2::transcript::Recording;
+use crate::geometry::StandardSize;
 use crate::namegen::{self, InputMode, NameContext, NameInput, NameModel};
 use crate::orient;
 use crate::pipeline::DEFAULT_WORKERS;
@@ -129,6 +143,9 @@ pub const SCAN_READ_TIMEOUT: Duration = Duration::from_secs(60);
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 const USAGE: &str = "usage: scand scan <host> [--port 1865] [--dpi 300] [--out-dir DIR] [--spool-dir DIR]\n  \
+[--page-geometry mac|scanner|none] [--paper-size letter|legal|a4]\n  \
+[--scanner-jpeg-quality N] [--scanner-adf-flag CODE]...\n  \
+[--scanner-para-extra TOKENS] [--scanner-idle-poll-ms N]\n  \
 [--name NAME] [--record FILE] [--keep-spool] [--on-failure publish-partial|keep-spool]\n  \
 [--blank-threshold X]\n  \
 [--blank-check show-through|ocr|pixels]\n  \
@@ -151,6 +168,21 @@ pub struct Args {
     pub host: String,
     pub port: u16,
     pub dpi: u32,
+    /// Who finds, straightens and fits each sheet (`--page-geometry`;
+    /// `mac` by default).
+    pub page_geometry: PageGeometry,
+    /// The paper the scan area and the pages are sized for
+    /// (`--paper-size`; Letter by default).
+    pub paper_size: StandardSize,
+    /// The JPEG quality the scanner compresses each side at, 1 to 100
+    /// (`--scanner-jpeg-quality`; default [`JPEG_QUALITY`]).
+    pub scanner_jpeg_quality: u16,
+    /// The diagnostic parts of the scan request: the repeated
+    /// `--scanner-adf-flag` and `--scanner-para-extra`.
+    pub scanner_extras: RequestExtras,
+    /// The wait between `IMG ` polls that bring nothing
+    /// (`--scanner-idle-poll-ms`; default [`DEFAULT_IDLE_POLL_MS`]).
+    pub scanner_idle_poll: Duration,
     /// Where the PDF goes (default `~/Desktop`).
     pub out_dir: Option<PathBuf>,
     /// The spool root (default `~/Library/Application Support/scand/spool`).
@@ -206,6 +238,12 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
     let mut host: Option<String> = None;
     let mut port = None;
     let mut dpi = None;
+    let mut page_geometry = None;
+    let mut paper_size = None;
+    let mut scanner_jpeg_quality = None;
+    let mut scanner_adf_flags: Vec<String> = Vec::new();
+    let mut scanner_para_extra = None;
+    let mut scanner_idle_poll_ms = None;
     let mut out_dir = None;
     let mut spool_dir = None;
     let mut name = None;
@@ -369,6 +407,31 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
             }
             "--allow-remote-readers" => allow_remote_readers = true,
             "--show-text" => show_text = true,
+            "--page-geometry" => {
+                let geometry =
+                    PageGeometry::parse(&value(text)?).map_err(|e| format!("{text} {e}"))?;
+                once(&mut page_geometry, text, geometry)?;
+            }
+            "--paper-size" => {
+                let size = StandardSize::parse(&value(text)?).map_err(|e| format!("{text} {e}"))?;
+                once(&mut paper_size, text, size)?;
+            }
+            "--scanner-jpeg-quality" => once(
+                &mut scanner_jpeg_quality,
+                text,
+                parse_jpeg_quality(&value(text)?)?,
+            )?,
+            "--scanner-adf-flag" => scanner_adf_flags.push(value(text)?),
+            "--scanner-para-extra" => once(
+                &mut scanner_para_extra,
+                text,
+                parse_para_extra(&value(text)?).map_err(|why| format!("{text} {why}"))?,
+            )?,
+            "--scanner-idle-poll-ms" => once(
+                &mut scanner_idle_poll_ms,
+                text,
+                parse_idle_poll_ms(&value(text)?)?,
+            )?,
             "--strict" => strict = true,
             "--tiebreak-omissions" => tiebreak_omissions = true,
             "--allow-damaged-vision" => allow_damaged_vision = true,
@@ -438,6 +501,17 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
         host,
         port: port.unwrap_or(DEFAULT_PORT),
         dpi: dpi.unwrap_or(DEFAULT_DPI),
+        page_geometry: page_geometry.unwrap_or_default(),
+        paper_size: paper_size.unwrap_or(StandardSize::Letter),
+        scanner_jpeg_quality: scanner_jpeg_quality.unwrap_or(JPEG_QUALITY),
+        scanner_extras: RequestExtras {
+            adf_flags: parse_adf_flags(&scanner_adf_flags)
+                .map_err(|why| format!("--scanner-adf-flag {why}"))?,
+            para_extra: scanner_para_extra.unwrap_or_default(),
+        },
+        scanner_idle_poll: Duration::from_millis(
+            scanner_idle_poll_ms.unwrap_or(DEFAULT_IDLE_POLL_MS),
+        ),
         out_dir,
         spool_dir,
         name,
@@ -492,6 +566,43 @@ fn parse_dpi(text: &str) -> Result<u32, String> {
             format!(
                 "--dpi must be one of the feeder's resolutions ({}), got {text:?}",
                 list.join(", ")
+            )
+        })
+}
+
+/// The `PARA` parameters the flags ask for.
+fn scan_params_of(parsed: &Args) -> ParaParams {
+    scan_params_extra(
+        parsed.dpi,
+        parsed.page_geometry,
+        parsed.paper_size,
+        parsed.scanner_jpeg_quality,
+        &parsed.scanner_extras,
+    )
+}
+
+fn parse_idle_poll_ms(text: &str) -> Result<u64, String> {
+    text.parse::<u64>()
+        .ok()
+        .filter(|ms| IDLE_POLL_MS.contains(ms))
+        .ok_or_else(|| {
+            format!(
+                "--scanner-idle-poll-ms needs a whole number from {} to {}, got {text:?}",
+                IDLE_POLL_MS.start(),
+                IDLE_POLL_MS.end()
+            )
+        })
+}
+
+fn parse_jpeg_quality(text: &str) -> Result<u16, String> {
+    text.parse::<u16>()
+        .ok()
+        .filter(|q| JPEG_QUALITIES.contains(q))
+        .ok_or_else(|| {
+            format!(
+                "--scanner-jpeg-quality needs a whole number from {} to {}, got {text:?}",
+                JPEG_QUALITIES.start(),
+                JPEG_QUALITIES.end()
             )
         })
 }
@@ -571,13 +682,15 @@ pub struct Hooks<'a, C> {
 pub fn run(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     // The Vision self-check comes before the scanner is contacted (a usage
     // error is reported by `run_with` as usual).
+    let mut idle_wait = Duration::from_millis(DEFAULT_IDLE_POLL_MS);
     if let Ok(parsed) = parse_args(args) {
         if let Err(code) = vision_startup("scan", parsed.allow_damaged_vision, err) {
             return code;
         }
         crate::vision::watch::set_timeout_seconds(parsed.vision_timeout);
+        idle_wait = parsed.scanner_idle_poll;
     }
-    let mut idle = sleep_idle;
+    let mut idle = sleep_for(idle_wait);
     let code = run_with(
         args,
         out,
@@ -676,7 +789,8 @@ where
             let _ = fs::remove_file(path);
         }
     };
-    let para = scan_params(parsed.dpi);
+    let para = scan_params_of(&parsed);
+    let limits = scan_limits_for(parsed.scanner_idle_poll);
     let info = JobInfo {
         origin: Origin::Manual,
         out_dir: out_dir.clone(),
@@ -687,7 +801,7 @@ where
     let mut spool = match create_spool(
         &spool_dir,
         started,
-        JobParams::from_para(&para),
+        JobParams::from_para(&para).with_geometry(parsed.page_geometry, parsed.paper_size),
         &info,
         SpoolLimits::default(),
     ) {
@@ -721,7 +835,7 @@ where
                 feed: None,
             }
         }
-        Ok(io) => scan_session(io, record, &mut spool, &para, idle),
+        Ok(io) => scan_session(io, record, &mut spool, &para, limits, idle),
     };
 
     // The scan is over and the scanner released. Only now, and only for a job
@@ -841,9 +955,9 @@ fn scan_session<T: Read + Write>(
     record: Option<(File, PathBuf)>,
     spool: &mut Spool,
     para: &crate::esci2::token::ParaParams,
+    limits: ScanLimits,
     idle: &mut dyn FnMut(),
 ) -> Acquired {
-    let limits = ScanLimits::default();
     match record {
         None => acquire(io, spool, para, limits, idle),
         Some((file, path)) => {

@@ -5,10 +5,12 @@
 //! # Scan parameters
 //!
 //! `PARA` is built by the codec ([`build_para`](crate::esci2::token::build_para))
-//! from [`scan_params`], which follows `DESIGN.md` "ESC/I-2 session", step 6:
-//! feeder, duplex, skew correction and crop; 24-bit colour; the scanner's own
-//! JPEG at [`JPEG_QUALITY`]; the given resolution for both axes; 1 MiB
-//! blocks; an 8.5 x 14 in acquisition area.
+//! from [`scan_params_extra`], which follows `DESIGN.md` "ESC/I-2 session",
+//! step 6: feeder, duplex; the scanner's skew correction and crop only with
+//! `page_geometry` `scanner` ([`PageGeometry`]); 24-bit colour; the
+//! scanner's own JPEG at [`JPEG_QUALITY`] unless set; the given resolution
+//! for both axes; 1 MiB blocks; an acquisition area 8.5 in wide and as long
+//! as [`scan_rows`] says.
 //!
 //! # The scanner's name
 //!
@@ -39,33 +41,207 @@
 
 use std::io::{Read, Write};
 
+use super::job::PageGeometry;
 use super::outcome::{Failure, Link, ScanEnd, ScannerStatus};
 use crate::esci2::feed::FeedStats;
 use crate::esci2::session::{ScanLimits, Session};
 use crate::esci2::token::{ImageFormat, ParaParams};
+use crate::geometry::StandardSize;
 use crate::progress::{SheetWatch, Tracker};
 use crate::spool::{Phase, Spool};
 use crate::trigger::Feeder;
 
-/// The scanner JPEG quality. `DESIGN.md` measured native JPEG at q95 (about
-/// 4.1 MB a side at 300 dpi, ~1.8 s a side) and lists the quality for the
-/// kept image as an open question (q50 to 75 candidates, not yet measured),
-/// so the measured, working setting is used.
-pub const JPEG_QUALITY: u16 = 95;
+/// The scanner JPEG quality unless `scanner_jpeg_quality` says otherwise:
+/// 50 (`DESIGN.md` measured q95 at about 4.1 MB a side at 300 dpi).
+pub const JPEG_QUALITY: u16 = 50;
+
+/// The scanner JPEG qualities the scan request can carry (`#JPGdNNN`), which
+/// the config key `scanner_jpeg_quality` and `--scanner-jpeg-quality` take.
+pub const JPEG_QUALITIES: std::ops::RangeInclusive<u16> = 1..=100;
 
 /// The feeder resolutions the scanner lists for the ADF (`CAPA`
 /// `#ADFRSMS LIST d200 d300 d600`).
 pub const ADF_DPIS: [u32; 3] = [200, 300, 600];
 
-/// The `PARA` parameters of a job at `dpi`.
+/// The `PARA` parameters of a default job at `dpi`: `page_geometry` `mac`
+/// on Letter paper, at [`JPEG_QUALITY`], nothing extra.
 #[must_use]
 pub fn scan_params(dpi: u32) -> ParaParams {
-    ParaParams::us_legal(
+    scan_params_with(
         dpi,
-        ImageFormat::Jpeg {
-            quality: JPEG_QUALITY,
-        },
+        PageGeometry::default(),
+        StandardSize::Letter,
+        JPEG_QUALITY,
     )
+}
+
+/// The `PARA` parameters of a job at `dpi` whose sheets are placed on their
+/// pages as `geometry` says, on `paper`, with the scanner's JPEG at
+/// `quality` (1 to 100; the request builder refuses others). Only
+/// [`PageGeometry::Scanner`] asks the scanner to straighten (`SKEW`) and
+/// crop (`CRP `) each side; otherwise the scanner returns the whole area,
+/// 8.5 in wide and [`scan_rows`] long.
+#[must_use]
+pub fn scan_params_with(
+    dpi: u32,
+    geometry: PageGeometry,
+    paper: StandardSize,
+    quality: u16,
+) -> ParaParams {
+    scan_params_extra(dpi, geometry, paper, quality, &RequestExtras::default())
+}
+
+/// The diagnostic parts of the scan request (config keys
+/// `scanner_adf_flags` and `scanner_para_extra`).
+/// [`RequestExtras::default`] adds nothing, so the request is byte for
+/// byte the one [`scan_params_with`] builds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RequestExtras {
+    /// Further codes for the `ADF` run ([`parse_adf_flag`]).
+    pub adf_flags: Vec<[u8; 4]>,
+    /// Further tokens after `#ACQ` ([`parse_para_extra`]).
+    pub para_extra: Vec<u8>,
+}
+
+/// The scanner's paper-end detection (`PEDT`), which only
+/// [`PageGeometry::Scanner`] may ask for: with the other modes the frame is
+/// [`scan_rows`] long, whatever `scanner_adf_flags` lists.
+pub const PAPER_END_DETECTION: [u8; 4] = *b"PEDT";
+
+/// The length of the acquisition area in pixels at `dpi`: US Legal (14 in)
+/// with [`PageGeometry::Scanner`], else the length of `paper`. It is never
+/// shorter than the page the geometry plans on `paper`
+/// ([`StandardSize::pixels`]) nor than the paper's exact length rounded up
+/// (A4 is 2339 rows at 200 dpi, 3508 at 300 and 7016 at 600; Letter and
+/// Legal are whole rows at every whole resolution).
+#[must_use]
+pub fn scan_rows(dpi: u32, geometry: PageGeometry, paper: StandardSize) -> u32 {
+    let paper = if geometry == PageGeometry::Scanner {
+        StandardSize::Legal
+    } else {
+        paper
+    };
+    let dpi = f64::from(dpi);
+    let planned = paper.pixels(dpi).1;
+    // The paper's length in rows, rounded up (less a hair, so a whole
+    // number of rows that a float puts just above itself stays whole).
+    let exact = (paper.mm().1 * dpi / crate::geometry::MM_PER_INCH - 1e-6).ceil();
+    // A few thousand rows at the scanner's resolutions; clamped regardless.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let up = exact.clamp(0.0, f64::from(u32::MAX)) as u32;
+    planned.max(up)
+}
+
+/// [`scan_params_with`] plus the diagnostic [`RequestExtras`]: the area's
+/// height is [`scan_rows`], and the extra codes and tokens go into the
+/// request as [`build_para`](crate::esci2::token::build_para) describes;
+/// [`PAPER_END_DETECTION`] only with [`PageGeometry::Scanner`].
+#[must_use]
+pub fn scan_params_extra(
+    dpi: u32,
+    geometry: PageGeometry,
+    paper: StandardSize,
+    quality: u16,
+    extras: &RequestExtras,
+) -> ParaParams {
+    let scanner = geometry == PageGeometry::Scanner;
+    let mut para = ParaParams {
+        skew: scanner,
+        crop: scanner,
+        ..ParaParams::us_legal(dpi, ImageFormat::Jpeg { quality })
+    };
+    para.area.height = scan_rows(dpi, geometry, paper);
+    para.adf_flags = extras
+        .adf_flags
+        .iter()
+        .copied()
+        .filter(|code| scanner || *code != PAPER_END_DETECTION)
+        .collect();
+    para.extra.clone_from(&extras.para_extra);
+    para
+}
+
+/// One code of `scanner_adf_flags` / `--scanner-adf-flag`: exactly four
+/// characters, an uppercase letter, then uppercase letters or digits, then
+/// only trailing space padding (`"PEDT"`, `"LDF "`), checked by
+/// [`check_adf_flag`](crate::esci2::token::check_adf_flag).
+///
+/// # Errors
+/// Why the code is refused.
+pub fn parse_adf_flag(text: &str) -> Result<[u8; 4], String> {
+    let code: [u8; 4] = text
+        .as_bytes()
+        .try_into()
+        .map_err(|_| format!("{text:?} is not exactly four characters (pad with spaces)"))?;
+    crate::esci2::token::check_adf_flag(code).map_err(|why| format!("{text:?} {why}"))?;
+    Ok(code)
+}
+
+/// The whole of `scanner_adf_flags` / the repeated `--scanner-adf-flag`:
+/// each code as [`parse_adf_flag`], no code twice, at most
+/// [`MAX_ADF_FLAGS`](crate::esci2::token::MAX_ADF_FLAGS) (the same check the
+/// request builder makes,
+/// [`check_adf_flags`](crate::esci2::token::check_adf_flags)).
+///
+/// # Errors
+/// Why the list is refused.
+pub fn parse_adf_flags<S: AsRef<str>>(texts: &[S]) -> Result<Vec<[u8; 4]>, String> {
+    let codes = texts
+        .iter()
+        .map(|text| parse_adf_flag(text.as_ref()))
+        .collect::<Result<Vec<_>, _>>()?;
+    crate::esci2::token::check_adf_flags(&codes)?;
+    Ok(codes)
+}
+
+/// `scanner_para_extra` / `--scanner-para-extra`: tokens appended to the
+/// scan request, checked by
+/// [`check_para_extra`](crate::esci2::token::check_para_extra)
+/// (`"#PAGd000#LAMOFF "`).
+///
+/// # Errors
+/// Why the text is refused.
+pub fn parse_para_extra(text: &str) -> Result<Vec<u8>, String> {
+    crate::esci2::token::check_para_extra(text.as_bytes())?;
+    Ok(text.as_bytes().to_vec())
+}
+
+/// The waits between `IMG ` polls that bring nothing that
+/// `scanner_idle_poll_ms` and `--scanner-idle-poll-ms` take, in
+/// milliseconds ([`DEFAULT_IDLE_POLL_MS`] by default).
+pub const IDLE_POLL_MS: std::ops::RangeInclusive<u64> = 0..=1000;
+
+/// The default wait between `IMG ` polls that bring nothing, in
+/// milliseconds: none, the next poll is sent at once (the session's own
+/// [`IDLE_POLL`](crate::esci2::session::IDLE_POLL), 50 ms, is the
+/// prototype's).
+pub const DEFAULT_IDLE_POLL_MS: u64 = 0;
+
+/// How long a scan may go without progress before it ends as stalled: two
+/// minutes, as [`ScanLimits::default`] at 50 ms.
+const STALL_BUDGET_MS: u64 = 120_000;
+
+/// The [`ScanLimits`] for an idle wait of `idle`: the default sides, and as
+/// many idle polls as fit two minutes at that wait (polls of a wait
+/// under 10 ms are counted as 10 ms, the least a poll's round trip takes in
+/// practice). At 50 ms this is exactly [`ScanLimits::default`].
+#[must_use]
+pub fn scan_limits_for(idle: std::time::Duration) -> ScanLimits {
+    let per_poll = u64::try_from(idle.as_millis()).unwrap_or(u64::MAX).max(10);
+    ScanLimits {
+        max_idle_polls: usize::try_from(STALL_BUDGET_MS / per_poll).unwrap_or(usize::MAX),
+        ..ScanLimits::default()
+    }
+}
+
+/// The production idle wait for a configured `idle`: sleep that long (no
+/// sleep at all for zero).
+pub fn sleep_for(idle: std::time::Duration) -> impl FnMut() {
+    move || {
+        if !idle.is_zero() {
+            std::thread::sleep(idle);
+        }
+    }
 }
 
 /// What the scanning half learned.
@@ -83,7 +259,8 @@ pub struct Acquired {
 
 /// Scan whatever is in the feeder over `io` into `spool`, then release the
 /// scanner. The spool's manifest ends in the matching phase. `idle` is called
-/// between polls that bring nothing (production: `sleep_idle`).
+/// between polls that bring nothing (production: [`sleep_for`] the configured
+/// wait).
 pub fn acquire<T: Read + Write, I: FnMut()>(
     io: T,
     spool: &mut Spool,

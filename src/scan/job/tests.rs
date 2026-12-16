@@ -11,11 +11,12 @@ use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset, TimeZone};
 
-use super::{BlankCheck, CONFIRM_BATCH, OnFailure, Settings, finish};
+use super::{BlankCheck, CONFIRM_BATCH, OnFailure, PageGeometry, Settings, finish};
 use crate::blank::show_through;
 use crate::esci2::feed::FeedStats;
 use crate::esci2::session::ScanSink;
 use crate::esci2::token::{DeviceError, ImageFormat, PageEnd, PageStart, ParaParams, Side};
+use crate::geometry::StandardSize;
 use crate::namegen::NameModel;
 use crate::namegen::testkit::Scripted;
 use crate::scan::acquire::Acquired;
@@ -3257,8 +3258,9 @@ fn the_pixel_rule_judges_sides_in_parallel_with_the_verdicts_of_one_thread_in_or
         max_dark_fraction: crate::blank::MAX_DARK_FRACTION,
         ..crate::blank::Params::default()
     };
+    let read = |side: &crate::spool::SideRecord| spool.read_side(side).map_err(|e| e.to_string());
     for show_through in [false, true] {
-        let serial = super::judge_sides(&spool, &records, &params, show_through, 1, None);
+        let serial = super::judge_sides(&read, &records, &params, show_through, 1, None);
         assert_eq!(serial.len(), 12);
         assert!(serial[2].is_err(), "{serial:?}");
         let pixels: Vec<super::Pixels> = serial
@@ -3281,8 +3283,7 @@ fn the_pixel_rule_judges_sides_in_parallel_with_the_verdicts_of_one_thread_in_or
         }
         for workers in [0, 2, 3, 8, 64] {
             assert!(
-                super::judge_sides(&spool, &records, &params, show_through, workers, None)
-                    == serial,
+                super::judge_sides(&read, &records, &params, show_through, workers, None) == serial,
                 "{workers} workers"
             );
         }
@@ -3332,4 +3333,263 @@ fn the_scanners_serial_number_is_nowhere_in_the_document() {
         "the PDF"
     );
     assert!(!ran.stderr.contains("ZZZZ"));
+}
+
+// ---- page geometry -----------------------------------------------------------------------------------------------------
+
+/// A duplex job whose manifest says `page_geometry` `mac` on Letter paper,
+/// holding `sides` (front, back, ...).
+fn placed_spool(scratch: &Scratch, sides: &[&[u8]]) -> Spool {
+    let mut spool = Spool::create(
+        &scratch.path("spool"),
+        "job-1",
+        started(),
+        JobParams::from_para(&ParaParams {
+            skew: false,
+            crop: false,
+            ..ParaParams::us_legal(150, ImageFormat::Jpeg { quality: 50 })
+        })
+        .with_geometry(PageGeometry::Mac, StandardSize::Letter),
+        crate::spool::test_info(&scratch.path("out")),
+        crate::spool::test_limits(),
+    )
+    .expect("create");
+    let start = PageStart {
+        width: 850,
+        padding: 10,
+        height_estimate: 1100,
+    };
+    let end = PageEnd {
+        width: 850,
+        height: 1100,
+    };
+    for (i, bytes) in sides.iter().enumerate() {
+        let side = if i % 2 == 0 { Side::A } else { Side::B };
+        spool.side_started(side, start).unwrap();
+        spool.data(side, bytes).unwrap();
+        spool.side_ended(side, end).unwrap();
+    }
+    spool.set_phase(Phase::Scanned, None).unwrap();
+    spool
+}
+
+/// The media box of page 1 of the PDF at `path`, points.
+fn media_box(path: &Path) -> Vec<f64> {
+    let doc = lopdf::Document::load_mem(&fs::read(path).unwrap()).unwrap();
+    let page = doc.get_pages()[&1];
+    doc.get_object(page)
+        .unwrap()
+        .as_dict()
+        .unwrap()
+        .get(b"MediaBox")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| f64::from(v.as_float().unwrap()))
+        .collect()
+}
+
+#[test]
+fn with_page_geometry_mac_each_sheet_is_placed_before_the_blank_check_and_the_pdf_page_is_letter() {
+    use crate::pipeline::place::tests::{DPI, frame};
+    let d = dirs();
+    let (front, back) = (frame(1.0, false), frame(1.0, true));
+    let vision = FakeVision::standard();
+    let mut s = settings(&d.out);
+    s.dpi = DPI;
+    let ran = run(
+        placed_spool(&d.scratch, &[&front, &back]),
+        complete(),
+        &s,
+        &vision,
+    );
+    // One line for the sheet, numbers only, before the blank check.
+    let line = ran
+        .stderr
+        .lines()
+        .find(|l| l.starts_with("page geometry: sheet 1 (sides 1 and 2): letter, paper, angle "))
+        .unwrap_or_else(|| panic!("{}", ran.stderr));
+    assert!(
+        line.contains(", reduction 0.00 %, padding rows 0/0, "),
+        "{line}"
+    );
+    let at = |needle: &str| ran.stderr.find(needle).unwrap();
+    assert!(at("page geometry: sheet 1") < at("timings: blank check"));
+    // The blank check and Vision read the pages, not the frames: the blank
+    // back is dropped, and Vision never saw a frame.
+    assert_eq!(ran.result.blank_dropped, [2], "{}", ran.stderr);
+    assert!(!vision.was_asked_about(&front) && !vision.was_asked_about(&back));
+    let Document::Published { path, pages, .. } = &ran.result.document else {
+        panic!("{}", ran.stderr)
+    };
+    assert_eq!(*pages, 1);
+    // Exactly Letter, with the scanner's JPEG in it untouched.
+    assert_eq!(media_box(path), [0.0, 0.0, 612.0, 792.0]);
+    let pdf = fs::read(path).unwrap();
+    assert!(pdf.windows(front.len()).any(|w| w == front.as_slice()));
+}
+
+#[test]
+fn a_sheet_the_page_geometry_cannot_place_is_processed_as_scanned() {
+    use crate::imageio::jpeg_of_pixels;
+    // A side too small to be a frame (the geometry refuses it): the job
+    // goes on with the side as it came.
+    let mut px = vec![255_u8; 50 * 40 * 4];
+    px[..40].fill(0);
+    let small = jpeg_of_pixels(&px, 50, 40, 4, 0.9).unwrap();
+    let d = dirs();
+    let vision = FakeVision::standard();
+    let mut s = settings(&d.out);
+    s.dpi = 150.0;
+    s.blank_threshold = 0.0;
+    let ran = run(placed_spool(&d.scratch, &[&small]), complete(), &s, &vision);
+    assert!(
+        ran.stderr.contains(
+            "page geometry: sheet 1 (side 1): could not be placed (frame 50x40 is too small or \
+             too large); processed as scanned"
+        ),
+        "{}",
+        ran.stderr
+    );
+    let Document::Published { path, .. } = &ran.result.document else {
+        panic!("{}", ran.stderr)
+    };
+    // 50 x 40 pixels at 150 dpi.
+    let media = media_box(path);
+    assert!(
+        (media[2] - 24.0).abs() < 1e-3 && (media[3] - 19.2).abs() < 1e-3,
+        "{media:?}"
+    );
+    assert!(vision.was_asked_about(&small));
+}
+
+#[test]
+fn a_job_from_before_page_geometry_is_processed_as_the_scanner_placed_it() {
+    // The manifest of an older job has no `page_geometry`: `scanner`.
+    let d = dirs();
+    let vision = FakeVision::standard();
+    let spool = spool_with(&d.scratch, &[TEXT_A], false);
+    let dir = spool.dir().to_path_buf();
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dir.join(MANIFEST_NAME)).unwrap()).unwrap();
+    let params = doc["params"].as_object_mut().unwrap();
+    params.remove("page_geometry");
+    params.remove("paper_size");
+    drop(spool);
+    fs::write(dir.join(MANIFEST_NAME), doc.to_string()).unwrap();
+    let spool = Spool::open(&dir, crate::spool::test_limits()).unwrap();
+    assert_eq!(spool.manifest().params.page_geometry, PageGeometry::Scanner);
+    let ran = run(spool, complete(), &settings(&d.out), &vision);
+    assert!(!ran.stderr.contains("page geometry"), "{}", ran.stderr);
+    assert!(
+        matches!(ran.result.document, Document::Published { pages: 1, .. }),
+        "{}",
+        ran.stderr
+    );
+    assert!(vision.was_asked_about(TEXT_A));
+}
+
+/// A full-frame Letter sheet at 300 dpi (paper 238 to the frame's edges)
+/// with a black rectangle (left, top, width, height) on it, as the scanner
+/// sends it.
+fn paper_frame(mark: (u32, u32, u32, u32)) -> Vec<u8> {
+    use crate::imageio::jpeg_of_pixels;
+    let (w, h) = (2550_u32, 3300_u32);
+    let mut px = [238_u8, 238, 238, 255].repeat((w * h) as usize);
+    let (x, y, dx, dy) = mark;
+    for row in y..y + dy {
+        let at = ((row * w + x) * 4) as usize;
+        px[at..at + (dx * 4) as usize]
+            .as_chunks_mut::<4>()
+            .0
+            .fill([0, 0, 0, 255]);
+    }
+    jpeg_of_pixels(&px, w, h, 4, 0.5).unwrap()
+}
+
+#[test]
+fn a_back_with_a_dark_mark_near_its_end_is_not_dropped_as_blank() {
+    // Paper to the frame's end on both faces: its last rows are paper, not
+    // padding, so the page is the frame unshifted, and a 320 x 8 black mark
+    // 100 rows above the back's end stays where the blank check sees it.
+    let d = dirs();
+    let front = paper_frame((500, 500, 512, 256));
+    let back = paper_frame((500, 3192, 320, 8));
+    let vision = FakeVision::standard();
+    let ran = run(
+        placed_spool(&d.scratch, &[&front, &back]),
+        complete(),
+        &settings(&d.out),
+        &vision,
+    );
+    assert!(ran.result.blank_dropped.is_empty(), "{}", ran.stderr);
+    assert!(
+        matches!(ran.result.document, Document::Published { pages: 2, .. }),
+        "{:?}\n{}",
+        ran.result.document,
+        ran.stderr
+    );
+    assert!(
+        ran.stderr.contains(
+            "page geometry: sheet 1 (sides 1 and 2): letter, paper, angle 0.00 deg, reduction \
+             0.00 %, padding rows 0/0, "
+        ),
+        "{}",
+        ran.stderr
+    );
+}
+
+#[test]
+fn a_stop_during_placement_reads_no_more_side_files() {
+    use crate::spool::SideRecord;
+    let side = |index: usize| SideRecord {
+        index,
+        sheet: u32::try_from(index.div_ceil(2)).unwrap(),
+        face: if index % 2 == 1 { Side::A } else { Side::B },
+        bytes: 1,
+        complete: true,
+        blank: false,
+        show_through: false,
+    };
+    let chunk = [
+        (side(1), Some(side(2))),
+        (side(3), Some(side(4))),
+        (side(5), None),
+    ];
+    let stop = AtomicBool::new(false);
+    let reads = RefCell::new(Vec::new());
+    let read = |s: &SideRecord| -> std::io::Result<Vec<u8>> {
+        reads.borrow_mut().push(s.index);
+        // The stop comes while the second side file is read.
+        if s.index == 2 {
+            stop.store(true, Ordering::SeqCst);
+        }
+        Ok(vec![u8::try_from(s.index).unwrap()])
+    };
+    let stopping = || stop.load(Ordering::SeqCst);
+    assert!(super::read_frames(&chunk, &read, &stopping).is_none());
+    assert_eq!(*reads.borrow(), [1, 2]);
+    // Without a stop every side is read, each with the digest of its bytes,
+    // and a sheet with a side that cannot be read is listed with why.
+    stop.store(false, Ordering::SeqCst);
+    reads.borrow_mut().clear();
+    let read = |s: &SideRecord| -> std::io::Result<Vec<u8>> {
+        reads.borrow_mut().push(s.index);
+        if s.index == 4 {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        Ok(vec![u8::try_from(s.index).unwrap()])
+    };
+    let (frames, unread) = super::read_frames(&chunk, &read, &|| false).unwrap();
+    assert_eq!(*reads.borrow(), [1, 2, 3, 4, 5]);
+    assert_eq!(frames.iter().map(|(k, _)| *k).collect::<Vec<_>>(), [0, 2]);
+    let ((bytes, digest), back) = &frames[0].1;
+    assert_eq!(bytes, &[1]);
+    assert_eq!(*digest, super::reuse::digest(&[1]));
+    assert_eq!(back.as_ref().unwrap().1, super::reuse::digest(&[2]));
+    assert_eq!(
+        unread,
+        [(1, "a side could not be read (invalid data)".to_owned())]
+    );
 }

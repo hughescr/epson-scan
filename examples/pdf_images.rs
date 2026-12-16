@@ -280,6 +280,7 @@ fn pipeline(
     let t = Instant::now();
     let encoded = pageimage::encode_pages(&pageimage::Job {
         scans: &refs,
+        received: &[],
         lines: &lines,
         expected: &expected,
         dpi: 300.0,

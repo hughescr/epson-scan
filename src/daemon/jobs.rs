@@ -36,16 +36,18 @@ use chrono::{DateTime, FixedOffset};
 
 use super::{JobEnd, JobRunner, JobTarget, Log, StartError};
 use crate::bleed;
-use crate::esci2::session::{ScanLimits, sleep_idle};
+use crate::geometry::StandardSize;
 use crate::namegen::NameModel;
 use crate::orient;
 use crate::pageimage;
 use crate::pipeline::cli::{Recognize, vision_recognize_until};
 use crate::progress::Tracker;
 use crate::reader::Reader;
-use crate::scan::acquire::{Acquired, acquire_observed, scan_params};
+use crate::scan::acquire::{
+    Acquired, RequestExtras, acquire_observed, scan_limits_for, scan_params_extra, sleep_for,
+};
 use crate::scan::cli::{check_out_dir, connect_addr, create_spool};
-use crate::scan::job::{BlankCheck, OnFailure, Settings, finish, kept_by_policy};
+use crate::scan::job::{BlankCheck, OnFailure, PageGeometry, Settings, finish, kept_by_policy};
 use crate::scan::name::{NoSuggestion, local_now};
 use crate::scan::outcome::{
     Document, Failure, JobResult, Link, NoDocument, ScanEnd, ScannerStatus, SpoolFate,
@@ -62,6 +64,20 @@ pub struct JobSettings {
     pub out_dir: PathBuf,
     pub spool_dir: PathBuf,
     pub dpi: u32,
+    /// Who finds, straightens and fits each sheet (`page_geometry`).
+    pub page_geometry: PageGeometry,
+    /// The paper the scan area and the pages are sized for (`paper_size`).
+    pub paper_size: StandardSize,
+    /// The JPEG quality the scanner compresses each side at, 1 to 100
+    /// (`scanner_jpeg_quality`).
+    pub scanner_jpeg_quality: u16,
+    /// The diagnostic parts of the scan request: further `#ADF` codes
+    /// (`scanner_adf_flags`) and further tokens (`scanner_para_extra`).
+    pub scanner_extras: RequestExtras,
+    /// The wait between `IMG ` polls that bring nothing
+    /// (`scanner_idle_poll_ms`); the stall limit follows it
+    /// ([`scan_limits_for`]).
+    pub scanner_idle_poll: Duration,
     pub keep_spool: bool,
     pub on_failure: OnFailure,
     pub blank_threshold: f64,
@@ -276,11 +292,17 @@ where
         log.line(&format!("the job cannot start: {why}"));
         return done(not_started(why));
     }
-    let para = scan_params(settings.dpi);
+    let para = scan_params_extra(
+        settings.dpi,
+        settings.page_geometry,
+        settings.paper_size,
+        settings.scanner_jpeg_quality,
+        &settings.scanner_extras,
+    );
     let mut spool = match create_spool(
         &settings.spool_dir,
         started,
-        JobParams::from_para(&para),
+        JobParams::from_para(&para).with_geometry(settings.page_geometry, settings.paper_size),
         &settings.job_info(),
         settings.limits,
     ) {
@@ -342,7 +364,7 @@ where
                 io,
                 &mut spool,
                 &para,
-                ScanLimits::default(),
+                scan_limits_for(settings.scanner_idle_poll),
                 &mut *idle,
                 progress,
             )
@@ -430,7 +452,7 @@ pub fn real_job(
     log: &dyn Log,
 ) -> JobEnd {
     catch_unwind(AssertUnwindSafe(|| {
-        let mut idle = sleep_idle;
+        let mut idle = sleep_for(settings.scanner_idle_poll);
         // Vision stops reading when the daemon is asked to stop.
         let recognize = |images: &[Vec<u8>]| vision_recognize_until(images, stop);
         run_job(

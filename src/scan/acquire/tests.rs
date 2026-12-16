@@ -3,14 +3,21 @@
 #![allow(clippy::assert_is_empty)]
 
 use std::io;
+use std::time::Duration;
 
-use super::{ADF_DPIS, Acquired, JPEG_QUALITY, acquire, scan_params};
+use super::{
+    ADF_DPIS, Acquired, DEFAULT_IDLE_POLL_MS, IDLE_POLL_MS, JPEG_QUALITIES, JPEG_QUALITY,
+    PAPER_END_DETECTION, RequestExtras, acquire, parse_adf_flag, parse_adf_flags, parse_para_extra,
+    scan_limits_for, scan_params, scan_params_extra, scan_params_with, scan_rows,
+};
 use crate::esci2::session::ScanLimits;
 use crate::esci2::testutil::{
     Fake, Handle, ScanScript, Step, assert_released, can_steps, fin_steps, head64, lock_refused,
     open_steps, reply, scan_prefix, sent, stat_paper_empty,
 };
 use crate::esci2::token::{DeviceError, ImageFormat, ParaParams, Side, build_para};
+use crate::geometry::StandardSize;
+use crate::scan::job::PageGeometry;
 use crate::scan::outcome::{Failure, Link, ScanEnd, ScannerStatus};
 use crate::spool::{JobParams, MANIFEST_NAME, Phase, Spool};
 use crate::testdir::Scratch;
@@ -123,19 +130,335 @@ fn the_scan_parameters_are_the_designs() {
             quality: JPEG_QUALITY
         }
     );
-    assert_eq!(JPEG_QUALITY, 95);
-    assert_eq!(
-        para,
-        ParaParams::us_legal(300, ImageFormat::Jpeg { quality: 95 })
-    );
-    // DESIGN.md step 6, byte for byte: duplex feeder with skew correction and
-    // crop, 24-bit colour, scanner JPEG at the quality, resolution for both
-    // axes, 1 MiB blocks, 8.5 x 14 in at 300 dpi (2550 x 4200 pixels).
+    assert_eq!(JPEG_QUALITY, 50);
+    // DESIGN.md step 6, byte for byte, by default (`page_geometry` `mac`,
+    // Letter): duplex feeder without the scanner's skew correction or crop,
+    // 24-bit colour, scanner JPEG at the quality, resolution for both axes,
+    // 1 MiB blocks, 8.5 x 11 in at 300 dpi (2550 x 3300 pixels).
     assert_eq!(
         String::from_utf8(build_para(&para).unwrap()).unwrap(),
-        "#ADFDPLXSKEWCRP #COLC024#FMTJPG #JPGd095#RSMd300#RSSd300#BSZi1048576\
-         #ACQi0000000i0000000i0002550i0004200"
+        "#ADFDPLX#COLC024#FMTJPG #JPGd050#RSMd300#RSSd300#BSZi1048576\
+         #ACQi0000000i0000000i0002550i0003300"
     );
+    // The scanner's own geometry is the prototype's request.
+    assert_eq!(
+        scan_params_with(300, PageGeometry::Scanner, StandardSize::Letter, 95),
+        ParaParams::us_legal(300, ImageFormat::Jpeg { quality: 95 })
+    );
+}
+
+#[test]
+fn the_default_request_of_each_page_geometry_is_pinned_at_quality_50() {
+    // Quality 50 is the default in every mode: the request each mode sends
+    // with nothing configured but the mode (Letter, 300 dpi), byte for byte.
+    assert_eq!(JPEG_QUALITY, 50);
+    for (geometry, request) in [
+        (
+            PageGeometry::Mac,
+            "#ADFDPLX#COLC024#FMTJPG #JPGd050#RSMd300#RSSd300#BSZi1048576\
+             #ACQi0000000i0000000i0002550i0003300",
+        ),
+        (
+            PageGeometry::None,
+            "#ADFDPLX#COLC024#FMTJPG #JPGd050#RSMd300#RSSd300#BSZi1048576\
+             #ACQi0000000i0000000i0002550i0003300",
+        ),
+        (
+            PageGeometry::Scanner,
+            "#ADFDPLXSKEWCRP #COLC024#FMTJPG #JPGd050#RSMd300#RSSd300#BSZi1048576\
+             #ACQi0000000i0000000i0002550i0004200",
+        ),
+    ] {
+        let para = scan_params_with(300, geometry, StandardSize::Letter, JPEG_QUALITY);
+        assert_eq!(
+            String::from_utf8(build_para(&para).unwrap()).unwrap(),
+            request,
+            "{geometry:?}"
+        );
+        assert_eq!(
+            JobParams::from_para(&para).jpeg_quality,
+            Some(50),
+            "{geometry:?}"
+        );
+    }
+    // The scanner's own geometry at the default quality is the prototype's
+    // request but for the quality.
+    assert_eq!(
+        scan_params_with(
+            300,
+            PageGeometry::Scanner,
+            StandardSize::Letter,
+            JPEG_QUALITY
+        ),
+        ParaParams::us_legal(
+            300,
+            ImageFormat::Jpeg {
+                quality: JPEG_QUALITY
+            }
+        )
+    );
+}
+
+#[test]
+fn the_page_geometry_sets_the_correction_flags_and_the_paper_size_the_length() {
+    assert_eq!(PageGeometry::default(), PageGeometry::Mac);
+    for (geometry, paper, head, height) in [
+        (
+            PageGeometry::Scanner,
+            StandardSize::Letter,
+            "#ADFDPLXSKEWCRP #COLC024",
+            4200,
+        ),
+        (
+            PageGeometry::Scanner,
+            StandardSize::A4,
+            "#ADFDPLXSKEWCRP #COLC024",
+            4200,
+        ),
+        (
+            PageGeometry::Mac,
+            StandardSize::Letter,
+            "#ADFDPLX#COLC024",
+            3300,
+        ),
+        (
+            PageGeometry::Mac,
+            StandardSize::Legal,
+            "#ADFDPLX#COLC024",
+            4200,
+        ),
+        (
+            PageGeometry::Mac,
+            StandardSize::A4,
+            "#ADFDPLX#COLC024",
+            3508,
+        ),
+        (
+            PageGeometry::None,
+            StandardSize::Letter,
+            "#ADFDPLX#COLC024",
+            3300,
+        ),
+        (
+            PageGeometry::None,
+            StandardSize::A4,
+            "#ADFDPLX#COLC024",
+            3508,
+        ),
+    ] {
+        let para = scan_params_with(300, geometry, paper, JPEG_QUALITY);
+        let scanner = geometry == PageGeometry::Scanner;
+        assert_eq!((para.skew, para.crop), (scanner, scanner));
+        assert_eq!(para.area.width, 2550);
+        assert_eq!(para.area.height, height, "{geometry:?} {paper:?}");
+        let text = String::from_utf8(build_para(&para).unwrap()).unwrap();
+        assert!(text.starts_with(head), "{text}");
+        assert!(
+            text.ends_with(&format!("#ACQi0000000i0000000i0002550i{height:07}")),
+            "{text}"
+        );
+    }
+    // 11 in at 600 dpi is 6600 rows, 14 in at 200 dpi 2800.
+    for (dpi, paper, height) in [
+        (600, StandardSize::Letter, 6600),
+        (200, StandardSize::Legal, 2800),
+    ] {
+        assert_eq!(
+            scan_params_with(dpi, PageGeometry::Mac, paper, 95)
+                .area
+                .height,
+            height,
+            "{dpi} {paper:?}"
+        );
+    }
+}
+
+#[test]
+fn the_scan_area_is_at_least_as_long_as_the_planned_page_at_every_resolution() {
+    // A4 is 297 mm: 2338.6 rows at 200 dpi, 3507.9 at 300, 7015.7 at 600.
+    // The area asks for the rows rounded up, which is the page the
+    // geometry plans; Letter and Legal are whole rows.
+    for (dpi, rows) in [(200, 2339), (300, 3508), (600, 7016)] {
+        assert_eq!(scan_rows(dpi, PageGeometry::Mac, StandardSize::A4), rows);
+        assert_eq!(
+            scan_params_with(dpi, PageGeometry::Mac, StandardSize::A4, JPEG_QUALITY)
+                .area
+                .height,
+            rows,
+            "{dpi}"
+        );
+    }
+    for dpi in ADF_DPIS {
+        for paper in StandardSize::ALL {
+            for geometry in [PageGeometry::Mac, PageGeometry::None] {
+                let planned = paper.pixels(f64::from(dpi)).1;
+                let asked = scan_params_with(dpi, geometry, paper, JPEG_QUALITY)
+                    .area
+                    .height;
+                assert!(asked >= planned, "{dpi} {paper:?} {geometry:?}");
+                assert!(asked <= planned + 1, "{dpi} {paper:?} {geometry:?}");
+            }
+            assert_eq!(
+                scan_rows(dpi, PageGeometry::Scanner, paper),
+                dpi * 14,
+                "{dpi} {paper:?}"
+            );
+        }
+        assert_eq!(
+            scan_rows(dpi, PageGeometry::Mac, StandardSize::Letter),
+            dpi * 11
+        );
+    }
+}
+
+#[test]
+fn the_jpeg_quality_reaches_the_para_request_and_the_manifest_params() {
+    assert_eq!(JPEG_QUALITIES, 1..=100);
+    for quality in [1, 80, 100] {
+        let para = scan_params_with(300, PageGeometry::Scanner, StandardSize::Letter, quality);
+        assert_eq!(para.format, ImageFormat::Jpeg { quality });
+        let text = String::from_utf8(build_para(&para).unwrap()).unwrap();
+        assert!(
+            text.contains(&format!("#FMTJPG #JPGd{quality:03}#RSMd300")),
+            "{text}"
+        );
+        // The spool manifest records the quality the scanner was asked for.
+        assert_eq!(
+            JobParams::from_para(&para).jpeg_quality,
+            Some(quality),
+            "{quality}"
+        );
+    }
+    // Nothing else about the request depends on it.
+    let low = scan_params_with(300, PageGeometry::Scanner, StandardSize::Letter, 80);
+    assert_eq!(low.area.height, 4200);
+    assert_eq!((low.skew, low.crop), (true, true));
+}
+
+#[test]
+fn the_default_request_extras_change_nothing() {
+    for dpi in ADF_DPIS {
+        for geometry in [PageGeometry::Mac, PageGeometry::Scanner, PageGeometry::None] {
+            assert_eq!(
+                scan_params_extra(
+                    dpi,
+                    geometry,
+                    StandardSize::Letter,
+                    JPEG_QUALITY,
+                    &RequestExtras::default()
+                ),
+                scan_params_with(dpi, geometry, StandardSize::Letter, JPEG_QUALITY),
+                "{dpi}"
+            );
+        }
+        assert_eq!(
+            scan_params_with(dpi, PageGeometry::Mac, StandardSize::Letter, JPEG_QUALITY),
+            scan_params(dpi)
+        );
+    }
+    assert_eq!(
+        scan_limits_for(Duration::from_millis(50)),
+        ScanLimits::default()
+    );
+}
+
+#[test]
+fn the_request_extras_can_ask_what_image_capture_asks() {
+    // Image Capture's scan request (captured 2026-12-13), less its gamma
+    // tables and colour matrix: quality 80, 11 in long, and
+    // `#LAMOFF #eDCOFF #PAGd000` (Image Capture also asks for `SKEW`).
+    let extras = RequestExtras {
+        adf_flags: Vec::new(),
+        para_extra: parse_para_extra("#LAMOFF #eDCOFF #PAGd000").unwrap(),
+    };
+    let para = scan_params_extra(300, PageGeometry::Mac, StandardSize::Letter, 80, &extras);
+    assert_eq!(para.area.height, 3300);
+    assert_eq!(
+        String::from_utf8(build_para(&para).unwrap()).unwrap(),
+        "#ADFDPLX#COLC024#FMTJPG #JPGd080#RSMd300#RSSd300#BSZi1048576\
+         #ACQi0000000i0000000i0002550i0003300#LAMOFF #eDCOFF #PAGd000"
+    );
+    // The manifest records the shorter area.
+    assert_eq!(JobParams::from_para(&para).area, [0, 0, 2550, 3300]);
+    // Extra ADF codes follow the correction flags in the ADF run; the
+    // scanner's paper-end detection only when it places the sheets itself.
+    let flags = RequestExtras {
+        adf_flags: parse_adf_flags(&["PEDT", "LDF "]).unwrap(),
+        ..RequestExtras::default()
+    };
+    assert_eq!(PAPER_END_DETECTION, *b"PEDT");
+    for (geometry, head) in [
+        (PageGeometry::Scanner, "#ADFDPLXSKEWCRP PEDTLDF #COLC024"),
+        (PageGeometry::Mac, "#ADFDPLXLDF #COLC024"),
+        (PageGeometry::None, "#ADFDPLXLDF #COLC024"),
+    ] {
+        let para = scan_params_extra(300, geometry, StandardSize::Letter, 95, &flags);
+        let text = String::from_utf8(build_para(&para).unwrap()).unwrap();
+        assert!(text.starts_with(head), "{text}");
+    }
+}
+
+#[test]
+fn bad_adf_codes_and_extra_tokens_are_refused_with_a_reason() {
+    assert_eq!(parse_adf_flag("PEDT"), Ok(*b"PEDT"));
+    assert_eq!(parse_adf_flag("LDF "), Ok(*b"LDF "));
+    assert!(
+        parse_adf_flag("LDF")
+            .unwrap_err()
+            .contains("pad with spaces")
+    );
+    assert!(parse_adf_flag("SKEW").unwrap_err().contains("already set"));
+    assert!(parse_adf_flag("PÉD").is_err());
+    // A code whose first byte is a number or blob prefix would take in the
+    // `#COLC024` that follows it.
+    for bad in [
+        "h008", "i000", "d000", "x000", "pedt", "P DT", "1SCN", "PE T",
+    ] {
+        assert!(parse_adf_flag(bad).is_err(), "{bad:?}");
+        assert!(parse_adf_flags(&[bad]).is_err(), "{bad:?}");
+    }
+    for good in ["PEDT", "LDF ", "AB  ", "A1B2", "A   "] {
+        assert_eq!(
+            parse_adf_flag(good),
+            Ok(good.as_bytes().try_into().unwrap())
+        );
+    }
+    assert!(
+        parse_adf_flags(&["PEDT", "PEDT"])
+            .unwrap_err()
+            .contains("twice")
+    );
+    assert!(
+        parse_adf_flags(&["AAAA"; 9])
+            .unwrap_err()
+            .contains("more than 8")
+    );
+    assert_eq!(parse_adf_flags::<&str>(&[]), Ok(Vec::new()));
+    assert_eq!(parse_para_extra(""), Ok(Vec::new()));
+    assert!(
+        parse_para_extra("#RSMd200")
+            .unwrap_err()
+            .contains("already sets")
+    );
+}
+
+#[test]
+fn the_idle_wait_sets_the_stall_limit_to_two_minutes_of_polls() {
+    assert_eq!(IDLE_POLL_MS, 0..=1000);
+    // By default the next poll goes at once.
+    assert_eq!(DEFAULT_IDLE_POLL_MS, 0);
+    for (ms, polls) in [
+        (0, 12_000),
+        (5, 12_000),
+        (10, 12_000),
+        (25, 4800),
+        (50, 2400),
+        (1000, 120),
+    ] {
+        let limits = scan_limits_for(Duration::from_millis(ms));
+        assert_eq!(limits.max_idle_polls, polls, "{ms}");
+        assert_eq!(limits.max_sides, ScanLimits::default().max_sides);
+    }
 }
 
 #[test]
@@ -143,7 +466,7 @@ fn the_feeder_resolutions_are_the_scanners_adf_list() {
     assert_eq!(ADF_DPIS, [200, 300, 600]);
     let para = scan_params(600);
     assert_eq!(para.area.width, 5100);
-    assert_eq!(para.area.height, 8400);
+    assert_eq!(para.area.height, 6600);
 }
 
 // ---- success ---------------------------------------------------------------------------------

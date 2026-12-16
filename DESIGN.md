@@ -180,9 +180,43 @@ All integers big-endian.
 6. **Scan.** Straight after the open, `STAT` (refuse to scan on any device
    error: an `ERR` or `err` token in the reply header or in its data block;
    `INFO` is not asked in this session), then `PARA` with
-   `#ADFDPLXSKEWCRP #COLC024#FMTJPG #JPGdNNN#RSMdNNN#RSSdNNN#BSZi1048576#ACQ…`:
-   feeder, duplex, skew correction, crop; 24-bit colour; scanner JPEG at
-   quality NNN; resolution; 1 MiB block size; acquisition area 8.5 × 14 in.
+   `#ADFDPLX#COLC024#FMTJPG #JPGdNNN#RSMdNNN#RSSdNNN#BSZi1048576#ACQ…`:
+   feeder, duplex; 24-bit colour; scanner JPEG at quality NNN; resolution;
+   1 MiB block size; acquisition area 8.5 in wide. The config key
+   `page_geometry` (`mac` by default, `scanner`, `none`; `scand scan
+   --page-geometry`) says who places each sheet on its page. With `mac` and
+   `none` the scanner's own skew correction, crop and paper-end detection are
+   off, and the area is as long as `paper_size` (`letter` by default: 11 in,
+   `i0003300` at 300 dpi; `legal` 14 in; `a4` 297 mm, `i0003508`: the
+   rows of the page the geometry plans on that size, the paper's length
+   rounded up, 2339 at 200 dpi and 7016 at 600), so every side is the
+   scanner's whole frame; with `mac`
+   scand then places each sheet itself (see Page geometry under Document
+   flow). With `scanner` the `ADF` token, a run of four-byte codes, also
+   holds the skew correction and crop flags, `#ADFDPLXSKEWCRP #COL…`, and the
+   area is 14 in long: the scanner straightens and crops each side. The JPEG
+   quality `NNN` is 50 unless the config key `scanner_jpeg_quality` (1 to
+   100) says otherwise: `#JPGd080` for 80.
+   Three diagnostic keys (and the `scand scan` options of the same names)
+   change the request for feed-speed experiments; unset, the request is
+   byte for byte the one above. `scanner_adf_flags` (at most 8 four-byte plain codes, none
+   twice, not `DPLX`, `SKEW` or `CRP `: an uppercase letter, then uppercase
+   letters or digits, then only trailing spaces, so that none can read as a
+   number or `h` blob under the item grammar and swallow `#COLC024`) are
+   added to the `ADF` run after the correction flags:
+   `#ADFDPLXSKEWCRP PEDT#COL…`; `PEDT` (paper-end detection) only with
+   `page_geometry` `scanner`, and left out otherwise. `scanner_para_extra` (at most 256 printable
+   ASCII bytes of whole tokens, each `#`, three letters or digits, a value
+   that decodes completely within its own token as codes, `dNNN`, `iNNNNNNN`
+   and `xNNNNNNN` items and never an `h` blob; no name twice and none of
+   `ADF COL FMT JPG RSM RSS BSZ ACQ`) is appended after `#ACQ`. The codec
+   refuses a request that breaks these rules, and decodes the finished
+   `PARA` payload again: it must give the expected tokens (the `ADF` run as
+   exactly the expected codes, the extras intact after `#ACQ`). What the
+   scanner does with a token other than the ones the scan request normally
+   sets is unverified on the device; a plainly refused request ends the job
+   before the scan starts. `scanner_idle_poll_ms` (0 to 1000, default 0) is
+   the wait after an empty `IMG ` reply (below).
    Then `TRDT` to start (its reply is checked for a device error too), then
    `IMG ` repeatedly. `IMG ` tokens: `typ` names the side (A front, B back)
    and applies to the whole reply; `pst` page start (width, padding, height
@@ -197,8 +231,11 @@ All integers big-endian.
    `FIN ` and unlock still follow, and the job still ends as cancelled. A
    scan that ends any other way sends no `CAN `. `STAT` spells the error token `ERR`, `IMG ` spells it `err`; both
    are checked in the reply header and in the data block. A scan is bounded
-   by `ScanLimits`: 2400 polls in a row that bring no data and no page event
-   (two minutes at one poll per 50 ms) end it as stalled. The job's own side,
+   by `ScanLimits`: two minutes' worth of polls in a row that bring no data
+   and no page event at the `scanner_idle_poll_ms` wait end it as stalled,
+   counting each poll as at least 10 ms (12000 polls at the default 0 ms,
+   2400 at 50 ms, 120 at 1000 ms). The limit is a number of consecutive empty answers, not a
+   time: its wall time depends on how fast the scanner answers. The job's own side,
    size, time and disk limits end it too (see Acquisition limits); the
    session's bound of 2000 sides is only a backstop behind them.
 7. **Finish.** `FIN `, then unlock (type `0x2101`) and close. Always unlock,
@@ -244,7 +281,13 @@ used), rows are padded (2545 px arrived as 2560 px rows) and the stride comes
 from total bytes ÷ page-end height, not from the `pst` padding field.
 
 Double-feed detection is in `CAPA` but the prototype does not enable it. The
-`PARA` token for it is not yet known (open question).
+scanner's `CAPA` `#ADF` codes are `DPLX`, `PEDT` (paper-end detection),
+`LDF ` (double-feed detection by length, in utsushi and epsonscan2),
+`NSDF` (non-stop double feed, epsonscan2), `EJCT`, `CRP `, `SKEW` and
+`OVSN`; it lists no `FAST`/`SLOW` and no `#QIT` (quiet mode). Its `RESA`
+defaults include `#PAGd000`, `#LAMOFF `, `#eDCOFF ` and `#BSZi0065536`;
+`INFO` gives `#DSZi0001536` (largest data block) and `#ADFPREF`, and no
+`#JOB`. Whether `LDF ` alone turns detection on has not been tried.
 
 ## Trigger
 
@@ -467,7 +510,7 @@ notifier, log), so tests drive it with a virtual clock and scripted timelines.
   | Key | Default | Limit |
   |---|---|---|
   | `max_side_mib` | 64 | the size of one side |
-  | `max_job_mib` | 4096 | all sides of one job |
+  | `max_job_mib` | 4096 | all side files of one job in the spool (not the rendered pages processing holds in memory, about 1.6 MiB per Letter side at 300 dpi with page geometry `mac`) |
   | `max_sides` | 400 | the number of sides (at most 9999) |
   | `scan_deadline_seconds` | 1800 | the time one acquisition may take |
   | `min_free_mib` | 1024 | free space on the spool's disk, checked before the job and at least every 16 MiB written |
@@ -1138,6 +1181,8 @@ One job per feeder load:
 2. **Spool.** Write each side to a spool directory as soon as it arrives,
    before any OCR (see Spool). Sides are numbered in the order the scanner
    starts them, so page order is fixed.
+   **Page geometry** (`page_geometry` `mac`, the default): each sheet is
+   placed on its page before anything reads it (see Page geometry).
 3. **Drop blank sides** (see Blank sides).
 4. **Vision pass** on each side, then **bleed-through** (`remove` by default;
    `keep` skips it): remove the words that are the other side of the sheet
@@ -1222,6 +1267,66 @@ reported by path and left, with the directory.
 
 After the scan, as in `scand process`, the kept sides are held in memory
 together for OCR and the PDF writer, bounded by the job size limit.
+
+The manifest's scan parameters record `page_geometry` and `paper_size`; a
+manifest written before they existed reads as `scanner` (and Letter), so a
+job scanned then is processed as it was then.
+
+### Page geometry (built)
+
+With `page_geometry` `mac` (the default) the scanner returns its whole frame
+for every side (no deskew, crop or paper-end detection; the frame is as long
+as `paper_size`), and scand places each sheet itself (`src/geometry.rs`, the
+rule; `src/pipeline/place.rs`, the step). Once the scan is over, before the
+blank check, the two faces of each sheet that pairs
+(`spool::sheet_pairs`; any other side alone) are decoded, planned together
+(`geometry::plan_sheet`, with `paper_size` as the size class) and each face
+rendered onto its page (`geometry::render`), a few sheets at a time on up to
+4 threads (about 140 MB each at 300 dpi). The rendered page, encoded
+again as a JPEG at quality 0.95 (`ImageIO`'s scale, the quality of the
+crops sent to the readers), is the page from then on: the upright turn
+(`orient`, applied to the placed page) and the page pictures read it, and
+so do the blank check's pixel rule, Vision and the readers; the text layer is in its pixels. It is held
+in memory from placement until the PDF is written (about 1.6 MiB per Letter
+side at 300 dpi for ordinary pages; a side dropped as blank lets go of it
+at once), outside the job's byte limit, which counts the spool's side files
+only; it is made again when a job is processed again (start-up recovery).
+Placement checks the daemon's stop flag before each chunk of sheets, before
+every side file it reads and after each chunk; a stop ends the step and the
+job is deferred. One line per sheet says its sides, the page's size class
+(or `natural`), what the page contains (`paper`, `frame`, `natural`), the
+angle, the reduction and each face's padding rows; numbers only.
+
+The page contains every pixel of the frame that is not the backing (nor
+padding or its transition, see the rule), but the frame is only as long as
+`paper_size`: a sheet longer than the selected size is cut off by the
+scanner at that length, before scand sees it. On a sheet shorter than the
+paper size (a half-size sheet) the scanner's backing shows on the page
+below the paper.
+
+The PDF page is the plan's page at the scan resolution: exactly 612 x 792 pt
+for Letter, 612 x 1008 pt for Legal, and for A4 the nearest whole pixels
+(2480 x 3508 at 300 dpi, 595.2 x 841.92 pt). A page whose picture is stored
+as received (`--pdf-images original`, or a fallback of the fidelity guard)
+embeds the scanner's JPEG unchanged (its bytes as received) but places and
+clips it by the page map: it is drawn through the plan's map composed with
+the page's upright turn, clipped to the page, over the page filled with the
+plan's paper colour (as the rendered page is where no frame pixel lands)
+(`PdfWriter::add_placed_page`); the guard's size test compares a picture
+with that JPEG. The drawing matrix (unit square to points) need only be
+finite and invertible; the cap on scale applies to the pixel map. If the
+writer refuses a placement anyway, the rendered page is written in its place
+and counted and said as a replaced picture. Each placed side is bound to
+the SHA-256 of the side file it was placed from; when the PDF is built the
+file is read again, and if its bytes changed the job fails and keeps its
+spool, as for a side file whose length changed. Every other picture is made
+from the rendered page. A sheet that cannot be planned or rendered is
+logged and processed as scanned, as with `none`; the job never fails for
+it. `scand process --page-geometry mac` runs the same step on a folder of
+frames (`--duplex` pairs them).
+
+With `scanner` the scanner straightens and crops each side (14 in area) and
+nothing more is done; with `none` the frames are read as they are.
 
 ### Blank sides (built)
 
@@ -2718,7 +2823,10 @@ the second reading. Tilt (6 pages × 4 turns, rotated after the turn): at
 ±5° and ±15° all 96 pages were turned right; at ±45° Vision read almost
 nothing (0 to 4 characters a page) on all 48 pages, which were left as
 scanned. Deskew would not help orientation within ±15°, and on these pages
-a tilt of 45° was beyond what Vision reads; no deskew step is built.
+a tilt of 45° was beyond what Vision reads. The small tilt a sheet takes in
+the feeder (up to 3°) is straightened before this step by the page geometry
+(Page geometry, under Document flow), which runs first; the turn is applied
+to the placed page.
 
 Vision's text (`synth score`, 66 pages a variant): on turned pages with
 orientation off, the word error (word-level edit distance against the truth,
@@ -4763,8 +4871,9 @@ is on (same readings, faster decode). Each server calls its library entry point
 ### Plain PDF (Stage 1, built)
 
 Per page: a picture fills the page (with `--pdf-images original`, the
-scanner's JPEG embedded as-is, DCT stream, no re-encode; by default the
-layered picture described under Page pictures below). The text is invisible (PDF text rendering mode 3) and written one
+scanner's JPEG embedded as-is, DCT stream, no re-encode, and on a page the
+page geometry placed drawn through the placement and clipped to the page;
+by default the layered picture described under Page pictures below). The text is invisible (PDF text rendering mode 3) and written one
 text object per line. All words of a line share one baseline and one font
 size; each word has its own horizontal scaling, so it spans exactly its box
 width; and a real space character spans the gap between two words. Search
@@ -4799,9 +4908,10 @@ level, and the text layer is the same (`src/pageimage.rs`).
 |---|---|---|
 | `layered` (default) | mixed raster content, below | 70 kB mean with the guard alone (text pages 12 to 123 kB, a photo page 289 kB); with the reading check 29 of 31 pages stay layered |
 | `recompressed` | one image at scan resolution, JPEG at `ImageIO` quality 0.5 or JPEG 2000 where smaller at that fidelity; grey unless the page has meaningful colour | 0.4 to 0.7 MB |
-| `original` | the scanner's JPEG as received | 5.1 MB |
+| `original` | the scanner's JPEG as received (with page geometry `mac`, its bytes unchanged but drawn through the page map and clipped to the page) | 5.1 MB |
 
-`original` writes the PDF byte for byte as before the levels existed (checked
+Without page geometry (`none`, `scanner`), `original` writes the PDF byte
+for byte as before the levels existed (checked
 against `main`'s `scand process` on the six-page letter: identical apart from
 the random document `/ID` and the creation dates, which differ between any
 two runs).
@@ -5925,9 +6035,6 @@ notifications from the bundle are a later decision.
 Spikes for Stage 0 are listed under Stages. Others, settled in the stage that
 first needs them:
 
-- Scanner JPEG quality for the kept image. q95 is 4.1 MB/side (about 160 MB
-  for a 20-sheet duplex document); q10 looks poor. The candidate range is
-  q50–75, not yet measured natively; native q10 is not OCR-tested.
 - Blank-side ink threshold (default 0.0001 of the pixels), tuned on real
   blank sides.
 - How the own-mark guard's thresholds behave on real blank backs and real

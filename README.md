@@ -177,10 +177,18 @@ scand process --out FILE.pdf [--reader SPEC]... [--workers N] [--dpi N] \
     [--orientation auto|off|0|90|180|270] [--allow-damaged-vision] \
     [--recover-missed | --no-recover-missed] [--vision-timeout SECS] \
     [--duplex] [--bleed-through remove|keep] \
+    [--page-geometry mac|none] [--paper-size letter|legal|a4] \
     [--pdf-images layered|recompressed|original] [--pdf-edges sharp|soft|soft2] \
     [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none] \
     [--tiebreak-omissions] PAGE.jpg...
 ```
+
+`--page-geometry mac` says the images are the scanner's whole frames (taken
+with its deskew and crop off, as `scand scan` takes them by default): each
+sheet, with `--duplex` a front and the back after it, is straightened and
+placed on an exact `--paper-size` page (`letter` by default) before anything
+reads it, as in `scand scan` (one `page geometry:` line per sheet). `none`,
+the default here, reads the images as they are.
 
 Runs the whole OCR pipeline on scanner JPEGs and writes one searchable PDF
 (macOS only: it uses Apple Vision). Per page, Vision reads the words, the
@@ -244,7 +252,7 @@ timings: missed words: planning S s (S s of it on N pages beside the readers); w
 timings: PDF write S s
 ```
 
-and with `scand scan`
+with page geometry `mac` `timings: page geometry S s`, and with `scand scan`
 and the daemon `timings: blank check S s` and
 `timings: naming S s`, and, right after `scanned N sides`, one line on the
 feeding:
@@ -262,7 +270,8 @@ that brought data (the head waits of the empty polls are the second `reply wait`
 The receive time is the data read of those polls, from sending its request
 to the last data frame, less the time the spool took inside it; the rate is the
 image bytes over it. Storing is the time inside every spool call. Idle is the
-time in the sleeps after polls with no data. The sides are the spread of
+time in the sleeps after polls with no data (`--scanner-idle-poll-ms`, none by
+default). The sides are the spread of
 each side's size and of its time from the first data block to its page end. The
 lane wait is how long the run waited for each
 reader after the last crop was cut; a lane call is one batch call of the
@@ -699,8 +708,8 @@ faint exact mirror copy of the other side's print is removed (see above).
 ### Page pictures (`--pdf-images`)
 
 How each page's picture is stored under its text layer. The readers always
-read the scan as received, and the text layer is the same at every level;
-only the picture changes.
+read the scan as received (with page geometry `mac`, the placed page), and
+the text layer is the same at every level; only the picture changes.
 
 - `layered` (the default): a mixed raster content page. A background at
   100 dpi (the ink is painted over with the paper around it first), each
@@ -721,7 +730,10 @@ only the picture changes.
 - `recompressed`: one image of the page at scan resolution (JPEG 2000 where
   smaller at the JPEG's fidelity, else JPEG), grey when the page has no
   meaningful colour (0.4 to 0.7 MB a page).
-- `original`: the scanner's JPEG as received, as `scand` always did.
+- `original`: the scanner's JPEG as received, as `scand` always did. With
+  page geometry `mac` the JPEG is embedded unchanged but drawn through the
+  page's map (straightened, shifted, reduced if need be) and clipped to the
+  page.
 
 `--pdf-edges` (config `pdf_edges`) chooses how the ink of a layered page
 draws the edges of strokes: `sharp` (the default) through 1-bit stencils at
@@ -1304,6 +1316,9 @@ models only transcribe.
 
 ```sh
 scand scan HOST [--port 1865] [--dpi 300] [--out-dir DIR] [--spool-dir DIR] \
+    [--page-geometry mac|scanner|none] [--paper-size letter|legal|a4] \
+    [--scanner-jpeg-quality N] [--scanner-adf-flag CODE]... \
+    [--scanner-para-extra TOKENS] [--scanner-idle-poll-ms N] \
     [--name NAME] [--record FILE] [--keep-spool] [--on-failure publish-partial|keep-spool] \
     [--blank-check show-through|ocr|pixels] \
     [--blank-threshold X] \
@@ -1323,6 +1338,61 @@ JPEG at `--dpi` (200, 300 or 600), and turns the pages into one searchable
 PDF in `--out-dir` (default `~/Desktop`). The scanner is released at the end
 on every path, success or failure. An empty feeder is a distinct exit status
 and nothing is scanned.
+
+`--page-geometry` says who finds, straightens and fits each sheet onto its
+page. `mac` (the default): the scanner returns its whole scan area, 8.5 in
+wide and as long as `--paper-size` (11 in for `letter`, the default, 14 in
+for `legal`, 297 mm for `a4`: 3508 rows at 300 dpi), with its own deskew,
+crop and paper-end detection off, and `scand` places each sheet itself: both
+faces of a sheet are straightened by one angle and fitted onto an exact page
+of the paper size (612 x 792 pt for Letter), never enlarged, before the
+blank check, Apple Vision and the readers see them. Within the scan area
+everything that is not the scanner's backing (or a near-white padding row
+some scans end with) is kept on the page, reduced if need be; the scan area
+itself is only as long as `--paper-size`, so a
+sheet longer than the selected size is cut off by the scanner at that
+length. A sheet that does not fit a standard page keeps a page of its own
+size, and a sheet that cannot be placed at all is processed as scanned. A
+sheet shorter than the paper size (a half-size sheet) shows the scanner's
+dark backing on its page. With a page stored as
+received (`--pdf-images original`, or a picture the writer refused), the
+PDF embeds the scanner's JPEG unchanged, drawn through the same map onto
+the page and clipped to it, over the paper's colour where the JPEG does not
+reach. `scanner`: the scanner straightens and crops each side itself (a
+14 in scan area), and nothing more is done. `none`: the whole scan area as
+it is.
+
+`--scanner-jpeg-quality N` (1 to 100, default 50) sets the quality the scanner
+compresses each side at. Lower values make each side smaller, which may let the
+scanner feed faster; the readers and the stored page pictures get a more
+compressed image.
+
+Three diagnostic options change the scan request itself, to find what makes the
+scanner feed faster; none changes anything unless given:
+
+- `--scanner-adf-flag CODE`, repeatable (at most 8, none twice): a further
+  four-character code for the feeder part of the request (`#ADF…`), after
+  `DPLX` (and `SKEW` and `CRP ` with `--page-geometry scanner`). A code is an
+  uppercase letter, then uppercase letters or digits, then only trailing
+  spaces (`"PEDT"`, `"LDF "`): any other shape (`h008`, `i000`) would be read
+  as a number or a length-prefixed block and swallow the token after it. The
+  scanner's capability reply lists `PEDT`, `LDF `, `NSDF`, `EJCT` and `OVSN`
+  beside `DPLX`, `SKEW` and `CRP `. `PEDT` (paper-end detection) is sent only
+  with `--page-geometry scanner`.
+- `--scanner-para-extra TOKENS`: further tokens appended to the request, such
+  as `'#PAGd000#LAMOFF #eDCOFF '`. Each is `#`, three letters or digits and a
+  value of printable characters that reads completely, within its own token,
+  as codes (four characters, as above), `dNNN` decimals, `iNNNNNNN` integers
+  and `xNNNNNNN` hex numbers; a length-prefixed `h` block is refused. At most
+  256 characters, no name twice, and none of the request's own (`ADF`, `COL`,
+  `FMT`, `JPG`, `RSM`, `RSS`, `BSZ`, `ACQ`). What the scanner does with a
+  token other than the ones the scan request normally sets is unverified on
+  the device. A plainly refused request ends the job before the scan starts.
+- `--scanner-idle-poll-ms N` (0 to 1000; default 0): the wait before asking
+  the scanner for image data again after it had none. A scan that makes no
+  progress for two minutes' worth of such polls (counting each as at least
+  10 ms) ends as stalled. The limit is a number of consecutive empty answers,
+  not a time: its wall time depends on how fast the scanner answers.
 
 **Spool.** Every side is written to disk before any OCR, in a new owner-only
 directory `SPOOL-ROOT/<job-id>` (default root
@@ -1346,9 +1416,12 @@ job directory must be owned by you and not writable by group or others, and
 manifests and sides are opened without following symbolic links; anything
 else is refused, not used. Memory stays bounded while scanning: each chunk
 goes straight to disk. After the scan, as with `scand process`, the kept
-sides are held in memory together for OCR and the PDF writer (bounded by the
-job limit below; a job above it fails with a clear error and keeps its
-spool).
+sides are held in memory together for OCR and the PDF writer. The job limit
+below counts the side files in the spool (a job above it fails with a clear
+error and keeps its spool), not what processing holds: with page geometry
+`mac` each side's rendered page is also held in memory from placement until
+the PDF is written (a side dropped as blank lets go of it at once), about
+1.6 MiB per Letter side at 300 dpi for ordinary pages, more for busy ones.
 
 **Limits.** A scan stops cleanly, releases the scanner and keeps the sides
 already complete when it reaches any of these (the daemon's values come from
@@ -2302,7 +2375,19 @@ specs name models, never keys).
 
 The keys are `readers`, `tiebreaks`, `tiebreak_context`, `tiebreak_omissions`
 (`false`, the default, or `true`: `--tiebreak-omissions`), `orientation`, `out_dir`,
-`spool_dir`, `dpi`, the diagnostic `status_poll_during_scan`
+`spool_dir`, `dpi`, `page_geometry` (`"mac"`, the default, `"scanner"` or
+`"none"`) and `paper_size` (`"letter"`, the default, `"legal"` or `"a4"`), as
+`scand scan --page-geometry` and `--paper-size` above (the daemon has only the
+keys), `scanner_jpeg_quality` (1 to
+100; default 50: the JPEG quality the scanner compresses each side at; lower
+values make each side smaller, which may let the scanner feed faster, but the
+readers and the stored page pictures get a more compressed image;
+`scand scan --scanner-jpeg-quality N`), the diagnostic
+`scanner_adf_flags` (a list of
+four-character codes; default none), `scanner_para_extra` (a string of tokens;
+default `""`) and `scanner_idle_poll_ms` (0 to 1000; default 0), each as the
+`scand scan` option of the same name above (`scanner_adf_flags` is the
+repeated `--scanner-adf-flag`), the diagnostic `status_poll_during_scan`
 (`true`, the default, or `false`; the daemon only, no flag: `false` makes the
 daemon send no status request to the scanner from the moment a job starts
 until the job's end is taken, instead of one every 2 seconds, to test

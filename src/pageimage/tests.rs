@@ -879,6 +879,7 @@ fn a_picture_not_smaller_than_the_scan_keeps_the_scan() {
 fn job<'a>(scans: &'a [&'a [u8]], lines: &'a [&'a [Line]], workers: usize) -> Job<'a> {
     Job {
         scans,
+        received: &[],
         lines,
         expected: &[],
         dpi: 300.0,
@@ -979,7 +980,8 @@ fn a_panicking_page_a_stop_and_mismatched_lists_keep_the_scans() {
     let scans: Vec<&[u8]> = vec![b"one", b"two!", b"three"];
     let lines: Vec<&[Line]> = vec![&[], &[], &[]];
     // A page whose encoder panics keeps its scan; the others are done.
-    let encoded = encode_each(&job(&scans, &lines, 2), 2, &[None; 3], &|scan, _| {
+    let encoded = encode_each(&job(&scans, &lines, 2), 2, &[None; 3], &|i| {
+        let scan = scans[i];
         assert!(scan != b"two!", "a bug");
         Encoded::original(Vec::new(), scan.len(), 0.0)
     });

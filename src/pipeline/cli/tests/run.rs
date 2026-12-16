@@ -1105,6 +1105,79 @@ fn context_none_sends_no_document_text() {
 }
 
 #[test]
+fn page_geometry_mac_places_each_sheet_on_a_letter_page_before_it_is_read() {
+    use crate::pipeline::place::tests::{DPI, frame};
+    let dir = Scratch::new("geometry-mac");
+    let (front, back) = (frame(1.0, false), frame(1.0, true));
+    fs::write(dir.path("side-0001.jpg"), &front).unwrap();
+    fs::write(dir.path("side-0002.jpg"), &back).unwrap();
+    let out = dir.path("out.pdf");
+    let seen: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+    let mut err = Vec::new();
+    let mut list = vec![OsString::from("--out"), out.as_os_str().to_owned()];
+    for arg in [
+        "--dpi",
+        "150",
+        "--duplex",
+        "--page-geometry",
+        "mac",
+        "--pdf-images",
+        "original",
+    ] {
+        list.push(arg.into());
+    }
+    list.push(dir.path("side-0001.jpg").into_os_string());
+    list.push(dir.path("side-0002.jpg").into_os_string());
+    assert!((DPI - 150.0).abs() < f64::EPSILON);
+    let status = run_with(&list, &mut err, &|images: &[Vec<u8>]| {
+        seen.lock().unwrap().extend(images.iter().cloned());
+        images
+            .iter()
+            .map(|_| Ok(page_with("Hello world")))
+            .collect()
+    });
+    let stderr = String::from_utf8(err).unwrap();
+    assert_eq!(status, 0, "{stderr}");
+    assert!(
+        stderr.contains("page geometry: pages 1 and 2: letter, paper, angle "),
+        "{stderr}"
+    );
+    // Vision read the placed pages, never the frames.
+    let seen = seen.into_inner().unwrap();
+    assert!(!seen.is_empty());
+    assert!(seen.iter().all(|image| *image != front && *image != back));
+    // Two exact Letter pages, each the scanner's JPEG untouched, clipped.
+    let pdf = fs::read(&out).unwrap();
+    let doc = lopdf::Document::load_mem(&pdf).unwrap();
+    let pages = doc.get_pages();
+    assert_eq!(pages.len(), 2);
+    for id in pages.values() {
+        let media: Vec<f64> = doc
+            .get_object(*id)
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .get(b"MediaBox")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| f64::from(v.as_float().unwrap()))
+            .collect();
+        assert_eq!(media, [0.0, 0.0, 612.0, 792.0]);
+    }
+    for jpeg in [&front, &back] {
+        assert!(pdf.windows(jpeg.len()).any(|w| w == jpeg.as_slice()));
+    }
+    assert_eq!(
+        pdf.windows(b"0 0 612 792 re W n".len())
+            .filter(|w| *w == b"0 0 612 792 re W n")
+            .count(),
+        2
+    );
+}
+
+#[test]
 fn a_tiebreak_on_another_host_is_refused_before_any_ocr() {
     let dir = Scratch::new("tb-remote");
     let (mut args, _) = tiebreak_args(&dir, None, &[]);

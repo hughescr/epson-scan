@@ -914,6 +914,7 @@ fn encode_as_a_run(
     let expected = [expected.to_vec()];
     let encoded = pageimage::encode_pages(&pageimage::Job {
         scans: &scans,
+        received: &[],
         lines: &page_lines,
         expected: &expected,
         dpi: args.dpi,

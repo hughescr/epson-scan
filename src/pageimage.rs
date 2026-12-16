@@ -2,13 +2,17 @@
 //! as received, one re-encoded image, or a layered page.
 //!
 //! The readers never see any of this: Vision and the local engines read the
-//! scan exactly as received, and the text layer is written from their words
-//! as before. Only the picture under the text changes.
+//! page as the job made it (the scan as received, or the rendered page of a
+//! sheet the page geometry placed, [`crate::pipeline::place`]), and the text
+//! layer is written from their words as before. Only the picture under the
+//! text changes. "The scan" below is that page.
 //!
 //! # Levels
 //!
 //! - [`Level::Original`]: the scanner's JPEG, embedded untouched (the PDF is
-//!   byte for byte what it was before this module existed).
+//!   byte for byte what it was before this module existed; on a placed page
+//!   it is drawn through the placement, and a picture is kept only when it
+//!   is smaller than that JPEG, [`Job::received`]).
 //! - [`Level::Recompressed`]: one image per page at scan resolution, encoded
 //!   again at [`Params::recompressed_quality`] (JPEG, or JPEG 2000 where that
 //!   is smaller at the JPEG's fidelity); grey when the page has no
@@ -2360,37 +2364,39 @@ pub fn encode_page(
     level: Level,
     params: &Params,
 ) -> Encoded {
-    encode_repaired(scan, lines, dpi, level, &[], params)
+    encode_repaired((scan, scan.len()), lines, dpi, level, &[], params)
 }
 
 /// [`encode_page`] with the places `repair` (page pixels) made picture
 /// regions of a layered page from the start: the words the reading check
-/// found read differently.
+/// found read differently. `scan` is the page's image and the bytes its
+/// scan as received puts in the PDF ([`Job::received`]).
 fn encode_repaired(
-    scan: &[u8],
+    scan: (&[u8], usize),
     lines: &[Line],
     dpi: f64,
     level: Level,
     repair: &[Rect],
     params: &Params,
 ) -> Encoded {
+    let (scan, received) = scan;
     let started = Instant::now();
     let mut fallbacks = Vec::new();
     if level == Level::Original {
-        return Encoded::original(fallbacks, scan.len(), 0.0);
+        return Encoded::original(fallbacks, received, 0.0);
     }
     let page = match PagePixels::decode(scan) {
         Ok(p) => p,
         Err(e) => {
             fallbacks.push(Fallback::Failed(level, e.to_string()));
-            return Encoded::original(fallbacks, scan.len(), started.elapsed().as_secs_f64());
+            return Encoded::original(fallbacks, received, started.elapsed().as_secs_f64());
         }
     };
     let boxes = text_boxes(lines);
     let done = encode_decoded(
         &page,
         &boxes,
-        scan.len(),
+        received,
         dpi,
         level,
         repair,
@@ -2399,8 +2405,8 @@ fn encode_repaired(
     );
     let seconds = started.elapsed().as_secs_f64();
     match done {
-        Some((stored, report)) => Encoded::made(stored, report, fallbacks, scan.len(), seconds),
-        None => Encoded::original(fallbacks, scan.len(), seconds),
+        Some((stored, report)) => Encoded::made(stored, report, fallbacks, received, seconds),
+        None => Encoded::original(fallbacks, received, seconds),
     }
 }
 
@@ -2569,8 +2575,14 @@ pub type ReadDrawings<'a> =
 
 /// A run's pages to store.
 pub struct Job<'a> {
-    /// Each page's image as received.
+    /// Each page's image as received (for a page whose sheet
+    /// [`crate::geometry`] placed, the rendered page).
     pub scans: &'a [&'a [u8]],
+    /// The bytes each page's scan as received puts in the PDF, where that
+    /// is not its `scans` image (a placed page's picture as received is the
+    /// scanner's JPEG): a picture is kept only when it is smaller. Empty:
+    /// the `scans` images' lengths.
+    pub received: &'a [usize],
     /// Each page's text layer.
     pub lines: &'a [&'a [Line]],
     /// Each page's words as the scan reads (Vision's words, with the text
@@ -2593,6 +2605,17 @@ pub struct Job<'a> {
     pub read: Option<ReadDrawings<'a>>,
 }
 
+impl Job<'_> {
+    /// The bytes page `i`'s scan as received puts in the PDF
+    /// ([`Job::received`]).
+    fn received_bytes(&self, i: usize) -> usize {
+        self.received
+            .get(i)
+            .copied()
+            .unwrap_or_else(|| self.scans[i].len())
+    }
+}
+
 fn stopped(stop: Option<&AtomicBool>) -> bool {
     stop.is_some_and(|s| s.load(Ordering::SeqCst))
 }
@@ -2610,12 +2633,14 @@ fn stopped(stop: Option<&AtomicBool>) -> bool {
 pub fn encode_pages(job: &Job<'_>) -> Vec<Encoded> {
     let scans = job.scans;
     let all_original = |why: Fallback| -> Vec<Encoded> {
-        scans
-            .iter()
-            .map(|s| Encoded::original(vec![why.clone()], s.len(), 0.0))
+        (0..scans.len())
+            .map(|i| Encoded::original(vec![why.clone()], job.received_bytes(i), 0.0))
             .collect()
     };
-    if job.lines.len() != scans.len() || (job.read.is_some() && job.expected.len() != scans.len()) {
+    if job.lines.len() != scans.len()
+        || (job.read.is_some() && job.expected.len() != scans.len())
+        || (!job.received.is_empty() && job.received.len() != scans.len())
+    {
         return all_original(Fallback::Failed(
             job.level,
             "the page lists differ in length".to_owned(),
@@ -2626,9 +2651,8 @@ pub fn encode_pages(job: &Job<'_>) -> Vec<Encoded> {
         ..Params::for_dpi(job.dpi)
     };
     if job.level == Level::Original {
-        return scans
-            .iter()
-            .map(|s| Encoded::original(Vec::new(), s.len(), 0.0))
+        return (0..scans.len())
+            .map(|i| Encoded::original(Vec::new(), job.received_bytes(i), 0.0))
             .collect();
     }
     let sizes = page_pixels(job.scans);
@@ -2643,8 +2667,9 @@ pub fn encode_pages(job: &Job<'_>) -> Vec<Encoded> {
         .max()
         .unwrap_or(0);
     let threads = threads_for(job.workers, largest);
-    let mut encoded = encode_each(job, threads, &sizes, &|scan, lines| {
-        encode_page(scan, lines, job.dpi, job.level, &params)
+    let mut encoded = encode_each(job, threads, &sizes, &|i| {
+        let scan = (job.scans[i], job.received_bytes(i));
+        encode_repaired(scan, job.lines[i], job.dpi, job.level, &[], &params)
     });
     if let Some(read) = job.read {
         verify_pages(job, read, &params, threads, &mut encoded);
@@ -2679,17 +2704,18 @@ fn encode_each(
     job: &Job<'_>,
     threads: usize,
     sizes: &[Option<u64>],
-    encode: &(dyn Fn(&[u8], &[Line]) -> Encoded + Sync),
+    encode: &(dyn Fn(usize) -> Encoded + Sync),
 ) -> Vec<Encoded> {
     let scans = job.scans;
-    let original = |i: usize, why: Fallback| Encoded::original(vec![why], scans[i].len(), 0.0);
+    let original =
+        |i: usize, why: Fallback| Encoded::original(vec![why], job.received_bytes(i), 0.0);
     pool(
         scans.len(),
         threads,
         job.stop,
         &|i| match sizes.get(i).copied().flatten() {
             Some(pixels) if !fits(pixels) => original(i, Fallback::TooLarge(job.level, pixels)),
-            _ => encode(scans[i], job.lines[i]),
+            _ => encode(i),
         },
         &|i| original(i, Fallback::Stopped),
         &|i| original(i, Fallback::Panicked(job.level)),
@@ -2775,7 +2801,7 @@ fn verify_pages(
             e.fallbacks.push(Fallback::Stopped);
             *e = Encoded::original(
                 std::mem::take(&mut e.fallbacks),
-                job.scans[i].len(),
+                job.received_bytes(i),
                 e.seconds,
             );
         }
@@ -2860,7 +2886,7 @@ fn verify_pages(
                         let e = &mut encoded[i];
                         *e = Encoded::original(
                             std::mem::take(&mut e.fallbacks),
-                            job.scans[i].len(),
+                            job.received_bytes(i),
                             e.seconds,
                         );
                     }
@@ -2889,12 +2915,13 @@ fn encode_again(
         job.stop,
         &|k| {
             let (i, to, repair) = &redo[k];
-            encode_repaired(job.scans[*i], job.lines[*i], job.dpi, *to, repair, params)
+            let scan = (job.scans[*i], job.received_bytes(*i));
+            encode_repaired(scan, job.lines[*i], job.dpi, *to, repair, params)
         },
-        &|k| Encoded::original(vec![Fallback::Stopped], job.scans[redo[k].0].len(), 0.0),
+        &|k| Encoded::original(vec![Fallback::Stopped], job.received_bytes(redo[k].0), 0.0),
         &|k| {
             let (i, to, _) = &redo[k];
-            Encoded::original(vec![Fallback::Panicked(*to)], job.scans[*i].len(), 0.0)
+            Encoded::original(vec![Fallback::Panicked(*to)], job.received_bytes(*i), 0.0)
         },
     );
     let mut again = Vec::new();

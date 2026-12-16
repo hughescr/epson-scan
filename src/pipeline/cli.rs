@@ -7,6 +7,7 @@
 //!               [--show-text] [--strict] [--orientation auto|off|0|90|180|270]
 //!               [--allow-damaged-vision] [--recover-missed|--no-recover-missed]
 //!               [--duplex] [--bleed-through remove|keep]
+//!               [--page-geometry mac|none] [--paper-size letter|legal|a4]
 //!               [--pdf-images layered|recompressed|original]
 //!               [--pdf-edges sharp|soft|soft2]
 //!               [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none]
@@ -86,6 +87,15 @@
 //! no image has another side and nothing is removed; `--bleed-through keep`
 //! leaves every word.
 //!
+//! `--page-geometry mac` says the images are the scanner's whole frames:
+//! before anything reads them, each sheet (with `--duplex` a front and the
+//! back after it, else each image alone) is placed on an exact
+//! `--paper-size` page ([`super::place`]; one `page geometry:` line per
+//! sheet), the run reads the rendered pages, and a page stored as received
+//! shows the image drawn through the placement. A sheet that cannot be
+//! placed is read as it is. `none` (the default here, since the images may
+//! be pages already) reads every image as it is.
+//!
 //! Words that Vision found but that the PDF's text layer lacks (a line with
 //! no usable geometry, a word with no width) are counted per page and
 //! reported on stderr; the PDF is still published. With `--strict` a run
@@ -158,9 +168,10 @@ use std::time::{Duration, Instant};
 use super::crop::ImageIoCutter;
 use super::{
     DEFAULT_DPI, DEFAULT_WORKERS, MAX_DPI, MIN_DPI, Options, PreparedPage, expected_json,
-    jpeg_is_complete, omissions, prepare_painted, write_pdf_stored,
+    jpeg_is_complete, omissions, prepare_painted,
 };
 use crate::bleed;
+use crate::geometry::StandardSize;
 use crate::missed;
 use crate::orient;
 use crate::pageimage;
@@ -176,6 +187,7 @@ use crate::reader::{
     DEFAULT_TIMEOUT, MAX_TIMEOUT_SECS, MIN_TIMEOUT_SECS, Reader, ReaderSpec, SpecOptions, distinct,
     parse_spec, parse_spec_with_engines,
 };
+use crate::scan::job::PageGeometry;
 use crate::tiebreak::{self, Context};
 use crate::vision;
 
@@ -183,6 +195,7 @@ const USAGE: &str = "usage: scand process --out FILE.pdf [--reader SPEC]... [--w
 [--reader-timeout SECS] [--allow-remote-readers] [--show-text] [--strict]\n  \
 [--orientation auto|off|0|90|180|270] [--allow-damaged-vision]\n  \
 [--recover-missed|--no-recover-missed] [--duplex] [--bleed-through remove|keep]\n  \
+[--page-geometry mac|none] [--paper-size letter|legal|a4]\n  \
 [--pdf-images layered|recompressed|original] [--pdf-edges sharp|soft|soft2]\n  \
 [--tiebreak SPEC]... [--tiebreak-context document|paragraph|none] [--tiebreak-omissions]\n  \
 [--vision-timeout SECS]\n  \
@@ -222,6 +235,10 @@ witness from engine:paddle or engine:ovis; --no-recover-missed turns it off\n  \
 --duplex: the images are the sides of duplex sheets, front then back; the words\n  \
 that are the other side's print showing through, faint and mirrored, are removed\n  \
 (--bleed-through remove, the default; keep leaves every word)\n  \
+--page-geometry mac: the images are the scanner's whole frames (deskew and crop\n  \
+off); each sheet (with --duplex, front and back together) is straightened and\n  \
+placed on an exact --paper-size page (letter, the default, legal or a4) before\n  \
+it is read; none (the default) reads the images as they are\n  \
 --pdf-images layered (the default) stores each page as a small background, picture\n  \
 regions and masks of the ink; recompressed as one re-encoded JPEG or JPEG 2000;\n  \
 original as the scanner's JPEG; a page that fails the fidelity check falls back a\n  \
@@ -284,6 +301,13 @@ pub struct Args {
     /// Whether bleed-through is removed where a side's other side is known
     /// (`--bleed-through`, [`crate::bleed`]).
     pub bleed_through: bleed::Setting,
+    /// `--page-geometry mac`: the images are the scanner's whole frames,
+    /// and each sheet is placed on its page before it is read
+    /// ([`super::place`]); `none` (the default) reads them as they are.
+    pub page_geometry: PageGeometry,
+    /// The page each sheet is placed on with `--page-geometry mac`
+    /// (`--paper-size`; Letter by default).
+    pub paper_size: StandardSize,
     /// How each page's picture is stored in the PDF (`--pdf-images`,
     /// [`crate::pageimage`]).
     pub pdf_images: pageimage::Level,
@@ -627,6 +651,8 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
     let mut recover_missed: Option<bool> = None;
     let mut duplex = false;
     let mut bleed_through = bleed::Setting::default();
+    let mut page_geometry = PageGeometry::None;
+    let mut paper_size = StandardSize::Letter;
     let mut pdf_images = pageimage::Level::default();
     let mut pdf_edges = pageimage::Edge::default();
     let mut pages = Vec::new();
@@ -697,6 +723,25 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
                 recover_missed = missed::flag(flag, recover_missed)?;
             }
             "--duplex" => duplex = true,
+            "--page-geometry" => {
+                page_geometry = match next_value(&mut rest, "--page-geometry")?
+                    .to_string_lossy()
+                    .as_ref()
+                {
+                    "mac" => PageGeometry::Mac,
+                    "none" => PageGeometry::None,
+                    other => {
+                        return Err(format!(
+                            "--page-geometry must be \"mac\" or \"none\", got {other:?}"
+                        ));
+                    }
+                };
+            }
+            "--paper-size" => {
+                paper_size =
+                    StandardSize::parse(&next_value(&mut rest, "--paper-size")?.to_string_lossy())
+                        .map_err(|e| format!("--paper-size {e}"))?;
+            }
             "--bleed-through" => {
                 bleed_through = bleed::Setting::parse(
                     &next_value(&mut rest, "--bleed-through")?.to_string_lossy(),
@@ -773,6 +818,8 @@ pub fn parse_args(args: &[OsString]) -> Result<Args, String> {
         recover_missed: recover_missed.unwrap_or(missed::ON_BY_DEFAULT),
         duplex,
         bleed_through,
+        page_geometry,
+        paper_size,
         pdf_images,
         pdf_edges,
         vision_timeout,
@@ -1045,6 +1092,69 @@ fn process(args: &Args, err: &mut dyn Write, recognize: Recognize<'_>) -> Result
     result
 }
 
+/// `--page-geometry mac`: each sheet of `images` (with `--duplex` a front
+/// and the back after it, else each image alone) placed on its
+/// `--paper-size` page ([`super::place`]); a placed image is replaced by its
+/// rendered page and its JPEG kept, with the placement, in the result (one
+/// per image, `None` where the sheet could not be placed: that image is
+/// read as it is).
+/// One `page geometry:` line per sheet on `err`.
+fn place_pages(
+    args: &Args,
+    images: &mut [Vec<u8>],
+    err: &mut dyn Write,
+) -> Vec<Option<super::Original>> {
+    let clock = Instant::now();
+    let step = if args.duplex { 2 } else { 1 };
+    let starts: Vec<usize> = (0..images.len()).step_by(step).collect();
+    let outcomes = {
+        let sheets: Vec<super::place::Sheet<'_>> = starts
+            .iter()
+            .map(|&i| super::place::Sheet {
+                front: &images[i],
+                back: images.get(i + 1).filter(|_| args.duplex).map(Vec::as_slice),
+            })
+            .collect();
+        super::place::place_sheets(&sheets, args.dpi, args.paper_size, args.workers, None)
+    };
+    let mut originals: Vec<Option<super::Original>> = vec![None; images.len()];
+    for (&i, outcome) in starts.iter().zip(outcomes) {
+        let which = if args.duplex && i + 1 < images.len() {
+            format!("pages {} and {}", i + 1, i + 2)
+        } else {
+            format!("page {}", i + 1)
+        };
+        match outcome {
+            super::place::Outcome::Placed(sheet) => {
+                let _ = writeln!(err, "page geometry: {which}: {}", sheet.report);
+                let faces = [Some(sheet.front), sheet.back];
+                for (k, placed) in faces.into_iter().enumerate() {
+                    if let Some(placed) = placed {
+                        let jpeg = std::mem::replace(&mut images[i + k], placed.page);
+                        originals[i + k] = Some(super::Original {
+                            jpeg,
+                            placement: placed.placement,
+                        });
+                    }
+                }
+            }
+            super::place::Outcome::Failed(why) => {
+                let _ = writeln!(
+                    err,
+                    "page geometry: {which}: could not be placed ({why}); read as it is"
+                );
+            }
+            super::place::Outcome::Stopped => {}
+        }
+    }
+    let _ = writeln!(
+        err,
+        "timings: page geometry {:.2} s",
+        clock.elapsed().as_secs_f64()
+    );
+    originals
+}
+
 fn run_checked(
     args: &Args,
     err: &mut dyn Write,
@@ -1052,6 +1162,12 @@ fn run_checked(
     images: &mut [Vec<u8>],
     started: Instant,
 ) -> Result<(), RunError> {
+    // Each sheet on its page first: everything after reads the pages.
+    let originals = if args.page_geometry == PageGeometry::Mac {
+        place_pages(args, images, err)
+    } else {
+        Vec::new()
+    };
     let settings = PageSettings {
         readers: &args.readers,
         tiebreaks: &args.tiebreaks,
@@ -1087,6 +1203,7 @@ fn run_checked(
     let reports = write_document(
         &mut staged,
         images,
+        &originals,
         &pages,
         args.dpi,
         args.strict,
@@ -1338,8 +1455,11 @@ pub(crate) fn prepare_pages(
 /// Write the PDF into `staged`, report on `err` the words Vision found that
 /// the text layer lacks (as `label`'s pages), and with `strict` refuse a
 /// document that lacks any. The document carries `metadata`
-/// ([`crate::pdf::meta`]). Nothing is published here: dropping `staged`
-/// removes the file.
+/// ([`crate::pdf::meta`]). A page whose sheet [`crate::geometry`] placed
+/// has its scanner's JPEG and placement in `originals` (empty: no page was
+/// placed): stored as received, the page shows that JPEG placed
+/// ([`super::write_pdf_placed`]). Nothing is published here: dropping
+/// `staged` removes the file.
 ///
 /// # Errors
 /// The writer's error, or the `--strict` refusal, as text.
@@ -1347,6 +1467,7 @@ pub(crate) fn prepare_pages(
 pub(crate) fn write_document(
     staged: &mut Staging,
     images: &[Vec<u8>],
+    originals: &[Option<super::Original>],
     pages: &[PreparedPage],
     dpi: f64,
     strict: bool,
@@ -1355,9 +1476,9 @@ pub(crate) fn write_document(
     pictures: Pictures<'_>,
     err: &mut dyn Write,
 ) -> Result<Vec<crate::pdf::PageReport>, String> {
-    let stored = store_pictures(images, pages, dpi, pictures, label, err);
+    let stored = store_pictures(images, originals, pages, dpi, pictures, label, err);
     let clock = Instant::now();
-    let reports = write_file(staged, images, &stored, pages, dpi, metadata)?;
+    let reports = write_file(staged, images, originals, &stored, pages, dpi, metadata)?;
     let _ = writeln!(
         err,
         "timings: PDF write {:.2} s",
@@ -1418,9 +1539,10 @@ pub(crate) fn write_document(
 }
 
 /// Say on `err` each page of `label` whose stored picture (`stored`) the PDF
-/// writer refused, so that the scan as received was written instead
-/// ([`crate::pdf::PageReport::picture_replaced`]), and how many: page
-/// numbers and levels only.
+/// writer refused, so that the scan as received was written instead, or
+/// whose scanner's JPEG it refused to place, so that the rendered page was
+/// written instead ([`crate::pdf::PageReport::picture_replaced`]), and how
+/// many: page numbers and levels only.
 fn say_replaced_pictures(
     reports: &[crate::pdf::PageReport],
     stored: &[pageimage::Stored],
@@ -1429,16 +1551,29 @@ fn say_replaced_pictures(
 ) {
     let mut replaced = 0;
     for (page, (report, stored)) in reports.iter().zip(stored).enumerate() {
-        if report.picture_replaced {
-            replaced += 1;
-            let _ = writeln!(
+        if !report.picture_replaced {
+            continue;
+        }
+        replaced += 1;
+        // A page stored as received is replaced only when the placement of
+        // its scanner's JPEG was refused: the rendered page was written.
+        let _ = if *stored == pageimage::Stored::Original {
+            writeln!(
+                err,
+                "{}: page {}: the PDF writer refused the placement of the scanner's JPEG; \
+                 wrote the rendered page",
+                label.display(),
+                page + 1
+            )
+        } else {
+            writeln!(
                 err,
                 "{}: page {}: the PDF writer refused the {} picture; wrote the scan as received",
                 label.display(),
                 page + 1,
                 stored.level()
-            );
-        }
+            )
+        };
     }
     if replaced > 0 {
         let _ = writeln!(
@@ -1480,8 +1615,10 @@ impl std::fmt::Debug for Pictures<'_> {
 /// say on `err` each page that fell back (as `label`'s page, with the
 /// guard's numbers) and one line of counts for the run. Nothing of the
 /// pages' content is said.
+#[allow(clippy::too_many_arguments)]
 fn store_pictures(
     images: &[Vec<u8>],
+    originals: &[Option<super::Original>],
     pages: &[PreparedPage],
     dpi: f64,
     pictures: Pictures<'_>,
@@ -1493,11 +1630,23 @@ fn store_pictures(
     }
     let clock = Instant::now();
     let scans: Vec<&[u8]> = images.iter().map(Vec::as_slice).collect();
+    // What the scan as received puts in the PDF: a placed page's scanner
+    // JPEG, else the page's own.
+    let received: Vec<usize> = if originals.is_empty() {
+        Vec::new()
+    } else {
+        images
+            .iter()
+            .zip(originals)
+            .map(|(image, original)| original.as_ref().map_or(image.len(), |o| o.jpeg.len()))
+            .collect()
+    };
     let lines: Vec<&[crate::pdf::Line]> = pages.iter().map(|p| p.lines.as_slice()).collect();
     let expected: Vec<Vec<pageimage::verify::Expected>> =
         pages.iter().map(PreparedPage::expected_words).collect();
     let encoded = pageimage::encode_pages(&pageimage::Job {
         scans: &scans,
+        received: &received,
         lines: &lines,
         expected: &expected,
         dpi,
@@ -1540,12 +1689,15 @@ fn store_pictures(
             );
         }
     }
-    let summary = pageimage::Summary::of(
+    let mut summary = pageimage::Summary::of(
         &encoded,
         &scans,
         pictures.edge,
         clock.elapsed().as_secs_f64(),
     );
+    if !received.is_empty() {
+        summary.bytes_before = received.iter().sum();
+    }
     let _ = writeln!(err, "{summary}");
     encoded.into_iter().map(|e| e.stored).collect()
 }
@@ -1554,15 +1706,17 @@ fn store_pictures(
 fn write_file(
     staged: &mut Staging,
     images: &[Vec<u8>],
+    originals: &[Option<super::Original>],
     stored: &[pageimage::Stored],
     pages: &[PreparedPage],
     dpi: f64,
     metadata: Metadata,
 ) -> Result<Vec<crate::pdf::PageReport>, String> {
     let shown = staged.path().display().to_string();
-    let (mut sink, reports) = write_pdf_stored(
+    let (mut sink, reports) = super::write_pdf_placed(
         BufWriter::new(staged.file()),
         images,
+        originals,
         stored,
         pages,
         dpi,

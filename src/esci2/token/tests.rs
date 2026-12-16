@@ -1461,12 +1461,315 @@ fn para_output_tokenizes_back() {
 }
 
 #[test]
+fn para_leaves_out_the_correction_flags_that_are_off_and_stays_well_formed() {
+    let tail: &[u8] =
+        b"#COLC024#FMTJPG #JPGd095#RSMd300#RSSd300#BSZi1048576#ACQi0000000i0000000i0002550i0004200";
+    let base = ParaParams::us_legal(300, ImageFormat::Jpeg { quality: 95 });
+    for (skew, crop, head, codes) in [
+        (
+            true,
+            true,
+            &b"#ADFDPLXSKEWCRP "[..],
+            vec![*b"DPLX", *b"SKEW", *b"CRP "],
+        ),
+        (true, false, &b"#ADFDPLXSKEW"[..], vec![*b"DPLX", *b"SKEW"]),
+        (false, true, &b"#ADFDPLXCRP "[..], vec![*b"DPLX", *b"CRP "]),
+        (false, false, &b"#ADFDPLX"[..], vec![*b"DPLX"]),
+    ] {
+        let s = build_para(&ParaParams {
+            skew,
+            crop,
+            ..base.clone()
+        })
+        .unwrap();
+        assert_eq!(s, [head, tail].concat(), "skew {skew}, crop {crop}");
+        // The same bytes read back as the same tokens, whatever is absent.
+        assert_eq!(
+            names(&s),
+            ["ADF", "COL", "FMT", "JPG", "RSM", "RSS", "BSZ", "ACQ"]
+        );
+        let toks = all_tokens(&s).unwrap();
+        let want: Vec<Item> = codes.into_iter().map(Item::Code).collect();
+        assert_eq!(token_items(&toks, b"ADF", 0), want);
+        // The acquisition area does not depend on the flags.
+        assert_eq!(
+            token_items(&toks, b"ACQ", 0),
+            [Item::Int(0), Item::Int(0), Item::Int(2550), Item::Int(4200)]
+        );
+    }
+    // The prototype's choice stays both on.
+    assert!(base.skew && base.crop);
+}
+
+#[test]
+fn para_carries_a_non_default_jpeg_quality_as_three_digits() {
+    for (quality, token) in [(1, "#JPGd001"), (80, "#JPGd080"), (100, "#JPGd100")] {
+        let p = ParaParams::us_legal(300, ImageFormat::Jpeg { quality });
+        let s = build_para(&p).unwrap();
+        assert_eq!(
+            String::from_utf8(s.clone()).unwrap(),
+            format!(
+                "#ADFDPLXSKEWCRP #COLC024#FMTJPG {token}#RSMd300#RSSd300#BSZi1048576\
+                 #ACQi0000000i0000000i0002550i0004200"
+            )
+        );
+        let toks = all_tokens(&s).unwrap();
+        assert_eq!(token_items(&toks, b"JPG", 0), [Item::Decimal(quality)]);
+    }
+}
+
+#[test]
+fn para_puts_extra_adf_codes_in_the_adf_run_and_extra_tokens_after_acq() {
+    let base = ParaParams::us_legal(300, ImageFormat::Jpeg { quality: 95 });
+    // Nothing extra: the prototype's bytes.
+    assert_eq!(
+        build_para(&base).unwrap(),
+        b"#ADFDPLXSKEWCRP #COLC024#FMTJPG #JPGd095#RSMd300#RSSd300#BSZi1048576\
+          #ACQi0000000i0000000i0002550i0004200"
+    );
+    let p = ParaParams {
+        adf_flags: vec![*b"PEDT", *b"LDF "],
+        extra: b"#PAGd000#LAMOFF #eDCOFF ".to_vec(),
+        ..base.clone()
+    };
+    let s = build_para(&p).unwrap();
+    assert_eq!(
+        s,
+        b"#ADFDPLXSKEWCRP PEDTLDF #COLC024#FMTJPG #JPGd095#RSMd300#RSSd300#BSZi1048576\
+          #ACQi0000000i0000000i0002550i0004200#PAGd000#LAMOFF #eDCOFF "
+    );
+    // It reads back as tokens: the codes in the ADF run, the extras whole.
+    assert_eq!(
+        names(&s),
+        [
+            "ADF", "COL", "FMT", "JPG", "RSM", "RSS", "BSZ", "ACQ", "PAG", "LAM", "eDC"
+        ]
+    );
+    let toks = all_tokens(&s).unwrap();
+    assert_eq!(
+        token_items(&toks, b"ADF", 0),
+        [
+            Item::Code(*b"DPLX"),
+            Item::Code(*b"SKEW"),
+            Item::Code(*b"CRP "),
+            Item::Code(*b"PEDT"),
+            Item::Code(*b"LDF ")
+        ]
+    );
+    assert_eq!(token_items(&toks, b"PAG", 0), [Item::Decimal(0)]);
+    assert_eq!(token_items(&toks, b"LAM", 0), [Item::Code(*b"OFF ")]);
+    // The codes follow whatever correction flags are on.
+    let uncorrected = ParaParams {
+        skew: false,
+        crop: false,
+        adf_flags: vec![*b"PEDT"],
+        ..base
+    };
+    assert!(
+        build_para(&uncorrected)
+            .unwrap()
+            .starts_with(b"#ADFDPLXPEDT#COLC024")
+    );
+}
+
+#[test]
+fn para_refuses_extra_codes_and_tokens_that_would_break_the_request() {
+    let base = ParaParams::us_legal(300, ImageFormat::Jpeg { quality: 95 });
+    for code in [
+        *b"#PAG",
+        *b"DPLX",
+        *b"SKEW",
+        *b"CRP ",
+        *b"AB\nC",
+        [b'A', b'B', b'C', 0xff],
+    ] {
+        assert!(check_adf_flag(code).is_err(), "{code:?}");
+        let p = ParaParams {
+            adf_flags: vec![code],
+            ..base.clone()
+        };
+        assert_eq!(
+            build_para(&p),
+            Err(TokenError::ValueOutOfRange { field: "adf flag" }),
+            "{code:?}"
+        );
+    }
+    for code in [*b"PEDT", *b"LDF ", *b"FAST", *b"DFL1"] {
+        assert_eq!(check_adf_flag(code), Ok(()), "{code:?}");
+    }
+    let nine = ParaParams {
+        adf_flags: vec![*b"PEDT"; MAX_ADF_FLAGS + 1],
+        ..base.clone()
+    };
+    assert!(build_para(&nine).is_err());
+    for extra in [
+        &b"PAGd000"[..],
+        b"#PA",
+        b"#PAGd000#",
+        b"#P-Gd000",
+        b"#ACQi0000000",
+        b"#BSZi0065536",
+        b"#PAGd000#PAGd002",
+        b"#PAGd000\n",
+        b"#PAG\xffd000",
+    ] {
+        assert!(check_para_extra(extra).is_err(), "{extra:?}");
+        let p = ParaParams {
+            extra: extra.to_vec(),
+            ..base.clone()
+        };
+        assert_eq!(
+            build_para(&p),
+            Err(TokenError::ValueOutOfRange {
+                field: "extra parameters"
+            }),
+            "{extra:?}"
+        );
+    }
+    // 256 bytes: `#PAG` and 63 decimals of four bytes each is the longest.
+    let longest = [b"#PAG".as_slice(), "d000".repeat(63).as_bytes()].concat();
+    assert_eq!(longest.len(), MAX_PARA_EXTRA);
+    assert_eq!(check_para_extra(&longest), Ok(()));
+    let long = [longest.as_slice(), b" "].concat();
+    assert!(check_para_extra(&long).unwrap_err().contains("longer than"));
+    for extra in [
+        &b""[..],
+        b"#PAGd000",
+        b"#QITOFF ",
+        b"#eDCOFF #LAMOFF ",
+        b"#AFM",
+        b"#GMMUG18#LAMOFF #eDCOFF #PAGd000",
+        b"#XYZi-000200x00000ffOFF ",
+    ] {
+        assert_eq!(check_para_extra(extra), Ok(()), "{extra:?}");
+    }
+}
+
+#[test]
+fn para_extra_values_must_decode_whole_within_their_own_token_and_never_as_a_blob() {
+    let base = ParaParams::us_legal(300, ImageFormat::Jpeg { quality: 95 });
+    for extra in [
+        // Truncated decimal, integer and hex.
+        &b"#PAGd00"[..],
+        b"#PAGd0",
+        b"#PAGi000000",
+        b"#PAGx000000",
+        // Not digits.
+        b"#PAGd0x0",
+        b"#PAGdabc",
+        b"#PAGi00000a0",
+        // A blob prefix, even a short or well-sized one, takes in what follows.
+        b"#FOOh008#PAGd000",
+        b"#FOOh000",
+        b"#FOOh001A",
+        b"#FOOh008",
+        b"#FOOOFF h008",
+        // A good token cannot rescue a bad one after it.
+        b"#PAGd000#FOOd0",
+    ] {
+        assert!(check_para_extra(extra).is_err(), "{extra:?}");
+        let p = ParaParams {
+            extra: extra.to_vec(),
+            ..base.clone()
+        };
+        assert_eq!(
+            build_para(&p),
+            Err(TokenError::ValueOutOfRange {
+                field: "extra parameters"
+            }),
+            "{extra:?}"
+        );
+    }
+    assert!(check_para_extra(b"#FOOh001A").unwrap_err().contains("blob"));
+    // Every good extra reads back, owned tokens first, extras whole after.
+    for (extra, expected) in [
+        (&b"#PAGd000"[..], vec![Item::Decimal(0)]),
+        (b"#PAGd000d001", vec![Item::Decimal(0), Item::Decimal(1)]),
+        (b"#PAGi-000200", vec![Item::Int(-200)]),
+        (b"#PAGx00000ff", vec![Item::Hex(255)]),
+        (b"#PAGOFF ", vec![Item::Code(*b"OFF ")]),
+    ] {
+        let p = ParaParams {
+            extra: extra.to_vec(),
+            ..base.clone()
+        };
+        let s = build_para(&p).unwrap();
+        let toks = all_tokens(&s).unwrap();
+        assert_eq!(toks.len(), 9);
+        assert_eq!(toks[8].name, *b"PAG");
+        assert_eq!(token_items(&toks, b"PAG", 0), expected, "{extra:?}");
+        assert_eq!(toks[7].name, *b"ACQ");
+        assert_eq!(token_items(&toks, b"ACQ", 0).len(), 4);
+    }
+}
+
+#[test]
+fn adf_codes_must_be_plain_codes_so_none_reads_as_a_number_or_blob() {
+    let base = ParaParams::us_legal(300, ImageFormat::Jpeg { quality: 95 });
+    // Printable and without '#', but under the item grammar these start a
+    // blob or a number and would swallow the following `#COLC024`.
+    for code in [
+        *b"h008", *b"i000", *b"d000", *b"x000", *b"pedt", *b"P DT", *b"1SCN", *b"    ", *b"PeDT",
+        *b"PE-T",
+    ] {
+        assert!(check_adf_flag(code).is_err(), "{code:?}");
+        let p = ParaParams {
+            adf_flags: vec![code],
+            ..base.clone()
+        };
+        assert_eq!(
+            build_para(&p),
+            Err(TokenError::ValueOutOfRange { field: "adf flag" }),
+            "{code:?}"
+        );
+    }
+    for code in [*b"PEDT", *b"LDF ", *b"AB  ", *b"A1B2", *b"A   "] {
+        assert_eq!(check_adf_flag(code), Ok(()), "{code:?}");
+        let p = ParaParams {
+            adf_flags: vec![code],
+            ..base.clone()
+        };
+        let s = build_para(&p).unwrap();
+        let toks = all_tokens(&s).unwrap();
+        assert_eq!(
+            token_items(&toks, b"ADF", 0).last(),
+            Some(&Item::Code(code)),
+            "{code:?}"
+        );
+        assert_eq!(toks[1].name, *b"COL");
+    }
+}
+
+#[test]
+fn a_directly_built_request_refuses_a_code_given_twice() {
+    let base = ParaParams::us_legal(300, ImageFormat::Jpeg { quality: 95 });
+    let twice = ParaParams {
+        adf_flags: vec![*b"PEDT", *b"LDF ", *b"PEDT"],
+        ..base.clone()
+    };
+    assert_eq!(
+        build_para(&twice),
+        Err(TokenError::ValueOutOfRange { field: "adf flag" })
+    );
+    assert!(
+        check_adf_flags(&twice.adf_flags)
+            .unwrap_err()
+            .contains("twice")
+    );
+    let once = ParaParams {
+        adf_flags: vec![*b"PEDT", *b"LDF "],
+        ..base
+    };
+    assert!(build_para(&once).is_ok());
+}
+
+#[test]
 fn para_rejects_out_of_range_values() {
     let ok = ParaParams::us_legal(300, ImageFormat::Jpeg { quality: 95 });
     for q in [0, 101, 999, 1000] {
         let p = ParaParams {
             format: ImageFormat::Jpeg { quality: q },
-            ..ok
+            ..ok.clone()
         };
         assert!(
             matches!(build_para(&p), Err(TokenError::ValueOutOfRange { .. })),
@@ -1476,26 +1779,29 @@ fn para_rejects_out_of_range_values() {
     for q in [1, 100] {
         let p = ParaParams {
             format: ImageFormat::Jpeg { quality: q },
-            ..ok
+            ..ok.clone()
         };
         assert!(build_para(&p).is_ok());
     }
     for p in [
-        ParaParams { dpi: 0, ..ok },
+        ParaParams {
+            dpi: 0,
+            ..ok.clone()
+        },
         ParaParams {
             dpi: 10_000_000,
-            ..ok
+            ..ok.clone()
         },
         ParaParams {
             block_size: 10_000_000,
-            ..ok
+            ..ok.clone()
         },
         ParaParams {
             area: AcquisitionArea {
                 width: 10_000_000,
                 ..ok.area
             },
-            ..ok
+            ..ok.clone()
         },
     ] {
         assert!(matches!(

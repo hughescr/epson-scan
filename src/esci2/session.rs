@@ -100,11 +100,6 @@ use super::token::{
 /// carried no data and the job is not done.
 pub const IDLE_POLL: Duration = Duration::from_millis(50);
 
-/// The production idle wait for [`Session::scan`]: sleep [`IDLE_POLL`].
-pub fn sleep_idle() {
-    std::thread::sleep(IDLE_POLL);
-}
-
 /// Expected reply length for a command's head or payload passthrough.
 const REPLY_LEN: u32 = 64;
 /// Receive buffer size to start with.
@@ -625,7 +620,8 @@ impl<T: Read + Write> Session<T> {
     /// [`Session::close`] afterwards.
     ///
     /// `idle` is called when an `IMG ` reply has no data and the job is not
-    /// done, before polling again; production passes [`sleep_idle`], tests
+    /// done, before polling again; production passes a sleep of the configured
+    /// wait (`scan::acquire::sleep_for`, [`IDLE_POLL`] by default), tests
     /// pass a counter.
     ///
     /// # Side attribution

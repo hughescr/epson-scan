@@ -17,9 +17,10 @@ use super::{
 };
 use crate::esci2::session::ScanSink;
 use crate::esci2::token::{ImageFormat, PageEnd, PageStart, ParaParams, Side};
+use crate::geometry::StandardSize;
 use crate::pipeline::jpeg_is_complete;
 use crate::publish::fault::{self, Point};
-use crate::scan::job::OnFailure;
+use crate::scan::job::{OnFailure, PageGeometry};
 use crate::testdir::{Scratch, frame_jpeg, mode};
 
 fn started() -> DateTime<FixedOffset> {
@@ -486,6 +487,8 @@ fn worst_manifest() -> Manifest {
             jpeg_quality: Some(u16::MAX),
             block_size: u32::MAX,
             area: [u32::MAX; 4],
+            page_geometry: PageGeometry::Scanner,
+            paper_size: StandardSize::Letter,
         },
         info: JobInfo {
             origin: Origin::Daemon,
@@ -1248,6 +1251,54 @@ fn job_params_come_from_the_para_request() {
     assert_eq!(p.area, [0, 0, 5100, 8400]);
     let raw = JobParams::from_para(&ParaParams::us_legal(300, ImageFormat::Raw));
     assert_eq!(raw.jpeg_quality, None);
+    // A request that asks the scanner to straighten and crop is its
+    // geometry; one that does not is the whole frame until the job says
+    // otherwise.
+    assert_eq!(p.page_geometry, PageGeometry::Scanner);
+    let frame = ParaParams {
+        skew: false,
+        crop: false,
+        ..ParaParams::us_legal(300, ImageFormat::Jpeg { quality: 50 })
+    };
+    let q = JobParams::from_para(&frame);
+    assert_eq!(
+        (q.page_geometry, q.paper_size),
+        (PageGeometry::None, StandardSize::Letter)
+    );
+    let q = q.with_geometry(PageGeometry::Mac, StandardSize::A4);
+    assert_eq!(
+        (q.page_geometry, q.paper_size),
+        (PageGeometry::Mac, StandardSize::A4)
+    );
+}
+
+#[test]
+fn the_page_geometry_is_recorded_and_an_older_manifest_reads_as_scanner() {
+    let scratch = Scratch::new("spool-geometry");
+    let params = params().with_geometry(PageGeometry::Mac, StandardSize::Legal);
+    let spool = Spool::create(
+        &scratch.path("spool"),
+        "job-1",
+        started(),
+        params,
+        info(&scratch.path("out")),
+        roomy(),
+    )
+    .unwrap();
+    let text = spool.manifest().to_json();
+    let back = Manifest::from_json(&text).unwrap();
+    assert_eq!(back.params, params);
+    // A manifest written before the keys existed: processed as it was then.
+    let mut doc: Value = serde_json::from_str(&text).unwrap();
+    let p = doc["params"].as_object_mut().unwrap();
+    p.remove("page_geometry");
+    p.remove("paper_size");
+    let old = Manifest::from_json(&doc.to_string()).unwrap();
+    assert_eq!(old.params.page_geometry, PageGeometry::Scanner);
+    assert_eq!(old.params.paper_size, StandardSize::Letter);
+    // An unknown value is refused, not guessed.
+    doc["params"]["page_geometry"] = Value::from("sideways");
+    assert!(Manifest::from_json(&doc.to_string()).is_err());
 }
 
 // ---- opening a job an earlier run left behind (items 3 and 4) -----------------------------

@@ -61,6 +61,21 @@
 //! staging file before it is published; a failure to set them is one warning
 //! (no path, no text) and the document is published anyway.
 //!
+//! # Page geometry
+//!
+//! With `page_geometry` `mac` (as the job's manifest records it; a job from
+//! before the setting is `scanner`), every sheet is first placed on its
+//! page ([`crate::pipeline::place`], `Job::place_sheets`): from then on the
+//! blank check, Vision, the readers and the page pictures read the rendered
+//! page, and a page stored as received shows the scanner's JPEG drawn
+//! through the placement. A sheet that cannot be placed is processed as
+//! scanned. One line per sheet, numbers only. Each placed side is bound to
+//! the SHA-256 of the file bytes it was placed from: when the PDF is built
+//! the side file is read again, and if its bytes are no longer those, the
+//! job fails and keeps its spool (as for a side file whose length is no
+//! longer the recorded one) rather than publish a JPEG the page was not
+//! made from. A side dropped as blank lets go of its rendered page at once.
+//!
 //! # Blank sides
 //!
 //! Every completed side is first judged by the pixel rule of [`crate::blank`]
@@ -158,10 +173,11 @@ use crate::imageio::DecodedImage;
 use crate::namegen::{Failure as NameFailure, NameModel};
 use crate::orient;
 use crate::pdf::meta::Metadata;
-use crate::pipeline::PreparedPage;
 use crate::pipeline::cli::{
     PageSettings, Pictures, Recognize, RunError, prepare_pages, write_document,
 };
+use crate::pipeline::place::{self, Placed};
+use crate::pipeline::{Original, PreparedPage};
 use crate::progress::Tracker;
 use crate::publish::{PublishError, Staging};
 use crate::reader::Reader;
@@ -230,6 +246,49 @@ impl BlankCheck {
     }
 }
 
+/// Who finds, straightens and fits each sheet onto its page
+/// (`page_geometry`, `--page-geometry`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PageGeometry {
+    /// The scanner returns its whole frame (no deskew, crop or paper-end
+    /// detection) and scand places each sheet itself
+    /// ([`crate::geometry`]), on the `paper_size` page when it fits.
+    #[default]
+    Mac,
+    /// The scanner straightens and crops each side; nothing more is done.
+    Scanner,
+    /// The scanner's whole frame, as it is.
+    None,
+}
+
+impl PageGeometry {
+    /// `mac`, `scanner` or `none`.
+    ///
+    /// # Errors
+    /// A message for any other text.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        match text {
+            "mac" => Ok(Self::Mac),
+            "scanner" => Ok(Self::Scanner),
+            "none" => Ok(Self::None),
+            other => Err(format!(
+                "must be \"mac\", \"scanner\" or \"none\", got {other:?}"
+            )),
+        }
+    }
+
+    /// The word for it on the command line, in the configuration and in
+    /// the manifest.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Mac => "mac",
+            Self::Scanner => "scanner",
+            Self::None => "none",
+        }
+    }
+}
+
 /// What the pixel rule says of a side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pixels {
@@ -266,6 +325,10 @@ type Sorted = (
     HashMap<usize, reuse::Digest>,
     HashMap<usize, Measured>,
 );
+
+/// The kept pages' bytes for the pipeline, for each page placed by the page geometry the
+/// scanner's JPEG and where it goes ([`Job::kept_pages`]).
+type KeptPages = (Vec<Vec<u8>>, Vec<Option<Original>>);
 
 /// What the blank check decided.
 #[derive(Default)]
@@ -382,6 +445,7 @@ pub fn finish(
         abandoned_before: crate::vision::watch::abandoned(),
         cleanup_ok: false,
         hidden: Vec::new(),
+        placed: HashMap::new(),
     };
     for warning in warnings {
         job.warn(warning);
@@ -486,6 +550,75 @@ struct Job<'a, 'e> {
     /// a message, so however many names were taken, at most three are kept.
     /// Empty for any other name. See [`Job::scrub`].
     hidden: Vec<String>,
+    /// With `page_geometry` `mac`, each side whose sheet was placed on its
+    /// page ([`crate::pipeline::place`]), by index: the rendered page every
+    /// later stage reads ([`Job::page_bytes`]), where the scanner's JPEG
+    /// goes on it, and the digest of the side file it was placed from. A
+    /// side not here is read as scanned.
+    placed: HashMap<usize, PlacedSide>,
+}
+
+/// A side placed on its page, bound to the bytes it was placed from.
+struct PlacedSide {
+    /// The rendered page
+    /// and the placement.
+    placed: Placed,
+    /// The SHA-256 of the side file's bytes placement read.
+    source: reuse::Digest,
+}
+
+/// A sheet's frames read for placement: the front's bytes and digest, and
+/// the back's when the sheet has one.
+type SheetFrames = ((Vec<u8>, reuse::Digest), Option<(Vec<u8>, reuse::Digest)>);
+
+/// The frames of a chunk of sheets ([`read_frames`]): those read, by
+/// position in the chunk, and those that could not be, with why.
+type ChunkFrames = (Vec<(usize, SheetFrames)>, Vec<(usize, String)>);
+
+/// The digests of a sheet's front and back side files as placement read
+/// them.
+type SheetDigests = (reuse::Digest, Option<reuse::Digest>);
+
+/// The frames of `chunk`'s sheets (front, optional back) read with `read`,
+/// each with the SHA-256 of its bytes; a sheet one of whose sides could not
+/// be read is listed with why (a kind, no path). `stopping` is asked before
+/// every read: once it says so, nothing more is read and `None` comes back.
+fn read_frames(
+    chunk: &[(SideRecord, Option<SideRecord>)],
+    read: &dyn Fn(&SideRecord) -> io::Result<Vec<u8>>,
+    stopping: &dyn Fn() -> bool,
+) -> Option<ChunkFrames> {
+    let mut frames = Vec::with_capacity(chunk.len());
+    let mut unread = Vec::new();
+    let one = |side: &SideRecord| -> Option<io::Result<(Vec<u8>, reuse::Digest)>> {
+        if stopping() {
+            return None;
+        }
+        Some(read(side).map(|bytes| {
+            let digest = reuse::digest(&bytes);
+            (bytes, digest)
+        }))
+    };
+    for (k, (front, back)) in chunk.iter().enumerate() {
+        let front = match one(front)? {
+            Ok(front) => front,
+            Err(e) => {
+                unread.push((k, format!("a side could not be read ({})", e.kind())));
+                continue;
+            }
+        };
+        let back = match back.as_ref().map(one) {
+            None => None,
+            Some(None) => return None,
+            Some(Some(Ok(back))) => Some(back),
+            Some(Some(Err(e))) => {
+                unread.push((k, format!("a side could not be read ({})", e.kind())));
+                continue;
+            }
+        };
+        frames.push((k, (front, back)));
+    }
+    Some((frames, unread))
 }
 
 impl Job<'_, '_> {
@@ -561,8 +694,17 @@ impl Job<'_, '_> {
         self.spool.manifest().job_id.clone()
     }
 
-    /// Blank detection, the page pipeline and publishing. Returns what became
-    /// of the document and the indices of the sides dropped, and why.
+    /// A stop was asked for before anything was dropped: said, and the job
+    /// is left for the next start.
+    fn deferred(&mut self) -> (Document, Dropped) {
+        self.say("stopping: processing is left for the next start");
+        (NoDocument::Deferred.into(), Dropped::default())
+    }
+
+    /// The page geometry ([`Job::place_sheets`]), blank detection, the page
+    /// pipeline and publishing. Returns what became of the document and the
+    /// indices of the sides dropped, and why.
+    #[allow(clippy::too_many_lines)] // the job's phases in order
     fn process(
         &mut self,
         incomplete: bool,
@@ -572,8 +714,7 @@ impl Job<'_, '_> {
         clock: Instant,
     ) -> (Document, Dropped) {
         if self.stopping() {
-            self.say("stopping: processing is left for the next start");
-            return (NoDocument::Deferred.into(), Dropped::default());
+            return self.deferred();
         }
         if let Err(why) = self.check_sides() {
             self.say(&format!("could not publish: {why}"));
@@ -585,6 +726,11 @@ impl Job<'_, '_> {
             return (NoDocument::Failed(why).into(), Dropped::default());
         }
         self.attempt_open = true;
+        // Each sheet on its page first: everything after reads the pages.
+        self.place_sheets();
+        if self.stopping() {
+            return self.deferred();
+        }
         let checking = Instant::now();
         let checked = self.drop_blank_sides(recognize);
         self.say(&format!(
@@ -605,13 +751,15 @@ impl Job<'_, '_> {
         // A stop asked for during the check: what it found may be partial,
         // so nothing is dropped or recorded; the next start checks again.
         if self.stopping() {
-            self.say("stopping: processing is left for the next start");
-            return (NoDocument::Deferred.into(), Dropped::default());
+            return self.deferred();
         }
         let dropped = Dropped {
             blank,
             show_through,
         };
+        // A dropped side's rendered pages are never read again:
+        // let them go now rather than hold them to the end of the job.
+        self.placed.retain(|index, _| !dropped.contains(*index));
         if let Err(e) = self
             .spool
             .mark_dropped(&dropped.blank, &dropped.show_through)
@@ -677,6 +825,129 @@ impl Job<'_, '_> {
         (document, dropped)
     }
 
+    /// The bytes the blank check's pixel rule and every reader read for
+    /// `side` (Vision in the blank check and in the pipeline, the
+    /// show-through check, the page and block readers): its
+    /// rendered page when its sheet was placed, else the side file.
+    fn page_bytes(&self, side: &SideRecord) -> io::Result<Vec<u8>> {
+        if let Some(placed) = self.placed.get(&side.index) {
+            return Ok(placed.placed.read_page().to_vec());
+        }
+        self.spool.read_side(side)
+    }
+
+    /// With `page_geometry` `mac` (as the job's manifest records it; a job
+    /// from before the setting is `scanner`): every sheet of the completed
+    /// sides placed on its page ([`place::place_sheets`]; the two faces of
+    /// a sheet that pairs, [`crate::spool::sheet_pairs`], together, any
+    /// other side alone), a few sheets at a time. One line per sheet:
+    /// its sides, the page's size class (or `natural`), what it contains,
+    /// the angle, the reduction, the padding rows; or why it could not be
+    /// placed, and then its sides are processed as scanned (as with
+    /// `none`). Never fails the job. Each placed side keeps the digest of
+    /// the bytes it was placed from ([`PlacedSide`]). A stop, checked before each chunk of sheets,
+    /// before every side file read and after each chunk is placed, ends the
+    /// step at once and leaves the sheets not placed as scanned (the caller
+    /// defers the job).
+    #[allow(clippy::too_many_lines)] // the placement's steps in order
+    fn place_sheets(&mut self) {
+        let params = self.spool.manifest().params;
+        if params.page_geometry != PageGeometry::Mac {
+            return;
+        }
+        let placing = Instant::now();
+        let sides: Vec<SideRecord> = self.spool.completed().cloned().collect();
+        let pairs = crate::spool::sheet_pairs(&self.spool.manifest().sides).pairs;
+        let mut sheets: Vec<(SideRecord, Option<SideRecord>)> = Vec::new();
+        for side in &sides {
+            if pairs.iter().any(|&(_, back)| back == side.index) {
+                continue;
+            }
+            let back = pairs
+                .iter()
+                .find(|&&(front, _)| front == side.index)
+                .and_then(|&(_, back)| sides.iter().find(|s| s.index == back));
+            sheets.push((side.clone(), back.cloned()));
+        }
+        let threads = self.settings.workers.min(place::MAX_THREADS);
+        let (dpi, target) = (self.settings.dpi, params.paper_size);
+        let stop = self.settings.stop;
+        let stopping = move || stop.is_some_and(|s| s.load(Ordering::SeqCst));
+        for chunk in sheets.chunks(2 * place::MAX_THREADS) {
+            let read = |s: &SideRecord| self.spool.read_side(s);
+            // A stop before the chunk or between its reads: no more.
+            let Some((frames, unread)) = read_frames(chunk, &read, &stopping) else {
+                return;
+            };
+            let input: Vec<place::Sheet<'_>> = frames
+                .iter()
+                .map(|(_, ((f, _), b))| place::Sheet {
+                    front: f,
+                    back: b.as_ref().map(|(b, _)| b.as_slice()),
+                })
+                .collect();
+            let outcomes = place::place_sheets(&input, dpi, target, threads, self.settings.stop);
+            drop(input);
+            // A stop while the chunk was placed: the job is deferred, and
+            // nothing of it is kept.
+            if self.stopping() {
+                return;
+            }
+            let mut done: Vec<(usize, place::Outcome, Option<SheetDigests>)> = frames
+                .into_iter()
+                .zip(outcomes)
+                .map(|((k, ((_, front), back)), outcome)| {
+                    (k, outcome, Some((front, back.map(|(_, d)| d))))
+                })
+                .chain(
+                    unread
+                        .into_iter()
+                        .map(|(k, why)| (k, place::Outcome::Failed(why), None)),
+                )
+                .collect();
+            done.sort_by_key(|(k, ..)| *k);
+            for (k, outcome, digests) in done {
+                let (front, back) = &chunk[k];
+                let which = match back {
+                    Some(back) => format!(
+                        "sheet {} (sides {} and {})",
+                        front.sheet, front.index, back.index
+                    ),
+                    None => format!("sheet {} (side {})", front.sheet, front.index),
+                };
+                match (outcome, digests) {
+                    (place::Outcome::Placed(sheet), Some((front_source, back_source))) => {
+                        self.say(&format!("page geometry: {which}: {}", sheet.report));
+                        let place::PlacedSheet {
+                            front: f, back: b, ..
+                        } = *sheet;
+                        self.placed.insert(
+                            front.index,
+                            PlacedSide {
+                                placed: f,
+                                source: front_source,
+                            },
+                        );
+                        if let (Some(side), Some(placed), Some(source)) = (back, b, back_source) {
+                            self.placed
+                                .insert(side.index, PlacedSide { placed, source });
+                        }
+                    }
+                    (place::Outcome::Failed(why), _) => self.say(&format!(
+                        "page geometry: {which}: could not be placed ({why}); processed as scanned"
+                    )),
+                    // Not started (a stop), or a sheet that was never read,
+                    // which is only ever failed.
+                    _ => {}
+                }
+            }
+        }
+        self.say(&format!(
+            "timings: page geometry {:.2} s",
+            placing.elapsed().as_secs_f64()
+        ));
+    }
+
     /// The sides to drop: those the pixel rule calls blank and, except with
     /// `--blank-check pixels`, that Vision finds no text on; with
     /// `--blank-check show-through` (and `--bleed-through remove`) also
@@ -705,7 +976,7 @@ impl Job<'_, '_> {
         let show_through = self.settings.blank_check == BlankCheck::ShowThrough
             && self.settings.bleed_through == bleed::Setting::Remove;
         let verdicts = judge_sides(
-            &self.spool,
+            &|side| self.page_bytes(side).map_err(|e| e.to_string()),
             &sides,
             &params,
             show_through,
@@ -902,7 +1173,7 @@ impl Job<'_, '_> {
                 .iter()
                 .filter_map(|&i| sides.iter().find(|s| s.index == i))
             {
-                match self.spool.read_side(side) {
+                match self.page_bytes(side) {
                     Ok(bytes) => {
                         images.push(bytes);
                         readable.push(side.index);
@@ -1079,32 +1350,34 @@ impl Job<'_, '_> {
             return sheet
                 .map(|_| show_through::SideCheck::without_counts(show_through::Check::NoWords));
         }
+        // Each side's page as the readers read it (the bytes the pixel rule
+        // judged too).
         let mut files = Vec::with_capacity(2);
         for index in sheet {
             let read = sides
                 .iter()
                 .find(|s| s.index == index)
                 .ok_or_else(|| "no such side".to_owned())
-                .and_then(|side| self.spool.read_side(side).map_err(|e| e.to_string()));
+                .and_then(|side| self.page_bytes(side).map_err(|e| e.to_string()));
             match read {
                 Ok(bytes) => files.push(bytes),
                 Err(_) => return not_judged("a side could not be read"),
             }
         }
-        // The verdict is of the bytes Vision read and the pixel rule judged,
-        // or of nothing.
+        // The verdict is of the bytes Vision read and the pixel rule
+        // judged, or of nothing.
         let read_as = [front_read, back_read];
         let same = files
             .iter()
             .zip(sheet)
             .zip(read_as)
             .all(|((bytes, index), read)| {
-                let now = reuse::digest(bytes);
-                now == *read
+                let digest = reuse::digest(bytes);
+                digest == *read
                     && found
                         .judged_bytes
                         .get(&index)
-                        .is_none_or(|judged| *judged == now)
+                        .is_none_or(|judged| *judged == digest)
             });
         if !same {
             return not_judged("a side changed since it was read");
@@ -1380,6 +1653,48 @@ impl Job<'_, '_> {
         )
     }
 
+    /// The pages of the `kept` sides for the pipeline: as placed (handed
+    /// over, not copied) or as scanned; and for a placed page the scanner's
+    /// JPEG and where it goes (empty when no page was placed). A placed
+    /// side's file must still be the bytes it was placed from.
+    ///
+    /// # Errors
+    /// Which side could not be read, and why; or which placed side's file
+    /// changed since it was placed (the job fails and the spool is kept, as
+    /// for a side file whose length changed).
+    fn kept_pages(&mut self, kept: &[SideRecord]) -> Result<KeptPages, String> {
+        let mut images = Vec::with_capacity(kept.len());
+        let mut originals: Vec<Option<Original>> = Vec::with_capacity(kept.len());
+        for side in kept {
+            let read = |e: io::Error| format!("side {}: {e}", side.index);
+            let scanned = self.spool.read_side(side).map_err(read)?;
+            let changed = |how: &str| {
+                format!(
+                    "side {}: the side file is not the one its page was {how} from \
+                     (it changed since it was read)",
+                    side.index
+                )
+            };
+            if let Some(PlacedSide { placed, source }) = self.placed.remove(&side.index) {
+                if reuse::digest(&scanned) != source {
+                    return Err(changed("placed"));
+                }
+                originals.push(Some(Original {
+                    jpeg: scanned,
+                    placement: placed.placement,
+                }));
+                images.push(placed.page);
+            } else {
+                originals.push(None);
+                images.push(scanned);
+            }
+        }
+        if originals.iter().all(Option::is_none) {
+            originals.clear();
+        }
+        Ok((images, originals))
+    }
+
     /// Run the page pipeline on the kept sides and publish the PDF.
     fn publish(
         &mut self,
@@ -1390,14 +1705,7 @@ impl Job<'_, '_> {
         started: DateTime<FixedOffset>,
         clock: Instant,
     ) -> Result<Document, RunError> {
-        let mut images = kept
-            .iter()
-            .map(|side| {
-                self.spool
-                    .read_side(side)
-                    .map_err(|e| format!("side {}: {e}", side.index))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let (mut images, originals) = self.kept_pages(kept)?;
         let settings = self.settings;
         let bleed_through = self.pairing(kept);
         let pages = prepare_pages(
@@ -1461,6 +1769,7 @@ impl Job<'_, '_> {
         write_document(
             &mut staged,
             &images,
+            &originals,
             &pages,
             settings.dpi,
             settings.strict,
@@ -1766,12 +2075,13 @@ fn measures(measured: &Measured, params: &blank::Params) -> Vec<String> {
 
 /// The pixel rule ([`judge`]) on every side of `sides`, one verdict per side
 /// in their order, or why a side could not be judged. The sides are read
-/// from `spool` here, one after another, and judged (a decode and a
-/// thumbnail each) on up to `workers` threads, each once its decode memory
-/// fits the admission limit ([`judging`]). Once `stop` is set no more side
-/// is read, and the sides not judged say so. `show_through` as [`judge`].
+/// with `read` here (the page as placed, or the side file), one after
+/// another, and judged (a decode and a thumbnail each) on up to `workers`
+/// threads, each once its decode memory fits the admission limit
+/// ([`judging`]). Once `stop` is set no more side is read, and the sides
+/// not judged say so. `show_through` as [`judge`].
 fn judge_sides(
-    spool: &Spool,
+    read: &dyn Fn(&SideRecord) -> Result<Vec<u8>, String>,
     sides: &[SideRecord],
     params: &blank::Params,
     show_through: bool,
@@ -1780,7 +2090,7 @@ fn judge_sides(
 ) -> Vec<Result<Judgement, String>> {
     judging::judge_sides_with(
         sides,
-        &mut |side| spool.read_side(side).map_err(|e| e.to_string()),
+        &mut |side| read(side),
         &|bytes| judge(bytes, params, show_through),
         &judging::decode_weight,
         judging::Budgets::DEFAULT,

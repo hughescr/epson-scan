@@ -114,6 +114,7 @@ pub mod compact;
 pub mod crop;
 mod lane;
 mod pages;
+pub mod place;
 mod pool;
 pub mod rows;
 pub mod sheets;
@@ -3874,6 +3875,17 @@ where
     write_pdf_stored(out, images, &stored, pages, dpi, metadata)
 }
 
+/// The scanner's JPEG of a page whose sheet [`crate::geometry`] placed, as
+/// received, and where it goes on the page ([`pdf::Placement`]): what the
+/// page shows when its picture is stored as received ([`Stored::Original`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Original {
+    /// The JPEG file as the scanner sent it.
+    pub jpeg: Vec<u8>,
+    /// The rendered page's size and the map onto it.
+    pub placement: pdf::Placement,
+}
+
 /// [`write_pdf_with_metadata`] with each page's picture stored as `stored[i]`
 /// says ([`crate::pageimage`]): the scan as received, a re-encoded image, or
 /// layers. The text layer is the same whatever the picture; its content
@@ -3899,6 +3911,39 @@ where
     W: Write,
     B: AsRef<[u8]>,
 {
+    write_pdf_placed(out, images, &[], stored, pages, dpi, metadata)
+}
+
+/// [`write_pdf_stored`] where some pages were placed by
+/// [`crate::geometry`]: `images[i]` is then the rendered page (as the
+/// pipeline turned it upright, [`crate::orient`]), and `originals[i]` the
+/// scanner's JPEG with its placement. Where such a page's picture is the
+/// scan as received ([`Stored::Original`], or the replacement of a picture
+/// the writer refused), the scanner's JPEG is drawn untouched through the
+/// placement composed with the page's upright turn
+/// ([`PdfWriter::add_placed_page`]); every other picture is made from the
+/// rendered page. A placement the writer refuses (a validation error:
+/// nothing of it was written) is replaced by the rendered page, and the
+/// page's report says so ([`PageReport::picture_replaced`]). An empty
+/// `originals` places no page.
+///
+/// # Errors
+/// As [`write_pdf_stored`]; [`PipelineError::PageCount`] also if
+/// `originals` is neither empty nor one per page.
+#[allow(clippy::too_many_arguments)]
+pub fn write_pdf_placed<W, B>(
+    out: W,
+    images: &[B],
+    originals: &[Option<Original>],
+    stored: &[Stored],
+    pages: &[PreparedPage],
+    dpi: f64,
+    metadata: Metadata,
+) -> Result<(W, Vec<PageReport>), PipelineError>
+where
+    W: Write,
+    B: AsRef<[u8]>,
+{
     for count in [pages.len(), stored.len()] {
         if images.len() != count {
             return Err(PipelineError::PageCount {
@@ -3906,6 +3951,12 @@ where
                 got: count,
             });
         }
+    }
+    if !originals.is_empty() && originals.len() != images.len() {
+        return Err(PipelineError::PageCount {
+            expected: images.len(),
+            got: originals.len(),
+        });
     }
     let whole = |error| PipelineError::Pdf { page: None, error };
     // Content streams are compressed when any picture is re-encoded; a
@@ -3918,22 +3969,43 @@ where
     let mut reports = Vec::with_capacity(pages.len());
     for (page, ((image, prepared), stored)) in images.iter().zip(pages).zip(stored).enumerate() {
         let lines = &prepared.lines;
-        let original = pdf::Page {
+        let placed = originals.get(page).and_then(Option::as_ref);
+        // The scan as received: the scanner's JPEG placed on the rendered
+        // page, or the page's own JPEG. Where the writer refuses the
+        // placement (which a plan never makes: nothing of it was written),
+        // the rendered page is written instead and the page's picture
+        // counts as replaced (the second value).
+        let own = pdf::Page {
             jpeg: image.as_ref(),
             dpi,
             lines,
         };
+        let as_received = |writer: &mut PdfWriter<W>| match placed {
+            Some(original) => match writer.add_placed_page(
+                &pdf::Page {
+                    jpeg: &original.jpeg,
+                    dpi,
+                    lines,
+                },
+                &original.placement,
+                orient::stored_orientation(image.as_ref()),
+            ) {
+                Err(e) if e.is_validation() => (writer.add_page(&own), true),
+                other => (other, false),
+            },
+            None => (writer.add_page(&own), false),
+        };
         let written = match stored {
-            Stored::Original => writer.add_page(&original),
-            Stored::Recompressed(image) => writer.add_picture_page(image, dpi, lines),
-            Stored::Layered(layers) => writer.add_layered_page(layers, dpi, lines),
+            Stored::Original => as_received(&mut writer),
+            Stored::Recompressed(image) => (writer.add_picture_page(image, dpi, lines), false),
+            Stored::Layered(layers) => (writer.add_layered_page(layers, dpi, lines), false),
         };
         // A rejected picture wrote nothing: the page gets the scan.
         let (written, replaced) = match written {
-            Err(e) if e.is_validation() && *stored != Stored::Original => {
-                (writer.add_page(&original), true)
+            (Err(e), _) if e.is_validation() && *stored != Stored::Original => {
+                (as_received(&mut writer).0, true)
             }
-            other => (other, false),
+            other => other,
         };
         let report = written.map_err(|error| PipelineError::Pdf {
             page: Some(page),

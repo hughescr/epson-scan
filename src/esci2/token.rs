@@ -959,18 +959,223 @@ pub struct AcquisitionArea {
 
 /// Parameters of the prototype's `PARA` payload: duplex ADF, skew
 /// correction, crop, 24-bit colour.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParaParams {
     pub dpi: u32,
     pub format: ImageFormat,
     /// Block size of `IMG ` data transfers.
     pub block_size: u32,
     pub area: AcquisitionArea,
+    /// Ask the scanner to straighten each side (the `SKEW` flag).
+    pub skew: bool,
+    /// Ask the scanner to trim each side to the sheet (the `CRP ` flag);
+    /// without it the scanner returns the whole acquisition area.
+    pub crop: bool,
+    /// Further four-byte codes for the `ADF` run, after `DPLX`, `SKEW` and
+    /// `CRP ` (diagnostic; each must pass [`check_adf_flag`]). Empty in
+    /// production.
+    pub adf_flags: Vec<[u8; 4]>,
+    /// Further whole tokens appended after `#ACQ` (diagnostic; must pass
+    /// [`check_para_extra`]). Empty in production.
+    pub extra: Vec<u8>,
+}
+
+/// The token names [`build_para`] always writes; [`check_para_extra`] refuses
+/// them, so an extra token can never repeat one.
+pub const OWN_PARA_TOKENS: [[u8; 3]; 8] = [
+    *b"ADF", *b"COL", *b"FMT", *b"JPG", *b"RSM", *b"RSS", *b"BSZ", *b"ACQ",
+];
+
+/// Most bytes of [`ParaParams::extra`].
+pub const MAX_PARA_EXTRA: usize = 256;
+
+/// Most codes in [`ParaParams::adf_flags`].
+pub const MAX_ADF_FLAGS: usize = 8;
+
+/// Whether `code` can stand in the `ADF` run of a `PARA` request as a plain
+/// four-byte code: an uppercase ASCII letter, then uppercase letters or
+/// digits, then only trailing space padding (`PEDT`, `LDF `). Anything else
+/// is refused, because under the item grammar a lowercase `d`, `i`, `x` or
+/// `h` first byte starts a number or a length-prefixed blob that would
+/// swallow the bytes after it (`h008` takes the next `#COLC024`). The code
+/// is also decoded with the item grammar and must read back as exactly one
+/// code. `DPLX`, `SKEW` and `CRP `, which the request already controls, are
+/// refused.
+///
+/// # Errors
+/// Why the code is refused.
+pub fn check_adf_flag(code: [u8; 4]) -> Result<(), &'static str> {
+    if !code.iter().all(|b| is_name_byte(*b)) {
+        return Err("must be four printable ASCII characters without '#'");
+    }
+    let unpadded = code.iter().position(|b| *b == b' ').unwrap_or(4);
+    let plain = code[0].is_ascii_uppercase()
+        && code[..unpadded]
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        && code[unpadded..].iter().all(|b| *b == b' ');
+    if !plain {
+        return Err(
+            "must be an uppercase letter, then uppercase letters or digits, then only \
+             trailing spaces",
+        );
+    }
+    if !matches!(item_at(&code, 0), Ok(Some((Item::Code(c), 4))) if c == code) {
+        return Err("does not read back as a single code");
+    }
+    if [*b"DPLX", *b"SKEW", *b"CRP "].contains(&code) {
+        return Err("DPLX, SKEW and CRP are already set by the scan request");
+    }
+    Ok(())
+}
+
+/// Whether `codes` can follow `DPLX`, `SKEW` and `CRP ` in the `ADF` run: at
+/// most [`MAX_ADF_FLAGS`], each passing [`check_adf_flag`], none twice.
+///
+/// # Errors
+/// Why the list is refused.
+pub fn check_adf_flags(codes: &[[u8; 4]]) -> Result<(), String> {
+    if codes.len() > MAX_ADF_FLAGS {
+        return Err(format!("has more than {MAX_ADF_FLAGS} codes"));
+    }
+    for (i, code) in codes.iter().enumerate() {
+        let text = String::from_utf8_lossy(code);
+        check_adf_flag(*code).map_err(|why| format!("{text:?} {why}"))?;
+        if codes[..i].contains(code) {
+            return Err(format!("gives {text:?} twice"));
+        }
+    }
+    Ok(())
+}
+
+/// Whether the value of one extra token (the bytes after its three-byte
+/// name) decodes completely under the item grammar: a sequence of codes,
+/// `dNNN` decimals, `iNNNNNNN` integers and `xNNNNNNN` hex numbers that ends
+/// exactly at the end of the value. An `h` item (a length-prefixed blob) is
+/// refused, as it could take in the tokens after it.
+fn check_extra_value(value: &[u8]) -> Result<(), String> {
+    let mut pos = 0;
+    while pos < value.len() {
+        if value[pos] == b'h' {
+            return Err(format!(
+                "has an 'h' blob item at {pos}, which could swallow the tokens after it"
+            ));
+        }
+        match item_at(value, pos) {
+            Ok(Some((_, next))) => pos = next,
+            Ok(None) => break,
+            Err(e) => return Err(format!("has a value that does not decode: {e}")),
+        }
+    }
+    if pos == value.len() {
+        Ok(())
+    } else {
+        Err("has a value that does not end where its token ends".to_owned())
+    }
+}
+
+/// Whether `extra` is a run of well-formed tokens to append to a `PARA`
+/// request: at most [`MAX_PARA_EXTRA`] printable ASCII bytes, each token a
+/// `#`, three ASCII letters or digits, then a value of printable ASCII
+/// without `#` that decodes completely, within its own token, as a sequence
+/// of items (codes, `dNNN`, `iNNNNNNN`, `xNNNNNNN`; no `h` blob). A name of
+/// [`OWN_PARA_TOKENS`] or a name given twice is refused. Empty is allowed
+/// (nothing is appended). What the device does with a token the scan
+/// request does not normally set is not verified.
+///
+/// # Errors
+/// Why the text is refused.
+pub fn check_para_extra(extra: &[u8]) -> Result<(), String> {
+    if extra.len() > MAX_PARA_EXTRA {
+        return Err(format!("is longer than {MAX_PARA_EXTRA} characters"));
+    }
+    if extra.is_empty() {
+        return Ok(());
+    }
+    if let Some(i) = extra.iter().position(|b| !(0x20..=0x7e).contains(b)) {
+        return Err(format!(
+            "has a character that is not printable ASCII at {i}"
+        ));
+    }
+    if extra[0] != b'#' {
+        return Err("must start with '#'".to_owned());
+    }
+    let mut seen: Vec<[u8; 3]> = Vec::new();
+    for token in extra[1..].split(|b| *b == b'#') {
+        let Some(name) = token.first_chunk::<3>() else {
+            return Err("has a token shorter than '#' and a three-letter name".to_owned());
+        };
+        if !name.iter().all(u8::is_ascii_alphanumeric) {
+            return Err(format!(
+                "has a token name that is not three letters or digits: {:?}",
+                String::from_utf8_lossy(name)
+            ));
+        }
+        if OWN_PARA_TOKENS.contains(name) {
+            return Err(format!(
+                "repeats #{}, which the scan request already sets",
+                String::from_utf8_lossy(name)
+            ));
+        }
+        if seen.contains(name) {
+            return Err(format!("gives #{} twice", String::from_utf8_lossy(name)));
+        }
+        seen.push(*name);
+        check_extra_value(&token[3..])
+            .map_err(|why| format!("token #{} {why}", String::from_utf8_lossy(name)))?;
+    }
+    Ok(())
+}
+
+/// Whether `payload`, as [`build_para`] made it from `p`, decodes back to
+/// the expected tokens: the request's own tokens in order, the `ADF` run as
+/// exactly the expected codes, then each extra token intact.
+fn para_reads_back(payload: &[u8], p: &ParaParams) -> bool {
+    let mut expected_names: Vec<[u8; 3]> = vec![*b"ADF", *b"COL", *b"FMT"];
+    if matches!(p.format, ImageFormat::Jpeg { .. }) {
+        expected_names.push(*b"JPG");
+    }
+    expected_names.extend([*b"RSM", *b"RSS", *b"BSZ", *b"ACQ"]);
+    let mut adf: Vec<Item<'_>> = vec![Item::Code(*b"DPLX")];
+    if p.skew {
+        adf.push(Item::Code(*b"SKEW"));
+    }
+    if p.crop {
+        adf.push(Item::Code(*b"CRP "));
+    }
+    adf.extend(p.adf_flags.iter().map(|code| Item::Code(*code)));
+    let extras: Vec<&[u8]> = if p.extra.is_empty() {
+        Vec::new()
+    } else {
+        p.extra[1..].split(|b| *b == b'#').collect()
+    };
+    let Ok(tokens) = Tokens::new(payload).collect::<Result<Vec<_>, _>>() else {
+        return false;
+    };
+    if tokens.len() != expected_names.len() + extras.len() {
+        return false;
+    }
+    let (own, appended) = tokens.split_at(expected_names.len());
+    let own_ok = own
+        .iter()
+        .zip(&expected_names)
+        .all(|(token, name)| token.name == *name);
+    let adf_ok = own[0]
+        .value
+        .items()
+        .collect::<Result<Vec<_>, _>>()
+        .is_ok_and(|items| items == adf);
+    let extras_ok = appended
+        .iter()
+        .zip(&extras)
+        .all(|(token, text)| token.name[..] == text[..3] && token.value.bytes() == &text[3..]);
+    own_ok && adf_ok && extras_ok
 }
 
 impl ParaParams {
-    /// The prototype's choice: 8.5 x 14 in from the origin, 1 MiB blocks.
-    /// Width is rounded half up as JavaScript's `Math.round` does.
+    /// The prototype's choice: 8.5 x 14 in from the origin, 1 MiB blocks,
+    /// skew correction and crop on. Width is rounded half up as
+    /// JavaScript's `Math.round` does.
     #[must_use]
     pub fn us_legal(dpi: u32, format: ImageFormat) -> Self {
         let width = u32::try_from((u64::from(dpi) * 17).div_ceil(2)).unwrap_or(u32::MAX);
@@ -984,6 +1189,10 @@ impl ParaParams {
                 width,
                 height: dpi.saturating_mul(14),
             },
+            skew: true,
+            crop: true,
+            adf_flags: Vec::new(),
+            extra: Vec::new(),
         }
     }
 }
@@ -999,13 +1208,42 @@ fn int7(n: u32, field: &'static str) -> Result<[u8; 8], TokenError> {
 /// `#RSMdNNN#RSSdNNN` (`i` + 7 digits above 999 dpi), `#BSZi…` and
 /// `#ACQ` with four `i` + 7 digit numbers.
 ///
+/// The `ADF` token is a run of four-byte codes (`DPLX`, `SKEW`, `CRP `, the
+/// last padded with a space), so a flag that is off is left out whole:
+/// `#ADFDPLXSKEW#COL…`, `#ADFDPLXCRP #COL…` or `#ADFDPLX#COL…`. The
+/// diagnostic [`ParaParams::adf_flags`] follow in the same run
+/// (`#ADFDPLXSKEWCRP PEDT#COL…`), and [`ParaParams::extra`] is appended
+/// after `#ACQ`; both empty give the prototype's bytes.
+///
 /// # Errors
 /// [`TokenError::ValueOutOfRange`] for a JPEG quality outside 1 to 100, a
-/// resolution outside 1 to 9999999, or a block size or area value above
-/// 9999999.
+/// resolution outside 1 to 9999999, a block size or area value above
+/// 9999999, ADF flags that fail [`check_adf_flags`] (too many, one that fails
+/// [`check_adf_flag`], or one given twice), or extra tokens that fail
+/// [`check_para_extra`]. The finished payload is decoded again and must give
+/// the expected tokens (the `ADF` run as exactly the expected codes, the
+/// extras after `#ACQ` intact); if not, the same error.
 pub fn build_para(p: &ParaParams) -> Result<Vec<u8>, TokenError> {
-    let mut out = Vec::with_capacity(128);
-    out.extend_from_slice(b"#ADFDPLXSKEWCRP #COLC024");
+    if check_adf_flags(&p.adf_flags).is_err() {
+        return Err(TokenError::ValueOutOfRange { field: "adf flag" });
+    }
+    if check_para_extra(&p.extra).is_err() {
+        return Err(TokenError::ValueOutOfRange {
+            field: "extra parameters",
+        });
+    }
+    let mut out = Vec::with_capacity(128 + p.extra.len());
+    out.extend_from_slice(b"#ADFDPLX");
+    if p.skew {
+        out.extend_from_slice(b"SKEW");
+    }
+    if p.crop {
+        out.extend_from_slice(b"CRP ");
+    }
+    for code in &p.adf_flags {
+        out.extend_from_slice(code);
+    }
+    out.extend_from_slice(b"#COLC024");
     match p.format {
         ImageFormat::Jpeg { quality } => {
             if !(1..=100).contains(&quality) {
@@ -1034,6 +1272,12 @@ pub fn build_para(p: &ParaParams) -> Result<Vec<u8>, TokenError> {
     out.extend_from_slice(b"#ACQ");
     for n in [p.area.x, p.area.y, p.area.width, p.area.height] {
         out.extend_from_slice(&int7(n, "acquisition area")?);
+    }
+    out.extend_from_slice(&p.extra);
+    if !para_reads_back(&out, p) {
+        return Err(TokenError::ValueOutOfRange {
+            field: "scan request tokens",
+        });
     }
     Ok(out)
 }

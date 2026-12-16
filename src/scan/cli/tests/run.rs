@@ -12,15 +12,17 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, FixedOffset, TimeZone};
 
-use crate::esci2::session::ScanLimits;
 use crate::esci2::testutil::{
     Fake, Handle, ScanScript, Step, assert_released, can_steps, fin_steps, lock_refused,
     open_steps, sent, stat_paper_empty,
 };
 use crate::esci2::token::Side;
 use crate::esci2::transcript::Replay;
-use crate::scan::acquire::{acquire, scan_params};
+use crate::scan::acquire::{
+    DEFAULT_IDLE_POLL_MS, JPEG_QUALITY, acquire, scan_limits_for, scan_params_with,
+};
 use crate::scan::cli::{Hooks, run_with};
+use crate::scan::job::PageGeometry;
 use crate::scan::name::NoSuggestion;
 use crate::scan::outcome::{
     Document, EXIT_EMPTY_FEEDER, EXIT_FAILED, EXIT_OK, EXIT_PARTIAL, EXIT_SCAN_FAILED,
@@ -142,6 +144,11 @@ fn go_named(
     {
         list.extend(["--name-model".into(), "none".into()]);
     }
+    // The fixtures are pages, not the scanner's frames: placed as the
+    // scanner made them unless a test asks otherwise.
+    if !list.iter().any(|a| a == "--page-geometry") {
+        list.extend(["--page-geometry".into(), "scanner".into()]);
+    }
     let list = list.as_slice();
     let handle = RefCell::new(None);
     let connects = RefCell::new(Vec::new());
@@ -217,6 +224,17 @@ fn jam_after_two_sides() -> Vec<Step> {
         .reply(b"#typIMGA#errADF PJ  ", &[])
         .then(fin_steps())
         .raw()
+}
+
+/// The scan request [`go`] makes by default (`--page-geometry scanner`, the
+/// default quality), as a recorded transcript holds it.
+fn recorded_params() -> crate::esci2::token::ParaParams {
+    scan_params_with(
+        300,
+        PageGeometry::Scanner,
+        crate::geometry::StandardSize::Letter,
+        JPEG_QUALITY,
+    )
 }
 
 fn published_path(ran: &Ran) -> PathBuf {
@@ -835,8 +853,10 @@ fn endings() -> Vec<Ending> {
         ),
         (
             "stall",
-            // More empty polls in a row than the default limit allows.
-            (0..=ScanLimits::default().max_idle_polls)
+            // More empty polls in a row than the limit at the default idle
+            // wait allows.
+            (0..=scan_limits_for(std::time::Duration::from_millis(DEFAULT_IDLE_POLL_MS))
+                .max_idle_polls)
                 .fold(base(), |s, _| s.reply(b"", &[]))
                 .then(fin_steps())
                 .raw(),
@@ -917,7 +937,7 @@ fn port_and_dpi_reach_the_scanner() {
         .expect("PARA payload");
     let text = String::from_utf8(para).unwrap();
     assert!(text.contains("#RSMd600#RSSd600"), "{text}");
-    assert!(text.contains("#FMTJPG #JPGd095"), "{text}");
+    assert!(text.contains("#FMTJPG #JPGd050"), "{text}");
     assert!(text.starts_with("#ADFDPLXSKEWCRP #COLC024"), "{text}");
     // The pipeline got the same resolution: 900 px at 600 dpi is 108 pt.
     let pdf = env.pdf(&format!("{DEFAULT_NAME}.pdf"));
@@ -937,6 +957,110 @@ fn port_and_dpi_reach_the_scanner() {
         .map(|o| f64::from(o.as_float().unwrap()))
         .collect();
     assert!((boxed[2] - 108.0).abs() < 0.01, "{boxed:?}");
+}
+
+#[test]
+fn the_page_geometry_and_paper_size_reach_the_para_request_and_the_manifest() {
+    for (flags, head, tail, recorded) in [
+        (
+            &["--page-geometry", "scanner"][..],
+            "#ADFDPLXSKEWCRP #COLC024",
+            "i0002550i0004200",
+            PageGeometry::Scanner,
+        ),
+        (
+            &["--page-geometry", "none", "--paper-size", "legal"],
+            "#ADFDPLX#COLC024",
+            "i0002550i0004200",
+            PageGeometry::None,
+        ),
+        (
+            &["--page-geometry", "mac", "--paper-size", "a4"],
+            "#ADFDPLX#COLC024",
+            "i0002550i0003508",
+            PageGeometry::Mac,
+        ),
+    ] {
+        let env = Env::new();
+        let vision = FakeVision::standard();
+        let mut extra = flags.to_vec();
+        extra.push("--keep-spool");
+        let ran = go(&env, &extra, complete(&[TEXT_A]), &vision);
+        assert_eq!(ran.code, EXIT_OK, "{}", ran.stderr);
+        let para = ran
+            .handle()
+            .requests()
+            .iter()
+            .filter(|(_, p)| p.len() > 8)
+            .map(|(_, p)| p[8..].to_vec())
+            .find(|body| body.starts_with(b"#ADF"))
+            .expect("PARA payload");
+        let text = String::from_utf8(para).unwrap();
+        assert!(text.starts_with(head), "{text}");
+        assert!(text.ends_with(tail), "{text}");
+        let dir = fs::read_dir(&env.spool)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(read_manifest(&dir).params.page_geometry, recorded);
+    }
+}
+
+#[test]
+fn the_scanner_jpeg_quality_reaches_the_para_request() {
+    let env = Env::new();
+    let vision = FakeVision::standard();
+    let ran = go(
+        &env,
+        &["--scanner-jpeg-quality", "80"],
+        complete(&[TEXT_A]),
+        &vision,
+    );
+    assert_eq!(ran.code, EXIT_OK, "{}", ran.stderr);
+    let para = ran
+        .handle()
+        .requests()
+        .iter()
+        .filter(|(_, p)| p.len() > 8)
+        .map(|(_, p)| p[8..].to_vec())
+        .find(|body| body.starts_with(b"#ADF"))
+        .expect("PARA payload");
+    let text = String::from_utf8(para).unwrap();
+    assert!(text.contains("#FMTJPG #JPGd080#RSMd300"), "{text}");
+}
+
+#[test]
+fn the_diagnostic_request_flags_reach_the_para_request() {
+    let env = Env::new();
+    let vision = FakeVision::standard();
+    let ran = go(
+        &env,
+        &[
+            "--scanner-adf-flag",
+            "PEDT",
+            "--scanner-para-extra",
+            "#PAGd000#LAMOFF ",
+        ],
+        complete(&[TEXT_A]),
+        &vision,
+    );
+    assert_eq!(ran.code, EXIT_OK, "{}", ran.stderr);
+    let para = ran
+        .handle()
+        .requests()
+        .iter()
+        .filter(|(_, p)| p.len() > 8)
+        .map(|(_, p)| p[8..].to_vec())
+        .find(|body| body.starts_with(b"#ADF"))
+        .expect("PARA payload");
+    let text = String::from_utf8(para).unwrap();
+    assert!(text.starts_with("#ADFDPLXSKEWCRP PEDT#COLC024"), "{text}");
+    assert!(
+        text.ends_with("#ACQi0000000i0000000i0002550i0004200#PAGd000#LAMOFF "),
+        "{text}"
+    );
 }
 
 #[test]
@@ -1139,7 +1263,7 @@ fn the_lookup_is_not_part_of_the_transcript() {
         &scratch.path("spool"),
         "replayed",
         started(),
-        JobParams::from_para(&scan_params(300)),
+        JobParams::from_para(&recorded_params()),
         crate::spool::test_info(&scratch.path("out")),
         crate::spool::test_limits(),
     )
@@ -1148,7 +1272,7 @@ fn the_lookup_is_not_part_of_the_transcript() {
     let done = acquire(
         &mut replay,
         &mut spool,
-        &scan_params(300),
+        &recorded_params(),
         crate::esci2::session::ScanLimits::default(),
         || {},
     );
@@ -1189,7 +1313,7 @@ fn record_writes_an_owner_only_transcript_that_replays_the_session() {
         &scratch.path("spool"),
         "replayed",
         started(),
-        JobParams::from_para(&scan_params(300)),
+        JobParams::from_para(&recorded_params()),
         crate::spool::test_info(&scratch.path("out")),
         crate::spool::test_limits(),
     )
@@ -1198,7 +1322,7 @@ fn record_writes_an_owner_only_transcript_that_replays_the_session() {
     let done = acquire(
         &mut replay,
         &mut spool,
-        &scan_params(300),
+        &recorded_params(),
         crate::esci2::session::ScanLimits::default(),
         || {},
     );

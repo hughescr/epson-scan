@@ -18,9 +18,10 @@ use crate::esci2::testutil::{
     Fake, Handle, ScanScript, assert_released, fin_steps, open_steps, sent, stat_paper_empty,
 };
 use crate::esci2::token::Side;
+use crate::geometry::StandardSize;
 use crate::progress::testkit::{Event as Seen, Recording, pages, sheets};
 use crate::progress::{Count, Kind, Outcome, Step, Tracker};
-use crate::scan::job::{BlankCheck, OnFailure};
+use crate::scan::job::{BlankCheck, OnFailure, PageGeometry};
 use crate::scan::outcome::{Document, Failure, JobResult, ScanEnd, SpoolFate};
 use crate::scan::scanner_name::Named;
 use crate::scan::testkit::{
@@ -111,6 +112,12 @@ impl Env {
             out_dir: out,
             spool_dir: scratch.path("spool"),
             dpi: 300,
+            // The scanner's own geometry: the fake sides are not frames.
+            page_geometry: PageGeometry::Scanner,
+            paper_size: StandardSize::Letter,
+            scanner_jpeg_quality: 95,
+            scanner_extras: crate::scan::acquire::RequestExtras::default(),
+            scanner_idle_poll: Duration::from_millis(50),
             keep_spool: false,
             on_failure: OnFailure::PublishPartial,
             blank_threshold: MAX_DARK_FRACTION,
@@ -771,6 +778,48 @@ fn an_unreachable_scanner_fails_the_job_and_leaves_no_spool() {
     assert_eq!(result.after_job(), None);
     assert!(env.out_names().is_empty());
     assert!(env.spools().is_empty(), "{:?}", env.spools());
+}
+
+#[test]
+fn the_geometry_and_diagnostic_request_settings_reach_the_para_request() {
+    // The scanner's geometry: deskew, crop, paper-end detection as asked,
+    // 14 in. scand's (`mac`, on A4): the whole frame, 3508 rows, no `PEDT`
+    // whatever `scanner_adf_flags` lists.
+    for (geometry, head, acq) in [
+        (
+            PageGeometry::Scanner,
+            "#ADFDPLXSKEWCRP PEDTLDF #COLC024",
+            "#ACQi0000000i0000000i0002550i0004200",
+        ),
+        (
+            PageGeometry::Mac,
+            "#ADFDPLXLDF #COLC024",
+            "#ACQi0000000i0000000i0002550i0003508",
+        ),
+    ] {
+        let mut env = Env::new();
+        env.settings.page_geometry = geometry;
+        env.settings.paper_size = StandardSize::A4;
+        env.settings.scanner_extras = crate::scan::acquire::RequestExtras {
+            adf_flags: vec![*b"PEDT", *b"LDF "],
+            para_extra: b"#PAGd000#eDCOFF ".to_vec(),
+        };
+        let stop = AtomicBool::new(false);
+        let ran = run(&env, &stop, Some(two_sides()));
+        let handle = ran.handle;
+        assert_eq!(done(ran.end).scan, ScanEnd::Complete, "{:?}", ran.log);
+        let para = handle
+            .expect("a scan session")
+            .requests()
+            .iter()
+            .filter(|(_, p)| p.len() > 8)
+            .map(|(_, p)| p[8..].to_vec())
+            .find(|body| body.starts_with(b"#ADF"))
+            .expect("PARA payload");
+        let text = String::from_utf8(para).unwrap();
+        assert!(text.starts_with(head), "{text}");
+        assert!(text.ends_with(&format!("{acq}#PAGd000#eDCOFF ")), "{text}");
+    }
 }
 
 #[test]

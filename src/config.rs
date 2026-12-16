@@ -18,6 +18,12 @@
 //! | `out_dir` | where PDFs go | `~/Desktop` |
 //! | `spool_dir` | job spools | `~/Library/Application Support/scand/spool` |
 //! | `dpi` | 200, 300 or 600 | 300 |
+//! | `page_geometry` | who finds, straightens and fits each sheet onto its page (`--page-geometry` of `scand scan`): `mac` (the scanner returns its whole frame, with no deskew, crop or paper-end detection, and scand places each sheet itself on an exact page, see [`crate::geometry`]), `scanner` (the scanner straightens and crops each side; nothing more is done) or `none` (the whole frame as it is) | `mac` |
+//! | `paper_size` | `letter`, `legal` or `a4` (`--paper-size`): with `mac` and `none` the length of the scan area (11 in, 14 in, or 297 mm: the rows of the page the geometry plans, 3508 at 300 dpi), so a longer sheet is cut off by the scanner at that length, and with `mac` the page each sheet is placed on; `scanner` always scans 14 in | `letter` |
+//! | `scanner_jpeg_quality` | the JPEG quality the scanner compresses each side at, 1 to 100 (`#JPGdNNN` of the scan request); lower makes each side smaller, which may let the scanner feed faster, but the readers and the stored page pictures get a more compressed image (`--scanner-jpeg-quality` of `scand scan`) | 50 |
+//! | `scanner_adf_flags` | further four-character codes for the `#ADF` run of the scan request, after `DPLX` (and `SKEW` and `CRP ` with `page_geometry` `scanner`) (an uppercase letter, then uppercase letters or digits, then trailing spaces only: `"PEDT"`, `"LDF "`); at most 8, none twice; `PEDT` (paper-end detection) is sent only with `page_geometry` `scanner`; diagnostic (`--scanner-adf-flag`, repeated) | none |
+//! | `scanner_para_extra` | further tokens appended to the scan request after `#ACQ`, such as `"#PAGd000#LAMOFF #eDCOFF "`: each `#`, three letters or digits and a printable value that reads completely within its own token as codes, `dNNN`, `iNNNNNNN` or `xNNNNNNN` items (never an `h` blob), at most 256 characters, no name twice and none the request already sets; what the scanner does with a token the request does not normally set is unverified on the device; diagnostic (`--scanner-para-extra`) | `""` |
+//! | `scanner_idle_poll_ms` | the wait before asking the scanner for image data again after it had none, 0 to 1000 ms; a scan with no progress for two minutes' worth of such polls ends as stalled (the limit is a number of consecutive empty answers, so its wall time depends on how fast the scanner answers); diagnostic (`--scanner-idle-poll-ms`) | 0 |
 //! | `status_poll_during_scan` | false makes the daemon send no eSCL status request from the moment a job starts until its end is taken (true, the default, polls every 2 s throughout); diagnostic, to see whether the polls disturb a scan | true |
 //! | `settle_seconds` | wait, before scanning, after paper is put into the feeder of a scanner that is already on the network (`--settle`) | 2 |
 //! | `appear_settle_seconds` | wait, before scanning, after the scanner first appears on the network with paper already loaded; 0 scans at once (`--appear-settle`) | 0 |
@@ -44,7 +50,7 @@
 //! | `shutdown_wait_seconds` | how long a stop waits for a running job (at most 600) | 600 |
 //! | `idle_unload_seconds` | `--idle-unload`: how long after the last job the job worker, and with it Apple Vision's model and the engine servers, stays loaded, 0 to 3600 (see [`crate::daemon::process_jobs`]) | 60 |
 //! | `max_side_mib` | the largest side, in MiB | 64 |
-//! | `max_job_mib` | the largest job (all its sides), in MiB | 4096 |
+//! | `max_job_mib` | the largest job (all its side files in the spool; not the pages processing holds in memory: with `page_geometry` `mac` the rendered page, about 1.6 MiB per Letter side at 300 dpi), in MiB | 4096 |
 //! | `max_sides` | the most sides in one job (at most 9999) | 400 |
 //! | `scan_deadline_seconds` | the longest one acquisition may take | 1800 |
 //! | `min_free_mib` | the least free space on the spool's disk, checked before and during a scan | 1024 |
@@ -80,6 +86,7 @@ use crate::daemon::Timing;
 use crate::daemon::jobs::JobSettings;
 use crate::discover::{DEFAULT_ESCI2_PORT, DEFAULT_ESCL_PORT};
 use crate::escl::pin::{Fingerprint, parse_fingerprint, to_hex};
+use crate::geometry::StandardSize;
 use crate::namegen::{self, InputMode, NameContext, NameInput, NameModel};
 use crate::notify::NotifyMode;
 use crate::orient;
@@ -101,9 +108,12 @@ use crate::reader::{
     DEFAULT_TIMEOUT, MAX_TIMEOUT_SECS, MIN_TIMEOUT_SECS, Reader, ReaderSpec, SpecOptions, distinct,
     parse_spec_with_engines,
 };
-use crate::scan::acquire::ADF_DPIS;
+use crate::scan::acquire::{
+    ADF_DPIS, DEFAULT_IDLE_POLL_MS, IDLE_POLL_MS, JPEG_QUALITIES, JPEG_QUALITY, RequestExtras,
+    parse_adf_flags, parse_para_extra,
+};
 use crate::scan::cli::DEFAULT_DPI;
-use crate::scan::job::{BlankCheck, OnFailure};
+use crate::scan::job::{BlankCheck, OnFailure, PageGeometry};
 use crate::spool::{MAX_SIDE_INDEX, SpoolLimits};
 use crate::tiebreak::Context;
 use crate::vision;
@@ -199,6 +209,12 @@ pub struct Raw {
     pub out_dir: Option<PathBuf>,
     pub spool_dir: Option<PathBuf>,
     pub dpi: Option<u32>,
+    pub page_geometry: Option<String>,
+    pub paper_size: Option<String>,
+    pub scanner_jpeg_quality: Option<u64>,
+    pub scanner_adf_flags: Option<Vec<String>>,
+    pub scanner_para_extra: Option<String>,
+    pub scanner_idle_poll_ms: Option<u64>,
     pub status_poll_during_scan: Option<bool>,
     pub settle_seconds: Option<f64>,
     pub appear_settle_seconds: Option<f64>,
@@ -247,7 +263,7 @@ pub struct Raw {
 }
 
 /// Every key the file knows, in the order the printed form lists them.
-const KNOWN_KEYS: [&str; 53] = [
+const KNOWN_KEYS: [&str; 59] = [
     "readers",
     "tiebreaks",
     "tiebreak_context",
@@ -256,6 +272,12 @@ const KNOWN_KEYS: [&str; 53] = [
     "out_dir",
     "spool_dir",
     "dpi",
+    "page_geometry",
+    "paper_size",
+    "scanner_jpeg_quality",
+    "scanner_adf_flags",
+    "scanner_para_extra",
+    "scanner_idle_poll_ms",
     "status_poll_during_scan",
     "settle_seconds",
     "appear_settle_seconds",
@@ -400,6 +422,12 @@ impl Raw {
                             .map_err(|_| bad(key, "is not a resolution"))?,
                     );
                 }
+                "page_geometry" => raw.page_geometry = Some(as_string(key, v)?),
+                "paper_size" => raw.paper_size = Some(as_string(key, v)?),
+                "scanner_jpeg_quality" => raw.scanner_jpeg_quality = Some(as_uint(key, v)?),
+                "scanner_adf_flags" => raw.scanner_adf_flags = Some(as_strings(key, v)?),
+                "scanner_para_extra" => raw.scanner_para_extra = Some(as_string(key, v)?),
+                "scanner_idle_poll_ms" => raw.scanner_idle_poll_ms = Some(as_uint(key, v)?),
                 "status_poll_during_scan" => raw.status_poll_during_scan = Some(as_bool(key, v)?),
                 "settle_seconds" => raw.settle_seconds = Some(as_number(key, v)?),
                 "appear_settle_seconds" => raw.appear_settle_seconds = Some(as_number(key, v)?),
@@ -472,6 +500,12 @@ impl Raw {
             out_dir: over.out_dir.or(self.out_dir),
             spool_dir: over.spool_dir.or(self.spool_dir),
             dpi: over.dpi.or(self.dpi),
+            page_geometry: over.page_geometry.or(self.page_geometry),
+            paper_size: over.paper_size.or(self.paper_size),
+            scanner_jpeg_quality: over.scanner_jpeg_quality.or(self.scanner_jpeg_quality),
+            scanner_adf_flags: over.scanner_adf_flags.or(self.scanner_adf_flags),
+            scanner_para_extra: over.scanner_para_extra.or(self.scanner_para_extra),
+            scanner_idle_poll_ms: over.scanner_idle_poll_ms.or(self.scanner_idle_poll_ms),
             status_poll_during_scan: over
                 .status_poll_during_scan
                 .or(self.status_poll_during_scan),
@@ -719,6 +753,23 @@ pub struct Config {
     pub out_dir: PathBuf,
     pub spool_dir: PathBuf,
     pub dpi: u32,
+    /// Who finds, straightens and fits each sheet (`page_geometry`).
+    pub page_geometry: PageGeometry,
+    /// The paper the scan area and, with [`PageGeometry::Mac`], the pages
+    /// are sized for (`paper_size`).
+    pub paper_size: StandardSize,
+    /// The JPEG quality the scanner compresses each side at, 1 to 100
+    /// (`scanner_jpeg_quality`).
+    pub scanner_jpeg_quality: u16,
+    /// Further codes for the `#ADF` run of the scan request, checked
+    /// (`scanner_adf_flags`; diagnostic).
+    pub scanner_adf_flags: Vec<String>,
+    /// Further tokens appended to the scan request, checked
+    /// (`scanner_para_extra`; diagnostic).
+    pub scanner_para_extra: String,
+    /// The wait between `IMG ` polls that bring nothing
+    /// (`scanner_idle_poll_ms`; diagnostic).
+    pub scanner_idle_poll: Duration,
     /// Whether the daemon asks the scanner for its status while a job runs
     /// (`status_poll_during_scan`; diagnostic).
     pub status_poll_during_scan: bool,
@@ -860,6 +911,45 @@ impl Config {
         let dpi = raw.dpi.unwrap_or(DEFAULT_DPI);
         if !ADF_DPIS.contains(&dpi) {
             return Err(bad("dpi", "must be 200, 300 or 600"));
+        }
+        let scanner_jpeg_quality = raw
+            .scanner_jpeg_quality
+            .map_or(Some(JPEG_QUALITY), |q| u16::try_from(q).ok())
+            .filter(|q| JPEG_QUALITIES.contains(q))
+            .ok_or_else(|| {
+                bad(
+                    "scanner_jpeg_quality",
+                    format!(
+                        "must be from {} to {}",
+                        JPEG_QUALITIES.start(),
+                        JPEG_QUALITIES.end()
+                    ),
+                )
+            })?;
+        let page_geometry = raw
+            .page_geometry
+            .as_deref()
+            .map_or(Ok(PageGeometry::default()), PageGeometry::parse)
+            .map_err(|why| bad("page_geometry", why))?;
+        let paper_size = raw
+            .paper_size
+            .as_deref()
+            .map_or(Ok(StandardSize::Letter), StandardSize::parse)
+            .map_err(|why| bad("paper_size", why))?;
+        let scanner_adf_flags = raw.scanner_adf_flags.unwrap_or_default();
+        parse_adf_flags(&scanner_adf_flags).map_err(|why| bad("scanner_adf_flags", why))?;
+        let scanner_para_extra = raw.scanner_para_extra.unwrap_or_default();
+        parse_para_extra(&scanner_para_extra).map_err(|why| bad("scanner_para_extra", why))?;
+        let scanner_idle_poll_ms = raw.scanner_idle_poll_ms.unwrap_or(DEFAULT_IDLE_POLL_MS);
+        if !IDLE_POLL_MS.contains(&scanner_idle_poll_ms) {
+            return Err(bad(
+                "scanner_idle_poll_ms",
+                format!(
+                    "must be from {} to {}",
+                    IDLE_POLL_MS.start(),
+                    IDLE_POLL_MS.end()
+                ),
+            ));
         }
         let settle_seconds = raw.settle_seconds.unwrap_or(DEFAULT_SETTLE_SECONDS);
         if !(settle_seconds.is_finite()
@@ -1141,6 +1231,12 @@ impl Config {
             out_dir,
             spool_dir,
             dpi,
+            page_geometry,
+            paper_size,
+            scanner_jpeg_quality,
+            scanner_adf_flags,
+            scanner_para_extra,
+            scanner_idle_poll: Duration::from_millis(scanner_idle_poll_ms),
             status_poll_during_scan: raw.status_poll_during_scan.unwrap_or(true),
             settle: Duration::from_secs_f64(settle_seconds),
             appear_settle: Duration::from_secs_f64(appear_settle_seconds),
@@ -1281,6 +1377,12 @@ impl Config {
             "out_dir": path(&self.out_dir),
             "spool_dir": path(&self.spool_dir),
             "dpi": self.dpi,
+            "page_geometry": self.page_geometry.name(),
+            "paper_size": self.paper_size.name(),
+            "scanner_jpeg_quality": self.scanner_jpeg_quality,
+            "scanner_adf_flags": self.scanner_adf_flags,
+            "scanner_para_extra": self.scanner_para_extra,
+            "scanner_idle_poll_ms": self.scanner_idle_poll.as_millis(),
             "status_poll_during_scan": self.status_poll_during_scan,
             "settle_seconds": self.settle.as_secs_f64(),
             "appear_settle_seconds": self.appear_settle.as_secs_f64(),
@@ -1363,6 +1465,16 @@ impl Config {
             out_dir: self.out_dir.clone(),
             spool_dir: self.spool_dir.clone(),
             dpi: self.dpi,
+            page_geometry: self.page_geometry,
+            paper_size: self.paper_size,
+            scanner_jpeg_quality: self.scanner_jpeg_quality,
+            scanner_extras: RequestExtras {
+                adf_flags: parse_adf_flags(&self.scanner_adf_flags)
+                    .map_err(|why| bad("scanner_adf_flags", why))?,
+                para_extra: parse_para_extra(&self.scanner_para_extra)
+                    .map_err(|why| bad("scanner_para_extra", why))?,
+            },
+            scanner_idle_poll: self.scanner_idle_poll,
             keep_spool: self.keep_spool,
             on_failure: self.on_failure,
             blank_threshold: self.blank_threshold,

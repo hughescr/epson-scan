@@ -6,9 +6,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use super::{Args, DEFAULT_DPI, DEFAULT_PORT, parse_args};
+use crate::geometry::StandardSize;
 use crate::namegen::{NameContext, NameModel};
 use crate::pipeline::DEFAULT_WORKERS;
-use crate::scan::job::{BlankCheck, OnFailure};
+use crate::scan::acquire::RequestExtras;
+use crate::scan::job::{BlankCheck, OnFailure, PageGeometry};
 use crate::tiebreak::Context;
 
 mod run;
@@ -52,6 +54,120 @@ fn the_host_alone_gets_every_default() {
     assert!(!a.tiebreak_omissions, "lone omissions are off by default");
     assert_eq!(a.orientation, crate::orient::Setting::Auto);
     assert!(a.recover_missed, "the missed-words stage is on by default");
+    assert_eq!(a.page_geometry, PageGeometry::Mac);
+    assert_eq!(a.paper_size, StandardSize::Letter);
+    assert_eq!(a.scanner_jpeg_quality, 50);
+}
+
+#[test]
+fn the_scanner_jpeg_quality_is_a_whole_number_from_1_to_100() {
+    for (given, want) in [("1", 1), ("80", 80), ("095", 95), ("100", 100)] {
+        let a = parse(&["h", "--scanner-jpeg-quality", given]).unwrap();
+        assert_eq!(a.scanner_jpeg_quality, want, "{given}");
+    }
+    for bad in ["0", "101", "-5", "80.5", "x", "65536", "1e2", " 80"] {
+        let message = error(&["h", "--scanner-jpeg-quality", bad]);
+        assert!(
+            message.contains("--scanner-jpeg-quality"),
+            "{bad}: {message}"
+        );
+        assert!(message.contains("1 to 100"), "{bad}: {message}");
+    }
+    assert!(error(&["h", "--scanner-jpeg-quality"]).contains("--scanner-jpeg-quality"));
+    let twice = error(&[
+        "h",
+        "--scanner-jpeg-quality",
+        "80",
+        "--scanner-jpeg-quality",
+        "70",
+    ]);
+    assert!(twice.contains("given twice"), "{twice}");
+}
+
+#[test]
+fn the_diagnostic_request_flags_default_to_nothing_extra() {
+    let a = parse(&["h"]).unwrap();
+    assert_eq!(a.scanner_extras, RequestExtras::default());
+    assert_eq!(a.scanner_idle_poll, Duration::ZERO);
+}
+
+#[test]
+fn the_diagnostic_request_flags_are_checked_and_kept() {
+    let a = parse(&[
+        "h",
+        "--scanner-adf-flag",
+        "PEDT",
+        "--scanner-adf-flag",
+        "LDF ",
+        "--scanner-para-extra",
+        "#PAGd000#LAMOFF ",
+        "--scanner-idle-poll-ms",
+        "0",
+    ])
+    .unwrap();
+    assert_eq!(a.scanner_extras.adf_flags, [*b"PEDT", *b"LDF "]);
+    assert_eq!(a.scanner_extras.para_extra, b"#PAGd000#LAMOFF ");
+    assert_eq!(a.scanner_idle_poll, Duration::ZERO);
+    for (flag, value, says) in [
+        ("--scanner-adf-flag", "LDF", "pad with spaces"),
+        ("--scanner-adf-flag", "CRP ", "already set"),
+        ("--scanner-adf-flag", "h008", "uppercase letter"),
+        ("--scanner-adf-flag", "i000", "uppercase letter"),
+        ("--scanner-para-extra", "#PAGd00", "does not decode"),
+        ("--scanner-para-extra", "#FOOh008#PAGd000", "blob"),
+        ("--scanner-para-extra", "PAGd000", "start with '#'"),
+        ("--scanner-para-extra", "#JPGd080", "already sets"),
+        ("--scanner-idle-poll-ms", "1001", "from 0 to 1000"),
+        ("--scanner-idle-poll-ms", "-1", "--scanner-idle-poll-ms"),
+    ] {
+        let message = error(&["h", flag, value]);
+        assert!(message.contains(says), "{flag} {value:?}: {message}");
+    }
+    let twice = error(&[
+        "h",
+        "--scanner-adf-flag",
+        "LDF ",
+        "--scanner-adf-flag",
+        "LDF ",
+    ]);
+    assert!(twice.contains("twice"), "{twice}");
+    for (flag, value) in [
+        ("--page-geometry", "none"),
+        ("--paper-size", "a4"),
+        ("--scanner-para-extra", "#PAGd000"),
+        ("--scanner-idle-poll-ms", "0"),
+    ] {
+        let message = error(&["h", flag, value, flag, value]);
+        assert!(message.contains("given twice"), "{flag}: {message}");
+    }
+}
+
+#[test]
+fn the_page_geometry_and_paper_size_flags_are_checked_and_kept() {
+    for (geometry, paper, want) in [
+        ("mac", "a4", (PageGeometry::Mac, StandardSize::A4)),
+        (
+            "scanner",
+            "letter",
+            (PageGeometry::Scanner, StandardSize::Letter),
+        ),
+        ("none", "legal", (PageGeometry::None, StandardSize::Legal)),
+    ] {
+        let a = parse(&["h", "--page-geometry", geometry, "--paper-size", paper]).unwrap();
+        assert_eq!((a.page_geometry, a.paper_size), want);
+    }
+    for (flag, value) in [("--page-geometry", "auto"), ("--paper-size", "a3")] {
+        let message = error(&["h", flag, value]);
+        assert!(message.contains(flag), "{flag} {value}: {message}");
+    }
+    // The flags they replace are gone.
+    for old in [
+        "--no-scanner-deskew",
+        "--no-scanner-crop",
+        "--scanner-scan-length",
+    ] {
+        assert!(error(&["h", old]).contains("unknown option"), "{old}");
+    }
 }
 
 #[test]
@@ -254,6 +370,7 @@ fn a_value_option_refuses_an_empty_value_or_the_next_option() {
     for option in [
         "--port",
         "--dpi",
+        "--scanner-jpeg-quality",
         "--out-dir",
         "--spool-dir",
         "--name",

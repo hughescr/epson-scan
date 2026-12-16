@@ -371,6 +371,36 @@ fn duplex_pairing_is_off_unless_asked_for_and_bleed_removal_is_the_default() {
 }
 
 #[test]
+fn page_geometry_is_off_unless_asked_for() {
+    use crate::geometry::StandardSize;
+    use crate::scan::job::PageGeometry;
+    let parsed = parse_args(&args(&["--out", "o.pdf", "a.jpg"])).unwrap();
+    assert_eq!(
+        (parsed.page_geometry, parsed.paper_size),
+        (PageGeometry::None, StandardSize::Letter)
+    );
+    let parsed = parse_args(&args(&[
+        "--out",
+        "o.pdf",
+        "--page-geometry",
+        "mac",
+        "--paper-size",
+        "a4",
+        "a.jpg",
+    ]))
+    .unwrap();
+    assert_eq!(
+        (parsed.page_geometry, parsed.paper_size),
+        (PageGeometry::Mac, StandardSize::A4)
+    );
+    // The scanner's geometry is a scan's, not a folder's.
+    for (flag, value) in [("--page-geometry", "scanner"), ("--paper-size", "a3")] {
+        let message = error(&["--out", "o.pdf", flag, value, "a.jpg"]);
+        assert!(message.contains(flag), "{message}");
+    }
+}
+
+#[test]
 fn page_pictures_are_layered_unless_another_level_is_named() {
     use crate::pageimage::Level;
     let parsed = parse_args(&args(&["--out", "o.pdf", "a.jpg"])).unwrap();
@@ -663,6 +693,20 @@ fn a_picture_the_writer_refused_is_said_with_its_page_and_counted() {
         String::from_utf8(err).unwrap(),
         "OUT.pdf: page 2: the PDF writer refused the recompressed picture; wrote the scan as \
          received\npage pictures: 1 refused by the PDF writer and written as the scan\n"
+    );
+    // A page stored as received whose placement was refused: the rendered
+    // page was written, and that is said.
+    let mut err = Vec::new();
+    say_replaced_pictures(
+        &[report(true)],
+        &[Stored::Original],
+        std::path::Path::new("OUT.pdf"),
+        &mut err,
+    );
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        "OUT.pdf: page 1: the PDF writer refused the placement of the scanner's JPEG; wrote \
+         the rendered page\npage pictures: 1 refused by the PDF writer and written as the scan\n"
     );
     // Nothing refused: nothing said.
     let mut err = Vec::new();

@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::{Config, ConfigError, DaemonArgs, Raw, load, parse_flags};
+use crate::geometry::StandardSize;
 use crate::namegen::NameContext;
 use crate::notify::NotifyMode;
-use crate::scan::job::{BlankCheck, OnFailure};
+use crate::scan::job::{BlankCheck, OnFailure, PageGeometry};
 use crate::testdir::Scratch;
 use crate::tiebreak::Context;
 
@@ -156,6 +157,149 @@ fn a_blank_check_that_is_not_ocr_pixels_or_show_through_is_an_unknown_value() {
     }
 }
 
+#[test]
+fn the_scanner_jpeg_quality_takes_1_to_100_and_a_bad_one_names_its_range() {
+    for ok in [1_u16, 80, 95, 100] {
+        let dir = Scratch::new("cfg-quality");
+        let home = home(&dir);
+        write_config(&home, &format!(r#"{{"scanner_jpeg_quality": {ok}}}"#));
+        let c = load(&flags(&[]), Some(&home)).unwrap();
+        assert_eq!(c.scanner_jpeg_quality, ok);
+        assert_eq!(c.job_settings().unwrap().scanner_jpeg_quality, ok);
+        // The printed configuration says it, and loads back the same.
+        let printed = Raw::from_json(&c.to_json()).unwrap();
+        assert_eq!(printed.scanner_jpeg_quality, Some(u64::from(ok)));
+    }
+    for bad in ["0", "101", "70000"] {
+        let (key, why) = value_error(&format!(r#"{{"scanner_jpeg_quality": {bad}}}"#));
+        assert_eq!(key, "scanner_jpeg_quality");
+        assert!(why.contains("from 1 to 100"), "{bad}: {why}");
+    }
+}
+
+#[test]
+fn the_diagnostic_scan_request_keys_reach_the_job_and_print_back() {
+    let dir = Scratch::new("cfg-request");
+    let at = home(&dir);
+    write_config(
+        &at,
+        r##"{
+            "scanner_adf_flags": ["PEDT", "LDF "],
+            "scanner_para_extra": "#PAGd000#LAMOFF #eDCOFF ",
+            "scanner_idle_poll_ms": 25
+        }"##,
+    );
+    let c = load(&flags(&[]), Some(&at)).unwrap();
+    assert_eq!(c.scanner_adf_flags, ["PEDT", "LDF "]);
+    assert_eq!(c.scanner_para_extra, "#PAGd000#LAMOFF #eDCOFF ");
+    assert_eq!(c.scanner_idle_poll, Duration::from_millis(25));
+    let js = c.job_settings().unwrap();
+    assert_eq!(js.scanner_extras.adf_flags, [*b"PEDT", *b"LDF "]);
+    assert_eq!(js.scanner_extras.para_extra, b"#PAGd000#LAMOFF #eDCOFF ");
+    assert_eq!(js.scanner_idle_poll, Duration::from_millis(25));
+    // The printed configuration says it, and loads back the same.
+    let printed = Raw::from_json(&c.to_json()).unwrap();
+    assert_eq!(
+        printed.scanner_adf_flags.as_deref(),
+        Some(&["PEDT".to_owned(), "LDF ".to_owned()][..])
+    );
+    assert_eq!(
+        printed.scanner_para_extra.as_deref(),
+        Some("#PAGd000#LAMOFF #eDCOFF ")
+    );
+    assert_eq!(printed.scanner_idle_poll_ms, Some(25));
+}
+
+#[test]
+fn the_page_geometry_and_paper_size_reach_the_job_and_print_back() {
+    for (geometry, paper, want) in [
+        ("mac", "letter", (PageGeometry::Mac, StandardSize::Letter)),
+        ("mac", "a4", (PageGeometry::Mac, StandardSize::A4)),
+        (
+            "scanner",
+            "legal",
+            (PageGeometry::Scanner, StandardSize::Legal),
+        ),
+        ("none", "a4", (PageGeometry::None, StandardSize::A4)),
+    ] {
+        let dir = Scratch::new("cfg-geometry");
+        let at = home(&dir);
+        write_config(
+            &at,
+            &format!(r#"{{"page_geometry": "{geometry}", "paper_size": "{paper}"}}"#),
+        );
+        let c = load(&flags(&[]), Some(&at)).unwrap();
+        assert_eq!((c.page_geometry, c.paper_size), want);
+        let js = c.job_settings().unwrap();
+        assert_eq!((js.page_geometry, js.paper_size), want);
+        let printed = Raw::from_json(&c.to_json()).unwrap();
+        assert_eq!(printed.page_geometry.as_deref(), Some(geometry));
+        assert_eq!(printed.paper_size.as_deref(), Some(paper));
+    }
+    // The keys they replace are gone: a typo-safe file refuses them.
+    for old in ["scanner_deskew", "scanner_crop", "scanner_scan_length"] {
+        let dir = Scratch::new("cfg-old");
+        let at = home(&dir);
+        write_config(&at, &format!(r#"{{"{old}": true}}"#));
+        assert_eq!(
+            load(&flags(&[]), Some(&at)).unwrap_err(),
+            ConfigError::UnknownKey(old.to_owned())
+        );
+    }
+}
+
+#[test]
+fn bad_diagnostic_scan_request_values_say_why() {
+    let nine = format!("[{}]", [r#""AAAA""#; 9].join(", "));
+    let long = format!(r##""#PAG{}""##, "d".repeat(260));
+    let cases: [(&str, &str, &str); 25] = [
+        (
+            "page_geometry",
+            r#""Mac""#,
+            "\"mac\", \"scanner\" or \"none\"",
+        ),
+        (
+            "page_geometry",
+            r#""auto""#,
+            "\"mac\", \"scanner\" or \"none\"",
+        ),
+        (
+            "paper_size",
+            r#""Letter""#,
+            "\"letter\", \"legal\" or \"a4\"",
+        ),
+        ("paper_size", r#""a3""#, "\"letter\", \"legal\" or \"a4\""),
+        ("scanner_adf_flags", r#"["PEDTX"]"#, "exactly four"),
+        ("scanner_adf_flags", r#"["LDF"]"#, "pad with spaces"),
+        ("scanner_adf_flags", r##"["#PAG"]"##, "without '#'"),
+        ("scanner_adf_flags", r#"["SKEW"]"#, "already set"),
+        // A number or blob prefix would swallow the next token.
+        ("scanner_adf_flags", r#"["h008"]"#, "uppercase letter"),
+        ("scanner_adf_flags", r#"["i000"]"#, "uppercase letter"),
+        ("scanner_adf_flags", r#"["PE T"]"#, "trailing spaces"),
+        ("scanner_adf_flags", r#"["PEDT", "PEDT"]"#, "twice"),
+        ("scanner_adf_flags", &nine, "more than 8"),
+        ("scanner_para_extra", r#""PAGd000""#, "start with '#'"),
+        ("scanner_para_extra", r##""#PA""##, "shorter"),
+        ("scanner_para_extra", r##""#P-Gd000""##, "letters or digits"),
+        ("scanner_para_extra", r##""#ACQd000""##, "already sets"),
+        ("scanner_para_extra", r##""#PAGd000#PAGd002""##, "twice"),
+        ("scanner_para_extra", r##""#PAGd00""##, "does not decode"),
+        ("scanner_para_extra", r##""#FOOh008#PAGd000""##, "blob"),
+        ("scanner_para_extra", r##""#PAGd0x0""##, "does not decode"),
+        ("scanner_para_extra", r##""#PAGd000\n""##, "printable"),
+        ("scanner_para_extra", r##""#PAGd000é""##, "printable"),
+        ("scanner_para_extra", &long, "longer than 256"),
+        ("scanner_idle_poll_ms", "1001", "from 0 to 1000"),
+    ];
+    for (key, value, says) in cases {
+        let text = format!(r#"{{"{key}": {value}}}"#);
+        let (k, why) = value_error(&text);
+        assert_eq!(k, key, "{text}");
+        assert!(why.contains(says), "{text}: {why}");
+    }
+}
+
 // ---- defaults --------------------------------------------------------------------------------------
 
 #[test]
@@ -173,6 +317,28 @@ fn with_no_file_and_no_flags_the_defaults_are_the_scan_defaults_below_home() {
         home.join("Library/Application Support/scand/escl-pin.json")
     );
     assert_eq!(c.dpi, 300);
+    // scand places each sheet on a Letter page itself unless told not to.
+    assert_eq!(
+        (c.page_geometry, c.paper_size),
+        (PageGeometry::Mac, StandardSize::Letter)
+    );
+    let js = c.job_settings().unwrap();
+    assert_eq!(
+        (js.page_geometry, js.paper_size),
+        (PageGeometry::Mac, StandardSize::Letter)
+    );
+    // The scanner's JPEG quality is 50 unless set.
+    assert_eq!(c.scanner_jpeg_quality, 50);
+    assert_eq!(js.scanner_jpeg_quality, 50);
+    // The diagnostic request keys add nothing unless set, and the next
+    // poll after an empty one goes at once.
+    assert!(c.scanner_adf_flags.is_empty() && c.scanner_para_extra.is_empty());
+    assert_eq!(
+        js.scanner_extras,
+        crate::scan::acquire::RequestExtras::default()
+    );
+    assert_eq!(c.scanner_idle_poll, Duration::ZERO);
+    assert_eq!(js.scanner_idle_poll, Duration::ZERO);
     // The status poll goes on while a job runs unless told not to.
     assert!(c.status_poll_during_scan);
     assert!(c.timing().poll_during_scan);
@@ -264,6 +430,9 @@ fn the_file_sets_every_documented_option() {
             "out_dir": "/Users/Shared/Scans",
             "spool_dir": "/Users/Shared/spool",
             "dpi": 600,
+            "page_geometry": "scanner",
+            "paper_size": "legal",
+            "scanner_jpeg_quality": 80,
             "status_poll_during_scan": false,
             "settle_seconds": 7.5,
             "appear_settle_seconds": 1.5,
@@ -311,6 +480,17 @@ fn the_file_sets_every_documented_option() {
     assert_eq!(c.out_dir, PathBuf::from("/Users/Shared/Scans"));
     assert_eq!(c.spool_dir, PathBuf::from("/Users/Shared/spool"));
     assert_eq!(c.dpi, 600);
+    assert_eq!(
+        (c.page_geometry, c.paper_size),
+        (PageGeometry::Scanner, StandardSize::Legal)
+    );
+    let js = c.job_settings().unwrap();
+    assert_eq!(
+        (js.page_geometry, js.paper_size),
+        (PageGeometry::Scanner, StandardSize::Legal)
+    );
+    assert_eq!(c.scanner_jpeg_quality, 80);
+    assert_eq!(js.scanner_jpeg_quality, 80);
     assert!(!c.status_poll_during_scan);
     assert!(!c.timing().poll_during_scan);
     assert_eq!(c.settle, Duration::from_millis(7500));
@@ -408,6 +588,30 @@ fn values_of_the_wrong_type_or_range_name_their_key() {
         (r#"{"dpi": "300"}"#, "dpi"),
         (r#"{"dpi": 250}"#, "dpi"),
         (r#"{"dpi": 300.5}"#, "dpi"),
+        (r#"{"page_geometry": true}"#, "page_geometry"),
+        (r#"{"page_geometry": null}"#, "page_geometry"),
+        (r#"{"page_geometry": "on"}"#, "page_geometry"),
+        (r#"{"paper_size": 11}"#, "paper_size"),
+        (r#"{"paper_size": null}"#, "paper_size"),
+        (r#"{"paper_size": "A4"}"#, "paper_size"),
+        (r#"{"scanner_jpeg_quality": 0}"#, "scanner_jpeg_quality"),
+        (r#"{"scanner_jpeg_quality": 101}"#, "scanner_jpeg_quality"),
+        (r#"{"scanner_jpeg_quality": 65536}"#, "scanner_jpeg_quality"),
+        (r#"{"scanner_jpeg_quality": -1}"#, "scanner_jpeg_quality"),
+        (r#"{"scanner_jpeg_quality": 80.5}"#, "scanner_jpeg_quality"),
+        (r#"{"scanner_jpeg_quality": "80"}"#, "scanner_jpeg_quality"),
+        (r#"{"scanner_jpeg_quality": null}"#, "scanner_jpeg_quality"),
+        (r#"{"scanner_adf_flags": "PEDT"}"#, "scanner_adf_flags"),
+        (r#"{"scanner_adf_flags": [1]}"#, "scanner_adf_flags"),
+        (r#"{"scanner_adf_flags": null}"#, "scanner_adf_flags"),
+        (
+            r##"{"scanner_para_extra": ["#PAGd000"]}"##,
+            "scanner_para_extra",
+        ),
+        (r#"{"scanner_para_extra": null}"#, "scanner_para_extra"),
+        (r#"{"scanner_idle_poll_ms": -1}"#, "scanner_idle_poll_ms"),
+        (r#"{"scanner_idle_poll_ms": 2.5}"#, "scanner_idle_poll_ms"),
+        (r#"{"scanner_idle_poll_ms": "50"}"#, "scanner_idle_poll_ms"),
         (
             r#"{"status_poll_during_scan": "false"}"#,
             "status_poll_during_scan",
@@ -1043,11 +1247,19 @@ fn the_printed_configuration_is_json_in_the_files_own_format_and_loads_back_the_
         "bleed_through",
         "pdf_images",
         "pdf_edges",
+        "page_geometry",
+        "paper_size",
+        "scanner_jpeg_quality",
+        "scanner_adf_flags",
+        "scanner_para_extra",
+        "scanner_idle_poll_ms",
         "status_poll_during_scan",
     ] {
         assert!(object.contains_key(key), "{key} missing from {text}");
     }
-    assert_eq!(object.len(), 53, "{text}");
+    assert_eq!(object.len(), 59, "{text}");
+    assert_eq!(object["page_geometry"], serde_json::json!("mac"));
+    assert_eq!(object["paper_size"], serde_json::json!("letter"));
     assert_eq!(object["status_poll_during_scan"], serde_json::json!(true));
     assert_eq!(object["notify"], serde_json::json!(true));
     assert_eq!(object["progress"], serde_json::json!(true));

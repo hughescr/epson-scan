@@ -101,13 +101,14 @@ use serde_json::{Value, json};
 
 use crate::esci2::session::ScanSink;
 use crate::esci2::token::{ImageFormat, PageEnd, PageStart, ParaParams, Side};
+use crate::geometry::StandardSize;
 use crate::pdf::jpeg::parse_header;
 use crate::publish::fault::{self, Point};
 use crate::publish::{
     Sha256, check_private_dir, create_private_file, current_uid, ensure_private_dir,
     open_regular_nofollow, read_regular_nofollow, rename_no_replace, sync_dir,
 };
-use crate::scan::job::OnFailure;
+use crate::scan::job::{OnFailure, PageGeometry};
 
 /// The temporary name a manifest is written under before it replaces the
 /// real one.
@@ -452,10 +453,20 @@ pub struct JobParams {
     pub block_size: u32,
     /// Acquisition area in pixels at `dpi`: x, y, width, height.
     pub area: [u32; 4],
+    /// Who places each sheet on its page (`page_geometry`): processing
+    /// runs [`crate::geometry`] only for [`PageGeometry::Mac`]. A manifest
+    /// written before the key existed reads as [`PageGeometry::Scanner`],
+    /// as such a job was processed.
+    pub page_geometry: PageGeometry,
+    /// The paper size the sheets are placed on with [`PageGeometry::Mac`]
+    /// (`paper_size`; Letter when the manifest has none).
+    pub paper_size: StandardSize,
 }
 
 impl JobParams {
-    /// The parameters of a `PARA` request.
+    /// The parameters of a `PARA` request: [`PageGeometry::Scanner`] if it
+    /// asks the scanner to straighten or crop, else [`PageGeometry::None`]
+    /// (see [`JobParams::with_geometry`]); Letter paper.
     #[must_use]
     pub fn from_para(para: &ParaParams) -> Self {
         Self {
@@ -466,6 +477,22 @@ impl JobParams {
             },
             block_size: para.block_size,
             area: [para.area.x, para.area.y, para.area.width, para.area.height],
+            page_geometry: if para.skew || para.crop {
+                PageGeometry::Scanner
+            } else {
+                PageGeometry::None
+            },
+            paper_size: StandardSize::Letter,
+        }
+    }
+
+    /// These parameters with the job's `page_geometry` and `paper_size`.
+    #[must_use]
+    pub fn with_geometry(self, page_geometry: PageGeometry, paper_size: StandardSize) -> Self {
+        Self {
+            page_geometry,
+            paper_size,
+            ..self
         }
     }
 }
@@ -696,6 +723,8 @@ impl Manifest {
                     "width": self.params.area[2],
                     "height": self.params.area[3],
                 },
+                "page_geometry": self.params.page_geometry.name(),
+                "paper_size": self.params.paper_size.name(),
             },
             "phase": self.phase.name(),
             "failure": self.failure,
@@ -735,7 +764,6 @@ impl Manifest {
             None => return Err(bad("no version")),
         }
         let params = doc.get("params").ok_or_else(|| bad("no params"))?;
-        let area = params.get("area").ok_or_else(|| bad("no area"))?;
         let sides = doc
             .get("sides")
             .and_then(Value::as_array)
@@ -798,24 +826,7 @@ impl Manifest {
             job_id: string(&doc, "job_id")?,
             started: DateTime::parse_from_rfc3339(&string(&doc, "started")?)
                 .map_err(|e| bad(&format!("started: {e}")))?,
-            params: JobParams {
-                dpi: number(params, "dpi")?,
-                jpeg_quality: match params.get("jpeg_quality") {
-                    None | Some(Value::Null) => None,
-                    Some(v) => Some(
-                        v.as_u64()
-                            .and_then(|n| u16::try_from(n).ok())
-                            .ok_or_else(|| bad("jpeg_quality"))?,
-                    ),
-                },
-                block_size: number(params, "block_size")?,
-                area: [
-                    number(area, "x")?,
-                    number(area, "y")?,
-                    number(area, "width")?,
-                    number(area, "height")?,
-                ],
-            },
+            params: params_from_json(params)?,
             info,
             phase: Phase::from_name(&string(&doc, "phase")?)?,
             failure: optional_string(&doc, "failure")?,
@@ -931,6 +942,45 @@ fn number<T: TryFrom<u64>>(v: &Value, key: &str) -> Result<T, SpoolError> {
         .and_then(Value::as_u64)
         .and_then(|n| T::try_from(n).ok())
         .ok_or_else(|| bad(&format!("{key} is missing or not a number")))
+}
+
+/// The manifest's `params`. A manifest from before page geometry has no
+/// `page_geometry` (such a job is processed as it was then, as
+/// [`PageGeometry::Scanner`]) and no `paper_size` (Letter).
+fn params_from_json(params: &Value) -> Result<JobParams, SpoolError> {
+    let area = params.get("area").ok_or_else(|| bad("no area"))?;
+    Ok(JobParams {
+        dpi: number(params, "dpi")?,
+        jpeg_quality: match params.get("jpeg_quality") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .and_then(|n| u16::try_from(n).ok())
+                    .ok_or_else(|| bad("jpeg_quality"))?,
+            ),
+        },
+        block_size: number(params, "block_size")?,
+        area: [
+            number(area, "x")?,
+            number(area, "y")?,
+            number(area, "width")?,
+            number(area, "height")?,
+        ],
+        page_geometry: match params.get("page_geometry") {
+            None | Some(Value::Null) => PageGeometry::Scanner,
+            Some(v) => v
+                .as_str()
+                .and_then(|name| PageGeometry::parse(name).ok())
+                .ok_or_else(|| bad("page_geometry"))?,
+        },
+        paper_size: match params.get("paper_size") {
+            None | Some(Value::Null) => StandardSize::Letter,
+            Some(v) => v
+                .as_str()
+                .and_then(|name| StandardSize::parse(name).ok())
+                .ok_or_else(|| bad("paper_size"))?,
+        },
+    })
 }
 
 fn side_from_json(v: &Value) -> Result<SideRecord, SpoolError> {

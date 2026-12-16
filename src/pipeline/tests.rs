@@ -1277,6 +1277,66 @@ fn a_stored_picture_the_writer_rejects_becomes_the_scan_not_a_failed_document() 
 }
 
 #[test]
+fn a_placement_the_writer_refuses_writes_the_rendered_page_and_counts_as_replaced() {
+    // Two placed pages stored as received: page 1's placement has an
+    // unusable map (the writer refuses it), page 2's is good. The scanner's
+    // JPEG is other bytes than the rendered page's (a comment segment), so
+    // where each was embedded can be told.
+    let prepared = vec![
+        prepare_one(&page(Vec::new()), &[]),
+        prepare_one(&page(Vec::new()), &[]),
+    ];
+    let rendered = vec![TINY_JPEG.to_vec(), TINY_JPEG.to_vec()];
+    let mut scanned = TINY_JPEG[..2].to_vec();
+    scanned.extend_from_slice(&[0xFF, 0xFE, 0x00, 0x08, b's', b'c', b'a', b'n', b'n', b'r']);
+    scanned.extend_from_slice(&TINY_JPEG[2..]);
+    let placement = |to_page| pdf::Placement {
+        width: 40,
+        height: 30,
+        to_page,
+        paper_rgb: [255, 255, 255],
+    };
+    let bad = crate::geometry::Affine {
+        a: 0.0,
+        d: 0.0,
+        ..crate::geometry::Affine::IDENTITY
+    };
+    let originals = vec![
+        Some(Original {
+            jpeg: scanned.clone(),
+            placement: placement(bad),
+        }),
+        Some(Original {
+            jpeg: scanned.clone(),
+            placement: placement(crate::geometry::Affine::IDENTITY),
+        }),
+    ];
+    let (bytes, reports) = write_pdf_placed(
+        Vec::new(),
+        &rendered,
+        &originals,
+        &[Stored::Original, Stored::Original],
+        &prepared,
+        72.0,
+        Metadata::untitled_now(),
+    )
+    .unwrap();
+    assert_eq!(
+        reports
+            .iter()
+            .map(|r| r.picture_replaced)
+            .collect::<Vec<_>>(),
+        [true, false]
+    );
+    let doc = lopdf::Document::load_mem(&bytes).unwrap();
+    assert_eq!(doc.get_pages().len(), 2);
+    // Page 1 holds the rendered page, page 2 the scanner's JPEG.
+    let count = |what: &[u8]| bytes.windows(what.len()).filter(|w| *w == what).count();
+    assert_eq!(count(&scanned), 1);
+    assert_eq!(count(TINY_JPEG), 1);
+}
+
+#[test]
 fn write_pdf_refuses_a_page_count_mismatch() {
     let prepared = vec![prepare_one(&page(Vec::new()), &[])];
     let images: Vec<Vec<u8>> = Vec::new();
