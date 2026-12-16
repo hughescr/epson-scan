@@ -37,7 +37,7 @@
 //! | `blank_check`, `blank_threshold`, `on_failure`, `keep_spool`, `strict` | as the flags (`blank_check` is `show-through`, `ocr` or `pixels`) | `show-through`, 0.0001, `publish-partial`, false, false |
 //! | `allow_damaged_vision` | `--allow-damaged-vision`: process jobs with a Vision model that stays damaged after the repairs (with a warning) instead of refusing them (see [`crate::vision::health`]) | false |
 //! | `recover_missed` | `--recover-missed` / `--no-recover-missed`: add the words Vision missed, read twice by a second Vision pass and gated (see [`crate::missed`]) | true ([`crate::missed::ON_BY_DEFAULT`]) |
-//! | `bleed_through` | `--bleed-through`: `remove` takes out the words that are the other side of the sheet showing through the paper, faint and mirrored; `keep` leaves every word (see [`crate::bleed`]) | `remove` ([`crate::bleed::DEFAULT_SETTING`]) |
+//! | `bleed_through` | `--bleed-through`: `remove` lifts the other side of a duplex sheet showing through the paper from the pages every reader reads (see [`crate::showthrough`]; the PDF's pictures stay as scanned) and takes out the words that are that show-through, faint and mirrored (see [`crate::bleed`]); `keep` removes nothing | `remove` ([`crate::bleed::DEFAULT_SETTING`]) |
 //! | `pdf_images` | `--pdf-images`: how each page's picture is stored in the PDF: `layered` (a small background, picture regions, and the ink through masks, see `pdf_edges`), `recompressed` (one re-encoded JPEG or JPEG 2000) or `original` (the scanner's JPEG as received); a page that fails the fidelity check falls back a level (see [`crate::pageimage`]) | `layered` |
 //! | `pdf_edges` | `--pdf-edges`: how the ink of a layered page draws the edges of strokes: `sharp` (1-bit Group 4 stencils at scan resolution: hard edges, smallest), `soft` (4-bit soft masks: smooth edges, larger files) or `soft2` (2-bit soft masks); a page scanned in black and white keeps its one stencil whatever it is (see [`crate::pageimage::Edge`]) | `sharp` |
 //! | `vision_timeout_seconds` | `--vision-timeout`: each Vision read may take this many seconds plus 5 s per megapixel of its image, 10 to 3600 (see [`crate::vision::watch`]) | 120 |
@@ -50,7 +50,7 @@
 //! | `shutdown_wait_seconds` | how long a stop waits for a running job (at most 600) | 600 |
 //! | `idle_unload_seconds` | `--idle-unload`: how long after the last job the job worker, and with it Apple Vision's model and the engine servers, stays loaded, 0 to 3600 (see [`crate::daemon::process_jobs`]) | 60 |
 //! | `max_side_mib` | the largest side, in MiB | 64 |
-//! | `max_job_mib` | the largest job (all its side files in the spool; not the pages processing holds in memory: with `page_geometry` `mac` the rendered page, about 1.6 MiB per Letter side at 300 dpi), in MiB | 4096 |
+//! | `max_job_mib` | the largest job (all its side files in the spool; not the pages processing holds in memory: with `page_geometry` `mac` the rendered page, about 1.6 MiB per Letter side at 300 dpi, and with `bleed_through` `remove` the same again for a duplex side whose show-through was removed), in MiB | 4096 |
 //! | `max_sides` | the most sides in one job (at most 9999) | 400 |
 //! | `scan_deadline_seconds` | the longest one acquisition may take | 1800 |
 //! | `min_free_mib` | the least free space on the spool's disk, checked before and during a scan | 1024 |

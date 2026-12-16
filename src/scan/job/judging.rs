@@ -11,7 +11,10 @@
 //! [`ENCODED_BUDGET`]; a side over either budget alone is admitted when
 //! nothing else is, and nothing else is admitted beside it. The decode and
 //! the thumbnail are those of the serial check, so the verdicts are the same,
-//! and they are put back in side order.
+//! and they are put back in side order. The joint decision of a sheet not
+//! placed (`joint::judge_pairs`) is admitted the same way
+//! ([`judge_with`]), a sheet as one item weighed by both its frames'
+//! decodes, their RGBA copies and the decision's working planes.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -161,10 +164,11 @@ pub(super) struct Judged<T> {
     pub peak_encoded: u64,
 }
 
-/// One side handed to a judging thread: its position, bytes and weights.
-type Admitted = (usize, Vec<u8>, u64, u64);
+/// One item handed to a judging thread: its position, what was read of it
+/// and its weights (decode memory, encoded bytes).
+type Admitted<B> = (usize, B, u64, u64);
 
-/// A side's position and its verdict.
+/// An item's position and its verdict.
 type Verdict<T> = (usize, Result<T, String>);
 
 /// `judge` on every side of `sides`, one verdict per side in their order, or
@@ -185,20 +189,44 @@ pub(super) fn judge_sides_with<T: Send>(
     workers: usize,
     stop: Option<&AtomicBool>,
 ) -> Judged<T> {
+    judge_with(
+        sides,
+        read,
+        &|bytes: &Vec<u8>| judge(bytes),
+        &|bytes: &Vec<u8>| (weigh(bytes), u64::try_from(bytes.len()).unwrap_or(u64::MAX)),
+        budgets,
+        workers,
+        stop,
+    )
+}
+
+/// [`judge_sides_with`] for any items: each read (`read`) into what its
+/// judging takes (`B`), weighed (`weigh`: its decode memory and its encoded
+/// bytes, both counted against `budgets`) and judged (`judge`) as a side
+/// is there, with the same admission, threads, panics and stop.
+pub(super) fn judge_with<I, B: Send, T: Send>(
+    items: &[I],
+    read: &mut dyn FnMut(&I) -> Result<B, String>,
+    judge: &(dyn Fn(&B) -> Result<T, String> + Sync),
+    weigh: &dyn Fn(&B) -> (u64, u64),
+    budgets: Budgets,
+    workers: usize,
+    stop: Option<&AtomicBool>,
+) -> Judged<T> {
     let workers = workers
         .clamp(1, crate::pipeline::cli::MAX_WORKERS)
-        .min(sides.len());
-    let verdict_of = |bytes: &[u8]| {
-        catch_unwind(AssertUnwindSafe(|| judge(bytes)))
+        .min(items.len());
+    let verdict_of = |read: &B| {
+        catch_unwind(AssertUnwindSafe(|| judge(read)))
             .unwrap_or_else(|_| Err("the blank check panicked".to_owned()))
     };
-    let mut verdicts: Vec<Option<Result<T, String>>> = sides.iter().map(|_| None).collect();
+    let mut verdicts: Vec<Option<Result<T, String>>> = items.iter().map(|_| None).collect();
     let admission = Admission {
         budgets,
         held: Mutex::new(Held::default()),
         freed: Condvar::new(),
     };
-    let (to_judges, waiting) = mpsc::channel::<Admitted>();
+    let (to_judges, waiting) = mpsc::channel::<Admitted<B>>();
     let waiting = Mutex::new(waiting);
     let here = std::thread::scope(|scope| {
         let judge_next = || {
@@ -229,11 +257,11 @@ pub(super) fn judge_sides_with<T: Send>(
                 .collect()
         };
         let mut here: Vec<Verdict<T>> = Vec::new();
-        for (n, side) in sides.iter().enumerate() {
+        for (n, item) in items.iter().enumerate() {
             if stopping(stop) {
                 break;
             }
-            let bytes = match read(side) {
+            let bytes = match read(item) {
                 Ok(bytes) => bytes,
                 Err(why) => {
                     here.push((n, Err(why)));
@@ -244,8 +272,7 @@ pub(super) fn judge_sides_with<T: Send>(
                 here.push((n, verdict_of(&bytes)));
                 continue;
             }
-            let decode = weigh(&bytes);
-            let encoded = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            let (decode, encoded) = weigh(&bytes);
             if !admission.admit(decode, encoded, stop) {
                 break;
             }

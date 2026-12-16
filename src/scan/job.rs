@@ -76,9 +76,50 @@
 //! longer the recorded one) rather than publish a JPEG the page was not
 //! made from. A side dropped as blank lets go of its rendered page at once.
 //!
+//! # Show-through removed for the readers
+//!
+//! With `--bleed-through remove` (the default) each duplex sheet with both
+//! faces gets its other face's show-through removed from the pages the
+//! blank check and the readers read ([`crate::showthrough`], the removal
+//! the joint decision judges): placed, in the placement step with its
+//! joint decision; not placed, where the blank check decodes it for the
+//! joint decision (`joint::judge_pairs`), or with no blank check in a step
+//! of its own (`Job::clean_unplaced`). `Job::page_bytes` is that page
+//! wherever one was made: the production pixel rule, Vision in the blank
+//! check, the show-through check and the whole pipeline (Vision, the
+//! bleed-through step, the page and block readers, the missed-words stage,
+//! the tiebreaker, the name model) read it. The page as scanned is what
+//! the PDF's picture is made from, turned as the cleaned page was
+//! (`pipeline::cli::picture_pages`). One `show-through:` line per sheet
+//! (where its map came from, the strength and the pixels and levels lifted
+//! per face, the times; or why nothing was removed). A cleaned page of a
+//! sheet not placed is bound to the side file's SHA-256 as a placed page
+//! is. `--bleed-through keep` removes nothing; simplex sides and sheets
+//! missing a face are read as scanned.
+//!
 //! # Blank sides
 //!
-//! Every completed side is first judged by the pixel rule of [`crate::blank`]
+//! Each duplex sheet whose two faces paired ([`crate::spool::sheet_pairs`])
+//! and completed is judged as one ([`crate::sheetblank::judge_sheet`],
+//! `Job::judge_sheets`, the rules of `joint`) on the pages the readers
+//! read: with page geometry `mac` in the placement step, from the frames
+//! and plan it holds; otherwise here, each side file decoded once, within
+//! the same memory admission as the pixel rule below. The joint decision
+//! calling a face blank is needed to drop it and is never enough: the
+//! production pixel rule's dark pixels (on the same page) less those the
+//! decision explained (backing, crease) must stay under the limit; and
+//! the per-side check's own protections still keep it (Vision's words on
+//! that page, where it confirms blank sides: a face it reads no word on
+//! goes; with the show-through rule, words go only when the show-through
+//! check confirms them and its own-mark guard finds nothing, under that
+//! rule's partner rule). A face is dropped only while both side files of
+//! its sheet are the bytes the decision judged. One line per sheet (its
+//! folds and time, or why it could not be judged) and one per face (the
+//! breakdown, the production count and what kept or dropped it), numbers
+//! only. A sheet it cannot judge is judged side by side as below; its
+//! failure never drops a side.
+//!
+//! Every other side is judged by the pixel rule of [`crate::blank`]
 //! on a downscaled gray copy, on up to [`Settings::workers`] threads within a
 //! decode-memory admission limit (`judging`; the verdicts are used in side
 //! order). A side flagged blank is dropped only if it is
@@ -174,13 +215,15 @@ use crate::namegen::{Failure as NameFailure, NameModel};
 use crate::orient;
 use crate::pdf::meta::Metadata;
 use crate::pipeline::cli::{
-    PageSettings, Pictures, Recognize, RunError, prepare_pages, write_document,
+    PageSettings, Pictures, Recognize, RunError, Scanned, picture_pages, prepare_pages,
+    write_document,
 };
 use crate::pipeline::place::{self, Placed};
 use crate::pipeline::{Original, PreparedPage};
 use crate::progress::Tracker;
 use crate::publish::{PublishError, Staging};
 use crate::reader::Reader;
+use crate::sheetblank::{self, FaceVerdict, SheetVerdict};
 use crate::spool::{
     Cleanup, JobState, NameImage, NameSource, PublishIntent, RecordedName, SideRecord, Spool,
     check_side_file,
@@ -214,7 +257,11 @@ pub enum BlankCheck {
     /// blank once the show-through is painted out, whatever its other words,
     /// is dropped too ([`crate::blank::show_through`]; only with
     /// `--bleed-through remove`, and only for a side with a partner on its
-    /// sheet: any other side is judged as under [`BlankCheck::Ocr`]).
+    /// sheet: any other side is judged as under [`BlankCheck::Ocr`]). On a
+    /// duplex sheet the joint decision judges ([`crate::sheetblank`]) a
+    /// face must also be blank to it, and these protections still keep it:
+    /// with `--bleed-through remove` a face Vision reads words on goes only
+    /// through the show-through check above; with `keep`, any word keeps it.
     #[default]
     ShowThrough,
 }
@@ -310,6 +357,9 @@ struct Measured {
     /// ([`show_through::faint_params`]), when it was asked: with the
     /// show-through rule on, for a side that is not a candidate.
     faint: Option<blank::Verdict>,
+    /// The thumbnail's interior (outside the ignored margin), in pixels:
+    /// the count `plain`'s dark fraction is of.
+    interior: u64,
 }
 
 /// The pixel rule's answer on one side: what it says, the digest of the
@@ -326,9 +376,11 @@ type Sorted = (
     HashMap<usize, Measured>,
 );
 
-/// The kept pages' bytes for the pipeline, for each page placed by the page geometry the
-/// scanner's JPEG and where it goes ([`Job::kept_pages`]).
-type KeptPages = (Vec<Vec<u8>>, Vec<Option<Original>>);
+/// The kept pages' bytes for the pipeline (with show-through removed where
+/// that was made), for each page placed by the page geometry the
+/// scanner's JPEG and where it goes, and each page as scanned where the
+/// pipeline reads it cleaned ([`Job::kept_pages`]).
+type KeptPages = (Vec<Vec<u8>>, Vec<Option<Original>>, Scanned);
 
 /// What the blank check decided.
 #[derive(Default)]
@@ -378,8 +430,9 @@ pub struct Settings<'a> {
     /// Add the words Vision missed (`--recover-missed`).
     pub recover_missed: bool,
     /// Remove the bleed-through of a sheet's other side
-    /// (`--bleed-through`, [`crate::bleed`]), from the pages and in the
-    /// blank check.
+    /// (`--bleed-through`): its show-through from the pages the readers
+    /// read ([`crate::showthrough`]) and its words ([`crate::bleed`]),
+    /// in the pipeline and in the blank check. `keep` removes neither.
     pub bleed_through: bleed::Setting,
     /// How each page's picture is stored in the PDF (`--pdf-images`,
     /// [`crate::pageimage`]).
@@ -446,6 +499,8 @@ pub fn finish(
         cleanup_ok: false,
         hidden: Vec::new(),
         placed: HashMap::new(),
+        cleaned: HashMap::new(),
+        joint: HashMap::new(),
     };
     for warning in warnings {
         job.warn(warning);
@@ -556,15 +611,113 @@ struct Job<'a, 'e> {
     /// goes on it, and the digest of the side file it was placed from. A
     /// side not here is read as scanned.
     placed: HashMap<usize, PlacedSide>,
+    /// Each side of a duplex sheet not placed whose show-through was
+    /// removed for the readers, by index: the page every reader reads
+    /// instead of the side file ([`Job::page_bytes`]), bound to the side
+    /// file's bytes it was made from. (A placed side's cleaned page is in
+    /// its [`Placed`].)
+    cleaned: HashMap<usize, CleanedSide>,
+    /// The joint blank decision ([`crate::sheetblank`]) of each duplex
+    /// sheet placed with page geometry `mac`, made from its frames and its
+    /// plan as it was placed: by the front's index, the back's index, the
+    /// SHA-256 of the two side files it judged (front, back) and the
+    /// decision (or why it could not be made).
+    joint: HashMap<usize, (usize, [reuse::Digest; 2], place::Judged)>,
 }
 
 /// A side placed on its page, bound to the bytes it was placed from.
 struct PlacedSide {
-    /// The rendered page
+    /// The rendered page (as scanned, and with the show-through removed)
     /// and the placement.
     placed: Placed,
     /// The SHA-256 of the side file's bytes placement read.
     source: reuse::Digest,
+}
+
+/// A sheet's two side files as read (front, back).
+type SheetBytes = (Vec<u8>, Vec<u8>);
+
+/// Either side of an unplaced sheet with at least one face lifted.
+struct CleanedSide {
+    /// Its pixels as shown with the other face's show-through lifted,
+    /// encoded ([`place::clean_unplaced`]); `None` for a source only.
+    page: Option<Vec<u8>>,
+    /// The SHA-256 of the side file's bytes it was made from.
+    source: reuse::Digest,
+}
+
+/// The `show-through:` line of a sheet (`which`): what the removal did, or
+/// why it was not made. Kinds and numbers only.
+fn cleaned_line(which: &str, cleaned: &place::Cleaned) -> String {
+    match cleaned {
+        Ok(report) => format!("show-through: {which}: {report}"),
+        Err(why) => format!("show-through: {which}: not removed ({why}); read as scanned"),
+    }
+}
+
+/// A duplex sheet the joint blank decision judged: its sides by index, the
+/// SHA-256 of the two side files it judged (front, back) and the decision.
+struct JointSheet {
+    front: usize,
+    back: usize,
+    digests: [reuse::Digest; 2],
+    verdict: Box<SheetVerdict>,
+}
+
+impl JointSheet {
+    /// Each face: its index, its other face's and its verdict.
+    fn faces(&self) -> [(usize, usize, &FaceVerdict); 2] {
+        [
+            (self.front, self.back, &self.verdict.front),
+            (self.back, self.front, &self.verdict.back),
+        ]
+    }
+}
+
+/// The sheets the joint blank decision decided, and the sides' own pixel
+/// rule verdicts made from the same decodes, by index
+/// ([`Job::judge_sheets`]).
+type SheetsJudged = (Vec<JointSheet>, HashMap<usize, Result<Judgement, String>>);
+
+/// A sheet's joint blank decision with the SHA-256 of the two side files it
+/// judged (front, back), or why it could not be made.
+type BoundVerdict = Result<([reuse::Digest; 2], Box<SheetVerdict>), String>;
+
+/// A side decided by its sheet's joint blank decision, for its log line:
+/// its other face, the decision's breakdown, what the production pixel
+/// rule said of it, its show-through check where one ran, and why it was
+/// kept or dropped.
+struct JointLine {
+    partner: usize,
+    face: FaceVerdict,
+    production: joint::Production,
+    check: Option<show_through::SideCheck>,
+    reason: String,
+}
+
+/// The log line facts of every face of `sheets` (`standing` the same
+/// sheets' standings, `checks` the show-through checks run on them), with
+/// the reasons of [`joint::candidates`] and [`joint::decide`].
+fn joint_lines(
+    sheets: &[JointSheet],
+    standing: &[joint::Sheet],
+    why: &HashMap<usize, String>,
+    checks: &HashMap<usize, show_through::SideCheck>,
+) -> HashMap<usize, JointLine> {
+    let mut lines = HashMap::new();
+    for (s, st) in sheets.iter().zip(standing) {
+        for ((side, partner, face), production) in s.faces().into_iter().zip(&st.production) {
+            let line = JointLine {
+                partner,
+                face: face.clone(),
+                production: production.clone(),
+                check: checks.get(&side).cloned(),
+                reason: why.get(&side).cloned().unwrap_or_else(|| "kept".to_owned()),
+            };
+            lines.insert(side, line);
+        }
+    }
+    lines
 }
 
 /// A sheet's frames read for placement: the front's bytes and digest, and
@@ -726,8 +879,13 @@ impl Job<'_, '_> {
             return (NoDocument::Failed(why).into(), Dropped::default());
         }
         self.attempt_open = true;
-        // Each sheet on its page first: everything after reads the pages.
+        // Each sheet on its page first: everything after reads the pages,
+        // the readers with each sheet's show-through removed.
         self.place_sheets();
+        if self.stopping() {
+            return self.deferred();
+        }
+        self.clean_unplaced();
         if self.stopping() {
             return self.deferred();
         }
@@ -757,9 +915,10 @@ impl Job<'_, '_> {
             blank,
             show_through,
         };
-        // A dropped side's rendered pages are never read again:
+        // A dropped side's rendered and cleaned pages are never read again:
         // let them go now rather than hold them to the end of the job.
         self.placed.retain(|index, _| !dropped.contains(*index));
+        self.cleaned.retain(|index, _| !dropped.contains(*index));
         if let Err(e) = self
             .spool
             .mark_dropped(&dropped.blank, &dropped.show_through)
@@ -827,13 +986,17 @@ impl Job<'_, '_> {
 
     /// The bytes the blank check's pixel rule and every reader read for
     /// `side` (Vision in the blank check and in the pipeline, the
-    /// show-through check, the page and block readers): its
+    /// show-through check, the page and block readers): its page with the
+    /// other face's show-through removed where that was made, else its
     /// rendered page when its sheet was placed, else the side file.
     fn page_bytes(&self, side: &SideRecord) -> io::Result<Vec<u8>> {
         if let Some(placed) = self.placed.get(&side.index) {
             return Ok(placed.placed.read_page().to_vec());
         }
-        self.spool.read_side(side)
+        match self.cleaned.get(&side.index).and_then(|c| c.page.as_ref()) {
+            Some(page) => Ok(page.clone()),
+            None => self.spool.read_side(side),
+        }
     }
 
     /// With `page_geometry` `mac` (as the job's manifest records it; a job
@@ -845,7 +1008,10 @@ impl Job<'_, '_> {
     /// the angle, the reduction, the padding rows; or why it could not be
     /// placed, and then its sides are processed as scanned (as with
     /// `none`). Never fails the job. Each placed side keeps the digest of
-    /// the bytes it was placed from ([`PlacedSide`]). A stop, checked before each chunk of sheets,
+    /// the bytes it was placed from ([`PlacedSide`]). Unless blank sides
+    /// are kept (`--blank-threshold 0`), each placed duplex sheet also gets
+    /// its joint blank decision from the frames and plan of its placement
+    /// ([`Job::joint`]). A stop, checked before each chunk of sheets,
     /// before every side file read and after each chunk is placed, ends the
     /// step at once and leaves the sheets not placed as scanned (the caller
     /// defers the job).
@@ -871,6 +1037,12 @@ impl Job<'_, '_> {
         }
         let threads = self.settings.workers.min(place::MAX_THREADS);
         let (dpi, target) = (self.settings.dpi, params.paper_size);
+        // The joint blank decision of each duplex sheet is made where its
+        // frames are decoded and planned, unless blank sides are kept.
+        let judge = (self.settings.blank_threshold > 0.0).then(|| self.joint_params());
+        // The readers read each duplex sheet with its show-through removed,
+        // unless bleed-through is kept.
+        let clean = self.settings.bleed_through == bleed::Setting::Remove;
         let stop = self.settings.stop;
         let stopping = move || stop.is_some_and(|s| s.load(Ordering::SeqCst));
         for chunk in sheets.chunks(2 * place::MAX_THREADS) {
@@ -886,7 +1058,17 @@ impl Job<'_, '_> {
                     back: b.as_ref().map(|(b, _)| b.as_slice()),
                 })
                 .collect();
-            let outcomes = place::place_sheets(&input, dpi, target, threads, self.settings.stop);
+            let outcomes = place::place_sheets(
+                &input,
+                dpi,
+                target,
+                threads,
+                self.settings.stop,
+                place::Also {
+                    judge: judge.as_ref(),
+                    clean,
+                },
+            );
             drop(input);
             // A stop while the chunk was placed: the job is deferred, and
             // nothing of it is kept.
@@ -918,9 +1100,23 @@ impl Job<'_, '_> {
                 match (outcome, digests) {
                     (place::Outcome::Placed(sheet), Some((front_source, back_source))) => {
                         self.say(&format!("page geometry: {which}: {}", sheet.report));
+                        if let Some(cleaned) = &sheet.cleaning {
+                            self.say(&cleaned_line(&which, cleaned));
+                        }
                         let place::PlacedSheet {
-                            front: f, back: b, ..
+                            front: f,
+                            back: b,
+                            blank,
+                            ..
                         } = *sheet;
+                        if let (Some(side), Some(judged), Some(back_digest)) =
+                            (back, blank, back_source)
+                        {
+                            self.joint.insert(
+                                front.index,
+                                (side.index, [front_source, back_digest], judged),
+                            );
+                        }
                         self.placed.insert(
                             front.index,
                             PlacedSide {
@@ -948,13 +1144,140 @@ impl Job<'_, '_> {
         ));
     }
 
-    /// The sides to drop: those the pixel rule calls blank and, except with
-    /// `--blank-check pixels`, that Vision finds no text on; with
-    /// `--blank-check show-through` (and `--bleed-through remove`) also
-    /// those that are blank apart from the other side of the sheet showing
-    /// through ([`Job::show_through_drops`]). A side that cannot be judged
-    /// is kept. Vision's pages of the kept sides it read go to the
-    /// pipeline.
+    /// The show-through removal of an unplaced sheet (`sides`: front,
+    /// back; `digests` of the side files it was made from): its line, and
+    /// each changed face's page kept for the readers.
+    fn keep_cleaned(
+        &mut self,
+        sides: [&SideRecord; 2],
+        digests: [reuse::Digest; 2],
+        report: &place::Cleaned,
+        pages: [Option<Vec<u8>>; 2],
+    ) {
+        let which = format!(
+            "sheet {} (sides {} and {})",
+            sides[0].sheet, sides[0].index, sides[1].index
+        );
+        self.say(&cleaned_line(&which, report));
+        // Even an unlifted partner supplied the prediction. Verify both
+        // source files at publication, not only the page that changed.
+        if pages.iter().any(Option::is_some) {
+            for ((side, source), page) in sides.into_iter().zip(digests).zip(pages) {
+                self.cleaned
+                    .insert(side.index, CleanedSide { page, source });
+            }
+        }
+    }
+
+    /// With `--bleed-through remove` and no blank check
+    /// (`--blank-threshold 0`: no joint decision measures the sheets), the
+    /// show-through of each duplex sheet not placed (page geometry
+    /// `scanner` or `none`, or a placement that failed) is removed for the
+    /// readers here ([`place::clean_pair`]), up to
+    /// [`place::MAX_THREADS`] sheets at once; with a blank check it is
+    /// removed where the joint decision measures the sheet
+    /// ([`Job::judge_sheets`]). One line per sheet. Never fails the job: a
+    /// sheet whose removal fails is read as scanned. A stop, checked before
+    /// each chunk of sheets, ends the step (the caller defers the job).
+    fn clean_unplaced(&mut self) {
+        if self.settings.bleed_through != bleed::Setting::Remove
+            || self.settings.blank_threshold > 0.0
+        {
+            return;
+        }
+        let sides: Vec<SideRecord> = self.spool.completed().cloned().collect();
+        let completed = |i: usize| sides.iter().find(|s| s.index == i);
+        let pairs: Vec<(SideRecord, SideRecord)> =
+            crate::spool::sheet_pairs(&self.spool.manifest().sides)
+                .pairs
+                .into_iter()
+                .filter(|(f, b)| !self.placed.contains_key(f) && !self.placed.contains_key(b))
+                .filter_map(|(f, b)| Some((completed(f)?.clone(), completed(b)?.clone())))
+                .collect();
+        let dpi = self.settings.dpi;
+        for chunk in pairs.chunks(place::MAX_THREADS) {
+            if self.stopping() {
+                return;
+            }
+            let read: Vec<Result<SheetBytes, String>> = chunk
+                .iter()
+                .map(|(front, back)| {
+                    let one = |s: &SideRecord| {
+                        self.spool
+                            .read_side(s)
+                            .map_err(|e| format!("a side could not be read ({})", e.kind()))
+                    };
+                    Ok((one(front)?, one(back)?))
+                })
+                .collect();
+            let outcomes: Vec<Result<place::CleanedPages, String>> = std::thread::scope(|scope| {
+                let jobs: Vec<_> = read
+                    .iter()
+                    .map(|r| {
+                        scope.spawn(move || {
+                            let (front, back) = r.as_ref().map_err(Clone::clone)?;
+                            place::clean_pair(front, back, dpi)
+                        })
+                    })
+                    .collect();
+                jobs.into_iter()
+                    .map(|j| {
+                        j.join()
+                            .unwrap_or_else(|_| Err("the show-through removal panicked".to_owned()))
+                    })
+                    .collect()
+            });
+            for (((front, back), bytes), outcome) in chunk.iter().zip(&read).zip(outcomes) {
+                let Ok((f, b)) = bytes else {
+                    let which = format!(
+                        "sheet {} (sides {} and {})",
+                        front.sheet, front.index, back.index
+                    );
+                    self.say(&cleaned_line(&which, &outcome.map(|(r, _)| r)));
+                    continue;
+                };
+                let digests = [reuse::digest(f), reuse::digest(b)];
+                let (report, pages) = match outcome {
+                    Ok((report, pages)) => (Ok(report), pages),
+                    Err(why) => (Err(why), [None, None]),
+                };
+                self.keep_cleaned([front, back], digests, &report, pages);
+            }
+        }
+    }
+
+    /// The blank rule's settings for this run (`--blank-threshold`).
+    fn blank_params(&self) -> blank::Params {
+        blank::Params {
+            max_dark_fraction: self.settings.blank_threshold,
+            ..blank::Params::default()
+        }
+    }
+
+    /// The joint blank decision's settings for this run.
+    fn joint_params(&self) -> sheetblank::Params {
+        sheetblank::Params {
+            blank: self.blank_params(),
+            ..sheetblank::Params::default()
+        }
+    }
+
+    /// The sides to drop. Each duplex sheet with both faces completed is
+    /// judged as one ([`Job::judge_sheets`]) and its faces decided by the
+    /// rules of [`joint`]: the joint decision's "blank" is needed, and
+    /// every protection of the per-side check below can still keep a face
+    /// (the production pixel rule's count beyond what the decision
+    /// explains, Vision's words where it is asked, the show-through
+    /// check's own-mark guard and partner rule); a face is dropped only
+    /// while both side files of its sheet are the bytes judged
+    /// ([`Job::bind_joint_drops`]). A failed joint decision keeps both
+    /// sides. For single sides and inputs too small for removal: those the pixel rule
+    /// calls blank and, except with `--blank-check pixels`, that Vision
+    /// finds no text on; with `--blank-check show-through` (and
+    /// `--bleed-through remove`) also those that are blank apart from the
+    /// other side of the sheet showing through
+    /// ([`Job::show_through_drops`]). A side that cannot be judged is
+    /// kept. Vision's pages of the kept sides it read go to the pipeline.
     ///
     /// # Errors
     /// The message of a side whose Vision read did not answer in time (its
@@ -965,34 +1288,119 @@ impl Job<'_, '_> {
             return Ok(Checked::default());
         }
         Tracker::or_off(self.settings.progress).checking_blanks();
-        let params = blank::Params {
-            max_dark_fraction: self.settings.blank_threshold,
-            ..blank::Params::default()
-        };
-        let sides: Vec<SideRecord> = self.spool.completed().cloned().collect();
+        let params = self.blank_params();
+        let all: Vec<SideRecord> = self.spool.completed().cloned().collect();
         // `show-through` (with `--bleed-through remove`) also asks the pixel
         // rule which sides may be blank apart from show-through; `ocr` and
         // `pixels` ask it only for blank candidates.
         let show_through = self.settings.blank_check == BlankCheck::ShowThrough
             && self.settings.bleed_through == bleed::Setting::Remove;
-        let verdicts = judge_sides(
+        // The duplex sheets first, each as one; a stop ends the check.
+        let Some((joint_sheets, mut verdicts)) = self.judge_sheets(&all, show_through) else {
+            return Ok(Checked::default());
+        };
+        // The pixel rule on every side the sheet pass did not judge, on the
+        // page the readers read (as placed, with show-through removed where
+        // it was): the sides judged alone, and the faces of the sheets
+        // placed with their joint decision, whose count that decision must
+        // account for.
+        let rest: Vec<SideRecord> = all
+            .iter()
+            .filter(|s| !verdicts.contains_key(&s.index))
+            .cloned()
+            .collect();
+        let rest_verdicts = judge_sides(
             &|side| self.page_bytes(side).map_err(|e| e.to_string()),
-            &sides,
+            &rest,
             &params,
             show_through,
             self.settings.workers,
             self.settings.stop,
         );
+        verdicts.extend(rest.iter().map(|s| s.index).zip(rest_verdicts));
         // A stop asked for during the check: the job is deferred (the
         // caller sees the flag), nothing is dropped and nothing is warned.
         if self.stopping() {
             return Ok(Checked::default());
         }
-        let (candidates, faint, judged_bytes, measured) = self.sort_verdicts(&sides, verdicts);
+        // The sides judged alone, as before the joint decision.
+        let decided: Vec<usize> = joint_sheets
+            .iter()
+            .flat_map(|s| [s.front, s.back])
+            .collect();
+        let sides: Vec<SideRecord> = all
+            .iter()
+            .filter(|s| !decided.contains(&s.index))
+            .cloned()
+            .collect();
+        let side_verdicts: Vec<Result<Judgement, String>> = sides
+            .iter()
+            .map(|s| {
+                verdicts
+                    .remove(&s.index)
+                    .unwrap_or_else(|| Err(judging::STOPPED.to_owned()))
+            })
+            .collect();
+        let (candidates, faint, mut judged_bytes, measured) =
+            self.sort_verdicts(&sides, side_verdicts);
+        // Each jointly judged face: what the production rule says of its
+        // page, and its standing.
+        let joint_standing: Vec<joint::Sheet> = joint_sheets
+            .iter()
+            .map(|s| {
+                let faces = s.faces();
+                let production = faces.map(|(side, _, face)| {
+                    joint::production_of(face, verdicts.get(&side), &params)
+                });
+                joint::Sheet {
+                    front: s.front,
+                    back: s.back,
+                    blank: faces.map(|(_, _, face)| face.blank),
+                    show_through: faces.map(|(_, _, face)| joint::through_removal(face)),
+                    production,
+                }
+            })
+            .collect();
+        for side in &decided {
+            if let Some(Ok((_, Some(digest), _))) = verdicts.get(side) {
+                judged_bytes.insert(*side, *digest);
+            }
+        }
+        let (joint_candidates, mut why) = joint::candidates(&joint_standing);
+        // As for a side judged alone: a face the joint decision calls blank
+        // whose own pixel rule could not run is kept, and warned.
+        for s in &joint_standing {
+            for (k, side) in [s.front, s.back].into_iter().enumerate() {
+                if let joint::Production::Failed(e) = &s.production[k]
+                    && s.blank[k]
+                {
+                    self.warn(format!(
+                        "side {side}: the blank check could not run ({e}); the side is kept"
+                    ));
+                }
+            }
+        }
         if self.settings.blank_check == BlankCheck::Pixels {
+            let (mut joint_blank, mut joint_show) = joint::decide(
+                &joint_standing,
+                &joint_candidates,
+                &|_| joint::Confirm::Clear,
+                &mut why,
+            );
             let none = HashMap::new();
+            self.bind_joint_drops(
+                &all,
+                &joint_sheets,
+                &none,
+                (&mut joint_blank, &mut joint_show),
+                &mut why,
+            );
+            let lines = joint_lines(&joint_sheets, &joint_standing, &why, &HashMap::new());
+            let mut blank = candidates.clone();
+            blank.extend(joint_blank);
+            blank.sort_unstable();
             self.say_decided(
-                &sides,
+                &all,
                 &params,
                 &Decided {
                     pixels_only: true,
@@ -1005,10 +1413,12 @@ impl Job<'_, '_> {
                     blank: &candidates,
                     checks: &HashMap::new(),
                     dropped: &[],
+                    joint: &lines,
                 },
             );
             return Ok(Checked {
-                blank: candidates,
+                blank,
+                show_through: joint_show,
                 ..Checked::default()
             });
         }
@@ -1037,23 +1447,76 @@ impl Job<'_, '_> {
         // Vision reads the candidates, the faint sides to judge and their
         // partners: the partners are read here for the bleed-through rule,
         // and the pipeline takes the pages of the kept ones.
+        // The jointly judged faces left to Vision are read as blank
+        // candidates are, and with the show-through rule their other faces
+        // too, for the show-through check of a face Vision finds words on
+        // (a kept face's page goes to the pipeline either way).
+        let joint_partner = |index: usize| {
+            joint_sheets.iter().find_map(|s| {
+                (s.front == index)
+                    .then_some(s.back)
+                    .or_else(|| (s.back == index).then_some(s.front))
+            })
+        };
         let mut wanted: Vec<usize> = candidates
             .iter()
             .chain(&judged)
+            .chain(&joint_candidates)
             .copied()
             .chain(judged.iter().filter_map(|&i| partner(i)))
+            .chain(
+                joint_candidates
+                    .iter()
+                    .filter(|_| show_through)
+                    .filter_map(|&i| joint_partner(i)),
+            )
             .collect();
         wanted.sort_unstable();
         wanted.dedup();
-        let pages = self.read_with_vision(&sides, &wanted, &candidates, &judged, recognize)?;
-        let blank: Vec<usize> = candidates
+        let confirming: Vec<usize> = candidates
+            .iter()
+            .chain(&joint_candidates)
+            .copied()
+            .collect();
+        let pages = self.read_with_vision(&all, &wanted, &confirming, &judged, recognize)?;
+        let mut blank: Vec<usize> = candidates
             .iter()
             .copied()
             .filter(|i| pages.get(i).is_some_and(|(_, page)| page.lines.is_empty()))
             .collect();
         // A stop asked for while Vision read: the job is deferred (the
         // caller sees the flag), nothing more is judged.
-        let (dropped, checks) = if show_through && !self.stopping() && !judged.is_empty() {
+        let joint_checks = if show_through && !self.stopping() {
+            let found = Found {
+                judged: &joint_candidates,
+                pages: &pages,
+                judged_bytes: &judged_bytes,
+                blank: &[],
+            };
+            self.joint_checks(&all, &joint_sheets, &found, &params)
+        } else {
+            HashMap::new()
+        };
+        let confirm = |side: usize| -> joint::Confirm {
+            let veto = |why: &str| joint::Confirm::Veto(why.to_owned());
+            match pages.get(&side) {
+                None => veto("kept: vetoed by Vision (it could not be read)"),
+                Some((_, page)) if page.lines.is_empty() => joint::Confirm::Clear,
+                Some(_) if !show_through => veto("kept: vetoed by Vision (words found)"),
+                Some(_) => {
+                    let other = joint_partner(side).and_then(|p| joint_checks.get(&p));
+                    match (joint_checks.get(&side), other) {
+                        (Some(check), Some(other)) => {
+                            joint::confirm_by_check(&check.check, &other.check)
+                        }
+                        _ => veto("kept: vetoed by the show-through check (not judged)"),
+                    }
+                }
+            }
+        };
+        let (mut joint_blank, mut joint_show) =
+            joint::decide(&joint_standing, &joint_candidates, &confirm, &mut why);
+        let (mut dropped, checks) = if show_through && !self.stopping() && !judged.is_empty() {
             let found = Found {
                 judged: &judged,
                 pages: &pages,
@@ -1064,6 +1527,14 @@ impl Job<'_, '_> {
         } else {
             (Vec::new(), HashMap::new())
         };
+        self.bind_joint_drops(
+            &all,
+            &joint_sheets,
+            &pages,
+            (&mut joint_blank, &mut joint_show),
+            &mut why,
+        );
+        let lines = joint_lines(&joint_sheets, &joint_standing, &why, &joint_checks);
         // One line per side, unless a stop came: what it found may be
         // partial, and the next start checks again.
         if !self.stopping() {
@@ -1072,7 +1543,7 @@ impl Job<'_, '_> {
                 .filter_map(|s| Some((s.index, partner(s.index)?)))
                 .collect();
             self.say_decided(
-                &sides,
+                &all,
                 &params,
                 &Decided {
                     pixels_only: false,
@@ -1085,9 +1556,14 @@ impl Job<'_, '_> {
                     blank: &blank,
                     checks: &checks,
                     dropped: &dropped,
+                    joint: &lines,
                 },
             );
         }
+        blank.extend(joint_blank);
+        blank.sort_unstable();
+        dropped.extend(joint_show);
+        dropped.sort_unstable();
         let read = pages
             .into_iter()
             .filter(|(i, _)| !blank.contains(i) && !dropped.contains(i))
@@ -1098,6 +1574,219 @@ impl Job<'_, '_> {
             show_through: dropped,
             read,
         })
+    }
+
+    /// The joint blank decision of every duplex sheet of `sides` (its two
+    /// faces paired by [`crate::spool::sheet_pairs`], both completed). A
+    /// sheet placed on its page brings the decision made from its frames
+    /// and plan ([`Job::place_sheets`]); a sheet not placed (page geometry
+    /// `scanner` or `none`, or a placement that failed) is judged here from
+    /// its side files as scanned, without a plan ([`joint::judge_pairs`]:
+    /// a sheet at a time within the blank check's memory admission, each
+    /// frame decoded once, the sides' own pixel rule taken from the same
+    /// decodes). Each decision is bound to the SHA-256 of the two side files
+    /// it judged. One line per sheet: the decision's attribution and time,
+    /// or why it could not be made and both faces are kept. Returns the
+    /// sheets decided, and the sides' own verdicts
+    /// made here (by index); `None` when a stop was asked for (checked
+    /// before every sheet is read and after the sheets are judged).
+    fn judge_sheets(&mut self, sides: &[SideRecord], show_through: bool) -> Option<SheetsJudged> {
+        let completed = |i: usize| sides.iter().find(|s| s.index == i);
+        let pairs: Vec<(SideRecord, SideRecord)> =
+            crate::spool::sheet_pairs(&self.spool.manifest().sides)
+                .pairs
+                .into_iter()
+                .filter_map(|(f, b)| Some((completed(f)?.clone(), completed(b)?.clone())))
+                .collect();
+        let mut judged: Vec<(usize, usize, BoundVerdict)> = Vec::new();
+        let mut unplaced: Vec<(SideRecord, SideRecord)> = Vec::new();
+        for (front, back) in pairs {
+            match self.joint.remove(&front.index) {
+                Some((b, digests, verdict)) if b == back.index => {
+                    judged.push((front.index, b, verdict.map(|v| (digests, v))));
+                }
+                // Read as scanned: judged here.
+                _ if !self.placed.contains_key(&front.index)
+                    && !self.placed.contains_key(&back.index) =>
+                {
+                    unplaced.push((front, back));
+                }
+                // Placed with no decision (none is asked for without a
+                // blank check): each side alone.
+                _ => {}
+            }
+        }
+        let mut early: HashMap<usize, Result<Judgement, String>> = HashMap::new();
+        let params = self.joint_params();
+        let read = |s: &SideRecord| self.spool.read_side(s);
+        let clean = self.settings.bleed_through == bleed::Setting::Remove;
+        let outcomes = joint::judge_pairs(
+            &unplaced,
+            &read,
+            self.settings.dpi,
+            &params,
+            show_through,
+            clean,
+            self.settings.workers,
+            self.settings.stop,
+        );
+        if self.stopping() {
+            return None;
+        }
+        for ((front, back), outcome) in unplaced.iter().zip(outcomes) {
+            match outcome {
+                Ok(joint::PairJudged {
+                    sides: [f, b],
+                    digests,
+                    verdict,
+                    cleaned,
+                }) => {
+                    early.insert(front.index, f);
+                    early.insert(back.index, b);
+                    if let Some((report, pages)) = cleaned {
+                        self.keep_cleaned([front, back], digests, &report, pages);
+                    }
+                    if let Some(verdict) = verdict {
+                        judged.push((front.index, back.index, verdict.map(|v| (digests, v))));
+                    }
+                }
+                Err(why) => judged.push((front.index, back.index, Err(why))),
+            }
+        }
+        judged.sort_by_key(|&(front, ..)| front);
+        let mut decided = Vec::with_capacity(judged.len());
+        for (front, back, verdict) in judged {
+            match verdict {
+                Ok((digests, verdict)) => {
+                    self.say(&format!(
+                        "blank check: sides {front} and {back}: joint decision ({} {}), {:.0} ms",
+                        verdict.folds,
+                        plural(verdict.folds, "fold", "folds"),
+                        verdict.millis
+                    ));
+                    decided.push(JointSheet {
+                        front,
+                        back,
+                        digests,
+                        verdict,
+                    });
+                }
+                Err(why) => {
+                    self.say(&format!(
+                        "blank check: sides {front} and {back}: the joint decision could not be \
+                         made ({why}); both sides are kept"
+                    ));
+                    // Neither a plain blank candidate nor a faint page
+                    // may enter the single-side path on a sheet failure.
+                    for side in [front, back] {
+                        early.insert(side, Err(why.clone()));
+                    }
+                }
+            }
+        }
+        Some((decided, early))
+    }
+
+    /// The show-through check ([`Job::check_sheet`]) of each jointly judged
+    /// sheet (`sheets`) with a face of `found.judged` (the faces left to
+    /// Vision) that Vision found text on: each face's check by index (both
+    /// faces of such a sheet). A stop asked for before a sheet checks no
+    /// more.
+    fn joint_checks(
+        &mut self,
+        sides: &[SideRecord],
+        sheets: &[JointSheet],
+        found: &Found<'_>,
+        params: &blank::Params,
+    ) -> HashMap<usize, show_through::SideCheck> {
+        let mut out = HashMap::new();
+        for s in sheets {
+            let wanted: Vec<usize> = [s.front, s.back]
+                .into_iter()
+                .filter(|i| {
+                    found.judged.contains(i)
+                        && found
+                            .pages
+                            .get(i)
+                            .is_some_and(|(_, page)| !page.lines.is_empty())
+                })
+                .collect();
+            if wanted.is_empty() {
+                continue;
+            }
+            if self.stopping() {
+                break;
+            }
+            let checks = self.check_sheet(sides, [s.front, s.back], &wanted, found, params);
+            out.extend([s.front, s.back].into_iter().zip(checks));
+        }
+        out
+    }
+
+    /// The joint drops (`drops`: as blank, as blank apart from
+    /// show-through) bound to the bytes they were decided on, just before
+    /// they are committed: for each sheet of `sheets` with a face to drop,
+    /// both its side files (of `sides`) are read again and must be the
+    /// bytes its decision judged, a placed face's must be the bytes it was
+    /// placed from, and a page Vision read of either face (`pages`) must be
+    /// the page now; otherwise neither face of the sheet is dropped (warned,
+    /// and the reason set in `why`). The pipeline then meets the changed
+    /// file as it meets any other ([`Job::kept_pages`]).
+    fn bind_joint_drops(
+        &mut self,
+        sides: &[SideRecord],
+        sheets: &[JointSheet],
+        pages: &HashMap<usize, (reuse::Digest, vision::Page)>,
+        drops: (&mut Vec<usize>, &mut Vec<usize>),
+        why: &mut HashMap<usize, String>,
+    ) {
+        let (blank, show) = drops;
+        for s in sheets {
+            let faces = [s.front, s.back];
+            let dropping = |i: &usize| blank.contains(i) || show.contains(i);
+            if !faces.iter().any(dropping) {
+                continue;
+            }
+            let same = faces.into_iter().zip(s.digests).all(|(index, judged)| {
+                let Some(side) = sides.iter().find(|r| r.index == index) else {
+                    return false;
+                };
+                let Ok(bytes) = self.spool.read_side(side) else {
+                    return false;
+                };
+                let now = reuse::digest(&bytes);
+                // The page the readers read, made from these very bytes.
+                let page = match (self.placed.get(&index), self.cleaned.get(&index)) {
+                    (Some(placed), _) if placed.source == now => {
+                        reuse::digest(placed.placed.read_page())
+                    }
+                    (None, Some(cleaned)) if cleaned.source == now => {
+                        cleaned.page.as_deref().map_or(now, reuse::digest)
+                    }
+                    (None, None) => now,
+                    _ => return false,
+                };
+                now == judged && pages.get(&index).is_none_or(|(read, _)| *read == page)
+            });
+            if same {
+                continue;
+            }
+            for index in faces {
+                if dropping(&index) {
+                    why.insert(
+                        index,
+                        "kept: a side file of its sheet changed since it was judged".to_owned(),
+                    );
+                }
+            }
+            blank.retain(|i| !faces.contains(i));
+            show.retain(|i| !faces.contains(i));
+            self.warn(format!(
+                "sides {} and {}: a side file changed since the joint blank decision judged it; \
+                 neither side is dropped",
+                s.front, s.back
+            ));
+        }
     }
 
     /// One line per side of `sides` on stderr: what the blank check found
@@ -1665,6 +2354,7 @@ impl Job<'_, '_> {
     fn kept_pages(&mut self, kept: &[SideRecord]) -> Result<KeptPages, String> {
         let mut images = Vec::with_capacity(kept.len());
         let mut originals: Vec<Option<Original>> = Vec::with_capacity(kept.len());
+        let mut as_scanned: Scanned = Vec::with_capacity(kept.len());
         for side in kept {
             let read = |e: io::Error| format!("side {}: {e}", side.index);
             let scanned = self.spool.read_side(side).map_err(read)?;
@@ -1683,16 +2373,35 @@ impl Job<'_, '_> {
                     jpeg: scanned,
                     placement: placed.placement,
                 }));
-                images.push(placed.page);
+                if let Some(cleaned) = placed.cleaned {
+                    images.push(cleaned);
+                    as_scanned.push(Some(placed.page));
+                } else {
+                    images.push(placed.page);
+                    as_scanned.push(None);
+                }
+            } else if let Some(CleanedSide { page, source }) = self.cleaned.remove(&side.index) {
+                if reuse::digest(&scanned) != source {
+                    return Err(changed("made"));
+                }
+                originals.push(None);
+                if let Some(page) = page {
+                    images.push(page);
+                    as_scanned.push(Some(scanned));
+                } else {
+                    images.push(scanned);
+                    as_scanned.push(None);
+                }
             } else {
                 originals.push(None);
                 images.push(scanned);
+                as_scanned.push(None);
             }
         }
         if originals.iter().all(Option::is_none) {
             originals.clear();
         }
-        Ok((images, originals))
+        Ok((images, originals, as_scanned))
     }
 
     /// Run the page pipeline on the kept sides and publish the PDF.
@@ -1705,7 +2414,7 @@ impl Job<'_, '_> {
         started: DateTime<FixedOffset>,
         clock: Instant,
     ) -> Result<Document, RunError> {
-        let (mut images, originals) = self.kept_pages(kept)?;
+        let (mut images, originals, as_scanned) = self.kept_pages(kept)?;
         let settings = self.settings;
         let bleed_through = self.pairing(kept);
         let pages = prepare_pages(
@@ -1751,6 +2460,9 @@ impl Job<'_, '_> {
             self.say("stopping: processing is left for the next start");
             return Ok(NoDocument::Deferred.into());
         };
+        // The pictures are made from the pages as scanned: the removal of
+        // show-through is for the readers only.
+        picture_pages(&mut images, as_scanned, &pages, self.err);
         // Saving: building, writing and publishing the PDF.
         Tracker::or_off(settings.progress).building_pdf();
         let dest = settings
@@ -1911,9 +2623,83 @@ struct Decided<'a> {
     checks: &'a HashMap<usize, show_through::SideCheck>,
     /// The sides dropped as blank apart from show-through.
     dropped: &'a [usize],
+    /// The sides their sheet's joint blank decision decided.
+    joint: &'a HashMap<usize, JointLine>,
 }
 
 impl Decided<'_> {
+    /// The log line of side `index` decided by its sheet's joint decision:
+    /// its other face, the paper level, the rule's dark pixels and how many
+    /// of them lie on the scanner's backing (of them, at the paper's edge
+    /// beside it), are explained by a crease and are left (with those
+    /// given back by the whole-mark rule), the limit, the verdict, whether
+    /// the plain rule (nothing explained) agrees and, where show-through
+    /// was removed, what the plain rule says of the page as scanned, what
+    /// the production pixel rule counted on the page and how much of it
+    /// the decision does not explain, Vision's word count where it read the
+    /// side, the show-through check where it ran, and why it was kept or
+    /// dropped (naming the protection that kept a face the decision calls
+    /// blank). Thumbnail pixels.
+    fn joint_line(&self, index: usize, line: &JointLine) -> String {
+        let f = &line.face;
+        let said = |blank: bool| if blank { "blank" } else { "not blank" };
+        let plain = f.plain.is_blank();
+        let mut parts = vec![
+            format!("joint with side {}", line.partner),
+            format!("paper {}", f.level),
+            format!(
+                "counted {}, backing {} (edge {}), crease {}, remainder {} (crease returned {}, \
+                 edge returned {}), limit {:.1}",
+                f.counted,
+                f.backing,
+                f.backing_edge,
+                f.crease,
+                f.remainder,
+                f.crease_returned,
+                f.edge_returned,
+                f.limit
+            ),
+            said(f.blank).to_owned(),
+            format!(
+                "plain rule {} ({})",
+                said(plain),
+                if plain == f.blank {
+                    "agrees"
+                } else {
+                    "differs"
+                }
+            ),
+        ];
+        if let Some(scanned) = f.scanned {
+            parts.push(format!("as scanned {}", said(scanned.is_blank())));
+        }
+        if f.blank {
+            parts.push(match &line.production {
+                joint::Production::Counted {
+                    blank,
+                    dark,
+                    unexplained,
+                    ..
+                } => format!(
+                    "production rule {} ({dark} dark, {unexplained} not explained)",
+                    said(*blank)
+                ),
+                joint::Production::NotPaper => "production rule: not paper".to_owned(),
+                joint::Production::Failed(_) => "production rule: could not run".to_owned(),
+            });
+        }
+        if let Some((_, page)) = self.pages.get(&index) {
+            let n: usize = page.lines.iter().map(|l| l.words.len()).sum();
+            parts.push(format!("Vision {n} {}", plural(n, "word", "words")));
+        }
+        if let Some(check) = &line.check {
+            parts.push(format!("{} judged bleed-through", check.confirmed));
+            parts.extend(guard_words(check.guard).map(str::to_owned));
+        }
+        parts.push(line.reason.clone());
+        format!("side {index}: blank check: {}", parts.join(", "))
+    }
+
     /// The log line of side `index`: the paper level, the share of pixels
     /// darker than the candidate threshold (and than the show-through
     /// threshold where it was asked), whether it is a candidate, its partner
@@ -1921,6 +2707,9 @@ impl Decided<'_> {
     /// them were judged bleed-through, the own-mark guard where it ran, and
     /// why it was kept or dropped.
     fn line(&self, index: usize, params: &blank::Params) -> String {
+        if let Some(line) = self.joint.get(&index) {
+            return self.joint_line(index, line);
+        }
         let mut parts: Vec<String> = Vec::new();
         match self.measured.get(&index) {
             Some(measured) => {
@@ -1948,12 +2737,7 @@ impl Decided<'_> {
         }
         if let Some(check) = self.checks.get(&index) {
             parts.push(format!("{} judged bleed-through", check.confirmed));
-            match check.guard {
-                show_through::Guard::NotRun => {}
-                show_through::Guard::Clear => parts.push("guard: nothing of its own".to_owned()),
-                show_through::Guard::Marks => parts.push("guard: a mark of its own".to_owned()),
-                show_through::Guard::Failed => parts.push("guard: could not measure".to_owned()),
-            }
+            parts.extend(guard_words(check.guard).map(str::to_owned));
         }
         parts.push(self.reason(index));
         format!("side {index}: blank check: {}", parts.join(", "))
@@ -2022,6 +2806,17 @@ impl Decided<'_> {
                 format!("kept: the show-through check could not judge it ({why})")
             }
         }
+    }
+}
+
+/// What the own-mark guard found, for a log line (nothing when it did not
+/// run).
+fn guard_words(guard: show_through::Guard) -> Option<&'static str> {
+    match guard {
+        show_through::Guard::NotRun => None,
+        show_through::Guard::Clear => Some("guard: nothing of its own"),
+        show_through::Guard::Marks => Some("guard: a mark of its own"),
+        show_through::Guard::Failed => Some("guard: could not measure"),
     }
 }
 
@@ -2107,12 +2902,27 @@ fn judge_sides(
 /// the show-through check binds its verdict to. With what it measured.
 fn judge(bytes: &[u8], params: &blank::Params, show_through: bool) -> Result<Judgement, String> {
     let image = DecodedImage::decode(bytes).map_err(|e| e.to_string())?;
+    judge_decoded(&image, bytes, params, show_through)
+}
+
+/// [`judge`] of `image`, decoded from `bytes`.
+fn judge_decoded(
+    image: &DecodedImage,
+    bytes: &[u8],
+    params: &blank::Params,
+    show_through: bool,
+) -> Result<Judgement, String> {
     let thumb = image
         .thumbnail_gray(THUMB_SIDE)
         .map_err(|e| e.to_string())?;
     let plain = blank::assess(&thumb, params);
     let faint = (show_through && !plain.is_blank())
         .then(|| blank::assess(&thumb, &show_through::faint_params(params)));
+    let inner = |length: u32| {
+        let margin = blank::margin_pixels(length, params.margin);
+        u64::from(length).saturating_sub(2 * margin as u64)
+    };
+    let interior = inner(thumb.width()).saturating_mul(inner(thumb.height()));
     let pixels = if plain.is_blank() {
         Pixels::Blank
     } else if faint.is_some_and(|f| f.is_blank()) {
@@ -2123,7 +2933,11 @@ fn judge(bytes: &[u8], params: &blank::Params, show_through: bool) -> Result<Jud
     Ok((
         pixels,
         show_through.then(|| reuse::digest(bytes)),
-        Measured { plain, faint },
+        Measured {
+            plain,
+            faint,
+            interior,
+        },
     ))
 }
 
@@ -2143,6 +2957,7 @@ fn page_texts(pages: &[PreparedPage]) -> Vec<String> {
     pages.iter().map(PreparedPage::reading_text).collect()
 }
 
+mod joint;
 mod judging;
 mod reuse;
 #[cfg(test)]

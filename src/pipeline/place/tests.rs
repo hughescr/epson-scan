@@ -8,11 +8,12 @@
 
 use std::sync::atomic::AtomicBool;
 
-use super::{Outcome, Sheet, place_sheet, place_sheets};
+use super::{Also, Outcome, Sheet, place_sheet, place_sheets};
 use crate::geometry::{Container, StandardSize};
 use crate::imageio::{DecodedImage, RgbaImage, jpeg_of_pixels, render_pdf_page};
 use crate::orient::Orientation;
 use crate::pdf::{Page, PdfWriter};
+use crate::showthrough::Stage;
 
 /// The resolution of the synthetic frames.
 pub(crate) const DPI: f64 = 150.0;
@@ -58,6 +59,138 @@ pub(crate) fn frame(tilt: f64, back: bool) -> Vec<u8> {
     jpeg_of_pixels(&px, W, H, 4, 0.9).unwrap()
 }
 
+/// A sheet like [`frame`]'s (no tilt) whose front prints text-like strokes
+/// (dark grey, deterministic) and whose back, its mirror image, shows them
+/// through at a tenth of their darkness: front and back frames as JPEGs.
+pub(crate) fn printed_frames() -> (Vec<u8>, Vec<u8>) {
+    let (pw, ph) = (1230_u32, 1600_u32);
+    let (ox, oy) = ((W - pw) / 2, (H - ph) / 2);
+    // Strokes: 2 to 3 pixels wide, 11 high, in words along rows.
+    let mut ink = vec![0_f32; (pw * ph) as usize];
+    let mut seed = 7_u64;
+    let mut next = |n: u32| {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((seed >> 33) as u32) % n
+    };
+    let mut y = 80;
+    while y + 20 < ph - 80 {
+        let mut x = 90 + next(30);
+        while x + 80 < pw - 90 {
+            let end = x + 15 + next(55);
+            let mut cx = x;
+            while cx < end {
+                let stroke = 2 + next(2);
+                let tall = if next(5) == 0 { 5 } else { 0 };
+                for yy in y - tall..y + 11 {
+                    for xx in cx..cx + stroke {
+                        ink[(yy * pw + xx) as usize] = 0.85;
+                    }
+                }
+                cx += stroke + 1 + next(3);
+            }
+            x = end + 8 + next(12);
+        }
+        y += 24 + next(10);
+    }
+    // The paper spreads the ink it shows through: the ghost is blurred
+    // (a 3 x 3 mean, twice).
+    let mean3 = |plane: &[f32]| -> Vec<f32> {
+        (0..plane.len())
+            .map(|i| {
+                let (x, y) = (i % pw as usize, i / pw as usize);
+                let mut sum = 0.0;
+                for yy in y.saturating_sub(1)..(y + 2).min(ph as usize) {
+                    for xx in x.saturating_sub(1)..(x + 2).min(pw as usize) {
+                        sum += plane[yy * pw as usize + xx];
+                    }
+                }
+                sum / 9.0
+            })
+            .collect()
+    };
+    let spread = mean3(&mean3(&ink));
+    let make = |back: bool| {
+        let mut px = vec![0_u8; (W * H * 4) as usize];
+        for y in 0..H {
+            for x in 0..W {
+                let fx = if back { W - 1 - x } else { x };
+                let colour = if (ox..ox + pw).contains(&fx) && (oy..oy + ph).contains(&y) {
+                    let at = ((y - oy) * pw + fx - ox) as usize;
+                    let d = if back { 0.10 * spread[at] } else { ink[at] };
+                    // The paper's grain: a few levels, deterministic.
+                    let grain = ((x * 7919 + y * 104_729 + u32::from(back) * 31) % 7) as f32 - 3.0;
+                    let v = (f32::from(PAPER[0]) * (1.0 - d) + grain).round() as u8;
+                    [v, v, v]
+                } else {
+                    PLATE
+                };
+                let k = ((y * W + x) * 4) as usize;
+                px[k..k + 3].copy_from_slice(&colour);
+                px[k + 3] = 255;
+            }
+        }
+        jpeg_of_pixels(&px, W, H, 4, 0.9).unwrap()
+    };
+    (make(false), make(true))
+}
+
+#[test]
+fn asked_to_the_readers_page_of_a_face_has_the_other_faces_show_through_removed_and_its_picture_does_not()
+ {
+    let (front, back) = printed_frames();
+    let sheet = Sheet {
+        front: &front,
+        back: Some(&back),
+    };
+    let plain = place_sheet(sheet, DPI, StandardSize::Letter, Also::default()).unwrap();
+    let also = Also {
+        judge: None,
+        clean: true,
+    };
+    let placed = place_sheet(sheet, DPI, StandardSize::Letter, also).unwrap();
+    let report = placed
+        .cleaning
+        .as_ref()
+        .expect("asked for, with a back")
+        .as_ref()
+        .expect("made");
+    assert_eq!(report.stage, Stage::Sheet, "{report}");
+    // The front has nothing behind it (its fit is no show-through, and
+    // nothing of it is lifted); the back's ghost is lifted.
+    assert_eq!(report.lifted[0], 0, "{report}");
+    assert!(report.lifted[1] > 50_000, "{report}");
+    let back = placed.back.as_ref().expect("placed");
+    let cleaned = back.cleaned.as_ref().expect("the back's ghost is removed");
+    assert_eq!(back.read_page(), cleaned.as_slice());
+    // The pages as scanned (the pictures) are those of a sheet placed
+    // without the removal, and the cleaned page has their geometry.
+    assert_eq!(back.page, plain.back.as_ref().expect("placed").page);
+    assert_eq!(placed.front.page, plain.front.page);
+    let (raw, clean) = (
+        DecodedImage::decode(&back.page)
+            .and_then(|d| d.rgba())
+            .unwrap(),
+        DecodedImage::decode(cleaned)
+            .and_then(|d| d.rgba())
+            .unwrap(),
+    );
+    assert_eq!((raw.width(), raw.height()), (clean.width(), clean.height()));
+    // The ghost is gone: far fewer pixels 10 levels under the paper.
+    let dark = |img: &RgbaImage| {
+        img.pixels()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[0] < PAPER[0] - 10 && p[0] > 150)
+            .count()
+    };
+    let (before, after) = (dark(&raw), dark(&clean));
+    assert!(before > 20_000, "{before}");
+    assert!(after * 20 < before, "{after} of {before}");
+}
+
 /// The centre of the black pixels (far darker than the plate).
 fn dark_centre(image: &RgbaImage) -> (f64, f64) {
     let w = image.width() as usize;
@@ -83,8 +216,11 @@ fn a_tilted_sheet_is_placed_on_an_exact_page_and_its_jpeg_lands_where_the_page_s
         },
         DPI,
         StandardSize::Letter,
+        Also::default(),
     )
     .unwrap();
+    assert!(sheet.blank.is_none(), "not asked for");
+    assert!(sheet.cleaning.is_none(), "not asked for");
     let report = sheet.report;
     assert_eq!(report.class, Some(StandardSize::Letter));
     assert_eq!(report.container, Container::Paper);
@@ -159,7 +295,7 @@ fn a_sheet_that_cannot_be_placed_fails_alone_and_a_stop_starts_none() {
             back: None,
         },
     ];
-    let outcomes = place_sheets(&sheets, DPI, StandardSize::Letter, 2, None);
+    let outcomes = place_sheets(&sheets, DPI, StandardSize::Letter, 2, None, Also::default());
     assert_eq!(outcomes.len(), 2);
     assert!(
         matches!(&outcomes[0], Outcome::Failed(why) if why.starts_with("front: ")),
@@ -174,9 +310,157 @@ fn a_sheet_that_cannot_be_placed_fails_alone_and_a_stop_starts_none() {
         other => panic!("{other:?}"),
     }
     // A resolution the geometry refuses fails the sheet, not the run.
-    let outcomes = place_sheets(&sheets[1..], 100.0, StandardSize::Letter, 1, None);
+    let outcomes = place_sheets(
+        &sheets[1..],
+        100.0,
+        StandardSize::Letter,
+        1,
+        None,
+        Also::default(),
+    );
     assert!(matches!(&outcomes[0], Outcome::Failed(_)), "{outcomes:?}");
     let stop = AtomicBool::new(true);
-    let outcomes = place_sheets(&sheets, DPI, StandardSize::Letter, 2, Some(&stop));
+    let outcomes = place_sheets(
+        &sheets,
+        DPI,
+        StandardSize::Letter,
+        2,
+        Some(&stop),
+        Also::default(),
+    );
     assert!(outcomes.iter().all(|o| matches!(o, Outcome::Stopped)));
+}
+
+#[test]
+fn asked_to_a_placed_duplex_sheet_gets_its_joint_blank_decision_and_a_single_face_none() {
+    let (front, back) = (frame(1.0, false), frame(1.0, true));
+    let params = crate::sheetblank::Params::default();
+    let sheets = [
+        Sheet {
+            front: &front,
+            back: Some(&back),
+        },
+        Sheet {
+            front: &front,
+            back: None,
+        },
+    ];
+    let also = Also {
+        judge: Some(&params),
+        clean: false,
+    };
+    let outcomes = place_sheets(&sheets, DPI, StandardSize::Letter, 2, None, also);
+    let Outcome::Placed(sheet) = &outcomes[0] else {
+        panic!("{:?}", outcomes[0]);
+    };
+    let verdict = sheet
+        .blank
+        .as_ref()
+        .expect("asked for, with a back")
+        .as_ref()
+        .expect("judged");
+    // The front's mark (900 pixels at 150 dpi) is ink; the back is paper.
+    assert!(!verdict.front.blank, "{:?}", verdict.front);
+    assert!(verdict.back.blank, "{:?}", verdict.back);
+    assert_eq!(verdict.front.plain.is_blank(), verdict.front.blank);
+    let Outcome::Placed(single) = &outcomes[1] else {
+        panic!("{:?}", outcomes[1]);
+    };
+    assert!(single.blank.is_none(), "no back, no joint decision");
+}
+
+#[test]
+fn asked_not_to_clean_a_sheet_with_a_ghost_has_no_cleaned_page_and_no_removal_and_a_face_alone_none()
+ {
+    let (front, back) = printed_frames();
+    let params = crate::sheetblank::Params::default();
+    let plain = place_sheet(
+        Sheet {
+            front: &front,
+            back: Some(&back),
+        },
+        DPI,
+        StandardSize::Letter,
+        Also::default(),
+    )
+    .unwrap();
+    // With the joint decision asked for but not the removal (as with
+    // `--bleed-through keep`): the decision is made, nothing is lifted,
+    // and the pages are those of a sheet placed with neither.
+    let judged = place_sheet(
+        Sheet {
+            front: &front,
+            back: Some(&back),
+        },
+        DPI,
+        StandardSize::Letter,
+        Also {
+            judge: Some(&params),
+            clean: false,
+        },
+    )
+    .unwrap();
+    assert!(judged.blank.as_ref().is_some_and(Result::is_ok));
+    assert!(judged.cleaning.is_none());
+    let back_page = judged.back.as_ref().expect("placed");
+    assert!(back_page.cleaned.is_none());
+    assert_eq!(back_page.read_page(), back_page.page.as_slice());
+    assert_eq!(back_page.page, plain.back.as_ref().unwrap().page);
+    assert_eq!(judged.front.page, plain.front.page);
+    // A face with no other face has nothing to lift from, though asked.
+    let alone = place_sheet(
+        Sheet {
+            front: &front,
+            back: None,
+        },
+        DPI,
+        StandardSize::Letter,
+        Also {
+            judge: Some(&params),
+            clean: true,
+        },
+    )
+    .unwrap();
+    assert!(alone.cleaning.is_none() && alone.blank.is_none());
+    assert!(alone.front.cleaned.is_none());
+    assert_eq!(alone.front.read_page(), alone.front.page.as_slice());
+}
+
+#[test]
+fn a_sheet_whose_faces_differ_in_size_is_not_placed_so_nothing_of_it_is_lifted_or_judged() {
+    // A small frame for the back: the plan cannot be made for the pair, so
+    // the sheet is not placed at all (the job reads it as scanned and
+    // reports the removal as not made).
+    let front = frame(0.0, false);
+    let small = {
+        let px = vec![200_u8; 400 * 300 * 4];
+        jpeg_of_pixels(&px, 400, 300, 4, 0.9).unwrap()
+    };
+    let params = crate::sheetblank::Params::default();
+    let also = Also {
+        judge: Some(&params),
+        clean: true,
+    };
+    let sheet = Sheet {
+        front: &front,
+        back: Some(&small),
+    };
+    let why = place_sheet(sheet, DPI, StandardSize::Letter, also).expect_err("not placed");
+    assert!(!why.is_empty());
+    // Through the pool: the sheet fails alone, its neighbour is placed.
+    let good = Sheet {
+        front: &front,
+        back: None,
+    };
+    let outcomes = place_sheets(&[sheet, good], DPI, StandardSize::Letter, 2, None, also);
+    assert!(
+        matches!(outcomes[0], Outcome::Failed(_)),
+        "{:?}",
+        outcomes[0]
+    );
+    assert!(
+        matches!(outcomes[1], Outcome::Placed(_)),
+        "{:?}",
+        outcomes[1]
+    );
 }

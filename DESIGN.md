@@ -1282,11 +1282,19 @@ blank check, the two faces of each sheet that pairs
 (`spool::sheet_pairs`; any other side alone) are decoded, planned together
 (`geometry::plan_sheet`, with `paper_size` as the size class) and each face
 rendered onto its page (`geometry::render`), a few sheets at a time on up to
-4 threads (about 140 MB each at 300 dpi). The rendered page, encoded
+4 threads (about 140 MB each at 300 dpi). Unless blank sides are kept
+(`--blank-threshold 0`), a sheet with both faces then gets its joint blank
+decision (Blank sides) on the same thread, from the frames decoded for the
+placement and the plan, once both pages are rendered (with the
+show-through removal, about 560 MB more per sheet: the job's peak on five
+to ten Letter sheets at 300 dpi was 1.8 to 2.1 GB); it fails alone (a
+panic in it included), never the placement. The rendered page, encoded
 again as a JPEG at quality 0.95 (`ImageIO`'s scale, the quality of the
 crops sent to the readers), is the page from then on: the upright turn
 (`orient`, applied to the placed page) and the page pictures read it, and
-so do the blank check's pixel rule, Vision and the readers; the text layer is in its pixels. It is held
+so do the blank check's pixel rule, Vision and the readers unless the
+face's show-through was removed (below: they then read the cleaned page,
+which has exactly its geometry); the text layer is in its pixels. It is held
 in memory from placement until the PDF is written (about 1.6 MiB per Letter
 side at 300 dpi for ordinary pages; a side dropped as blank lets go of it
 at once), outside the job's byte limit, which counts the spool's side files
@@ -1302,7 +1310,10 @@ padding or its transition, see the rule), but the frame is only as long as
 `paper_size`: a sheet longer than the selected size is cut off by the
 scanner at that length, before scand sees it. On a sheet shorter than the
 paper size (a half-size sheet) the scanner's backing shows on the page
-below the paper.
+below the paper. The joint blank decision of a duplex sheet (Blank sides)
+does not count the backing the plan verified (`Cover::Backing`), so a blank
+back of such a sheet can be dropped; a side judged alone is judged on the
+placed page as it is, and its blank back is no candidate and is kept.
 
 The PDF page is the plan's page at the scan resolution: exactly 612 x 792 pt
 for Letter, 612 x 1008 pt for Legal, and for A4 the nearest whole pixels
@@ -1328,8 +1339,269 @@ frames (`--duplex` pairs them).
 With `scanner` the scanner straightens and crops each side (14 in area) and
 nothing more is done; with `none` the frames are read as they are.
 
+### Show-through removed for the readers (built, with `bleed_through` `remove`)
+
+**What.** With `--bleed-through remove` (the default) each duplex sheet with
+both faces gets, per face, a page with the other face's show-through lifted
+to the paper (`src/showthrough.rs`), and every reader reads that page
+(`Job::page_bytes`): the blank check (the joint decision, the production
+pixel rule and Vision), the per-side show-through check, the bleed-through
+step, the page and block readers (`engine:paddle`, `engine:ovis` and any
+other), the missed-words stage, the dispute tiebreaker and the name model.
+The PDF's picture is made from the page as scanned (as placed under
+`mac`), turned as the cleaned page was (`pipeline::cli::picture_pages`):
+the visible page never shows the removal, and the words lie on it where
+they lie on the page read (the cleaned page has exactly its geometry).
+`--bleed-through keep` removes nothing: no pixel and no word. Simplex
+pages and sides whose other face is missing are read as scanned; so is
+`scand process` without `--duplex`.
+
+**Where it runs.** In the joint decision (Blank sides,
+`sheetblank::judge_and_clean`), which judges the cleaned pages: the two
+frames as scanned, with the panels between the folds across the feed that
+the decision finds (`showthrough::panels`). Under `mac` it runs in the
+placement thread before the decision counts; each changed face's frame is
+lifted in place and rendered through
+the plan once more (`geometry::render_edited`, with a proof of the frame's
+fingerprint taken before it changed), the two faces side by side. A sheet
+not placed gets it where the blank check decodes it for the decision
+(`joint::judge_pairs`), or, with no blank check (`--blank-threshold 0`), in
+a step of its own (`Job::clean_unplaced`, `place::clean_pair`); `scand
+process --duplex` does the same. A failed removal (including a failure to
+encode either reader page) invalidates the joint decision: both faces
+are kept and read as scanned. When either face is lifted, both source
+files are bound by SHA-256, even for an unplaced sheet whose other face
+wasn't itself lifted. One line
+per sheet: where its map came from (sheet fit, global shift or the
+scanner's constants; how many panels had a fit of their own), the matches
+and their residual, each face's strength, pixels and levels lifted, the
+times; or why nothing was removed:
+
+```
+show-through: sheet 1 (sides 1 and 2): sheet fit (94 matches, 94 kept, residual 0.46 px), 2 of 3 panels on their own fit; strength front 4.591, back 0.093; pixels lifted: front 0, back 214616; levels: front 0, back 2582657; 1834 + 91 ms
+```
+
+(the front's other face is blank: its fit is no show-through, and nothing
+of it is lifted).
+
+**Rule.**
+
+The method is the measuring program's of 2026-12-14 whose "careful"
+output was approved; on the quality-50 ten-sheet set the port gives the
+same pixels (luma `round(0.299 r + 0.587 g + 0.114 b + lift)`) to one
+level, the lift rounded to whole levels in the port (every patch match,
+weight and fitted pixel count identical), on the 18 sides where it lifts
+(rule 6 below leaves the other two as scanned). All in the scanner's
+frames, before any straightening, the back mirrored.
+
+1. *Registration* (`showthrough/register.rs`). A global shift on rasters
+   reduced 8 times (12 reduced pixels each way); patches of 256 pixels
+   every 128, matched about it coarse (reduced 4 times, 4 each way, the
+   peak leading the best 2 or more away by 0.05) and fine (4 pixels each
+   way, a sub-pixel parabola, the peak inside the search and at least
+   0.20 normalised correlation), in both directions pooled (each face's
+   print against the other's ghost; the target's own ink over 50 levels,
+   and 2 pixels round it, taken out). The shifts are fitted per axis as
+   `a0 + a1 x + a2 y` about the frame's centre, four rounds dropping
+   matches beyond three robust deviations (at least 0.75 pixel).
+   An affine fit needs 6 matches left after clipping, spanning at least
+   half a patch stride (64 pixels) on each axis. A single row of reversed
+   matches can otherwise collapse the whole panel onto that row. Without
+   support use the global shift, and without one (a flat frame) the
+   scanner's measured constants (+1.05 pixels across and -6.5 along at
+   300 dpi, +9.0 and -4.5 at 200).
+2. *Panels.* Each panel between folds across the feed uses the matches
+   wholly inside it. Its rows use that fit if it has the same support;
+   other rows use the sheet's map.
+3. *Prediction* (`showthrough/transfer.rs`). The other face's relative
+   darkness `(paper - luma) / paper`, kept within 2 pixels (at 300 dpi)
+   of its print (over a quarter of its paper), carried through the map,
+   blurred by Gaussians of 0.75, 1.5, 3, 6 and 12 pixels (at 300 dpi);
+   the face's relative darkness is fitted as their weighted sum and an
+   intercept by least squares over its usable paper (40 pixels in from
+   the frame, both papers over 170, not white) away from its own ink
+   (over a fifth of its paper, or over 8 % where no print is near, and 3
+   pixels round it), then twice more away from where the last fit left
+   more than six bare-paper deviations or a third of the paper (2 pixels
+   round it). The ghost `P` is the fit less its intercept, in levels of
+   the local paper. The five blurred planes are made a band of 64 rows at
+   a time in each of the fit's passes, never whole.
+4. *Paper.* The local paper level: the 80th percentile of the levels in
+   (130, 253.5) of each square of 64 pixels (200 such pixels or the
+   median of the squares that have them), the median of the 3 x 3 squares
+   round it, interpolated between square centres.
+5. *Careful lift.* With `D` the pixel's darkness under its paper: lifted
+   by `min(1.5 P + 3, D)` where `P >= 1` and `D <= 1.5 P + 15`, else not
+   at all. Even a plausible fit can predict a large lift over dense bars.
+   Leave definite print (`D >= 60`) alone, and its rim (`D > 50` with
+   two or more pixels at least 60 levels under the centre's paper in the
+   surrounding 5 by 5). A faint mark within the gate can lose up to the
+   ghost's lift (synthetic pencil at 215 on paper 238 over a ghost: 135 to
+   248 of its 760 pixels lifted, by up to 14 to 31 levels; a signature at
+   155, a tick, a stamp outline, a ruled line and pencil at 175, over
+   text or striped print of pitch 4 and 6 at strength 0.07 and 0.12: not a
+   pixel changed).
+6. *No ghost without show-through* (`Fit::plausible`). A face whose fit is
+   no show-through (the weights' sum 0 or less or over 0.25, or any weight
+   outside ±0.25) is not lifted at all. On the seven measured sets the
+   82 accepted fits had strength 0.007 to 0.094 with no weight over
+   0.19. The other 20 (blank or nearly blank partner) fitted
+   -0.58 to 9.8 (weights up to 13, from the other face's specks and
+   creases) and the careful lift took their own print by up to 212 levels
+   (up to 67,885 pixels 30 % under the paper on a side).
+7. *Colour.* Leave strong colour alone (at least 77 levels between the
+   highest and lowest channel, over 30 % of the full range). Else add
+   the lift to each channel, saturating at 255. The decision measures
+   the luma of those clipped channels, not the luma plus the lift.
+
+**Measured** (2026-12-16; `examples/showthrough.rs` for the maps, fits
+and pictures, `examples/clean_readers.rs` for Vision on the pages placed
+as the job places them, as scanned and cleaned; seven real sets, 51
+duplex sheets: the ten-sheet sets at quality 50 and 95 at 300 dpi and
+quality 95 at 200 dpi, three folded sets and one flat set). Every sheet
+was registered by its own fit (49 to 442 matches; residual 0.22 to 0.71
+pixel); none fell back to the global shift or the constants. Of 118
+panels, 101 had a fit of their own (residual 0.17 to 0.67 pixel, the
+sheet's map over the same matches 0.29 to 2.02); on the real sets the
+panel maps changed the leftover ghost by under 0.1 % of a face's visible
+pixels either way, on a synthetic sheet slipped 3 pixels at a fold they
+took the ghost the sheet's map left (270 pixels) to none. Faces with
+print behind them fitted strengths of 0.007 to 0.094. Vision's words:
+16,787 as scanned, 16,758 cleaned; of the words lost, 109 lay where the
+other face has a word (the ghost's place, carried through the mirror and
+the plan), the 16 others had their print unchanged (no pixel changed on
+10, the paper round the print lifted by at most 23 levels on 6, the
+strokes as before): Vision read the same print differently. Pixels 30 %
+or more under the paper that changed on any frame: none. True blank
+sides: Vision read no word cleaned on 16 of 18 (the quality-95 sets' side
+3 went from 9 and 12 words to none, a folded back from 6 to none); on two
+folded backs it reads words of a soaked-through pen ghost the gate leaves
+(0 to 9 words, 6 to 8). The removal itself took 0.72 to 0.92 s a 300 dpi
+sheet and 0.32 s at 200 dpi on 16 cores alone (registration about 0.3 s,
+each face's fit and lift about 0.21 s); in the job (4 sheets at once) the
+decision with it took 0.9 to 2.6 s a sheet, the placement step 3.5 to
+8.0 s a set (0.8 to 2.3 s before), and the job's peak memory was 1.84 to
+2.14 GB (1.2 to 1.5 before).
+
+**What it cannot do.** A ghost darker than `1.5 P + 15` (soaked-through
+pen ink along a fold, a ghost stronger in a band than the face's single
+fit, JPEG noise on a ghost at quality 50) is not touched: on six of the
+nine real true blank sides the blank rule keeps, 79 to 99 % of the dark
+cells left lie over the other face's print (on the other three, creases,
+a curled corner's shadow and a dog-ear). A ghost darker than a fifth of the paper
+everywhere is own ink to the fit, which then predicts too little. A faint
+mark lying over a predicted ghost and within the gate loses up to the
+ghost's lift.
+
 ### Blank sides (built)
 
+**Duplex sheets: the joint decision** (`src/sheetblank.rs`, wired in
+`scan/job.rs`, `Job::judge_sheets`, and `scan/job/joint.rs`). Each sheet
+whose front and back pair (`spool::sheet_pairs`) and both completed is
+judged as one, on the pages the readers read (with `bleed_through`
+`remove` each face with the other face's show-through removed, above; the
+removal and the decision come from one call, `judge_and_clean`): the blank
+rule below, on a thumbnail of each face made from the scanner's frame
+(through the plan with `page_geometry` `mac`, else the whole frame), with
+its dark pixels split by cause (on verified backing, `mac` only; by a
+crease; the remainder), and no stroke (a dark group of the remainder 3 mm
+or longer) allowed. A candidate also needs its remainder under the limit
+and fewer than three strongly coloured frame pixels: two can be a JPEG
+speck, but both grey thumbnails can miss an entire saturated yellow
+stroke. This veto changes no counts. A blank verdict
+is necessary to drop the face and never sufficient: the
+decision can only add drops of faces the per-side check kept solely for
+dark pixels it explains (backing, crease), never one kept for marks of its
+own or for words Vision read that are not confirmed as show-through
+(`scan/job/joint.rs`). In order:
+
+1. *Decision.* A face the decision does not call blank is kept.
+2. *Production count.* The per-side pixel rule on the same page (the
+   cleaned page where one was made, else the placed page with `mac`, else
+   the side file) counts its dark pixels; less the pixels the decision
+   explained, they must be under the limit both as that rule's own
+   fraction of its interior and under the decision's limit. This keeps
+   what the production thumbnail
+   sees and the decision's luma does not (a stamp in RGB 235,166,236 on
+   paper 238: luma 195, above 80 % of the paper, but dark to the
+   production grey; the regression test's back counts 53 to the decision
+   and 9216 to the production rule). A page that is not paper to it, or a
+   rule that could not run (warned), keeps the face.
+3. *Vision,* in the per-side modes and with the per-side logic, on the
+   same page (the show-through check reads the same pages, its verdict
+   bound to the bytes Vision read and the pixel rule judged). `pixels`:
+   none. `ocr`, or `show-through` with `--bleed-through keep`: any word
+   keeps the face. `show-through` with `--bleed-through remove`: Vision
+   reads the face and its other face (that page goes to the pipeline
+   anyway); no words lets it go; with words, the per-side show-through
+   check (`Job::check_sheet`, below) runs on the sheet, and the face goes
+   only if some words are confirmed bleed-through and the own-mark guard
+   finds nothing (ink left on the painted page is no veto here: step 2
+   measured it against the decision's explanations), and only under that
+   check's partner rule (`show_through::drops`: not when its other face is
+   dropped, is confirmed too, or is clean to that check). A face Vision
+   could not read stays.
+4. *Bytes.* Each decision is bound to the SHA-256 of both side files it
+   judged (as read for the placement under `mac`, or for the decision);
+   just before a drop is committed both files are read again, a placed
+   face's file must still be the bytes it was placed from, and a page
+   Vision read of either face must be the page now; otherwise neither face
+   is dropped (a warning), and the pipeline meets the changed file as it
+   meets any other.
+
+A face dropped that the plain rule keeps on its page as scanned (blank
+only once its show-through was removed) is recorded as blank apart from
+show-through (`show_through` in the manifest and the result), any other as
+blank. With `mac` the decision is made in the placement step (Page
+geometry) from the frames and plan it already holds; a sheet not placed
+(`scanner`, `none`, or a placement that failed) has its two side files
+read and decoded once each in the blank check, a sheet at a time on up to
+4 threads under the pixel test's admission (1 GiB of decode memory and 256
+MiB of file bytes; a sheet weighs both frames' decodes, their RGBA copies
+and 40 bytes a pixel a face for the removal's and the decision's planes,
+about 810 MB for a Letter sheet at 300 dpi, so one at a time); its sides'
+own pixel rule is taken from the same decodes, and again from the cleaned
+page of a face the removal changes. Its time with the removal: 0.8 to 0.9
+s a 300 dpi Letter sheet alone (the removal 0.7 to 0.8 s of it; 0.08 to
+0.12 s without), 0.9 to 2.6 s in the job's placement threads (4 sheets at
+once). A failed decision (different frame sizes, resolution outside 100
+to 1200 dpi, a mismatched plan, read or decode failure, panic) keeps
+both faces and logs the reason. Unplaced inputs below the cleaner's
+minimum size use the separate per-side check. Each face
+gets one line with the breakdown (thumbnail pixels: counted, backing and
+of it the paper's edge beside it, crease, remainder with what the
+whole-mark rule gave back of each cause, the limit), the verdict, whether
+the plain rule on the same thumbnail agrees and what it says of the page
+as scanned, the production count (its dark pixels and how many the
+decision does not explain), Vision's word count where it read it, the
+show-through check's confirmed words and guard where it ran, and why it
+was kept or dropped, naming the protection that kept a face the decision
+calls blank; the sheet's line gives the folds found and the time; numbers
+only (`Decided::joint_line`).
+
+With real Vision (`scan::job::tests::joint::real_sheets`,
+`SCAND_JOINT_REAL_VISION=1`, `mac` on Letter, `show-through`,
+2026-12-16) the job dropped folded set A side 6, B side 2 (blank apart
+from show-through), C none, the flat set sides 2, 6 and 10, the
+quality-95 ten-sheet set sides 3 and 18, the quality-50 and quality-75
+sets none; no
+printed side and none of the nearly blank sides that must stay (A2, B10,
+C9, flat 4, 8, 12: remainders 1269, 1283, 1269, 2215, 1630, 632; the
+least of any printed side per set 632 to 11,697). The true blanks kept
+are not blank to the decision: the quality-50 set's sides 3 and 18
+(remainders 354, 214), quality-75 sides 3 and 18 (363, 229), A4 and A10
+(490, 568), B6 and B8 (354, 669), C1, C3 and C7 (1126, 143, 417).
+In the remaining dark cells on A4, B8 and C7 the median ratio of measured
+darkness to prediction is 5.4 to 5.8. A local shift changes those counts
+by at most four. At quality 50 and 75, 90 to 95 % of the remainder on
+sides 3 and 18 is between panels, with local registration errors as well
+as underprediction. The median high-frequency deviation over ghost at
+quality 50 is 6.1 levels, against 7.3 to 7.5 at quality 95; smoothing the
+gate over 3 by 3 does not clear the residual. Amplifying the prediction
+locally lifts real marks and still leaves all five sides over the limit.
+
+**Every other side** (a single-sided job, a sheet that cannot be told,
+or unplaced inputs too small for removal) is judged alone.
 The rule is paper-relative and leans toward keeping a side (`src/blank.rs`).
 It looks at a grayscale copy of the side, 1400 px on the long side, and
 ignores a band of 3 % at every edge (the shadow the scanner leaves). A side is
@@ -3719,6 +3991,12 @@ printed one.
 
 ### Bleed-through of the other side (built, on by default)
 
+**Where it stands.** With `remove`, the show-through is first lifted from
+the pixels the readers read (Show-through removed for the readers); this
+step then judges the words Vision still reads on those pages (ghosts
+darker than the careful lift's gate, faces whose fit is no show-through).
+`keep` turns off both.
+
 **Problem.** On thin paper, the print of a sheet's other side shows through,
 faint and mirrored. Vision reads some of it as words: on a real thin sheet,
 50 words on a back that holds about 20 printed words of its own. Those words
@@ -3888,7 +4166,13 @@ rule and on the sheet pairing: it drops a side on which the rule judges
 words bleed-through, whose page as scanned holds no darkness the
 show-through does not account for (the own-mark guard), and that is blank
 once the show-through is painted out (see Blank sides, "Blank apart from
-show-through"; measured below).
+show-through"; measured below). On a duplex sheet the joint blank decision
+judges, a face Vision reads words on is dropped only on the same terms
+(some words confirmed bleed-through, the guard clear, the same partner
+rule), and the joint decision must call it blank too; ink left once the
+show-through is painted out is measured there against what the joint
+decision explains, by the production pixel count (Blank sides, "Duplex
+sheets").
 
 **How the thresholds were set.** `synth duplex` (README) renders invented
 sheets (print on both faces, blank backs, light grey text backs, faded backs

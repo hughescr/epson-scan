@@ -311,6 +311,22 @@ impl Reader for FakeReader {
     }
 }
 
+/// A reader that keeps every image it is given and reads no text.
+pub(crate) struct CapturingReader {
+    pub(crate) seen: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl Reader for CapturingReader {
+    fn name(&self) -> &'static str {
+        "capture"
+    }
+
+    fn read(&self, image: &[u8], _media_type: &str) -> Result<String, ReadError> {
+        self.seen.lock().unwrap().push(image.to_vec());
+        Ok(String::new())
+    }
+}
+
 /// The text of page `page` (from 1) of a PDF.
 pub(crate) fn pdf_page_text(pdf: &[u8], page: u32) -> String {
     let doc = lopdf::Document::load_mem(pdf).expect("a PDF lopdf can read");

@@ -314,8 +314,9 @@ turned and left as scanned. Limits: on the synthetic test pages Vision read
 almost nothing (0 to 4 characters) on pages tilted by 45°, which are then
 left as scanned; mirrored pages are handled only through the EXIF tag; a
 page whose text runs two ways without an 80 % majority (a turned table
-beside upright text) is left as scanned; `scan --blank-check ocr` (and
-`show-through`, the default) decides that a side is blank from its first Vision pass, before the
+beside upright text) is left as scanned; where Vision confirms a blank side
+(`scan --blank-check ocr`, and `show-through`, the default, for a side
+judged alone), it decides from its first Vision pass, before the
 upside-down look. Measurements are in `DESIGN.md` (Page orientation).
 
 The guardrail drops a reading only if it differs from Vision's words in more
@@ -628,11 +629,63 @@ more words. Limits:
 
 Details, and the counts by witness, are in DESIGN.md (Words Vision missed).
 
+### Show-through removed for the readers (`--bleed-through remove`)
+
+With `--bleed-through remove` (the default) every duplex sheet with both
+faces (the scan's sheets, or `--duplex` images) is cleaned before anything
+reads it: on each face, the pixels that the other face's print shows
+through are lifted to the paper, and that page is what Vision (the blank
+check's confirmation and the read), the bleed-through step below, the page
+and block readers (`engine:paddle`, `engine:ovis`, any other), the
+missed-words stage, the tiebreaker and the name model read, and the page
+the blank check judges. The PDF's picture is made from the page as scanned
+(as placed with `--page-geometry mac`), turned as the cleaned page was, so
+the visible page never shows the removal and the words lie where they lie
+on the page read. `--bleed-through keep` removes nothing, pixels or words.
+A single-sided page, or a side whose other face is missing, is read as
+scanned.
+
+The method is the one measured on four ten-sheet sets and approved by its
+pictures: in the scanner's frames, before any straightening, the back
+mirrored, the two faces are registered from print on one face and its
+faint copy on the other (patch by patch, both directions; an affine map
+per sheet, and per panel between folds where a panel has enough matches;
+registration falls back to the sheet for a panel without enough spread
+or matches, to a global shift for such a sheet, and to the scanner's
+measured offsets where no shift can be measured). The other face's print, carried through the
+map and blurred at five scales, is fitted to each face's darkness away
+from its own ink; that predicted ghost `P` is lifted from a pixel by
+`min(1.5 P + 3, D)` (`D` its darkness under the local paper) only where
+`P >= 1` and `D <= 1.5 P + 15`. Definite print (60 levels or more under
+paper), its dark rim and strong colour (77 levels or more between RGB
+channels) are not lifted. Faint marks over a predicted ghost can still
+lose up to the ghost's lift. A face with fitted strength outside `(0, 0.25]`
+or any blur weight outside `[-0.25, 0.25]` is left as scanned. One line
+per sheet says what was done:
+
+```
+show-through: sheet 1 (sides 1 and 2): sheet fit (94 matches, 94 kept, residual 0.46 px), 2 of 3 panels on their own fit; strength front 4.591, back 0.093; pixels lifted: front 0, back 214616; levels: front 0, back 2582657; 1834 + 91 ms
+```
+
+Measured on seven real sets (51 duplex sheets at 300 and 200 dpi; flat,
+folded): every sheet was registered by its own fit (residual 0.22 to 0.71
+pixel), and 101 of 118 panels had a fit of their own. Vision read 16,787
+words on the pages as scanned and 16,758 cleaned: 109 lost words lay
+where the other face has a word (ghosts removed), the 16 others had their
+print unchanged or lifted by at most 23 levels in the paper round it
+(Vision reading it differently), and no pixel 30 % or more under the paper
+changed on any frame. The removal costs about 0.7 to 0.9 s a 300 dpi
+sheet on all cores (0.3 s at 200 dpi), about 560 MB more peak memory per
+sheet being judged; details are in DESIGN.md (Show-through removed for
+the readers).
+
 ### Bleed-through of the other side (`--duplex`, `--bleed-through`)
 
 On thin paper the print of a sheet's other side shows through, faint and
 mirrored, and Vision reads some of it as words (garbage, mostly), which then
-reach the text layer and the readers. With `--duplex` the images are the
+reach the text layer and the readers. Where the show-through was removed
+from the pixels (above) little of it is left to read; this step judges the
+words Vision still reads on the cleaned page. With `--duplex` the images are the
 sides of duplex sheets, front then back. Each side's words are judged
 against the other side of its sheet with `--bleed-through remove`, which is
 the default (`keep` leaves every word; config key `bleed_through`). Without
@@ -1171,8 +1224,10 @@ Limits that are known and not yet checked on real scans:
   that were far apart are now close together, and a table may come back as
   separate lines instead of as a table.
 - Ink detection is local to a tile and not tested on real scans. Scanner edge
-  shadows and show-through from the other side of the page are not handled; a
-  shadow at the edge of a scan counts as ink and stops the crop there.
+  shadows are not handled, nor show-through from the other side of the page
+  beyond what was removed before the readers (duplex sheets with
+  `--bleed-through remove`, below); a shadow at the edge of a scan counts as
+  ink and stops the crop there.
 - The reshaped page is scaled with the `CoreGraphics` high-quality
   interpolation, and its PNG is what the engine reads.
 - A page waits for Vision before it is sent to the engine when either option
@@ -1354,7 +1409,10 @@ sheet longer than the selected size is cut off by the scanner at that
 length. A sheet that does not fit a standard page keeps a page of its own
 size, and a sheet that cannot be placed at all is processed as scanned. A
 sheet shorter than the paper size (a half-size sheet) shows the scanner's
-dark backing on its page. With a page stored as
+dark backing on its page: the joint blank decision of a duplex sheet (see
+Blank sides) does not count the backing the placement verified, so such a
+sheet's blank back can be dropped, while a side judged alone is judged on
+the placed page as it is, backing included, and its blank back is kept. With a page stored as
 received (`--pdf-images original`, or a picture the writer refused), the
 PDF embeds the scanner's JPEG unchanged, drawn through the same map onto
 the page and clipped to it, over the paper's colour where the JPEG does not
@@ -1434,7 +1492,70 @@ Vision, its JPEG frame header is read and a side over 40,000 pixels on a side
 or 250 megapixels in all fails the job as a device error, keeping the sides
 before it.
 
-**Blank sides.** A side is a candidate when its grey thumbnail (1400 pixels on
+**Blank sides.** Each duplex sheet whose two faces both completed (paired
+as for bleed-through, below) is judged as one sheet (`scand::sheetblank`),
+on the pages the readers read: with `--bleed-through remove` each face
+with the other face's show-through removed (above). On each face's grey
+thumbnail, made from the scanner's frame (through the sheet's placement
+with `--page-geometry mac`), the blank rule's dark pixels (below) are split
+by cause: on scanner backing the placement verified (`mac` only), a crease
+of the sheet, or neither. A face is blank to the decision when the pixels
+neither explains stay under `--blank-threshold` of its interior and hold
+no stroke, and the frame contains fewer than three strongly coloured
+pixels (a yellow mark can be invisible to both grey thumbnails). That
+is needed to drop a face, and
+never enough on its own:
+every check that keeps a side judged alone (below) still keeps it.
+
+- The page's own pixel test (the one below, on the same page) must agree
+  once the pixels the decision explained are taken off its count: what it
+  sees dark beyond them (a coloured stamp the decision's grey does not
+  count, for one) keeps the face.
+- Vision, as for a side judged alone, reading the same page: with `ocr`, or `show-through` with
+  `--bleed-through keep`, any word keeps the face; with `show-through`
+  (the default, with `--bleed-through remove`) a face with words goes only
+  if the bleed-through rule confirms some of them as the other face showing
+  through and the own-mark guard finds nothing of its own (below), and not
+  when its other face is dropped or is blank apart from show-through too;
+  `pixels` asks Vision nothing. A face Vision cannot read is kept.
+- Both side files of the sheet must still be the bytes the decision
+  judged when the face is dropped (else neither face is dropped, with a
+  warning).
+
+A face blank only once its show-through was removed (the blank test keeps
+its page as scanned) is counted as blank apart from show-through; any
+other as blank. With `mac` the decision is made where the sheet is placed,
+from the frames decoded for the placement; otherwise the two side files
+are decoded once for it, a sheet at a time within the same memory limits
+as the pixel test below. With the removal it takes about 0.8 to 0.9 s a
+300 dpi Letter sheet (about 0.1 s without), on up to 4 sheets at once
+beside the placement (about 560 MB of memory more per sheet than the
+per-side test). One line per sheet says how many folds were found and the
+time, and one line per face gives the breakdown in thumbnail pixels:
+
+```
+side 2: blank check: joint with side 1, paper 224, counted 140, backing 0 (edge 0), crease 51, remainder 89 (crease returned 0, edge returned 0), limit 134.0, blank, plain rule not blank (differs), as scanned not blank, production rule blank (100 dark, 49 not explained), Vision 0 words, dropped: blank apart from show-through
+```
+
+that is the rule's dark pixels, how many lie on backing (of them, at the
+paper's edge beside it), are explained by a crease, and are left (with
+those the whole-mark rule gave back), the limit, the verdict, whether the
+blank rule with nothing explained agrees, what it says of the page as
+scanned, the page's
+own pixel test (its dark pixels, and how many of them the decision does not
+explain), Vision's word count where it read the face, what the
+show-through check found where it ran, and why it was kept or dropped,
+naming what kept a face the decision calls blank (`kept: vetoed by the
+production pixel rule`, `kept: vetoed by Vision (words found)`, `kept:
+vetoed by the own-mark guard`, and so on). A failed sheet decision or
+failure to produce the cleaned pages keeps both faces. If a side file
+changes after its sheet was cleaned, the job will not publish a kept
+page made from stale bytes, even if only the other face was lifted.
+
+Every other side (a single-sided job, a sheet that could not be told,
+or unplaced inputs too small for removal, under 2 in on a side) is
+judged alone. A side is a
+candidate when its grey thumbnail (1400 pixels on
 the long side, the outer 3 % margin ignored) has a paper-coloured median and
 less than `--blank-threshold` (default 0.0001, at most 0.05) of its pixels
 darker than 80 % of that median. Unless `--blank-check pixels` is given
@@ -1463,7 +1584,8 @@ of them were judged bleed-through and what the own-mark guard found (where
 the show-through check judged it), and why it was kept or dropped (`kept:
 not a candidate`, `kept: Vision found words`, `kept: no word judged
 bleed-through`, `dropped: blank`, `dropped: show-through only`, and so on).
-No line is written when a stop ends the check. A stop asked for during the pixel test, during or between
+No line is written when a stop ends the check. A stop asked for during the
+placement or the joint decisions (checked before each sheet), the pixel test, during or between
 Vision's confirmation batches (at most 8 sides each) or during the
 show-through check ends the check: nothing is dropped or recorded as
 dropped, and the job is left for the next start. A batch whose answers are
@@ -1471,8 +1593,8 @@ not one per side is not used (its sides are kept). The pages Vision reads in
 the check are handed to the pipeline, so no side is read twice by Vision as
 scanned (the check's batches can still add Vision calls).
 
-`--blank-check show-through` (the default; with `--bleed-through remove`)
-also drops a side that is blank apart from the
+For the sides judged alone, `--blank-check show-through` (the default; with
+`--bleed-through remove`) also drops a side that is blank apart from the
 other side of its sheet showing through the paper. A side without a partner
 on its sheet (a single-sided job, a sheet that could not be told) or with
 `--bleed-through keep` is judged exactly as under `ocr`. A side with a partner on

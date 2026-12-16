@@ -30,12 +30,17 @@
 //! those of `scand process`
 //! (see [`crate::pipeline::cli`]); the scan knows which sides are the two
 //! faces of one sheet ([`crate::spool::sheet_pairs`]), so
-//! `--bleed-through remove` (the default) needs no
+//! `--bleed-through remove` (the default: each duplex sheet's show-through
+//! lifted from the pages the readers read, and its words removed) needs no
 //! `--duplex`. `--blank-check`
 //! is `show-through` by default: a blank side is dropped as under `ocr`, and a
 //! side of a duplex sheet is dropped too when it is blank apart from the
 //! other side showing through ([`crate::blank::show_through`]); `ocr` and
-//! `pixels` skip that rule. `--name-model` (Apple's model on this Mac
+//! `pixels` skip that rule. A duplex sheet is first judged as one
+//! ([`crate::sheetblank`]): a face is dropped only if that joint decision
+//! calls it blank, and every protection of the per-side check still keeps
+//! it (the pixel test's count beyond what the decision explains, Vision's
+//! words, the own-mark guard; see `job`). `--name-model` (Apple's model on this Mac
 //! by default; `none` turns it off) asks a model for the document's title and source; see [`crate::namegen`] for what it sends.
 //! `--page-geometry` and `--paper-size` are the config keys `page_geometry`
 //! and `paper_size` (see [`crate::config`]): by default (`mac`, `letter`)

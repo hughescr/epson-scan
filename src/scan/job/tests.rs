@@ -519,9 +519,20 @@ fn text_found_on_a_blank_candidate_keeps_it() {
     assert!(pdf_page_text(&fs::read(path).unwrap(), 2).contains("faint note"));
 }
 
+/// The height of the show-through sheets below: 1.97 in at 300 dpi, too
+/// small for the joint blank decision ([`crate::sheetblank`]), so their
+/// sides are judged by the per-side rules these tests are about (the
+/// fallback of a sheet the joint decision cannot judge).
+const SHEET_H: usize = 590;
+const SHEET_H_PX: u32 = 590;
+
+/// The height at which the joint decision judges the same sheets: 2 in.
+const JOINT_SHEET_H: usize = 600;
+
 /// A sheet whose back is blank paper with the front's print showing through
 /// it, faint and mirrored, where the fake Vision reads three words on the
-/// back: the front's and the back's images (grey JPEGs, 900 x 600).
+/// back: the front's and the back's images (grey JPEGs, 900 x
+/// [`SHEET_H`]).
 fn sheet_with_show_through() -> (Vec<u8>, Vec<u8>) {
     sheet_showing_through(0.15)
 }
@@ -548,15 +559,20 @@ fn sheet_with_own_marks(strength: f64, mark: u8) -> (Vec<u8>, Vec<u8>) {
 /// line's place, so the paint leaves its words while it paints the second
 /// line's, and the band's 2 x 2 means (the working raster) are plain paper.
 fn sheet_built(strength: f64, mark: u8, checker: bool) -> (Vec<u8>, Vec<u8>) {
+    sheet_built_high(strength, mark, checker, SHEET_H)
+}
+
+/// [`sheet_built`], `height` pixels high.
+fn sheet_built_high(strength: f64, mark: u8, checker: bool, height: usize) -> (Vec<u8>, Vec<u8>) {
     const W: usize = 900;
-    const H: usize = 600;
     const PAPER: u8 = 240;
     // Front pixel (x, y) is behind back pixel (W - 1 - x - DX, y - DY). Even
     // shifts keep each 2 x 2 block of the working raster (150 dpi from 300)
     // behind one block of the other side.
     const DX: usize = 6;
     const DY: usize = 4;
-    let mut front = vec![PAPER; W * H];
+    let h = height;
+    let mut front = vec![PAPER; W * h];
     // The back's words (`vision_page`): line 1, 100 x 30 px, 110 px apart;
     // with `checker` line 2 (40 px lower) too.
     let mut behind: Vec<(usize, usize, usize)> = [7_usize, 11, 13]
@@ -583,8 +599,8 @@ fn sheet_built(strength: f64, mark: u8, checker: bool) -> (Vec<u8>, Vec<u8>) {
             at += stroke + 3 + (k >> 11) % 6;
         }
     }
-    let mut back = vec![PAPER; W * H];
-    for y in 0..H - DY {
+    let mut back = vec![PAPER; W * h];
+    for y in 0..h - DY {
         for x in 0..W - DX {
             let ink = f64::from(PAPER - front[(y + DY) * W + (W - 1 - x - DX)].min(PAPER));
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -621,7 +637,7 @@ fn sheet_built(strength: f64, mark: u8, checker: bool) -> (Vec<u8>, Vec<u8>) {
         }
     }
     let jpeg = |px: Vec<u8>| {
-        let png = crate::imageio::GrayImage::new(900, 600, px)
+        let png = crate::imageio::GrayImage::new(900, u32::try_from(h).unwrap(), px)
             .unwrap()
             .png()
             .unwrap();
@@ -639,11 +655,11 @@ fn a_blank_candidate_with_any_words_is_kept_whatever_they_are() {
     // reads words there. Any word keeps the side, with either setting.
     let (front, back) = sheet_with_show_through();
     let vision = FakeVision::standard();
-    vision.sees(&front, 900, 600, Sees::Lines(vec!["front".to_owned()]));
+    vision.sees(&front, 900, SHEET_H, Sees::Lines(vec!["front".to_owned()]));
     vision.sees(
         &back,
         900,
-        600,
+        SHEET_H,
         Sees::Lines(vec!["through the paper".to_owned()]),
     );
     for setting in [crate::bleed::Setting::Remove, crate::bleed::Setting::Keep] {
@@ -682,8 +698,8 @@ fn show_through_vision_seeing(
     on_back: Sees,
 ) -> FakeVision {
     let vision = FakeVision::standard();
-    vision.sees(front, 900, 600, on_front);
-    vision.sees(back, 900, 600, on_back);
+    vision.sees(front, 900, SHEET_H, on_front);
+    vision.sees(back, 900, SHEET_H, on_back);
     vision
 }
 
@@ -971,6 +987,109 @@ fn show_through_mode_strokes_the_pixel_rule_sees_keep_the_side_through_the_guard
     );
 }
 
+/// [`run_with_a_second_line`] on the sheet [`JOINT_SHEET_H`] high, which
+/// the joint blank decision judges, with `--blank-check` `check`.
+fn run_jointly_with_a_second_line(mark: u8, check: BlankCheck) -> Ran {
+    let (front, back) = sheet_built_high(0.15, mark, false, JOINT_SHEET_H);
+    let vision = FakeVision::standard();
+    vision.sees(
+        &front,
+        900,
+        JOINT_SHEET_H,
+        Sees::Lines(vec!["front".to_owned()]),
+    );
+    vision.sees(
+        &back,
+        900,
+        JOINT_SHEET_H,
+        Sees::Lines(vec!["through the paper".to_owned(), "a note".to_owned()]),
+    );
+    let d = dirs();
+    let mut s = show_through_settings(&d.out);
+    s.blank_check = check;
+    let spool = spool_with(&d.scratch, &[&front, &back], false);
+    run(spool, complete(), &s, &vision)
+}
+
+#[test]
+fn the_own_mark_guard_still_keeps_a_back_the_joint_decision_calls_blank() {
+    // The guard's sheet 600 px high: the joint decision judges it and
+    // calls the back blank (its strokes, 40 levels under the paper, are
+    // lighter than the pixel rule's 80 %, as is the show-through); the
+    // show-through check that the per-side path ran keeps it for them.
+    let ran = run_jointly_with_a_second_line(40, BlankCheck::ShowThrough);
+    assert!(
+        ran.stderr
+            .contains("blank check: sides 1 and 2: joint decision ("),
+        "{}",
+        ran.stderr
+    );
+    assert!(ran.result.show_through_dropped.is_empty(), "{}", ran.stderr);
+    assert!(ran.result.blank_dropped.is_empty(), "{}", ran.stderr);
+    let back = blank_line(&ran.stderr, 2);
+    for part in [
+        "side 2: blank check: joint with side 1, ",
+        ", blank, plain rule blank (agrees), as scanned blank, production rule blank (",
+        ", Vision 5 words, 3 judged bleed-through, guard: a mark of its own, kept: vetoed by the \
+         own-mark guard (darkness show-through does not account for)",
+    ] {
+        assert!(back.contains(part), "{part:?} in\n{back}");
+    }
+    let Document::Published { pages, .. } = ran.result.document else {
+        panic!("{}", ran.stderr)
+    };
+    assert_eq!(pages, 2);
+}
+
+#[test]
+fn a_jointly_blank_back_whose_words_are_all_show_through_is_dropped_as_before() {
+    // Bare paper under the second line: the show-through check confirms
+    // the words and the guard finds nothing, as on the per-side path.
+    let ran = run_jointly_with_a_second_line(0, BlankCheck::ShowThrough);
+    assert_eq!(ran.result.show_through_dropped, [2], "{}", ran.stderr);
+    assert!(
+        blank_line(&ran.stderr, 2)
+            .ends_with(", guard: nothing of its own, dropped: blank apart from show-through"),
+        "{}",
+        ran.stderr
+    );
+}
+
+#[test]
+fn where_vision_confirms_blank_sides_any_word_keeps_a_jointly_blank_back() {
+    for check in [BlankCheck::Ocr, BlankCheck::ShowThrough] {
+        let ran = if check == BlankCheck::ShowThrough {
+            // `show-through` with `--bleed-through keep` confirms as `ocr`.
+            let (front, back) = sheet_built_high(0.15, 0, false, JOINT_SHEET_H);
+            let vision = FakeVision::standard();
+            vision.sees(
+                &back,
+                900,
+                JOINT_SHEET_H,
+                Sees::Lines(vec!["through the paper".to_owned()]),
+            );
+            let d = dirs();
+            let mut s = show_through_settings(&d.out);
+            s.bleed_through = crate::bleed::Setting::Keep;
+            run(
+                spool_with(&d.scratch, &[&front, &back], false),
+                complete(),
+                &s,
+                &vision,
+            )
+        } else {
+            run_jointly_with_a_second_line(0, check)
+        };
+        assert!(ran.result.show_through_dropped.is_empty(), "{}", ran.stderr);
+        assert!(ran.result.blank_dropped.is_empty(), "{}", ran.stderr);
+        assert!(
+            blank_line(&ran.stderr, 2).ends_with(", kept: vetoed by Vision (words found)"),
+            "{}",
+            ran.stderr
+        );
+    }
+}
+
 /// A spool of `sheets` show-through sheets (front, then back), and a fake
 /// Vision that reads the front's word and the backs' show-through words.
 fn show_through_sheets(scratch: &Scratch, sheets: usize) -> (Spool, FakeVision) {
@@ -1127,8 +1246,8 @@ fn a_removed_word_whose_place_could_not_all_be_painted_keeps_the_side() {
     // painted, and the page as painted would pass; the side is not judged.
     let (front, back) = sheet_built(0.15, 0, true);
     let pages = [
-        crate::scan::testkit::vision_page(900, 600, &["front"]),
-        crate::scan::testkit::vision_page(900, 600, &["through the paper", "a note"]),
+        crate::scan::testkit::vision_page(900, SHEET_H_PX, &["front"]),
+        crate::scan::testkit::vision_page(900, SHEET_H_PX, &["through the paper", "a note"]),
     ];
     let cleared = show_through::clear([&front, &back], [&pages[0], &pages[1]], 300.0);
     let partly = &cleared.results[1];
@@ -1366,11 +1485,11 @@ fn a_side_the_show_through_rule_cannot_judge_is_judged_exactly_as_under_ocr() {
     // document, the same Vision calls.
     let (front, back) = sheet_with_show_through();
     let words = |vision: &FakeVision| {
-        vision.sees(&front, 900, 600, Sees::Lines(vec!["front".to_owned()]));
+        vision.sees(&front, 900, SHEET_H, Sees::Lines(vec!["front".to_owned()]));
         vision.sees(
             &back,
             900,
-            600,
+            SHEET_H,
             Sees::Lines(vec!["through the paper".to_owned()]),
         );
     };
@@ -1487,7 +1606,7 @@ fn a_blank_candidate_whose_other_side_was_not_scanned_is_kept_if_vision_finds_wo
     vision.sees(
         &back,
         900,
-        600,
+        SHEET_H,
         Sees::Lines(vec!["through the paper".to_owned()]),
     );
     let d = dirs();
@@ -3490,6 +3609,57 @@ fn a_job_from_before_page_geometry_is_processed_as_the_scanner_placed_it() {
     assert!(vision.was_asked_about(TEXT_A));
 }
 
+#[test]
+fn a_placed_side_whose_file_changed_since_it_was_placed_fails_the_job_and_keeps_the_spool() {
+    use crate::pipeline::place::tests::{DPI, frame};
+    // While Vision confirms the blank back (the blank check), the front's
+    // file is replaced by other bytes of the same length: its rendered page
+    // was made from the old bytes, so the new ones are not published as its
+    // picture. The sheet's joint blank decision was made on the old bytes,
+    // so the back is not dropped on it either. The job fails as for a side
+    // file whose length changed, and the spool is kept.
+    let d = dirs();
+    let (front, back) = (frame(1.0, false), frame(1.0, true));
+    let spool = placed_spool(&d.scratch, &[&front, &back]);
+    let dir = spool.dir().to_path_buf();
+    let file = dir.join("side-0001.jpg");
+    let vision = FakeVision::standard().with_hook(move |call| {
+        if call == 1 {
+            let mut bytes = fs::read(&file).unwrap();
+            let middle = bytes.len() / 2;
+            bytes[middle] ^= 0x01;
+            fs::write(&file, bytes).unwrap();
+        }
+    });
+    let mut s = settings(&d.out);
+    s.dpi = DPI;
+    let ran = run(spool, complete(), &s, &vision);
+    assert!(ran.result.blank_dropped.is_empty(), "{}", ran.stderr);
+    assert!(
+        ran.stderr.contains(
+            "warning: sides 1 and 2: a side file changed since the joint blank decision judged \
+             it; neither side is dropped\n"
+        ),
+        "{}",
+        ran.stderr
+    );
+    let Document::NotPublished(NoDocument::Failed(why)) = &ran.result.document else {
+        panic!("{:?}\n{}", ran.result.document, ran.stderr)
+    };
+    assert_eq!(
+        why,
+        "side 1: the side file is not the one its page was placed from (it changed since it \
+         was read)"
+    );
+    assert!(
+        matches!(ran.result.spool, SpoolFate::Kept(_)),
+        "{:?}",
+        ran.result.spool
+    );
+    assert!(d.out_names().is_empty(), "{:?}", d.out_names());
+    assert!(dir.join("side-0001.jpg").exists());
+}
+
 /// A full-frame Letter sheet at 300 dpi (paper 238 to the frame's edges)
 /// with a black rectangle (left, top, width, height) on it, as the scanner
 /// sends it.
@@ -3593,3 +3763,6 @@ fn a_stop_during_placement_reads_no_more_side_files() {
         [(1, "a side could not be read (invalid data)".to_owned())]
     );
 }
+
+mod joint;
+mod paired;

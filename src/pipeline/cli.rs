@@ -79,13 +79,17 @@
 //!
 //! `--duplex` says the images are the sides of duplex sheets, in order:
 //! front, back, front, back (a last image without a back is a sheet of its
-//! own). Then, with `--bleed-through remove` (the default), the words
-//! Vision read on a side that are the other side's print showing through
-//! the paper, faint and mirrored, are removed and painted out before any
-//! reader sees the page ([`crate::bleed`], [`super::sheets`]); each such
-//! page's summary gets a `bleed-through:` line of counts. Without `--duplex`
-//! no image has another side and nothing is removed; `--bleed-through keep`
-//! leaves every word.
+//! own). Then, with `--bleed-through remove` (the default), each side's
+//! pixels that are the other side's print showing through the paper are
+//! lifted to the paper before anything reads the page
+//! ([`super::place::clean_pair`], [`crate::showthrough`]; one
+//! `show-through:` line per sheet; the PDF's picture is made from the page
+//! as scanned), and the words Vision still reads on a side that are the
+//! other side's print, faint and mirrored, are removed and painted out
+//! before any reader sees the page ([`crate::bleed`], [`super::sheets`]);
+//! each such page's summary gets a `bleed-through:` line of counts. Without
+//! `--duplex` no image has another side and nothing is removed;
+//! `--bleed-through keep` removes nothing.
 //!
 //! `--page-geometry mac` says the images are the scanner's whole frames:
 //! before anything reads them, each sheet (with `--duplex` a front and the
@@ -232,9 +236,10 @@ orientation tag is still applied); a number turns every page that much clockwise
 --recover-missed (the default) adds words Vision missed: a second Vision pass over\n  \
 unread ink, each word read twice and gated; digits and short tokens also need a\n  \
 witness from engine:paddle or engine:ovis; --no-recover-missed turns it off\n  \
---duplex: the images are the sides of duplex sheets, front then back; the words\n  \
-that are the other side's print showing through, faint and mirrored, are removed\n  \
-(--bleed-through remove, the default; keep leaves every word)\n  \
+--duplex: the images are the sides of duplex sheets, front then back; the other\n  \
+side's print showing through, faint and mirrored, is lifted from the pages the\n  \
+readers read and its words removed (--bleed-through remove, the default; keep\n  \
+removes nothing; the PDF's pictures are the pages as scanned either way)\n  \
 --page-geometry mac: the images are the scanner's whole frames (deskew and crop\n  \
 off); each sheet (with --duplex, front and back together) is straightened and\n  \
 placed on an exact --paper-size page (letter, the default, legal or a4) before\n  \
@@ -1092,21 +1097,46 @@ fn process(args: &Args, err: &mut dyn Write, recognize: Recognize<'_>) -> Result
     result
 }
 
+/// The pages the readers read with the show-through removed, and the
+/// pages as scanned they stand for: per image, `Some(page as scanned)`
+/// where the image was replaced by its cleaned page ([`super::place`]),
+/// for [`picture_pages`].
+pub(crate) type Scanned = Vec<Option<Vec<u8>>>;
+
+/// One `show-through:` line for `which` sheet: what the removal did, or
+/// why it was not made (kinds and numbers only).
+fn say_cleaned(err: &mut dyn Write, which: &str, cleaned: &super::place::Cleaned) {
+    let _ = match cleaned {
+        Ok(report) => writeln!(err, "show-through: {which}: {report}"),
+        Err(why) => writeln!(
+            err,
+            "show-through: {which}: not removed ({why}); read as scanned"
+        ),
+    };
+}
+
 /// `--page-geometry mac`: each sheet of `images` (with `--duplex` a front
 /// and the back after it, else each image alone) placed on its
 /// `--paper-size` page ([`super::place`]); a placed image is replaced by its
 /// rendered page and its JPEG kept, with the placement, in the result (one
 /// per image, `None` where the sheet could not be placed: that image is
-/// read as it is).
-/// One `page geometry:` line per sheet on `err`.
+/// read as it is). With `--duplex` and `--bleed-through remove` each sheet's
+/// show-through is removed from the pages the readers read: such an image
+/// is its cleaned page, and its page as scanned is in the second result.
+/// One `page geometry:` line per sheet on `err`, and a `show-through:` line
+/// per duplex sheet when it is removed.
 fn place_pages(
     args: &Args,
     images: &mut [Vec<u8>],
     err: &mut dyn Write,
-) -> Vec<Option<super::Original>> {
+) -> (Vec<Option<super::Original>>, Scanned) {
     let clock = Instant::now();
     let step = if args.duplex { 2 } else { 1 };
     let starts: Vec<usize> = (0..images.len()).step_by(step).collect();
+    let also = super::place::Also {
+        judge: None,
+        clean: args.duplex && args.bleed_through == bleed::Setting::Remove,
+    };
     let outcomes = {
         let sheets: Vec<super::place::Sheet<'_>> = starts
             .iter()
@@ -1115,9 +1145,10 @@ fn place_pages(
                 back: images.get(i + 1).filter(|_| args.duplex).map(Vec::as_slice),
             })
             .collect();
-        super::place::place_sheets(&sheets, args.dpi, args.paper_size, args.workers, None)
+        super::place::place_sheets(&sheets, args.dpi, args.paper_size, args.workers, None, also)
     };
     let mut originals: Vec<Option<super::Original>> = vec![None; images.len()];
+    let mut scanned: Scanned = vec![None; images.len()];
     for (&i, outcome) in starts.iter().zip(outcomes) {
         let which = if args.duplex && i + 1 < images.len() {
             format!("pages {} and {}", i + 1, i + 2)
@@ -1127,10 +1158,18 @@ fn place_pages(
         match outcome {
             super::place::Outcome::Placed(sheet) => {
                 let _ = writeln!(err, "page geometry: {which}: {}", sheet.report);
+                if let Some(cleaned) = &sheet.cleaning {
+                    say_cleaned(err, &which, cleaned);
+                }
                 let faces = [Some(sheet.front), sheet.back];
                 for (k, placed) in faces.into_iter().enumerate() {
                     if let Some(placed) = placed {
-                        let jpeg = std::mem::replace(&mut images[i + k], placed.page);
+                        let (read, as_scanned) = match placed.cleaned {
+                            Some(cleaned) => (cleaned, Some(placed.page)),
+                            None => (placed.page, None),
+                        };
+                        let jpeg = std::mem::replace(&mut images[i + k], read);
+                        scanned[i + k] = as_scanned;
                         originals[i + k] = Some(super::Original {
                             jpeg,
                             placement: placed.placement,
@@ -1152,7 +1191,94 @@ fn place_pages(
         "timings: page geometry {:.2} s",
         clock.elapsed().as_secs_f64()
     );
-    originals
+    (originals, scanned)
+}
+
+/// With `--duplex` and `--bleed-through remove` and no page geometry: each
+/// sheet's show-through removed from the pages the readers read
+/// ([`super::place::clean_pair`], up to [`super::place::MAX_THREADS`]
+/// sheets at once): an image whose face changed is replaced by its cleaned
+/// page, its file's bytes kept in the result. One `show-through:` line per
+/// sheet.
+fn clean_pages(args: &Args, images: &mut [Vec<u8>], err: &mut dyn Write) -> Scanned {
+    let mut scanned: Scanned = vec![None; images.len()];
+    if !args.duplex || args.bleed_through != bleed::Setting::Remove {
+        return scanned;
+    }
+    let starts: Vec<usize> = (0..images.len().saturating_sub(1)).step_by(2).collect();
+    for chunk in starts.chunks(super::place::MAX_THREADS) {
+        let outcomes: Vec<_> = std::thread::scope(|scope| {
+            let jobs: Vec<_> = chunk
+                .iter()
+                .map(|&i| {
+                    let (front, back) = (&images[i], &images[i + 1]);
+                    scope.spawn(move || super::place::clean_pair(front, back, args.dpi))
+                })
+                .collect();
+            jobs.into_iter()
+                .map(|j| {
+                    j.join()
+                        .unwrap_or_else(|_| Err("the show-through removal panicked".to_owned()))
+                })
+                .collect()
+        });
+        for (&i, outcome) in chunk.iter().zip(outcomes) {
+            let which = format!("pages {} and {}", i + 1, i + 2);
+            match outcome {
+                Ok((report, pages)) => {
+                    say_cleaned(err, &which, &Ok(report));
+                    for (k, page) in pages.into_iter().enumerate() {
+                        if let Some(page) = page {
+                            scanned[i + k] = Some(std::mem::replace(&mut images[i + k], page));
+                        }
+                    }
+                }
+                Err(why) => say_cleaned(err, &which, &Err(why)),
+            }
+        }
+    }
+    scanned
+}
+
+/// The pages the PDF's pictures are made from: `images` (the pages the
+/// pipeline read, turned upright as `pages` say) with each page whose
+/// show-through was removed for the readers (`scanned[k]` its page as
+/// scanned) replaced by its page as scanned, turned as the cleaned page
+/// was (its file's tag, then the page's turn): the picture never shows the
+/// removal, and the words lie on it where they lie on the page read. A page
+/// whose turned copy cannot be made keeps the page read, and is said.
+pub(crate) fn picture_pages(
+    images: &mut [Vec<u8>],
+    scanned: Scanned,
+    pages: &[PreparedPage],
+    err: &mut dyn Write,
+) {
+    for (k, raw) in scanned.into_iter().enumerate() {
+        let Some(raw) = raw else { continue };
+        let Some(image) = images.get_mut(k) else {
+            continue;
+        };
+        let turn = pages
+            .get(k)
+            .and_then(|p| p.summary.orientation)
+            .map_or(orient::Turn::None, |o| o.turn);
+        if turn == orient::Turn::None {
+            *image = raw;
+            continue;
+        }
+        let to = orient::stored_orientation(&raw).then(turn);
+        match orient::turned_copy(&raw, to) {
+            Some(turned) => *image = turned,
+            None => {
+                let _ = writeln!(
+                    err,
+                    "page {}: the page as scanned could not be turned; its picture is the page \
+                     with the show-through removed",
+                    k + 1
+                );
+            }
+        }
+    }
 }
 
 fn run_checked(
@@ -1162,11 +1288,12 @@ fn run_checked(
     images: &mut [Vec<u8>],
     started: Instant,
 ) -> Result<(), RunError> {
-    // Each sheet on its page first: everything after reads the pages.
-    let originals = if args.page_geometry == PageGeometry::Mac {
+    // Each sheet on its page first: everything after reads the pages, the
+    // readers with the show-through removed.
+    let (originals, scanned) = if args.page_geometry == PageGeometry::Mac {
         place_pages(args, images, err)
     } else {
-        Vec::new()
+        (Vec::new(), clean_pages(args, images, err))
     };
     let settings = PageSettings {
         readers: &args.readers,
@@ -1185,6 +1312,8 @@ fn run_checked(
             .then(|| bleed::Pairing::consecutive(images.len())),
     };
     let pages = prepare_pages(images, recognize, &settings, err)?;
+    // The pictures are made from the pages as scanned.
+    picture_pages(images, scanned, &pages, err);
 
     for (path, page) in args.pages.iter().zip(&pages) {
         if args.show_text {

@@ -120,10 +120,13 @@ impl Default for Params {
 /// `bleed_through`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Setting {
-    /// Remove the words that are bleed-through from the other side of the
-    /// sheet (only where that side is known).
+    /// Remove the other side of the sheet showing through (only where that
+    /// side is known): its show-through from the pages the readers read
+    /// ([`crate::showthrough`]), and the words that are bleed-through
+    /// (this module).
     Remove,
-    /// Keep every word Vision found.
+    /// Remove nothing: the readers read the pages as scanned, and every
+    /// word Vision found is kept.
     Keep,
 }
 
