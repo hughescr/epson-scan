@@ -3875,15 +3875,38 @@ where
     write_pdf_stored(out, images, &stored, pages, dpi, metadata)
 }
 
-/// The scanner's JPEG of a page whose sheet [`crate::geometry`] placed, as
-/// received, and where it goes on the page ([`pdf::Placement`]): what the
-/// page shows when its picture is stored as received ([`Stored::Original`]).
+/// What a page shows when its picture is stored as received
+/// ([`Stored::Original`]) where that is not the page's own image: the
+/// scanner's JPEG of a page whose sheet [`crate::geometry`] placed, as
+/// received, or the picture of a page whose show-through was removed
+/// ([`place::CleanPage::picture`], [`Original::page_picture`]); and where it
+/// goes on the page ([`pdf::Placement`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Original {
-    /// The JPEG file as the scanner sent it.
+    /// The JPEG file, embedded as it is.
     pub jpeg: Vec<u8>,
     /// The rendered page's size and the map onto it.
     pub placement: pdf::Placement,
+}
+
+impl Original {
+    /// `jpeg`, a picture of the page itself with no orientation tag (a
+    /// cleaned page's picture), drawn pixel for pixel over the whole page
+    /// (the identity map: the page shows it as it shows the page's own
+    /// image); `None` when its header cannot be read.
+    #[must_use]
+    pub fn page_picture(jpeg: Vec<u8>) -> Option<Self> {
+        let header = crate::imageio::ImageHeader::read(&jpeg).ok()?;
+        Some(Self {
+            placement: pdf::Placement {
+                width: header.width,
+                height: header.height,
+                to_page: crate::geometry::Affine::IDENTITY,
+                paper_rgb: [255, 255, 255],
+            },
+            jpeg,
+        })
+    }
 }
 
 /// [`write_pdf_with_metadata`] with each page's picture stored as `stored[i]`
@@ -3915,14 +3938,15 @@ where
 }
 
 /// [`write_pdf_stored`] where some pages were placed by
-/// [`crate::geometry`]: `images[i]` is then the rendered page (as the
-/// pipeline turned it upright, [`crate::orient`]), and `originals[i]` the
-/// scanner's JPEG with its placement. Where such a page's picture is the
-/// scan as received ([`Stored::Original`], or the replacement of a picture
-/// the writer refused), the scanner's JPEG is drawn untouched through the
-/// placement composed with the page's upright turn
-/// ([`PdfWriter::add_placed_page`]); every other picture is made from the
-/// rendered page. A placement the writer refuses (a validation error:
+/// [`crate::geometry`] or had their show-through removed: `images[i]` is
+/// then the rendered or cleaned page (as the pipeline turned it upright,
+/// [`crate::orient`]), and `originals[i]` the scanner's JPEG with its
+/// placement, or the cleaned page's picture over the whole page
+/// ([`Original::page_picture`]). Where such a page's picture is the scan
+/// as received ([`Stored::Original`], or the replacement of a picture the
+/// writer refused), that JPEG is drawn untouched through the placement
+/// composed with the page's upright turn ([`PdfWriter::add_placed_page`]);
+/// every other picture is made from `images[i]`. A placement the writer refuses (a validation error:
 /// nothing of it was written) is replaced by the rendered page, and the
 /// page's report says so ([`PageReport::picture_replaced`]). An empty
 /// `originals` places no page.
@@ -3971,7 +3995,8 @@ where
         let lines = &prepared.lines;
         let placed = originals.get(page).and_then(Option::as_ref);
         // The scan as received: the scanner's JPEG placed on the rendered
-        // page, or the page's own JPEG. Where the writer refuses the
+        // page, a cleaned page's picture over the whole page, or the page's
+        // own JPEG. Where the writer refuses the
         // placement (which a plan never makes: nothing of it was written),
         // the rendered page is written instead and the page's picture
         // counts as replaced (the second value).

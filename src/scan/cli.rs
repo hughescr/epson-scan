@@ -31,8 +31,9 @@
 //! (see [`crate::pipeline::cli`]); the scan knows which sides are the two
 //! faces of one sheet ([`crate::spool::sheet_pairs`]), so
 //! `--bleed-through remove` (the default: each duplex sheet's show-through
-//! lifted from the pages the readers read, and its words removed) needs no
-//! `--duplex`. `--blank-check`
+//! lifted from the pages the readers read and the PDF's pictures, a page
+//! stored as received then being its cleaned page encoded no larger than
+//! the scanner's JPEG, and its words removed) needs no `--duplex`. `--blank-check`
 //! is `show-through` by default: a blank side is dropped as under `ocr`, and a
 //! side of a duplex sheet is dropped too when it is blank apart from the
 //! other side showing through ([`crate::blank::show_through`]); `ocr` and

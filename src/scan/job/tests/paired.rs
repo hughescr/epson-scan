@@ -232,9 +232,9 @@ fn run_placed_reading(
     (ran, given, pdf, vision)
 }
 
-/// The back of the printed sheet placed: as scanned, and with the front's
-/// show-through removed.
-fn placed_back() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+/// The back of the printed sheet placed: the scanner's JPEG, the placed
+/// page as scanned, and with the front's show-through removed.
+fn placed_back() -> (Vec<u8>, Vec<u8>, crate::pipeline::place::CleanPage) {
     let (front, back) = printed_frames();
     let params = crate::sheetblank::Params::default();
     let placed = place_sheet(
@@ -255,9 +255,43 @@ fn placed_back() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     (back, back_page.page, cleaned)
 }
 
+/// The greatest darkening (levels, any channel) from `page` to `cleaned`,
+/// two JPEGs of one size, and how many pixels `cleaned` lightens by 12
+/// levels or more.
+fn lift_between(page: &[u8], cleaned: &[u8]) -> (u8, usize) {
+    let decode = |jpeg: &[u8]| {
+        crate::imageio::DecodedImage::decode(jpeg)
+            .and_then(|d| d.rgba())
+            .unwrap()
+    };
+    let (page, cleaned) = (decode(page), decode(cleaned));
+    assert_eq!(
+        (page.width(), page.height()),
+        (cleaned.width(), cleaned.height())
+    );
+    let (mut darkened, mut lifted) = (0, 0);
+    for (p, c) in page
+        .pixels()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(cleaned.pixels().as_chunks::<4>().0)
+    {
+        for k in 0..3 {
+            darkened = darkened.max(p[k].saturating_sub(c[k]));
+        }
+        if (0..3).any(|k| c[k].saturating_sub(p[k]) >= 12) {
+            lifted += 1;
+        }
+    }
+    (darkened, lifted)
+}
+
 #[test]
-fn for_a_placed_sheet_vision_and_the_readers_read_the_cleaned_back_and_the_pdf_keeps_the_scan() {
-    let (scanned, page, cleaned) = placed_back();
+fn for_a_placed_sheet_vision_the_readers_and_the_pdf_all_have_the_cleaned_back() {
+    let (scanned, page, clean) = placed_back();
+    let cleaned = clean.read.clone();
+    let front = printed_frames().0;
     let (ran, given, pdf, vision) = run_placed_reading(bleed::Setting::Remove, &cleaned);
     assert!(
         ran.stderr
@@ -270,14 +304,30 @@ fn for_a_placed_sheet_vision_and_the_readers_read_the_cleaned_back_and_the_pdf_k
     assert!(vision.was_asked_about(&cleaned));
     assert!(!vision.was_asked_about(&page));
     assert_eq!(given, vec![cleaned.clone()], "{}", ran.stderr);
-    // The PDF draws the scanner's JPEG, not the lifted page.
-    assert!(holds(&pdf, &scanned));
-    assert!(!holds(&pdf, &cleaned));
+    // The page read is the placed page as scanned with only the lift: no
+    // pixel darker beyond the encoding's noise and many lightened.
+    let (darkened, lifted) = lift_between(&page, &cleaned);
+    assert!(darkened <= 12, "darkened by {darkened}");
+    assert!(lifted > 10_000, "{lifted} pixels lifted");
+    // The back's picture stored as received is that page's picture, no
+    // larger than the scanner's JPEG and not that JPEG (which still shows
+    // the ghost): lifted as the page read is.
+    assert!(clean.picture.len() <= scanned.len());
+    assert!(holds(&pdf, &clean.picture));
+    assert!(!holds(&pdf, &scanned));
+    assert!(clean.picture == cleaned || !holds(&pdf, &cleaned));
+    let (_, lifted) = lift_between(&page, &clean.picture);
+    assert!(lifted > 10_000, "{lifted} pixels of the picture lifted");
+    // The front, which the removal did not change, keeps the scanner's
+    // JPEG drawn through its placement.
+    assert!(holds(&pdf, &front));
 }
 
 #[test]
 fn with_bleed_through_kept_a_placed_sheet_is_read_as_placed_with_nothing_removed() {
-    let (_, page, cleaned) = placed_back();
+    let (scanned, page, clean) = placed_back();
+    let cleaned = clean.read;
+    let front = printed_frames().0;
     let (ran, given, pdf, vision) = run_placed_reading(bleed::Setting::Keep, &page);
     assert!(
         !ran.stderr.contains("show-through: sheet"),
@@ -288,7 +338,9 @@ fn with_bleed_through_kept_a_placed_sheet_is_read_as_placed_with_nothing_removed
     assert!(!vision.was_asked_about(&cleaned));
     assert!(given.iter().all(|g| *g != cleaned));
     assert!(given.contains(&page), "{}", ran.stderr);
-    assert!(!holds(&pdf, &cleaned));
+    // Both pictures are the scanner's JPEGs drawn through the placement.
+    assert!(!holds(&pdf, &cleaned) && !holds(&pdf, &clean.picture));
+    assert!(holds(&pdf, &scanned) && holds(&pdf, &front));
 }
 
 /// The ghost sheet's front with a back of another size: neither the
@@ -335,5 +387,10 @@ fn a_sheet_whose_removal_cannot_be_made_is_read_as_scanned_and_nothing_is_droppe
         let given = given.lock().unwrap();
         assert!(!given.is_empty(), "{}", ran.stderr);
         assert!(given.iter().all(|g| *g == front || *g == back));
+        // The pictures are the side files as scanned.
+        let names = d.out_names();
+        assert_eq!(names.len(), 1, "{names:?}");
+        let pdf = fs::read(d.out.join(&names[0])).unwrap();
+        assert!(holds(&pdf, &front) && holds(&pdf, &back));
     }
 }

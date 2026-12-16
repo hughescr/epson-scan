@@ -718,3 +718,33 @@ fn a_picture_the_writer_refused_is_said_with_its_page_and_counted() {
     );
     assert!(err.is_empty());
 }
+
+#[test]
+fn a_cleaned_pages_picture_is_what_its_re_encoded_pictures_must_beat_and_covers_its_page() {
+    use crate::pipeline::Original;
+    let jpeg = |w: u32, h: u32, quality: f64| {
+        crate::imageio::jpeg_of_pixels(&vec![180; (w * h * 4) as usize], w, h, 4, quality).unwrap()
+    };
+    // The page the readers read (and the re-encoded pictures are made
+    // from) at the reading quality; its picture smaller.
+    let (read, picture) = (jpeg(64, 48, 0.95), jpeg(64, 48, 0.4));
+    let original = Original::page_picture(picture.clone()).expect("a JPEG");
+    assert_eq!(original.jpeg, picture);
+    assert_eq!(
+        (original.placement.width, original.placement.height),
+        (64, 48)
+    );
+    assert_eq!(
+        original.placement.to_page,
+        crate::geometry::Affine::IDENTITY
+    );
+    assert!(Original::page_picture(b"not a jpeg".to_vec()).is_none());
+    let plain = jpeg(32, 32, 0.9);
+    let images = vec![read, plain.clone()];
+    assert_eq!(
+        super::received_bytes(&images, &[Some(original), None]),
+        vec![picture.len(), plain.len()]
+    );
+    // No page with a JPEG of its own as received: each page's own size.
+    assert!(super::received_bytes(&images, &[]).is_empty());
+}

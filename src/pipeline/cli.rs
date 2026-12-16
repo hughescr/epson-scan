@@ -83,11 +83,15 @@
 //! pixels that are the other side's print showing through the paper are
 //! lifted to the paper before anything reads the page
 //! ([`super::place::clean_pair`], [`crate::showthrough`]; one
-//! `show-through:` line per sheet; the PDF's picture is made from the page
-//! as scanned), and the words Vision still reads on a side that are the
-//! other side's print, faint and mirrored, are removed and painted out
-//! before any reader sees the page ([`crate::bleed`], [`super::sheets`]);
-//! each such page's summary gets a `bleed-through:` line of counts. Without
+//! `show-through:` line per sheet; the PDF's picture is made from that
+//! cleaned page too, at every `--pdf-images` level: stored as received it
+//! is the cleaned page encoded no larger than the side's own JPEG,
+//! [`super::place::picture_jpeg`]), and the words Vision
+//! still reads on a side that are the other side's print, faint and
+//! mirrored, are removed and painted out before any reader sees the page
+//! ([`crate::bleed`], [`super::sheets`]; that paint is for the readers
+//! only, not the picture); each such page's summary gets a
+//! `bleed-through:` line of counts. Without
 //! `--duplex` no image has another side and nothing is removed;
 //! `--bleed-through keep` removes nothing.
 //!
@@ -96,7 +100,8 @@
 //! back after it, else each image alone) is placed on an exact
 //! `--paper-size` page ([`super::place`]; one `page geometry:` line per
 //! sheet), the run reads the rendered pages, and a page stored as received
-//! shows the image drawn through the placement. A sheet that cannot be
+//! shows the image drawn through the placement (a page whose show-through
+//! was removed shows its cleaned page's picture instead). A sheet that cannot be
 //! placed is read as it is. `none` (the default here, since the images may
 //! be pages already) reads every image as it is.
 //!
@@ -238,16 +243,17 @@ unread ink, each word read twice and gated; digits and short tokens also need a\
 witness from engine:paddle or engine:ovis; --no-recover-missed turns it off\n  \
 --duplex: the images are the sides of duplex sheets, front then back; the other\n  \
 side's print showing through, faint and mirrored, is lifted from the pages the\n  \
-readers read and its words removed (--bleed-through remove, the default; keep\n  \
-removes nothing; the PDF's pictures are the pages as scanned either way)\n  \
+readers read and the PDF's pictures, and its words removed (--bleed-through\n  \
+remove, the default; keep removes nothing)\n  \
 --page-geometry mac: the images are the scanner's whole frames (deskew and crop\n  \
 off); each sheet (with --duplex, front and back together) is straightened and\n  \
 placed on an exact --paper-size page (letter, the default, legal or a4) before\n  \
 it is read; none (the default) reads the images as they are\n  \
 --pdf-images layered (the default) stores each page as a small background, picture\n  \
 regions and masks of the ink; recompressed as one re-encoded JPEG or JPEG 2000;\n  \
-original as the scanner's JPEG; a page that fails the fidelity check falls back a\n  \
-level\n  \
+original as the scanner's JPEG (a page whose show-through was removed as its\n  \
+cleaned page, encoded no larger than that JPEG); a page that fails the fidelity\n  \
+check falls back a level\n  \
 --pdf-edges sharp (the default) draws the ink of layered pages through 1-bit\n  \
 Group 4 stencils (hard edges, smallest); soft through 4-bit soft masks (smooth\n  \
 edges, larger files); soft2 through 2-bit ones; black-and-white pages keep one\n  \
@@ -1097,12 +1103,6 @@ fn process(args: &Args, err: &mut dyn Write, recognize: Recognize<'_>) -> Result
     result
 }
 
-/// The pages the readers read with the show-through removed, and the
-/// pages as scanned they stand for: per image, `Some(page as scanned)`
-/// where the image was replaced by its cleaned page ([`super::place`]),
-/// for [`picture_pages`].
-pub(crate) type Scanned = Vec<Option<Vec<u8>>>;
-
 /// One `show-through:` line for `which` sheet: what the removal did, or
 /// why it was not made (kinds and numbers only).
 fn say_cleaned(err: &mut dyn Write, which: &str, cleaned: &super::place::Cleaned) {
@@ -1121,15 +1121,18 @@ fn say_cleaned(err: &mut dyn Write, which: &str, cleaned: &super::place::Cleaned
 /// rendered page and its JPEG kept, with the placement, in the result (one
 /// per image, `None` where the sheet could not be placed: that image is
 /// read as it is). With `--duplex` and `--bleed-through remove` each sheet's
-/// show-through is removed from the pages the readers read: such an image
-/// is its cleaned page, and its page as scanned is in the second result.
-/// One `page geometry:` line per sheet on `err`, and a `show-through:` line
-/// per duplex sheet when it is removed.
+/// show-through is removed: an image whose face the removal changed is its
+/// cleaned page ([`super::place::CleanPage::read`]), which the readers read
+/// and the re-encoded pictures are made from, and its entry in the result is
+/// that page's picture ([`super::place::CleanPage::picture`], no larger than
+/// the scanner's JPEG, which still carries the show-through), drawn over the
+/// whole page. One `page geometry:` line per sheet on `err`, and a
+/// `show-through:` line per duplex sheet when it is removed.
 fn place_pages(
     args: &Args,
     images: &mut [Vec<u8>],
     err: &mut dyn Write,
-) -> (Vec<Option<super::Original>>, Scanned) {
+) -> Vec<Option<super::Original>> {
     let clock = Instant::now();
     let step = if args.duplex { 2 } else { 1 };
     let starts: Vec<usize> = (0..images.len()).step_by(step).collect();
@@ -1148,7 +1151,6 @@ fn place_pages(
         super::place::place_sheets(&sheets, args.dpi, args.paper_size, args.workers, None, also)
     };
     let mut originals: Vec<Option<super::Original>> = vec![None; images.len()];
-    let mut scanned: Scanned = vec![None; images.len()];
     for (&i, outcome) in starts.iter().zip(outcomes) {
         let which = if args.duplex && i + 1 < images.len() {
             format!("pages {} and {}", i + 1, i + 2)
@@ -1163,13 +1165,12 @@ fn place_pages(
                 }
                 let faces = [Some(sheet.front), sheet.back];
                 for (k, placed) in faces.into_iter().enumerate() {
-                    if let Some(placed) = placed {
-                        let (read, as_scanned) = match placed.cleaned {
-                            Some(cleaned) => (cleaned, Some(placed.page)),
-                            None => (placed.page, None),
-                        };
-                        let jpeg = std::mem::replace(&mut images[i + k], read);
-                        scanned[i + k] = as_scanned;
+                    let Some(placed) = placed else { continue };
+                    if let Some(cleaned) = placed.cleaned {
+                        images[i + k] = cleaned.read;
+                        originals[i + k] = super::Original::page_picture(cleaned.picture);
+                    } else {
+                        let jpeg = std::mem::replace(&mut images[i + k], placed.page);
                         originals[i + k] = Some(super::Original {
                             jpeg,
                             placement: placed.placement,
@@ -1191,20 +1192,25 @@ fn place_pages(
         "timings: page geometry {:.2} s",
         clock.elapsed().as_secs_f64()
     );
-    (originals, scanned)
+    originals
 }
 
 /// With `--duplex` and `--bleed-through remove` and no page geometry: each
-/// sheet's show-through removed from the pages the readers read
-/// ([`super::place::clean_pair`], up to [`super::place::MAX_THREADS`]
-/// sheets at once): an image whose face changed is replaced by its cleaned
-/// page, its file's bytes kept in the result. One `show-through:` line per
-/// sheet.
-fn clean_pages(args: &Args, images: &mut [Vec<u8>], err: &mut dyn Write) -> Scanned {
-    let mut scanned: Scanned = vec![None; images.len()];
+/// sheet's show-through removed ([`super::place::clean_pair`], up to
+/// [`super::place::MAX_THREADS`] sheets at once): an image whose face
+/// changed is replaced by its cleaned page, which the readers read and the
+/// re-encoded pictures are made from, and its picture stored as received
+/// is in the result (as [`place_pages`]'; empty when no image changed). One
+/// `show-through:` line per sheet.
+fn clean_pages(
+    args: &Args,
+    images: &mut [Vec<u8>],
+    err: &mut dyn Write,
+) -> Vec<Option<super::Original>> {
     if !args.duplex || args.bleed_through != bleed::Setting::Remove {
-        return scanned;
+        return Vec::new();
     }
+    let mut originals: Vec<Option<super::Original>> = vec![None; images.len()];
     let starts: Vec<usize> = (0..images.len().saturating_sub(1)).step_by(2).collect();
     for chunk in starts.chunks(super::place::MAX_THREADS) {
         let outcomes: Vec<_> = std::thread::scope(|scope| {
@@ -1229,7 +1235,8 @@ fn clean_pages(args: &Args, images: &mut [Vec<u8>], err: &mut dyn Write) -> Scan
                     say_cleaned(err, &which, &Ok(report));
                     for (k, page) in pages.into_iter().enumerate() {
                         if let Some(page) = page {
-                            scanned[i + k] = Some(std::mem::replace(&mut images[i + k], page));
+                            images[i + k] = page.read;
+                            originals[i + k] = super::Original::page_picture(page.picture);
                         }
                     }
                 }
@@ -1237,48 +1244,10 @@ fn clean_pages(args: &Args, images: &mut [Vec<u8>], err: &mut dyn Write) -> Scan
             }
         }
     }
-    scanned
-}
-
-/// The pages the PDF's pictures are made from: `images` (the pages the
-/// pipeline read, turned upright as `pages` say) with each page whose
-/// show-through was removed for the readers (`scanned[k]` its page as
-/// scanned) replaced by its page as scanned, turned as the cleaned page
-/// was (its file's tag, then the page's turn): the picture never shows the
-/// removal, and the words lie on it where they lie on the page read. A page
-/// whose turned copy cannot be made keeps the page read, and is said.
-pub(crate) fn picture_pages(
-    images: &mut [Vec<u8>],
-    scanned: Scanned,
-    pages: &[PreparedPage],
-    err: &mut dyn Write,
-) {
-    for (k, raw) in scanned.into_iter().enumerate() {
-        let Some(raw) = raw else { continue };
-        let Some(image) = images.get_mut(k) else {
-            continue;
-        };
-        let turn = pages
-            .get(k)
-            .and_then(|p| p.summary.orientation)
-            .map_or(orient::Turn::None, |o| o.turn);
-        if turn == orient::Turn::None {
-            *image = raw;
-            continue;
-        }
-        let to = orient::stored_orientation(&raw).then(turn);
-        match orient::turned_copy(&raw, to) {
-            Some(turned) => *image = turned,
-            None => {
-                let _ = writeln!(
-                    err,
-                    "page {}: the page as scanned could not be turned; its picture is the page \
-                     with the show-through removed",
-                    k + 1
-                );
-            }
-        }
+    if originals.iter().all(Option::is_none) {
+        originals.clear();
     }
+    originals
 }
 
 fn run_checked(
@@ -1288,12 +1257,12 @@ fn run_checked(
     images: &mut [Vec<u8>],
     started: Instant,
 ) -> Result<(), RunError> {
-    // Each sheet on its page first: everything after reads the pages, the
-    // readers with the show-through removed.
-    let (originals, scanned) = if args.page_geometry == PageGeometry::Mac {
+    // Each sheet on its page first, its show-through removed: everything
+    // after reads those pages, and the pictures are made from them.
+    let originals = if args.page_geometry == PageGeometry::Mac {
         place_pages(args, images, err)
     } else {
-        (Vec::new(), clean_pages(args, images, err))
+        clean_pages(args, images, err)
     };
     let settings = PageSettings {
         readers: &args.readers,
@@ -1312,8 +1281,6 @@ fn run_checked(
             .then(|| bleed::Pairing::consecutive(images.len())),
     };
     let pages = prepare_pages(images, recognize, &settings, err)?;
-    // The pictures are made from the pages as scanned.
-    picture_pages(images, scanned, &pages, err);
 
     for (path, page) in args.pages.iter().zip(&pages) {
         if args.show_text {
@@ -1585,9 +1552,10 @@ pub(crate) fn prepare_pages(
 /// the text layer lacks (as `label`'s pages), and with `strict` refuse a
 /// document that lacks any. The document carries `metadata`
 /// ([`crate::pdf::meta`]). A page whose sheet [`crate::geometry`] placed
-/// has its scanner's JPEG and placement in `originals` (empty: no page was
-/// placed): stored as received, the page shows that JPEG placed
-/// ([`super::write_pdf_placed`]). Nothing is published here: dropping
+/// has its scanner's JPEG and placement in `originals`, and a page whose
+/// show-through was removed its picture (empty: no such page): stored as
+/// received, the page shows that JPEG placed ([`super::write_pdf_placed`]).
+/// Nothing is published here: dropping
 /// `staged` removes the file.
 ///
 /// # Errors
@@ -1758,18 +1726,12 @@ fn store_pictures(
         return vec![pageimage::Stored::Original; images.len()];
     }
     let clock = Instant::now();
+    // The re-encoded pictures are made from, and checked against, the pages
+    // the readers read (a cleaned page at its reading quality); what they
+    // must be smaller than is what the page stored as received would put in
+    // the PDF.
     let scans: Vec<&[u8]> = images.iter().map(Vec::as_slice).collect();
-    // What the scan as received puts in the PDF: a placed page's scanner
-    // JPEG, else the page's own.
-    let received: Vec<usize> = if originals.is_empty() {
-        Vec::new()
-    } else {
-        images
-            .iter()
-            .zip(originals)
-            .map(|(image, original)| original.as_ref().map_or(image.len(), |o| o.jpeg.len()))
-            .collect()
-    };
+    let received = received_bytes(images, originals);
     let lines: Vec<&[crate::pdf::Line]> = pages.iter().map(|p| p.lines.as_slice()).collect();
     let expected: Vec<Vec<pageimage::verify::Expected>> =
         pages.iter().map(PreparedPage::expected_words).collect();
@@ -1829,6 +1791,24 @@ fn store_pictures(
     }
     let _ = writeln!(err, "{summary}");
     encoded.into_iter().map(|e| e.stored).collect()
+}
+
+/// The bytes each page stored as received puts in the PDF
+/// ([`pageimage::Job::received`]): its `originals` JPEG (a placed page's
+/// scanner's JPEG, or a cleaned page's picture), else its own image; empty
+/// when `originals` is.
+pub(crate) fn received_bytes(
+    images: &[Vec<u8>],
+    originals: &[Option<super::Original>],
+) -> Vec<usize> {
+    if originals.is_empty() {
+        return Vec::new();
+    }
+    images
+        .iter()
+        .zip(originals)
+        .map(|(image, original)| original.as_ref().map_or(image.len(), |o| o.jpeg.len()))
+        .collect()
 }
 
 /// Write the PDF into the staging file and return the writer's reports.

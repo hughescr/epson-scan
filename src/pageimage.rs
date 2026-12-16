@@ -2,17 +2,23 @@
 //! as received, one re-encoded image, or a layered page.
 //!
 //! The readers never see any of this: Vision and the local engines read the
-//! page as the job made it (the scan as received, or the rendered page of a
-//! sheet the page geometry placed, [`crate::pipeline::place`]), and the text
-//! layer is written from their words as before. Only the picture under the
-//! text changes. "The scan" below is that page.
+//! page as the job made it (the scan as received, the rendered page of a
+//! sheet the page geometry placed, [`crate::pipeline::place`], or that page
+//! with the other face's show-through removed), and the text layer is
+//! written from their words as before. Only the picture under the text
+//! changes. "The scan" below is that page.
 //!
 //! # Levels
 //!
 //! - [`Level::Original`]: the scanner's JPEG, embedded untouched (the PDF is
 //!   byte for byte what it was before this module existed; on a placed page
 //!   it is drawn through the placement, and a picture is kept only when it
-//!   is smaller than that JPEG, [`Job::received`]).
+//!   is smaller than that JPEG, [`Job::received`]). A page whose
+//!   show-through was removed has no untouched JPEG without it: its scan as
+//!   received is the cleaned page's picture, encoded no larger than the
+//!   scanner's JPEG ([`crate::pipeline::place::CleanPage::picture`]), while
+//!   the other levels are made from, and checked against, the cleaned page
+//!   the readers read.
 //! - [`Level::Recompressed`]: one image per page at scan resolution, encoded
 //!   again at [`Params::recompressed_quality`] (JPEG, or JPEG 2000 where that
 //!   is smaller at the JPEG's fidelity); grey when the page has no
@@ -2576,12 +2582,13 @@ pub type ReadDrawings<'a> =
 /// A run's pages to store.
 pub struct Job<'a> {
     /// Each page's image as received (for a page whose sheet
-    /// [`crate::geometry`] placed, the rendered page).
+    /// [`crate::geometry`] placed, the rendered page; for a page whose
+    /// show-through was removed, the cleaned page).
     pub scans: &'a [&'a [u8]],
     /// The bytes each page's scan as received puts in the PDF, where that
     /// is not its `scans` image (a placed page's picture as received is the
-    /// scanner's JPEG): a picture is kept only when it is smaller. Empty:
-    /// the `scans` images' lengths.
+    /// scanner's JPEG; a cleaned page's, its smaller picture): a picture is
+    /// kept only when it is smaller. Empty: the `scans` images' lengths.
     pub received: &'a [usize],
     /// Each page's text layer.
     pub lines: &'a [&'a [Line]],

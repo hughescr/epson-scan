@@ -68,29 +68,39 @@
 //! page ([`crate::pipeline::place`], `Job::place_sheets`): from then on the
 //! blank check, Vision, the readers and the page pictures read the rendered
 //! page, and a page stored as received shows the scanner's JPEG drawn
-//! through the placement. A sheet that cannot be placed is processed as
-//! scanned. One line per sheet, numbers only. Each placed side is bound to
+//! through the placement (unless its show-through was removed: below). A
+//! sheet that cannot be placed is processed as scanned. One line per
+//! sheet, numbers only. Each placed side is bound to
 //! the SHA-256 of the file bytes it was placed from: when the PDF is built
 //! the side file is read again, and if its bytes are no longer those, the
 //! job fails and keeps its spool (as for a side file whose length is no
 //! longer the recorded one) rather than publish a JPEG the page was not
 //! made from. A side dropped as blank lets go of its rendered page at once.
 //!
-//! # Show-through removed for the readers
+//! # Show-through removed
 //!
 //! With `--bleed-through remove` (the default) each duplex sheet with both
 //! faces gets its other face's show-through removed from the pages the
-//! blank check and the readers read ([`crate::showthrough`], the removal
-//! the joint decision judges): placed, in the placement step with its
+//! blank check, the readers and the PDF's pictures read
+//! ([`crate::showthrough`], the removal the joint decision judges):
+//! placed, in the placement step with its
 //! joint decision; not placed, where the blank check decodes it for the
 //! joint decision (`joint::judge_pairs`), or with no blank check in a step
 //! of its own (`Job::clean_unplaced`). `Job::page_bytes` is that page
 //! wherever one was made: the production pixel rule, Vision in the blank
 //! check, the show-through check and the whole pipeline (Vision, the
 //! bleed-through step, the page and block readers, the missed-words stage,
-//! the tiebreaker, the name model) read it. The page as scanned is what
-//! the PDF's picture is made from, turned as the cleaned page was
-//! (`pipeline::cli::picture_pages`). One `show-through:` line per sheet
+//! the tiebreaker, the name model) read it, and the PDF's picture is made
+//! from it, turned upright as it was read, at every `pdf_images` level.
+//! That page is a JPEG at [`place::PAGE_QUALITY`] ([`place::CleanPage`]);
+//! the re-encoded pictures are made from and checked against it. Stored as
+//! received (with `original`, or a page that falls back to it) a cleaned
+//! page is its picture: the same lifted pixels encoded no larger than the
+//! scanner's JPEG of that side ([`place::picture_jpeg`]), not the scanner's
+//! JPEG, which still shows the show-through; that picture's size is also
+//! what a re-encoded picture must beat. A face the removal did not change,
+//! or a sheet whose removal failed, keeps the scanner's JPEG (placed: drawn
+//! through the placement). One `show-through:` line per sheet
 //! (where its map came from, the strength and the pixels and levels lifted
 //! per face, the times; or why nothing was removed). A cleaned page of a
 //! sheet not placed is bound to the side file's SHA-256 as a placed page
@@ -215,8 +225,7 @@ use crate::namegen::{Failure as NameFailure, NameModel};
 use crate::orient;
 use crate::pdf::meta::Metadata;
 use crate::pipeline::cli::{
-    PageSettings, Pictures, Recognize, RunError, Scanned, picture_pages, prepare_pages,
-    write_document,
+    PageSettings, Pictures, Recognize, RunError, prepare_pages, write_document,
 };
 use crate::pipeline::place::{self, Placed};
 use crate::pipeline::{Original, PreparedPage};
@@ -376,11 +385,12 @@ type Sorted = (
     HashMap<usize, Measured>,
 );
 
-/// The kept pages' bytes for the pipeline (with show-through removed where
-/// that was made), for each page placed by the page geometry the
-/// scanner's JPEG and where it goes, and each page as scanned where the
-/// pipeline reads it cleaned ([`Job::kept_pages`]).
-type KeptPages = (Vec<Vec<u8>>, Vec<Option<Original>>, Scanned);
+/// The kept pages' bytes for the pipeline and the pictures (with
+/// show-through removed where that was made), and for each page placed by
+/// the page geometry and not cleaned the scanner's JPEG and where it goes,
+/// and for each cleaned page its picture stored as received
+/// ([`Job::kept_pages`]).
+type KeptPages = (Vec<Vec<u8>>, Vec<Option<Original>>);
 
 /// What the blank check decided.
 #[derive(Default)]
@@ -612,10 +622,10 @@ struct Job<'a, 'e> {
     /// side not here is read as scanned.
     placed: HashMap<usize, PlacedSide>,
     /// Each side of a duplex sheet not placed whose show-through was
-    /// removed for the readers, by index: the page every reader reads
-    /// instead of the side file ([`Job::page_bytes`]), bound to the side
-    /// file's bytes it was made from. (A placed side's cleaned page is in
-    /// its [`Placed`].)
+    /// removed, by index: the page every reader reads instead of the side
+    /// file ([`Job::page_bytes`]) and its picture, bound to the side file's
+    /// bytes it was made from. (A placed side's cleaned page is in its
+    /// [`Placed`].)
     cleaned: HashMap<usize, CleanedSide>,
     /// The joint blank decision ([`crate::sheetblank`]) of each duplex
     /// sheet placed with page geometry `mac`, made from its frames and its
@@ -641,7 +651,7 @@ type SheetBytes = (Vec<u8>, Vec<u8>);
 struct CleanedSide {
     /// Its pixels as shown with the other face's show-through lifted,
     /// encoded ([`place::clean_unplaced`]); `None` for a source only.
-    page: Option<Vec<u8>>,
+    page: Option<place::CleanPage>,
     /// The SHA-256 of the side file's bytes it was made from.
     source: reuse::Digest,
 }
@@ -994,7 +1004,7 @@ impl Job<'_, '_> {
             return Ok(placed.placed.read_page().to_vec());
         }
         match self.cleaned.get(&side.index).and_then(|c| c.page.as_ref()) {
-            Some(page) => Ok(page.clone()),
+            Some(page) => Ok(page.read.clone()),
             None => self.spool.read_side(side),
         }
     }
@@ -1146,13 +1156,13 @@ impl Job<'_, '_> {
 
     /// The show-through removal of an unplaced sheet (`sides`: front,
     /// back; `digests` of the side files it was made from): its line, and
-    /// each changed face's page kept for the readers.
+    /// each changed face's page kept for the readers and the picture.
     fn keep_cleaned(
         &mut self,
         sides: [&SideRecord; 2],
         digests: [reuse::Digest; 2],
         report: &place::Cleaned,
-        pages: [Option<Vec<u8>>; 2],
+        pages: [Option<place::CleanPage>; 2],
     ) {
         let which = format!(
             "sheet {} (sides {} and {})",
@@ -1760,9 +1770,10 @@ impl Job<'_, '_> {
                     (Some(placed), _) if placed.source == now => {
                         reuse::digest(placed.placed.read_page())
                     }
-                    (None, Some(cleaned)) if cleaned.source == now => {
-                        cleaned.page.as_deref().map_or(now, reuse::digest)
-                    }
+                    (None, Some(cleaned)) if cleaned.source == now => cleaned
+                        .page
+                        .as_ref()
+                        .map_or(now, |p| reuse::digest(&p.read)),
                     (None, None) => now,
                     _ => return false,
                 };
@@ -2342,10 +2353,14 @@ impl Job<'_, '_> {
         )
     }
 
-    /// The pages of the `kept` sides for the pipeline: as placed (handed
-    /// over, not copied) or as scanned; and for a placed page the scanner's
-    /// JPEG and where it goes (empty when no page was placed). A placed
-    /// side's file must still be the bytes it was placed from.
+    /// The pages of the `kept` sides for the pipeline and the PDF's
+    /// pictures: cleaned (show-through removed), else as placed (handed
+    /// over, not copied), else as scanned; and for a placed page that was
+    /// not cleaned the scanner's JPEG and where it goes, and for a cleaned
+    /// page its picture over the whole page ([`place::CleanPage::picture`]:
+    /// the scanner's JPEG still shows the show-through) (empty when there is
+    /// none of either). A placed or cleaned side's file must still be the
+    /// bytes its page was made from.
     ///
     /// # Errors
     /// Which side could not be read, and why; or which placed side's file
@@ -2354,7 +2369,6 @@ impl Job<'_, '_> {
     fn kept_pages(&mut self, kept: &[SideRecord]) -> Result<KeptPages, String> {
         let mut images = Vec::with_capacity(kept.len());
         let mut originals: Vec<Option<Original>> = Vec::with_capacity(kept.len());
-        let mut as_scanned: Scanned = Vec::with_capacity(kept.len());
         for side in kept {
             let read = |e: io::Error| format!("side {}: {e}", side.index);
             let scanned = self.spool.read_side(side).map_err(read)?;
@@ -2369,39 +2383,36 @@ impl Job<'_, '_> {
                 if reuse::digest(&scanned) != source {
                     return Err(changed("placed"));
                 }
-                originals.push(Some(Original {
-                    jpeg: scanned,
-                    placement: placed.placement,
-                }));
                 if let Some(cleaned) = placed.cleaned {
-                    images.push(cleaned);
-                    as_scanned.push(Some(placed.page));
+                    originals.push(Original::page_picture(cleaned.picture));
+                    images.push(cleaned.read);
                 } else {
+                    originals.push(Some(Original {
+                        jpeg: scanned,
+                        placement: placed.placement,
+                    }));
                     images.push(placed.page);
-                    as_scanned.push(None);
                 }
             } else if let Some(CleanedSide { page, source }) = self.cleaned.remove(&side.index) {
                 if reuse::digest(&scanned) != source {
                     return Err(changed("made"));
                 }
-                originals.push(None);
                 if let Some(page) = page {
-                    images.push(page);
-                    as_scanned.push(Some(scanned));
+                    originals.push(Original::page_picture(page.picture));
+                    images.push(page.read);
                 } else {
+                    originals.push(None);
                     images.push(scanned);
-                    as_scanned.push(None);
                 }
             } else {
                 originals.push(None);
                 images.push(scanned);
-                as_scanned.push(None);
             }
         }
         if originals.iter().all(Option::is_none) {
             originals.clear();
         }
-        Ok((images, originals, as_scanned))
+        Ok((images, originals))
     }
 
     /// Run the page pipeline on the kept sides and publish the PDF.
@@ -2414,7 +2425,7 @@ impl Job<'_, '_> {
         started: DateTime<FixedOffset>,
         clock: Instant,
     ) -> Result<Document, RunError> {
-        let (mut images, originals, as_scanned) = self.kept_pages(kept)?;
+        let (mut images, originals) = self.kept_pages(kept)?;
         let settings = self.settings;
         let bleed_through = self.pairing(kept);
         let pages = prepare_pages(
@@ -2460,9 +2471,6 @@ impl Job<'_, '_> {
             self.say("stopping: processing is left for the next start");
             return Ok(NoDocument::Deferred.into());
         };
-        // The pictures are made from the pages as scanned: the removal of
-        // show-through is for the readers only.
-        picture_pages(&mut images, as_scanned, &pages, self.err);
         // Saving: building, writing and publishing the PDF.
         Tracker::or_off(settings.progress).building_pdf();
         let dest = settings

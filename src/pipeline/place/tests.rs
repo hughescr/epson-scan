@@ -137,8 +137,7 @@ pub(crate) fn printed_frames() -> (Vec<u8>, Vec<u8>) {
 }
 
 #[test]
-fn asked_to_the_readers_page_of_a_face_has_the_other_faces_show_through_removed_and_its_picture_does_not()
- {
+fn asked_to_a_faces_cleaned_page_has_the_other_faces_show_through_removed_on_its_placed_page() {
     let (front, back) = printed_frames();
     let sheet = Sheet {
         front: &front,
@@ -163,9 +162,10 @@ fn asked_to_the_readers_page_of_a_face_has_the_other_faces_show_through_removed_
     assert!(report.lifted[1] > 50_000, "{report}");
     let back = placed.back.as_ref().expect("placed");
     let cleaned = back.cleaned.as_ref().expect("the back's ghost is removed");
-    assert_eq!(back.read_page(), cleaned.as_slice());
-    // The pages as scanned (the pictures) are those of a sheet placed
-    // without the removal, and the cleaned page has their geometry.
+    assert_eq!(back.read_page(), cleaned.read.as_slice());
+    let cleaned = &cleaned.read;
+    // The pages as scanned are those of a sheet placed without the
+    // removal, and the cleaned page has their geometry.
     assert_eq!(back.page, plain.back.as_ref().expect("placed").page);
     assert_eq!(placed.front.page, plain.front.page);
     let (raw, clean) = (
@@ -189,6 +189,107 @@ fn asked_to_the_readers_page_of_a_face_has_the_other_faces_show_through_removed_
     let (before, after) = (dark(&raw), dark(&clean));
     assert!(before > 20_000, "{before}");
     assert!(after * 20 < before, "{after} of {before}");
+}
+
+/// The mean absolute difference (levels, over every channel) of two JPEGs
+/// of one size.
+fn mean_difference(a: &[u8], b: &[u8]) -> f64 {
+    let decode = |jpeg: &[u8]| DecodedImage::decode(jpeg).and_then(|d| d.rgba()).unwrap();
+    let (a, b) = (decode(a), decode(b));
+    assert_eq!((a.width(), a.height()), (b.width(), b.height()));
+    let (mut sum, mut n) = (0.0, 0.0);
+    for (p, q) in a
+        .pixels()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.pixels().as_chunks::<4>().0)
+    {
+        for k in 0..3 {
+            sum += f64::from(p[k].abs_diff(q[k]));
+            n += 1.0;
+        }
+    }
+    sum / n
+}
+
+#[test]
+fn a_cleaned_faces_picture_is_its_read_page_no_larger_than_the_scanners_jpeg() {
+    // Placed and not placed: the picture stored as received is the same
+    // page as the readers read (the same size, within JPEG error), no
+    // larger than the side's own JPEG; it is the read page itself only
+    // when that fits.
+    let (front, back) = printed_frames();
+    let placed = place_sheet(
+        Sheet {
+            front: &front,
+            back: Some(&back),
+        },
+        DPI,
+        StandardSize::Letter,
+        Also {
+            judge: None,
+            clean: true,
+        },
+    )
+    .unwrap();
+    let on_page = placed
+        .back
+        .unwrap()
+        .cleaned
+        .expect("the back's ghost is removed");
+    let (_, [none, off_page]) = super::clean_pair(&front, &back, DPI).unwrap();
+    assert!(none.is_none());
+    let off_page = off_page.expect("the back's ghost is removed");
+    for cleaned in [on_page, off_page] {
+        assert_eq!(
+            cleaned.picture == cleaned.read,
+            cleaned.read.len() <= back.len()
+        );
+        assert!(
+            cleaned.picture.len() <= back.len(),
+            "{} > {}",
+            cleaned.picture.len(),
+            back.len()
+        );
+        let mean = mean_difference(&cleaned.picture, &cleaned.read);
+        assert!(mean < 2.0, "mean difference {mean}");
+    }
+}
+
+/// A page of paper grain and print-like noise (RGBA), `w` x `h`.
+fn noisy_page(w: u32, h: u32) -> Vec<u8> {
+    let mut px = vec![255_u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let v = ((x * 7919 + y * 104_729) % 97) as u8;
+            let ink = (x / 9 + y / 13) % 5 == 0;
+            let level = if ink { 40 + v / 3 } else { 200 + v / 2 };
+            let k = ((y * w + x) * 4) as usize;
+            px[k..k + 3].copy_from_slice(&[level, level, level.saturating_sub(4)]);
+        }
+    }
+    px
+}
+
+#[test]
+fn a_picture_is_the_highest_quality_that_fits_the_scanners_jpeg_and_the_read_page_when_it_fits() {
+    use super::{PAGE_QUALITY, PICTURE_TOP_QUALITY, picture_jpeg};
+    let (w, h) = (600, 800);
+    let px = noisy_page(w, h);
+    let at = |quality: f64| jpeg_of_pixels(&px, w, h, 4, quality).unwrap();
+    let read = at(PAGE_QUALITY);
+    // The read page fits: it is the picture, no encode made.
+    assert_eq!(picture_jpeg(&px, w, h, &read, read.len()).unwrap(), read);
+    // A budget the quality 0.6 meets: the bisection (0.4, 0.6, then 0.7
+    // and 0.65 or 0.75) keeps 0.6 or better, and never over the budget.
+    const { assert!(PICTURE_TOP_QUALITY > 0.6) };
+    let budget = at(0.6).len();
+    assert!(at(0.7).len() > budget && budget > at(0.4).len());
+    let picture = picture_jpeg(&px, w, h, &read, budget).unwrap();
+    assert!(picture.len() <= budget && picture.len() >= at(0.6).len());
+    // A budget nothing meets: the smallest made, the last try (0.05).
+    assert_eq!(picture_jpeg(&px, w, h, &read, 100).unwrap(), at(0.05));
 }
 
 /// The centre of the black pixels (far darker than the plate).

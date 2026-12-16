@@ -3,7 +3,8 @@
 //! mirror image left to right), before any straightening, give each face
 //! the levels by which each pixel is lifted to take out the other face's
 //! print showing through the paper ([`clean_sheet`]). Every reader reads
-//! the lifted page; the PDF's picture stays the page as scanned.
+//! the lifted page, and the PDF's picture is made from it
+//! ([`crate::pipeline::place::CleanPage`]).
 //!
 //! The method is the one measured on 2026-12-14 on four sets of ten real
 //! sheets, whose "careful" output was approved:

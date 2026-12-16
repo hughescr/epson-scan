@@ -5,14 +5,16 @@
 //! ([`plan_sheet`], with the configured paper size as the target) and each
 //! face rendered onto its page ([`render`]). The rendered page, encoded
 //! again as a JPEG at [`PAGE_QUALITY`], is what every later stage of the
-//! job works on: the upright turn ([`crate::orient`]) and the page
-//! pictures ([`crate::pageimage`]); and, unless show-through removal was
-//! asked for and changed the face, the blank check's pixel rule, Apple
-//! Vision and the readers.
+//! job works on (the blank check's pixel rule, Apple Vision, the readers,
+//! the upright turn, [`crate::orient`], and the page pictures,
+//! [`crate::pageimage`]) unless show-through removal was asked for and
+//! changed the face: they then work on its cleaned page.
 //! The scanner's JPEG is kept as it came with the plan's map and paper
 //! colour ([`Placed::placement`]): a page stored as received embeds its
 //! bytes unchanged, drawn through that map and clipped to the page over the
-//! paper colour ([`crate::pdf::PdfWriter::add_placed_page`]).
+//! paper colour ([`crate::pdf::PdfWriter::add_placed_page`]), unless the
+//! face was cleaned: the job then stores its cleaned page's picture
+//! ([`CleanPage::picture`]).
 //!
 //! A sheet that cannot be planned or rendered ([`Outcome::Failed`]) is
 //! processed as scanned, as with `page_geometry` `none`: the caller keeps
@@ -26,15 +28,22 @@
 //! ([`PlacedSheet::blank`]); the sheet stays placed.
 //!
 //! Asked to (`clean`, with `bleed_through` `remove`), a placed sheet with
-//! both faces also gets its show-through removed for the readers
-//! ([`crate::showthrough`], the removal the joint decision judged): each
-//! changed face's frame is lifted in place and rendered through the plan
-//! once more ([`crate::geometry::render_edited`]), its page with exactly
-//! the geometry of [`Placed::page`] ([`Placed::cleaned`]: what the pixel
-//! rule, Vision and every reader read). The page as scanned stays what the
-//! pictures are made from. A failed removal invalidates the joint verdict
-//! as well, never the placement. [`clean_pair`] and [`clean_unplaced`] do
+//! both faces also gets its show-through removed ([`crate::showthrough`],
+//! the removal the joint decision judged): each changed face's frame is
+//! lifted in place and rendered through the plan once more
+//! ([`crate::geometry::render_edited`]), its page with exactly the geometry
+//! of [`Placed::page`] ([`Placed::cleaned`]: what the pixel rule, Vision,
+//! every reader and the PDF's picture read). A failed removal invalidates
+//! the joint verdict as well, never the placement. [`clean_pair`] and
+//! [`clean_unplaced`] do
 //! the same for a sheet not placed (its frames as shown, encoded alike).
+//!
+//! A cleaned page is encoded twice from the same lifted pixels
+//! ([`CleanPage`]): at [`PAGE_QUALITY`] for the readers and for the page
+//! pictures the PDF re-encodes, and once more no larger than the scanner's
+//! own JPEG of that side ([`picture_jpeg`]) for the picture the PDF stores
+//! as received, so a cleaned page costs the PDF no more than the scanner's
+//! JPEG it replaces.
 
 use std::fmt;
 use std::sync::Mutex;
@@ -55,6 +64,74 @@ use crate::showthrough::{Cleaning, Stage};
 /// scanner's own compression at the default quality 50.
 pub const PAGE_QUALITY: f64 = 0.95;
 
+/// The highest quality ([`PAGE_QUALITY`]'s scale) [`picture_jpeg`] tries
+/// below [`PAGE_QUALITY`]; its first try is half of it, 0.4, about where
+/// `ImageIO`'s JPEG of a 300 dpi Letter page is the size of the scanner's
+/// at its default quality 50.
+pub const PICTURE_TOP_QUALITY: f64 = 0.8;
+
+/// The most encodes [`picture_jpeg`] makes of one page.
+pub const PICTURE_TRIES: usize = 4;
+
+/// A face's page with the other face's show-through removed
+/// ([`crate::showthrough`]), encoded twice from the same lifted pixels.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CleanPage {
+    /// At [`PAGE_QUALITY`] with no orientation tag: what the production
+    /// pixel rule and every reader read, and what the PDF's re-encoded
+    /// pictures of the page (`recompressed`, `layered`) are made from and
+    /// checked against.
+    pub read: Vec<u8>,
+    /// No larger than the scanner's JPEG of that side ([`picture_jpeg`]),
+    /// with no orientation tag: the page's picture stored as received
+    /// (`--pdf-images original`, and a page that falls back to it), whose
+    /// size is also what a re-encoded picture must beat.
+    pub picture: Vec<u8>,
+}
+
+/// `pixels` (`width` x `height`, RGBA) as the JPEG a cleaned page's picture
+/// stored as received is ([`CleanPage::picture`]): the highest quality found
+/// whose file is no larger than `budget` bytes, the scanner's own JPEG of
+/// that side, so the picture costs no more than the JPEG it replaces.
+/// `read`, the same pixels at [`PAGE_QUALITY`], is the picture when it fits
+/// (no encode); else up to [`PICTURE_TRIES`] encodes bisect the quality
+/// between 0 and [`PICTURE_TOP_QUALITY`], first at its middle, and the
+/// best that fits is kept (bytes grow with quality, so the bisection
+/// closes on the largest quality that fits, to within 0.05). When none
+/// fits, the smallest made is kept. A rate rule, not the scanner's quality
+/// number: that number is on the scanner's scale, not `ImageIO`'s, and a
+/// side file handed to `scand process` does not say it.
+///
+/// # Errors
+/// The encoder's.
+pub fn picture_jpeg(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    read: &[u8],
+    budget: usize,
+) -> Result<Vec<u8>, crate::imageio::ImageError> {
+    if read.len() <= budget {
+        return Ok(read.to_vec());
+    }
+    let (mut low, mut high) = (0.0, PICTURE_TOP_QUALITY);
+    let (mut fits, mut smallest): (Option<Vec<u8>>, Option<Vec<u8>>) = (None, None);
+    for _ in 0..PICTURE_TRIES {
+        let quality = f64::midpoint(low, high);
+        let jpeg = jpeg_of_pixels(pixels, width, height, 4, quality)?;
+        if jpeg.len() <= budget {
+            low = quality;
+            fits = Some(jpeg);
+        } else {
+            high = quality;
+            if smallest.as_ref().is_none_or(|s| jpeg.len() < s.len()) {
+                smallest = Some(jpeg);
+            }
+        }
+    }
+    Ok(fits.or(smallest).unwrap_or_else(|| read.to_vec()))
+}
+
 /// The most sheets placed at once: each holds both frames decoded, a
 /// rendered page and its encoding, about 140 MB for a Letter sheet at
 /// 300 dpi, and about 560 MB more while its joint blank decision and
@@ -65,23 +142,24 @@ pub const MAX_THREADS: usize = 4;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Placed {
     /// The rendered page as scanned, a JPEG at [`PAGE_QUALITY`] with no
-    /// orientation tag: what the page pictures are made from.
+    /// orientation tag.
     pub page: Vec<u8>,
     /// The page's size and the map from the scanner's frame onto it.
     pub placement: Placement,
     /// The same page with the other face's show-through removed
-    /// ([`crate::showthrough`]), encoded alike: what the production pixel
-    /// rule and every reader read. `None` when nothing was removed (or
-    /// removal was not asked for): they read [`Placed::page`].
-    pub cleaned: Option<Vec<u8>>,
+    /// ([`crate::showthrough`]), with exactly its geometry: what the
+    /// production pixel rule, every reader and the page's picture read.
+    /// `None` when nothing was removed (or removal was not asked for): they
+    /// read [`Placed::page`].
+    pub cleaned: Option<CleanPage>,
 }
 
 impl Placed {
-    /// The page the readers read: [`Placed::cleaned`], else
-    /// [`Placed::page`].
+    /// The page the readers read: [`CleanPage::read`] of
+    /// [`Placed::cleaned`], else [`Placed::page`].
     #[must_use]
     pub fn read_page(&self) -> &[u8] {
-        self.cleaned.as_deref().unwrap_or(&self.page)
+        self.cleaned.as_ref().map_or(&self.page, |c| &c.read)
     }
 }
 
@@ -148,7 +226,7 @@ pub type Cleaned = Result<CleanReport, String>;
 
 /// The removal of a sheet not placed, and each face's cleaned page
 /// (`None` for a face it does not change).
-pub type CleanedPages = (CleanReport, [Option<Vec<u8>>; 2]);
+pub type CleanedPages = (CleanReport, [Option<CleanPage>; 2]);
 
 /// What became of a sheet, in numbers: the page's standard size (or a
 /// natural page), what it contains, the angle, the reduction and each
@@ -352,6 +430,7 @@ pub fn place_sheet(
                         &plan,
                         &removal,
                         [&mut front, back_page],
+                        [sheet.front.len(), sheet.back.map_or(0, <[u8]>::len)],
                     )?));
                 }
                 Ok(verdict)
@@ -436,18 +515,20 @@ fn report_of(removal: &Cleaning, render_ms: f64) -> CleanReport {
 
 /// Each face of a placed sheet that `removal` changes: its frame (the one
 /// its face was planned from) lifted in place, rendered through `plan`
-/// and encoded as its [`Placed::cleaned`] page. A panic costs only the
+/// and encoded as its [`Placed::cleaned`] page, its picture no larger than
+/// `scanned[k]` bytes (the face's scanner's JPEG). A panic costs only the
 /// removal.
 fn clean_placed(
     frames: [&mut RgbaImage; 2],
     plan: &SheetPlan,
     removal: &Cleaning,
     pages: [&mut Placed; 2],
+    scanned: [usize; 2],
 ) -> Cleaned {
     let at = Instant::now();
     // One face: its proof taken before the frame changes, then lifted,
     // rendered and encoded.
-    let one = |k: usize, frame: &mut RgbaImage, face: Face| -> Result<Option<Vec<u8>>, String> {
+    let one = |k: usize, frame: &mut RgbaImage, face: Face| -> Result<Option<CleanPage>, String> {
         if !removal.face(k).changes() {
             return Ok(None);
         }
@@ -455,9 +536,7 @@ fn clean_placed(
             .ok_or_else(|| "the frame is not the one the sheet was planned from".to_owned())?;
         removal.face(k).apply(frame);
         let page = render_edited(frame, plan, planned).map_err(|e| e.to_string())?;
-        jpeg_of_pixels(page.pixels(), page.width(), page.height(), 4, PAGE_QUALITY)
-            .map(Some)
-            .map_err(|e| e.to_string())
+        clean_page(&page, scanned[k]).map(Some)
     };
     // The two faces side by side; a panic in either costs the removal.
     let [front, back] = frames;
@@ -471,7 +550,7 @@ fn clean_placed(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| one(0, front, Face::Front)));
         [front_made, back_job.join().unwrap_or_else(Err)]
     });
-    let mut out: [Option<Vec<u8>>; 2] = [None, None];
+    let mut out: [Option<CleanPage>; 2] = [None, None];
     for (slot, made) in out.iter_mut().zip(made) {
         *slot = made.unwrap_or_else(|_| Err("the show-through removal panicked".to_owned()))?;
     }
@@ -481,33 +560,36 @@ fn clean_placed(
     Ok(report_of(removal, at.elapsed().as_secs_f64() * 1000.0))
 }
 
+/// A cleaned page's pixels encoded as its [`CleanPage`]: at
+/// [`PAGE_QUALITY`] for the readers, then its picture no larger than
+/// `scanned` bytes ([`picture_jpeg`]), both from these pixels.
+fn clean_page(page: &RgbaImage, scanned: usize) -> Result<CleanPage, String> {
+    let (pixels, width, height) = (page.pixels(), page.width(), page.height());
+    let read = jpeg_of_pixels(pixels, width, height, 4, PAGE_QUALITY).map_err(|e| e.to_string())?;
+    let picture = picture_jpeg(pixels, width, height, &read, scanned).map_err(|e| e.to_string())?;
+    Ok(CleanPage { read, picture })
+}
+
 /// Each face of an unplaced sheet that `removal` changes: its frame (as
-/// shown) lifted in place and encoded at [`PAGE_QUALITY`] with no
-/// orientation tag, the page the readers read instead of the side file
-/// (the same pixels as shown, the same size). A panic costs only the
-/// removal.
+/// shown) lifted in place and encoded as its [`CleanPage`] with no
+/// orientation tag (the same pixels as shown, the same size), the page the
+/// readers read and the picture is made from instead of the side file, its
+/// picture no larger than `scanned[k]` bytes (that side file). A panic
+/// costs only the removal.
 ///
 /// # Errors
 /// Why the pages could not be made (a kind, no page content).
 pub fn clean_unplaced(
     frames: [&mut RgbaImage; 2],
     removal: &Cleaning,
+    scanned: [usize; 2],
 ) -> Result<CleanedPages, String> {
     let at = Instant::now();
     let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut out: [Option<Vec<u8>>; 2] = [None, None];
+        let mut out: [Option<CleanPage>; 2] = [None, None];
         for (k, frame) in frames.into_iter().enumerate() {
             if removal.face(k).apply(frame) {
-                out[k] = Some(
-                    jpeg_of_pixels(
-                        frame.pixels(),
-                        frame.width(),
-                        frame.height(),
-                        4,
-                        PAGE_QUALITY,
-                    )
-                    .map_err(|e| e.to_string())?,
-                );
+                out[k] = Some(clean_page(frame, scanned[k])?);
             }
         }
         Ok::<_, String>(out)
@@ -534,7 +616,7 @@ pub fn clean_pair(front: &[u8], back: &[u8], dpi: f64) -> Result<CleanedPages, S
         let params = sheetblank::Params::default();
         let (_, removal) = judge_and_clean_frames(&f, &b, dpi, None, &params, true)?;
         let removal = removal.ok_or_else(String::new)?;
-        clean_unplaced([&mut f, &mut b], &removal)
+        clean_unplaced([&mut f, &mut b], &removal, [front.len(), back.len()])
     })
 }
 

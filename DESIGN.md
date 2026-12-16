@@ -1291,12 +1291,14 @@ to ten Letter sheets at 300 dpi was 1.8 to 2.1 GB); it fails alone (a
 panic in it included), never the placement. The rendered page, encoded
 again as a JPEG at quality 0.95 (`ImageIO`'s scale, the quality of the
 crops sent to the readers), is the page from then on: the upright turn
-(`orient`, applied to the placed page) and the page pictures read it, and
-so do the blank check's pixel rule, Vision and the readers unless the
-face's show-through was removed (below: they then read the cleaned page,
+(`orient`, applied to the placed page), the page pictures, the blank
+check's pixel rule, Vision and the readers read it, unless the face's
+show-through was removed (below: they all then read the cleaned page,
 which has exactly its geometry); the text layer is in its pixels. It is held
 in memory from placement until the PDF is written (about 1.6 MiB per Letter
-side at 300 dpi for ordinary pages; a side dropped as blank lets go of it
+side at 300 dpi for ordinary pages; a side whose show-through was removed
+also holds its cleaned page and that page's picture, on the ten-sheet set
+2.3 to 3.8 MB and 0.7 to 1.0 MB; a side dropped as blank lets go of them
 at once), outside the job's byte limit, which counts the spool's side files
 only; it is made again when a job is processed again (start-up recovery).
 Placement checks the daemon's stop flag before each chunk of sheets, before
@@ -1324,7 +1326,9 @@ clips it by the page map: it is drawn through the plan's map composed with
 the page's upright turn, clipped to the page, over the page filled with the
 plan's paper colour (as the rendered page is where no frame pixel lands)
 (`PdfWriter::add_placed_page`); the guard's size test compares a picture
-with that JPEG. The drawing matrix (unit square to points) need only be
+with that JPEG. A page whose show-through was removed is stored as its
+cleaned page's picture instead, no larger than that JPEG (Show-through
+removed), and the size test compares with that picture. The drawing matrix (unit square to points) need only be
 finite and invertible; the cap on scale applies to the pixel map. If the
 writer refuses a placement anyway, the rendered page is written in its place
 and counted and said as a replaced picture. Each placed side is bound to
@@ -1339,7 +1343,7 @@ frames (`--duplex` pairs them).
 With `scanner` the scanner straightens and crops each side (14 in area) and
 nothing more is done; with `none` the frames are read as they are.
 
-### Show-through removed for the readers (built, with `bleed_through` `remove`)
+### Show-through removed (built, with `bleed_through` `remove`)
 
 **What.** With `--bleed-through remove` (the default) each duplex sheet with
 both faces gets, per face, a page with the other face's show-through lifted
@@ -1348,10 +1352,30 @@ to the paper (`src/showthrough.rs`), and every reader reads that page
 pixel rule and Vision), the per-side show-through check, the bleed-through
 step, the page and block readers (`engine:paddle`, `engine:ovis` and any
 other), the missed-words stage, the dispute tiebreaker and the name model.
-The PDF's picture is made from the page as scanned (as placed under
-`mac`), turned as the cleaned page was (`pipeline::cli::picture_pages`):
-the visible page never shows the removal, and the words lie on it where
-they lie on the page read (the cleaned page has exactly its geometry).
+The PDF's picture is made from that cleaned page too (placed under `mac`,
+turned upright as it was read), at every `pdf_images` level: the visible
+page has the show-through removed, and the words lie on it where they lie
+on the page read. The lifted pixels are encoded twice
+(`place::CleanPage`): at quality 0.95 for the readers, and as the page's
+picture stored as received at the highest quality whose file is no larger
+than the scanner's JPEG of that side (`place::picture_jpeg`: the 0.95 file
+when it fits, else at most four encodes bisecting the quality between 0
+and 0.8, first at 0.4, keeping the best that fits, or the smallest made if
+none does). A rate rule rather than the scanner's quality number: that
+number is on the scanner's scale, not `ImageIO`'s (on the ten-sheet set
+the cleaned pages at `ImageIO`'s 0.5 are 1.26 to 1.38 times the scanner's
+JPEGs at its 50), and a
+file handed to `scand process` does not say it. With `original` a cleaned
+page is stored as that picture, drawn pixel for pixel over the whole page
+(`Original::page_picture`; the scanner's JPEG still shows the
+show-through); a face the removal does not change, or a sheet whose
+removal failed, keeps the scanner's JPEG (placed: drawn through the
+placement). With `layered` and `recompressed` the picture is encoded from
+the 0.95 page's decoded pixels and the fidelity guard compares it with
+that page, as for any page; the picture stored as received is its size
+test and its fallback, so a cleaned page never costs more than the
+scanner's JPEG it replaces. On the ten-sheet set (18 of 20 sides cleaned,
+300 dpi) the pictures came to 0.84 to 1.00 times their scanner's JPEGs.
 `--bleed-through keep` removes nothing: no pixel and no word. Simplex
 pages and sides whose other face is missing are read as scanned; so is
 `scand process` without `--duplex`.
@@ -3992,7 +4016,8 @@ printed one.
 ### Bleed-through of the other side (built, on by default)
 
 **Where it stands.** With `remove`, the show-through is first lifted from
-the pixels the readers read (Show-through removed for the readers); this
+the pixels the readers read and the picture is made from (Show-through
+removed); this
 step then judges the words Vision still reads on those pages (ghosts
 darker than the careful lift's gate, faces whose fit is no show-through).
 `keep` turns off both.
@@ -4117,8 +4142,9 @@ neighbours that pass the same test against the print behind them or behind
 the seed; minus the kept words' zones. No pixel as light as the paper is
 painted, and no pixel darker than its print allows. Painting only the
 removed words was not enough on the real sheet: OvisOCR2 still ran away on
-the faint text that Vision had not read as words. The PDF embeds the scan as
-it is.
+the faint text that Vision had not read as words. This paint is for the
+readers only: the PDF's picture is not painted (it is made from the page
+with the pixel removal of Show-through removed, not this paint).
 
 **Removal and paint agree.** The page is painted whole, once
 (`Cutter::paint_page`: decode, paint, encode as PNG, or JPEG when the PNG is
@@ -5185,14 +5211,16 @@ pieces or confuses neighbouring lines. So:
 
 The scanner's JPEG is about 5 MB a side at 300 dpi, so a PDF that embeds it
 is about 5 MB a page. `--pdf-images` (config `pdf_images`) chooses how each
-page's picture is stored; the readers read the scan as received whatever the
-level, and the text layer is the same (`src/pageimage.rs`).
+page's picture is stored. Whatever the level, the picture is made from the
+page the readers read (the scan as received, the placed page under `mac`,
+or the cleaned page where the show-through was removed), and the text layer
+is the same (`src/pageimage.rs`).
 
 | Level | Picture | Synthetic page (31 measured pages) |
 |---|---|---|
 | `layered` (default) | mixed raster content, below | 70 kB mean with the guard alone (text pages 12 to 123 kB, a photo page 289 kB); with the reading check 29 of 31 pages stay layered |
 | `recompressed` | one image at scan resolution, JPEG at `ImageIO` quality 0.5 or JPEG 2000 where smaller at that fidelity; grey unless the page has meaningful colour | 0.4 to 0.7 MB |
-| `original` | the scanner's JPEG as received (with page geometry `mac`, its bytes unchanged but drawn through the page map and clipped to the page) | 5.1 MB |
+| `original` | the scanner's JPEG as received (with page geometry `mac`, its bytes unchanged but drawn through the page map and clipped to the page); a page whose show-through was removed is stored as its cleaned page, encoded no larger than that JPEG | 5.1 MB |
 
 Without page geometry (`none`, `scanner`), `original` writes the PDF byte
 for byte as before the levels existed (checked
@@ -5209,7 +5237,8 @@ two runs).
    picture region; a cell with none is filled from the cells around it
    (halved until every cell has a value, then filled back down). So the text
    is painted out with the paper around it and does not show twice. The
-   background keeps the paper tone, shading, highlighter, show-through,
+   background keeps the paper tone, shading, highlighter, any show-through
+   the removal (Show-through removed) left or was not asked to lift,
    pencil-faint marks and anything not recognised as ink. Its cells are
    whole 3 x 3 squares of page pixels from the top left; the last row and
    column reach past the page, and the image is drawn at that size so the

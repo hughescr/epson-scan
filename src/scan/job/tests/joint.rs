@@ -166,13 +166,19 @@ pub(super) fn sheet(mark: bool) -> (Vec<u8>, Vec<u8>) {
     (front, back)
 }
 
-/// The pages the readers read of a sheet not placed (front, back), where
-/// its show-through is removed ([`crate::pipeline::place::clean_pair`]):
+/// The cleaned pages of a sheet not placed (front, back), where its
+/// show-through is removed ([`crate::pipeline::place::clean_pair`]):
 /// `None` for a face left as scanned.
-fn cleaned(front: &[u8], back: &[u8]) -> [Option<Vec<u8>>; 2] {
+fn cleaned_pages(front: &[u8], back: &[u8]) -> [Option<crate::pipeline::place::CleanPage>; 2] {
     crate::pipeline::place::clean_pair(front, back, DPI)
         .expect("measured")
         .1
+}
+
+/// The pages the readers read of a sheet not placed (front, back), where
+/// its show-through is removed: `None` for a face left as scanned.
+fn cleaned(front: &[u8], back: &[u8]) -> [Option<Vec<u8>>; 2] {
+    cleaned_pages(front, back).map(|p| p.map(|p| p.read))
 }
 
 /// The blank check's line for `side`.
@@ -385,12 +391,13 @@ fn run_reading(
 }
 
 #[test]
-fn every_reader_reads_the_back_with_the_fronts_show_through_removed() {
+fn every_reader_and_the_pdf_have_the_back_with_the_fronts_show_through_removed() {
     let (front, back) = sheet(false);
-    let [front_read, back_read] = cleaned(&front, &back);
+    let [front_read, back_cleaned] = cleaned_pages(&front, &back);
     // The front has nothing behind it: read as scanned.
     assert!(front_read.is_none());
-    let back_read = back_read.expect("the ghost is removed");
+    let back_cleaned = back_cleaned.expect("the ghost is removed");
+    let back_read = back_cleaned.read.clone();
     // Without a blank check (the removal made on its own) and with one
     // (made with the joint decision, which keeps the back for Vision's
     // word): the same page.
@@ -409,9 +416,16 @@ fn every_reader_reads_the_back_with_the_fronts_show_through_removed() {
         assert!(vision.was_asked_about(&back_read));
         assert!(!vision.was_asked_about(&back));
         assert_eq!(given, vec![back_read.clone()], "threshold {threshold}");
-        // The PDF's picture is the back as scanned.
-        assert!(holds(&pdf, &back));
-        assert!(!holds(&pdf, &back_read));
+        // The back's picture is the cleaned back's picture, no larger than
+        // its side file; the front, which the removal did not change,
+        // keeps its side file.
+        assert!(back_cleaned.picture.len() <= back.len());
+        assert!(holds(&pdf, &back_cleaned.picture));
+        if back_cleaned.picture != back_read {
+            assert!(!holds(&pdf, &back_read));
+        }
+        assert!(!holds(&pdf, &back));
+        assert!(holds(&pdf, &front));
     }
 }
 
@@ -430,7 +444,7 @@ fn with_bleed_through_kept_nothing_is_removed() {
         // Vision does: both side files, as scanned.
         assert!(given.contains(&back));
         assert!(given.iter().all(|g| *g == front || *g == back));
-        assert!(holds(&pdf, &back));
+        assert!(holds(&pdf, &back) && holds(&pdf, &front));
     }
 }
 

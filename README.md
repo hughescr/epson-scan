@@ -629,7 +629,7 @@ more words. Limits:
 
 Details, and the counts by witness, are in DESIGN.md (Words Vision missed).
 
-### Show-through removed for the readers (`--bleed-through remove`)
+### Show-through removed (`--bleed-through remove`)
 
 With `--bleed-through remove` (the default) every duplex sheet with both
 faces (the scan's sheets, or `--duplex` images) is cleaned before anything
@@ -638,10 +638,13 @@ through are lifted to the paper, and that page is what Vision (the blank
 check's confirmation and the read), the bleed-through step below, the page
 and block readers (`engine:paddle`, `engine:ovis`, any other), the
 missed-words stage, the tiebreaker and the name model read, and the page
-the blank check judges. The PDF's picture is made from the page as scanned
-(as placed with `--page-geometry mac`), turned as the cleaned page was, so
-the visible page never shows the removal and the words lie where they lie
-on the page read. `--bleed-through keep` removes nothing, pixels or words.
+the blank check judges. The PDF's picture is made from that cleaned page
+too (placed with `--page-geometry mac`, turned upright as it was read), at
+every `--pdf-images` level, so the visible page has the show-through
+removed and the words lie on it where they lie on the page read; stored as
+received, it is no larger than the scanner's JPEG it replaces (Page
+pictures). A face the removal does not change, or a sheet whose removal could not be made,
+is pictured as scanned. `--bleed-through keep` removes nothing, pixels or words.
 A single-sided page, or a side whose other face is missing, is read as
 scanned.
 
@@ -676,8 +679,7 @@ print unchanged or lifted by at most 23 levels in the paper round it
 (Vision reading it differently), and no pixel 30 % or more under the paper
 changed on any frame. The removal costs about 0.7 to 0.9 s a 300 dpi
 sheet on all cores (0.3 s at 200 dpi), about 560 MB more peak memory per
-sheet being judged; details are in DESIGN.md (Show-through removed for
-the readers).
+sheet being judged; details are in DESIGN.md (Show-through removed).
 
 ### Bleed-through of the other side (`--duplex`, `--bleed-through`)
 
@@ -728,8 +730,9 @@ MiB, a decode failure, or the run's painted pages over their budget of 512
 MiB) keeps all its words, and its summary says the removal was skipped and
 why; a removed word whose place could not all be painted (no reliable paper
 colour) is kept. A run in which nothing reads the pages as shown (Vision
-only, no missed-words stage) removes the words without painting. The PDF
-keeps the scan as it is. Each page's summary gets a `bleed-through:` line of
+only, no missed-words stage) removes the words without painting. This
+paint is for the readers only: the PDF's picture is not painted (it has
+the pixel removal above, not this one). Each page's summary gets a `bleed-through:` line of
 counts (`removed 25 of 50 words, 9 whole lines; blocks 11 -> 5 (547 ms)`). A
 page reader of a page that is to be checked waits for the step instead of
 reading while Vision works. A page that loses no word is sent to the readers
@@ -760,9 +763,11 @@ faint exact mirror copy of the other side's print is removed (see above).
 
 ### Page pictures (`--pdf-images`)
 
-How each page's picture is stored under its text layer. The readers always
-read the scan as received (with page geometry `mac`, the placed page), and
-the text layer is the same at every level; only the picture changes.
+How each page's picture is stored under its text layer. The picture is
+made from the page the readers read (the scan as received; with page
+geometry `mac`, the placed page; with the show-through removed, the
+cleaned page), and the text layer is the same at every level; only the
+picture's storage changes.
 
 - `layered` (the default): a mixed raster content page. A background at
   100 dpi (the ink is painted over with the paper around it first), each
@@ -783,10 +788,18 @@ the text layer is the same at every level; only the picture changes.
 - `recompressed`: one image of the page at scan resolution (JPEG 2000 where
   smaller at the JPEG's fidelity, else JPEG), grey when the page has no
   meaningful colour (0.4 to 0.7 MB a page).
-- `original`: the scanner's JPEG as received, as `scand` always did. With
-  page geometry `mac` the JPEG is embedded unchanged but drawn through the
-  page's map (straightened, shifted, reduced if need be) and clipped to the
-  page.
+- `original`: the scanner's JPEG as received. With page geometry `mac` the
+  JPEG is embedded unchanged but drawn through the page's map
+  (straightened, shifted, reduced if need be) and clipped to the page. A
+  page whose show-through was removed has no scanner's JPEG without it: it
+  is stored as its cleaned page (placed and turned upright), encoded from
+  the same cleaned pixels the readers read at the highest JPEG quality
+  whose file is no larger than the scanner's JPEG of that side (up to four
+  encodes bisecting the quality), so cleaning never makes a page larger.
+  The readers' copy of the cleaned page (quality 0.95, three to four times
+  the scanner's JPEG) is what `layered` and `recompressed` are made from
+  and checked against; the smaller picture is what they must beat, and
+  what a page that falls back to `original` stores.
 
 `--pdf-edges` (config `pdf_edges`) chooses how the ink of a layered page
 draws the edges of strokes: `sharp` (the default) through 1-bit stencils at
@@ -1416,7 +1429,8 @@ the placed page as it is, backing included, and its blank back is kept. With a p
 received (`--pdf-images original`, or a picture the writer refused), the
 PDF embeds the scanner's JPEG unchanged, drawn through the same map onto
 the page and clipped to it, over the paper's colour where the JPEG does not
-reach. `scanner`: the scanner straightens and crops each side itself (a
+reach; a page whose show-through was removed embeds its cleaned page
+instead, no larger than the scanner's JPEG (Page pictures). `scanner`: the scanner straightens and crops each side itself (a
 14 in scan area), and nothing more is done. `none`: the whole scan area as
 it is.
 
@@ -1479,7 +1493,9 @@ below counts the side files in the spool (a job above it fails with a clear
 error and keeps its spool), not what processing holds: with page geometry
 `mac` each side's rendered page is also held in memory from placement until
 the PDF is written (a side dropped as blank lets go of it at once), about
-1.6 MiB per Letter side at 300 dpi for ordinary pages, more for busy ones.
+1.6 MiB per Letter side at 300 dpi for ordinary pages, more for busy ones;
+a side whose show-through was removed also holds its cleaned page and that
+page's smaller picture (Page pictures).
 
 **Limits.** A scan stops cleanly, releases the scanner and keeps the sides
 already complete when it reaches any of these (the daemon's values come from

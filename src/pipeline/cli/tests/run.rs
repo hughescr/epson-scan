@@ -1104,6 +1104,114 @@ fn context_none_sends_no_document_text() {
     assert_eq!(expected_words(&expected)[2], "payment");
 }
 
+/// `scand process --duplex --pdf-images original` at 150 dpi on the
+/// printed sheet's frames (the back showing the front's print through),
+/// with `extra`, Vision reading nothing: the frames and the published PDF.
+fn printed_sheet_pdf(tag: &str, extra: &[&str]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    use crate::pipeline::place::tests::printed_frames;
+    let dir = Scratch::new(tag);
+    let (front, back) = printed_frames();
+    fs::write(dir.path("side-0001.jpg"), &front).unwrap();
+    fs::write(dir.path("side-0002.jpg"), &back).unwrap();
+    let out = dir.path("out.pdf");
+    let mut list = vec![OsString::from("--out"), out.as_os_str().to_owned()];
+    for arg in ["--dpi", "150", "--duplex", "--pdf-images", "original"]
+        .iter()
+        .chain(extra)
+    {
+        list.push(arg.into());
+    }
+    list.push(dir.path("side-0001.jpg").into_os_string());
+    list.push(dir.path("side-0002.jpg").into_os_string());
+    let run = go_page(
+        &list,
+        &|| vision::Page {
+            width: 1275,
+            height: 1650,
+            lines: Vec::new(),
+        },
+        &|| {},
+    );
+    assert_eq!(run.status, 0, "{}", run.stderr);
+    let pdf = fs::read(&out).unwrap();
+    (front, back, pdf)
+}
+
+/// Whether `needle` is somewhere in `hay`.
+fn holds(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+#[test]
+fn a_placed_face_whose_show_through_was_removed_is_stored_as_its_cleaned_page() {
+    use crate::geometry::StandardSize;
+    use crate::pipeline::place::tests::{DPI, printed_frames};
+    use crate::pipeline::place::{Also, Sheet, place_sheet};
+    let (front, back) = printed_frames();
+    let placed = place_sheet(
+        Sheet {
+            front: &front,
+            back: Some(&back),
+        },
+        DPI,
+        StandardSize::Letter,
+        Also {
+            judge: None,
+            clean: true,
+        },
+    )
+    .unwrap();
+    assert!(placed.front.cleaned.is_none());
+    let cleaned = placed.back.unwrap().cleaned.expect("the ghost is removed");
+    let (front, back, pdf) = printed_sheet_pdf("cleaned-placed", &["--page-geometry", "mac"]);
+    // The back's picture is its cleaned page's picture, no larger than the
+    // scanner's JPEG and never that JPEG; the front, which the removal did
+    // not change, keeps its JPEG drawn through the placement.
+    stored_as_its_picture(&pdf, &cleaned, &back);
+    assert!(holds(&pdf, &front));
+    // With nothing removed, both keep the scanner's JPEG.
+    let (front, back, pdf) = printed_sheet_pdf(
+        "kept-placed",
+        &["--page-geometry", "mac", "--bleed-through", "keep"],
+    );
+    assert!(holds(&pdf, &front) && holds(&pdf, &back));
+    assert!(!holds(&pdf, &cleaned.picture) && !holds(&pdf, &cleaned.read));
+}
+
+/// `pdf` stores the cleaned side `cleaned` (scanned as `scanned`) as its
+/// picture: no larger than the scanner's JPEG, with the read page's size,
+/// and neither the scanner's JPEG nor (where they differ) the page the
+/// readers read.
+fn stored_as_its_picture(pdf: &[u8], cleaned: &crate::pipeline::place::CleanPage, scanned: &[u8]) {
+    let header = |jpeg: &[u8]| {
+        let h = crate::imageio::ImageHeader::read(jpeg).unwrap();
+        (h.width, h.height)
+    };
+    assert!(cleaned.picture.len() <= scanned.len());
+    assert_eq!(header(&cleaned.picture), header(&cleaned.read));
+    assert!(holds(pdf, &cleaned.picture));
+    assert!(!holds(pdf, scanned));
+    if cleaned.picture != cleaned.read {
+        assert!(!holds(pdf, &cleaned.read));
+    }
+}
+
+#[test]
+fn an_unplaced_face_whose_show_through_was_removed_is_stored_as_its_cleaned_page() {
+    use crate::pipeline::place::tests::{DPI, printed_frames};
+    let (front, back) = printed_frames();
+    let (_, [front_cleaned, back_cleaned]) =
+        crate::pipeline::place::clean_pair(&front, &back, DPI).unwrap();
+    assert!(front_cleaned.is_none());
+    let cleaned = back_cleaned.expect("the ghost is removed");
+    let (front, back, pdf) = printed_sheet_pdf("cleaned-unplaced", &[]);
+    stored_as_its_picture(&pdf, &cleaned, &back);
+    assert!(holds(&pdf, &front));
+    let (front, back, pdf) = printed_sheet_pdf("kept-unplaced", &["--bleed-through", "keep"]);
+    assert!(holds(&pdf, &front) && holds(&pdf, &back));
+    assert!(!holds(&pdf, &cleaned.picture) && !holds(&pdf, &cleaned.read));
+}
+
 #[test]
 fn page_geometry_mac_places_each_sheet_on_a_letter_page_before_it_is_read() {
     use crate::pipeline::place::tests::{DPI, frame};

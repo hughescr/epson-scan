@@ -287,7 +287,7 @@ pub(super) struct PairJudged {
     /// `None` for sub-two-inch inputs outside the cleaner's domain:
     /// the per-side checks apply, not a failed joint verdict.
     pub verdict: Option<Judged>,
-    pub cleaned: Option<(place::Cleaned, [Option<Vec<u8>>; 2])>,
+    pub cleaned: Option<(place::Cleaned, [Option<place::CleanPage>; 2])>,
 }
 
 /// Bytes of one decoded frame's pixels held while its sheet is judged
@@ -411,7 +411,9 @@ fn judge_pair(
             place::judge_and_clean_frames(&f, &b, dpi, None, params, clean).and_then(
                 |(verdict, removal)| {
                     let cleaned = removal
-                        .map(|c| place::clean_unplaced([&mut f, &mut b], &c))
+                        .map(|c| {
+                            place::clean_unplaced([&mut f, &mut b], &c, [front.len(), back.len()])
+                        })
                         .transpose()?
                         .map(|(report, pages)| (Ok(report), pages));
                     Ok((verdict, cleaned))
@@ -431,7 +433,7 @@ fn judge_pair(
         if let Some((_, pages)) = &cleaned {
             for (side, page) in sides.iter_mut().zip(pages) {
                 if let Some(page) = page {
-                    *side = judge(page, &params.blank, show_through);
+                    *side = judge(&page.read, &params.blank, show_through);
                 }
             }
         }
