@@ -492,6 +492,7 @@ fn a05_scan_job_output_holds_no_document_text() {
         show_text: false,
         name_model: None,
         stop: None,
+        progress: None,
     };
     let recognize = |images: &[Vec<u8>]| -> Vec<Result<vision::Page, VisionError>> {
         images

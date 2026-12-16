@@ -15,13 +15,17 @@ use super::{JobHooks, JobSettings, ObserveJobs, lost_end, run_job};
 use crate::blank::MAX_DARK_FRACTION;
 use crate::daemon::{JobEnd, JobRunner, JobTarget, Log, StartError};
 use crate::esci2::testutil::{
-    Fake, Handle, ScanScript, assert_released, fin_steps, open_steps, stat_paper_empty,
+    Fake, Handle, ScanScript, assert_released, fin_steps, open_steps, sent, stat_paper_empty,
 };
 use crate::esci2::token::Side;
+use crate::progress::testkit::{Event as Seen, Recording, pages, sheets};
+use crate::progress::{Count, Kind, Outcome, Step, Tracker};
 use crate::scan::job::{BlankCheck, OnFailure};
 use crate::scan::outcome::{Document, Failure, JobResult, ScanEnd, SpoolFate};
 use crate::scan::scanner_name::Named;
-use crate::scan::testkit::{BLANK, FakeVision, TEXT_A, pdf_page_count, pdf_page_text};
+use crate::scan::testkit::{
+    BLANK, FakeVision, TEXT_A, assert_same_pdf, pdf_page_count, pdf_page_text,
+};
 use crate::spool::{FreeSpace, MANIFEST_NAME, Manifest, Phase, SpoolLimits};
 use crate::testdir::Scratch;
 use crate::tiebreak::Context;
@@ -93,6 +97,9 @@ struct Env {
     settings: JobSettings,
     /// `before_pages` sets the stop flag (Vision's model was refused).
     halt_at_gate: std::cell::Cell<bool>,
+    /// The scanner's first poll that brings no data (`idle`) sets the stop
+    /// flag: a stop that arrives while the scanner feeds.
+    stop_when_idle: std::cell::Cell<bool>,
 }
 
 impl Env {
@@ -130,6 +137,7 @@ impl Env {
             scratch,
             settings,
             halt_at_gate: std::cell::Cell::new(false),
+            stop_when_idle: std::cell::Cell::new(false),
         }
     }
 
@@ -187,6 +195,31 @@ fn run_named(
     free_space: Option<FreeSpace>,
     answer: &Named,
 ) -> Ran {
+    run_full(env, stop, steps, free_space, answer, &Tracker::off())
+}
+
+/// A run whose progress is observed into `progress`, ended with the job's
+/// end as the worker ends it.
+fn run_watched(
+    env: &Env,
+    stop: &AtomicBool,
+    steps: Option<Vec<crate::esci2::testutil::Step>>,
+    progress: &Recording,
+) -> Ran {
+    let tracker = Tracker::start(progress, Kind::Live);
+    let ran = run_full(env, stop, steps, None, &Named::unknown(), &tracker);
+    tracker.end(&ran.end);
+    ran
+}
+
+fn run_full(
+    env: &Env,
+    stop: &AtomicBool,
+    steps: Option<Vec<crate::esci2::testutil::Step>>,
+    free_space: Option<FreeSpace>,
+    answer: &Named,
+    progress: &Tracker<'_>,
+) -> Ran {
     let mut free_space = free_space;
     let named = RefCell::new(Vec::new());
     let ask_name = |addr: SocketAddr| {
@@ -199,7 +232,11 @@ fn run_named(
     let log = Lines::default();
     let recognize = |images: &[Vec<u8>]| vision.recognize(images);
     let now = started;
-    let mut idle = || {};
+    let mut idle = || {
+        if env.stop_when_idle.get() {
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    };
     let warmed = std::cell::Cell::new(0);
     let mut scan_starts = || warmed.set(warmed.get() + 1);
     let gated = std::cell::Cell::new(0);
@@ -232,6 +269,7 @@ fn run_named(
             free_space: free_space.take(),
             scan_starts: &mut scan_starts,
             before_pages: &mut before_pages,
+            progress,
         },
         &log,
     );
@@ -496,8 +534,12 @@ fn a_stop_after_the_scan_leaves_the_pages_in_the_spool_for_recovery() {
     let ran = run(&env, &stop, Some(two_sides()));
     // The scanner was still released, and nothing was published.
     assert_released(ran.handle.as_ref().unwrap());
-    let JobEnd::Interrupted { spool } = ran.end else {
-        panic!("not interrupted: {:?}", ran.end);
+    let JobEnd::Interrupted {
+        spool,
+        failed: false,
+    } = ran.end
+    else {
+        panic!("not a clean pause: {:?}", ran.end);
     };
     assert!(env.out_names().is_empty());
     assert_eq!(env.spools().len(), 1);
@@ -512,6 +554,109 @@ fn a_stop_after_the_scan_leaves_the_pages_in_the_spool_for_recovery() {
         "{:?}",
         ran.log
     );
+}
+
+#[test]
+fn a_scan_error_after_a_stop_during_the_scan_is_told_once_and_a_clean_pause_not_at_all() {
+    use crate::daemon::testkit::{LOADED, Scenario, appeared, even_settle, s};
+    use crate::daemon::worker::FromWorker;
+    use crate::daemon::{Shutdown, Timing};
+    use crate::notify::{Attention, Notice, NotifyMode, notification};
+
+    // The stop arrives while the scanner feeds, after side A is stored (at
+    // the scanner's first poll without data, its page end); then the scanner
+    // jams on the next side, or the scan ends cleanly.
+    let jam = ScanScript::new()
+        .side(Side::A, TEXT_A, 16 * 1024)
+        .reply(b"#typIMGB#errADF PJ  ", &[])
+        .then(fin_steps())
+        .raw();
+    let did_not_finish = Notice::Attention {
+        what: Attention::DidNotFinish,
+        blocked: false,
+        covered: false,
+    };
+    for (steps, failed, stored) in [(jam, true, 1), (two_sides(), false, 2)] {
+        let env = Env::new();
+        env.stop_when_idle.set(true);
+        let stop = AtomicBool::new(false);
+        let ran = run(&env, &stop, Some(steps));
+        assert_released(ran.handle.as_ref().unwrap());
+        assert_eq!(ran.gated, 0, "{failed}: processing was not begun");
+        let (spool, got) = match &ran.end {
+            JobEnd::Interrupted { spool, failed } => (spool.clone(), *failed),
+            other @ JobEnd::Done(_) => panic!("{failed}: not interrupted: {other:?}"),
+        };
+        assert_eq!(got, failed);
+        // The spool is left for recovery as before, its sides stored.
+        let manifest =
+            Manifest::from_json(&fs::read_to_string(spool.join(MANIFEST_NAME)).unwrap()).unwrap();
+        assert_eq!(
+            manifest.sides.iter().filter(|s| s.complete).count(),
+            stored,
+            "{failed}"
+        );
+        assert!(manifest.published.is_none());
+        assert!(env.out_names().is_empty());
+        // The log says the scan failed, as a finished job's line would.
+        assert_eq!(
+            ran.log.iter().any(|l| l.contains("the scan failed (")),
+            failed,
+            "{:?}",
+            ran.log
+        );
+        // Across the worker's pipe, as the daemon reads it.
+        let line = FromWorker::End {
+            end: ran.end,
+            restart: None,
+        }
+        .to_line();
+        let end = || match FromWorker::parse(&line).unwrap() {
+            FromWorker::End { end, .. } => end,
+            other => panic!("{other:?}"),
+        };
+        // The daemon takes the end in its loop (the job ends at 7, the stop
+        // comes at 10), or during the stop's wait (the job ends at 13).
+        for (takes, shutdown) in [
+            (2, Shutdown::NoJob),
+            (8, Shutdown::JobInterrupted(spool.clone())),
+        ] {
+            let run = Scenario::until(10)
+                .timing(Timing {
+                    shutdown_wait: s(20),
+                    ..even_settle()
+                })
+                .discover(0, appeared())
+                .status(0, LOADED)
+                .job_end(takes, end())
+                .run();
+            let what = format!("failed {failed}, job takes {takes}");
+            assert_eq!(run.outcome.shutdown, shutdown, "{what}");
+            assert!(run.lines_with("recovery") >= 1, "{what}: {:?}", run.lines);
+            let wanted: &[Notice] = if failed {
+                std::slice::from_ref(&did_not_finish)
+            } else {
+                &[]
+            };
+            assert_eq!(run.notices, wanted, "{what}");
+            for mode in [NotifyMode::Off, NotifyMode::Failures, NotifyMode::Full] {
+                let shown: Vec<_> = run
+                    .notices
+                    .iter()
+                    .filter_map(|n| notification(mode, n))
+                    .collect();
+                let wanted = if failed && mode != NotifyMode::Off {
+                    vec![(
+                        "scand",
+                        "Scan did not finish. Check scand status.".to_owned(),
+                    )]
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(shown, wanted, "{what}, {mode:?}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -637,4 +782,222 @@ fn the_settings_scan_job_never_shows_text_and_uses_the_given_resolution() {
     assert_eq!(s.out_dir, env.settings.out_dir);
     assert_eq!(s.on_failure, OnFailure::PublishPartial);
     assert!(s.name.is_none());
+}
+
+// ---- progress -------------------------------------------------------------------------------------------------
+
+/// Two duplex sheets with blank backs.
+fn two_sheets_blank_backs() -> Vec<crate::esci2::testutil::Step> {
+    ScanScript::new()
+        .sheet(TEXT_A, BLANK, 16 * 1024)
+        .sheet(TEXT_A, BLANK, 16 * 1024)
+        .steps()
+}
+
+#[test]
+fn a_jobs_progress_is_scanning_then_reading_then_saving_and_its_end() {
+    let env = Env::new();
+    let stop = AtomicBool::new(false);
+    let progress = Recording::default();
+    let ran = run_watched(&env, &stop, Some(two_sheets_blank_backs()), &progress);
+    assert!(done(ran.end).is_finished());
+    // Blank backs count in their sheets while feeding, and leave the page
+    // count after the blank check. No model: no naming step.
+    assert_eq!(
+        progress.shown(),
+        [
+            (Step::Feeding, Count::None, None),
+            (Step::Feeding, sheets(1), None),
+            (Step::Feeding, sheets(2), None),
+            (Step::PreparingPages, sheets(2), None),
+            (Step::CheckingBlanks, sheets(2), None),
+            (Step::RecognisingText, pages(2), None),
+            (Step::BuildingPdf, pages(2), None),
+            (Step::BuildingPdf, pages(2), Some(Outcome::Saved)),
+        ]
+    );
+    assert!(progress.kinds().iter().all(|k| *k == Kind::Live));
+    let events = progress.events();
+    assert_eq!(events.first(), Some(&Seen::Begin(1)));
+    assert_eq!(events.last(), Some(&Seen::Seal(1)));
+}
+
+#[test]
+fn a_model_named_job_chooses_its_filename_before_the_pdf_is_built() {
+    let mut env = Env::new();
+    let model = crate::namegen::testkit::Scripted::titling("Acme Electric Bill");
+    env.settings.name_model = Some(model.namer());
+    let stop = AtomicBool::new(false);
+    let progress = Recording::default();
+    let ran = run_watched(&env, &stop, Some(two_sides()), &progress);
+    assert!(done(ran.end).is_finished());
+    assert_eq!(model.calls(), 1);
+    let steps: Vec<Step> = progress.snapshots().iter().map(|s| s.step).collect();
+    assert_eq!(
+        steps,
+        [
+            Step::Feeding,
+            // The sheet counted.
+            Step::Feeding,
+            Step::PreparingPages,
+            Step::CheckingBlanks,
+            Step::RecognisingText,
+            Step::ChoosingFilename,
+            Step::BuildingPdf,
+            Step::BuildingPdf,
+        ]
+    );
+}
+
+#[test]
+fn progress_changes_nothing_the_scanner_spool_or_pdf_sees() {
+    let stop = AtomicBool::new(false);
+    let mut quiet = Env::new();
+    let mut watched = Env::new();
+    // Kept spools, so that their manifests can be compared too.
+    quiet.settings.keep_spool = true;
+    watched.settings.keep_spool = true;
+    let off = run(&quiet, &stop, Some(two_sheets_blank_backs()));
+    let progress = Recording::default();
+    let on = run_watched(&watched, &stop, Some(two_sheets_blank_backs()), &progress);
+    assert!(progress.snapshots().len() > 3);
+    // The same bytes to the scanner.
+    let (off_handle, on_handle) = (off.handle.unwrap(), on.handle.unwrap());
+    assert_eq!(sent(&off_handle), sent(&on_handle));
+    assert_eq!(off_handle.written(), on_handle.written());
+    // The same result, but for the folders the two runs write to.
+    let (off, on) = (done(off.end), done(on.end));
+    assert_eq!(
+        (
+            &off.scan,
+            &off.scanner,
+            off.sides_scanned,
+            &off.blank_dropped
+        ),
+        (&on.scan, &on.scanner, on.sides_scanned, &on.blank_dropped)
+    );
+    assert_eq!(off.warnings, on.warnings);
+    let pages_of = |result: &JobResult| match &result.document {
+        Document::Published {
+            path,
+            pages,
+            incomplete,
+            model_named,
+        } => (
+            path.file_name().unwrap().to_owned(),
+            *pages,
+            *incomplete,
+            *model_named,
+        ),
+        other @ Document::NotPublished(_) => panic!("{other:?}"),
+    };
+    assert_eq!(pages_of(&off), pages_of(&on));
+    // The same PDF, but for its random document identifiers.
+    let name = "2026-12-06 Scan.pdf";
+    let off_pdf = fs::read(quiet.settings.out_dir.join(name)).unwrap();
+    let on_pdf = fs::read(watched.settings.out_dir.join(name)).unwrap();
+    assert_same_pdf(&off_pdf, &on_pdf);
+    // The same spool: sides, phase, state, attempts.
+    let manifest_of = |env: &Env| {
+        let spools = env.spools();
+        assert_eq!(spools.len(), 1, "{spools:?}");
+        let dir = env.settings.spool_dir.join(&spools[0]);
+        Manifest::from_json(&fs::read_to_string(dir.join(MANIFEST_NAME)).unwrap()).unwrap()
+    };
+    let (off_spool, on_spool) = (manifest_of(&quiet), manifest_of(&watched));
+    assert_eq!(off_spool.sides, on_spool.sides);
+    assert_eq!(
+        (off_spool.phase, off_spool.state, off_spool.attempts),
+        (on_spool.phase, on_spool.state, on_spool.attempts)
+    );
+}
+
+#[test]
+fn a_job_that_never_reaches_the_scanner_shows_nothing() {
+    let env = Env::new();
+    let stop = AtomicBool::new(false);
+    let progress = Recording::default();
+    let ran = run_watched(&env, &stop, None, &progress);
+    assert!(matches!(
+        done(ran.end).scan,
+        ScanEnd::Failed(Failure::Unreachable(_))
+    ));
+    assert_eq!(progress.events(), [Seen::Begin(1), Seen::Seal(1)]);
+}
+
+#[test]
+fn an_empty_feeder_shows_scanning_and_then_the_empty_feeder() {
+    let env = Env::new();
+    let stop = AtomicBool::new(false);
+    let progress = Recording::default();
+    let steps = [open_steps(), stat_paper_empty(), fin_steps()].concat();
+    run_watched(&env, &stop, Some(steps), &progress);
+    assert_eq!(
+        progress.shown(),
+        [
+            (Step::Feeding, Count::None, None),
+            (Step::Feeding, Count::None, Some(Outcome::FeederEmpty)),
+        ]
+    );
+}
+
+#[test]
+fn a_failed_scan_whose_policy_only_keeps_the_pages_never_shows_reading() {
+    let mut env = Env::new();
+    env.settings.on_failure = OnFailure::KeepSpool;
+    let stop = AtomicBool::new(false);
+    let progress = Recording::default();
+    let jam = ScanScript::new()
+        .side(Side::A, TEXT_A, 16 * 1024)
+        .reply(b"#typIMGB#errADF PJ  ", &[])
+        .then(fin_steps())
+        .raw();
+    let ran = run_watched(&env, &stop, Some(jam), &progress);
+    assert_eq!(ran.gated, 1, "the worker's gate runs as before");
+    // The front alone was stored: no sheet counted.
+    assert_eq!(
+        progress.shown(),
+        [
+            (Step::Feeding, Count::None, None),
+            (
+                Step::Feeding,
+                Count::None,
+                Some(Outcome::Attention(crate::notify::Attention::KeptNoPdf))
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_stop_during_the_scan_shows_no_reading_and_ends_paused() {
+    let env = Env::new();
+    env.stop_when_idle.set(true);
+    let stop = AtomicBool::new(false);
+    let progress = Recording::default();
+    let ran = run_watched(&env, &stop, Some(two_sides()), &progress);
+    assert!(matches!(ran.end, JobEnd::Interrupted { failed: false, .. }));
+    let shown = progress.shown();
+    assert!(
+        shown.iter().all(|(step, ..)| *step == Step::Feeding),
+        "{shown:?}"
+    );
+    assert_eq!(shown.last().unwrap().2, Some(Outcome::Paused));
+}
+
+#[test]
+fn a_model_refused_at_the_gate_shows_reading_and_then_the_pause() {
+    let env = Env::new();
+    env.halt_at_gate.set(true);
+    let stop = AtomicBool::new(false);
+    let progress = Recording::default();
+    run_watched(&env, &stop, Some(two_sides()), &progress);
+    assert_eq!(
+        progress.shown(),
+        [
+            (Step::Feeding, Count::None, None),
+            (Step::Feeding, sheets(1), None),
+            (Step::PreparingPages, sheets(1), None),
+            (Step::PreparingPages, sheets(1), Some(Outcome::Paused)),
+        ]
+    );
 }

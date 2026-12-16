@@ -19,7 +19,9 @@ use crate::daemon::jobs::JobSettings;
 use crate::esci2::session::ScanSink;
 use crate::esci2::token::{ImageFormat, PageEnd, PageStart, ParaParams, Side};
 use crate::namegen::testkit::Scripted;
-use crate::notify::{Notice, Notifier};
+use crate::notify::{Attention, Notice, Notifier};
+use crate::progress::testkit::{Event, Recording, pages, sheets};
+use crate::progress::{Count, Kind, Outcome, Sink, Step};
 use crate::publish::fault::{self, Point};
 use crate::scan::job::{BlankCheck, OnFailure};
 use crate::scan::outcome::{Document, Failure, NoDocument, ScanEnd, SpoolFate};
@@ -128,6 +130,19 @@ impl Env {
     }
 
     fn run_with_stop(&self, stop: &AtomicBool) -> (Report, Vec<Notice>, Vec<String>) {
+        self.run_observed(stop, None)
+    }
+
+    /// Run recovery with its progress observed into `progress`.
+    fn run_watched(&self, progress: &Recording) -> (Report, Vec<Notice>, Vec<String>) {
+        self.run_observed(&AtomicBool::new(false), Some(progress))
+    }
+
+    fn run_observed(
+        &self,
+        stop: &AtomicBool,
+        progress: Option<&dyn Sink>,
+    ) -> (Report, Vec<Notice>, Vec<String>) {
         let recognize = |images: &[Vec<u8>]| self.vision.recognize(images);
         let mut notifier = Notices::default();
         let log = Lines::default();
@@ -137,6 +152,7 @@ impl Env {
             &recognize,
             stop,
             &mut notifier,
+            progress,
             &log,
         );
         (report, notifier.0, log.0.into_inner().unwrap())
@@ -321,12 +337,19 @@ fn a_job_the_program_died_in_the_middle_of_becomes_an_incomplete_document() {
     assert!(env.jobs().is_empty());
     assert_eq!(
         notices,
-        [Notice::Recovered {
-            name,
-            pages: 2,
-            incomplete: true,
-            model_named: false,
-        }]
+        [
+            Notice::Recovered {
+                name,
+                pages: 2,
+                incomplete: true,
+                model_named: false,
+            },
+            Notice::Attention {
+                what: Attention::IncompletePdf,
+                blocked: false,
+                covered: true,
+            },
+        ]
     );
 }
 
@@ -677,9 +700,18 @@ fn jobs_are_finished_in_order_and_one_that_fails_does_not_stop_the_others() {
         Document::Published { .. }
     ));
     assert!(!second.exists());
-    assert_eq!(notices.len(), 2);
+    assert_eq!(notices.len(), 3);
     assert_eq!(notices[0], Notice::RecoveryFailed);
-    assert!(matches!(notices[1], Notice::Recovered { .. }));
+    // One failure-only notice for the failed job, none for the other.
+    assert_eq!(
+        notices[1],
+        Notice::Attention {
+            what: Attention::DidNotFinish,
+            blocked: false,
+            covered: true,
+        }
+    );
+    assert!(matches!(notices[2], Notice::Recovered { .. }));
     assert!(log.iter().any(|l| l.contains("20261206-143001")), "{log:?}");
 }
 
@@ -897,22 +929,140 @@ fn a_job_whose_processing_crashed_twice_is_quarantined_and_never_retried() {
     assert!(env.run_crashing_at(Point::IntentRecorded, 0));
     assert_eq!(manifest(&dir).attempts, 2);
 
+    // A second job set aside the same way.
+    let other = build(&env, "job-r", 13, &[TEXT_A], Phase::Scanned);
+    rewrite(&other, |m| m.attempts = 2);
+
     let before = env.scratch.names_in(&dir);
     let (report, notices, log) = env.run();
-    assert_eq!(report.quarantined, std::slice::from_ref(&dir));
+    assert_eq!(report.quarantined, [dir.clone(), other.clone()]);
     assert!(report.recovered.is_empty());
     assert_eq!(env.scratch.names_in(&dir), before, "left in place");
     assert!(env.out_names().is_empty());
-    assert!(notices.is_empty());
+    // One attention notice for this start, not one per job.
+    let quarantined = Notice::Attention {
+        what: Attention::Quarantined,
+        blocked: false,
+        covered: false,
+    };
+    assert_eq!(notices, std::slice::from_ref(&quarantined));
     assert!(
         log.iter()
             .any(|l| l.contains("quarantined") && l.contains(&dir.display().to_string())),
         "{log:?}"
     );
-    // And again: still never retried.
-    let (again, ..) = env.run();
-    assert_eq!(again.quarantined, [dir]);
+    // And again: still never retried, and said again at this start.
+    let (again, notices, _) = env.run();
+    assert_eq!(again.quarantined, [dir, other]);
     assert!(env.out_names().is_empty());
+    assert_eq!(notices, std::slice::from_ref(&quarantined));
+    // No full notice tells it: full mode shows the fixed notice too.
+    crate::daemon::testkit::assert_told_once(
+        &notices,
+        Attention::Quarantined,
+        false,
+        &[],
+        "quarantined",
+    );
+}
+
+/// Every failure-only notice of a recovered job ([`super::tell`]), in each
+/// mode: off shows nothing, failures the one fixed notice, full the
+/// recovery's own full notice or, where it has none, the fixed notice.
+#[test]
+fn every_recovered_outcome_that_needs_attention_is_shown_once_in_each_mode() {
+    use crate::scan::outcome::{JobResult, Link, ScannerStatus};
+
+    let recovered = |scan: ScanEnd, document: Document| JobResult {
+        job_id: "20261206-143012".to_owned(),
+        scan,
+        scanner: ScannerStatus {
+            link: Link::Lost,
+            feeder: None,
+        },
+        sides_scanned: 2,
+        blank_dropped: Vec::new(),
+        show_through_dropped: Vec::new(),
+        document,
+        spool: SpoolFate::Removed,
+        warnings: Vec::new(),
+    };
+    let cut_off = || ScanEnd::Failed(Failure::Interrupted);
+    let incomplete = Notice::Recovered {
+        name: "2026-12-06 Scan (incomplete).pdf".to_owned(),
+        pages: 1,
+        incomplete: true,
+        model_named: false,
+    };
+    for (name, result, what, full) in [
+        (
+            "incomplete",
+            recovered(
+                cut_off(),
+                Document::Published {
+                    path: PathBuf::from("/out/2026-12-06 Scan (incomplete).pdf"),
+                    pages: 1,
+                    incomplete: true,
+                    model_named: false,
+                },
+            ),
+            Attention::IncompletePdf,
+            vec![incomplete],
+        ),
+        (
+            "all blank",
+            recovered(
+                ScanEnd::Complete,
+                Document::NotPublished(NoDocument::AllBlank),
+            ),
+            Attention::AllBlank,
+            Vec::new(),
+        ),
+        (
+            "kept",
+            recovered(cut_off(), Document::NotPublished(NoDocument::KeptByPolicy)),
+            Attention::KeptNoPdf,
+            Vec::new(),
+        ),
+        (
+            "nothing usable",
+            recovered(
+                ScanEnd::Complete,
+                Document::NotPublished(NoDocument::NothingScanned),
+            ),
+            Attention::NoPagesScanned,
+            Vec::new(),
+        ),
+        (
+            "failed",
+            recovered(
+                ScanEnd::Complete,
+                Document::NotPublished(NoDocument::Failed("cannot write".to_owned())),
+            ),
+            Attention::DidNotFinish,
+            vec![Notice::RecoveryFailed],
+        ),
+        (
+            "vision timeout",
+            recovered(
+                cut_off(),
+                Document::NotPublished(NoDocument::VisionTimeout("no answer".to_owned())),
+            ),
+            Attention::DidNotFinish,
+            vec![Notice::RecoveryFailed],
+        ),
+    ] {
+        let mut notices = Notices::default();
+        super::tell(&result, &mut notices);
+        crate::daemon::testkit::assert_told_once(&notices.0, what, false, &full, name);
+    }
+    // A stopped attempt is paused, not failed: nothing in any mode.
+    let mut notices = Notices::default();
+    super::tell(
+        &recovered(cut_off(), Document::NotPublished(NoDocument::Deferred)),
+        &mut notices,
+    );
+    assert!(notices.0.is_empty(), "{:?}", notices.0);
 }
 
 #[test]
@@ -1070,6 +1220,7 @@ fn a_model_written_name_reaches_no_recovery_log_line() {
         &recognize,
         &AtomicBool::new(false),
         &mut notifier,
+        None,
         dyn_log.as_ref(),
     );
     fault::reset();
@@ -1093,5 +1244,195 @@ fn a_model_written_name_reaches_no_recovery_log_line() {
             .filter(|n| n.contains(SENTINEL))
             .count(),
         2
+    );
+}
+
+// ---- progress -------------------------------------------------------------------------------------------------
+
+#[test]
+fn a_resumed_document_shows_reading_with_its_sheets_and_is_never_named() {
+    let mut env = Env::new();
+    let model = Scripted::titling("Never Asked");
+    env.settings.name_model = Some(model.namer());
+    // Two duplex sheets with blank backs, the scan finished.
+    build(
+        &env,
+        "job-p",
+        12,
+        &[TEXT_A, BLANK, TEXT_B, BLANK],
+        Phase::Scanned,
+    );
+    let progress = Recording::default();
+    let (report, ..) = env.run_watched(&progress);
+    assert!(matches!(
+        report.recovered[0].result.document,
+        Document::Published { pages: 2, .. }
+    ));
+    assert_eq!(model.calls(), 0);
+    // Counted from the reopened manifest; blank backs leave the page count
+    // after the blank check; no naming step for a resumed document.
+    assert_eq!(
+        progress.shown(),
+        [
+            (Step::CountingSheets, sheets(2), None),
+            (Step::CheckingBlanks, sheets(2), None),
+            (Step::RecognisingText, pages(2), None),
+            (Step::BuildingPdf, pages(2), None),
+            (Step::BuildingPdf, pages(2), Some(Outcome::Saved)),
+        ]
+    );
+    assert!(progress.kinds().iter().all(|k| *k == Kind::Recovery));
+}
+
+#[test]
+fn a_resumed_document_with_no_whole_sheet_has_no_count_until_its_pages() {
+    let env = Env::new();
+    // One front: the program died before its back.
+    build(&env, "job-p", 12, &[TEXT_A], Phase::Scanning);
+    let progress = Recording::default();
+    env.run_watched(&progress);
+    assert_eq!(
+        progress.shown(),
+        [
+            (Step::CountingSheets, Count::None, None),
+            (Step::CheckingBlanks, Count::None, None),
+            (Step::RecognisingText, pages(1), None),
+            (Step::BuildingPdf, pages(1), None),
+            (
+                Step::BuildingPdf,
+                pages(1),
+                Some(Outcome::Attention(Attention::IncompletePdf))
+            ),
+        ]
+    );
+}
+
+#[test]
+fn an_all_blank_resumed_document_ends_after_its_blank_check() {
+    let env = Env::new();
+    build(&env, "job-b", 12, &[BLANK, BLANK], Phase::Scanned);
+    let progress = Recording::default();
+    env.run_watched(&progress);
+    assert_eq!(
+        progress.shown(),
+        [
+            (Step::CountingSheets, sheets(1), None),
+            (Step::CheckingBlanks, sheets(1), None),
+            (
+                Step::CheckingBlanks,
+                sheets(1),
+                Some(Outcome::Attention(Attention::AllBlank))
+            ),
+        ]
+    );
+}
+
+#[test]
+fn recovery_shows_nothing_for_a_document_it_does_not_process() {
+    let env = Env::new();
+    // Made by `scand scan`.
+    build_with(
+        &env,
+        "job-1-manual",
+        1,
+        &[TEXT_A],
+        Phase::Scanned,
+        JobInfo {
+            origin: Origin::Manual,
+            ..env.info()
+        },
+    );
+    // Held.
+    let held = build(&env, "job-2-held", 2, &[TEXT_A], Phase::Scanned);
+    rewrite(&held, |m| m.state = JobState::Held);
+    // Quarantined.
+    let quarantined = build(&env, "job-3-quarantined", 3, &[TEXT_A], Phase::Scanned);
+    rewrite(&quarantined, |m| m.attempts = 2);
+    // Already published, its cleanup interrupted.
+    let published = build(&env, "job-4-published", 4, &[TEXT_A], Phase::Scanned);
+    rewrite(&published, |m| m.state = JobState::Published);
+    // Nothing scanned.
+    build(&env, "job-5-empty", 5, &[], Phase::Scanned);
+    // A failed scan whose policy only keeps the pages.
+    build_with(
+        &env,
+        "job-6-kept",
+        6,
+        &[TEXT_A],
+        Phase::Failed,
+        JobInfo {
+            on_failure: OnFailure::KeepSpool,
+            ..env.info()
+        },
+    );
+    let progress = Recording::default();
+    let (report, ..) = env.run_watched(&progress);
+    assert_eq!(report.quarantined, [quarantined]);
+    assert_eq!(report.recovered.len(), 1, "only the kept job is finished");
+    assert!(matches!(
+        report.recovered[0].result.document,
+        Document::NotPublished(NoDocument::KeptByPolicy)
+    ));
+    assert!(progress.events().is_empty(), "{:?}", progress.events());
+}
+
+#[test]
+fn each_resumed_document_is_a_generation_ended_before_the_next_begins() {
+    let env = Env::new();
+    build(&env, "job-1", 1, &[TEXT_A], Phase::Scanned);
+    let held = build(&env, "job-2", 2, &[TEXT_A], Phase::Scanned);
+    rewrite(&held, |m| m.state = JobState::Held);
+    build(&env, "job-3", 3, &[TEXT_B], Phase::Scanned);
+    let progress = Recording::default();
+    let (report, ..) = env.run_watched(&progress);
+    assert_eq!(report.recovered.len(), 2);
+    let order: Vec<String> = progress
+        .events()
+        .into_iter()
+        .map(|event| match event {
+            Event::Begin(g) => format!("begin {g}"),
+            Event::Seal(g) => format!("seal {g}"),
+            Event::Snapshot(s) if s.terminal.is_some() => format!("end {}", s.generation),
+            Event::Snapshot(s) => format!("{}", s.generation),
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [
+            "begin 1", "1", "1", "1", "1", "end 1", "seal 1", "begin 2", "2", "2", "2", "2",
+            "end 2", "seal 2",
+        ]
+    );
+}
+
+#[test]
+fn recovery_with_progress_off_publishes_the_same() {
+    let quiet = Env::new();
+    let watched = Env::new();
+    for env in [&quiet, &watched] {
+        build(
+            env,
+            "job-s",
+            12,
+            &[TEXT_A, BLANK, TEXT_B, BLANK],
+            Phase::Scanned,
+        );
+    }
+    let (off, ..) = quiet.run();
+    let progress = Recording::default();
+    let (on, ..) = watched.run_watched(&progress);
+    assert!(!progress.events().is_empty());
+    assert_eq!(off.recovered.len(), 1);
+    assert_eq!(on.recovered.len(), 1);
+    let (off, on) = (&off.recovered[0].result, &on.recovered[0].result);
+    assert_eq!(
+        (&off.scan, off.sides_scanned, &off.blank_dropped, &off.spool),
+        (&on.scan, on.sides_scanned, &on.blank_dropped, &on.spool)
+    );
+    assert_eq!(quiet.out_names(), watched.out_names());
+    let name = &quiet.out_names()[0];
+    crate::scan::testkit::assert_same_pdf(
+        &fs::read(quiet.settings.out_dir.join(name)).unwrap(),
+        &fs::read(watched.settings.out_dir.join(name)).unwrap(),
     );
 }

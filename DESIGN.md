@@ -454,12 +454,92 @@ notifier, log), so tests drive it with a virtual clock and scripted timelines.
   more than 250 megapixels in all, fails the job as a device error. The sides
   before it stay. The in-memory step after the scan is bounded by the job
   limit; a job above it fails with a clear error and keeps its spool.
-- **Notifier.** Every notice goes to the log. With `--notify`, a macOS
-  notification is also posted through `osascript`, with fixed text and the
-  document's real file name, never its words (a model-written name is the one
-  piece of document text it shows; the log shows `<named by model>` instead,
-  see Filename). It is a stand-in until an app bundle
+- **Notifier** (`src/notify.rs`). Every notice but the failure-only ones
+  goes to the log, in every mode, as a `notice:` line; each outcome a
+  failure-only notice tells already has a log line of its own (the job's
+  summary, the recovery's, the start-up's, the dispatch's, or the line of a
+  job left for recovery, which names a failed scan's kind). What reaches
+  Notification Centre, through
+  `osascript` (arguments of the script's `run` handler, never script text;
+  the runner reaps it on a thread of its own and kills it after 15 s), is
+  the `notify` setting, resolved to three modes (`notify::notification` is
+  the whole rule):
+  - `"failures"`, or no `notify` key, the default for new and existing
+    installations: only the failure-only notices. Each is titled `scand` and
+    holds one fixed sentence chosen from the typed outcome
+    (`notify::attention`), never a filtered copy of a full notice: no file
+    name, page text, spool path, error message, network address or job id.
+  - `true` (`--notify`): the full notices, with fixed text and the
+    document's real file name, never its words (a model-written name is the
+    one piece of document text it shows; the log shows `<named by model>`
+    instead, see Filename), and a full notice is never on by default. An
+    outcome that needs attention and has no full notice of its own also
+    shows its failure-only notice: a quarantined job, a start-up that
+    failed every try, a recovery that ended all blank, kept or with no
+    usable side, the paused notice of a blocked feeder, and a failed job
+    whose end was taken only during the stop (unless it published, whose
+    full notice tells it). Where a full notice tells the outcome
+    (`Published`, `Recovered`, `RecoveryFailed`, the trigger's `Trigger`,
+    `VisionDamaged`), full mode shows that alone, unchanged. The sender
+    marks which (`Notice::Attention`'s `covered`): `Daemon::finish` when the
+    trigger step sends a shown `Trigger` or the job published, the
+    recovery's `tell` when it sent `Recovered` or `RecoveryFailed`.
+  - `false` (`--no-notify`): none. A file printed by version 1.0's
+    `--print-config` holds `"notify": false`, which then meant the default;
+    it now means none.
+
+  The outcomes (`notify::Attention`): a job that could not start (a
+  dispatch refused or failed, `NotStarted`, `Unreachable`, `Busy`; not a
+  dispatch held back because the service is stopping); an incomplete PDF; all
+  blank; kept by policy; no usable side; any other scan, processing or
+  publication failure, a Vision timeout included; a lost worker (`lost_end`,
+  whose reason starts `internal error: `, a prefix no session error has),
+  whose PDF may exist; a Vision model damaged at start. A complete
+  publication (a fallback name included), an empty feeder and a clean stop
+  get none. One owner delivers each job's notice: `Daemon::finish`, once the
+  scanner's state is known, after the trigger step (never `report`, never
+  the trigger's `Notify`); it adds "Empty the feeder before reloading." when
+  that step entered `Blocked` (an unknown feeder after a failure counts as
+  loaded, as for the trigger). A job end the machine never heard of when the
+  loop stops (still waiting for a poll, or ended within the stop wait) is told
+  once, without a feeder. So is a job that the stop left for recovery after
+  its scan (`JobEnd::Interrupted`) when the scan itself had failed first (a
+  jam after a stored side): the worker's `end` line carries `"failed":true`
+  for it, and the daemon tells "Scan did not finish. Check scand status."
+  without changing the spool, the trigger or recovery; a clean pause is told
+  nothing. A pure deferral (`NoDocument::Deferred` after a scan that raised
+  no error) and a dispatch held back because the service is stopping
+  (`Pending::Stopping`) still fail the trigger and are logged as before, as
+  a `TriggerDeferred` notice no mode shows; when a deferral left the feeder
+  blocked, every mode that shows notices shows "Processing paused until
+  restart. Empty the feeder before reloading." instead. A deferral after a
+  real scan error is a failure. At start the worker tells each recovered
+  job's outcome the same way (a stopped attempt is paused, so nothing), one
+  notice for the quarantined jobs of that start (none is recorded: a later
+  start says it again), and `daemon/cli.rs::start_up` one notice for a
+  start-up that failed every try, none per retry. A failure before the
+  configuration is loaded, or the death of every process that could tell,
+  is told by the log only.
+
+  `osascript` notices come from Script Editor: macOS may ask for permission,
+  Focus may hold them back, and the lock screen shows them; there is no
+  action to open a PDF. It is a stand-in until an app bundle
   proves necessary (see macOS permissions and packaging).
+- **Configuration keys of the notices and the progress item.** `notify`
+  takes only `true`, `false` or the exact word `"failures"`, and `progress`
+  only a boolean; anything else is refused naming the key. `progress`
+  (absent: on) is for the menu bar progress item of issue #2: it is read,
+  printed and sent to the job worker, which observes each job's progress
+  when it is on (see The
+  job worker);
+  it has
+  no flag (the agent passes only `--log-file`). `Config::to_json` prints
+  `notify` as `false`, `"failures"` or `true` and `progress` as a boolean,
+  so `--print-config` and the worker's configuration read back to the same
+  configuration. Version 1.0.1 and earlier refuse both: their
+  install refuses such a file as not usable, and their worker is never sent
+  one (it greets with protocol 2, see The job worker). To go back, remove
+  `progress` and make `notify` a boolean or remove it first. Nothing rewrites a configuration.
 - **Log text.** A log line never holds document text. Every string that came
   off the network (an unknown `AdfState` value, a device error code, a Bonjour
   name) is written as printable ASCII, with every other byte as `\xNN`, and cut
@@ -652,8 +732,12 @@ jobs by ending that process.
   would also have lost the daemon's state (the verified address, the feeder
   reading) between jobs.
 - **Lines.** One JSON object per line. The worker says `hello` first, with
-  the protocol version (2); the daemon sends nothing until that hello has
-  come (within 30 s) with its own version. A worker of another version (the
+  the protocol version (3); the daemon sends nothing until that hello has
+  come (within 30 s) with its own version. The version follows the
+  configuration the daemon sends as well as the messages: a worker reads
+  that configuration strictly, so version 3 came with `progress` and
+  `"notify": "failures"`, which every configuration now carries and a
+  version-2 worker would refuse after its hello. A worker of another version (the
   installed program changed) is killed unread, before it touched the scanner
   or the spool: a job is refused (paper stays in the feeder), a start-up is
   `Changed`, and the daemon restarts itself. Then the daemon sends `config`
@@ -697,6 +781,39 @@ jobs by ending that process.
   starting a second) and runs Vision's check, which loads its model. Once the
   pages are on disk (`JobHooks::before_pages`) the job waits for that check.
   A job that cannot reach the scanner loads nothing.
+- **Progress observations** (`src/progress.rs`, issue #2). With `progress` on, each job is one generation, begun at the job's
+  own start (after the lease), and each document start-up recovery
+  processes is another (not one it only keeps, holds, quarantines, cleans
+  up or removes, nor at a stop). The job code reports at fixed serial
+  boundaries only: connected (Scanning), each side stored (the sheet count
+  recomputed with `spool::sheet_pairs` over the manifest after
+  `Spool::side_ended` succeeded, through a sink wrapper the scan session
+  cannot tell from the spool; once any side's end failed it rises no more
+  in that scan, because the spool may already have marked that side
+  complete in memory), feeding ended with sides to process (Reading,
+  not for a scan the failure policy only keeps), a resumed document opened
+  (Reading, its sheets counted from the reopened manifest), the blank check
+  begun and the pages it kept (the count turns from sheets to pages), the
+  name model about to be asked (Saving; never for a resumed document), and
+  the PDF about to be built. A snapshot holds typed fields only (generation,
+  sequence, live or resumed, step, a nonzero sheet or page count, the start
+  on the monotonic clock, and on the last one the outcome and frozen elapsed
+  time): no name, path, title or text fits in it; the words shown are the
+  display's. The worker ends each generation with its outcome (only if
+  something was shown) and seals it before it sends the job's end. The
+  production sink, `progress::Latest`, keeps only the latest live snapshot
+  and, apart from it, the last snapshot of the generation that ended. A job
+  never waits for its consumer, not even on a lock: a snapshot is stored as
+  atomic words under a version counter, which the consumer reads and claims
+  with atomic operations only, and the consumer's one thread is woken by an
+  unpark after an event count rises (a seal or a new generation wakes it as
+  a snapshot does, and one that came since its last look is never slept
+  through). It refuses whatever is stale for the producer's own high-water
+  mark per generation (an older sequence, anything after the terminal, any
+  generation but the newest begun), whatever the slot holds at the time,
+  and gives nothing live of a sealed or superseded generation. With
+  `progress` off nothing is observed. The scanner's commands, the spool and
+  the PDF are the same either way.
 - **Idle time.** After the last job's end the daemon waits
   `idle_unload_seconds` (default 60), then closes the worker's input; the
   worker ends, killing its engine servers. A released worker that has not
@@ -802,7 +919,10 @@ One job per feeder load:
    length of the staged PDF in its manifest (the publish intent), so a restart
    can tell whether that name already holds this job's PDF and never
    publishes it twice.
-9. **Notify:** a macOS notification on success, jam, or failure.
+9. **Notify:** by default a fixed, name-free macOS notification for an
+   outcome that needs attention; the full notices (success with the file
+   name, and failures), with the fixed notice of an outcome none of them
+   tells, only with `notify` `true` (see The daemon, Notifier).
 10. **Clean up.** Delete the spool only after the PDF is safely on the Desktop:
     the output folder's entry is flushed to disk, then the manifest says
     `published`, and only then are the job's files removed. If the folder
@@ -1881,8 +2001,9 @@ model's description (no author, no document date, no keywords beyond
   name. The stop flag is checked again after naming, before staging; an Apple
   request abandoned for the stop records no name.
 - **Where the title appears.** A title and a source are document text. They
-  are in the file name, in the opt-in notification (which shows the real
-  name) and in the spool manifest, which goes with the spool. They are never
+  are in the file name, in the opt-in full notification (which shows the
+  real name; the default failure-only notices never do) and in the spool
+  manifest, which goes with the spool. They are never
   in a log line or in an error or progress message: a path that holds the
   name, or any numbered name tried for it, is shown as its directory and
   `<named by model>`. The standard output of the manual

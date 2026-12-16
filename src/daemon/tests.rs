@@ -5,13 +5,15 @@
 use std::path::PathBuf;
 
 use super::jobs::ObserveJobs;
+use super::jobs::{lost_end, refused_end};
 use super::testkit::{
     EMPTY, FAIL, FINGERPRINT, LOADED, Reading, Run, Scenario, appeared, connection_lost,
     endpoint_at, even_settle, jammed, jammed_after_two_sides, s, scanned_ok,
 };
 use super::{JobEnd, Shutdown, Timing};
 use crate::discover::DiscoveryEvent;
-use crate::notify::Notice;
+use crate::notify::{Attention, Notice, NotifyMode, failure_text, notification};
+use crate::scan::outcome::{Document, JobResult, Link, NoDocument, ScannerStatus};
 use crate::trigger::Action::{CancelSettleTimer, Notify, StartJob, StartSettleTimer};
 use crate::trigger::Event::{
     FeederEmpty, FeederLoaded, JobFailed, JobFinished, ScannerAppeared, ScannerDisappeared,
@@ -508,9 +510,17 @@ fn a_scanner_still_gone_when_the_job_ends_is_gone_after_three_failed_polls() {
     );
     assert!(last.at >= s(65) && last.at <= s(72), "{:?}", last.at);
     assert_eq!(run.start_times(), [s(5)]);
+    // The scanner is gone: no feeder to empty.
     assert_eq!(
         run.notices,
-        [Notice::Trigger(NotifyReason::JobFailedScannerGone)]
+        [
+            Notice::Trigger(NotifyReason::JobFailedScannerGone),
+            Notice::Attention {
+                what: Attention::NoPagesScanned,
+                blocked: false,
+                covered: true,
+            },
+        ]
     );
 }
 
@@ -598,6 +608,13 @@ fn an_incomplete_document_from_a_failed_job_is_announced_as_such() {
                 model_named: false,
             },
             Notice::Trigger(NotifyReason::JobFailedPaperRemains),
+            // Once the feeder is known to hold paper: one failure-only
+            // notice, with the instruction.
+            Notice::Attention {
+                what: Attention::IncompletePdf,
+                blocked: true,
+                covered: true,
+            },
         ]
     );
 }
@@ -888,6 +905,7 @@ fn a_job_stopped_after_its_scan_leaves_the_spool_for_recovery() {
             8,
             JobEnd::Interrupted {
                 spool: spool.clone(),
+                failed: false,
             },
         )
         .run();
@@ -1119,6 +1137,724 @@ fn the_job_line_counts_the_sides_dropped_as_show_through_apart() {
         line.contains(", 1 blank, 2 show-through only, published"),
         "{line}"
     );
+}
+
+// ---- failure-only notices ------------------------------------------------------------------------------------
+
+/// What Notification Centre would show of a run's notices in `mode`.
+fn shown(run: &Run, mode: NotifyMode) -> Vec<(&'static str, String)> {
+    run.notices
+        .iter()
+        .filter_map(|n| notification(mode, n))
+        .collect()
+}
+
+fn attentions(run: &Run) -> Vec<Notice> {
+    run.notices
+        .iter()
+        .filter(|n| matches!(n, Notice::Attention { .. }))
+        .cloned()
+        .collect()
+}
+
+/// `scanned_ok`, with processing left for the next start (a stop at a phase
+/// boundary, or Vision's model refused during the job) and the feeder not
+/// known to the job.
+fn deferred() -> JobResult {
+    let mut r = scanned_ok();
+    r.document = Document::NotPublished(NoDocument::Deferred);
+    r.scanner = ScannerStatus {
+        link: Link::Up,
+        feeder: None,
+    };
+    r
+}
+
+#[test]
+fn a_deferred_job_with_paper_left_asks_only_to_empty_the_feeder() {
+    let run = Scenario::until(30)
+        .discover(0, appeared())
+        .status(0, LOADED)
+        .job(6, deferred())
+        .run();
+    // The machine hears a failed job, as before: it blocks.
+    assert_eq!(
+        run.sequence()[2],
+        (
+            JobFailed(Present(Loaded)),
+            Blocked,
+            Some(Notify(NotifyReason::JobFailedPaperRemains))
+        )
+    );
+    assert_eq!(
+        run.notices,
+        [
+            Notice::TriggerDeferred(NotifyReason::JobFailedPaperRemains),
+            Notice::Attention {
+                what: Attention::Paused,
+                blocked: true,
+                covered: false,
+            },
+        ]
+    );
+    // Both modes show the neutral instruction, never the failure.
+    let paused = vec![(
+        "scand",
+        "Processing paused until restart. Empty the feeder before reloading.".to_owned(),
+    )];
+    assert_eq!(shown(&run, NotifyMode::Failures), paused);
+    assert_eq!(shown(&run, NotifyMode::Full), paused);
+    assert!(shown(&run, NotifyMode::Off).is_empty());
+}
+
+#[test]
+fn a_deferred_job_that_left_no_paper_tells_nobody() {
+    let mut result = deferred();
+    result.scanner.feeder = Some(Empty);
+    let run = Scenario::until(30)
+        .discover(0, appeared())
+        .status(0, LOADED)
+        .status(8, EMPTY)
+        .job(6, result)
+        .run();
+    assert_eq!(
+        run.notices,
+        [Notice::TriggerDeferred(NotifyReason::JobFailedFeederEmpty)]
+    );
+    for mode in [NotifyMode::Off, NotifyMode::Failures, NotifyMode::Full] {
+        assert!(shown(&run, mode).is_empty(), "{mode:?}");
+    }
+}
+
+#[test]
+fn a_scan_error_whose_processing_was_also_deferred_is_a_failure() {
+    let mut result = jammed();
+    result.document = Document::NotPublished(NoDocument::Deferred);
+    let run = Scenario::until(30)
+        .discover(0, appeared())
+        .status(0, LOADED)
+        .job(6, result)
+        .run();
+    assert_eq!(
+        run.notices,
+        [
+            Notice::Trigger(NotifyReason::JobFailedPaperRemains),
+            Notice::Attention {
+                what: Attention::DidNotFinish,
+                blocked: true,
+                covered: true,
+            },
+        ]
+    );
+}
+
+#[test]
+fn each_failed_job_gives_one_failure_only_notice_in_failure_mode_and_none_in_full_mode() {
+    for (result, what) in [
+        (jammed(), Attention::NoPagesScanned),
+        (jammed_after_two_sides(), Attention::IncompletePdf),
+        (
+            match lost_end("internal error: the job worker ended during the job") {
+                JobEnd::Done(result) => *result,
+                JobEnd::Interrupted { .. } => unreachable!(),
+            },
+            Attention::Interrupted,
+        ),
+        (
+            match refused_end("another scand job worker holds the scanner".to_owned()) {
+                JobEnd::Done(result) => *result,
+                JobEnd::Interrupted { .. } => unreachable!(),
+            },
+            Attention::CouldNotStart,
+        ),
+    ] {
+        // The job fails with paper left; the feeder is emptied, and a second
+        // document scans well.
+        let run = Scenario::until(90)
+            .discover(0, appeared())
+            .status(0, LOADED)
+            .status(30, EMPTY)
+            .status(40, LOADED)
+            .status(50, EMPTY)
+            .job(6, result)
+            .job(6, scanned_ok())
+            .run();
+        assert_eq!(run.start_times().len(), 2, "{what:?}");
+        assert_eq!(
+            attentions(&run),
+            [Notice::Attention {
+                what,
+                blocked: true,
+                covered: true,
+            }],
+            "{what:?}: {:?}",
+            run.notices
+        );
+        let failures = shown(&run, NotifyMode::Failures);
+        assert_eq!(
+            failures,
+            [("scand", failure_text(what, true))],
+            "{what:?}: one message, nothing of the second job's success"
+        );
+        // The full notices: the trigger's and the publications', no
+        // failure-only stream.
+        let full = shown(&run, NotifyMode::Full);
+        assert!(full.iter().all(|(title, _)| *title != "scand"), "{full:?}");
+        assert!(
+            full.iter().any(|(title, _)| *title == "Scan failed"),
+            "{full:?}"
+        );
+    }
+}
+
+#[test]
+fn a_job_that_could_not_be_dispatched_could_not_start() {
+    let run = Scenario::until(30)
+        .discover(0, appeared())
+        .status(0, LOADED)
+        .spawn_fails()
+        .run();
+    assert_eq!(
+        attentions(&run),
+        [Notice::Attention {
+            what: Attention::CouldNotStart,
+            blocked: true,
+            covered: true,
+        }]
+    );
+}
+
+#[test]
+fn a_dispatch_suppressed_by_a_stop_is_no_failure() {
+    for at in [s(0), s(5)] {
+        let run = Scenario::until(30)
+            .timing(Timing {
+                poll: s(1),
+                ..even_settle()
+            })
+            .discover(0, appeared())
+            .status(0, LOADED)
+            .stop_during_poll_at(at)
+            .run();
+        assert!(attentions(&run).is_empty(), "{at:?}: {:?}", run.notices);
+        // No mode shows anything: no "Scan failed" for a job never started.
+        for mode in [NotifyMode::Off, NotifyMode::Failures, NotifyMode::Full] {
+            assert!(
+                shown(&run, mode).is_empty(),
+                "{at:?}, {mode:?}: {:?}",
+                run.notices
+            );
+        }
+    }
+    // The stop arrives during the poll at the settle deadline: the machine
+    // still hears a failed job with paper left and blocks, as before, and the
+    // log says why no job started and has the trigger's notice line.
+    let run = Scenario::until(30)
+        .timing(Timing {
+            poll: s(1),
+            ..even_settle()
+        })
+        .discover(0, appeared())
+        .status(0, LOADED)
+        .stop_during_poll_at(s(5))
+        .run();
+    assert_eq!(
+        run.sequence().last(),
+        Some(&(
+            JobFailed(Present(Loaded)),
+            Blocked,
+            Some(Notify(NotifyReason::JobFailedPaperRemains))
+        )),
+        "{:?}",
+        run.sequence()
+    );
+    assert_eq!(
+        run.lines_with("no job started: the service is stopping"),
+        1,
+        "{:?}",
+        run.lines
+    );
+    assert_eq!(
+        run.notices,
+        [Notice::TriggerDeferred(NotifyReason::JobFailedPaperRemains)]
+    );
+    let logged = |notice: &Notice| {
+        use std::sync::{Arc, Mutex};
+
+        use super::Log;
+        use crate::notify::{LogNotifier, Notifier};
+
+        #[derive(Default)]
+        struct Lines(Mutex<Vec<String>>);
+        impl Log for Lines {
+            fn line(&self, text: &str) {
+                self.0.lock().unwrap().push(text.to_owned());
+            }
+        }
+        let log = Arc::new(Lines::default());
+        let dyn_log: Arc<dyn Log> = log.clone();
+        LogNotifier::new(dyn_log).notify(notice);
+        log.0.lock().unwrap().clone()
+    };
+    assert_eq!(
+        logged(&run.notices[0]),
+        logged(&Notice::Trigger(NotifyReason::JobFailedPaperRemains)),
+        "the log line of the trigger's notice is unchanged"
+    );
+}
+
+#[test]
+fn a_job_finished_during_the_stop_wait_is_told_once_without_a_feeder() {
+    let timing = Timing {
+        shutdown_wait: s(20),
+        ..even_settle()
+    };
+    let run = Scenario::until(10)
+        .timing(timing)
+        .discover(0, appeared())
+        .status(0, LOADED)
+        .job(12, jammed_after_two_sides())
+        .run();
+    assert_eq!(run.outcome.shutdown, Shutdown::JobFinished);
+    assert_eq!(
+        attentions(&run),
+        [Notice::Attention {
+            what: Attention::IncompletePdf,
+            blocked: false,
+            covered: true,
+        }]
+    );
+    // A job that only deferred its processing during the stop: nothing.
+    let run = Scenario::until(10)
+        .timing(timing)
+        .discover(0, appeared())
+        .status(0, LOADED)
+        .job(12, deferred())
+        .run();
+    assert_eq!(run.outcome.shutdown, Shutdown::JobFinished);
+    assert!(attentions(&run).is_empty(), "{:?}", run.notices);
+}
+
+#[test]
+fn a_job_end_still_waiting_for_a_poll_at_the_stop_is_told_once_without_a_feeder() {
+    // The job ends at 11 while the scanner no longer answers: the machine
+    // waits for a poll that never answers, and the stop comes at 14.
+    let run = Scenario::until(14)
+        .discover(0, appeared())
+        .status(0, LOADED)
+        .status(8, FAIL)
+        .job(6, connection_lost())
+        .run();
+    assert!(
+        !run.events().iter().any(|e| matches!(e, JobFailed(_))),
+        "{:?}",
+        run.events()
+    );
+    assert_eq!(
+        run.notices,
+        [Notice::Attention {
+            what: Attention::NoPagesScanned,
+            blocked: false,
+            covered: false,
+        }]
+    );
+}
+
+/// Notices, collected.
+#[derive(Default)]
+struct Collect(Vec<Notice>);
+
+impl crate::notify::Notifier for Collect {
+    fn notify(&mut self, notice: &Notice) {
+        self.0.push(notice.clone());
+    }
+}
+
+/// Every failure-only notice the daemon's process sends, at every place it
+/// sends one, in each mode: off shows nothing, failures the one fixed
+/// notice, full the outcome's own full notices or, where it has none, the
+/// fixed notice (start-up recovery's are in `recover::tests`).
+#[test]
+#[allow(clippy::too_many_lines)] // one flat table of outcomes and places
+fn every_outcome_that_needs_attention_is_shown_once_in_each_mode() {
+    use std::sync::atomic::AtomicBool;
+
+    use super::cli::{WriterLog, start_up_ended};
+    use super::process_jobs::Startup;
+    use super::testkit::assert_told_once;
+    use crate::scan::outcome::{Failure, ScanEnd};
+
+    // The job cannot say what the feeder holds: the daemon asks.
+    let unsure = |mut r: JobResult| {
+        r.scanner = ScannerStatus {
+            link: Link::Up,
+            feeder: None,
+        };
+        r
+    };
+    let with_document = |document| {
+        let mut r = scanned_ok();
+        r.document = document;
+        unsure(r)
+    };
+    let failed_with = |failure| {
+        let mut r = jammed();
+        r.scan = ScanEnd::Failed(failure);
+        r
+    };
+    let result_of = |end| match end {
+        JobEnd::Done(result) => unsure(*result),
+        JobEnd::Interrupted { .. } => unreachable!(),
+    };
+    let mut kept = jammed();
+    kept.sides_scanned = 2;
+    kept.document = Document::NotPublished(NoDocument::KeptByPolicy);
+    let mut deferred_after_jam = jammed();
+    deferred_after_jam.document = Document::NotPublished(NoDocument::Deferred);
+    let outcomes = [
+        (
+            "refused",
+            result_of(refused_end("another worker holds the scanner".to_owned())),
+            Attention::CouldNotStart,
+        ),
+        (
+            "unreachable",
+            failed_with(Failure::Unreachable(std::io::ErrorKind::ConnectionRefused)),
+            Attention::CouldNotStart,
+        ),
+        ("busy", failed_with(Failure::Busy), Attention::CouldNotStart),
+        (
+            "incomplete",
+            jammed_after_two_sides(),
+            Attention::IncompletePdf,
+        ),
+        (
+            "all blank",
+            with_document(Document::NotPublished(NoDocument::AllBlank)),
+            Attention::AllBlank,
+        ),
+        ("kept", kept, Attention::KeptNoPdf),
+        ("nothing scanned", jammed(), Attention::NoPagesScanned),
+        (
+            "not published",
+            with_document(Document::NotPublished(NoDocument::Failed(
+                "cannot write".to_owned(),
+            ))),
+            Attention::DidNotFinish,
+        ),
+        (
+            "vision timeout",
+            with_document(Document::NotPublished(NoDocument::VisionTimeout(
+                "no answer".to_owned(),
+            ))),
+            Attention::DidNotFinish,
+        ),
+        (
+            "scan error, processing deferred",
+            deferred_after_jam,
+            Attention::DidNotFinish,
+        ),
+        (
+            "lost worker",
+            result_of(lost_end("the job worker ended during the job")),
+            Attention::Interrupted,
+        ),
+    ];
+    // The full notice of a published document ([`super::Daemon::report`]).
+    let announced = |r: &JobResult| -> Vec<Notice> {
+        match &r.document {
+            Document::Published {
+                path,
+                pages,
+                incomplete,
+                model_named,
+            } => vec![Notice::Published {
+                name: path.file_name().unwrap().to_string_lossy().into_owned(),
+                pages: *pages,
+                incomplete: *incomplete,
+                model_named: *model_named,
+            }],
+            Document::NotPublished(_) => Vec::new(),
+        }
+    };
+    let paper_remains = Notice::Trigger(NotifyReason::JobFailedPaperRemains);
+    let stop_wait = Timing {
+        shutdown_wait: s(20),
+        ..even_settle()
+    };
+    for (name, result, what) in outcomes {
+        // The machine hears the end, with paper left: the trigger's notice
+        // is the full notice (after the publication's, if there was one).
+        let run = Scenario::until(30)
+            .discover(0, appeared())
+            .status(0, LOADED)
+            .job(6, result.clone())
+            .run();
+        let mut full = announced(&result);
+        full.push(paper_remains.clone());
+        assert_told_once(&run.notices, what, true, &full, &format!("{name}, heard"));
+        // The job ends during the stop's wait: the machine never hears it.
+        let run = Scenario::until(10)
+            .timing(stop_wait)
+            .discover(0, appeared())
+            .status(0, LOADED)
+            .job(12, result.clone())
+            .run();
+        assert_eq!(run.outcome.shutdown, Shutdown::JobFinished, "{name}");
+        assert_told_once(
+            &run.notices,
+            what,
+            false,
+            &announced(&result),
+            &format!("{name}, ended in the stop's wait"),
+        );
+        // The end still waits for a poll when the stop comes.
+        let run = Scenario::until(14)
+            .discover(0, appeared())
+            .status(0, LOADED)
+            .status(8, FAIL)
+            .job(6, result.clone())
+            .run();
+        assert!(
+            !run.events().iter().any(|e| matches!(e, JobFailed(_))),
+            "{name}: {:?}",
+            run.events()
+        );
+        assert_told_once(
+            &run.notices,
+            what,
+            false,
+            &announced(&result),
+            &format!("{name}, pending at the stop"),
+        );
+    }
+
+    // A job that could not be dispatched.
+    let run = Scenario::until(30)
+        .discover(0, appeared())
+        .status(0, LOADED)
+        .spawn_fails()
+        .run();
+    assert_told_once(
+        &run.notices,
+        Attention::CouldNotStart,
+        true,
+        std::slice::from_ref(&paper_remains),
+        "not dispatched",
+    );
+
+    // A deferral that left paper: the trigger's notice is held back, so the
+    // paused notice is the only one in every mode that shows notices.
+    let run = Scenario::until(30)
+        .discover(0, appeared())
+        .status(0, LOADED)
+        .job(6, deferred())
+        .run();
+    assert_told_once(
+        &run.notices,
+        Attention::Paused,
+        true,
+        &[],
+        "paused, blocked",
+    );
+
+    // A scan error before a stop seen after the scan: the job ends
+    // interrupted, in the loop or during the stop's wait.
+    for takes in [2, 8] {
+        let run = Scenario::until(10)
+            .timing(stop_wait)
+            .discover(0, appeared())
+            .status(0, LOADED)
+            .job_end(
+                takes,
+                JobEnd::Interrupted {
+                    spool: PathBuf::from("/spool/20261206-143012"),
+                    failed: true,
+                },
+            )
+            .run();
+        assert_told_once(
+            &run.notices,
+            Attention::DidNotFinish,
+            false,
+            &[],
+            &format!("interrupted after a scan error, job takes {takes}"),
+        );
+    }
+
+    // A service whose start-up failed every try.
+    let mut notices = Collect::default();
+    let log = WriterLog::new(Vec::<u8>::new());
+    start_up_ended(
+        Startup::Failed(std::io::ErrorKind::NotFound),
+        &AtomicBool::new(false),
+        &mut notices,
+        &log,
+    );
+    assert_told_once(&notices.0, Attention::ServiceFailed, false, &[], "start-up");
+
+    // A damaged Vision model (the worker's own notice, which has its full
+    // form).
+    assert_told_once(
+        &[Notice::VisionDamaged],
+        Attention::VisionDamaged,
+        false,
+        &[Notice::VisionDamaged],
+        "vision damaged",
+    );
+}
+
+#[test]
+fn a_start_up_that_failed_every_try_is_told_once_and_nothing_else_is() {
+    use std::sync::atomic::AtomicBool;
+
+    use super::cli::{Begun, WriterLog, start_up_ended};
+    use super::process_jobs::Startup;
+
+    let failed = Notice::Attention {
+        what: Attention::ServiceFailed,
+        blocked: false,
+        covered: false,
+    };
+    for (outcome, stopped, begun, told) in [
+        (
+            Startup::Lost("it ended".to_owned()),
+            false,
+            Begun::Failed,
+            true,
+        ),
+        (
+            Startup::Failed(std::io::ErrorKind::NotFound),
+            false,
+            Begun::Failed,
+            true,
+        ),
+        // A stop is no failure, nor is a worker of another version.
+        (
+            Startup::Lost("it ended".to_owned()),
+            true,
+            Begun::Stopped,
+            false,
+        ),
+        (Startup::Abandoned, true, Begun::Stopped, false),
+        (Startup::Changed, false, Begun::Ready, false),
+        (
+            Startup::Ready {
+                refused: None,
+                restart: None,
+            },
+            false,
+            Begun::Ready,
+            false,
+        ),
+        // A refused Vision model is the worker's own notice.
+        (
+            Startup::Ready {
+                refused: Some("damaged".to_owned()),
+                restart: None,
+            },
+            false,
+            Begun::Ready,
+            false,
+        ),
+    ] {
+        let mut notices = Collect::default();
+        let log = WriterLog::new(Vec::<u8>::new());
+        let what = format!("{outcome:?}, stopped {stopped}");
+        let got = start_up_ended(outcome, &AtomicBool::new(stopped), &mut notices, &log);
+        assert_eq!(got, begun, "{what}");
+        let wanted: &[Notice] = if told {
+            std::slice::from_ref(&failed)
+        } else {
+            &[]
+        };
+        assert_eq!(notices.0, wanted, "{what}");
+    }
+}
+
+#[test]
+fn the_notifiers_log_every_notice_and_post_what_their_mode_shows() {
+    use std::sync::{Arc, Mutex};
+
+    use super::Log;
+    use super::cli::{WriterLog, notifiers};
+    use crate::notify::Notifier;
+
+    let notices = [
+        Notice::Trigger(NotifyReason::JobFailedPaperRemains),
+        Notice::Attention {
+            what: Attention::IncompletePdf,
+            blocked: true,
+            covered: true,
+        },
+        Notice::Published {
+            name: "x.pdf".to_owned(),
+            pages: 1,
+            incomplete: true,
+            model_named: false,
+        },
+    ];
+    for (mode, posts) in [
+        (NotifyMode::Off, 0),
+        (NotifyMode::Failures, 1),
+        (NotifyMode::Full, 2),
+    ] {
+        let calls: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+        let seen = Arc::clone(&calls);
+        let log = Arc::new(WriterLog::new(Vec::<u8>::new()));
+        let dyn_log: Arc<dyn Log> = log.clone();
+        let mut n = notifiers(
+            mode,
+            Box::new(move |args| {
+                seen.lock().unwrap().push(args.to_vec());
+                Ok(())
+            }),
+            &dyn_log,
+        );
+        for notice in &notices {
+            n.notify(notice);
+        }
+        drop(n);
+        drop(dyn_log);
+        assert_eq!(calls.lock().unwrap().len(), posts, "{mode:?}");
+        let text = String::from_utf8(Arc::try_unwrap(log).ok().unwrap().into_inner()).unwrap();
+        // The log notifier in every mode, as before.
+        assert_eq!(text.matches("notice: ").count(), 2, "{mode:?}: {text}");
+    }
+}
+
+#[test]
+fn no_failure_only_notice_holds_a_name_a_path_or_an_error() {
+    const SENTINEL: &str = "ZEBRAFISH";
+    let mut partial = jammed_after_two_sides();
+    partial.job_id = format!("20261206-{SENTINEL}");
+    partial.document = Document::Published {
+        path: PathBuf::from(format!(
+            "/Users/Shared/{SENTINEL}/2026-12-06 {SENTINEL}.pdf"
+        )),
+        pages: 1,
+        incomplete: true,
+        model_named: true,
+    };
+    let mut failed = scanned_ok();
+    failed.document = Document::NotPublished(NoDocument::Failed(format!(
+        "cannot write /Users/Shared/{SENTINEL}.pdf"
+    )));
+    failed.warnings = vec![SENTINEL.to_owned()];
+    for result in [partial, failed] {
+        let run = Scenario::until(30)
+            .discover(0, appeared())
+            .status(0, LOADED)
+            .status(8, EMPTY)
+            .job(6, result)
+            .run();
+        let failures = shown(&run, NotifyMode::Failures);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        for (title, body) in failures {
+            assert_eq!(title, "scand");
+            assert!(!body.contains(SENTINEL) && !body.contains('/'), "{body}");
+        }
+    }
 }
 
 #[test]

@@ -622,6 +622,7 @@ fn job_settings<'a>(parsed: &'a Args, out_dir: &'a Path) -> Settings<'a> {
         show_text: parsed.show_text,
         name_model: parsed.name_model.as_ref(),
         stop: None,
+        progress: None,
     }
 }
 

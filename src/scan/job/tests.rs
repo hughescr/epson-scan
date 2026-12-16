@@ -168,6 +168,7 @@ fn settings(out_dir: &Path) -> Settings<'_> {
         show_text: false,
         name_model: None,
         stop: None,
+        progress: None,
     }
 }
 

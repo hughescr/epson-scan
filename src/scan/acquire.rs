@@ -42,6 +42,7 @@ use std::io::{Read, Write};
 use super::outcome::{Failure, Link, ScanEnd, ScannerStatus};
 use crate::esci2::session::{ScanLimits, Session};
 use crate::esci2::token::{ImageFormat, ParaParams};
+use crate::progress::{SheetWatch, Tracker};
 use crate::spool::{Phase, Spool};
 use crate::trigger::Feeder;
 
@@ -86,6 +87,19 @@ pub fn acquire<T: Read + Write, I: FnMut()>(
     limits: ScanLimits,
     idle: I,
 ) -> Acquired {
+    acquire_observed(io, spool, para, limits, idle, &Tracker::off())
+}
+
+/// [`acquire`], with the sheets counted into `progress` as each side is
+/// stored ([`SheetWatch`]). The scanner gets the same commands either way.
+pub fn acquire_observed<T: Read + Write, I: FnMut()>(
+    io: T,
+    spool: &mut Spool,
+    para: &ParaParams,
+    limits: ScanLimits,
+    idle: I,
+    progress: &Tracker<'_>,
+) -> Acquired {
     let mut warnings = Vec::new();
     // The spool's side limit is the one that speaks (its error names the
     // limit); the session's own bound stays as a backstop one side later.
@@ -101,7 +115,8 @@ pub fn acquire<T: Read + Write, I: FnMut()>(
         }
     };
 
-    match session.scan(para, limits, &mut *spool, idle) {
+    let scanned = session.scan(para, limits, &mut SheetWatch::new(spool, progress), idle);
+    match scanned {
         Ok(_) => {
             // The scan is over and every side is on disk. Releasing the
             // scanner can still fail; the pages are safe, so that is a

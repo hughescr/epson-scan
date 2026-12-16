@@ -20,7 +20,8 @@
 //! | `dpi` | 200, 300 or 600 | 300 |
 //! | `settle_seconds` | wait, before scanning, after paper is put into the feeder of a scanner that is already on the network (`--settle`) | 2 |
 //! | `appear_settle_seconds` | wait, before scanning, after the scanner first appears on the network with paper already loaded; 0 scans at once (`--appear-settle`) | 0 |
-//! | `notify` | macOS notifications | false |
+//! | `notify` | which notices reach Notification Centre: `"failures"` (fixed, name-free failure notices only), `true` (`--notify`: the full notices, a model-written file name included, and the failure notice of an outcome none of them tells) or `false` (`--no-notify`: none); see [`crate::notify`] | `"failures"` |
+//! | `progress` | the menu bar progress item: passed to the job worker, which observes each job's progress when it is on ([`crate::progress`]) | true |
 //! | `workers`, `reader_timeout_seconds`, `allow_remote_readers` | as the flags | 8, 120, false |
 //! | `name_model` | `--name-model`: `apple` (Apple's model on this Mac), `none` (off) or a reader spec for the model that writes document names, title and source (see [`crate::namegen`]); an explicit `null` means `none` | `apple` |
 //! | `name_context` | `first-page` or `none` (`none` turns it off) | `first-page` |
@@ -79,6 +80,7 @@ use crate::daemon::jobs::JobSettings;
 use crate::discover::{DEFAULT_ESCI2_PORT, DEFAULT_ESCL_PORT};
 use crate::escl::pin::{Fingerprint, parse_fingerprint, to_hex};
 use crate::namegen::{self, InputMode, NameContext, NameInput, NameModel};
+use crate::notify::NotifyMode;
 use crate::orient;
 use crate::pageimage;
 use crate::pipeline::DEFAULT_WORKERS;
@@ -133,6 +135,8 @@ pub const MAX_SHUTDOWN_SECONDS: u64 = 600;
 pub const DEFAULT_IDLE_UNLOAD_SECONDS: u64 = 60;
 /// The longest idle time accepted (an hour).
 pub const MAX_IDLE_UNLOAD_SECONDS: u64 = 3600;
+/// The `notify` value of the failure-only notices (the default).
+pub const NOTIFY_FAILURES: &str = "failures";
 /// The largest config file read.
 pub const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 /// The largest value accepted for a MiB limit (1 TiB).
@@ -196,7 +200,8 @@ pub struct Raw {
     pub dpi: Option<u32>,
     pub settle_seconds: Option<f64>,
     pub appear_settle_seconds: Option<f64>,
-    pub notify: Option<bool>,
+    pub notify: Option<NotifyMode>,
+    pub progress: Option<bool>,
     pub workers: Option<usize>,
     pub reader_timeout_seconds: Option<u64>,
     pub allow_remote_readers: Option<bool>,
@@ -240,7 +245,7 @@ pub struct Raw {
 }
 
 /// Every key the file knows, in the order the printed form lists them.
-const KNOWN_KEYS: [&str; 51] = [
+const KNOWN_KEYS: [&str; 52] = [
     "readers",
     "tiebreaks",
     "tiebreak_context",
@@ -252,6 +257,7 @@ const KNOWN_KEYS: [&str; 51] = [
     "settle_seconds",
     "appear_settle_seconds",
     "notify",
+    "progress",
     "workers",
     "reader_timeout_seconds",
     "allow_remote_readers",
@@ -325,6 +331,28 @@ fn as_bool(key: &str, v: &Value) -> Result<bool, ConfigError> {
     v.as_bool().ok_or_else(|| bad(key, "must be true or false"))
 }
 
+/// `notify`: `true`, `false` or exactly `"failures"`.
+fn as_notify(key: &str, v: &Value) -> Result<NotifyMode, ConfigError> {
+    match v {
+        Value::Bool(true) => Ok(NotifyMode::Full),
+        Value::Bool(false) => Ok(NotifyMode::Off),
+        Value::String(word) if word == NOTIFY_FAILURES => Ok(NotifyMode::Failures),
+        _ => Err(bad(
+            key,
+            format!("must be true, false or \"{NOTIFY_FAILURES}\""),
+        )),
+    }
+}
+
+/// `notify` as the file writes it.
+fn notify_json(mode: NotifyMode) -> Value {
+    match mode {
+        NotifyMode::Off => json!(false),
+        NotifyMode::Failures => json!(NOTIFY_FAILURES),
+        NotifyMode::Full => json!(true),
+    }
+}
+
 fn as_uint(key: &str, v: &Value) -> Result<u64, ConfigError> {
     v.as_u64().ok_or_else(|| bad(key, "must be a whole number"))
 }
@@ -371,7 +399,8 @@ impl Raw {
                 }
                 "settle_seconds" => raw.settle_seconds = Some(as_number(key, v)?),
                 "appear_settle_seconds" => raw.appear_settle_seconds = Some(as_number(key, v)?),
-                "notify" => raw.notify = Some(as_bool(key, v)?),
+                "notify" => raw.notify = Some(as_notify(key, v)?),
+                "progress" => raw.progress = Some(as_bool(key, v)?),
                 "workers" => {
                     raw.workers = Some(
                         usize::try_from(as_uint(key, v)?).map_err(|_| bad(key, "is too large"))?,
@@ -442,6 +471,7 @@ impl Raw {
             settle_seconds: over.settle_seconds.or(self.settle_seconds),
             appear_settle_seconds: over.appear_settle_seconds.or(self.appear_settle_seconds),
             notify: over.notify.or(self.notify),
+            progress: over.progress.or(self.progress),
             workers: over.workers.or(self.workers),
             reader_timeout_seconds: over.reader_timeout_seconds.or(self.reader_timeout_seconds),
             allow_remote_readers: over.allow_remote_readers.or(self.allow_remote_readers),
@@ -644,9 +674,9 @@ pub fn parse_flags(args: &[OsString]) -> Result<DaemonArgs, ConfigError> {
         ));
     }
     if notify {
-        out.flags.notify = Some(true);
+        out.flags.notify = Some(NotifyMode::Full);
     } else if no_notify {
-        out.flags.notify = Some(false);
+        out.flags.notify = Some(NotifyMode::Off);
     }
     if !readers.is_empty() {
         out.flags.readers = Some(readers);
@@ -686,7 +716,11 @@ pub struct Config {
     pub settle: Duration,
     /// The wait after the scanner appears with paper already loaded.
     pub appear_settle: Duration,
-    pub notify: bool,
+    /// Which notices reach Notification Centre.
+    pub notify: NotifyMode,
+    /// The menu bar progress item: the job worker observes progress when it
+    /// is on ([`crate::progress`]).
+    pub progress: bool,
     pub workers: usize,
     pub reader_timeout: Duration,
     pub allow_remote_readers: bool,
@@ -1098,7 +1132,8 @@ impl Config {
             dpi,
             settle: Duration::from_secs_f64(settle_seconds),
             appear_settle: Duration::from_secs_f64(appear_settle_seconds),
-            notify: raw.notify.unwrap_or(false),
+            notify: raw.notify.unwrap_or(NotifyMode::DEFAULT),
+            progress: raw.progress.unwrap_or(true),
             workers,
             reader_timeout: Duration::from_secs(timeout_seconds),
             allow_remote_readers: raw.allow_remote_readers.unwrap_or(false),
@@ -1236,7 +1271,8 @@ impl Config {
             "dpi": self.dpi,
             "settle_seconds": self.settle.as_secs_f64(),
             "appear_settle_seconds": self.appear_settle.as_secs_f64(),
-            "notify": self.notify,
+            "notify": notify_json(self.notify),
+            "progress": self.progress,
             "workers": self.workers,
             "reader_timeout_seconds": self.reader_timeout.as_secs(),
             "allow_remote_readers": self.allow_remote_readers,

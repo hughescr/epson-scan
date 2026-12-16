@@ -22,7 +22,7 @@ use scand::daemon::jobs::JobSettings;
 use scand::daemon::recover::recover;
 use scand::esci2::session::ScanSink;
 use scand::esci2::token::{ImageFormat, PageEnd, PageStart, ParaParams, Side};
-use scand::notify::{Notice, Notifier};
+use scand::notify::{Attention, Notice, Notifier};
 use scand::reader::{ReadError, Reader};
 use scand::scan::job::{BlankCheck, OnFailure};
 use scand::scan::outcome::Document;
@@ -202,6 +202,7 @@ fn recover_all(
         &recognize,
         &AtomicBool::new(false),
         &mut notices,
+        None,
         &log,
     );
     (report, notices, log.0.into_inner().unwrap())
@@ -282,7 +283,24 @@ fn recovery_marks_a_job_cut_off_in_its_scan_as_incomplete() {
     );
     assert!(text_of(&expected, 1).contains("Caf\u{e9} Rome"));
     assert!(!job.exists());
-    assert_eq!(notices.0.len(), 1);
+    // The recovery's full notice, then its failure-only notice, which full
+    // mode does not show beside it.
+    assert_eq!(
+        notices.0,
+        [
+            Notice::Recovered {
+                name: "2026-12-06 Scan (incomplete).pdf".to_owned(),
+                pages: 1,
+                incomplete: true,
+                model_named: false,
+            },
+            Notice::Attention {
+                what: Attention::IncompletePdf,
+                blocked: false,
+                covered: true,
+            },
+        ]
+    );
 }
 
 #[test]

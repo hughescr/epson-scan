@@ -1815,11 +1815,12 @@ source on 174 made-up first pages, a guided-generation structure of the two
 was refused 8 times (all 4 pharmacy receipts among them) and took 15% longer,
 two plain text lines never. It can still decline, and then the document gets
 the default name. The title and the source are text from your document: they
-are in the file name (and so in a notification, which shows the file name)
+are in the file name (and so in a full notification, `notify` `true`, which
+shows the file name; the default failure notices never do)
 and in the job's spool manifest (the chosen name and the publish intent),
 which is deleted with the spool after publishing, and never in a log line: a
 path with them in it (also a numbered one) is printed as the folder followed
-by `<named by model>`. The macOS notification shows the real name, and
+by `<named by model>`. The full macOS notification shows the real name, and
 `scand scan` prints the published path on stdout as before. The temporary file
 that is staged before publishing has a name made from the job's id, never the
 title.
@@ -2036,9 +2037,10 @@ runs until it gets `SIGTERM` or `SIGINT` (Ctrl-C) and does this:
 7. **Restarts when a job needs a fresh process.** Each Vision read has the
    time limit described in "When Vision does not answer" (`--vision-timeout`,
    config `vision_timeout_seconds`). A job whose read did not answer twice
-   fails like any other failed job: its pages stay in the spool, the owner
-   is told "not published: page N: Vision did not answer within ... s (...;
-   tried twice)", and paper left in the feeder blocks further scans until
+   fails like any other failed job: its pages stay in the spool, the log
+   says "not published: page N: Vision did not answer within ... s (...;
+   tried twice)", the owner is told (see **Notifications**), and paper left
+   in the feeder blocks further scans until
    the feeder is emptied (see 5). The worker that ran it ends, so that the
    stuck thread and its memory do not live on, and once that job has been
    reported the daemon logs why it is restarting and executes itself again
@@ -2164,7 +2166,7 @@ specs name models, never keys).
   "dpi": 300,
   "settle_seconds": 2,
   "appear_settle_seconds": 0,
-  "notify": false
+  "notify": "failures"
 }
 ```
 
@@ -2173,7 +2175,8 @@ The keys are `readers`, `tiebreaks`, `tiebreak_context`, `tiebreak_omissions`
 `spool_dir`, `dpi`, `settle_seconds` (seconds, more than 0; default 2: the
 wait after paper is put into a scanner that is already online),
 `appear_settle_seconds` (seconds, 0 to 3600; default 0: the wait after the
-scanner appears with paper already loaded), `notify`, `workers`,
+scanner appears with paper already loaded), `notify` (`"failures"`, the
+default, `true` or `false`: see **Notifications** below), `workers`,
 `reader_timeout_seconds`, `allow_remote_readers`, `name_model`, `name_context`,
 `name_timeout_seconds`, `name_input` (`image+text`, the default, or `text`),
 `blank_check` (`show-through`, the default, `ocr` or
@@ -2225,6 +2228,64 @@ stop it with `launchctl kill TERM gui/$(id -u)/com.hughescr.scand` (a scan
 in progress finishes first) and start it again with `launchctl kickstart
 gui/$(id -u)/com.hughescr.scand`; logging out and in does the same. `scand
 status` says when the file changed after the running daemon started.
+
+### Notifications
+
+The `notify` key (or `--notify` / `--no-notify`) says what reaches
+Notification Centre. It does not change the log: every full notice is
+written there as a `notice:` line whatever `notify` says, and each outcome
+that a failure notice tells is in the log as the job's, the recovery's or
+the start-up's own line. The failure notices themselves are not logged.
+
+| `notify` | Notification Centre shows |
+| --- | --- |
+| `"failures"`, or no `notify` key (the default) | the failure notice of each outcome that needs attention (below): fixed text, nothing from the document |
+| `true` (`--notify`) | the full notices: each published or recovered document with its file name (a title a model wrote included), "Scan failed" for a failed job (not for one whose end came while the daemon was stopping), a recovery that could not finish, a damaged Vision model. An outcome that needs attention and has none of these gets its failure notice instead (below); one that has one gets no failure notice besides |
+| `false` (`--no-notify`) | nothing |
+
+A failure notice is titled "scand" and says one of these, and nothing else:
+no file name, page text, path, error message, address or job number.
+
+| Outcome | Notice |
+| --- | --- |
+| The job could not start: no job worker, the scanner unreachable or busy, or refused before the scanner was contacted | Could not start scan. Check the scanner and scand status. |
+| An incomplete PDF, also after the scanner's Stop button | Incomplete PDF saved. Check for missing pages. |
+| Every page was blank | No PDF saved. All pages were classified as blank. |
+| `on_failure` `keep-spool` kept the pages | Pages kept; no PDF saved. |
+| No usable page was scanned | No pages scanned. |
+| Another scan, processing or publication failure (a Vision read that did not answer included) | Scan did not finish. Check scand status. |
+| The job worker was lost during the job (it may have published first) | Scan interrupted. Check for a PDF before rescanning. |
+| Start-up recovery set jobs aside after repeated failures (once per start) | A scan was set aside after repeated failures. Check scand status. |
+| The service's start-up failed every try (once per failed start) | The scanning service could not start. Check scand status. |
+| Vision's model is damaged and jobs are refused | Scans are refused: Apple Vision's text model is damaged. Run scand doctor --repair. |
+
+A job that start-up recovery finishes gets the notice of its outcome too. If
+the failed job left paper in the feeder (no scan starts until it has been
+emptied), the notice adds "Empty the feeder before reloading." A complete
+PDF and an empty feeder get no failure notice. A stop is no failure: a job
+that a stop kept from starting gets no notice in any mode (no "Scan
+failed"), and nor does a job whose processing a stop left for the next
+start, unless it left paper in the feeder; then it is told as "Processing
+paused until restart. Empty the feeder before reloading." in both modes
+that show notices. A scan that had already failed (a jam, say) before the
+stop was seen is still told: "Scan did not finish. Check scand status."
+
+With `true`, these outcomes have no full notice, so they show their failure
+notice: a job set aside by start-up recovery, a start-up that failed every
+try, a recovered job that ended all blank, kept by policy or with no usable
+page, the paused notice above, and a failed job whose end the daemon only
+took while stopping (a document it published still shows its own full
+notice instead).
+
+Notices are posted with `osascript` (see **macOS permissions**): macOS may
+hold them back (Focus, a refused permission) and shows them on the lock
+screen. That is why the full notices, which can show a title a model wrote
+from your document, are never on unless you set `true`. A change to `notify`
+takes effect when the daemon starts again, like every key.
+
+A file saved from the `--print-config` of an earlier version holds
+`"notify": false`, which then meant the default; it now turns the notices
+off. Remove the key, or set it to `"failures"`, for the failure notices.
 
 ### Install, update, uninstall
 
@@ -2600,10 +2661,11 @@ version):
   folder". The daemon checks that it can write the output directory when it
   starts (it creates and removes a hidden file), so the question comes at
   start-up, not after the first scan.
-- **Notifications** (only with `--notify`): a notice is posted with
+- **Notifications** (unless `notify` is `false`): a notice is posted with
   `osascript`, so it appears as coming from the Script Editor and may need
-  allowing there. The text is fixed (what happened, and the document's file
-  name; never its words). The design notes that real notifications may need
+  allowing there. The text is fixed: by default a failure notice that holds
+  nothing from the document; with `notify` `true`, what happened and the
+  document's file name (never its words). See **Notifications**. The design notes that real notifications may need
   an app bundle later; none is built, and the log line is always written.
 
 A program run by launchd as an agent is asked for Local Network itself

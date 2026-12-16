@@ -18,7 +18,9 @@ use super::{
 use crate::discover::{Discovery, DiscoveryEvent, Endpoint};
 use crate::esci2::token::DeviceError;
 use crate::escl::{AdfState, EsclStatus, PwgState, StatusError, StatusSource, Target};
-use crate::notify::{Notice, Notifier};
+use crate::notify::{
+    Attention, FAILURE_TITLE, Notice, Notifier, NotifyMode, failure_text, notification,
+};
 use crate::scan::outcome::{
     Document, Failure, JobResult, Link, NoDocument, ScanEnd, ScannerStatus, SpoolFate,
 };
@@ -147,6 +149,49 @@ pub(crate) fn connection_lost() -> JobResult {
         Document::NotPublished(NoDocument::NothingScanned),
         0,
     )
+}
+
+// ---- what each mode shows ------------------------------------------------------------------------------
+
+/// What Notification Centre shows of `notices` in `mode`.
+pub(crate) fn shown_in(mode: NotifyMode, notices: &[Notice]) -> Vec<(&'static str, String)> {
+    notices
+        .iter()
+        .filter_map(|n| notification(mode, n))
+        .collect()
+}
+
+/// One outcome that needs attention, told as `notices` (everything sent for
+/// it): off shows nothing; failures exactly the fixed notice of `what`; full
+/// the outcome's own full notices `full`, unchanged, or, when it has none,
+/// that same fixed notice, never both.
+pub(crate) fn assert_told_once(
+    notices: &[Notice],
+    what: Attention,
+    blocked: bool,
+    full: &[Notice],
+    label: &str,
+) {
+    let fixed = vec![(FAILURE_TITLE, failure_text(what, blocked))];
+    assert!(
+        shown_in(NotifyMode::Off, notices).is_empty(),
+        "{label}: off: {notices:?}"
+    );
+    assert_eq!(
+        shown_in(NotifyMode::Failures, notices),
+        fixed,
+        "{label}: failures: {notices:?}"
+    );
+    let wanted = if full.is_empty() {
+        fixed
+    } else {
+        full.iter().map(|n| (n.title(), n.text())).collect()
+    };
+    assert_eq!(
+        shown_in(NotifyMode::Full, notices),
+        wanted,
+        "{label}: full: {notices:?}"
+    );
 }
 
 // ---- the world ------------------------------------------------------------------------------------------

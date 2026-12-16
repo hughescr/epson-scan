@@ -492,6 +492,35 @@ fn a_worker_of_another_version_is_ended_before_it_is_sent_anything_and_the_daemo
 }
 
 #[test]
+fn a_version_2_worker_meets_a_version_3_daemon_as_a_changed_program() {
+    // The installed program went back to (or still is) version 2, whose
+    // worker reads the configuration strictly and would refuse `progress`
+    // and `"notify": "failures"`: it is never sent one, as a job's worker or
+    // as the start-up worker, and the daemon restarts.
+    assert_eq!(PROTOCOL, 3);
+    let mut r = rig();
+    *r.launcher.hello.lock().unwrap() = Some(2);
+    r.jobs.start(&target()).unwrap();
+    let Some(JobEnd::Done(result)) = r.jobs.try_result() else {
+        panic!("no end")
+    };
+    assert!(matches!(
+        result.scan,
+        ScanEnd::Failed(Failure::NotStarted(_))
+    ));
+    assert!(r.launcher.sent(0).is_empty(), "no configuration reached it");
+    let reason = r.jobs.restart_reason().lock().unwrap().clone().unwrap();
+    assert!(reason.contains("protocol 2, this daemon 3"), "{reason}");
+
+    let mut r = rig();
+    *r.launcher.hello.lock().unwrap() = Some(2);
+    let stop = AtomicBool::new(false);
+    assert_eq!(r.jobs.startup(&stop, secs(5)), Startup::Changed);
+    assert!(r.launcher.sent(0).is_empty(), "no configuration reached it");
+    assert!(r.jobs.restart_reason().lock().unwrap().is_some());
+}
+
+#[test]
 fn a_worker_that_ends_during_a_job_fails_the_job_and_asks_for_a_restart() {
     let mut r = rig();
     r.jobs.tick(secs(0));
@@ -772,6 +801,7 @@ fn a_stop_during_a_job_is_passed_to_the_worker_and_its_end_awaited() {
         &FromWorker::End {
             end: JobEnd::Interrupted {
                 spool: PathBuf::from("/tmp/spool/job"),
+                failed: false,
             },
             restart: None,
         },
@@ -779,7 +809,8 @@ fn a_stop_during_a_job_is_passed_to_the_worker_and_its_end_awaited() {
     assert_eq!(
         r.jobs.wait(secs(5)),
         Some(JobEnd::Interrupted {
-            spool: PathBuf::from("/tmp/spool/job")
+            spool: PathBuf::from("/tmp/spool/job"),
+            failed: false,
         })
     );
 }

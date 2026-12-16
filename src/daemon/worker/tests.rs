@@ -1,13 +1,122 @@
-//! The lines between the daemon and its job worker.
+//! The lines between the daemon and its job worker, and the progress of a
+//! job the worker serves.
 
+use std::io::{self, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 
 use super::{
-    FromWorker, PROTOCOL, STARTUP_LINE, ToWorker, config_line, job_line, parse_job, parse_to_worker,
+    FromWorker, PROTOCOL, STARTUP_LINE, ToWorker, VISION_CHECKED, config_line, job_line, parse_job,
+    parse_to_worker, serve,
 };
 use crate::config::{Config, Raw};
 use crate::daemon::testkit::{jammed, scanned_ok};
-use crate::daemon::{JobEnd, JobTarget};
+use crate::daemon::{JobEnd, JobTarget, Log};
+use crate::progress::{Latest, Outcome, Sink, Snapshot};
+use crate::testdir::Scratch;
+
+// ---- a served job's progress ----------------------------------------------------------------------------------
+
+#[derive(Default)]
+struct Lines(Mutex<Vec<String>>);
+
+impl Log for Lines {
+    fn line(&self, text: &str) {
+        self.0.lock().unwrap().push(text.to_owned());
+    }
+}
+
+/// The worker's messages, each with what the progress slot held at the
+/// moment it was written: whether generation 1 was sealed, and the next
+/// snapshot a display supervisor would take.
+struct AtEachLine {
+    latest: Arc<Latest>,
+    lines: Vec<(String, bool, Option<Snapshot>)>,
+}
+
+impl Write for AtEachLine {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let line = String::from_utf8_lossy(buf).trim_end().to_owned();
+        let sealed = self.latest.is_sealed(1);
+        let next = self.latest.take();
+        self.lines.push((line, sealed, next));
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_served_job_is_sealed_with_its_terminal_snapshot_when_its_end_is_written() {
+    // The real worker loop and job: the scanner is a local listener that
+    // accepts the connection (Scanning) and hangs up, so the scan fails.
+    // Vision's check is taken as done: none runs here.
+    VISION_CHECKED.store(true, Ordering::SeqCst);
+    let scratch = Scratch::new("worker-progress");
+    std::fs::create_dir(scratch.path("out")).unwrap();
+    let raw = Raw::from_json(&format!(
+        r#"{{"out_dir": {:?}, "spool_dir": {:?}, "readers": [], "name_model": null,
+            "min_free_mib": 1}}"#,
+        scratch.path("out"),
+        scratch.path("spool"),
+    ))
+    .unwrap();
+    let config = Config::resolve(raw, Some(&scratch.path("home"))).unwrap();
+    assert!(config.progress, "on by default");
+    let settings = Arc::new(config.job_settings().unwrap());
+    let scanner = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target = JobTarget {
+        addr: scanner.local_addr().unwrap(),
+    };
+    let hang_up = std::thread::spawn(move || drop(scanner.accept()));
+    let (daemon, inbox) = mpsc::channel();
+    daemon.send(job_line(&target)).unwrap();
+    // The input closes after the job: the worker ends after its end line.
+    drop(daemon);
+    let latest = Arc::new(Latest::new());
+    let mut out = AtEachLine {
+        latest: Arc::clone(&latest),
+        lines: Vec::new(),
+    };
+    let log: Arc<dyn Log> = Arc::new(Lines::default());
+    let stop = Arc::new(AtomicBool::new(false));
+    serve(
+        &config,
+        &settings,
+        &stop,
+        &log,
+        &inbox,
+        Some(&*latest as &dyn Sink),
+        &mut out,
+    );
+    hang_up.join().unwrap();
+    let [(line, sealed, next)] = &out.lines[..] else {
+        panic!("one line: {:?}", out.lines);
+    };
+    let Ok(FromWorker::End {
+        end: JobEnd::Done(result),
+        ..
+    }) = FromWorker::parse(line)
+    else {
+        panic!("not a job's end: {line}");
+    };
+    assert!(!result.is_finished(), "the scan failed: {result:?}");
+    assert!(*sealed, "sealed before the end line was written");
+    let last = next.expect("the terminal snapshot was there to take");
+    assert_eq!(last.generation, 1);
+    assert!(
+        matches!(
+            last.terminal.map(|t| t.outcome),
+            Some(Outcome::Attention(_))
+        ),
+        "{last:?}"
+    );
+    assert_eq!(latest.take(), None, "the live snapshot was dropped");
+}
 
 #[test]
 fn the_daemon_s_configuration_reaches_the_worker_exactly_as_resolved() {
@@ -36,6 +145,25 @@ fn the_daemon_s_configuration_reaches_the_worker_exactly_as_resolved() {
         parse_to_worker(&line).unwrap(),
         ToWorker::Config { log_file: None, .. }
     ));
+}
+
+#[test]
+fn every_configuration_carries_the_keys_that_need_protocol_3() {
+    // A default configuration, as the daemon sends it: `progress` and the
+    // `"failures"` word, which a worker of protocol 2 refuses. The protocol
+    // changed with them.
+    assert_eq!(PROTOCOL, 3);
+    let config = Config::resolve(Raw::default(), Some(Path::new("/Users/Shared/someone"))).unwrap();
+    let line = config_line(&config.to_json(), None);
+    let ToWorker::Config { config: text, .. } = parse_to_worker(&line).unwrap() else {
+        panic!("not the configuration")
+    };
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(value["progress"], serde_json::json!(true));
+    assert_eq!(value["notify"], serde_json::json!("failures"));
+    let hello: serde_json::Value =
+        serde_json::from_str(&FromWorker::Hello { protocol: PROTOCOL }.to_line()).unwrap();
+    assert_eq!(hello["protocol"], serde_json::json!(3));
 }
 
 #[test]
@@ -81,6 +209,14 @@ fn every_message_comes_back_as_it_was_sent() {
         FromWorker::End {
             end: JobEnd::Interrupted {
                 spool: PathBuf::from("/tmp/spool/20261206-143012"),
+                failed: false,
+            },
+            restart: None,
+        },
+        FromWorker::End {
+            end: JobEnd::Interrupted {
+                spool: PathBuf::from("/tmp/spool/20261206-143012"),
+                failed: true,
             },
             restart: None,
         },
@@ -90,6 +226,26 @@ fn every_message_comes_back_as_it_was_sent() {
         assert!(!line.contains('\n'), "one line: {line}");
         assert_eq!(FromWorker::parse(&line).unwrap(), message);
     }
+}
+
+#[test]
+fn a_clean_pause_keeps_its_line_and_only_a_failed_scan_says_so() {
+    let end = |failed| FromWorker::End {
+        end: JobEnd::Interrupted {
+            spool: PathBuf::from("/s/j"),
+            failed,
+        },
+        restart: None,
+    };
+    let clean = end(false).to_line();
+    assert!(!clean.contains("failed"), "{clean}");
+    assert!(end(true).to_line().contains(r#""failed":true"#));
+    // A line without the key (as a clean pause has always been written) is
+    // a clean pause.
+    assert_eq!(
+        FromWorker::parse(r#"{"type":"end","interrupted":"/s/j","restart":null}"#).unwrap(),
+        end(false)
+    );
 }
 
 #[test]
@@ -114,6 +270,7 @@ fn lines_that_are_not_messages_are_errors() {
         r#"{"type":"hello"}"#,
         r#"{"type":"end"}"#,
         r#"{"type":"end","result":{},"interrupted":"/x"}"#,
+        r#"{"type":"end","interrupted":"/x","failed":"yes"}"#,
         r#"{"type":"ready","refused":3}"#,
         r#"{"type":"surprise"}"#,
     ] {

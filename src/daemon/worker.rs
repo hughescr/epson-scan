@@ -48,6 +48,14 @@
 //! ended. If the daemon is gone (the worker has a new parent), the worker
 //! writes its remaining lines to the log file itself, as the daemon named it.
 //!
+//! # Progress
+//!
+//! With `progress` on, the worker observes each job, and each document
+//! start-up recovery processes, as one generation ([`crate::progress`]) into
+//! a [`Latest`] slot: the latest snapshot only, never waited on. A job's
+//! generation begins once the job has the lease and ends, with its outcome
+//! and a seal, before the job's end is sent.
+//!
 //! # A fresh process
 //!
 //! A job that abandoned a Vision read (its thread is stuck in Vision) or
@@ -59,11 +67,12 @@
 //! # The lines
 //!
 //! One JSON object per line, in both directions. From the worker:
-//! `{"type":"hello","protocol":2}` first (again after a restart for a
+//! `{"type":"hello","protocol":3}` first (again after a restart for a
 //! repair), `{"type":"ready","refused":null,"restart":null}` after the
 //! start-up work, and `{"type":"end",...}` after each job, with the job's
-//! result ([`crate::scan::outcome::wire`]) or the spool it left, and the
-//! reason it needs a fresh process, if it does. To the worker, only after a
+//! result ([`crate::scan::outcome::wire`]) or the spool it left (with
+//! `"failed":true` when its scan had failed before the stop was seen), and
+//! the reason it needs a fresh process, if it does. To the worker, only after a
 //! hello of this [`PROTOCOL`]: `{"type":"config","config":{...},"log_file":...}`
 //! (the configuration in the file's own format, [`config_line`]), then
 //! `{"type":"startup"}` or `{"type":"job","addr":"192.0.2.10:1865"}`.
@@ -90,14 +99,19 @@ use super::lease;
 use super::recover::recover;
 use super::{JobEnd, JobTarget, Log};
 use crate::config::{Config, Raw};
-use crate::notify::{Notice, Notifier};
+use crate::notify::{Notice, Notifier, NotifyMode};
 use crate::pipeline::cli::vision_recognize_until;
+use crate::progress::{Kind, Latest, Sink, Tracker};
 use crate::reader::ReadError;
 use crate::scan::outcome::wire;
 use crate::vision::{self, health};
 
-/// The version of the lines; a worker of another version is refused.
-pub const PROTOCOL: u64 = 2;
+/// The version of the lines; a worker of another version is refused. It
+/// changes with the configuration the daemon sends, not only with the
+/// messages: a worker reads that configuration strictly, so one of version 2
+/// would refuse the `progress` key and the `"failures"` value of `notify`
+/// that every configuration of version 3 carries.
+pub const PROTOCOL: u64 = 3;
 
 /// The command that runs a worker (`scand worker`).
 pub const COMMAND: &str = "worker";
@@ -154,11 +168,18 @@ impl FromWorker {
                 JobEnd::Done(result) => {
                     json!({"type": "end", "result": wire::to_json(result), "restart": restart})
                 }
-                JobEnd::Interrupted { spool } => json!({
-                    "type": "end",
-                    "interrupted": spool.to_string_lossy(),
-                    "restart": restart,
-                }),
+                JobEnd::Interrupted { spool, failed } => {
+                    let mut line = json!({
+                        "type": "end",
+                        "interrupted": spool.to_string_lossy(),
+                        "restart": restart,
+                    });
+                    // Only when set: a clean pause's line is as it was.
+                    if *failed {
+                        line["failed"] = Value::Bool(true);
+                    }
+                    line
+                }
             },
         };
         value.to_string()
@@ -193,6 +214,11 @@ impl FromWorker {
                     (Some(result), None) => JobEnd::Done(Box::new(wire::from_json(result)?)),
                     (None, Some(spool)) => JobEnd::Interrupted {
                         spool: PathBuf::from(spool),
+                        failed: match value.get("failed") {
+                            None | Some(Value::Null) => false,
+                            Some(Value::Bool(failed)) => *failed,
+                            Some(_) => return Err("failed is not true or false".to_owned()),
+                        },
                     },
                     _ => return Err("an end holds neither a result nor a spool".to_owned()),
                 };
@@ -459,25 +485,33 @@ pub fn run(args: &[OsString], env: &Env, out: &mut dyn Write, err: &mut dyn Writ
     if config.allow_damaged_vision {
         health::set_on_damage(health::OnDamage::Continue);
     }
-    serve(&config, &settings, &stop, &log, &inbox, out);
+    // What the jobs observe of their progress, for the menu bar item: the
+    // latest snapshot only.
+    // Nothing is observed with `progress` off.
+    let progress = config.progress.then(|| Arc::new(Latest::new()));
+    let sink = progress.as_deref().map(|latest| latest as &dyn Sink);
+    serve(&config, &settings, &stop, &log, &inbox, sink, out);
     0
 }
 
 /// Do what the daemon sends until the input closes, a stop comes, or a job
-/// or the start-up needs a fresh process.
+/// or the start-up needs a fresh process. `progress` (`None`: off) observes
+/// each job and each recovered document; a job's generation is ended and
+/// sealed before its end is sent.
 fn serve(
     config: &Config,
     settings: &Arc<JobSettings>,
     stop: &Arc<AtomicBool>,
     log: &Arc<dyn Log>,
     inbox: &mpsc::Receiver<String>,
+    progress: Option<&dyn Sink>,
     out: &mut dyn Write,
 ) {
     let lease_path = lease::worker_lease(&config.spool_dir);
     while let Some(line) = next_line(inbox, stop, None) {
         let (message, lease, restart) = match parse_to_worker(&line) {
             Ok(ToWorker::Startup) => {
-                let (ready, lease) = start_up(config, settings, stop, log, &lease_path);
+                let (ready, lease) = start_up(config, settings, stop, log, progress, &lease_path);
                 let Some(ready) = ready else {
                     // Stopped while it waited for the lease.
                     return;
@@ -489,7 +523,8 @@ fn serve(
                 (ready, lease, restart)
             }
             Ok(ToWorker::Job(target)) => {
-                let (end, restart, lease) = run_one(settings, stop, &target, log, &lease_path);
+                let (end, restart, lease) =
+                    run_one(settings, stop, &target, log, progress, &lease_path);
                 if let Some(why) = &restart {
                     log.line(&format!("the job worker ends after this job: {why}"));
                 }
@@ -548,6 +583,7 @@ fn start_up(
     settings: &Arc<JobSettings>,
     stop: &Arc<AtomicBool>,
     log: &Arc<dyn Log>,
+    progress: Option<&dyn Sink>,
     lease_path: &Path,
 ) -> (Option<FromWorker>, Option<lease::Held>) {
     let lease = match lease::take_waiting(lease_path, stop, None, |pid| {
@@ -580,6 +616,7 @@ fn start_up(
             &recognize,
             stop,
             &mut notifier,
+            progress,
             &**log,
         );
     }
@@ -589,12 +626,15 @@ fn start_up(
 
 /// One job, under the worker lease, with its readers and Vision getting
 /// ready while the scan runs. Returns the job's end, why the worker must end
-/// after it (if it must), and the lease.
+/// after it (if it must), and the lease. Its progress is one generation in
+/// `progress`, begun as the job begins (a job refused for the lease shows
+/// nothing) and ended, and sealed, with the job's end before it returns.
 fn run_one(
     settings: &Arc<JobSettings>,
     stop: &Arc<AtomicBool>,
     target: &JobTarget,
     log: &Arc<dyn Log>,
+    progress: Option<&dyn Sink>,
     lease_path: &Path,
 ) -> (JobEnd, Option<String>, Option<lease::Held>) {
     let held = match job_lease(lease_path, stop) {
@@ -604,6 +644,9 @@ fn run_one(
             return (refused_end(why), None, None);
         }
     };
+    // The elapsed time starts here, at the job's own start: not while the
+    // paper waited in the feeder or the job waited for a worker.
+    let tracker = Tracker::start_if(progress, Kind::Live);
     let mut scan_starts = || warm_up(settings, stop, log);
     let mut refused: Option<String> = None;
     let mut before_pages = || {
@@ -632,8 +675,12 @@ fn run_one(
         target,
         &mut scan_starts,
         &mut before_pages,
+        &tracker,
         &**log,
     );
+    // The outcome, then the seal: a display started late must not show a
+    // job whose end is already on its way to the daemon.
+    tracker.end(&end);
     let restart = refused.or_else(hang_reason);
     (end, restart, Some(held))
 }
@@ -713,7 +760,7 @@ fn hang_reason() -> Option<String> {
 /// worker). A model that stays damaged is logged and notified, and the
 /// daemon refuses every job before it scans until the model cache changes;
 /// the message is the error.
-fn check_at_start(notify: bool, log: &Arc<dyn Log>) -> Result<(), String> {
+fn check_at_start(notify: NotifyMode, log: &Arc<dyn Log>) -> Result<(), String> {
     let result = {
         let mut lines = LineLog::new(&**log);
         health::startup(&mut lines)

@@ -349,3 +349,128 @@ pub(crate) fn pdf_page_count(pdf: &[u8]) -> usize {
         .get_pages()
         .len()
 }
+
+/// Where the hex digits of the trailer's two `/ID` strings are in `pdf`, as
+/// the writer emits them (`/ID [<32 hex digits> <32 hex digits>]` in the
+/// last trailer, both the same random identifier): the only bytes that
+/// differ between two writes of one document. The XMP packet holds no
+/// identifier of its own (its `xpacket id` is a fixed constant).
+#[track_caller]
+fn trailer_ids(pdf: &[u8]) -> [std::ops::Range<usize>; 2] {
+    const DIGITS: usize = 32;
+    let find_last =
+        |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).rposition(|w| w == needle);
+    let trailer = find_last(pdf, b"\ntrailer\n").expect("a trailer");
+    let open = b"/ID [<";
+    let start =
+        trailer + find_last(&pdf[trailer..], open).expect("an /ID in the trailer") + open.len();
+    let first = start..start + DIGITS;
+    let between = b"> <";
+    let second = first.end + between.len()..first.end + between.len() + DIGITS;
+    assert_eq!(&pdf[first.end..second.start], between, "the /ID's form");
+    assert_eq!(&pdf[second.end..second.end + 2], b">]", "the /ID's form");
+    for range in [&first, &second] {
+        assert!(
+            pdf[range.clone()].iter().all(u8::is_ascii_hexdigit),
+            "the /ID's digits"
+        );
+    }
+    assert_eq!(pdf[first.clone()], pdf[second.clone()], "two identical ids");
+    [first, second]
+}
+
+/// Two PDFs are the same document: the same length, the same pages and
+/// text, and every byte the same but the digits of the random file
+/// identifier in the trailer's `/ID` ([`trailer_ids`]).
+#[track_caller]
+pub(crate) fn assert_same_pdf(a: &[u8], b: &[u8]) {
+    assert_eq!(a.len(), b.len());
+    let pages = pdf_page_count(a);
+    assert_eq!(pages, pdf_page_count(b));
+    for page in 1..=u32::try_from(pages).unwrap() {
+        assert_eq!(pdf_page_text(a, page), pdf_page_text(b, page));
+    }
+    let ids = trailer_ids(a);
+    assert_eq!(ids, trailer_ids(b), "the identifiers in the same place");
+    let masked = |pdf: &[u8]| {
+        let mut pdf = pdf.to_vec();
+        for range in ids.clone() {
+            pdf[range].fill(b'0');
+        }
+        pdf
+    };
+    let (a, b) = (masked(a), masked(b));
+    if let Some(at) = a.iter().zip(&b).position(|(x, y)| x != y) {
+        panic!(
+            "the PDFs differ beyond their random identifier, first at byte {at}: {:?} and {:?}",
+            String::from_utf8_lossy(&a[at.saturating_sub(16)..(at + 16).min(a.len())]),
+            String::from_utf8_lossy(&b[at.saturating_sub(16)..(at + 16).min(b.len())]),
+        );
+    }
+}
+
+mod same_pdf {
+    //! [`assert_same_pdf`] itself: only the identifier may differ.
+
+    use super::{TEXT_B, assert_same_pdf, trailer_ids};
+    use crate::pdf::{Page, PdfWriter};
+
+    fn one_page() -> Vec<u8> {
+        let mut writer = PdfWriter::new(Vec::new()).unwrap();
+        writer
+            .add_page(&Page {
+                jpeg: TEXT_B,
+                dpi: 300.0,
+                lines: &[],
+            })
+            .unwrap();
+        writer.finish().unwrap()
+    }
+
+    /// `pdf` with every byte of `range` replaced by the next hex digit.
+    fn bumped(pdf: &[u8], range: std::ops::Range<usize>) -> Vec<u8> {
+        let mut pdf = pdf.to_vec();
+        for byte in &mut pdf[range] {
+            *byte = if *byte == b'f' { b'0' } else { *byte + 1 };
+            if *byte == b':' {
+                *byte = b'a';
+            }
+        }
+        pdf
+    }
+
+    #[test]
+    fn two_documents_that_differ_only_in_their_identifier_are_the_same() {
+        let a = one_page();
+        let [first, second] = trailer_ids(&a);
+        let b = bumped(&bumped(&a, first), second);
+        assert_ne!(a, b);
+        assert_same_pdf(&a, &b);
+    }
+
+    #[test]
+    #[should_panic(expected = "differ beyond their random identifier")]
+    fn a_changed_media_box_digit_is_a_different_document() {
+        let a = one_page();
+        let box_at = a
+            .windows(b"/MediaBox [".len())
+            .position(|w| w == b"/MediaBox [")
+            .expect("a media box");
+        let digit = box_at
+            + a[box_at..]
+                .iter()
+                .position(|&b| (b'1'..=b'8').contains(&b))
+                .unwrap();
+        let mut b = a.clone();
+        b[digit] += 1;
+        assert_same_pdf(&a, &b);
+    }
+
+    #[test]
+    #[should_panic(expected = "two identical ids")]
+    fn an_identifier_changed_in_one_string_only_is_not_the_writer_s() {
+        let a = one_page();
+        let [first, _] = trailer_ids(&a);
+        assert_same_pdf(&a, &bumped(&a, first));
+    }
+}

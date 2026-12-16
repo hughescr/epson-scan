@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use super::{Config, ConfigError, DaemonArgs, Raw, load, parse_flags};
 use crate::namegen::NameContext;
+use crate::notify::NotifyMode;
 use crate::scan::job::{BlankCheck, OnFailure};
 use crate::testdir::Scratch;
 use crate::tiebreak::Context;
@@ -174,7 +175,10 @@ fn with_no_file_and_no_flags_the_defaults_are_the_scan_defaults_below_home() {
     assert_eq!(c.dpi, 300);
     assert_eq!(c.settle, Duration::from_secs(2));
     assert_eq!(c.appear_settle, Duration::ZERO);
-    assert!(!c.notify);
+    // Failure-only notices and the progress item, for new and existing
+    // installations alike.
+    assert_eq!(c.notify, NotifyMode::Failures);
+    assert!(c.progress);
     assert!(c.readers.is_empty() && c.tiebreaks.is_empty());
     assert_eq!(c.tiebreak_context, Context::Document);
     assert!(
@@ -260,6 +264,7 @@ fn the_file_sets_every_documented_option() {
             "settle_seconds": 7.5,
             "appear_settle_seconds": 1.5,
             "notify": true,
+            "progress": false,
             "workers": 4,
             "reader_timeout_seconds": 60,
             "allow_remote_readers": false,
@@ -304,7 +309,8 @@ fn the_file_sets_every_documented_option() {
     assert_eq!(c.dpi, 600);
     assert_eq!(c.settle, Duration::from_millis(7500));
     assert_eq!(c.appear_settle, Duration::from_millis(1500));
-    assert!(c.notify);
+    assert_eq!(c.notify, NotifyMode::Full);
+    assert!(!c.progress);
     assert_eq!(c.workers, 4);
     assert_eq!(c.reader_timeout, Duration::from_secs(60));
     assert_eq!(c.name_model.as_deref(), Some("claude:haiku"));
@@ -402,6 +408,13 @@ fn values_of_the_wrong_type_or_range_name_their_key() {
         (r#"{"settle_seconds": "5"}"#, "settle_seconds"),
         (r#"{"notify": "yes"}"#, "notify"),
         (r#"{"notify": 1}"#, "notify"),
+        (r#"{"notify": "Failures"}"#, "notify"),
+        (r#"{"notify": "full"}"#, "notify"),
+        (r#"{"notify": null}"#, "notify"),
+        (r#"{"notify": ["failures"]}"#, "notify"),
+        (r#"{"progress": "true"}"#, "progress"),
+        (r#"{"progress": 1}"#, "progress"),
+        (r#"{"progress": null}"#, "progress"),
         (r#"{"readers": "lmstudio:x"}"#, "readers"),
         (r#"{"readers": [1]}"#, "readers"),
         (r#"{"readers": ["nonsense"]}"#, "readers"),
@@ -540,7 +553,7 @@ fn flags_override_the_file_and_the_file_overrides_the_defaults() {
     assert_eq!(c.dpi, 200);
     assert_eq!(c.settle, Duration::from_millis(2500));
     assert_eq!(c.appear_settle, Duration::from_millis(500));
-    assert!(!c.notify, "--no-notify beats the file");
+    assert_eq!(c.notify, NotifyMode::Off, "--no-notify beats the file");
     assert_eq!(
         c.readers,
         ["lmstudio:c"],
@@ -558,12 +571,127 @@ fn flags_override_the_file_and_the_file_overrides_the_defaults() {
     // Untouched settings keep the file's, then the defaults.
     let c = load(&flags(&["--dpi", "300"]), Some(&home)).unwrap();
     assert_eq!(c.readers, ["lmstudio:a", "lmstudio:b"]);
-    assert!(c.notify);
+    assert_eq!(c.notify, NotifyMode::Full);
     assert_eq!(c.settle, Duration::from_secs(9));
     assert_eq!(
         c.spool_dir,
         home.join("Library/Application Support/scand/spool")
     );
+}
+
+/// `c` printed (`--print-config`) and sent to a job worker
+/// (`worker::config_line`) reads back to `c` both ways.
+fn assert_round_trips(c: &Config, home: &Path) {
+    let text = c.to_json();
+    let printed = Raw::from_json(&text)
+        .and_then(|raw| Config::resolve(raw, Some(home)))
+        .unwrap_or_else(|e| panic!("{e}\n{text}"));
+    assert_eq!(&printed, c, "{text}");
+    let line = crate::daemon::worker::config_line(&text, None);
+    let crate::daemon::worker::ToWorker::Config { config, .. } =
+        crate::daemon::worker::parse_to_worker(&line).unwrap()
+    else {
+        panic!("not a configuration line: {line}")
+    };
+    let sent = Raw::from_json(&config)
+        .and_then(|raw| Config::resolve(raw, Some(home)))
+        .unwrap_or_else(|e| panic!("{e}\n{config}"));
+    assert_eq!(&sent, c, "{config}");
+}
+
+#[test]
+fn notify_has_three_modes_progress_is_on_unless_turned_off_and_flags_win() {
+    use NotifyMode::{Failures, Full, Off};
+    let dir = Scratch::new("cfg-notify");
+    let home = home(&dir);
+    let file = home.join(super::CONFIG_RELATIVE);
+    for (text, args, notify, progress) in [
+        // No file, an empty one, or the explicit word: failure-only notices.
+        (None, &[][..], Failures, true),
+        (Some("{}"), &[], Failures, true),
+        (Some(r#"{"notify": "failures"}"#), &[], Failures, true),
+        (Some(r#"{"notify": false}"#), &[], Off, true),
+        (Some(r#"{"notify": true}"#), &[], Full, true),
+        // The two keys are independent.
+        (Some(r#"{"progress": false}"#), &[], Failures, false),
+        (Some(r#"{"progress": true}"#), &[], Failures, true),
+        (
+            Some(r#"{"progress": false, "notify": "failures"}"#),
+            &[],
+            Failures,
+            false,
+        ),
+        (
+            Some(r#"{"progress": false, "notify": true}"#),
+            &[],
+            Full,
+            false,
+        ),
+        // Flags override the file.
+        (None, &["--notify"], Full, true),
+        (None, &["--no-notify"], Off, true),
+        (Some(r#"{"notify": false}"#), &["--notify"], Full, true),
+        (
+            Some(r#"{"notify": "failures"}"#),
+            &["--no-notify"],
+            Off,
+            true,
+        ),
+        (Some(r#"{"notify": true}"#), &["--no-notify"], Off, true),
+        (
+            Some(r#"{"notify": "failures", "progress": false}"#),
+            &["--notify"],
+            Full,
+            false,
+        ),
+    ] {
+        match text {
+            Some(text) => write_config(&home, text),
+            None => {
+                let _ = fs::remove_file(&file);
+            }
+        }
+        let c = load(&flags(args), Some(&home)).unwrap();
+        assert_eq!(
+            (c.notify, c.progress),
+            (notify, progress),
+            "{text:?} {args:?}"
+        );
+        assert_round_trips(&c, &home);
+        let printed: serde_json::Value = serde_json::from_str(&c.to_json()).unwrap();
+        assert_eq!(
+            printed["notify"],
+            match notify {
+                Off => serde_json::json!(false),
+                Failures => serde_json::json!("failures"),
+                Full => serde_json::json!(true),
+            },
+            "{text:?} {args:?}"
+        );
+        assert_eq!(printed["progress"], serde_json::json!(progress));
+    }
+    // Both flags together stay an error; there is no progress flag.
+    assert!(flag_error(&["--no-notify", "--notify"]).contains("--notify"));
+    assert!(flag_error(&["--progress"]).contains("--progress"));
+    assert!(flag_error(&["--no-progress"]).contains("--no-progress"));
+}
+
+#[test]
+fn a_file_printed_by_an_earlier_version_keeps_its_notices_off() {
+    // Version 1.0 printed every key with `"notify": false`, which then meant
+    // the default; it now means no notices. It has no `progress`.
+    let dir = Scratch::new("cfg-old-print");
+    let home = home(&dir);
+    let current = load(&flags(&[]), Some(&home)).unwrap();
+    let mut old: serde_json::Value = serde_json::from_str(&current.to_json()).unwrap();
+    let object = old.as_object_mut().unwrap();
+    object.remove("progress");
+    object.insert("notify".to_owned(), serde_json::json!(false));
+    write_config(&home, &old.to_string());
+    let c = load(&flags(&[]), Some(&home)).unwrap();
+    assert_eq!(c.notify, NotifyMode::Off);
+    assert!(c.progress, "an absent progress key is on");
+    assert_round_trips(&c, &home);
 }
 
 #[test]
@@ -731,7 +859,7 @@ fn every_daemon_flag_parses() {
     assert_eq!((f.escl_port, f.esci2_port), (Some(8443), Some(1866)));
     assert_eq!(f.settle_seconds, Some(3.0));
     assert_eq!(f.appear_settle_seconds, Some(0.0));
-    assert_eq!(f.notify, Some(true));
+    assert_eq!(f.notify, Some(NotifyMode::Full));
     assert_eq!(f.scanner_name.as_deref(), Some("Epson"));
     assert_eq!(
         f.readers.as_deref(),
@@ -829,6 +957,7 @@ fn flag_values_are_checked_like_file_values_when_resolved() {
 // ---- the printed form ---------------------------------------------------------------------------------
 
 #[test]
+#[allow(clippy::too_many_lines)] // one flat table of keys
 fn the_printed_configuration_is_json_in_the_files_own_format_and_loads_back_the_same() {
     let dir = Scratch::new("cfg-print");
     let home = home(&dir);
@@ -854,6 +983,7 @@ fn the_printed_configuration_is_json_in_the_files_own_format_and_loads_back_the_
         "settle_seconds",
         "appear_settle_seconds",
         "notify",
+        "progress",
         "workers",
         "reader_timeout_seconds",
         "allow_remote_readers",
@@ -898,7 +1028,9 @@ fn the_printed_configuration_is_json_in_the_files_own_format_and_loads_back_the_
     ] {
         assert!(object.contains_key(key), "{key} missing from {text}");
     }
-    assert_eq!(object.len(), 51, "{text}");
+    assert_eq!(object.len(), 52, "{text}");
+    assert_eq!(object["notify"], serde_json::json!(true));
+    assert_eq!(object["progress"], serde_json::json!(true));
     assert_eq!(object["idle_unload_seconds"], serde_json::json!(60));
     assert_eq!(
         object["ovis_spec"],

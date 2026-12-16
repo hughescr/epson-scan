@@ -1,17 +1,34 @@
 //! Telling the owner what happened.
 //!
 //! One small trait, [`Notifier`], two implementations: [`LogNotifier`] (a
-//! line in the log, always on) and [`MacNotifier`] (a macOS user
-//! notification through `osascript`, opt-in with `--notify`). The text of a
-//! notice is fixed and chosen from what happened ([`Notice::text`]); the only
-//! variable part is the published document's file name. Never document
-//! text, with one exception: a file name a model wrote from the document
-//! (`--name-model`) is shown in the opt-in macOS notification, and the log
-//! line shows [`HIDDEN_NAME`] in its place ([`Notice::log_text`]).
-//! A notification is shown on the lock screen.
+//! line in the log, always on, for every notice but the failure-only ones)
+//! and [`MacNotifier`] (a macOS user notification through `osascript`).
+//! Which notices reach Notification Centre is the `notify` setting, a
+//! [`NotifyMode`]:
 //!
-//! `DESIGN.md` notes that real notifications may need an app bundle; this is
-//! the `osascript` stand-in until then, and nothing here builds a bundle.
+//! * [`NotifyMode::Failures`], the default: only the failure-only notices
+//!   ([`Notice::Attention`], and a damaged Vision model's), each titled
+//!   [`FAILURE_TITLE`] with one fixed sentence ([`Attention::text`]).
+//!   Nothing in them comes from a document, a path, an error or the
+//!   network: no file name, no page text, no job identifier.
+//! * [`NotifyMode::Full`] (`--notify`): the full notices, whose text is
+//!   fixed and chosen from what happened ([`Notice::text`]) with one
+//!   variable part, the published document's file name. Never document
+//!   text, with one exception: a file name a model wrote from the document
+//!   (`--name-model`) is shown in the opt-in macOS notification, and the log
+//!   line shows [`HIDDEN_NAME`] in its place ([`Notice::log_text`]). An
+//!   outcome that needs attention and has no full notice of its own (a
+//!   quarantined job, a service that could not start, a job told at a stop)
+//!   is shown as its failure-only notice; one outcome is never shown twice.
+//! * [`NotifyMode::Off`] (`--no-notify`): none.
+//!
+//! [`notification`] is the whole rule. A notification can be shown on the lock
+//! screen, and macOS may hold it back (Focus, a refused permission).
+//!
+//! What needs attention is decided from the typed job result
+//! ([`attention`]), never from the text of a notice. `DESIGN.md` notes that
+//! real notifications may need an app bundle; this is the `osascript`
+//! stand-in until then, and nothing here builds a bundle.
 
 use std::io;
 use std::process::{Command, Stdio};
@@ -19,14 +36,174 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::daemon::Log;
+use crate::daemon::jobs::is_lost;
 pub use crate::scan::outcome::HIDDEN_NAME;
+use crate::scan::outcome::{Document, Failure, JobResult, NoDocument, ScanEnd};
 use crate::trigger::NotifyReason;
+
+/// Which notices reach Notification Centre (the `notify` setting).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotifyMode {
+    /// None (`false`, `--no-notify`).
+    Off,
+    /// The fixed, name-free failure notices only (`"failures"`, or no
+    /// setting): the default.
+    Failures,
+    /// The full notices, a model-written file name included (`true`,
+    /// `--notify`). Never a default.
+    Full,
+}
+
+impl NotifyMode {
+    /// The mode when nothing sets one.
+    pub const DEFAULT: Self = Self::Failures;
+}
+
+/// The title of every failure-only notice.
+pub const FAILURE_TITLE: &str = "scand";
+
+/// What a failure-only notice says: one fixed sentence per kind of outcome
+/// that needs the owner's attention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Attention {
+    /// The job never reached the scanner, or the scanner refused it (no
+    /// worker, a refused dispatch, not set up, unreachable, busy).
+    CouldNotStart,
+    /// An incomplete PDF was published (the scan ended early, the Stop
+    /// button included).
+    IncompletePdf,
+    /// Every side was blank: nothing was published.
+    AllBlank,
+    /// The failure policy kept the pages and published nothing.
+    KeptNoPdf,
+    /// No usable side was scanned.
+    NoPagesScanned,
+    /// The scan, its processing or its publication failed otherwise (a
+    /// Vision read that did not answer included).
+    DidNotFinish,
+    /// The worker was lost during the job: whether a PDF was published is
+    /// not known.
+    Interrupted,
+    /// Processing was left for the next start (sent only when the job also
+    /// left paper in the feeder, with the instruction to empty it).
+    Paused,
+    /// Start-up recovery found jobs whose processing stopped the program too
+    /// many times: they are set aside and not tried again.
+    Quarantined,
+    /// The service's start-up failed every try.
+    ServiceFailed,
+    /// Apple Vision's model failed its check and the repairs: jobs are
+    /// refused.
+    VisionDamaged,
+}
+
+impl Attention {
+    /// The notice's fixed sentence.
+    #[must_use]
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::CouldNotStart => "Could not start scan. Check the scanner and scand status.",
+            Self::IncompletePdf => "Incomplete PDF saved. Check for missing pages.",
+            Self::AllBlank => "No PDF saved. All pages were classified as blank.",
+            Self::KeptNoPdf => "Pages kept; no PDF saved.",
+            Self::NoPagesScanned => "No pages scanned.",
+            Self::DidNotFinish => "Scan did not finish. Check scand status.",
+            Self::Interrupted => "Scan interrupted. Check for a PDF before rescanning.",
+            Self::Paused => "Processing paused until restart.",
+            Self::Quarantined => {
+                "A scan was set aside after repeated failures. Check scand status."
+            }
+            Self::ServiceFailed => "The scanning service could not start. Check scand status.",
+            Self::VisionDamaged => {
+                "Scans are refused: Apple Vision's text model is damaged. Run scand doctor --repair."
+            }
+        }
+    }
+}
+
+/// The instruction added when the failed job left paper in the feeder (the
+/// trigger is `Blocked`).
+pub const EMPTY_THE_FEEDER: &str = "Empty the feeder before reloading.";
+
+/// A failure-only notice's body: the sentence of `what`, and the feeder
+/// instruction when `blocked`.
+#[must_use]
+pub fn failure_text(what: Attention, blocked: bool) -> String {
+    if blocked {
+        format!("{} {EMPTY_THE_FEEDER}", what.text())
+    } else {
+        what.text().to_owned()
+    }
+}
+
+/// Whether `result` only left its processing for the next start (a stop at
+/// a phase boundary) after a scan that raised no error of its own: not a
+/// failure. A failed scan whose processing was also left is a failure.
+#[must_use]
+pub fn is_deferral(result: &JobResult) -> bool {
+    matches!(
+        result.document,
+        Document::NotPublished(NoDocument::Deferred)
+    ) && matches!(
+        result.scan,
+        // A recovered job's earlier interruption is no new error.
+        ScanEnd::Complete | ScanEnd::Failed(Failure::Interrupted)
+    )
+}
+
+/// What a job's (or a recovered job's) result needs the owner to know, as a
+/// failure-only notice; `None` for a complete publication (a fallback name
+/// included), an empty feeder and a deferral ([`is_deferral`]).
+#[must_use]
+pub fn attention(result: &JobResult) -> Option<Attention> {
+    if is_lost(result) {
+        return Some(Attention::Interrupted);
+    }
+    if is_deferral(result) {
+        return None;
+    }
+    match (&result.scan, &result.document) {
+        (_, Document::Published { incomplete, .. }) => {
+            incomplete.then_some(Attention::IncompletePdf)
+        }
+        (ScanEnd::EmptyFeeder, _) => None,
+        (ScanEnd::Failed(Failure::NotStarted(_) | Failure::Unreachable(_) | Failure::Busy), _) => {
+            Some(Attention::CouldNotStart)
+        }
+        (_, Document::NotPublished(NoDocument::AllBlank)) => Some(Attention::AllBlank),
+        (_, Document::NotPublished(NoDocument::KeptByPolicy)) => Some(Attention::KeptNoPdf),
+        (_, Document::NotPublished(NoDocument::NothingScanned)) => Some(Attention::NoPagesScanned),
+        (
+            _,
+            Document::NotPublished(
+                NoDocument::Failed(_) | NoDocument::VisionTimeout(_) | NoDocument::Deferred,
+            ),
+        ) => Some(Attention::DidNotFinish),
+    }
+}
 
 /// Something worth telling the owner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Notice {
     /// The state machine asked for a notification.
     Trigger(NotifyReason),
+    /// The state machine asked for a notification for an end that is no
+    /// failure: a job that only left its processing for the next start
+    /// ([`is_deferral`]), or a dispatch that the service's stop held back.
+    /// Logged as [`Notice::Trigger`] is, never shown.
+    TriggerDeferred(NotifyReason),
+    /// The failure-only notice of an outcome: `what` happened; `blocked`:
+    /// the job left paper in the feeder and no scan starts until it is
+    /// emptied; `covered`: the same outcome was also sent as a full notice
+    /// that full mode shows (a publication's, a failed recovery's, or the
+    /// trigger's [`Notice::Trigger`]). Not logged (the log has the job's own
+    /// lines). Shown in the failure-only mode, and in full mode only when it
+    /// is not `covered` ([`notification`]).
+    Attention {
+        what: Attention,
+        blocked: bool,
+        covered: bool,
+    },
     /// A document was published.
     Published {
         /// The file name (without directory).
@@ -76,7 +253,8 @@ impl Notice {
     #[must_use]
     pub fn title(&self) -> &'static str {
         match self {
-            Self::Trigger(_) => "Scan failed",
+            Self::Trigger(_) | Self::TriggerDeferred(_) => "Scan failed",
+            Self::Attention { .. } => FAILURE_TITLE,
             Self::Published {
                 incomplete: false, ..
             } => "Scan saved",
@@ -114,6 +292,8 @@ impl Notice {
             }
         };
         match self {
+            Self::TriggerDeferred(reason) => Self::Trigger(*reason).body(for_log),
+            Self::Attention { what, blocked, .. } => failure_text(*what, *blocked),
             Self::Trigger(NotifyReason::JobFailedPaperRemains) => {
                 "The scan failed and paper is still in the feeder. \
                  Check the feeder for a jam, then try again."
@@ -191,6 +371,12 @@ impl LogNotifier {
 
 impl Notifier for LogNotifier {
     fn notify(&mut self, notice: &Notice) {
+        // A failure-only notice repeats what the job's own lines say, and is
+        // sent in every mode: logged, it would claim a notification that
+        // `notify` may have turned off.
+        if matches!(notice, Notice::Attention { .. }) {
+            return;
+        }
         self.log.line(&format!(
             "notice: {}: {}",
             notice.title(),
@@ -219,19 +405,58 @@ pub fn osascript_args(title: &str, body: &str) -> Vec<String> {
     .collect()
 }
 
+/// The title and body Notification Centre shows for `notice` in `mode`, or
+/// `None` when that mode shows nothing for it:
+///
+/// * `Off`: nothing.
+/// * `Failures`: the failure-only notices, and a fixed failure-only text for
+///   a damaged Vision model; nothing else (a publication, a trigger's
+///   notice).
+/// * `Full`: every full notice but [`Notice::TriggerDeferred`], and the
+///   failure-only notice of an outcome that has no full notice it shows
+///   (not `covered`: a quarantined job, a service that could not start, a
+///   job's end told at a stop, a recovery that ended blank or kept, the
+///   paused notice of a blocked feeder in place of the trigger notice it
+///   holds back). So each outcome is shown once.
+#[must_use]
+pub fn notification(mode: NotifyMode, notice: &Notice) -> Option<(&'static str, String)> {
+    match (mode, notice) {
+        (NotifyMode::Failures, Notice::Attention { what, blocked, .. })
+        | (
+            NotifyMode::Full,
+            Notice::Attention {
+                what,
+                blocked,
+                covered: false,
+            },
+        ) => Some((FAILURE_TITLE, failure_text(*what, *blocked))),
+        (NotifyMode::Failures, Notice::VisionDamaged) => {
+            Some((FAILURE_TITLE, failure_text(Attention::VisionDamaged, false)))
+        }
+        (
+            NotifyMode::Full,
+            Notice::Attention { covered: true, .. } | Notice::TriggerDeferred(_),
+        )
+        | (NotifyMode::Failures | NotifyMode::Off, _) => None,
+        (NotifyMode::Full, notice) => Some((notice.title(), notice.text())),
+    }
+}
+
 /// Runs `osascript` with these arguments.
 pub type RunOsascript = Box<dyn FnMut(&[String]) -> io::Result<()> + Send>;
 
-/// Posts a macOS user notification through `osascript`.
+/// Posts a macOS user notification through `osascript`, for the notices its
+/// mode shows ([`notification`]).
 pub struct MacNotifier {
+    mode: NotifyMode,
     run: RunOsascript,
     log: Arc<dyn Log>,
 }
 
 impl MacNotifier {
     #[must_use]
-    pub fn new(run: RunOsascript, log: Arc<dyn Log>) -> Self {
-        Self { run, log }
+    pub fn new(mode: NotifyMode, run: RunOsascript, log: Arc<dyn Log>) -> Self {
+        Self { mode, run, log }
     }
 
     /// The real runner: spawns `/usr/bin/osascript` and reaps it on a
@@ -266,7 +491,10 @@ const OSASCRIPT_LIMIT: Duration = Duration::from_secs(15);
 
 impl Notifier for MacNotifier {
     fn notify(&mut self, notice: &Notice) {
-        let args = osascript_args(notice.title(), &notice.text());
+        let Some((title, body)) = notification(self.mode, notice) else {
+            return;
+        };
+        let args = osascript_args(title, &body);
         if let Err(e) = (self.run)(&args) {
             // Only the error's kind: never the text.
             self.log

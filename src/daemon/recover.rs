@@ -39,6 +39,19 @@
 //!
 //! Log lines show a file name that a model wrote (or one whose source the
 //! manifest does not record) as its folder and `<named by model>`.
+//!
+//! Each job that is processed (not one its failure policy only keeps) is one
+//! generation of the job worker's progress ([`crate::progress`]), begun once
+//! it is found eligible and ended before the next job is looked at: Reading,
+//! with the sheets its reopened manifest pairs, then processing's own steps;
+//! never naming.
+//!
+//! Each finished job is notified: its full notice ([`Notice::Recovered`] or
+//! [`Notice::RecoveryFailed`]) and, when its outcome needs attention, its
+//! failure-only notice ([`crate::notify::attention`]), which says whether a
+//! full notice told the same outcome (an all-blank or kept job has none).
+//! Quarantined jobs get one failure-only notice per run, however many there
+//! are.
 
 use std::fs;
 use std::io;
@@ -47,11 +60,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::jobs::{JobSettings, LineLog};
 use super::{Log, summarise};
-use crate::notify::{Notice, Notifier};
+use crate::notify::{self, Attention, Notice, Notifier};
 use crate::pipeline::cli::Recognize;
+use crate::progress::{Kind, Sink, Tracker};
 use crate::publish::{check_private_dir, current_uid, file_matches, sync_dir};
 use crate::scan::acquire::Acquired;
-use crate::scan::job::{Settings, finish};
+use crate::scan::job::{Settings, finish, kept_by_policy};
 use crate::scan::name::NoSuggestion;
 use crate::scan::outcome::{
     Document, Failure, JobResult, Link, NoDocument, ScanEnd, ScannerStatus, log_path,
@@ -108,12 +122,15 @@ impl Report {
 }
 
 /// Finish the jobs left in `spool_root`. See the module documentation.
+/// `progress` (`None`: progress is off) observes each document that is
+/// processed, one generation each ([`crate::progress`]).
 pub fn recover(
     spool_root: &Path,
     settings: &JobSettings,
     recognize: Recognize<'_>,
     stop: &AtomicBool,
     notifier: &mut dyn Notifier,
+    progress: Option<&dyn Sink>,
     log: &dyn Log,
 ) -> Report {
     let mut report = Report::default();
@@ -151,7 +168,25 @@ pub fn recover(
             log.line("recovery: stopping; the jobs not yet looked at wait for the next start");
             break;
         }
-        recover_one(&dir, settings, recognize, stop, notifier, log, &mut report);
+        recover_one(
+            &dir,
+            settings,
+            recognize,
+            stop,
+            notifier,
+            progress,
+            log,
+            &mut report,
+        );
+    }
+    // One notice for this start, however many are set aside: the manifest
+    // counts attempts, not notices, so a later start says it again.
+    if !report.quarantined.is_empty() {
+        notifier.notify(&Notice::Attention {
+            what: Attention::Quarantined,
+            blocked: false,
+            covered: false,
+        });
     }
     if !report.is_empty() {
         log.line(&format!(
@@ -356,12 +391,14 @@ fn remove_empty(spool: Spool, dir: &Path, log: &dyn Log, report: &mut Report) {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // `recover`'s, and the report it fills
 fn recover_one(
     dir: &Path,
     settings: &JobSettings,
     recognize: Recognize<'_>,
     stop: &AtomicBool,
     notifier: &mut dyn Notifier,
+    progress: Option<&dyn Sink>,
     log: &dyn Log,
     report: &mut Report,
 ) {
@@ -428,8 +465,20 @@ fn recover_one(
         },
         warnings: Vec::new(),
     };
+    // A display generation of its own only for a document that is now
+    // processed: not for one its failure policy only keeps, nor at a stop
+    // (processing would leave it at once).
+    let kept = kept_by_policy(&acquired.end, manifest.info.on_failure);
+    let tracker = if kept || stop.load(Ordering::SeqCst) {
+        Tracker::off()
+    } else {
+        Tracker::start_if(progress, Kind::Recovery)
+    };
+    // Reading, with the sheets the reopened manifest pairs.
+    tracker.resuming(&spool.manifest().sides);
     let job_settings = Settings {
         stop: Some(stop),
+        progress: Some(&tracker),
         ..settings.recovery_settings(&manifest.info, f64::from(manifest.params.dpi))
     };
     let mut lines = LineLog::new(log);
@@ -443,30 +492,51 @@ fn recover_one(
         &mut lines,
     );
     drop(lines);
+    // Ended (and sealed) before the next document begins.
+    tracker.end_result(&result);
     log.line(&format!("recovery: {}", summarise(&result)));
-    match &result.document {
+    tell(&result, notifier);
+    report.recovered.push(Recovered {
+        job_dir: dir.to_path_buf(),
+        result,
+    });
+}
+
+/// The notices of a recovered job: the full notice of its document or of
+/// its failure, and its failure-only notice if it needs attention
+/// ([`notify::attention`]; a stopped attempt is paused, not failed).
+fn tell(result: &JobResult, notifier: &mut dyn Notifier) {
+    // Whether a full notice tells this outcome (full mode shows it alone).
+    let covered = match &result.document {
         Document::Published {
             path,
             pages,
             incomplete,
             model_named,
-        } => notifier.notify(&Notice::Recovered {
-            name: path
-                .file_name()
-                .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
-            pages: *pages,
-            incomplete: *incomplete,
-            model_named: *model_named,
-        }),
+        } => {
+            notifier.notify(&Notice::Recovered {
+                name: path
+                    .file_name()
+                    .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+                pages: *pages,
+                incomplete: *incomplete,
+                model_named: *model_named,
+            });
+            true
+        }
         Document::NotPublished(NoDocument::Failed(_) | NoDocument::VisionTimeout(_)) => {
             notifier.notify(&Notice::RecoveryFailed);
+            true
         }
-        Document::NotPublished(_) => {}
+        Document::NotPublished(_) => false,
+    };
+    if let Some(what) = notify::attention(result) {
+        notifier.notify(&Notice::Attention {
+            what,
+            blocked: false,
+            covered,
+        });
     }
-    report.recovered.push(Recovered {
-        job_dir: dir.to_path_buf(),
-        result,
-    });
 }
 
 #[cfg(test)]

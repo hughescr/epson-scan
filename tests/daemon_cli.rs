@@ -95,7 +95,8 @@ fn print_config_shows_the_defaults_below_home_and_creates_nothing() {
     assert_eq!(json["settle_seconds"], 2.0);
     assert_eq!(json["appear_settle_seconds"], 0.0);
     assert_eq!(json["dpi"], 300);
-    assert_eq!(json["notify"], false);
+    assert_eq!(json["notify"], "failures");
+    assert_eq!(json["progress"], true);
     assert!(
         home.names().is_empty(),
         "printing the configuration wrote nothing"
@@ -486,10 +487,13 @@ impl Worker {
         let hello: serde_json::Value =
             serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
         assert_eq!(hello["type"], "hello");
-        assert_eq!(hello["protocol"], 2);
+        assert_eq!(hello["protocol"], 3);
+        // No notices and no progress item: a test never posts a
+        // notification.
         let config = serde_json::json!({
             "type": "config",
-            "config": {"out_dir": out_dir, "spool_dir": spool, "name_model": null},
+            "config": {"out_dir": out_dir, "spool_dir": spool, "name_model": null,
+                       "notify": false, "progress": false},
             "log_file": null,
         });
         writeln!(stdin, "{config}").unwrap();
@@ -737,6 +741,7 @@ fn a_daemon_refuses_to_start_while_another_holds_the_spool() {
         &home,
         &[
             "daemon",
+            "--no-notify",
             "--scanner-address",
             "127.0.0.1",
             "--escl-port",
@@ -771,6 +776,7 @@ fn the_daemon_writes_its_own_log_file_owner_only_and_refuses_a_link() {
     let args = |log: &Path| {
         vec![
             "daemon".to_owned(),
+            "--no-notify".to_owned(),
             "--observe-only".to_owned(),
             "--scanner-address".to_owned(),
             "127.0.0.1".to_owned(),
@@ -864,6 +870,7 @@ fn a_daemon_that_cannot_write_its_output_directory_says_so_and_exits_1() {
         &home,
         &[
             "daemon",
+            "--no-notify",
             "--scanner-address",
             "127.0.0.1",
             "--escl-port",
@@ -978,6 +985,7 @@ fn observe_only_prints_the_transitions_and_never_starts_a_job_or_writes_a_scan_d
         &home,
         &[
             "daemon",
+            "--no-notify",
             "--observe-only",
             "--scanner-address",
             "127.0.0.1",

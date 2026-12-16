@@ -56,6 +56,21 @@
 //! ([`FORCED_POLL_SPACING`]), and the next poll is timed from when the
 //! previous one ended. The stop flag is checked again just before a job is
 //! dispatched.
+//!
+//! # Notices
+//!
+//! A published document is announced when its job's end is taken
+//! ([`Notice::Published`]); the trigger's `Notify` action is
+//! [`Notice::Trigger`] ([`Notice::TriggerDeferred`] for a job that only left
+//! its processing for the next start, and for a dispatch the stop held
+//! back). The one failure-only notice of a job's end ([`Notice::Attention`])
+//! is sent once the machine has heard of that end, so it can say whether
+//! the feeder must be emptied; a job end the machine never heard of before
+//! the loop stopped is told without that, and so is the scan error of a job
+//! that stopped after its scan ([`JobEnd::Interrupted`] with `failed`). It
+//! says whether a full notice of the same outcome went out (`covered`).
+//! Which of them reach Notification Centre is the notifier's affair
+//! ([`crate::notify::notification`]).
 
 pub mod cli;
 pub mod jobs;
@@ -83,7 +98,7 @@ use crate::escl::{AdfState, StatusSource, Target};
 
 /// The least time between two polls that discovery forces.
 pub const FORCED_POLL_SPACING: Duration = Duration::from_secs(1);
-use crate::notify::{Notice, Notifier};
+use crate::notify::{self, Attention, Notice, Notifier};
 use crate::scan::outcome::{Document, JobResult};
 use crate::trigger::{
     Action, Actions, Event, Feeder, ScannerAfterJob, State, step as trigger_step,
@@ -157,8 +172,10 @@ pub enum JobEnd {
     Done(Box<JobResult>),
     /// The daemon was told to stop after the scan was safely on disk: the
     /// scanner is released, the pages are in this spool directory, and
-    /// processing was left for start-up recovery.
-    Interrupted { spool: PathBuf },
+    /// processing was left for start-up recovery. `failed`: the scan itself
+    /// ended in an error (a jam, a lost connection) before the stop was
+    /// seen, which still needs the owner's attention.
+    Interrupted { spool: PathBuf, failed: bool },
 }
 
 /// Why a job did not start.
@@ -275,23 +292,54 @@ enum LastPoll {
 /// can hear of it.
 enum Pending {
     Result(Box<JobResult>),
-    /// The job's thread could not be created.
+    /// The job could not be dispatched (no verified address, no worker).
     SpawnFailed,
+    /// No job was dispatched because the service is stopping: the machine
+    /// hears a failed job, but the owner is not told of a failure.
+    Stopping,
 }
 
 impl Pending {
     fn after_job(&self) -> Option<ScannerAfterJob> {
         match self {
             Self::Result(result) => result.after_job(),
-            Self::SpawnFailed => None,
+            Self::SpawnFailed | Self::Stopping => None,
         }
     }
 
     fn event(&self, polled: ScannerAfterJob) -> Event {
         match self {
             Self::Result(result) => result.trigger_event(polled),
-            Self::SpawnFailed => Event::JobFailed(polled),
+            Self::SpawnFailed | Self::Stopping => Event::JobFailed(polled),
         }
+    }
+
+    /// What the failure-only notice says of this end ([`notify::attention`]).
+    fn attention(&self) -> Option<Attention> {
+        match self {
+            Self::Result(result) => notify::attention(result),
+            Self::SpawnFailed => Some(Attention::CouldNotStart),
+            Self::Stopping => None,
+        }
+    }
+
+    /// Whether the job only left its processing for the next start
+    /// ([`notify::is_deferral`]).
+    fn is_deferral(&self) -> bool {
+        matches!(self, Self::Result(result) if notify::is_deferral(result))
+    }
+
+    /// Whether the trigger's notice of this end is no failure and is not
+    /// shown ([`Notice::TriggerDeferred`]): a deferral, or a dispatch the
+    /// stop held back.
+    fn quiet_trigger(&self) -> bool {
+        matches!(self, Self::Stopping) || self.is_deferral()
+    }
+
+    /// Whether the end's document was announced ([`Daemon::report`]): a
+    /// full notice of the outcome already went out.
+    fn announced(&self) -> bool {
+        matches!(self, Self::Result(result) if matches!(result.document, Document::Published { .. }))
     }
 }
 
@@ -342,6 +390,9 @@ pub struct Daemon<'a> {
     restart_when: Option<&'a dyn Fn() -> bool>,
     /// The restart waits for the feeder to be emptied (said once).
     logged_restart_wait: bool,
+    /// The job end being fed is no failure ([`Pending::quiet_trigger`]): its
+    /// trigger notice is [`Notice::TriggerDeferred`].
+    feeding_deferral: bool,
 }
 
 impl<'a> Daemon<'a> {
@@ -370,6 +421,7 @@ impl<'a> Daemon<'a> {
             logged_missing_adf: false,
             restart_when: None,
             logged_restart_wait: false,
+            feeding_deferral: false,
         }
     }
 
@@ -660,7 +712,11 @@ impl<'a> Daemon<'a> {
             }
             Some(Action::CancelSettleTimer) => self.settle_deadline = None,
             Some(Action::StartJob) => self.start_job(),
-            Some(Action::Notify(reason)) => self.parts.notifier.notify(&Notice::Trigger(reason)),
+            Some(Action::Notify(reason)) => self.parts.notifier.notify(&if self.feeding_deferral {
+                Notice::TriggerDeferred(reason)
+            } else {
+                Notice::Trigger(reason)
+            }),
             None => {}
         }
     }
@@ -692,7 +748,7 @@ impl<'a> Daemon<'a> {
             self.parts
                 .log
                 .line("no job started: the service is stopping");
-            self.hold(Pending::SpawnFailed);
+            self.hold(Pending::Stopping);
             return;
         }
         let Some(verified) = self.verified else {
@@ -731,11 +787,12 @@ impl<'a> Daemon<'a> {
                 self.report(&result);
                 self.hold(Pending::Result(result));
             }
-            JobEnd::Interrupted { spool } => {
+            JobEnd::Interrupted { spool, failed } => {
                 self.parts.log.line(&format!(
                     "the job stopped after its scan; the pages are in {} and start-up recovery finishes them",
                     spool.display()
                 ));
+                self.attend_interrupted(failed);
             }
         }
     }
@@ -821,12 +878,58 @@ impl<'a> Daemon<'a> {
                 self.last_feeder = None;
             }
         }
+        let from = self.state;
+        let quiet = pending.quiet_trigger();
+        // Whether the machine's step sends the trigger's notice, shown in
+        // full mode (the step is a pure function; `feed` takes it again).
+        let trigger_shown =
+            !quiet && matches!(trigger_step(from, event), (_, Some(Action::Notify(_))));
+        self.feeding_deferral = quiet;
         self.feed(event);
+        self.feeding_deferral = false;
+        let blocked = from != State::Blocked && self.state == State::Blocked;
+        self.attend(pending, blocked, trigger_shown);
+    }
+
+    /// The one failure-only notice of a job's end, once the scanner's state
+    /// is known (`blocked`: the end left the machine `Blocked`, paper in the
+    /// feeder; `trigger_shown`: the trigger's notice of this end went out
+    /// and full mode shows it). A deferral is no failure: it is told only
+    /// when it left the feeder blocked, with the instruction to empty it.
+    fn attend(&mut self, pending: &Pending, blocked: bool, trigger_shown: bool) {
+        let what = pending
+            .attention()
+            .or_else(|| (pending.is_deferral() && blocked).then_some(Attention::Paused));
+        if let Some(what) = what {
+            self.parts.notifier.notify(&Notice::Attention {
+                what,
+                blocked,
+                covered: trigger_shown || pending.announced(),
+            });
+        }
+    }
+
+    /// The failure-only notice of a job that stopped after its scan
+    /// ([`JobEnd::Interrupted`]): none for a clean pause, and the scan's own
+    /// error, if it had one, told once. The machine never hears of this end,
+    /// so no feeder state is assumed and no full notice covers it.
+    fn attend_interrupted(&mut self, failed: bool) {
+        if failed {
+            self.parts.notifier.notify(&Notice::Attention {
+                what: Attention::DidNotFinish,
+                blocked: false,
+                covered: false,
+            });
+        }
     }
 
     /// Stop: no more events. A running job gets up to
-    /// [`Timing::shutdown_wait`] to end.
+    /// [`Timing::shutdown_wait`] to end. A job end the machine never heard
+    /// of is told once, without a feeder state.
     fn shut_down(&mut self) -> Shutdown {
+        if let Some(pending) = self.pending.take() {
+            self.attend(&pending, false, false);
+        }
         if !self.parts.jobs.is_busy() {
             return Shutdown::NoJob;
         }
@@ -841,15 +944,17 @@ impl<'a> Daemon<'a> {
                     .line("the scan is still running; leaving it (start-up recovery finishes any pages it leaves)");
                 Shutdown::WaitExpired
             }
-            Some(JobEnd::Interrupted { spool }) => {
+            Some(JobEnd::Interrupted { spool, failed }) => {
                 self.parts.log.line(&format!(
                     "the scan is on disk in {}; start-up recovery finishes it",
                     spool.display()
                 ));
+                self.attend_interrupted(failed);
                 Shutdown::JobInterrupted(spool)
             }
             Some(JobEnd::Done(result)) => {
                 self.report(&result);
+                self.attend(&Pending::Result(result), false, false);
                 Shutdown::JobFinished
             }
         }

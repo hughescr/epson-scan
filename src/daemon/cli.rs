@@ -118,7 +118,9 @@ use crate::config::{Config, DaemonArgs, load, parse_flags};
 use crate::discover::mdns::MdnsDiscovery;
 use crate::discover::{Discovery, Endpoint, StaticHost};
 use crate::escl::https::HttpsStatusClient;
-use crate::notify::{Fanout, LogNotifier, MacNotifier};
+use crate::notify::{
+    Attention, Fanout, LogNotifier, MacNotifier, Notice, Notifier, NotifyMode, RunOsascript,
+};
 use crate::scan::cli::check_out_dir;
 use crate::scan::name::local_now;
 use crate::vision::{self, health};
@@ -413,8 +415,9 @@ fn serve(args: &DaemonArgs, config: &Config, env: &Env, err: &mut dyn Write) -> 
         Arc::clone(&dyn_log),
     );
     let restart = process_jobs.restart_reason();
+    let mut notifier = make_notifier(config.notify, &dyn_log);
     if !observe_only {
-        match start_up(&mut process_jobs, config, &stop, &*dyn_log) {
+        match start_up(&mut process_jobs, config, &stop, &mut notifier, &*dyn_log) {
             Begun::Ready => {}
             Begun::Stopped => return 0,
             Begun::Failed => {
@@ -437,7 +440,6 @@ fn serve(args: &DaemonArgs, config: &Config, env: &Env, err: &mut dyn Write) -> 
     };
     let mut status = HttpsStatusClient::new(&config.pin_file, STATUS_TIMEOUT)
         .with_fingerprint(config.scanner_fingerprint);
-    let mut notifier = make_notifier(config.notify, &dyn_log);
 
     let mut observe_jobs = ObserveJobs::default();
     let restart_due = || {
@@ -497,7 +499,8 @@ fn serve(args: &DaemonArgs, config: &Config, env: &Env, err: &mut dyn Write) -> 
 }
 
 /// How the start-up ended.
-enum Begun {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Begun {
     /// The daemon goes on (also when a restart was asked for: the caller
     /// looks).
     Ready,
@@ -509,9 +512,42 @@ enum Begun {
 }
 
 /// Run the start-up worker ([`ProcessJobs::startup_retrying`]) and log how
-/// it ended.
-fn start_up(jobs: &mut ProcessJobs, config: &Config, stop: &AtomicBool, log: &dyn Log) -> Begun {
-    match jobs.startup_retrying(stop, config.shutdown_wait, &STARTUP_RETRIES) {
+/// it ended. A start-up that failed every try is told to `notifier` once
+/// (the failure-only notice of a service that could not start; no notice
+/// for each try, and none for a stop).
+fn start_up(
+    jobs: &mut ProcessJobs,
+    config: &Config,
+    stop: &AtomicBool,
+    notifier: &mut dyn Notifier,
+    log: &dyn Log,
+) -> Begun {
+    let outcome = jobs.startup_retrying(stop, config.shutdown_wait, &STARTUP_RETRIES);
+    start_up_ended(outcome, stop, notifier, log)
+}
+
+/// How the start-up ended (after its last try), logged, and told once if it
+/// failed.
+pub(super) fn start_up_ended(
+    outcome: Startup,
+    stop: &AtomicBool,
+    notifier: &mut dyn Notifier,
+    log: &dyn Log,
+) -> Begun {
+    let begun = startup_outcome(outcome, stop, log);
+    if matches!(begun, Begun::Failed) {
+        notifier.notify(&Notice::Attention {
+            what: Attention::ServiceFailed,
+            blocked: false,
+            covered: false,
+        });
+    }
+    begun
+}
+
+/// How the start-up ended, logged.
+fn startup_outcome(outcome: Startup, stop: &AtomicBool, log: &dyn Log) -> Begun {
+    match outcome {
         Startup::Ready { .. } | Startup::Changed => Begun::Ready,
         Startup::Abandoned => {
             log.line("stopped with start-up recovery still running");
@@ -574,14 +610,19 @@ fn restart_daemon(why: &str, stop: &AtomicBool, log: &dyn Log) -> u8 {
     vision::EXIT_VISION_TIMEOUT
 }
 
-/// The notifiers: the log, and the Notification Centre when enabled.
-pub(super) fn make_notifier(notify: bool, log: &Arc<dyn Log>) -> Fanout {
+/// The notifiers: the log, always, and Notification Centre unless `notify`
+/// is off (showing what its mode shows: [`crate::notify::notification`]).
+pub(super) fn make_notifier(notify: NotifyMode, log: &Arc<dyn Log>) -> Fanout {
+    notifiers(notify, MacNotifier::spawning(), log)
+}
+
+/// [`make_notifier`] with another `osascript` runner (tests).
+pub(super) fn notifiers(notify: NotifyMode, run: RunOsascript, log: &Arc<dyn Log>) -> Fanout {
     let mut notifier = Fanout(vec![Box::new(LogNotifier::new(Arc::clone(log)))]);
-    if notify {
-        notifier.0.push(Box::new(MacNotifier::new(
-            MacNotifier::spawning(),
-            Arc::clone(log),
-        )));
+    if notify != NotifyMode::Off {
+        notifier
+            .0
+            .push(Box::new(MacNotifier::new(notify, run, Arc::clone(log))));
     }
     notifier
 }

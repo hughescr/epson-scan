@@ -161,6 +161,7 @@ use crate::pipeline::PreparedPage;
 use crate::pipeline::cli::{
     PageSettings, Pictures, Recognize, RunError, prepare_pages, write_document,
 };
+use crate::progress::Tracker;
 use crate::publish::{PublishError, Staging};
 use crate::reader::Reader;
 use crate::spool::{
@@ -332,6 +333,10 @@ pub struct Settings<'a> {
     pub name_model: Option<&'a NameModel>,
     /// The daemon's stop flag, checked at phase boundaries.
     pub stop: Option<&'a AtomicBool>,
+    /// Where the job worker observes processing's progress
+    /// ([`crate::progress`]): the blank check, the pages kept, naming by the
+    /// model and the PDF's building. `None` for `scand scan`.
+    pub progress: Option<&'a Tracker<'a>>,
 }
 
 impl<'a> Settings<'a> {
@@ -398,7 +403,7 @@ pub fn finish(
 
     let (document, dropped) = if sides_scanned == 0 {
         (NoDocument::NothingScanned.into(), Dropped::default())
-    } else if incomplete && settings.on_failure == OnFailure::KeepSpool {
+    } else if kept_by_policy(&end, settings.on_failure) {
         job.say("--on-failure keep-spool: nothing is published");
         (NoDocument::KeptByPolicy.into(), Dropped::default())
     } else {
@@ -418,6 +423,14 @@ pub fn finish(
         spool,
         warnings,
     }
+}
+
+/// Whether the pages of a scan that ended with `end` are only kept, as the
+/// failure policy `on_failure` says (an incomplete scan under
+/// `--on-failure keep-spool`): [`finish`] holds them and processes nothing.
+#[must_use]
+pub fn kept_by_policy(end: &ScanEnd, on_failure: OnFailure) -> bool {
+    matches!(end, ScanEnd::Failed(_)) && on_failure == OnFailure::KeepSpool
 }
 
 impl From<NoDocument> for Document {
@@ -507,7 +520,6 @@ impl Job<'_, '_> {
     fn stopping(&self) -> bool {
         self.settings.stop.is_some_and(|s| s.load(Ordering::SeqCst))
     }
-
     /// The checks that need no decoding: every completed side's frame header
     /// within the pixel limits, and the sides together within the job's
     /// byte limit.
@@ -632,6 +644,7 @@ impl Job<'_, '_> {
             self.say("every side was blank; nothing is published");
             return (NoDocument::AllBlank.into(), dropped);
         }
+        Tracker::or_off(self.settings.progress).recognising(kept.len());
         // The pipeline's Vision pass takes the pages the blank check read.
         let reuse = |images: &[Vec<u8>]| read.recognize(images, recognize);
         let document = match self.publish(&kept, incomplete, &reuse, suggester, started, clock) {
@@ -673,6 +686,7 @@ impl Job<'_, '_> {
         if self.settings.blank_threshold <= 0.0 {
             return Ok(Checked::default());
         }
+        Tracker::or_off(self.settings.progress).checking_blanks();
         let params = blank::Params {
             max_dark_fraction: self.settings.blank_threshold,
             ..blank::Params::default()
@@ -1308,6 +1322,7 @@ impl Job<'_, '_> {
                         None
                     }
                 });
+            Tracker::or_off(settings.progress).choosing_filename();
             // The title's room is the description's in this document's file
             // name: smaller for an incomplete one.
             let outcome = model.suggest_with_image(
@@ -1421,6 +1436,8 @@ impl Job<'_, '_> {
             self.say("stopping: processing is left for the next start");
             return Ok(NoDocument::Deferred.into());
         };
+        // Saving: building, writing and publishing the PDF.
+        Tracker::or_off(settings.progress).building_pdf();
         let dest = settings
             .out_dir
             .join(file_name(&name, started, incomplete, 0));

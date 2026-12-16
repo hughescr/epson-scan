@@ -8,7 +8,8 @@
 //! scanner must be released cleanly, and a half-fed sheet is the worst thing
 //! to leave in it. The job checks the flag once the scan is over and the
 //! pages are on disk. If it is set and there are pages, the job ends with
-//! [`JobEnd::Interrupted`] and leaves the spool for start-up recovery
+//! [`JobEnd::Interrupted`] (saying whether the scan itself failed) and
+//! leaves the spool for start-up recovery
 //! ([`super::recover`]): that is quick, and the next start finishes the
 //! document (a job left this way does not first ask the scanner its name for
 //! the file's "Where from", see [`crate::scan::scanner_name`]; the recovered
@@ -40,16 +41,17 @@ use crate::namegen::NameModel;
 use crate::orient;
 use crate::pageimage;
 use crate::pipeline::cli::{Recognize, vision_recognize_until};
+use crate::progress::Tracker;
 use crate::reader::Reader;
-use crate::scan::acquire::{Acquired, acquire, scan_params};
+use crate::scan::acquire::{Acquired, acquire_observed, scan_params};
 use crate::scan::cli::{check_out_dir, connect_addr, create_spool};
-use crate::scan::job::{BlankCheck, OnFailure, Settings, finish};
+use crate::scan::job::{BlankCheck, OnFailure, Settings, finish, kept_by_policy};
 use crate::scan::name::{NoSuggestion, local_now};
 use crate::scan::outcome::{
     Document, Failure, JobResult, Link, NoDocument, ScanEnd, ScannerStatus, SpoolFate,
 };
 use crate::scan::scanner_name::{self, Named};
-use crate::spool::{FreeSpace, JobInfo, JobParams, Origin, Phase, SpoolLimits};
+use crate::spool::{FreeSpace, JobInfo, JobParams, Origin, Phase, Spool, SpoolLimits};
 use crate::tiebreak::Context;
 use crate::trigger::Feeder;
 
@@ -119,6 +121,7 @@ impl JobSettings {
             show_text: false,
             name_model: self.name_model.as_ref(),
             stop: None,
+            progress: None,
         }
     }
 
@@ -174,6 +177,11 @@ pub struct JobHooks<'a, C> {
     /// be used, sets the stop flag, so that processing leaves the pages in
     /// the spool ([`super::worker`]).
     pub before_pages: &'a mut dyn FnMut(),
+    /// Where the job's progress is observed ([`crate::progress`]): Scanning
+    /// once connected, the sheets as they are stored, Reading once the scan
+    /// left sides to process, and processing's own steps. The caller ends it
+    /// with the job's end. [`Tracker::off`] observes nothing.
+    pub progress: &'a Tracker<'a>,
 }
 
 /// Lines written to a writer become log lines (`finish` reports its progress
@@ -247,6 +255,7 @@ fn not_started(why: String) -> JobResult {
 
 /// The job body: set up, connect, scan, and (unless `stop` is set once the
 /// scan is on disk) process and publish.
+#[allow(clippy::too_many_lines)] // the job's steps in order
 pub fn run_job<C, T>(
     settings: &JobSettings,
     stop: &AtomicBool,
@@ -290,6 +299,7 @@ where
         free_space,
         scan_starts,
         before_pages,
+        progress,
         ..
     } = hooks;
     if let Some(probe) = free_space {
@@ -323,23 +333,31 @@ where
             }
         }
         Ok(io) => {
+            // Scanning: a connection, not yet a lock (the scanner may still
+            // be busy, or its feeder empty).
+            progress.connected();
             scan_starts();
-            acquire(io, &mut spool, &para, ScanLimits::default(), &mut *idle)
+            acquire_observed(
+                io,
+                &mut spool,
+                &para,
+                ScanLimits::default(),
+                &mut *idle,
+                progress,
+            )
         }
     };
 
     // Told to stop while the scan ran: the scan is done and the scanner is
     // released. Leave processing for the next start.
     if stop.load(Ordering::SeqCst) && spool.completed().count() > 0 {
-        let dir = spool.dir().to_path_buf();
-        drop(spool);
-        log.line(&format!(
-            "the daemon is stopping: {} is left for start-up recovery",
-            dir.display()
-        ));
-        return JobEnd::Interrupted { spool: dir };
+        return left_for_recovery(spool, &acquired.end, log);
     }
     if spool.completed().count() > 0 {
+        // Reading, unless the failure policy only keeps the pages.
+        if !kept_by_policy(&acquired.end, settings.on_failure) {
+            progress.preparing_pages();
+        }
         before_pages();
     }
 
@@ -359,6 +377,7 @@ where
     let mut lines = LineLog::new(log);
     let job_settings = Settings {
         stop: Some(stop),
+        progress: Some(progress),
         ..settings.scan_settings(f64::from(settings.dpi))
     };
     let result = finish(
@@ -374,9 +393,30 @@ where
     done(result)
 }
 
+/// The end of a job told to stop while its scan ran, with pages on disk: the
+/// spool is left for start-up recovery, and the end says whether the scan
+/// itself failed (`end`), whose kind the log line gives, as a finished job's
+/// line would.
+fn left_for_recovery(spool: Spool, end: &ScanEnd, log: &dyn Log) -> JobEnd {
+    let dir = spool.dir().to_path_buf();
+    drop(spool);
+    let failure = match end {
+        ScanEnd::Failed(failure) => format!("the scan failed ({}); ", failure.kind()),
+        ScanEnd::Complete | ScanEnd::EmptyFeeder => String::new(),
+    };
+    log.line(&format!(
+        "{failure}the daemon is stopping: {} is left for start-up recovery",
+        dir.display()
+    ));
+    JobEnd::Interrupted {
+        spool: dir,
+        failed: !failure.is_empty(),
+    }
+}
+
 /// The production job, as the job worker runs it ([`super::worker`]): the
 /// real scanner connection, Apple Vision under the stop flag, and the system
-/// clock; `scan_starts` and `before_pages` as in [`JobHooks`]. A panic inside the job is a
+/// clock; `scan_starts`, `before_pages` and `progress` as in [`JobHooks`]. A panic inside the job is a
 /// failed job, not a lost worker: the scanner's state is then unknown, and
 /// the daemon looks.
 pub fn real_job(
@@ -385,6 +425,7 @@ pub fn real_job(
     target: &JobTarget,
     scan_starts: &mut dyn FnMut(),
     before_pages: &mut dyn FnMut(),
+    progress: &Tracker<'_>,
     log: &dyn Log,
 ) -> JobEnd {
     catch_unwind(AssertUnwindSafe(|| {
@@ -404,6 +445,7 @@ pub fn real_job(
                 free_space: None,
                 scan_starts,
                 before_pages,
+                progress,
             },
             log,
         )
@@ -411,15 +453,34 @@ pub fn real_job(
     .unwrap_or_else(|_| lost_end("internal error: the job panicked"))
 }
 
+/// How the reason of every [`lost_end`] begins: no error of a scanner
+/// session reads this way, so [`is_lost`] can tell a lost job from a real
+/// protocol error, also after the result crossed the worker's pipe (whose
+/// form, [`crate::scan::outcome::wire`], has no kind of its own for it).
+const LOST_PREFIX: &str = "internal error: ";
+
 /// The end of a job that gave no result of its own (it panicked, or its
 /// worker ended during it): a failed job whose scanner state is unknown, so
-/// the daemon polls before it decides.
+/// the daemon polls before it decides. Its reason begins `internal error: `
+/// (added if `why` does not), which [`is_lost`] looks for.
 #[must_use]
 pub fn lost_end(why: &str) -> JobEnd {
+    let why = if why.starts_with(LOST_PREFIX) {
+        why.to_owned()
+    } else {
+        format!("{LOST_PREFIX}{why}")
+    };
     JobEnd::Done(Box::new(JobResult {
-        scan: ScanEnd::Failed(Failure::Protocol(why.to_owned())),
+        scan: ScanEnd::Failed(Failure::Protocol(why)),
         ..not_started(String::new())
     }))
+}
+
+/// Whether `result` is a [`lost_end`]'s: whatever the job did before (it
+/// may even have published) is not known.
+#[must_use]
+pub fn is_lost(result: &JobResult) -> bool {
+    matches!(&result.scan, ScanEnd::Failed(Failure::Protocol(why)) if why.starts_with(LOST_PREFIX))
 }
 
 /// A job refused before the scanner was contacted (the paper stays in the

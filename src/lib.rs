@@ -30,7 +30,7 @@
 //! feeder ([`escl`]), drives the trigger state machine and runs the scan job,
 //! finishes jobs left in the spool at start-up, and tells the owner
 //! ([`notify`]); its settings are in [`config`] and its `LaunchAgent` in
-//! [`agent`].
+//! [`agent`]. What the job worker observes of a job's progress are in [`progress`].
 
 // Tests assert emptiness with `assert!(x.is_empty())`; comparing against an
 // empty literal of the right type adds noise, not information.
@@ -57,6 +57,7 @@ pub mod orient;
 pub mod pageimage;
 pub mod pdf;
 pub mod pipeline;
+pub mod progress;
 pub mod publish;
 pub mod reader;
 pub mod scan;
