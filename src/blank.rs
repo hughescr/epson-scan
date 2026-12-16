@@ -205,7 +205,7 @@ const MIN_INTERIOR_SIDE: usize = 8;
 
 /// The margin band, in pixels, along a side of `length` pixels: the fraction
 /// rounded to whole pixels; a negative or `NaN` fraction is no band.
-fn margin_pixels(length: u32, fraction: f64) -> usize {
+pub(crate) fn margin_pixels(length: u32, fraction: f64) -> usize {
     if fraction.is_nan() || fraction <= 0.0 {
         return 0;
     }

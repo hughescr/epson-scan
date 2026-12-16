@@ -73,6 +73,7 @@ pub mod publish;
 pub mod reader;
 pub mod scan;
 pub mod selfwatch;
+pub mod sheetblank;
 pub mod showthrough;
 pub mod spool;
 #[cfg(test)]
