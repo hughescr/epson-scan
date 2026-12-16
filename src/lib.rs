@@ -54,6 +54,7 @@ pub mod esci2;
 pub mod escl;
 pub mod filemeta;
 pub mod fsguard;
+pub mod geometry;
 pub mod imageio;
 pub mod install;
 pub mod layout;
