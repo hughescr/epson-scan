@@ -53,6 +53,7 @@ pub mod discover;
 pub mod esci2;
 pub mod escl;
 pub mod filemeta;
+pub mod folds;
 pub mod fsguard;
 pub mod geometry;
 pub mod imageio;
