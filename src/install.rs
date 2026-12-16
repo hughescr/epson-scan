@@ -2774,13 +2774,14 @@ pub fn install(opts: &Options, sys: &mut dyn System, out: &mut dyn Write) -> Res
         );
     }
     if previous.is_none() && pid.is_some() {
-        // The first install: a daemon started by hand from an earlier
-        // version holds no daemon lock, so the check above cannot see it.
+        // The first install: a daemon started by hand with another spool
+        // folder than the ones the check above looks in is not seen by it.
         let _ = writeln!(
             out,
             "\nIf you ran `scand daemon` by hand before, stop it now (Ctrl-C in its terminal): \
-             a daemon of an earlier version holds no daemon lock, so this install cannot see \
-             it, and both would watch the scanner."
+             this install only looked for a daemon in the spool folders it knows (the recorded, \
+             the configured and the default one), so a daemon run with another spool folder \
+             was not seen, and both would watch the scanner."
         );
     }
     recorded.map_err(|why| {

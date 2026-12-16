@@ -14,8 +14,7 @@
 // it has no such job: a record that still reads "enabled" after its bundle
 // was deleted, replaced or stopped), and no scan is in progress (the job
 // worker's lease in the default spool folder is free), it unregisters and
-// registers again: the repair proven in spikes/smappservice-trial. A
-// launchctl query that fails or cannot be read is "unknown": nothing is
+// registers again. A launchctl query that fails or cannot be read is "unknown": nothing is
 // repaired. Whether the job runs is read from launchd (`launchctl print
 // gui/<uid>/<label>`, read-only). Closing the window quits the app; the job
 // keeps running. The app activates only as macOS activates any app (a

@@ -1,8 +1,7 @@
 //! The service's watch on its own application bundle, and what it does when
 //! the bundle goes: macOS does not stop a running program whose bundle is
 //! moved to the Trash or deleted, so `scand daemon` notices and uninstalls
-//! itself (`spikes/smappservice-trial/scand-trial-agent.swift` proved the
-//! steps; this follows it in behaviour).
+//! itself.
 //!
 //! Every step that removes, unregisters or boots out anything acts only on
 //! what is proven to be scand's, proves it again immediately before it

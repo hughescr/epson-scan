@@ -52,7 +52,7 @@ pub fn present(variants: &[&str]) -> bool {
         return true;
     }
     let msg = format!(
-        "reference dumps missing at {}; produce them with `ref/ovis_ref.py dump ... --f32` (ARCHITECTURE.md, section 5, needs the GPU) or set OVIS_REF_DIR",
+        "reference dumps missing at {}; produce them with `ref/ovis_ref.py dump ... --f32` (ARCHITECTURE.md, section 9, needs the GPU) or set OVIS_REF_DIR",
         missing.join(", ")
     );
     if std::env::var_os("OVIS_REQUIRE_REF").is_some_and(|v| v == "1") {

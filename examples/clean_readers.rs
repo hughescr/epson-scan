@@ -110,7 +110,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
     }
     if !have_input {
         return Err("usage: clean_readers --input DIR [--dpi 300] [--set NAME] \
-                    [--blank 3,18] [--out DIR] [--no-vision]"
+                    [--blank 3,18] [--out DIR] [--pages] [--no-vision]"
             .into());
     }
     Ok(out)

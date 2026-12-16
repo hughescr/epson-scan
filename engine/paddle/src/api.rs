@@ -101,7 +101,7 @@ impl std::fmt::Display for ReadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ReadError::Image(e) => write!(f, "image: {e}"),
-            ReadError::Truncated { text } => write!(f, "truncated at {MAX_NEW} tokens ({} chars read)", text.len()),
+            ReadError::Truncated { text } => write!(f, "truncated at {MAX_NEW} tokens ({} bytes read)", text.len()),
             ReadError::Engine(e) => write!(f, "engine: {e}"),
         }
     }

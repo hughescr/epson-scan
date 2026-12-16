@@ -1291,7 +1291,9 @@ pub(crate) fn parse_reply(reply: &Value, id: u64, ids: &[u64]) -> Result<Reply, 
             (Some(Value::String(text)), None) => Ok(text.clone()),
             (None, Some(Value::String(kind))) => match kind.as_str() {
                 "image" | "engine" => Err(ReadError::Engine(detail)),
-                "truncated" => Err(ReadError::Truncated("the engine's token limit".to_owned())),
+                "truncated" => Err(ReadError::Truncated(
+                    "the engine's token limit, or its repetition guard".to_owned(),
+                )),
                 _ => return Err(malformed("a reply item has an unknown error kind")),
             },
             (Some(_), Some(_)) => return Err(malformed("a reply item has both text and error")),
