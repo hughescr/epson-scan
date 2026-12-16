@@ -943,6 +943,7 @@ dependencies = [
  "base64",
  "chrono",
  "flate2",
+ "libc",
  "lopdf",
  "mdns-sd",
  "objc2",

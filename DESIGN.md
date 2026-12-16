@@ -42,9 +42,11 @@ manager) starts at login and keeps running in the login session.
   font are built by hand. There is no CoreGraphics PDF helper.
 - **Apple frameworks are reachable from Rust.** Vision, ImageIO and
   CoreGraphics are called through the `objc2` crates, so there is no Swift
-  helper for them. The one Swift program is the file-name bridge to Apple's
+  helper for them. The two Swift programs are the file-name bridge to Apple's
   language model that runs on this Mac (see Model-written names), which has no
-  Objective-C interface.
+  Objective-C interface, and the menu bar progress display `scand-progress`
+  (see The job worker), which keeps AppKit's event loop out of both Rust
+  processes.
 
 ## Stages
 
@@ -530,8 +532,8 @@ notifier, log), so tests drive it with a virtual clock and scripted timelines.
   only a boolean; anything else is refused naming the key. `progress`
   (absent: on) is for the menu bar progress item of issue #2: it is read,
   printed and sent to the job worker, which observes each job's progress
-  when it is on (see The
-  job worker);
+  when it is on and shows it through its `scand-progress` helper (see The
+  job worker; an installed `scand` has no helper yet, so it shows no item);
   it has
   no flag (the agent passes only `--log-file`). `Config::to_json` prints
   `notify` as `false`, `"failures"` or `true` and `progress` as a boolean,
@@ -781,7 +783,8 @@ jobs by ending that process.
   starting a second) and runs Vision's check, which loads its model. Once the
   pages are on disk (`JobHooks::before_pages`) the job waits for that check.
   A job that cannot reach the scanner loads nothing.
-- **Progress observations** (`src/progress.rs`, issue #2). With `progress` on, each job is one generation, begun at the job's
+- **Progress observations** (`src/progress.rs`, issue #2; the progress
+  display below shows them). With `progress` on, each job is one generation, begun at the job's
   own start (after the lease), and each document start-up recovery
   processes is another (not one it only keeps, holds, quarantines, cleans
   up or removes, nor at a stop). The job code reports at fixed serial
@@ -814,6 +817,62 @@ jobs by ending that process.
   and gives nothing live of a sealed or superseded generation. With
   `progress` off nothing is observed. The scanner's commands, the spool and
   the PDF are the same either way.
+- **Progress display** (`src/progress/display.rs`, `src/progress/wire.rs`,
+  `bridge/scand-progress/main.swift`). With `progress` on the worker runs
+  one supervisor thread (none with it off; if it cannot start, jobs run
+  without it). It blocks only in `Latest::wait`, in a helper's start and in
+  bounded waits for a helper to end, so no job, end or ready line waits for
+  it. It never writes the log itself: its few fixed diagnostics go, without
+  waiting, to a queue of at most 16 (more are dropped) that a thread of its
+  own writes to the log. Each generation with something live to show gets
+  its own `scand-progress`, after the previous one is retired (pipe closed,
+  `SIGTERM`, 1 s, then `SIGKILL` and a 1 s reap), and none for a generation
+  already sealed or one that only has a result. A newer generation begun
+  retires the previous helper at once, even before it shows anything (its
+  5 s grace ends there). Snapshots go as versioned JSON lines (`"v":1`,
+  typed fields only, at most 512 bytes, so a write is atomic) on a
+  nonblocking pipe, each made when it is written; on a full pipe only the
+  newest is kept and retried after 500 ms. The end is written and the pipe
+  closed (closed alone if it cannot be written, or if the generation was
+  sealed without one); the helper then has its 5 s open-menu grace and a 2 s
+  allowance before it is killed. A helper's exit wakes the supervisor (a
+  thread per helper waits for it with `waitid(WNOWAIT)`), so one that
+  crashes while nothing else happens is reaped at once. A helper that
+  cannot start, breaks its pipe or ends with its pipe open costs its
+  generation the item (one log line), not the next. The worker's end waits
+  for the display at most 1 s in all: one attempt without waiting to write
+  a terminal not yet written, the pipe closed, half the time left for the
+  helper to go on its own, `SIGTERM` for half of the rest, then `SIGKILL`;
+  a supervisor still busy then (a start that stalls) is left behind, and
+  the helper it may yet start is killed by the shutdown's registry or ends
+  at the end of its input, which the worker's exit closes. It is looked for only
+  at `Contents/Helpers/scand Progress.app/Contents/MacOS/scand-progress` in
+  the worker's application bundle, else beside the executable (a
+  development build; `build.rs` places it there, deployment target macOS
+  14, the bounce from 15, needing the macOS 15 SDK, `SCAND_SKIP_PROGRESS_HELPER`
+  and `SCAND_PROGRESS_HELPER` as for the name helper), never on `PATH`; with
+  the same file checks as the name helper, no arguments, only `PATH` and
+  `HOME`, working directory `/`, output and errors discarded, its own
+  process group registered with the shutdown (the self-replacement's
+  `exec` and the worker's exit kill and reap it) without holding the
+  registry's lock across its spawn, so a stalled start holds up no engine
+  server's or name helper's start and not the shutdown (a helper whose
+  spawn was under way when the shutdown ran is killed as its spawn
+  returns), and only its stdin pipe (`src/child_fds.rs`; the writing end is
+  close-on-exec). The daemon's `reap_all` knows nothing of it. Not
+  isolated beyond this: the helper is `scand`'s own program in its bundle,
+  run as the same user. A helper the self-replacement killed but the
+  kernel did not release within the kill wait stays a zombie until the new
+  worker image exits. The helper is an accessory AppKit
+  program: one status item (autosave name `ScandJobProgress`, VoiceOver
+  label "scand progress", no program name on or under the icon), the stage's
+  SF Symbol at 18 pt in a click-transparent image view inside the standard
+  button, bouncing continuously on macOS 15 and later unless Reduce Motion
+  is on, and an ordinary menu of the stage, the count, the elapsed time and
+  the step (with a "Still …" line after a minute in one Reading or Saving
+  step). It reads its input off the main thread and applies only the latest
+  line; a bad line ends the display; the end of input without a result
+  removes the item at once, even with the menu open.
 - **Idle time.** After the last job's end the daemon waits
   `idle_unload_seconds` (default 60), then closes the worker's input; the
   worker ends, killing its engine servers. A released worker that has not
@@ -1831,9 +1890,15 @@ model's description (no author, no document date, no keywords beyond
   `TMPDIR`, `LANG`, `LC_ALL`, `LC_CTYPE`, `LC_MESSAGES` copied (if set) and
   `PATH=/usr/bin:/bin:/usr/sbin:/sbin`, working directory `/`, and in the
   child before `exec` every descriptor above 2 marked close-on-exec (the
-  crate's one `unsafe` for this, `src/namegen/apple/fds.rs`: std opens its
+  crate's one `unsafe` for this, `src/child_fds.rs`, shared with the
+  progress display's helper: std opens its
   files close-on-exec, but a library might not), so only the three pipes
-  reach it. One JSON object on stdin, one JSON line on stdout
+  reach it. The child walks every number up to the size of the descriptor
+  table taken just before the spawn (or past the highest listed in
+  `/dev/fd`, if higher) with raw `fcntl` alone, so a descriptor another
+  thread opens during the spawn is caught too; a failure to read or set a
+  descriptor's flags, or to take that bound, fails the spawn rather than
+  run the helper with it. One JSON object on stdin, one JSON line on stdout
   (`src/namegen/apple.rs` holds the protocol), page text never in arguments
   or environment; at most 16 KiB of output is read, and a helper that exits
   with a status other than 0 has failed whatever it printed. It contains no

@@ -54,7 +54,15 @@
 //! start-up recovery processes, as one generation ([`crate::progress`]) into
 //! a [`Latest`] slot: the latest snapshot only, never waited on. A job's
 //! generation begins once the job has the lease and ends, with its outcome
-//! and a seal, before the job's end is sent.
+//! and a seal, before the job's end is sent. A supervisor thread of its own
+//! ([`display`]) shows them in the menu bar through the `scand-progress`
+//! helper, one helper per generation; no job, end or ready line waits for
+//! it, and a helper it cannot start or that fails costs that generation its
+//! item and nothing else. The worker's end waits for the display at most
+//! [`display::SHUTDOWN_WAIT`] in all (its last terminal, then the helper
+//! closed and gone) and then goes on without it; a self-replacement for a
+//! repair kills and reaps the helper before the `exec` (with the engine
+//! servers). With `progress` off there is no supervisor.
 //!
 //! # A fresh process
 //!
@@ -101,6 +109,7 @@ use super::{JobEnd, JobTarget, Log};
 use crate::config::{Config, Raw};
 use crate::notify::{Notice, Notifier, NotifyMode};
 use crate::pipeline::cli::vision_recognize_until;
+use crate::progress::display::{self, ProcessLauncher};
 use crate::progress::{Kind, Latest, Sink, Tracker};
 use crate::reader::ReadError;
 use crate::scan::outcome::wire;
@@ -486,11 +495,17 @@ pub fn run(args: &[OsString], env: &Env, out: &mut dyn Write, err: &mut dyn Writ
         health::set_on_damage(health::OnDamage::Continue);
     }
     // What the jobs observe of their progress, for the menu bar item: the
-    // latest snapshot only.
-    // Nothing is observed with `progress` off.
+    // latest snapshot only, shown by the display supervisor's thread.
+    // Nothing is observed, and no supervisor runs, with `progress` off.
     let progress = config.progress.then(|| Arc::new(Latest::new()));
+    let display = progress
+        .as_ref()
+        .and_then(|latest| display::start(Arc::clone(latest), ProcessLauncher::installed(), &log));
     let sink = progress.as_deref().map(|latest| latest as &dyn Sink);
     serve(&config, &settings, &stop, &log, &inbox, sink, out);
+    // Its helper, if one is still there, is shut down before the worker
+    // ends, waiting at most `display::SHUTDOWN_WAIT`.
+    drop(display);
     0
 }
 

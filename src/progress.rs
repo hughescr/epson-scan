@@ -1,9 +1,11 @@
 //! What the job worker observes of a job's progress, for the menu bar item
 //! (GitHub issue #2, "Where progress comes from"): which stage a job is in,
 //! how many sheets it has scanned or pages it is working on, since when, and
-//! how it ended. Nothing here shows anything. With
+//! how it ended. Nothing here shows anything: the worker's supervisor thread
+//! ([`display`]) takes the observations from [`Latest`] and hands them, as
+//! the lines of [`wire`], to the display helper `scand-progress`. With
 //! `progress` off in the configuration nothing is observed at all
-//! ([`Tracker::off`]).
+//! ([`Tracker::off`]) and no supervisor runs.
 //!
 //! # What an observation holds
 //!
@@ -683,7 +685,10 @@ impl ScanSink for SheetWatch<'_, '_> {
 ///   from `take` or `wait` (or since the slot was made), so a seal that
 ///   comes between the consumer's last look and its `wait` still wakes it
 ///   at once; otherwise `None` at `timeout`.
-/// * [`Latest::is_sealed`] says whether a generation has ended.
+/// * [`Latest::is_sealed`] says whether a generation has ended, and
+///   [`Latest::begun`] which is the newest begun.
+/// * [`Latest::nudge`] makes the consumer's `wait` return at once, with no
+///   change to the slot: for the consumer's owner, to stop it.
 ///
 /// On every return of `wait`, whatever it returned, the consumer:
 ///
@@ -691,6 +696,8 @@ impl ScanSink for SheetWatch<'_, '_> {
 ///    retiring one of an earlier generation);
 /// 2. freezes the display on a terminal of the generation it shows, and
 ///    ignores a terminal of any other (no display starts for a result);
+/// 3. ends the display it shows, open or frozen, if `begun` names a newer
+///    generation, whether or not that one has shown anything;
 /// 4. asks `is_sealed` of the generation it shows. If it has ended and its
 ///    terminal was not given, the consumer calls `take` once more: a
 ///    [`Tracker`] stores its terminal before its seal, so that `take` gives
@@ -817,6 +824,20 @@ impl Latest {
                 None => thread::park(),
             }
         }
+    }
+
+    /// Wake the consumer: its `wait` returns at once (with `None` unless a
+    /// snapshot is there), though no snapshot, generation or seal changed.
+    /// For whoever owns the consumer's thread, to stop it; never waits.
+    pub fn nudge(&self) {
+        self.changed();
+    }
+
+    /// The newest generation begun (0: none yet): a display of an older one
+    /// has been superseded, ended or not.
+    #[must_use]
+    pub fn begun(&self) -> u64 {
+        self.begun.load(Ordering::Acquire)
     }
 
     /// Whether `generation` has ended: no display may be started for it.
@@ -1162,6 +1183,9 @@ fn unpack(words: [u64; WORDS], epoch: Instant) -> Option<Snapshot> {
         terminal,
     })
 }
+
+pub mod display;
+pub mod wire;
 
 #[cfg(test)]
 pub(crate) mod testkit;

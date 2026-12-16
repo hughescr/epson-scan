@@ -6,6 +6,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use super::{
     FromWorker, PROTOCOL, STARTUP_LINE, ToWorker, VISION_CHECKED, config_line, job_line, parse_job,
@@ -14,6 +15,8 @@ use super::{
 use crate::config::{Config, Raw};
 use crate::daemon::testkit::{jammed, scanned_ok};
 use crate::daemon::{JobEnd, JobTarget, Log};
+use crate::progress::display::testkit::{Call, FakeLauncher, Shared};
+use crate::progress::display::{self};
 use crate::progress::{Latest, Outcome, Sink, Snapshot};
 use crate::testdir::Scratch;
 
@@ -116,6 +119,107 @@ fn a_served_job_is_sealed_with_its_terminal_snapshot_when_its_end_is_written() {
         "{last:?}"
     );
     assert_eq!(latest.take(), None, "the live snapshot was dropped");
+}
+
+/// Serve one job with the real worker loop, with a display supervisor whose
+/// helper hangs in its start (a fake launcher held at its gate) until
+/// `gate` gives way. The scanner accepts the connection (Scanning) and hangs
+/// up once the supervisor is inside the launch, so the scan fails. The
+/// supervisor and its launcher's record.
+fn serve_a_job_while_the_helper_starts(
+    gate: mpsc::Receiver<()>,
+) -> (display::SupervisorThread, Shared) {
+    VISION_CHECKED.store(true, Ordering::SeqCst);
+    let scratch = Scratch::new("worker-display");
+    std::fs::create_dir(scratch.path("out")).unwrap();
+    let raw = Raw::from_json(&format!(
+        r#"{{"out_dir": {:?}, "spool_dir": {:?}, "readers": [], "name_model": null,
+            "min_free_mib": 1}}"#,
+        scratch.path("out"),
+        scratch.path("spool"),
+    ))
+    .unwrap();
+    let config = Config::resolve(raw, Some(&scratch.path("home"))).unwrap();
+    let settings = Arc::new(config.job_settings().unwrap());
+    let scanner = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target = JobTarget {
+        addr: scanner.local_addr().unwrap(),
+    };
+    let (entered, launching) = mpsc::channel();
+    let hang_up = std::thread::spawn(move || {
+        let connection = scanner.accept();
+        // The job is in Scanning now; hang up once the supervisor is
+        // inside its launch.
+        launching
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the supervisor starts a helper");
+        drop(connection);
+    });
+    let (daemon, inbox) = mpsc::channel();
+    daemon.send(job_line(&target)).unwrap();
+    drop(daemon);
+    let latest = Arc::new(Latest::new());
+    let (mut launcher, shared) = FakeLauncher::new();
+    launcher.entered = Some(entered);
+    launcher.gate = Some(gate);
+    let log: Arc<dyn Log> = Arc::new(Lines::default());
+    let display = display::start(Arc::clone(&latest), launcher, &log).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut out = Vec::new();
+    serve(
+        &config,
+        &settings,
+        &stop,
+        &log,
+        &inbox,
+        Some(&*latest as &dyn Sink),
+        &mut out,
+    );
+    hang_up.join().unwrap();
+    let text = String::from_utf8(out).unwrap();
+    let Ok(FromWorker::End { .. }) = FromWorker::parse(text.trim_end()) else {
+        panic!("not a job's end: {text}");
+    };
+    assert_eq!(shared.launched(), 0, "the helper is still starting");
+    (display, shared)
+}
+
+#[test]
+fn a_served_job_s_end_never_waits_for_a_display_that_cannot_start() {
+    // The job's end line is written all the same.
+    let (release, gate) = mpsc::channel();
+    let (display, shared) = serve_a_job_while_the_helper_starts(gate);
+    release.send(()).unwrap();
+    drop(display);
+    // Started after the job's end: given the end only (or nothing), and
+    // shut down.
+    let calls = shared.calls();
+    assert!(
+        calls.iter().all(|call| match call {
+            Call::Line(_, line, _) => line.get("result").is_some(),
+            _ => true,
+        }),
+        "{calls:?}"
+    );
+    assert_eq!(calls.last(), Some(&Call::ShutDown(0)));
+}
+
+#[test]
+fn the_worker_s_end_waits_at_most_its_bound_for_a_display_whose_start_never_returns() {
+    let (release, gate) = mpsc::channel::<()>();
+    let (display, shared) = serve_a_job_while_the_helper_starts(gate);
+    // The helper's start is never let go while the worker ends.
+    let began = Instant::now();
+    drop(display);
+    let took = began.elapsed();
+    assert!(
+        took < display::SHUTDOWN_WAIT + Duration::from_millis(300),
+        "{took:?}"
+    );
+    assert_eq!(shared.launched(), 0, "still starting");
+    // Let the thread left behind finish (in the worker, the process's end
+    // ends it).
+    drop(release);
 }
 
 #[test]

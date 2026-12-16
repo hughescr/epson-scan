@@ -59,6 +59,11 @@ ureq = { version = "3", default-features = false }
 # Only the `fs`, `process`, `event` and `stdio` modules (feature flags of the
 # same crate; no further dependency).
 rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process", "event", "stdio"] }
+# The raw `fcntl` and `getdtablesize` of the helper programs' descriptor
+# isolation (src/child_fds.rs): in the child between `fork` and `exec` a
+# descriptor number may not be open, which rustix's borrowed descriptors
+# cannot express. Already in the tree through rustix, signal-hook and ring.
+libc = "0.2"
 # Local wall-clock time for the default document name and the job id
 # (`scand scan`): the system's time zone, which rustix and std cannot give
 # without `unsafe`. Only the clock and formatting; no serde, no wasm shims.

@@ -21,7 +21,7 @@
 //! | `settle_seconds` | wait, before scanning, after paper is put into the feeder of a scanner that is already on the network (`--settle`) | 2 |
 //! | `appear_settle_seconds` | wait, before scanning, after the scanner first appears on the network with paper already loaded; 0 scans at once (`--appear-settle`) | 0 |
 //! | `notify` | which notices reach Notification Centre: `"failures"` (fixed, name-free failure notices only), `true` (`--notify`: the full notices, a model-written file name included, and the failure notice of an outcome none of them tells) or `false` (`--no-notify`: none); see [`crate::notify`] | `"failures"` |
-//! | `progress` | the menu bar progress item: passed to the job worker, which observes each job's progress when it is on ([`crate::progress`]) | true |
+//! | `progress` | the menu bar progress item: passed to the job worker, which observes each job's progress when it is on ([`crate::progress`]) and shows it through its helper ([`crate::progress::display`]) | true |
 //! | `workers`, `reader_timeout_seconds`, `allow_remote_readers` | as the flags | 8, 120, false |
 //! | `name_model` | `--name-model`: `apple` (Apple's model on this Mac), `none` (off) or a reader spec for the model that writes document names, title and source (see [`crate::namegen`]); an explicit `null` means `none` | `apple` |
 //! | `name_context` | `first-page` or `none` (`none` turns it off) | `first-page` |
@@ -719,7 +719,8 @@ pub struct Config {
     /// Which notices reach Notification Centre.
     pub notify: NotifyMode,
     /// The menu bar progress item: the job worker observes progress when it
-    /// is on ([`crate::progress`]).
+    /// is on ([`crate::progress`]) and shows it through its helper
+    /// ([`crate::progress::display`]).
     pub progress: bool,
     pub workers: usize,
     pub reader_timeout: Duration,

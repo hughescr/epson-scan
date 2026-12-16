@@ -18,7 +18,7 @@
 //! request, as the leader of its own process group, with a fixed minimal
 //! environment ([`ENVIRONMENT`] copied from `scand`'s, `PATH` fixed), the
 //! working directory `/`, and no descriptor of `scand` but its three pipes
-//! (`fds`). The page text goes to its standard input, never into its
+//! (`child_fds`). The page text goes to its standard input, never into its
 //! arguments or environment. One JSON object goes in, one JSON line comes
 //! out; the helper contains no network code and passes the text (and the
 //! page's picture, when the request names one) to the Foundation Models
@@ -81,8 +81,6 @@
 //! is one of the fixed [`Fault`]s, an unknown reason is
 //! [`Unavailable::Unknown`]. A helper that exits with a status other than 0
 //! has failed whatever it printed.
-
-mod fds;
 
 use std::fmt;
 use std::fs;
@@ -580,7 +578,7 @@ impl ProcessBridge {
                 command.env(name, value);
             }
         }
-        fds::only_the_pipes(&mut command);
+        crate::child_fds::only_the_pipes(&mut command);
         #[cfg(test)]
         tally::count(&tally::SPAWNS);
         let (mut group, pipes) = Group::spawn_registered(&mut command).map_err(|e| {

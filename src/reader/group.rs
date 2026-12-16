@@ -26,7 +26,16 @@
 //! every later spawn, so a job thread that is still running cannot start a
 //! new server after it. The Apple name model's helper
 //! ([`crate::namegen::apple`]) is registered the same way for the second or
-//! so it runs, so a shutdown kills it too and starts no new one.
+//! so it runs, so a shutdown kills it too and starts no new one. These
+//! spawns hold the registry's lock across the spawn, so that [`stop_all`]
+//! never misses a group. The menu bar progress display's helper
+//! ([`crate::progress::display`]) is registered for the job it shows
+//! too, but without that lock across its spawn
+//! ([`Group::spawn_then_register`]), since nothing may wait for the display:
+//! a helper whose spawn was under way when [`stop_all`] ran is killed as
+//! soon as its spawn returns. The worker's self-replacement
+//! ([`crate::vision::health::restart`], which stops the registered groups
+//! before its `exec`) and its exit then reap it, and none starts after.
 
 use std::io;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus};
@@ -189,7 +198,16 @@ impl Group {
     /// The spawn's error, or [`io::ErrorKind::Interrupted`] after
     /// [`stop_all`].
     pub(crate) fn spawn_registered(command: &mut Command) -> io::Result<(Self, Pipes)> {
-        let mut registry = REGISTRY.lock().unwrap_or_else(PoisonError::into_inner);
+        Self::spawn_registered_in(&REGISTRY, command)
+    }
+
+    /// [`Group::spawn_registered`] with `registry` (tests: one of their
+    /// own).
+    fn spawn_registered_in(
+        registry: &Mutex<Registry>,
+        command: &mut Command,
+    ) -> io::Result<(Self, Pipes)> {
+        let mut registry = registry.lock().unwrap_or_else(PoisonError::into_inner);
         if registry.closed {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -209,14 +227,85 @@ impl Group {
         Ok((group, pipes))
     }
 
+    /// Spawn `command` (which must put the child in its own process group)
+    /// and register its group, like [`Group::spawn_registered`], but
+    /// without holding the registry's lock across the spawn: a spawn that
+    /// stalls (a slow `exec`) holds up no other spawn and not [`stop_all`].
+    /// For the progress display's helper, which nothing may wait for.
+    ///
+    /// Nothing is spawned once [`stop_all`] has run. If it runs while the
+    /// spawn is under way, the child is killed and reaped here within
+    /// `kill_wait` (then handed to a background reaper) as soon as the
+    /// spawn returns, and the spawn reports the shutdown. A child whose
+    /// spawn has not returned when the process replaces itself or ends is
+    /// in no registry; the caller's design must cover it (the display's
+    /// helper reads its standard input, whose only writing end is this
+    /// process's, close-on-exec: it reads the end of its input and goes).
+    ///
+    /// # Errors
+    /// The spawn's error, or [`io::ErrorKind::Interrupted`] after
+    /// [`stop_all`].
+    pub(crate) fn spawn_then_register(
+        command: &mut Command,
+        kill_wait: Duration,
+    ) -> io::Result<(Self, Pipes)> {
+        Self::spawn_then_register_in(&REGISTRY, command, kill_wait)
+    }
+
+    /// [`Group::spawn_then_register`] with `registry` (tests: one of their
+    /// own, which they may close).
+    fn spawn_then_register_in(
+        registry: &Mutex<Registry>,
+        command: &mut Command,
+        kill_wait: Duration,
+    ) -> io::Result<(Self, Pipes)> {
+        let refused = || {
+            io::Error::new(
+                io::ErrorKind::Interrupted,
+                "the program is shutting down; no helper process is started",
+            )
+        };
+        if registry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .closed
+        {
+            return Err(refused());
+        }
+        let mut child = command.spawn()?;
+        let pipes = Pipes {
+            stdin: child.stdin.take(),
+            stdout: child.stdout.take(),
+            stderr: child.stderr.take(),
+        };
+        let mut group = Self::new(child);
+        {
+            let mut registry = registry.lock().unwrap_or_else(PoisonError::into_inner);
+            if !registry.closed {
+                registry.groups.retain(|g| g.strong_count() > 0);
+                registry.groups.push(Arc::downgrade(&group.shared));
+                return Ok((group, pipes));
+            }
+        }
+        // The shutdown began during the spawn: this child is not left.
+        drop(pipes);
+        group.kill_reap_within(kill_wait);
+        Err(refused())
+    }
+
+    /// The leader's process id (`None` if it does not fit one).
+    pub(crate) fn pid(&self) -> Option<Pid> {
+        lock(&self.shared).pid
+    }
+
     /// Whether the leader has exited; if it has, the group is killed and the
     /// leader reaped (in that order).
     pub(crate) fn exited(&mut self) -> Option<ExitStatus> {
         lock(&self.shared).poll_exit()
     }
 
-    /// Whether the leader has been reaped.
-    #[cfg(test)]
+    /// Whether the leader has been reaped (or handed to a background
+    /// reaper).
     pub(crate) fn is_reaped(&self) -> bool {
         lock(&self.shared).reaped
     }
@@ -225,6 +314,36 @@ impl Group {
     /// [`KILL_WAIT`]. Idempotent.
     pub(crate) fn kill_and_reap(&mut self) {
         lock(&self.shared).kill_and_reap();
+    }
+
+    /// SIGTERM to the whole group, only while the leader is not reaped: a
+    /// request to end, which [`Group::reap_within`] then waits for.
+    pub(crate) fn terminate(&mut self) {
+        let leader = lock(&self.shared);
+        if leader.reaped {
+            return;
+        }
+        if let Some(pid) = leader.pid {
+            let _ = kill_process_group(pid, Signal::TERM);
+        }
+    }
+
+    /// Wait at most `bound` for the leader to exit, signalling nothing
+    /// before it has; once it has, the group is killed and the leader reaped
+    /// (as [`Group::exited`] does). `true` once reaped.
+    pub(crate) fn reap_within(&mut self, bound: Duration) -> bool {
+        let until = Instant::now() + bound;
+        loop {
+            let mut leader = lock(&self.shared);
+            if leader.reaped || leader.poll_exit().is_some() {
+                return true;
+            }
+            drop(leader);
+            if Instant::now() >= until {
+                return false;
+            }
+            thread::sleep(REAP_POLL);
+        }
     }
 
     /// Kill the whole group and reap the leader within `budget`; a leader
@@ -266,10 +385,16 @@ struct Registry {
     groups: Vec<Weak<Mutex<Leader>>>,
 }
 
-static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
-    closed: false,
-    groups: Vec::new(),
-});
+impl Registry {
+    const fn new() -> Self {
+        Self {
+            closed: false,
+            groups: Vec::new(),
+        }
+    }
+}
+
+static REGISTRY: Mutex<Registry> = Mutex::new(Registry::new());
 
 /// Whether [`stop_all`] has run: the program is shutting down.
 pub(crate) fn shutting_down() -> bool {
@@ -283,8 +408,13 @@ pub(crate) fn shutting_down() -> bool {
 /// [`Group::spawn_registered`]. The program's shutdown calls it on every exit
 /// path. Returns how many groups were still there.
 pub fn stop_all() -> usize {
+    stop_all_in(&REGISTRY)
+}
+
+/// [`stop_all`] of `registry`.
+fn stop_all_in(registry: &Mutex<Registry>) -> usize {
     let groups = {
-        let mut registry = REGISTRY.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut registry = registry.lock().unwrap_or_else(PoisonError::into_inner);
         registry.closed = true;
         std::mem::take(&mut registry.groups)
     };

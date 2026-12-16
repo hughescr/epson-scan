@@ -489,7 +489,8 @@ impl Worker {
         assert_eq!(hello["type"], "hello");
         assert_eq!(hello["protocol"], 3);
         // No notices and no progress item: a test never posts a
-        // notification.
+        // notification or shows a menu bar item (the job connects to a
+        // scanner, and the helper of this build is beside the worker).
         let config = serde_json::json!({
             "type": "config",
             "config": {"out_dir": out_dir, "spool_dir": spool, "name_model": null,
