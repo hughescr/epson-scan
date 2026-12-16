@@ -2,9 +2,12 @@
 //!
 //! * [`frame`] and [`token`]: the pure codec (no I/O).
 //! * [`session`]: the blocking session over any `Read + Write` transport.
+//! * [`feed`]: where the time goes while pages are fed (the `timings:
+//!   feeding` line).
 //! * [`transcript`]: record a session to a text transcript and replay it.
 //! * [`probe`]: the read-only `scand probe` command.
 
+pub mod feed;
 pub mod frame;
 pub mod probe;
 pub mod session;

@@ -173,6 +173,9 @@ fn with_no_file_and_no_flags_the_defaults_are_the_scan_defaults_below_home() {
         home.join("Library/Application Support/scand/escl-pin.json")
     );
     assert_eq!(c.dpi, 300);
+    // The status poll goes on while a job runs unless told not to.
+    assert!(c.status_poll_during_scan);
+    assert!(c.timing().poll_during_scan);
     assert_eq!(c.settle, Duration::from_secs(2));
     assert_eq!(c.appear_settle, Duration::ZERO);
     // Failure-only notices and the progress item, for new and existing
@@ -261,6 +264,7 @@ fn the_file_sets_every_documented_option() {
             "out_dir": "/Users/Shared/Scans",
             "spool_dir": "/Users/Shared/spool",
             "dpi": 600,
+            "status_poll_during_scan": false,
             "settle_seconds": 7.5,
             "appear_settle_seconds": 1.5,
             "notify": true,
@@ -307,6 +311,8 @@ fn the_file_sets_every_documented_option() {
     assert_eq!(c.out_dir, PathBuf::from("/Users/Shared/Scans"));
     assert_eq!(c.spool_dir, PathBuf::from("/Users/Shared/spool"));
     assert_eq!(c.dpi, 600);
+    assert!(!c.status_poll_during_scan);
+    assert!(!c.timing().poll_during_scan);
     assert_eq!(c.settle, Duration::from_millis(7500));
     assert_eq!(c.appear_settle, Duration::from_millis(1500));
     assert_eq!(c.notify, NotifyMode::Full);
@@ -402,6 +408,18 @@ fn values_of_the_wrong_type_or_range_name_their_key() {
         (r#"{"dpi": "300"}"#, "dpi"),
         (r#"{"dpi": 250}"#, "dpi"),
         (r#"{"dpi": 300.5}"#, "dpi"),
+        (
+            r#"{"status_poll_during_scan": "false"}"#,
+            "status_poll_during_scan",
+        ),
+        (
+            r#"{"status_poll_during_scan": 0}"#,
+            "status_poll_during_scan",
+        ),
+        (
+            r#"{"status_poll_during_scan": null}"#,
+            "status_poll_during_scan",
+        ),
         (r#"{"settle_seconds": 0}"#, "settle_seconds"),
         (r#"{"settle_seconds": -3}"#, "settle_seconds"),
         (r#"{"settle_seconds": 100000}"#, "settle_seconds"),
@@ -1025,10 +1043,12 @@ fn the_printed_configuration_is_json_in_the_files_own_format_and_loads_back_the_
         "bleed_through",
         "pdf_images",
         "pdf_edges",
+        "status_poll_during_scan",
     ] {
         assert!(object.contains_key(key), "{key} missing from {text}");
     }
-    assert_eq!(object.len(), 52, "{text}");
+    assert_eq!(object.len(), 53, "{text}");
+    assert_eq!(object["status_poll_during_scan"], serde_json::json!(true));
     assert_eq!(object["notify"], serde_json::json!(true));
     assert_eq!(object["progress"], serde_json::json!(true));
     assert_eq!(object["idle_unload_seconds"], serde_json::json!(60));

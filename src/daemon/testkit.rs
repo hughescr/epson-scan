@@ -287,9 +287,7 @@ impl StatusSource for ScriptedScanner {
                 state: PwgState::Idle,
                 adf: match token {
                     "" => AdfState::Missing,
-                    "ScannerAdfEmpty" => AdfState::Empty,
-                    "ScannerAdfLoaded" => AdfState::Loaded,
-                    other => AdfState::Unknown(other.to_owned()),
+                    other => AdfState::from_token(other),
                 },
             }),
         }

@@ -450,6 +450,7 @@ fn a05_scan_job_output_holds_no_document_text() {
             feeder: Some(Feeder::Empty),
         },
         warnings: Vec::new(),
+        feed: None,
     };
     let text_page = vision::Page {
         width: 900,

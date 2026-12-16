@@ -15,7 +15,114 @@ are at the end of this file ([Credits and licences](#credits-and-licences)).
 To install it as an app (`/Applications/Scand.app`) whose scanner monitor
 starts at login, or to update it after `git pull`, run `./install.sh` in the
 checkout; to uninstall, delete Scand from the Applications folder ([Install,
-update, uninstall](#install-update-uninstall)).
+update, uninstall](#install-update-uninstall)). What to expect, with measured
+memory and times, is in [Compatibility and what to
+expect](#compatibility-and-what-to-expect).
+
+## Compatibility and what to expect
+
+The figures below were measured on one Mac with an Apple M3 Max. Other
+processors will differ, mostly in the time the models take to read.
+
+### What is expected to work
+
+An Apple silicon Mac and an Epson ES-C320W on the same local network. `scand`
+finds the scanner by its Bonjour (mDNS) announcement, not by a fixed address,
+so a changed address needs no change here. The network must pass mDNS
+between the Mac and the scanner (see [Run in the background: `scand
+daemon`](#run-in-the-background-scand-daemon)).
+
+macOS: the app declares macOS 14 as its minimum. The author runs it on macOS
+27; other versions are untested. The menu bar item bounces on macOS 15 and
+later and is a still icon on macOS 14 or with Reduce Motion ([The menu bar
+item](#the-menu-bar-item)). The naming helper is built for macOS 26.4 and
+later and needs Apple Intelligence; without it documents get the default
+name ([Document names from a model](#document-names-from-a-model---name-model)).
+
+The scanner offers 200, 300 and 600 dpi from the feeder. The default is 300
+(the `dpi` key, [The config file](#the-config-file)).
+
+Untested:
+
+- Other Epson scanners that speak the same ESC/I-2 network protocol. The
+  scanner is chosen by name: the key `scanner_name` (default `ES-C320W`)
+  must be part of the Bonjour instance name, in any letter case.
+- Intel Macs. The build does not refuse an Intel target, but the two local
+  reading engines are Metal programs written for Apple silicon.
+- A USB connection. It is not supported: `scand` talks to the scanner over
+  the network only.
+
+### It takes over the scanner
+
+While the service runs, it starts a scan as soon as the scanner reports
+paper in the feeder, before any other scanning app (Image Capture, Epson's
+software) gets the chance. To use another app, stop the service first:
+`launchctl kill TERM gui/$(id -u)/com.rungie.scand` (a scan in progress
+finishes first). It stays stopped until you open Scand from the Applications
+folder or log in again. Quitting the Scand window does not stop it, and
+`scand` has no pause command of its own (the same stop and start are in [The
+config file](#the-config-file)).
+
+To uninstall, delete Scand from the Applications folder, or run `scand
+uninstall` ([Install, update, uninstall](#install-update-uninstall)).
+
+### Memory
+
+Figures are the physical footprint of all `scand` processes together,
+measured once a second.
+
+- Idle, waiting for paper: about 4 MB. The models are not loaded. The window
+  app, if left open, adds about 20 MB.
+- During a job with the two local reading engines (`"readers":
+  ["engine:paddle", "engine:ovis"]`, which a fresh install writes to the
+  configuration): the peak was about 7.3 GB for a job of 9 sheets (18 sides)
+  at 300 dpi and about 6.9 GB for a job of 10 sheets at 200 dpi. The peak
+  grew only mildly with the number of sheets in these runs.
+- After the job, the models leave memory: with no job for 60 seconds
+  (`idle_unload_seconds`, default 60) the job worker ends, and the footprint
+  returns to idle ([Models are loaded only while needed](#run-in-the-background-scand-daemon)).
+
+The peak at 300 dpi, by process:
+
+| Process | Peak |
+| --- | --- |
+| whole-page engine (`ovis-serve`) | 5.9 GB |
+| block engine (`paddle-serve`) | 2.0 GB |
+| job worker | 1.3 GB |
+| menu bar item | 0.28 GB: graphics memory of the macOS symbol animation; freed when the job ends |
+| naming program | 0.18 GB |
+
+Not yet measured: a configuration with no `readers`, which is what the
+program uses when the configuration file names none (Apple Vision alone, no
+local engines).
+
+With both local engines, a Mac with 16 GB of memory is a practical minimum.
+That is the author's judgement from the 7.3 GB peak, not a tested minimum.
+
+### Time
+
+From loading paper to the PDF appearing, at 300 dpi in colour, both sides,
+with both local engines:
+
+| Sheets (sides) | Feeding | Reading | Naming | Page pictures and PDF | Total |
+| --- | --- | --- | --- | --- | --- |
+| 1 (2) | 10 s | 11 s | 3 s | 4 s | about 28 s |
+| 3 (6) | 16 s | 31 s | 3 s | 15 s | about 65 s |
+| 10 (20) | 45 s | 89 s | 3 s | 28 s | about 166 s |
+
+The first time the service starts after an install, macOS asks once for
+access to the Desktop folder and to the local network. Nothing is scanned
+until you have answered ([macOS permissions](#macos-permissions)).
+
+Known limitation: feeding currently takes about 4.5 s per sheet, which is
+slower than the scanner's rated speed. This is under investigation.
+
+### Wi-Fi
+
+The scanner supports 2.4 GHz and 5 GHz, not 6 GHz. During Wi-Fi setup it
+lists each access point radio separately and binds to the one you choose, not
+to the network name, so it stays on that radio and band and does not roam.
+Feeding was as fast on 2.4 GHz as on 5 GHz in these tests.
 
 ## Probe
 
@@ -137,8 +244,27 @@ timings: missed words: planning S s (S s of it on N pages beside the readers); w
 timings: PDF write S s
 ```
 
-and with `scand scan` and the daemon `timings: blank check S s` and
-`timings: naming S s`. The lane wait is how long the run waited for each
+and with `scand scan`
+and the daemon `timings: blank check S s` and
+`timings: naming S s`, and, right after `scanned N sides`, one line on the
+feeding:
+
+```
+timings: feeding S s: M MB in N data polls (R MB/s over receive time), reply wait S s (max S s), receive S s, storing S s (max S s), idle S s and reply wait S s in N empty polls; sides M/M/M MB, S/S/S s (min/median/max)
+```
+
+It says whether the scanner or `scand` limits the feeding. The feeding time runs
+from the first `IMG ` request to the moment the polling loop exits, after the
+reply that ends the job (or the error that ends it), so the waits that follow
+the last page end are inside it. The reply wait is the time
+from sending an `IMG ` request to reading its reply head, summed over the polls
+that brought data (the head waits of the empty polls are the second `reply wait`).
+The receive time is the data read of those polls, from sending its request
+to the last data frame, less the time the spool took inside it; the rate is the
+image bytes over it. Storing is the time inside every spool call. Idle is the
+time in the sleeps after polls with no data. The sides are the spread of
+each side's size and of its time from the first data block to its page end. The
+lane wait is how long the run waited for each
 reader after the last crop was cut; a lane call is one batch call of the
 reader, which an engine may send as more than one request (the
 `engine request:` lines count those); `bleed-through` is left out when the step
@@ -2098,10 +2224,10 @@ idle time 20 s): the first job after the worker was released took 23.6 and
 23.4 s from the end of the scan to the published PDF, a job with everything
 loaded 23.8 and 23.9 s, and one whose paper was loaded just as the worker
 was released 23.7 s and published normally; the engines were ready 0.2 to
-0.4 s and Vision 0.6 s after the scan began. Idle, the daemon alone runs,
-with a footprint of about 3 MB (10 MB resident); during a job the worker
-peaked at about 1.1 GB, `ovis-serve` at 3.1 GB and `paddle-serve` at 1.4
-GB, all of it gone after the release (DESIGN.md, "The job worker").
+0.4 s and Vision 0.6 s after the scan began. Idle, the daemon alone runs;
+all that a job loads is gone after the release (DESIGN.md, "The job
+worker"). Memory figures for real jobs are in [Compatibility and what to
+expect](#compatibility-and-what-to-expect).
 
 **The certificate.** The scanner's HTTPS certificate is self-signed. The status
 client does not check names, dates or a certificate authority. Instead it
@@ -2176,7 +2302,12 @@ specs name models, never keys).
 
 The keys are `readers`, `tiebreaks`, `tiebreak_context`, `tiebreak_omissions`
 (`false`, the default, or `true`: `--tiebreak-omissions`), `orientation`, `out_dir`,
-`spool_dir`, `dpi`, `settle_seconds` (seconds, more than 0; default 2: the
+`spool_dir`, `dpi`, the diagnostic `status_poll_during_scan`
+(`true`, the default, or `false`; the daemon only, no flag: `false` makes the
+daemon send no status request to the scanner from the moment a job starts
+until the job's end is taken, instead of one every 2 seconds, to test
+whether those requests disturb a scan; the job's end is still settled from
+what the job reports of the feeder, or from a poll made at once), `settle_seconds` (seconds, more than 0; default 2: the
 wait after paper is put into a scanner that is already online),
 `appear_settle_seconds` (seconds, 0 to 3600; default 0: the wait after the
 scanner appears with paper already loaded), `notify` (`"failures"`, the
@@ -2211,7 +2342,8 @@ settings mean what they mean for `scand scan`. `scanner_address` is a numeric
 IP address (`null`, the default, for discovery);
 `scanner_fingerprint` is the certificate's SHA-256 in hex (`null` for trust on
 first use); `escl_port` and `esci2_port` default to 443 and 1865;
-`scanner_name` (default `ES-C320W`) is the Bonjour name to look for;
+`scanner_name` (default `ES-C320W`) is the text that the scanner's Bonjour
+name must contain, in any letter case;
 `workers` is 1 to 64; `shutdown_wait_seconds` is at most 600; `name_model`
 (`"apple"`, the default; `"none"` is off) is `apple`, `none` or a reader spec and, like the readers, may name
 a remote host only with `allow_remote_readers` (see **Document names from a

@@ -83,8 +83,9 @@
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::ops::Range;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use super::feed::{FeedMeter, FeedStats};
 use super::frame::{
     ACK, Decoded, FS_X, FrameError, HEADER_LEN, MAX_PAYLOAD_LEN, TYPE_LOCK_REPLY,
     TYPE_PASSTHROUGH_REPLY, TYPE_WELCOME, decode_frame, encode_lock_frame,
@@ -468,6 +469,8 @@ pub struct Session<T: Read + Write> {
     /// ESC/I-2 mode, so `FIN ` and unlock are due.
     cleanup_due: bool,
     closed: bool,
+    /// What the last [`Session::scan`] measured about its feeding.
+    feed: FeedStats,
 }
 
 impl<T: Read + Write> Drop for Session<T> {
@@ -494,6 +497,7 @@ impl<T: Read + Write> Session<T> {
             rx: Rx::new(),
             cleanup_due: false,
             closed: false,
+            feed: FeedStats::default(),
         };
         match session.handshake() {
             Ok(()) => Ok(session),
@@ -693,7 +697,10 @@ impl<T: Read + Write> Session<T> {
             return Err(SessionError::Closed.into());
         }
         let mut state = ScanState::default();
-        match self.scan_inner(params, limits, sink, idle, &mut state) {
+        let mut meter = FeedMeter::new(sink);
+        let ran = self.scan_inner(params, limits, &mut meter, idle, &mut state);
+        self.feed = meter.finish();
+        match ran {
             Ok(()) => Ok(ScanSummary {
                 completed: state.completed,
             }),
@@ -713,6 +720,13 @@ impl<T: Read + Write> Session<T> {
                 })
             }
         }
+    }
+
+    /// Where the time went in the last [`Session::scan`], whether it ended
+    /// well or not (see [`super::feed`]); empty before one.
+    #[must_use]
+    pub fn feed_stats(&self) -> &FeedStats {
+        &self.feed
     }
 
     /// Finish the session: `FIN `, then unlock. Both are always attempted;
@@ -983,7 +997,7 @@ impl<T: Read + Write> Session<T> {
         &mut self,
         params: &ParaParams,
         limits: ScanLimits,
-        sink: &mut S,
+        sink: &mut FeedMeter<'_, S>,
         mut idle: I,
         state: &mut ScanState,
     ) -> Result<(), SessionError> {
@@ -1033,7 +1047,9 @@ impl<T: Read + Write> Session<T> {
                 }
             }
             if !progress.data {
+                let began = Instant::now();
                 idle();
+                sink.idled(began.elapsed());
             }
         }
     }
@@ -1044,12 +1060,14 @@ impl<T: Read + Write> Session<T> {
         &mut self,
         state: &mut ScanState,
         limits: ScanLimits,
-        sink: &mut S,
+        sink: &mut FeedMeter<'_, S>,
     ) -> Result<Progress, SessionError> {
+        let began = sink.poll_began();
         let head = self.exchange_head("IMG ", &[])?;
         // Budget first: nothing of a reply with an absurd length is acted on.
         Self::data_budget(head.data_len, MAX_PAYLOAD_LEN)?;
         let has_data = head.data_len > 0;
+        sink.head_read(began, has_data);
         let reply = &self.rx.buf[head.reply.clone()];
         let data_side = reply_side(reply, state.current)?;
         // The side whose data was not delivered cannot have its page end
@@ -1077,9 +1095,11 @@ impl<T: Read + Write> Session<T> {
                     "image data for side {data_side:?} outside an open page"
                 )));
             }
+            let (reading, stored) = (Instant::now(), sink.storing());
             let read = self.read_data(head.data_len, MAX_PAYLOAD_LEN, |chunk| {
                 sink.data(data_side, chunk).map_err(SessionError::Sink)
             });
+            sink.data_read(reading, stored);
             if let Err(e) = read {
                 state.flush_on_failure(&mut pending, withheld, sink);
                 return Err(e);

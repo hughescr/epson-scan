@@ -330,6 +330,7 @@ where
                     feeder: None,
                 },
                 warnings: Vec::new(),
+                feed: None,
             }
         }
         Ok(io) => {

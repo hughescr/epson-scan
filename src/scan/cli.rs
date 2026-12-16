@@ -718,6 +718,7 @@ where
                     feeder: None,
                 },
                 warnings: Vec::new(),
+                feed: None,
             }
         }
         Ok(io) => scan_session(io, record, &mut spool, &para, idle),

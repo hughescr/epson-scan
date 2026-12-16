@@ -292,7 +292,8 @@ without a scanner.
 
 Blocked stops a jam from causing a scan loop. Only the job ends Scanning, so a
 scanner that drops off and re-announces mid-job cannot start a second job. The
-eSCL values for a jam or an open cover are not yet observed (trigger spike).
+eSCL values for a jam or an open cover are standard (`ScannerAdfJam`,
+`ScannerAdfHatchOpen`) but not yet observed on this device.
 
 A scanner that disappears while Blocked becomes Absent, so a power cycle with
 the paper still loaded lets the machine settle and scan again. Whether a power
@@ -325,7 +326,16 @@ notifier, log), so tests drive it with a virtual clock and scripted timelines.
   Three failed polls in a row, or Bonjour withdrawing the announcement, send
   `ScannerDisappeared`. The first answer after absence sends
   `ScannerAppeared`; a later change of reading sends `FeederLoaded` or
-  `FeederEmpty`. A started job keeps the polls on their rhythm.
+  `FeederEmpty`. A started job keeps the polls on their rhythm, unless the
+  diagnostic config key `status_poll_during_scan` is false: then no status
+  request is made from the start of a job until its end is taken (the
+  daemon cannot tell the feeding from the rest of the job, so the whole job
+  counts). No poll fails and no scanner counts as gone in that time, the
+  first poll after it is due at once and is an ordinary poll, and the job's
+  own report of the feeder, or a fresh poll when the job is not certain of
+  it, decides between Waiting, Settling and Blocked, so the missing readings
+  matter not. The feeder events a poll would have sent during the job (which
+  Scanning ignores anyway) do not occur.
 - **Certificate.** The scanner's certificate is self-signed, so the status
   client (a separate minimal HTTPS client on `rustls`, a Rust TLS library; the
   readers' HTTP client has no TLS) pins it: it trusts the first certificate and
@@ -365,10 +375,17 @@ notifier, log), so tests drive it with a virtual clock and scripted timelines.
   poll read the feeder as loaded. If the latest poll cannot say, the feeder
   is read once more at the deadline, and after that the first poll that
   reads loaded ends the wait.
-- **Unknown feeder states.** An `AdfState` that is neither
+- **Other feeder states.** An `AdfState` that is neither
   `ScannerAdfEmpty` nor `ScannerAdfLoaded`, or a missing one, gives no feeder
-  reading. Its literal token is logged once (cleaned, at most 64 characters).
-  It never starts a scan and never ends a jam. At the first answer after
+  reading. `ScannerAdfProcessing` is known and not logged. The standard
+  fault values (`ScannerAdfJam`, `Mispick`, `HatchOpen`,
+  `DuplexPageTooShort`, `DuplexPageTooLong`, `MultipickDetected`,
+  `InputTrayFailed`, `InputTrayOverloaded`) are known and logged in plain
+  words once per occurrence (`the scanner reports a paper jam in the
+  feeder`): not again while the fault goes on, even through a failed poll,
+  but again after a different answer or after the scanner went and came back.
+  Any other token is unknown: its literal is logged once (cleaned, at most
+  64 characters). None of them ever starts a scan or ends a jam. At the first answer after
   absence it counts as empty. After a job that did not end well it counts as
   paper still in the feeder, so the machine goes to Blocked.
 - **Start-up recovery.** Before discovery starts, the daemon finishes the jobs

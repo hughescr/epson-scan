@@ -8,7 +8,9 @@ use std::os::unix::fs::PermissionsExt;
 
 use super::parse::{MAX_BODY, parse_status};
 use super::pin::{PinFile, to_hex};
-use super::{AdfState, EsclStatus, MAX_TOKEN_CHARS, ParseError, PwgState, sanitise_token};
+use super::{
+    AdfFault, AdfState, EsclStatus, MAX_TOKEN_CHARS, ParseError, PwgState, sanitise_token,
+};
 use crate::testdir::Scratch;
 use crate::trigger::Feeder;
 
@@ -76,17 +78,68 @@ fn every_pwg_state_is_known_and_others_keep_their_token() {
 
 #[test]
 fn any_other_adf_value_is_unknown_with_its_literal_and_gives_no_reading() {
-    for token in [
-        "ScannerAdfJam",
-        "ScannerAdfHatchOpen",
-        "ScannerAdfMultipickDetected",
-        "ScannerAdfProcessing",
-        "loaded",
-    ] {
+    for token in ["ScannerAdfFuture", "loaded", "scanneradfjam"] {
         let got = adf(&doc("Idle", token));
         assert_eq!(got, AdfState::Unknown(token.to_owned()));
         assert_eq!(got.feeder(), None, "{token}");
     }
+}
+
+#[test]
+fn processing_is_a_known_state_that_gives_no_reading() {
+    let got = adf(&doc("Idle", "ScannerAdfProcessing"));
+    assert_eq!(got, AdfState::Processing);
+    assert_eq!(got.feeder(), None);
+}
+
+#[test]
+fn every_standard_fault_value_is_known_says_what_it_is_and_gives_no_reading() {
+    for (token, want, says) in [
+        ("ScannerAdfJam", AdfFault::Jam, "a paper jam in the feeder"),
+        (
+            "ScannerAdfMispick",
+            AdfFault::Mispick,
+            "that the feeder failed to pick up a sheet",
+        ),
+        (
+            "ScannerAdfHatchOpen",
+            AdfFault::HatchOpen,
+            "that the feeder cover is open",
+        ),
+        (
+            "ScannerAdfDuplexPageTooShort",
+            AdfFault::DuplexPageTooShort,
+            "that a sheet is too short for two-sided scanning",
+        ),
+        (
+            "ScannerAdfDuplexPageTooLong",
+            AdfFault::DuplexPageTooLong,
+            "that a sheet is too long for two-sided scanning",
+        ),
+        (
+            "ScannerAdfMultipickDetected",
+            AdfFault::MultipickDetected,
+            "that the feeder picked up more than one sheet at once",
+        ),
+        (
+            "ScannerAdfInputTrayFailed",
+            AdfFault::InputTrayFailed,
+            "a fault in the feeder's input tray",
+        ),
+        (
+            "ScannerAdfInputTrayOverloaded",
+            AdfFault::InputTrayOverloaded,
+            "that the feeder's input tray is overloaded",
+        ),
+    ] {
+        let got = adf(&doc("Idle", token));
+        assert_eq!(got, AdfState::Fault(want), "{token}");
+        assert_eq!(got.feeder(), None, "{token}");
+        assert_eq!(want.describe(), says, "{token}");
+        assert_eq!(AdfFault::from_token(token), Some(want));
+    }
+    assert_eq!(AdfFault::from_token("ScannerAdfProcessing"), None);
+    assert_eq!(AdfFault::from_token("ScannerAdfEmpty"), None);
 }
 
 #[test]

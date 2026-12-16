@@ -232,9 +232,7 @@ pub fn parse_status(xml: &[u8]) -> Result<EsclStatus, ParseError> {
         },
         adf: match parser.adf.as_deref() {
             None => AdfState::Missing,
-            Some("ScannerAdfEmpty") => AdfState::Empty,
-            Some("ScannerAdfLoaded") => AdfState::Loaded,
-            Some(other) => AdfState::Unknown(sanitise_token(other)),
+            Some(token) => AdfState::from_token(token),
         },
     })
 }

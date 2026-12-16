@@ -464,6 +464,7 @@ fn recover_one(
             feeder: None,
         },
         warnings: Vec::new(),
+        feed: None,
     };
     // A display generation of its own only for a document that is now
     // processed: not for one its failure policy only keeps, nor at a stop

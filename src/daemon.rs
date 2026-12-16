@@ -22,9 +22,14 @@
 //! The loop polls eSCL status while the scanner is announced, every
 //! [`Timing::poll`] while it answers and with exponential backoff up to
 //! [`Timing::poll_max`] while it does not. A poll that answers gives the
-//! feeder reading `Empty` or `Loaded`; an `AdfState` that is neither is
-//! *unknown*: its literal is logged once and it changes nothing (it never
-//! starts a scan, and it never ends a jam). Events fed to
+//! feeder reading `Empty` or `Loaded`; an `AdfState` that is neither gives
+//! no reading and changes nothing (it never starts a scan, and it never ends
+//! a jam). `ScannerAdfProcessing` is known and not logged; a standard fault
+//! value (`ScannerAdfJam`, `ScannerAdfHatchOpen`, ...) is known and logged in
+//! plain words once per occurrence; any other value is *unknown* and its
+//! literal is logged once. While a job runs and
+//! [`Timing::poll_during_scan`] is false (a diagnostic), no status request
+//! is made at all: the polls resume when the job's end is taken. Events fed to
 //! [`trigger::step`](crate::trigger::step):
 //!
 //! * the first answer after absence: `ScannerAppeared(feeder)` (unknown is
@@ -94,7 +99,7 @@ use std::time::Duration;
 
 use crate::discover::{DEFAULT_ESCI2_PORT, Discovery, DiscoveryEvent, Endpoint};
 use crate::escl::pin::to_hex;
-use crate::escl::{AdfState, StatusSource, Target};
+use crate::escl::{AdfFault, AdfState, StatusSource, Target};
 
 /// The least time between two polls that discovery forces.
 pub const FORCED_POLL_SPACING: Duration = Duration::from_secs(1);
@@ -221,6 +226,10 @@ pub struct Timing {
     pub appear_settle: Duration,
     /// The status poll interval while the scanner answers.
     pub poll: Duration,
+    /// Whether the status poll goes on while a job runs. False (a
+    /// diagnostic) makes no status request from the moment a job starts
+    /// until its end is taken.
+    pub poll_during_scan: bool,
     /// The longest backoff between polls that fail.
     pub poll_max: Duration,
     /// Failed polls in a row that mean the scanner is gone.
@@ -235,6 +244,7 @@ impl Default for Timing {
             settle: Duration::from_secs(2),
             appear_settle: Duration::ZERO,
             poll: Duration::from_secs(2),
+            poll_during_scan: true,
             poll_max: Duration::from_secs(30),
             max_failures: 3,
             shutdown_wait: Duration::from_secs(600),
@@ -385,6 +395,10 @@ pub struct Daemon<'a> {
     pending: Option<Pending>,
     logged_tokens: HashSet<String>,
     logged_missing_adf: bool,
+    /// The feeder fault the latest answer reported and the log has told of:
+    /// a fault is logged when it differs from this, so once per occurrence.
+    /// Cleared by any answer without a fault and when the scanner goes.
+    reported_fault: Option<AdfFault>,
     /// Whether the process should restart once no job runs (a Vision read
     /// was abandoned, see [`Daemon::set_restart_when`]).
     restart_when: Option<&'a dyn Fn() -> bool>,
@@ -419,6 +433,7 @@ impl<'a> Daemon<'a> {
             pending: None,
             logged_tokens: HashSet::new(),
             logged_missing_adf: false,
+            reported_fault: None,
             restart_when: None,
             logged_restart_wait: false,
             feeding_deferral: false,
@@ -480,10 +495,15 @@ impl<'a> Daemon<'a> {
     pub fn run(&mut self) -> Outcome {
         self.parts.log.line(&format!(
             "watching for the scanner: settle delay {:?} when the scanner appears with paper, \
-             {:?} when paper is put into a scanner already online, status poll every {:?}{}",
+             {:?} when paper is put into a scanner already online, status poll every {:?}{}{}",
             self.timing.appear_settle,
             self.timing.settle,
             self.timing.poll,
+            if self.timing.poll_during_scan {
+                ""
+            } else {
+                " (none while a job runs)"
+            },
             if self.observe_only {
                 "; observe-only, no job will start"
             } else {
@@ -521,7 +541,12 @@ impl<'a> Daemon<'a> {
             self.on_job_end(end);
         }
         let now = self.parts.clock.now();
-        if self.announced.is_some() && self.next_poll.is_some_and(|at| at <= now) {
+        // With `poll_during_scan` off, no status request is made while a job
+        // runs. `next_poll` is left as it is, so the first poll after the
+        // job's end is taken (just above) is due at once and is a poll like
+        // any other; the gap counts as no failed poll.
+        let suspended = !self.timing.poll_during_scan && self.parts.jobs.is_busy();
+        if !suspended && self.announced.is_some() && self.next_poll.is_some_and(|at| at <= now) {
             self.poll();
         }
         self.check_settle();
@@ -565,6 +590,8 @@ impl<'a> Daemon<'a> {
 
     /// Tell the machine the scanner is gone, if it thinks it is there.
     fn go_absent(&mut self) {
+        // A scanner that comes back is a new occurrence of any fault.
+        self.reported_fault = None;
         if self.present {
             self.present = false;
             self.last_feeder = None;
@@ -639,6 +666,18 @@ impl<'a> Daemon<'a> {
 
     /// The scanner answered a poll.
     fn on_answer(&mut self, adf: &AdfState) {
+        let fault = match adf {
+            AdfState::Fault(fault) => Some(*fault),
+            _ => None,
+        };
+        if fault != self.reported_fault {
+            if let Some(fault) = fault {
+                self.parts
+                    .log
+                    .line(&format!("the scanner reports {}", fault.describe()));
+            }
+            self.reported_fault = fault;
+        }
         match adf {
             AdfState::Unknown(token) => self.log_unknown(token),
             AdfState::Missing if !self.logged_missing_adf => {

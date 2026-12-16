@@ -1086,6 +1086,7 @@ fn a_stop_at_a_phase_boundary_leaves_the_job_for_the_next_start() {
             feeder: None,
         },
         warnings: Vec::new(),
+        feed: None,
     };
     let result = crate::scan::job::finish(
         spool,

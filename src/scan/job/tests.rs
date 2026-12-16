@@ -7,11 +7,13 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset, TimeZone};
 
 use super::{BlankCheck, CONFIRM_BATCH, OnFailure, Settings, finish};
 use crate::blank::show_through;
+use crate::esci2::feed::FeedStats;
 use crate::esci2::session::ScanSink;
 use crate::esci2::token::{DeviceError, ImageFormat, PageEnd, PageStart, ParaParams, Side};
 use crate::namegen::NameModel;
@@ -130,6 +132,7 @@ fn complete() -> Acquired {
         end: ScanEnd::Complete,
         scanner: up(),
         warnings: Vec::new(),
+        feed: None,
     }
 }
 
@@ -141,6 +144,7 @@ fn failed(failure: Failure) -> Acquired {
             feeder: None,
         },
         warnings: Vec::new(),
+        feed: None,
     }
 }
 
@@ -298,6 +302,76 @@ fn sides_over_the_job_limit_fail_cleanly_and_keep_the_spool() {
 }
 
 // ---- the good path ---------------------------------------------------------------------------------
+
+#[test]
+fn the_feeding_timings_line_follows_the_count_of_sides_scanned() {
+    let d = dirs();
+    let vision = FakeVision::standard();
+    let spool = spool_with(&d.scratch, &[TEXT_A, TEXT_B], false);
+    let acquired = Acquired {
+        feed: Some(FeedStats {
+            bytes: 8_000_000,
+            data_polls: 8,
+            side_bytes: vec![4_000_000, 4_000_000],
+            side_times: vec![Duration::from_secs(2), Duration::from_secs(2)],
+            ..FeedStats::default()
+        }),
+        ..complete()
+    };
+    let ran = run(spool, acquired, &settings(&d.out), &vision);
+    let lines: Vec<&str> = ran.stderr.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| *l == "scanned 2 sides")
+        .expect("the count of sides is said");
+    assert!(
+        lines[at + 1].starts_with("timings: feeding 0.0 s: 8.0 MB in 8 data polls"),
+        "{}",
+        ran.stderr
+    );
+    assert!(
+        lines[at + 1].ends_with("sides 4.0/4.0/4.0 MB, 2.0/2.0/2.0 s (min/median/max)"),
+        "{}",
+        ran.stderr
+    );
+}
+
+#[test]
+fn the_feeding_timings_line_is_said_when_the_first_side_failed_after_data_but_before_its_end() {
+    let d = dirs();
+    let vision = FakeVision::standard();
+    // Data of the first side arrived and its page end did not: no side
+    // completed, yet something was fed.
+    let spool = spool_with(&d.scratch, &[], true);
+    let acquired = Acquired {
+        feed: Some(FeedStats {
+            bytes: 2000,
+            data_polls: 1,
+            empty_polls: 3,
+            ..FeedStats::default()
+        }),
+        ..failed(Failure::ConnectionLost(std::io::ErrorKind::TimedOut))
+    };
+    let ran = run(spool, acquired, &settings(&d.out), &vision);
+    let line = ran
+        .stderr
+        .lines()
+        .find(|l| l.starts_with("timings: feeding"))
+        .unwrap_or_else(|| panic!("no feeding line: {}", ran.stderr));
+    assert!(line.contains("0.0 MB in 1 data poll,"), "{line}");
+    assert!(!line.contains("sides"), "{line}");
+    assert!(!ran.stderr.contains("scanned 0 sides"), "{}", ran.stderr);
+
+    // A scan that fed nothing says nothing, as before.
+    let d = dirs();
+    let spool = spool_with(&d.scratch, &[], false);
+    let acquired = Acquired {
+        feed: Some(FeedStats::default()),
+        ..failed(Failure::ConnectionLost(std::io::ErrorKind::TimedOut))
+    };
+    let ran = run(spool, acquired, &settings(&d.out), &vision);
+    assert!(!ran.stderr.contains("timings: feeding"), "{}", ran.stderr);
+}
 
 #[test]
 fn kept_sides_become_a_pdf_in_scan_order_and_the_spool_goes() {
@@ -1652,6 +1726,7 @@ fn an_empty_feeder_removes_its_empty_spool() {
         end: ScanEnd::EmptyFeeder,
         scanner: up(),
         warnings: Vec::new(),
+        feed: None,
     };
     let ran = run(spool, acquired, &settings(&d.out), &vision);
     assert_eq!(ran.result.spool, SpoolFate::Removed);
@@ -1772,6 +1847,7 @@ fn a_connection_that_was_lost_is_reported_as_it_was() {
             feeder: None,
         },
         warnings: Vec::new(),
+        feed: None,
     };
     let ran = run(spool, acquired, &settings(&d.out), &vision);
     assert_eq!(ran.result.scanner.link, Link::Lost);

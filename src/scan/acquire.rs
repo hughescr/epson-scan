@@ -40,6 +40,7 @@
 use std::io::{Read, Write};
 
 use super::outcome::{Failure, Link, ScanEnd, ScannerStatus};
+use crate::esci2::feed::FeedStats;
 use crate::esci2::session::{ScanLimits, Session};
 use crate::esci2::token::{ImageFormat, ParaParams};
 use crate::progress::{SheetWatch, Tracker};
@@ -75,6 +76,9 @@ pub struct Acquired {
     /// Things that did not change the outcome (a `FIN ` that failed after a
     /// complete scan).
     pub warnings: Vec<String>,
+    /// Where the time went while the pages were fed; `None` when no scan ran
+    /// (no connection, no session) or the job is one recovered at start-up.
+    pub feed: Option<FeedStats>,
 }
 
 /// Scan whatever is in the feeder over `io` into `spool`, then release the
@@ -111,11 +115,12 @@ pub fn acquire_observed<T: Read + Write, I: FnMut()>(
         Ok(session) => session,
         Err(error) => {
             let (failure, link) = Failure::from_session(&error);
-            return failed(spool, failure, link, false, warnings);
+            return failed(spool, failure, link, false, warnings, None);
         }
     };
 
     let scanned = session.scan(para, limits, &mut SheetWatch::new(spool, progress), idle);
+    let feed = Some(session.feed_stats().clone());
     match scanned {
         Ok(_) => {
             // The scan is over and every side is on disk. Releasing the
@@ -135,6 +140,7 @@ pub fn acquire_observed<T: Read + Write, I: FnMut()>(
                     feeder: Some(Feeder::Empty),
                 },
                 warnings,
+                feed,
             }
         }
         Err(scan_error) => {
@@ -166,9 +172,10 @@ pub fn acquire_observed<T: Read + Write, I: FnMut()>(
                         feeder: Some(Feeder::Empty),
                     },
                     warnings,
+                    feed: None,
                 };
             }
-            failed(spool, failure, link, paper_empty, warnings)
+            failed(spool, failure, link, paper_empty, warnings, feed)
         }
     }
 }
@@ -181,6 +188,7 @@ fn failed(
     link: Link,
     feeder_empty: bool,
     mut warnings: Vec<String>,
+    feed: Option<FeedStats>,
 ) -> Acquired {
     spool.abort_open_sides();
     record(spool, Phase::Failed, Some(failure.kind()), &mut warnings);
@@ -193,6 +201,7 @@ fn failed(
             feeder: feeder_empty.then_some(Feeder::Empty),
         },
         warnings,
+        feed,
     }
 }
 

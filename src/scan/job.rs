@@ -152,6 +152,7 @@ use super::outcome::{
 };
 use crate::blank::{self, THUMB_SIDE, show_through};
 use crate::bleed;
+use crate::esci2::feed::FeedStats;
 use crate::filemeta::{self, FileMeta};
 use crate::imageio::DecodedImage;
 use crate::namegen::{Failure as NameFailure, NameModel};
@@ -370,6 +371,7 @@ pub fn finish(
         end,
         scanner,
         warnings,
+        feed,
     } = acquired;
     let mut job = Job {
         spool,
@@ -399,6 +401,11 @@ pub fn finish(
             "scanned {sides_scanned} {}",
             plural(sides_scanned, "side", "sides")
         ));
+    }
+    // Whenever anything was fed, also when no side completed (a failure
+    // after data on the first side, before its page end).
+    if let Some(feed) = feed.filter(FeedStats::fed) {
+        job.say(&feed.to_string());
     }
 
     let (document, dropped) = if sides_scanned == 0 {

@@ -562,8 +562,9 @@ fn a_job_that_failed_with_paper_remaining_blocks_until_the_feeder_is_emptied() {
 }
 
 #[test]
-fn a_jam_the_status_calls_by_an_unknown_name_still_blocks() {
-    // After a jam the scanner reports a value this program does not know.
+fn a_jam_the_status_reports_gives_no_feeder_reading_and_still_blocks() {
+    // After a jam the scanner reports `ScannerAdfJam`: a known state, but no
+    // feeder reading.
     let run = Scenario::until(70)
         .discover(0, appeared())
         .status(0, LOADED)
@@ -585,10 +586,11 @@ fn a_jam_the_status_calls_by_an_unknown_name_still_blocks() {
     assert_eq!(run.time_of(FeederEmpty), s(41));
     assert_eq!(run.start_times(), [s(5)]);
     assert_eq!(
-        run.lines_with("ScannerAdfJam"),
+        run.lines_with("the scanner reports a paper jam in the feeder"),
         1,
-        "the literal is logged once"
+        "the jam is told once, not once per poll"
     );
+    assert_eq!(run.lines_with("does not know"), 0);
 }
 
 #[test]
@@ -754,9 +756,9 @@ fn a_repeated_announcement_reads_the_feeder_again_at_once_without_a_second_appea
 fn an_unknown_adf_state_is_logged_once_and_never_starts_or_cancels_anything() {
     let run = Scenario::until(50)
         .discover(0, appeared())
-        .status(0, Reading::Adf("ScannerAdfJam"))
+        .status(0, Reading::Adf("ScannerAdfFuture"))
         .status(10, LOADED)
-        .status(12, Reading::Adf("ScannerAdfHatchOpen"))
+        .status(12, Reading::Adf("ScannerAdfOther"))
         .status(20, LOADED)
         .status(23, EMPTY)
         .job(4, scanned_ok())
@@ -777,8 +779,78 @@ fn an_unknown_adf_state_is_logged_once_and_never_starts_or_cancels_anything() {
     // after the unknown readings is at 21.
     assert_eq!(run.time_of(SettleExpired), s(21));
     assert_eq!(run.start_times(), [s(21)]);
-    assert_eq!(run.lines_with("ScannerAdfJam"), 1);
-    assert_eq!(run.lines_with("ScannerAdfHatchOpen"), 1);
+    assert_eq!(run.lines_with("does not know: ScannerAdfFuture"), 1);
+    assert_eq!(run.lines_with("does not know: ScannerAdfOther"), 1);
+}
+
+#[test]
+fn processing_and_the_faults_are_known_states_with_no_feeder_reading() {
+    let run = Scenario::until(70)
+        .discover(0, appeared())
+        .status(0, Reading::Adf("ScannerAdfJam"))
+        .status(10, LOADED)
+        .status(12, Reading::Adf("ScannerAdfHatchOpen"))
+        .status(14, Reading::Adf("ScannerAdfJam"))
+        .status(16, LOADED)
+        .status(18, EMPTY)
+        .status(30, Reading::Adf("ScannerAdfProcessing"))
+        .status(40, Reading::Adf("ScannerAdfMultipickDetected"))
+        .status(50, EMPTY)
+        .job(4, scanned_ok())
+        .run();
+    // The same course as with unknown values: nothing starts on them, and
+    // the first poll that reads Loaded afterwards ends the settle wait.
+    assert_eq!(
+        run.sequence()[..3],
+        [
+            (ScannerAppeared(Empty), Waiting, None),
+            (FeederLoaded, Settling, Some(StartSettleTimer)),
+            (SettleExpired, Scanning, Some(StartJob)),
+        ]
+    );
+    assert_eq!(run.start_times().len(), 1);
+    // Told in plain words, once per occurrence: the jam at 0 to 9, the cover
+    // open at 12, the jam again at 14; processing is not told at all.
+    assert_eq!(
+        run.lines_with("the scanner reports a paper jam in the feeder"),
+        2
+    );
+    assert_eq!(
+        run.lines_with("the scanner reports that the feeder cover is open"),
+        1
+    );
+    assert_eq!(
+        run.lines_with("the scanner reports that the feeder picked up more than one sheet"),
+        1
+    );
+    assert_eq!(run.lines_with("Processing"), 0);
+    assert_eq!(run.lines_with("does not know"), 0);
+    // After the job, the stretches of processing and multipick change no
+    // state: the machine hears nothing until the feeder reads empty.
+    assert_eq!(run.outcome.state, Waiting);
+}
+
+#[test]
+fn a_fault_is_told_once_through_a_failed_poll_and_again_after_the_scanner_returns() {
+    let run = Scenario::until(60)
+        .discover(0, appeared())
+        .status(0, Reading::Adf("ScannerAdfJam"))
+        .status(8, FAIL)
+        .status(9, Reading::Adf("ScannerAdfJam"))
+        .status(20, FAIL)
+        .status(40, Reading::Adf("ScannerAdfJam"))
+        .run();
+    assert!(
+        run.events().contains(&ScannerDisappeared),
+        "{:?}",
+        run.lines
+    );
+    assert_eq!(
+        run.lines_with("the scanner reports a paper jam in the feeder"),
+        2,
+        "once before the scanner went, once after it came back: {:?}",
+        run.lines
+    );
 }
 
 #[test]
@@ -1877,4 +1949,135 @@ fn a_stop_that_arrives_just_before_a_job_would_start_starts_no_job() {
         "{:?}",
         run.lines
     );
+}
+
+// ---- the status poll suspended while a job runs ---------------------------------------------------------
+
+/// The even 5 s settle timing with the status poll off while a job runs.
+fn poll_suspended() -> Timing {
+    Timing {
+        poll_during_scan: false,
+        ..even_settle()
+    }
+}
+
+/// How many status requests were made strictly between `from` and `to`.
+fn polls_between(run: &Run, from: std::time::Duration, to: std::time::Duration) -> usize {
+    run.polls
+        .iter()
+        .filter(|(at, _)| *at > from && *at < to)
+        .count()
+}
+
+#[test]
+fn with_the_poll_suspended_no_status_request_is_made_while_a_job_runs() {
+    // Paper is read until 20, then the feeder reads empty. A job of 30 s
+    // starts at 5 and ends at 35.
+    let scenario = || {
+        Scenario::until(60)
+            .discover(0, appeared())
+            .status(0, LOADED)
+            .status(20, EMPTY)
+            .job(30, scanned_ok())
+    };
+    let run = scenario().timing(poll_suspended()).run();
+    let start = run.start_times()[0];
+    let end = start + s(30);
+    assert_eq!(polls_between(&run, start, end), 0, "{:?}", run.polls);
+    // The first request after the job is due at once, and a poll like any
+    // other: it reads Empty, which the job's end had already told the machine.
+    let first_after = run.polls.iter().find(|(at, _)| *at >= end).unwrap();
+    assert!(first_after.0 < end + s(1), "{:?}", run.polls);
+    assert!(first_after.1);
+    assert_eq!(
+        run.sequence(),
+        [
+            (ScannerAppeared(Loaded), Settling, Some(StartSettleTimer)),
+            (SettleExpired, Scanning, Some(StartJob)),
+            (JobFinished(Present(Empty)), Waiting, None),
+        ]
+    );
+    assert_eq!(run.lines_with("(none while a job runs)"), 1);
+    // Polls resume at their usual interval.
+    assert!(polls_between(&run, end, s(60)) >= 10, "{:?}", run.polls);
+
+    // The same timeline with the poll on: requests during the job, and the
+    // feeder emptying shows as an event the machine ignores in Scanning.
+    let run = scenario().timing(even_settle()).run();
+    let start = run.start_times()[0];
+    assert!(polls_between(&run, start, start + s(30)) >= 10);
+    assert!(run.events().contains(&FeederEmpty));
+    assert_eq!(run.lines_with("(none while a job runs)"), 0);
+}
+
+#[test]
+fn a_suspended_poll_counts_no_failed_polls_and_loses_no_scanner() {
+    // The scanner stops answering at 10 and never answers again. While the
+    // job runs nobody asks, so nothing fails; the failures count from the
+    // first request after the job, as they would in any other state.
+    let run = Scenario::until(80)
+        .timing(poll_suspended())
+        .discover(0, appeared())
+        .status(0, LOADED)
+        .status(10, FAIL)
+        .job(30, scanned_ok())
+        .run();
+    let end = run.start_times()[0] + s(30);
+    assert!(
+        run.polls
+            .iter()
+            .all(|(at, answered)| *answered || *at >= end),
+        "{:?}",
+        run.polls
+    );
+    assert_eq!(run.lines_with("status poll failed (1 in a row)"), 1);
+    assert!(run.time_of(ScannerDisappeared) > end);
+
+    // With the poll on the same timeline loses the scanner during the job.
+    let run = Scenario::until(80)
+        .timing(even_settle())
+        .discover(0, appeared())
+        .status(0, LOADED)
+        .status(10, FAIL)
+        .job(30, scanned_ok())
+        .run();
+    let end = run.start_times()[0] + s(30);
+    assert!(run.time_of(ScannerDisappeared) < end);
+}
+
+#[test]
+fn a_job_end_that_is_not_certain_of_the_feeder_reads_it_fresh_after_a_suspended_stretch() {
+    // The reading before the job is Loaded, and by the end of the job the
+    // scanner reports a jam. The job's end holds for a poll, made at once,
+    // which reads the jam and so (as for any reading that is not Empty after
+    // a failure) paper still in the feeder.
+    let run = Scenario::until(80)
+        .timing(poll_suspended())
+        .discover(0, appeared())
+        .status(0, LOADED)
+        .status(10, Reading::Adf("ScannerAdfJam"))
+        .status(50, EMPTY)
+        .job(30, jammed())
+        .run();
+    let start = run.start_times()[0];
+    let end = start + s(30);
+    assert_eq!(polls_between(&run, start, end), 0, "{:?}", run.polls);
+    assert_eq!(
+        run.sequence()[2],
+        (
+            JobFailed(Present(Loaded)),
+            Blocked,
+            Some(Notify(NotifyReason::JobFailedPaperRemains))
+        ),
+        "{:?}",
+        run.sequence()
+    );
+    assert!(run.time_of(JobFailed(Present(Loaded))) < end + s(1));
+    assert_eq!(
+        run.lines_with("the scanner reports a paper jam in the feeder"),
+        1
+    );
+    // The paper is taken out at 50: the machine hears of it at the next poll.
+    assert_eq!(run.sequence()[3].0, FeederEmpty);
+    assert_eq!(run.outcome.state, Waiting);
 }

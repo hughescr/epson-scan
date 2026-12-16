@@ -43,23 +43,97 @@ pub enum AdfState {
     /// `ScannerAdfLoaded`: the standard value for paper in the feeder; not yet
     /// observed on this device.
     Loaded,
-    /// Any other value (a jam, an open cover, a value this version does not
-    /// know), as a sanitised copy of the token.
+    /// `ScannerAdfProcessing`: the feeder is moving a sheet. It says nothing
+    /// of whether paper is waiting in it.
+    Processing,
+    /// One of the standard fault values (a jam, an open cover, ...).
+    Fault(AdfFault),
+    /// Any other value (one this version does not know), as a sanitised
+    /// copy of the token.
     Unknown(String),
     /// The reply has no `AdfState` element.
     Missing,
 }
 
 impl AdfState {
-    /// The feeder reading this state gives, if it gives one. Unknown and
-    /// missing states give none: they never start a scan and never end a
-    /// jam.
+    /// The state a token names. Never [`AdfState::Missing`] (that is no
+    /// token at all); a token that is no standard value is kept as
+    /// [`AdfState::Unknown`], sanitised.
+    #[must_use]
+    pub fn from_token(token: &str) -> Self {
+        match token {
+            "ScannerAdfEmpty" => Self::Empty,
+            "ScannerAdfLoaded" => Self::Loaded,
+            "ScannerAdfProcessing" => Self::Processing,
+            other => AdfFault::from_token(other)
+                .map_or_else(|| Self::Unknown(sanitise_token(other)), Self::Fault),
+        }
+    }
+
+    /// The feeder reading this state gives, if it gives one. Processing,
+    /// the faults, unknown and missing states give none: they never start a
+    /// scan and never end a jam.
     #[must_use]
     pub fn feeder(&self) -> Option<Feeder> {
         match self {
             Self::Empty => Some(Feeder::Empty),
             Self::Loaded => Some(Feeder::Loaded),
-            Self::Unknown(_) | Self::Missing => None,
+            Self::Processing | Self::Fault(_) | Self::Unknown(_) | Self::Missing => None,
+        }
+    }
+}
+
+/// The `AdfState` values of the eSCL standard that report a fault of the
+/// feeder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdfFault {
+    /// `ScannerAdfJam`.
+    Jam,
+    /// `ScannerAdfMispick`.
+    Mispick,
+    /// `ScannerAdfHatchOpen`.
+    HatchOpen,
+    /// `ScannerAdfDuplexPageTooShort`.
+    DuplexPageTooShort,
+    /// `ScannerAdfDuplexPageTooLong`.
+    DuplexPageTooLong,
+    /// `ScannerAdfMultipickDetected`.
+    MultipickDetected,
+    /// `ScannerAdfInputTrayFailed`.
+    InputTrayFailed,
+    /// `ScannerAdfInputTrayOverloaded`.
+    InputTrayOverloaded,
+}
+
+impl AdfFault {
+    /// The fault a standard token names.
+    #[must_use]
+    pub fn from_token(token: &str) -> Option<Self> {
+        Some(match token {
+            "ScannerAdfJam" => Self::Jam,
+            "ScannerAdfMispick" => Self::Mispick,
+            "ScannerAdfHatchOpen" => Self::HatchOpen,
+            "ScannerAdfDuplexPageTooShort" => Self::DuplexPageTooShort,
+            "ScannerAdfDuplexPageTooLong" => Self::DuplexPageTooLong,
+            "ScannerAdfMultipickDetected" => Self::MultipickDetected,
+            "ScannerAdfInputTrayFailed" => Self::InputTrayFailed,
+            "ScannerAdfInputTrayOverloaded" => Self::InputTrayOverloaded,
+            _ => return None,
+        })
+    }
+
+    /// What the fault is, in plain words, to follow "the scanner reports".
+    #[must_use]
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Jam => "a paper jam in the feeder",
+            Self::Mispick => "that the feeder failed to pick up a sheet",
+            Self::HatchOpen => "that the feeder cover is open",
+            Self::DuplexPageTooShort => "that a sheet is too short for two-sided scanning",
+            Self::DuplexPageTooLong => "that a sheet is too long for two-sided scanning",
+            Self::MultipickDetected => "that the feeder picked up more than one sheet at once",
+            Self::InputTrayFailed => "a fault in the feeder's input tray",
+            Self::InputTrayOverloaded => "that the feeder's input tray is overloaded",
         }
     }
 }
