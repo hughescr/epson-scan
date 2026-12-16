@@ -12,9 +12,10 @@ unless you choose a hosted model.
 facts, and open questions are in [DESIGN.md](DESIGN.md); licences and credits
 are at the end of this file ([Credits and licences](#credits-and-licences)).
 
-To install it as a service that starts at login, or to update it after
-`git pull`, run `./install.sh` in the checkout ([Install, update,
-uninstall](#install-update-uninstall)).
+To install it as an app (`/Applications/Scand.app`) whose scanner monitor
+starts at login, or to update it after `git pull`, run `./install.sh` in the
+checkout; to uninstall, delete Scand from the Applications folder ([Install,
+update, uninstall](#install-update-uninstall)).
 
 ## Probe
 
@@ -882,7 +883,9 @@ over a pipe and never linked into it; see
     (cd engine/paddle && cargo build --release --bin paddle-serve)
     (cd engine/ovis && cargo build --release --bin ovis-serve)
 
-Put `paddle-serve` and `ovis-serve` in the directory that holds `scand`, or
+Put `paddle-serve` and `ovis-serve` in the directory that holds `scand` (its
+symbolic links resolved: the installed command links to
+`/Applications/Scand.app/Contents/MacOS`, where the install puts them), or
 name their directory with `--engine-dir DIR` (config key `engine_dir`, an
 absolute path; an empty or relative one is refused). A missing program or
 model is an error at start-up that names the path it looked for (and, for
@@ -1526,8 +1529,9 @@ SDK (Xcode 27 or its Command Line Tools) to compile and runs on macOS 26.4 and
 later. If it cannot be built (no `swiftc`, an older SDK, not macOS, or
 `SCAND_SKIP_APPLE_BRIDGE=1`), `scand` still builds (a warning says why, except
 for the deliberate skip) and `apple` reports itself unavailable when run. An
-installed `scand` needs the helper beside it; `./install.sh` puts it there
-(see **Install, update, uninstall**).
+installed `scand` needs the helper beside it; `./install.sh` puts both in
+`/Applications/Scand.app/Contents/MacOS` (see **Install, update,
+uninstall**).
 
 `scand` runs the helper only from the directory of its own executable (the
 real path, links resolved), by its absolute path, and only if it is a regular
@@ -2176,7 +2180,9 @@ The keys are `readers`, `tiebreaks`, `tiebreak_context`, `tiebreak_omissions`
 wait after paper is put into a scanner that is already online),
 `appear_settle_seconds` (seconds, 0 to 3600; default 0: the wait after the
 scanner appears with paper already loaded), `notify` (`"failures"`, the
-default, `true` or `false`: see **Notifications** below), `workers`,
+default, `true` or `false`: see **Notifications** below), `progress`
+(`true`, the default, or `false`: the menu bar item while a scan runs; see
+**The menu bar item** below), `workers`,
 `reader_timeout_seconds`, `allow_remote_readers`, `name_model`, `name_context`,
 `name_timeout_seconds`, `name_input` (`image+text`, the default, or `text`),
 `blank_check` (`show-through`, the default, `ocr` or
@@ -2224,10 +2230,11 @@ refused, not read.
 The daemon reads the file once, as it starts, and every job worker it starts
 gets that same configuration from it (a worker never reads the file). A
 change takes effect when the daemon starts again (its own restarts count):
-stop it with `launchctl kill TERM gui/$(id -u)/com.hughescr.scand` (a scan
-in progress finishes first) and start it again with `launchctl kickstart
-gui/$(id -u)/com.hughescr.scand`; logging out and in does the same. `scand
-status` says when the file changed after the running daemon started.
+stop it with `launchctl kill TERM gui/$(id -u)/com.rungie.scand` (a scan
+in progress finishes first) and start it again by opening Scand from the
+Applications folder (or `launchctl kickstart gui/$(id -u)/com.rungie.scand`);
+logging out and in does the same. `scand status` says when the file changed
+after the running daemon started.
 
 ### Notifications
 
@@ -2287,10 +2294,46 @@ A file saved from the `--print-config` of an earlier version holds
 `"notify": false`, which then meant the default; it now turns the notices
 off. Remove the key, or set it to `"failures"`, for the failure notices.
 
+### The menu bar item
+
+While a scan runs, and while its pages are read and saved, an icon in the
+menu bar shows the stage: Scanning (a scanner), Reading (a page under a
+magnifying glass), Saving (a tray). It bounces while work is outstanding
+(macOS 15 and later; it is still on macOS 14 and with Reduce Motion). Click it for the stage, the count (sheets
+while scanning, then pages) and the elapsed time. It goes when the work
+ends, and nothing on or under it names the document. It is the app's menu
+bar helper, `scand Progress.app` inside Scand.app, which the job worker
+starts for a job and which ends with it; a build without the helper scans
+with no item. `"progress": false` in the configuration turns it off (it
+takes effect when the service starts again, see **The config file**); the
+failure notices do not depend on it.
+
+- **Placing it.** Hold Command and drag the item along the menu bar to
+  move it; macOS keeps the place for the next scan.
+- **Allow in the Menu Bar.** System Settings, Menu Bar lists the apps that
+  may show items, scand's among them (named "scand", with Scand's icon). If
+  it is off, no item shows; scans run all the same, and failures still
+  come as notices.
+- **Menu bar managers** (Bartender, Ice and the like) may hide the item at
+  first, as they do any item they have not seen before. The item exists
+  only while a scan runs, so you can move it to the manager's shown group
+  only then: start a scan, and move it while it is there; the manager keeps
+  the choice for later scans. A full menu bar, or one beside a camera
+  housing, can crowd it out too.
+- **The Stop button.** The item's menu has no button: to stop a scan, press
+  the scanner's own Stop button (the menu says so while the feeder runs:
+  "Scanner Stop ends feeding; scanned pages may still become a PDF."). It
+  ends the feeding; with the default `on_failure` (`publish-partial`) the
+  complete pages already scanned may still become a PDF, marked incomplete
+  (the notice "Incomplete PDF saved. Check for missing pages."). Stop never
+  discards pages. Paper left in the feeder after a failed scan holds up new
+  scans until you take it out.
+
 ### Install, update, uninstall
 
-From a checkout, one command builds everything, installs or updates it, and
-(re)starts the service:
+Everything installs as one app, `/Applications/Scand.app`. From a
+checkout, one command builds it, installs or updates it, and starts the
+scanner monitor:
 
 ```sh
 ./install.sh                 # install, or update after `git pull`
@@ -2300,7 +2343,60 @@ From a checkout, one command builds everything, installs or updates it, and
 mkdir -p /tmp/try && ./install.sh --home /tmp/try --no-download   # try it below another folder, without launchd
 ```
 
-`install.sh` builds `scand` (with its name helper `scand-apple-name`),
+**To uninstall, delete Scand from the Applications folder** (move it to the
+Trash, or delete it outright). The scanner monitor notices within about a
+second, looks again 10 seconds later (an app put back or replaced within
+that time keeps everything), and then stops as on any stop: a scan in
+progress ends there, and the pages already stored stay in the spool, which
+the next start finishes. Then, holding the command lock (see below), it
+removes the `scand` command link if it is still its link into the app, the
+install record, and, if its job worker was seen to end, the files in its
+model folder that scand's records prove it made (see **Models**); it
+unregisters its login job (from the Trash, through the app's own program;
+an app deleted outright has no program left to do that, and macOS may then
+list Scand as enabled in Login Items until the app is next opened, which
+repairs the record) and exits. The configuration, the certificate pin, the
+spool and the logs stay. Only the real installation does this: the service
+of `/Applications/Scand.app` that scand's install record names (or that
+launchd runs as scand's job); a copy anywhere else, a `--home` install and a
+development build never uninstall themselves. With `--no-start`, or while
+the service is stopped, nothing watches the app, so deleting it then
+removes nothing else (run `scand uninstall`, below). Moving the app to
+another folder does not uninstall it, and an app put back from the Trash
+after the monitor stopped keeps everything too (open it to start the
+monitor again). Whenever it cannot tell for certain what became of the app
+(a folder it may not look into, say), it does nothing and goes on watching.
+`scand uninstall` does the same from a terminal (below).
+
+What is in the app:
+
+```text
+/Applications/Scand.app/Contents/
+  MacOS/scand-app                  the window (opened from Finder); registers the scanner monitor
+  MacOS/scand                      the scanner monitor (scand daemon), its job worker, the scand command
+  MacOS/scand-apple-name           the name model program (if it could be built)
+  MacOS/paddle-serve, ovis-serve   the engine servers
+  Helpers/scand Progress.app       the menu bar item (if it could be built)
+  Library/LaunchAgents/com.rungie.scand.plist   the login job
+  Resources/Scand.icns             the icon
+```
+
+Opening Scand from the Applications folder shows one window: how scanning
+works, the paper path, how to uninstall, the version, and whether the
+scanner monitor runs. When it starts, and again when it is reopened while
+it runs (a click on its Dock icon, opening it again), it registers the
+monitor's login job with macOS (`SMAppService`); if the job is registered
+but launchd positively runs nothing (it shows the job without a process, or
+has no such job), and no scan is in progress, it unregisters and registers
+it again, which repairs a record left by an earlier copy. If launchd cannot
+be asked, or its answer cannot be read, it repairs nothing. You can quit
+the window; the monitor keeps running. If macOS asks for your approval of
+the login item, the window says so and has a button that opens System
+Settings, General, Login Items & Extensions.
+
+`install.sh` builds `scand` (whose build also builds its three Swift
+programs, the window `scand-app`, the menu bar helper `scand-progress` and
+the name helper `scand-apple-name`, and copies the icon beside it),
 `paddle-serve` and `ovis-serve` in release mode, each into the `target`
 folder beside its sources whatever `CARGO_TARGET_DIR` says, and runs `scand
 install` with them. That command:
@@ -2308,15 +2404,40 @@ install` with them. That command:
 1. takes the command lock (`~/Library/Caches/scand/.scand-command.lock`,
    kept there): while another `scand install` or `scand uninstall` runs, it
    fails at once, saying so (a dry run takes no lock). Then it checks,
-   before it changes anything: `HOME` is an absolute path; the
-   folders it manages (`~/Library/Application Support/scand` and its `bin`,
-   `engines` and `models`, `~/Library/Logs/scand`, `~/Library/LaunchAgents`)
-   and the plist are not symbolic links and are yours, and others may not
-   write those folders; the programs are executable files and each is
-   named once (the same engine twice is refused); no destination is a link
-   or a folder; the signing identity (see **Signing** below); and launchd
-   answers clearly whether the service is loaded (an answer it cannot give
-   stops the install);
+   before it changes anything: `HOME` is an absolute path; the folders it
+   manages (`~/Library/Application Support/scand` and its `bin` and
+   `models`, `~/Library/Logs/scand`) and the applications folder have no
+   symbolic link anywhere on their paths, from `/` down, and the managed
+   ones are yours and others may not write them; with `--home`, its
+   applications folder must not be the real `/Applications` and its scand
+   folder not the real one of your home (`--home /`, or `--home` naming
+   your own home, is refused); you can write `/Applications` (the install
+   never asks for administrator rights, and uses no other place: a menu bar
+   item of an app anywhere else may never show, so an install that cannot
+   write `/Applications` stops, saying so); an installed `Scand.app` is a
+   real folder of yours that holds only what scand makes and is the very app
+   scand installed: no link at `Contents`, `Contents/MacOS` or its main
+   program, scand's identifier `com.rungie.scand` in its `Info.plist`, and
+   the install record naming it with the same tree (anything else stops the
+   install, and the app is neither replaced nor run: if it is yours, move it
+   to the Trash first); `~/Library/Application Support/scand/bin/scand` is
+   nothing, scand's link into the app, or the program the previous
+   version's install record says it put there (a file or link of yours there
+   stops the install); the built programs are
+   executable files (the window's program and the icon must be there;
+   without the name helper documents get the default name, without the
+   menu bar helper scans show no menu bar item, and each is a warning) and
+   each engine is named once; the signing identity (see **Signing** below);
+   and launchd answers clearly whether the service is loaded (an answer it
+   cannot give stops the install). A configuration that names the engine
+   folder of an earlier version (`~/Library/Application Support/scand/engines`)
+   in `engine_dir` is refused here, before the model step, saying to remove
+   the key. If an earlier install was interrupted and left its staged copy
+   of the app beside the installed one, that copy is removed now, but only
+   if the journal that install kept (`.install-staging.json` in the scand
+   folder) names that very folder and it carries scand's identifier;
+   anything else at that name is kept and said (this also runs when there is
+   nothing else to do, and never in a dry run);
 2. finds the engines' models and verifies them, refers to them from
    `~/Library/Application Support/scand/models/` without copying them, and
    downloads those it finds nowhere if you agree (see **Models** below). This
@@ -2325,28 +2446,36 @@ install` with them. That command:
    folder that others may write), or if a model that the configured readers
    load from scand's model folder (`engine:paddle`, `engine:ovis` without
    `#dir`) is still not there (a download declined, `--no-download`, or no
-   terminal to ask on), the command stops with an error; the programs, the
+   terminal to ask on), the command stops with an error; the app, the
    configuration and the service are not changed (a model made ready stays);
 3. checks the configuration as the installed service will load it (yours,
-   or the one it would write), with the engine servers the service will have
-   (copies, in a private temporary folder outside the home, of those it
-   brings and of the installed ones it keeps), the models now in place, and,
-   for a configuration that names no `engine_dir`, the installed daemon's own
-   folder `bin` (never the folder of the program running the install). One
-   that does not load stops the install, saying why; this check comes before
-   the "up to date" answer below, and a dry run makes it too, counting a
-   model that its model step would provide (found and verified, rebuilt
-   from the Hugging Face cache, or downloaded unless `--no-download`) as in
-   place, since a dry run puts nothing there: it says it would refuse only
-   for a model that would still be missing after the install;
-4. copies the programs beside their places under temporary names and signs
-   them there with your code-signing identity, if there is one; then checks
-   the configuration again with those copies, and that no `scand daemon` that
-   the agent did not start (one you run by hand) holds a daemon lock in any
-   spool folder a running daemon may use: the one the installed service runs
-   with (recorded at the install), the configured one and the default one;
-   with `--home` and `--no-start` too. If either fails, the programs, the
-   configuration and the service are not changed;
+   or the one it would write), with the engine servers the app will have
+   (copies, in a private temporary folder outside the home that this run
+   makes under a name no other program can predict, and from which it later
+   removes only the copies it made) standing in for the app's, and the
+   models now in place. A configuration that names no `engine_dir` is
+   checked with those: the installed service finds the engine servers beside
+   itself in the app. One that does not load stops the
+   install, saying why; this check comes before the "up to date" answer
+   below, and a dry run makes it too, counting a model that its model step
+   would provide (found and verified, rebuilt from the Hugging Face cache,
+   or downloaded unless `--no-download`) as in place, since a dry run puts
+   nothing there: it says it would refuse only for a model that would still
+   be missing after the install;
+4. makes the new app beside the installed one, in a new folder whose name
+   no other program can predict (`/Applications/.Scand.app.new-<pid>-<random>`,
+   made exclusively, so that nothing already there is ever taken for it, and
+   recorded in the staging journal), with the engine servers given (an
+   engine not given is taken from the installed app), signs it inside out and
+   verifies it with `codesign --verify --strict --deep` (see **Signing**);
+   then checks the configuration again with the staged engine servers, and
+   that no `scand daemon` that the login job did not start (one you run by
+   hand) holds a daemon lock in any spool folder a running daemon may use:
+   the one the installed service runs with (recorded at the install), the
+   configured one and the default one; with `--home` and `--no-start` too.
+   If any of these fails, the staged app (only that very folder, and only
+   its members) is removed, and the app, the configuration and the service
+   are not changed;
 5. waits until no scan is in progress (no job worker holds the worker lease
    in those spool folders; at most 600 s, saying so), then stops the running
    service, if any (`launchctl bootout`: the daemon finishes a scan that
@@ -2355,51 +2484,99 @@ install` with them. That command:
    out finishes its scan on its own); then no daemon at all may hold a daemon
    lock there (one you started by hand meanwhile would run the programs about
    to be replaced). A scan still running after that wait is never cut off,
-   and such a daemon is never run over: the programs, the configuration and
-   the plist are not replaced, the old service is started again, and the
-   install fails, saying so (stop that daemon, or wait for the scan, and run
-   it again);
-6. moves the new programs into place, each in one step, keeping the previous
-   ones aside, and removes an installed name helper the new build does not
-   have (`~/Library/Application Support/scand/bin/`: `scand` and
-   `scand-apple-name`, which must sit beside it; `…/engines/`:
-   `paddle-serve`, `ovis-serve`). The paths stay the same from one update to
-   the next, and the executable keeps its name, `scand` (Apple Vision's
-   compiled model is kept under it);
-7. writes `~/Library/Application Support/scand/config.json` if there is none:
-   the readers `engine:paddle` and `engine:ovis` and the engines' folder
-   (`engine_dir`), nothing else; the scanner is found by its Bonjour
-   announcement, so no address is needed (`scanner_address` stays optional).
-   An existing configuration is never changed;
-8. writes `~/Library/LaunchAgents/com.hughescr.scand.plist`, starts the
-   service (`launchctl enable`, `launchctl bootstrap gui/<uid>`) and waits
-   (at most 10 s) to see it running, with the same process a second later.
-   If it does not start, or a step after the stop fails before that, the
-   previous programs and plist are put back, a configuration it wrote is
-   removed (it counts as written from the moment the file is made), a
-   service it bootstrapped is stopped again (never one it merely finds
-   loaded), and the old service, if it was loaded, is started again; the
-   install fails, saying what happened (the models stay: they are the pinned
-   ones either way). Only then is the record of the install written
-   (`.installed.json`, through a new private file renamed into place: the
-   programs' hashes, the signing identity and the spool folder the service
-   runs with) and the previous programs dropped. A record that cannot be
-   written is not rolled back: the new version stays (running, or in place
-   with `--no-start`), and the install fails, saying that the record is stale
-   and to run it again;
-9. prints what is installed, where the configuration and the log are, and
-   which macOS questions to expect.
+   and such a daemon is never run over: the app, the configuration and the
+   command link are not replaced, the old app registers its login job again
+   (which starts its service), and the install fails, saying so (stop that
+   daemon, or wait for the scan, and run it again). The window of the old
+   app, if open, is closed: only processes whose program is exactly that
+   app's `Contents/MacOS/scand-app` are asked to quit (one that does not is a
+   warning), never another program of that name;
+6. proves the installed app again and puts the new app in its place in one
+   step (`renamex_np` with `RENAME_SWAP`; the old app then has the staged
+   name and is kept until the new one runs), so that macOS sees one app at
+   that path throughout and keeps what it ties to the app's identifier, the
+   Menu Bar permission and the item's position among them. It makes
+   `~/Library/Application Support/scand/bin/scand` a symbolic link to the
+   service in the app (scand's link or the previous version's program there
+   is kept aside, under a name no other program can predict, until the end),
+   and writes `~/Library/Application Support/scand/config.json` if there is
+   none: the readers `engine:paddle` and `engine:ovis`, nothing else (the
+   service finds the engine servers beside itself, and the scanner by its
+   Bonjour announcement, so no address is needed: `scanner_address` stays
+   optional). An existing configuration is never changed. The service keeps
+   its file name, `scand`, which Apple Vision's compiled model is kept
+   under;
+7. registers the login job through the new app's own program
+   (`scand-app --register-service`, without a window; not with `--no-start`
+   or `--home`), which it runs only once the app is proven scand's, and
+   which must answer within 20 seconds (the program ends itself after 15; a
+   program that does not answer in time is killed and counts as a failure).
+   launchd starts the service, and the install waits (at most 15 s) to see
+   it running, with the same process a second later, under scand's label and
+   running the program in the app just installed. Then it opens the app's
+   window in the background (`open -g`); a window that cannot be opened is
+   only a warning. If the registration fails or times out, the service does
+   not start, or a step after the stop fails before that, the old app and
+   command link are put back, a configuration it wrote is removed (only that
+   very file, as made), a service it started is stopped again (only the job
+   under scand's label that runs, or names, the program in the app it just
+   installed; never one it merely finds loaded), a first install unregisters
+   the job it registered, the new app is removed (only that very folder),
+   and the old app, if its service was loaded, registers its login job
+   again; the install fails, saying what happened (the models stay: they are
+   the pinned ones either way). If the old app cannot be put back in place,
+   it is not removed: the install says that nothing was put back and where
+   the old app is kept, and no later run removes it. If macOS waits for your
+   approval of the login item instead, the install keeps the new app and
+   says what to turn on. Only then is the record of the install written
+   (`.installed.json`, through a new private file renamed into place: what
+   each member of the app was made from, the hash of the installed app's
+   whole tree after signing, the signing identity, the command link and the
+   spool folder the service runs with) and the old app and link removed,
+   each only if it is still exactly what was proven before the swap (else
+   it is kept and the install says where). A record that cannot be written
+   is not rolled back: the new version stays (running, or in place with
+   `--no-start`), and the install fails, saying so: without the record scand
+   cannot prove the app is the one it installed, so the next install refuses
+   to replace it and `scand uninstall` keeps it; move Scand to the Trash and
+   install again;
+8. prints what is installed, where the configuration and the log are, which
+   notices and whether the menu bar item the configuration turns on, with the
+   key that changes each (see **Notifications** and **The menu bar item**),
+   and which macOS questions to expect. It asks nothing.
 
-When the programs (each installed file's bytes match the record, which
-holds their hashes after signing), their signing identity, the plist and an
-existing configuration that loads as the installed service will load it (step
-3) are what was installed last time, nothing is left to remove, and the
-service runs, it says "scand is up to date: nothing changed" (or, if the model
-step changed the models, that the programs, the configuration and the service
-were not changed): running it twice is harmless, and a model folder verified
-again as it was keeps its record untouched. A deleted configuration is written
-again, and a changed installed program is installed again. To update: `git
-pull && ./install.sh`.
+An update is the same command: `git pull && ./install.sh`. The old service
+stops before its app is replaced (step 5), so an update never cuts off a
+scan, and an install holds the command lock from start to end, which the
+self-uninstall takes as an update under way: while it is held, a service
+whose app went removes, unregisters and boots out nothing. The same holds
+for a new copy of `Scand.app` dragged over the old one in Finder: the old
+service sees another copy of Scand at its path, stops and removes nothing;
+open the new copy once (or log out and in) to start the service again.
+
+Upgrading from version 1.0.x, which installed separate programs and a
+LaunchAgent of its own: run that version's `scand uninstall` first.
+
+To go back to an earlier version, uninstall this one first (`scand
+uninstall`; version 1.0.1 or earlier installs separate programs and a
+LaunchAgent of its own), and make the configuration one it reads: version
+1.0.1 or earlier refuses the value `"failures"` of `notify`, and the key
+`progress` that this version's `--print-config` writes (it has neither: its
+install refuses such a file as not usable). Remove `progress`, and remove
+`notify` or set it to `true` or `false`. A configuration the install wrote
+holds neither and needs no change.
+
+When the app (its tree hashes as recorded, made from the same built files),
+its signing identity, the command link and an existing configuration that
+loads as the installed service will load it (step 3) are what was installed
+last time, and the service runs, it says "scand is up to date: nothing
+changed" (or, if the model step changed the models, that the app, the
+configuration and the service were not changed): running it twice is
+harmless, and a model folder verified again as it was keeps its record
+untouched. A deleted configuration is written again, and a missing link is
+made again. An app that changed since it was installed (its tree no longer
+the recorded one) is not scand's to replace any more: the install refuses,
+saying so, and leaves it as it is.
 
 The first install on a Mac where you ran `scand daemon` by hand: stop that
 daemon first (Ctrl-C in its terminal). A daemon of an earlier version holds
@@ -2409,20 +2586,25 @@ certificate pin and the spool already in `~/Library/Application
 Support/scand/` stay as they are. Two things in an earlier configuration
 matter: engine readers without `#dir` now load from scand's model folder,
 which the install fills (from LM Studio's copy if it has the pinned files);
-and a configuration with engine readers but no `engine_dir` is refused
-before anything changes, because the installed daemon would look for the
-engine servers beside itself in `bin`: add `"engine_dir"` with the full path
-of `~/Library/Application Support/scand/engines` (the install's message
-gives it). One that names a build folder keeps using the engine servers
-there.
+and a configuration that names `"engine_dir"` keeps using the engine servers
+there, except the engine folder of an earlier version's install
+(`~/Library/Application Support/scand/engines`), which is refused before
+anything changes (before the model step too): remove the key, and the
+installed service uses the engine servers in the app. A configuration with
+no `engine_dir` needs no change.
 
 ```sh
 ~/Library/Application\ Support/scand/bin/scand status       # what runs, the models, the log's last lines
 ~/Library/Application\ Support/scand/bin/scand status --verify   # and the models' SHA-256
 tail -f ~/Library/Logs/scand/scand.log                      # follow the log
-~/Library/Application\ Support/scand/bin/scand uninstall    # remove the agent and the programs
+~/Library/Application\ Support/scand/bin/scand uninstall    # remove the app, as deleting it does
 ~/Library/Application\ Support/scand/bin/scand uninstall --purge
 ```
+
+The `scand` command in a terminal is that link into the app (put
+`~/Library/Application Support/scand/bin` on your `PATH` to type `scand`
+alone); `scand status`, `scand doctor` and the other commands work through
+it.
 
 `scand uninstall` takes the same command lock as the install (a second one
 fails at once) and makes the same folder checks, then looks at the service's
@@ -2431,57 +2613,93 @@ one; a configuration it cannot read is said, and the other two are still
 looked at): a `scand daemon` you started by hand that holds a daemon lock stops
 it before anything is removed (stop that daemon first); otherwise it waits
 until no scan is in progress, stops the service, waits for the lease again,
-checks again that no daemon holds a daemon lock, removes the plist, the
-programs and what is scand's in its model folder (see **Models**), and keeps
-the configuration, the certificate pin, the spool and the logs. `--purge`
-also removes the configuration, the pin and the logs, and the default spool
-folder with its lock files if it holds no job and neither lock is held (a held
-lock file is never removed); a spool that still holds jobs is always kept
-(their pages are not published yet). What is kept is listed, with each of
-those spool folders that is there and its jobs. It removes files only by
-their fixed names, in folders that are not symbolic links; a scan still
-running after the stop leaves everything in place (run it again). Your
-documents, LM Studio's folders and the Hugging Face cache are never touched.
-Both take `--dry-run`. `scand status` takes no lock; it reads at most the
-log's last 64 KiB, never through a symbolic link, and shows nothing of a file
-that is not a regular file; when launchd cannot say whether the service is
-loaded, it says "unknown" and goes on.
+checks again that no daemon holds a daemon lock, closes the window (only
+processes running exactly that app's main program), unregisters the login
+job (through the app's own program, while the app is still there, and only
+once the app is proven scand's: no link at `Contents`, `Contents/MacOS` or
+the program, and scand's identifier), removes the app's members (only if it
+is the very app scand installed: the install record names it with the same
+tree; the removal works through folder handles, so a folder replaced by a
+link meanwhile is never followed), the command link (only scand's link
+into the app, or the previous version's program as its record has it), the
+install record and what scand's records prove is its own in its model
+folder (see **Models**), and keeps the configuration, the certificate pin,
+the spool and the logs. An app that is not proven scand's, or changed since
+it was installed (a file added, say), is kept whole, never run, and listed
+with why; so is a file or link of yours at the command link's place.
+`--purge` also removes
+the configuration, the pin, the logs, the preferences of the app and of its
+menu bar item (`defaults delete com.rungie.scand` and
+`com.rungie.scand.progress`: the item's position among them; never with
+`--home`), and the default spool folder with its lock files if it holds no
+job and neither lock is held (a held lock file is never removed); a spool
+that still holds jobs is always kept (their pages are not published yet).
+What is kept is listed, with each of those spool folders that is there and
+its jobs. It removes files only by their fixed names, in folders with no
+symbolic link anywhere on their paths; a scan still running after the stop
+leaves everything in place (run it again). Your documents, LM Studio's folders and the Hugging
+Face cache are never touched. Both take `--dry-run`. `scand status` takes no
+lock; it reads at most the log's last 64 KiB, never through a symbolic link,
+and shows nothing of a file that is not a regular file; when launchd cannot
+say whether the service is loaded, it says "unknown" and goes on.
 
-`scand install` takes `--from DIR` (where the built `scand` is; default:
-beside the running program), `--engine FILE` (repeated; `paddle-serve` or
+`scand install` takes `--from DIR` (where the built `scand`, `scand-app`,
+`scand-progress`, `scand-apple-name` and `Scand.icns` are; default: beside
+the running program), `--engine FILE` (repeated; `paddle-serve` or
 `ovis-serve`), `--sign IDENTITY` or `--no-sign`, `--yes` or
 `--no-download`, `--no-start`, `--dry-run`, and `--home DIR`, which installs
 below another folder (which must exist) to try it out and never touches
-launchd (`uninstall` and `status` take it too). With `--home` every default
-path derives from that folder: the configuration and its engine readers'
-default model folders (and a model folder written `~/...`), the models, which
-are looked for and downloaded below it only (the Hugging Face variables are
-ignored), the locks, the default spool folder, the log and the plist; `HOME`
-is not used, and every command that the install, `status` and `uninstall`
-name in a hint carries `--home DIR`. `--home` selects the defaults; it does
-not confine the configuration: an absolute path written in it (`spool_dir`,
-`engine_dir`, a model folder `engine:<name>#/path`) is used as written, also
-outside DIR.
+launchd, the login items, the real `/Applications` or the preferences
+(`uninstall` and `status` take it too). With `--home` the app goes to
+`DIR/Applications/Scand.app` and every default path derives from that
+folder: the configuration and its engine readers' default model folders
+(and a model folder written `~/...`), the models, which are looked for and
+downloaded below it only (the Hugging Face variables are ignored), the
+locks, the default spool folder and the log; `HOME` is not used, and every
+command that the install, `status` and `uninstall` name in a hint carries
+`--home DIR`. `--home` selects the defaults; it does not confine the
+configuration: an absolute path written in it (`spool_dir`, `engine_dir`, a
+model folder `engine:<name>#/path`) is used as written, also outside DIR.
+`scand bundle --out DIR` (with the same `--from`, `--engine` and signing
+flags) only makes, signs and verifies `DIR/Scand.app`, and installs
+nothing.
 
-What the agent does: launchd starts `scand daemon --log-file
-~/Library/Logs/scand/scand.log` at login (`RunAtLoad`), in your graphical
-session only (`LimitLoadToSessionType` `Aqua`); the daemon opens that file
-itself (see **Logs**). It starts it again after a crash or an error exit, at
-most once every 30 seconds (`KeepAlive` with `SuccessfulExit` false,
-`ThrottleInterval` 30); after a clean stop (a `SIGTERM`, exit status 0) it
-stays stopped. `ProcessType` is `Interactive`: launchd's default for an
-agent throttles CPU and disk, and the reading is work you are waiting for.
-`ExitTimeOut` is the shutdown wait plus 30 seconds, so launchd does not
-kill a job that is still releasing the scanner. The daemon survives sleep
+What the login job does: launchd starts the app's `Contents/MacOS/scand`
+(`BundleProgram`) as `scand daemon --log-file ~/Library/Logs/scand/scand.log`
+at login (`RunAtLoad`) and when the app registers it, in your graphical
+session only (`LimitLoadToSessionType` `Aqua`); the daemon expands the `~`
+with its own `HOME` (launchd does not) and opens that file itself (see
+**Logs**). System Settings, General, Login Items & Extensions lists it under
+Scand. It starts it again after a crash or an error exit, at most once every
+30 seconds (`KeepAlive` with `SuccessfulExit` false, `ThrottleInterval` 30);
+after a clean stop (a `SIGTERM`, exit status 0) it stays stopped until the
+app is opened or you log in again. `ProcessType` is `Interactive`: launchd's
+default for an agent throttles CPU and disk, and the reading is work you
+are waiting for. `ExitTimeOut` is 630 seconds, the longest shutdown wait
+plus 30, so launchd does not kill a job that is still releasing the scanner,
+whatever your shutdown wait (the property list is in the signed app, the
+same for every account). The daemon survives sleep
 and network changes: after three failed status polls it counts the scanner
 as gone and polls again with waits growing to 30 seconds, so a scanner that
 comes back is seen within 30 seconds; Bonjour looks at the Mac's network
-addresses every 5 seconds and asks again for the scanner on a new one. The
-plist is written (mode 0600) through a new, uniquely named temporary file;
-a path that is not valid UTF-8 or holds a control character is refused,
-not altered; and `~/Library/LaunchAgents` or the log folder that is not
-owned by you or is writable by group or others, or a log file that is a
-symbolic link, is refused.
+addresses every 5 seconds and asks again for the scanner on a new one. A log
+folder that is not owned by you or is writable by group or others, or a log
+file that is a symbolic link, is refused (see **Logs**).
+
+The service watches its own app (no polling: kernel file events on the
+app's folder, its `scand` and its `Info.plist`). About a second after the
+app is renamed, moved or deleted it asks the kernel where the app's folder
+is now: still in place, or moved to another folder, it keeps running; in
+your Trash (`~/.Trash`, or a disk's `.Trashes/<your uid>`; a folder that
+merely has such a name elsewhere is "moved"), or gone for certain (its path
+does not exist and the kernel has no path for the folder), it looks again
+10 seconds later and, if it is still so, uninstalls itself as described at
+the top of this section; another copy of Scand in its place (an update)
+makes it stop and remove nothing; anything it cannot tell for certain does
+nothing. It watches only as the service of `/Applications/Scand.app` that
+the install record names or launchd runs as scand's job: a development
+build run from `target/` (`cargo run`), a copy of the app elsewhere and a
+`--home` install never watch.
 
 ### Models
 
@@ -2547,11 +2765,15 @@ modification time. A folder named in the reader (`engine:<name>#/path`) or
 in `PADDLE_MODEL_DIR` / `OVIS_MODEL_DIR` is not checked.
 
 The install changes only what is scand's in that folder: it replaces a
-model's folder only if everything in it is a clone or link that scand made
-(as its record says) or the record itself. A model folder that holds files
-put there by hand that do not verify, or anything else scand did not make,
-or that is a symbolic link, stops the install with an error that names
-them; nothing in it is removed or replaced.
+model's folder only if everything in it is a clone or link that its record
+proves scand made (a pinned name, the recorded kind and identity) or the
+record itself. A model folder that holds files put there by hand that do
+not verify, a clone changed in place since the install (its identity is no
+longer the recorded one, so it counts as yours), anything else scand did
+not make, or that is a symbolic link, stops the install with an error that
+names them; nothing in it is removed or replaced. Its staging folders get
+names no other program can predict, made exclusively, so something already
+at such a name is never used or removed.
 
 A model found nowhere is downloaded from huggingface.co at the pinned
 revision, and only by `scand install`: the daemon, its job worker and the
@@ -2602,16 +2824,35 @@ hashes every file (measured: 0.4 s for both models, about 2.1 GB, with the
 files in the file cache; the install hashes the same way). `scand doctor`
 prints the same short report.
 
-`scand uninstall` (with or without `--purge`) removes, from scand's model
-folder, only the clones and links its records say scand made (never what a
-link points to), its records, and its own staging folders, then each folder
-that is then empty. A file put there by hand, or anything else, is kept and
-listed. It refuses, before removing anything at all, when scand's support
-folder or model folder is a symbolic link or not a folder of yours (the
-install's folder check). LM Studio's folders and the Hugging Face cache are
-never touched. An install and an uninstall exclude each other as wholes:
-each holds the command lock (`~/Library/Caches/scand/.scand-command.lock`,
-which stays) from its start to its end, and a second one fails at once. The
+`scand uninstall` (with or without `--purge`), and the service when its app
+is put in the Trash or deleted, remove from scand's model folder only what
+its records prove scand made: a file of one of the model's pinned names that
+the record lists as a clone (a regular file, never followed) or a link (a
+symbolic link with the recorded target) with its identity (size,
+modification time, device and inode), and that still has that identity;
+its records; and, `scand uninstall` only, in a staging folder an earlier
+install left (holding scand's marker) the marker, the record and what that
+record proves. Each is looked at again just before it is removed, then
+each folder that is then empty goes. An entry of a record written by an
+earlier version (no identity), a pinned file put there or replaced by hand,
+or anything else, is kept and listed (the service writes the list to its
+log); the install, finding a pinned file replaced by hand that still
+verifies, uses it and records it as yours, so it is kept too. The service
+removes model files only once its job worker was seen to end. `scand
+uninstall` refuses, before
+removing anything at all, when scand's support folder or model folder is a
+symbolic link or not a folder of yours (the install's folder check). LM
+Studio's folders and the Hugging Face cache are never touched, so a model
+scand downloaded stays in the Hugging Face cache, where other tools find it
+(delete it there to free the space). An install and an uninstall exclude
+each other as wholes: each holds the command lock
+(`~/Library/Caches/scand/.scand-command.lock`, which stays) from its start
+to its end, and a second one fails at once; the service's self-uninstall
+takes it without waiting too: while another process holds it, it removes,
+unregisters and boots out nothing; if the lock cannot be taken at all, the
+same, saying so in its log; once it holds it, it keeps it while it looks at
+the app one final time, removes its files, unregisters and boots out its
+job, and until it exits. The
 model lock beside it (`.scand-models.lock`, which stays too) comes after it:
 the install holds it while it provides the models, the uninstall from its
 start to its end. The service's own locks (the daemon's and the job worker's,
@@ -2629,8 +2870,9 @@ Bonjour name) is logged as printable ASCII, with every other byte written as
 `\xNN` and at most 64 characters; the log writer also escapes every control
 character, so CR and LF never reach the file raw and one message is one
 line. In
-the foreground the lines go to stderr. With `--log-file FILE` (the agent
-passes `~/Library/Logs/scand/scand.log`) the daemon opens that file itself
+the foreground the lines go to stderr. With `--log-file FILE` (the login job
+passes `~/Library/Logs/scand/scand.log`; a leading `~/` is below the
+daemon's `HOME`) the daemon opens that file itself
 as it starts, before it reads its configuration: the folder is created owner
 only (0700) if missing and must be yours and not writable by others; the
 file is created mode 0600, never opened through a symbolic link, and must be
@@ -2665,8 +2907,15 @@ version):
   `osascript`, so it appears as coming from the Script Editor and may need
   allowing there. The text is fixed: by default a failure notice that holds
   nothing from the document; with `notify` `true`, what happened and the
-  document's file name (never its words). See **Notifications**. The design notes that real notifications may need
-  an app bundle later; none is built, and the log line is always written.
+  document's file name (never its words). See **Notifications**. The notices
+  go through `osascript` even now that scand is an app, and the log line is
+  always written.
+- **Background item**: when Scand first registers its scanner monitor,
+  macOS says that Scand can run in the background (System Settings,
+  General, Login Items & Extensions, where it can be turned off). If macOS
+  asks for approval there instead, Scand's window says so.
+- **Menu bar**: see **The menu bar item** (System Settings, Menu Bar, Allow
+  in the Menu Bar).
 
 A program run by launchd as an agent is asked for Local Network itself
 (programs run from Terminal inherit Terminal's grant, and launchd daemons
@@ -2675,26 +2924,31 @@ counts the daemon as responsible for it, so it needs no grant of its own.
 
 ### Signing
 
-macOS ties these grants to the program's code signature. A locally built
-program is signed ad hoc by the linker (`codesign -dv` shows
-`flags=0x20002(adhoc,linker-signed)`); its designated requirement is its own
-hash (`codesign -d -r-` shows `cdhash H"…"`), so every build that changes the
+macOS ties these grants to the program's code signature. `scand install`
+always signs the app, inside out, so that its signature seals every member:
+the menu bar helper `scand Progress.app` (identifier
+`com.rungie.scand.progress`), then each program in `Contents/MacOS`
+(`com.rungie.scand.service` for `scand`, `com.rungie.scand.scand-apple-name`,
+`com.rungie.scand.paddle-serve`, `com.rungie.scand.ovis-serve`), then the app
+itself (`com.rungie.scand`, which signs the window's program), and checks
+the result with `codesign --verify --strict --deep`. The linker's own
+signature on one program is not a signed app. Signed ad hoc (`codesign
+--sign -`, the default), the designated requirement is the code's own hash
+(`codesign -d -r-` shows `cdhash H"…"`), so every build that changes the
 code is a different program to macOS, which may ask again after an update.
-Signed with a code-signing identity under a fixed identifier, every build
-has the same requirement (the identifier and the certificate), and the
-grants carry over.
+Signed with a code-signing identity, under those fixed identifiers and with
+the hardened runtime (`--options runtime`), every build has the same
+requirement (the identifier and the certificate), and the grants carry
+over.
 
-`scand install` signs each program it installs (`codesign --force --sign`,
-identifiers `com.hughescr.scand`, `com.hughescr.scand.apple-name`,
-`com.hughescr.scand.paddle-serve`, `com.hughescr.scand.ovis-serve`) when you
-name an identity, and otherwise keeps the linker's signature:
+Which signature the install uses:
 
 - `--sign "NAME"`, or `SCAND_SIGN_IDENTITY="NAME"` in the environment (put it
   in your shell profile so that every `./install.sh` signs), uses that
   identity from your keychain. `security find-identity -v -p codesigning`
   lists the valid ones, which are the only ones considered. NAME must match
   exactly one of them (or be its SHA-1 hash, the 40 hex digits that command
-  shows: use that when two identities share a name); the program is signed
+  shows: use that when two identities share a name); the app is signed
   with that hash. A keychain that cannot be asked is an error here. An
   Apple Development certificate (free with an Apple ID in Xcode) or a
   Developer ID Application certificate is the kind Apple says local network
@@ -2706,13 +2960,13 @@ name an identity, and otherwise keeps the linker's signature:
   Code Signing. Whether macOS's local network privacy honours a self-signed
   identity as it does an Apple-issued one is not documented. If the keychain
   cannot be asked, or has several by that name, the install says so and
-  keeps the linker's signature.
-- `--no-sign` keeps the linker's signature.
+  signs ad hoc.
+- `--no-sign` signs ad hoc.
 
 The install never creates an identity or changes a system setting. After an
-update the programs keep their paths; if macOS asks again anyway, allow it
-again (System Settings, Privacy & Security; from macOS 27.2 the Local
-Network list has a remove button to start over).
+update the app keeps its path and identifier; if macOS asks again anyway,
+allow it again (System Settings, Privacy & Security; from macOS 27.2 the
+Local Network list has a remove button to start over).
 
 ## Vision self-check: `scand doctor`
 
@@ -4238,11 +4492,11 @@ another name, so that it has its own Vision model (under `HOME` overridden,
 
 ```sh
 ./install.sh --home "$H" --no-download --no-sign
-S="$H/Library/Application Support/scand"
-mkdir -p "$H/m" && cp "$S/bin/scand" "$H/m/scandm" && cp "$S/bin/scand-apple-name" "$H/m/"
+A="$H/Applications/Scand.app/Contents/MacOS"
+mkdir -p "$H/m" && cp "$A/scand" "$H/m/scandm" && cp "$A/scand-apple-name" "$H/m/"
 HOME="$H" "$H/m/scandm" doctor --repair
 cargo test --release --lib --no-run    # prints the test binary's path
-HOME="$H" SCAND_MEASURE_BIN="$H/m/scandm" SCAND_MEASURE_ENGINES="$S/engines" \
+HOME="$H" SCAND_MEASURE_BIN="$H/m/scandm" SCAND_MEASURE_ENGINES="$A" \
 SCAND_MEASURE_PAGES=/path/to/jpegs target/release/deps/scand-<hash> \
     measure_idle_unloading --ignored --nocapture
 ```

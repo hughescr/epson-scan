@@ -1,8 +1,8 @@
 //! `scand daemon`, its job worker, `install`, `uninstall` and `status` as the
 //! owner runs them: the real binary, a temporary HOME, and (for the watch) an in-process
 //! TLS server standing in for the scanner's eSCL status port. Nothing here
-//! touches the real home directory, the real `LaunchAgents` folder, a real
-//! scanner or the network beyond loopback.
+//! touches the real home directory, the real `/Applications`, launchd, the
+//! login items, a real scanner or the network beyond loopback.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -232,8 +232,10 @@ fn stand_ins(home: &Home, below: &str) {
 /// servers that are shell scripts), and a configuration whose engine
 /// readers name stand-in model folders of their own (`engine:<name>#dir`),
 /// so that it loads and the install needs no model of scand's (none is
-/// found, and `--no-download` keeps it from downloading). `--home` keeps
-/// launchd out of it.
+/// found, and `--no-download` keeps it from downloading). It names no
+/// engine folder: the installed daemon finds the servers beside itself in
+/// the app. `--home` keeps launchd, the registration and the real
+/// `/Applications` out of it.
 fn install_args(home: &Home) -> Vec<String> {
     stand_ins(home, "stand-ins");
     let support = home.path("Library/Application Support/scand");
@@ -247,13 +249,29 @@ fn install_args(home: &Home) -> Vec<String> {
                 format!("engine:paddle#{}", home.path("stand-ins/paddle").display()),
                 format!("engine:ovis#{}", home.path("stand-ins/ovis").display()),
             ],
-            "engine_dir": support.join("engines"),
         })
         .to_string(),
     )
     .unwrap();
     fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
     build_args(home)
+}
+
+/// A built tree below `home`: this test's `scand`, a stand-in for the
+/// window's program (a copy of `scand`: a real Mach-O to sign, never run
+/// here), and the icon from the checkout. The name model program and the
+/// menu bar helper are left out (each is a warning).
+fn built_tree(home: &Home) -> PathBuf {
+    let from = home.path("build");
+    fs::create_dir_all(&from).unwrap();
+    fs::copy(BIN, from.join("scand")).unwrap();
+    fs::copy(BIN, from.join("scand-app")).unwrap();
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/app-icon/Scand.icns"),
+        from.join("Scand.icns"),
+    )
+    .unwrap();
+    from
 }
 
 /// The install command line for a built tree below `home`.
@@ -265,7 +283,7 @@ fn build_args(home: &Home) -> Vec<String> {
         fs::write(&path, "#!/bin/sh\n").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let from = Path::new(BIN).parent().unwrap();
+    let from = built_tree(home);
     [
         "install",
         "--home",
@@ -296,10 +314,26 @@ fn install_puts_the_service_below_home_runs_twice_harmlessly_and_uninstalls() {
     let o = run_owned(&home, &args);
     assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
     let support = home.path("Library/Application Support/scand");
+    let app = home.path("Applications/Scand.app");
+    // The command is a link to the service in the app, which `scand
+    // install` signed ad hoc with codesign, inside out, and verified.
     let scand = support.join("bin/scand");
-    assert_eq!(fs::read(&scand).unwrap(), fs::read(BIN).unwrap());
-    assert!(support.join("engines/paddle-serve").is_file());
-    assert!(support.join("engines/ovis-serve").is_file());
+    assert_eq!(
+        fs::read_link(&scand).unwrap(),
+        app.join("Contents/MacOS/scand")
+    );
+    assert!(app.join("Contents/MacOS/paddle-serve").is_file());
+    assert!(app.join("Contents/MacOS/ovis-serve").is_file());
+    let verify = Command::new("codesign")
+        .args(["--verify", "--strict", "--deep"])
+        .arg(&app)
+        .output()
+        .unwrap();
+    assert!(
+        verify.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
     let config: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(support.join("config.json")).unwrap()).unwrap();
     assert!(
@@ -309,7 +343,8 @@ fn install_puts_the_service_below_home_runs_twice_harmlessly_and_uninstalls() {
             .starts_with("engine:paddle#"),
         "the configuration is kept: {config}"
     );
-    let plist = home.path("Library/LaunchAgents/com.hughescr.scand.plist");
+    // The login job is in the app, not in ~/Library/LaunchAgents.
+    let plist = app.join("Contents/Library/LaunchAgents/com.rungie.scand.plist");
     let lint = Command::new("plutil")
         .arg("-lint")
         .arg(&plist)
@@ -320,6 +355,7 @@ fn install_puts_the_service_below_home_runs_twice_harmlessly_and_uninstalls() {
         "{}",
         String::from_utf8_lossy(&lint.stdout)
     );
+    assert!(!home.path("Library/LaunchAgents").exists());
     let text = out(&o);
     assert!(text.contains("launchd is not used"), "{text}");
     assert!(text.contains("Library/Logs/scand/scand.log"), "{text}");
@@ -351,7 +387,7 @@ fn install_puts_the_service_below_home_runs_twice_harmlessly_and_uninstalls() {
 
     let o = run(&home, &["uninstall", "--home", &home_arg]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
-    assert!(!scand.exists() && !plist.exists());
+    assert!(fs::symlink_metadata(&scand).is_err() && !app.exists());
     assert!(!support.join("models").exists(), "{}", out(&o));
     assert!(
         support.join("config.json").exists(),
@@ -420,7 +456,7 @@ fn an_install_whose_default_readers_lack_their_models_changes_nothing() {
     let support = home.path("Library/Application Support/scand");
     assert!(!support.join("bin/scand").exists());
     assert!(!support.join("config.json").exists());
-    assert!(!home.path("Library/LaunchAgents").exists());
+    assert!(!home.path("Applications").exists());
 
     // Stand-ins put in scand's model folder by hand (they do not verify):
     // refused as well, and left as they are.
@@ -817,6 +853,14 @@ fn the_daemon_writes_its_own_log_file_owner_only_and_refuses_a_link() {
     assert_eq!(o.status.code(), Some(1));
     assert!(err(&o).contains("symbolic link"), "{}", err(&o));
     assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "");
+
+    // As the login job names it (launchd expands nothing): `~/…` is below
+    // this process's HOME.
+    let o = run_owned(&home, &args(Path::new("~/Library/Logs/scand/scand.log")));
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let text = fs::read_to_string(home.path("Library/Logs/scand/scand.log")).unwrap();
+    assert!(text.contains("daemon starting"), "{text}");
+    assert!(!Path::new("~").exists(), "no folder named ~ was made");
 }
 
 #[test]
@@ -832,6 +876,7 @@ fn sigterm_and_sigint_stop_the_daemon_cleanly() {
             &home,
             &[
                 "daemon",
+                "--no-notify",
                 "--observe-only",
                 "--scanner-address",
                 "127.0.0.1",

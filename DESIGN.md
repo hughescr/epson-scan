@@ -18,13 +18,16 @@ picture, and the next page's text only as a fallback; see Privacy).
 
 | Part | Language | Job |
 |---|---|---|
-| `scand` (working name) | Rust, one signed binary, run as a LaunchAgent | Finds the scanner, watches the feeder, scans over ESC/I-2, spools pages, drops blank sides, runs OCR, writes the PDF, names it, saves it to the Desktop, posts notifications |
+| `scand` (working name) | Rust, one binary in the signed app `/Applications/Scand.app`, run as a login job (`LaunchAgent`) that the app registers | Finds the scanner, watches the feeder, scans over ESC/I-2, spools pages, drops blank sides, runs OCR, writes the PDF, names it, saves it to the Desktop, posts notifications |
+| `Scand.app` | Swift (`bridge/scand-app`, its window; `bridge/scand-progress`, the menu bar helper) around the Rust programs | The one bundle everything ships in; its window registers the login job with `SMAppService`; its nested helper shows job progress in the menu bar |
 | Vision | Rust, inside `scand`, through the `objc2` crates (Rust bindings to Apple's Objective-C frameworks). No Swift helper | Runs Vision text recognition on one page side; returns lines, **word boxes** and top-3 candidates per line |
 | Local readers | Two OCR models, PaddleOCR-VL 1.8 and OvisOCR2, run either by this repository's own engines (`engine:paddle`, `engine:ovis`: separate child processes, see Local model engines) or served by LM Studio (a desktop app that runs models locally) on the Mac | Transcribe a block or a whole page blind, that is without seeing Vision's text; where two readers agree against Vision, they correct its word |
 | Language model (optional) | External: Claude Code CLI, or an OpenAI-compatible endpoint (a local proxy or server, LM Studio included); for file names also Apple's language model on this Mac, through a small Swift helper program built into `scand` | Tiebreaking of disputed words, tier by tier; writing the file name (`--name-model`, Apple's model on this Mac by default) |
 
-A LaunchAgent is a per-user background program that launchd (the macOS service
-manager) starts at login and keeps running in the login session.
+A LaunchAgent (here: the login job) is a per-user background program that
+launchd (the macOS service manager) starts at login and keeps running in
+the login session. scand's is declared inside the app and registered by it
+(see Install).
 
 ### Why Rust
 
@@ -102,7 +105,8 @@ Remaining:
 - the first hardware runs: the observe-only daemon, one real scan, and a
   transcript fixture of that scan (the recorded replies so far come from the
   read-only probe);
-- packaging as an app bundle for notifications, if they need one;
+- native notifications from the app bundle, if `osascript`'s prove
+  insufficient;
 - faster engines: speed work continues.
 
 ## Scanner
@@ -525,8 +529,9 @@ notifier, log), so tests drive it with a virtual clock and scripted timelines.
 
   `osascript` notices come from Script Editor: macOS may ask for permission,
   Focus may hold them back, and the lock screen shows them; there is no
-  action to open a PDF. It is a stand-in until an app bundle
-  proves necessary (see macOS permissions and packaging).
+  action to open a PDF. scand now ships as an app bundle, but its notices
+  stay on `osascript`: native notifications would need their own
+  permission, action handling and lifetime design (see macOS permissions).
 - **Configuration keys of the notices and the progress item.** `notify`
   takes only `true`, `false` or the exact word `"failures"`, and `progress`
   only a boolean; anything else is refused naming the key. `progress`
@@ -538,10 +543,13 @@ notifier, log), so tests drive it with a virtual clock and scripted timelines.
   no flag (the agent passes only `--log-file`). `Config::to_json` prints
   `notify` as `false`, `"failures"` or `true` and `progress` as a boolean,
   so `--print-config` and the worker's configuration read back to the same
-  configuration. Version 1.0.1 and earlier refuse both: their
+  configuration. `install::default_config` writes neither, and every
+  install and update says which notices and whether the item are on, and
+  the key that changes each. Version 1.0.1 and earlier refuse both: their
   install refuses such a file as not usable, and their worker is never sent
   one (it greets with protocol 2, see The job worker). To go back, remove
-  `progress` and make `notify` a boolean or remove it first. Nothing rewrites a configuration.
+  `progress` and make `notify` a boolean or remove it first; a file the
+  install wrote holds neither. Nothing rewrites a configuration.
 - **Log text.** A log line never holds document text. Every string that came
   off the network (an unknown `AdfState` value, a device error code, a Bonjour
   name) is written as printable ASCII, with every other byte as `\xNN`, and cut
@@ -570,23 +578,64 @@ notifier, log), so tests drive it with a virtual clock and scripted timelines.
   lines. `scand status` shows the last lines from a bounded read of the
   file's end (64 KiB), without following a link or blocking, and only of a
   regular file.
-- **Install.** `./install.sh` builds `scand` (and `scand-apple-name`),
-  `paddle-serve` and `ovis-serve` and runs `scand install`
-  (`src/install.rs`). The programs go to `~/Library/Application
-  Support/scand/bin` and `…/engines` (stable paths, the executable keeps the
-  name `scand`). The threat it guards against is accident and stale state on
-  a one-user Mac, not another process of the same user (which could do
-  anything anyway). In order: (0) the command lock
-  (`~/Library/Caches/scand/.scand-command.lock`, exclusive `flock`, not
-  waiting, never removed), held to the end by install (not a dry run) and
-  uninstall, so the two never overlap, nor two of either; a second one fails
-  at once. (1) Checks that change nothing: `HOME` absolute; the managed
-  folders (the service's folder, `bin`, `engines`, `models`, the log folder,
-  `LaunchAgents`) and the plist not links and the owner's, the folders not
-  writable by others (what the steps that write into them require, checked
-  before anything changes), one check shared with uninstall; each program a
-  regular executable, each destination named once and not a link or
-  folder; the signing identity; launchd's state, which is three-valued
+- **Install.** `./install.sh` builds `scand` (whose `build.rs` also builds
+  the Swift programs `scand-app`, `scand-progress` and `scand-apple-name`
+  and copies `assets/app-icon/Scand.icns` beside it: original artwork,
+  `scand.svg`, made into the `.icns` by `assets/app-icon/make-icns.sh` with
+  `rsvg-convert` and `iconutil` and checked in, since the build cannot rely
+  on those tools), `paddle-serve` and
+  `ovis-serve`, and runs `scand install` (`src/install.rs`). Everything goes
+  into one bundle, `/Applications/Scand.app` (`src/bundle.rs`):
+  `Contents/MacOS/scand-app` (the main program: the window, and the
+  registration), `scand` (the service, the worker and the command: the main
+  program cannot be `Scand` beside it on a case-insensitive volume, and the
+  service keeps the name `scand`, which Vision's compiled model is kept
+  under), `scand-apple-name`, `paddle-serve`, `ovis-serve`,
+  `Contents/Helpers/scand Progress.app` (the menu bar helper, its own
+  `Info.plist`: `com.rungie.scand.progress`, `LSUIElement`), the login job's
+  property list, the icon; and `~/Library/Application
+  Support/scand/bin/scand`, a symbolic link to the service, for the
+  terminal. Only `/Applications`: the menu bar trial showed that a status
+  item of a program anywhere else is invisible to some users (issue #2,
+  "Trial result"), so an unwritable `/Applications` stops the install, with
+  no fallback and no administrator rights asked. The threat it guards
+  against is accident and stale state on a one-user Mac, not another
+  process of the same user (which could do anything anyway). In order: (0)
+  the command lock (`~/Library/Caches/scand/.scand-command.lock`, exclusive
+  `flock`, not waiting, never removed), held to the end by install (not a
+  dry run) and uninstall, so the two never overlap, nor two of either; a
+  second one fails at once; the self-uninstall honours it as the update
+  marker. Every destructive step (a removal, the swap, an unregistration, a
+  boot-out, running a program found on disk) acts only on what is proven to
+  be scand's, proves it again immediately before it acts, and otherwise
+  keeps the file and says so. (1) Checks that change nothing: `HOME`
+  absolute (`--home` resolved once, when given); the managed folders (the
+  service's folder, `bin`, `models`, the log folder) and the applications
+  folder with no link on any component of their paths from `/`
+  (`fsguard::no_link_components`), the managed ones the owner's and not
+  writable by others, one check shared with uninstall and the
+  self-uninstall; with `--home`, an applications folder that resolves to the
+  real `/Applications`, or a service's folder that resolves to the one below
+  the user database's home, is refused; `/Applications` writable
+  (`access(W_OK)`); an installed `Scand.app` a real folder of the owner's
+  holding only allowed members, no link (`bundle::check`), proven scand's
+  (`bundle::prove_ours`: no link at `Contents`, `Contents/MacOS` or the main
+  program, `CFBundleIdentifier` `com.rungie.scand` and `CFBundleExecutable`
+  `scand-app` read from its `Info.plist`) and the one the record names with
+  the same tree hash (else refused, never replaced or run); the command
+  link's place absent, a link to the installed service, or the previous
+  version's program (a regular file whose SHA-256 its record's
+  `files.bin/scand.installed` gives), else refused; a configuration naming
+  the earlier version's engine folder refused before the model step; a
+  staged bundle an interrupted install left removed (member by member, see
+  the removal below) only if the staging journal (`.install-staging.json`)
+  names that path beside the bundle and its device and inode, and it is
+  proven scand's (not in a dry run; also before an up-to-date answer); the
+  built files regular executables (the main program
+  and the icon required; the name helper and the progress helper optional,
+  each a warning), each engine named once (an engine not given is taken
+  from the installed bundle); the signing identity; launchd's state, which
+  is three-valued
   (loaded, explicitly absent: `print` exit status 113 or "Could not find
   service", or unknown: anything else); unknown stops install and
   uninstall, and `status` shows it and goes on. (2) The model step: the
@@ -595,80 +644,135 @@ notifier, log), so tests drive it with a virtual clock and scripted timelines.
   failure there, a configuration that the load would refuse (read before
   the step through the load's own reading: strict UTF-8, the file and folder
   checks), or a model that the configured readers load from scand's folder
-  and that is still missing stops the install with the programs, the
+  and that is still missing stops the install with the app, the
   configuration and the service unchanged. It runs on every install, also an
   up-to-date one (a copy verified again as it was keeps its record
   untouched), and launchd is asked again after it. (3) The configuration as
   the installed service will load it (the existing file, or the default to
-  be written), resolved against a private temporary folder outside the home
-  holding copies of the engine servers the service will have (those being
-  installed, from their sources, and the installed ones kept) when it names
-  the installed engine folder, and against the installed `bin` when it names
-  none (where the installed daemon looks; never the folder of the running
-  program), must load: before the up-to-date answer and in a dry run. A
+  be written: the engine readers, no `engine_dir`), resolved against a
+  private temporary folder outside the home holding copies of the engine
+  servers the app will have (made exclusively under an unpredictable name;
+  on drop only the copies made are unlinked, then the folder if empty),
+  standing in for its `Contents/MacOS` when the configuration names no
+  `engine_dir` or names that folder (the service finds the servers beside
+  its canonical executable), must load: before the up-to-date answer and in
+  a dry run. One naming the engine folder an earlier version's install
+  wrote (`…/scand/engines`) is refused with the fix, remove the key (also
+  in step 1, so before the model step). A
   dry run provides no model, so a model its model step reports an install
   would provide (found and verified elsewhere, rebuilt from the hub cache,
   or downloaded unless `--no-download`) counts as in its default folder for
   this check, its files checked in the copy the install would refer to
   when there is one (`models::Provided`, `EngineOptions::provided`); a model
   that would still be missing makes the dry run say it would refuse. (4)
-  The preflight, after the programs are staged beside their destinations
-  and, with a code-signing identity, signed under fixed identifiers: the
-  same check against a private folder of hard links to the staged engine
-  servers, and no daemon but the agent's may hold a daemon lock in any of
-  the spool folders a live daemon or worker may use (the one recorded in
-  `.installed.json`, the configured one, the default one), with `--home` and
-  `--no-start` too. (5) It waits (at most 600 s) for the worker lease in
-  those folders to be free, stops the agent (`launchctl bootout`, which lets
-  a scan finish within the shutdown wait), waits for launchd to say it is
-  gone (an unclear answer is not "gone"), waits for the lease again, and
-  then requires that no daemon at all holds a daemon lock there: a scan
-  still running is never cut off and a daemon started by hand is never run
-  over; the install then restarts the old agent and fails without replacing
-  anything. Each program is renamed into place with the previous one kept
-  aside (a hard link), an obsolete name helper is moved aside, a
-  configuration is written only if there is none (`engine:paddle`,
-  `engine:ovis`, `engine_dir`; no scanner address; registered for the
-  rollback as soon as the file is made), the plist is written and the agent
-  started (`launchctl enable`, `bootstrap gui/<uid>`) and must be seen
-  running with the same process a second later. A failure after the stop
-  and before the record puts back the previous programs and plist, removes a
-  configuration it wrote, boots out a service only if this install
-  bootstrapped it, and starts the old agent again if it was loaded. Then
-  the record (`.installed.json`: each program's source hash and installed
-  hash after signing, the identity by name and SHA-1, and the spool folder
-  the service runs with) is written, through a private temporary file
-  synced and renamed into place (read back only as a bounded regular file,
-  never through a link); a record that cannot be written leaves the new
-  version in place and running, and the install fails saying that the
-  record is stale and to run it again. A second run is a no-op only if the
-  installed bytes match the record, the configuration is there and loads as
-  in (3), no obsolete helper is left, the plist is unchanged and the agent
-  runs. Each failure says what it left as it was: "nothing was changed"
-  only before the model step and staging; after them, that the programs,
-  the configuration and the service were not changed, and whether the
-  models were checked or provided; after the stop, that the programs, the
-  configuration and the plist were not replaced. A first install (no
-  record before) that started the agent tells the owner to stop a daemon
-  started by hand: one of an earlier version holds no daemon lock, and the
-  install does not list processes. Signing uses `security
-  find-identity -v -p codesigning` (valid identities only) and signs with
-  the identity's hash; an explicit identity must match exactly one, and a
-  keychain that cannot be asked is an error then and a stated fall-back to
-  the ad hoc signature otherwise. `scand uninstall` takes the command lock,
-  makes the same folder check, takes the model lock for its whole run
-  (whether or not the support folder is there), looks at the service's locks
-  in the same spool folders (reading only `spool_dir` from the
-  configuration, and saying so when it cannot read it), refuses while a
-  daemon that is not the agent's holds a daemon lock, waits for the lease the
-  same way, boots the agent out, refuses while any daemon holds a daemon lock,
-  and removes the plist and programs by their fixed names and what is
-  scand's in its model folder (its recorded clones and links, records and
-  marked staging folders; anything else is kept and listed), keeping the
-  configuration, pin, spool and logs (`--purge` removes all but a spool that
-  holds jobs, and the default spool's lock files only when neither lock is
-  held); what it keeps lists each of the spool folders that is there, with
-  its jobs. `scand status` takes no lock and shows what runs, whether the
+  The preflight: the bundle is made beside the installed one, exclusively,
+  under a name no other process can predict
+  (`.Scand.app.new-<pid>-<16 random hex>`, written to the staging journal
+  before it is made and with its device and inode after; folders 0755,
+  programs 0755, the rest 0644),
+  signed inside out (the helper application, each program in
+  `Contents/MacOS`, the outer bundle: `codesign --force --sign`, ad hoc or an
+  identity's SHA-1 with `--options runtime`, under fixed identifiers) and
+  verified (`codesign --verify --strict --deep`); the same configuration
+  check against its `Contents/MacOS`, and no daemon but the service's may
+  hold a daemon lock in any of the spool folders a live daemon or worker
+  may use (the one recorded in `.installed.json`, the configured one, the
+  default one), with `--home` and `--no-start` too. (5) It waits (at most
+  600 s) for the worker lease in those folders to be free, stops the job
+  (`launchctl bootout`, which lets a scan finish within the shutdown wait),
+  waits for launchd to say it is gone (an unclear answer is not "gone"),
+  waits for the lease again, and then requires that no daemon at all holds
+  a daemon lock there: a scan still running is never cut off and a daemon
+  started by hand is never run over; the install then registers the old
+  app's job again and fails without replacing anything. The old app's open
+  window is closed: `SIGTERM` only to the processes whose executable
+  (`proc_pidpath`, over `proc_listallpids`; `src/procinfo.rs`) is exactly
+  that bundle's `Contents/MacOS/scand-app`, waiting up to 3 s; a failure is
+  a warning. (6) The installed bundle is proven again (same folder, still
+  scand's, same tree) and the journal gains its device and inode; the new
+  bundle is exchanged with it in one step (`renamex_np` `RENAME_SWAP`; with
+  none installed, a rename that refuses to replace), so macOS sees one app
+  at that path, its identifier and the Menu Bar permission and position
+  keyed on it unchanged; the old bundle, now at the staged name, is kept for
+  the rollback. The command link is made beside its place under an
+  unpredictable name and renamed into it with `RENAME_EXCL` (scand's link or
+  the previous program, checked again, moved aside under an unpredictable
+  name first), and a configuration is written only if there is none
+  (`engine:paddle`, `engine:ovis`; no `engine_dir`, no scanner address;
+  registered for the rollback with its device and inode as soon as the file
+  is made). (7) The job is registered through the new bundle's main program
+  (`scand-app --register-service`, proven scand's first; it prints
+  `result=<word>` and has its own 15 s watchdog; the install kills it after
+  20 s and counts that as a failure), never through `open`; the job must be
+  seen running with the same process a second later, and running the
+  program in the bundle just installed (`job_program`: the running
+  process's executable, or `launchctl print`'s `program`). Only then is the
+  window opened (`open -g`, a warning if it fails). A failure after the stop
+  and before the record exchanges the bundles back and removes the new one
+  (only if the staged name holds the very folder made, proven scand's),
+  restores the link (only over this install's own link), removes a
+  configuration it wrote (only that file), boots out a service only if it
+  is the job of scand's label running (or naming) the program in the bundle
+  just installed and this install registered, unregisters a first install's
+  job, and registers the old app's job again if its service was loaded. If
+  the reverse exchange fails, nothing more is removed: the old bundle stays
+  at the staged name, the error says that nothing was put back and where it
+  is, the journal is cleared so no later run removes it, and the old
+  service is not started. A registration waiting for the user's approval
+  keeps the new version and says so. Then the record (`.installed.json`:
+  what each member was made from, the tree hash of the installed bundle
+  after signing, the bundle and link paths, the identity by name and SHA-1,
+  and the spool folder the service runs with) is written, through a private
+  temporary file synced and renamed into place (read back only as a bounded
+  regular file, never through a link), and the old bundle is removed member
+  by member only if it is still the folder proven before the swap with the
+  same tree (else kept, and said), the old link only if still what was
+  checked, then the journal; a record that cannot be written leaves the new
+  version in place and running, and the install fails saying so (without
+  the record the next install refuses to replace the app and `uninstall`
+  keeps it). Bundle removal (`bundle::remove`) opens the bundle's parent
+  from `/` with `O_NOFOLLOW` at every component, each folder below with
+  `O_NOFOLLOW|O_DIRECTORY` checked against the `lstat` that listed it, and
+  unlinks each allowed member by name inside its open folder
+  (`unlinkat`), so a folder replaced by a link meanwhile is never followed;
+  the bundle folder goes last, only if its name still holds the folder
+  that was emptied. A
+  second run is a no-op only if the inputs and identity match the record,
+  the installed tree hashes as recorded, the link is in place, the
+  configuration is there and loads as in (3), and the service runs. Each
+  failure says what it left as it was: "nothing was changed" only before
+  the model step and staging; after them, that the app, the configuration
+  and the service were not changed, and whether the models were checked or
+  provided; after the stop, that the app, the configuration and the command
+  link were not replaced. A first install (no record before) that started
+  the service tells the owner to stop a daemon started by hand: one of an
+  earlier version holds no daemon lock, and the install does not list
+  processes. Signing uses `security find-identity -v -p codesigning` (valid
+  identities only) and signs with the identity's hash; an explicit identity
+  must match exactly one, and a keychain that cannot be asked is an error
+  then and a stated fall-back to ad hoc signing otherwise. `scand
+  uninstall` takes the command lock, makes the same folder check (an app
+  that is a link or another user's is refused), takes the model lock for its
+  whole run (whether or not the support folder is there), looks at the
+  service's locks in the same spool folders (reading only `spool_dir` from
+  the configuration, and saying so when it cannot read it), refuses while a
+  daemon that is not the service's holds a daemon lock, waits for the lease
+  the same way, boots the job out, refuses while any daemon holds a daemon
+  lock, closes the window (as above, only for an app proven installed),
+  unregisters the job through the app's main program
+  (`--unregister-service`, only for an app proven scand's, proven again
+  just before), and removes the bundle's allowed members only if it is the
+  one the record names with the same tree, proven again just before (else
+  the whole app is kept and listed with why), the link only if it is
+  scand's (else kept and listed), the record, and what the records prove is
+  scand's in its model folder (see Models; anything else is kept and listed),
+  keeping the configuration, pin, spool and logs (`--purge` removes all but
+  a spool that holds jobs, the default spool's lock files only when neither
+  lock is held, and the preferences domains `com.rungie.scand` and
+  `com.rungie.scand.progress` through `defaults delete`, never with
+  `--home`); what it keeps lists each of the spool folders that is there,
+  with its jobs. `scand bundle --out DIR` makes, signs and verifies
+  `DIR/Scand.app` and installs nothing. `scand status` takes no lock and shows what runs, whether the
   configuration changed after the daemon started, the models and the log's
   last lines. Locks, in this order and never the opposite: the command lock,
   the model lock (`~/Library/Caches/scand/.scand-models.lock`, by the
@@ -676,7 +780,8 @@ notifier, log), so tests drive it with a virtual clock and scripted timelines.
   which install and uninstall only probe (a shared `flock` that does not
   wait), never hold; the daemon, the worker and the engines take neither of
   the first two. `--home DIR` (DIR must exist) installs below another folder
-  and never runs `launchctl`; every default path derives from DIR, the
+  (the bundle in `DIR/Applications`) and never runs `launchctl`, `open`, the
+  main program, a process signal or `defaults`; every default path derives from DIR, the
   configuration's engine readers too (the resolved configuration carries its
   home, and the `engine:` readers resolve their default model folders and
   `~/` below it, not below `$HOME`), and every hint that install, status and
@@ -685,24 +790,86 @@ notifier, log), so tests drive it with a virtual clock and scripted timelines.
   folder written in it is used as written. An empty or relative home is no
   home: the resolved configuration keeps none, and an engine reader that
   needs its default model folder then says so (the engines' load check also
-  takes only an absolute `HOME`). The tests use `--home` and a fake launchd.
+  takes only an absolute `HOME`). The tests use `--home` (the unit tests a
+  bundle below their own home always) and a fake launchd, registration,
+  window and `codesign`.
   `install.sh` gives each build `--target-dir target` (the paths it
   installs from) and clears `CDPATH`.
-- **LaunchAgent.** `~/Library/LaunchAgents/com.hughescr.scand.plist` runs
-  `scand daemon --log-file …` with `RunAtLoad`, `KeepAlive`
-  `{SuccessfulExit = false}` (started again after a crash or an error exit,
-  not after a clean stop), `ThrottleInterval` 30 (a daemon that cannot start
-  is tried twice a minute), `ProcessType` `Interactive` (launchd's default
-  for an agent throttles CPU and I/O, and the reading is work the owner
-  waits for), `LimitLoadToSessionType` `Aqua`, no output paths (the daemon
-  opens its log file itself), and
-  `ExitTimeOut` the effective shutdown wait plus 30 seconds, so launchd does
-  not kill a job that is still releasing the scanner. The plist is written
-  with mode 0600 through a new, uniquely named temporary file that is then
-  renamed into place. A path that is not valid UTF-8 or holds a control
-  character is refused, and so is a `~/Library/LaunchAgents` or log folder
-  that is not owned by the owner or is writable by group or others, or a log
-  file that is a symbolic link; the log folder is made 0700.
+- **The login job.** `Scand.app/Contents/Library/LaunchAgents/com.rungie.scand.plist`
+  (`src/agent.rs`; label `com.rungie.scand`, the same text as the bundle
+  identifier: launchd labels and bundle identifiers are separate names, and
+  `SMAppService` finds the job by the property list's name) runs
+  `BundleProgram` `Contents/MacOS/scand` as `scand daemon --log-file
+  ~/Library/Logs/scand/scand.log` with `AssociatedBundleIdentifiers` the
+  app's, `RunAtLoad`, `KeepAlive` `{SuccessfulExit = false}` (started again
+  after a crash or an error exit, not after a clean stop), `ThrottleInterval`
+  30 (a daemon that cannot start is tried twice a minute), `ProcessType`
+  `Interactive` (launchd's default for an agent throttles CPU and I/O, and
+  the reading is work the owner waits for), `LimitLoadToSessionType` `Aqua`,
+  no output paths (the daemon opens its log file itself), and `ExitTimeOut`
+  630 s, the longest shutdown wait plus 30, so launchd never kills a job that
+  is still releasing the scanner. The property list is in the signed bundle,
+  shared by every account of the Mac, so it holds nothing of one account's:
+  the daemon expands the log's `~/` with its own `HOME` (launchd expands
+  nothing), and the exit timeout does not follow one account's shutdown
+  wait. The app's main program registers it with `SMAppService` when it
+  launches and when it is reopened (`applicationShouldHandleReopen`), and
+  through `--register-service` for the installer, and repairs it
+  (unregister, register) only when it is registered and launchd positively
+  runs nothing (`print` shows it with a `state` and no `pid`, or says it has
+  no such job: the record a deleted or replaced bundle leaves,
+  `spikes/smappservice-trial`) and the default spool's worker lease is free;
+  a `launchctl` that fails or prints something unreadable is "unknown", and
+  nothing is repaired. It never activates itself: `open -g` leaves it in the
+  background, a double-click activates it as any app.
+- **Self-uninstall.** macOS does not stop a running program whose bundle is
+  trashed or deleted, so the daemon watches its own bundle
+  (`src/selfwatch.rs`), but only as the real installation (`Gate`): its
+  canonical executable inside a bundle whose canonical path is exactly
+  `/Applications/Scand.app`, whose `Info.plist` names `com.rungie.scand`,
+  and which the install record names or launchd runs as scand's job in this
+  process; not `--observe-only`. Anything else (a development build, a copy
+  elsewhere, a `--home` install) is inert, and with `--no-start` or a
+  stopped service nothing watches at all. Event-only descriptors
+  (`O_EVTONLY`, close-on-exec) on the bundle folder, the service's
+  executable and `Info.plist`, in a `kqueue` (`EVFILT_VNODE`: delete,
+  rename, revoke) read by a thread that blocks in `kevent`; no polling. An
+  event schedules one check 1 s later: `F_GETPATH` on the folder's
+  descriptor, then the device and inode there, classify in place (children
+  re-armed), moved (keeps running), trashed (only below the user's
+  `~/.Trash`, or `.Trashes/<uid>` at the top of a volume), deleted (only
+  `ENOENT` at the original path and an `F_GETPATH` that fails or names a
+  path that is `ENOENT` too), unknown (a permission or I/O error, a folder
+  at its path missing its executable or `Info.plist`: nothing happens) or
+  replaced (another bundle with scand's identifier at the original path).
+  Trashed and deleted are classified again after a 10 s settling wait
+  (`SETTLE`): put back by then is in place, replaced by then is replaced.
+  Trashed, deleted and replaced set the daemon's stop flag (the service
+  exits for a replaced bundle or one put back after the wait, which is
+  acceptable: the next open starts it): the normal stop, a scan in progress
+  ending as on `SIGTERM` with its stored pages left for recovery; then the
+  daemon waits, within its shutdown wait, for the worker lease (not seen to
+  end: the model files are kept). Then it takes the command lock without
+  waiting: contention (another install or uninstall: an update under way;
+  the kernel lets it go when that ends, so it is never stale) and a lock
+  that cannot be taken at all (logged as such) both mean nothing destructive
+  happens. Under the lock it classifies one final time (back in place,
+  moved, replaced or unknown keeps everything), asks the ownership proof
+  again, then removes, with the uninstall's checks of the managed folders
+  first: the command link only if still its link into that bundle (anything
+  else is kept and logged), the record if it names it, and the model entries
+  the records prove are scand's (its staging leftovers kept); then, for a
+  bundle in the Trash proven scand's again, runs its own main program from
+  there with `--unregister-service` (a new process group, at most 15 s):
+  one piece of code registers and unregisters, and its `Bundle.main` is the
+  bundle wherever it lies; a bundle deleted outright has no program left
+  (the trial showed `unregister()` fails there), so macOS may keep a stale
+  "enabled" record until the app is next opened, whose repair fixes it.
+  Last, if launchd still runs the job as this process, a detached
+  `launchctl bootout gui/<uid>/com.rungie.scand` (new process group), 3 s of
+  grace, exit 0, the command lock still held (released only by the
+  process's exit). Signals after the stop flag is set end the process at
+  once (the second-signal rule), which is why the files go first.
 - **Sleep and network changes.** Nothing in the daemon depends on the
   network being there: three failed status polls make the scanner gone and
   the polls back off to 30 s, so a scanner that comes back is seen within
@@ -1874,9 +2041,10 @@ model's description (no author, no document date, no keywords beyond
   reruns when the Swift source, `build.rs`, `SWIFTC`, `DEVELOPER_DIR`,
   `SDKROOT` or `SCAND_SKIP_APPLE_BRIDGE` change. Nothing is embedded, copied or
   cached at run time. An installed `scand` needs the helper beside it;
-  `scand install` copies it there (README, "Install, update, uninstall").
-  The linker signs both ad hoc (`adhoc,linker-signed`); the install signs
-  them with a code-signing identity when one is named.
+  `scand install` puts both in `Scand.app/Contents/MacOS` (README, "Install,
+  update, uninstall"). The linker signs both ad hoc (`adhoc,linker-signed`);
+  the install signs them again, as members of the bundle, ad hoc or with a
+  code-signing identity.
 - **Finding and starting the helper.** Only in the directory of `scand`'s own
   executable (`current_exe`, canonicalised), by its absolute path, and only
   if it is a regular file (not a link) owned by the user `scand` runs as or by
@@ -4342,8 +4510,9 @@ same time and a changed upstream, not a hostile process of the same user.
   link checked to lead to it), and the descriptor's identity before and after
   (size, `mtime`, device, inode; a file that changes while hashed is
   refused) goes into `.scand-source.json` with the revision and each
-  SHA-256. The entries are built in `.<name>.new-<pid>` (holding the marker
-  `.scand-staging`) and swapped in with `renamex_np(RENAME_SWAP)`. The two
+  SHA-256. The entries are built in `.<name>.new-<pid><random digits>`
+  (made exclusively, holding the marker `.scand-staging`) and swapped in
+  with `renamex_np(RENAME_SWAP)`. The two
   models are searched and hashed on two threads; the hashing (4 MiB reads,
   `ring`) took 0.4 s for 2.1 GB with the files in the file cache. Only "no
   valid copy found" leads to the download question: a folder of scand's that
@@ -4362,15 +4531,27 @@ same time and a changed upstream, not a hostile process of the same user.
   files, 62/50 µs to open and check them). `engine:<name>#dir`,
   `PADDLE_MODEL_DIR` and `OVIS_MODEL_DIR` opt out of the pin.
 - **Only what is scand's.** The install replaces a model folder, and
-  uninstall removes entries from it, only when they are scand's: an entry
-  the record marks as a clone (a regular file with the recorded device and
-  inode) or a link (a symbolic link with the recorded target), the record
-  and its temporary copies, and a staging folder with the strict name
-  `.<model>.new-<digits>` that holds the marker. Files put there by hand
-  (recorded as `own` when they verify) and anything else are left and
+  uninstall removes entries from it, only when the record proves them
+  scand's (`folder::made_by_scand`): an entry of one of the model's pinned
+  names that the record lists with its full identity (size, `mtime`,
+  device, inode) as a clone (a regular file, never followed, with that
+  identity) or a link (a symbolic link with the recorded target, whose
+  target has that identity); the record and its temporary copies; and in a
+  staging folder with the strict name `.<model>.new-<digits>` that holds the
+  marker, the marker, the record and what that record proves (an entry left
+  before its record was written stays; the self-uninstall keeps staging
+  folders whole). An entry of the earlier record format (a bare word, no
+  identity), a file whose identity changed (replaced, or rewritten in
+  place), files put there by hand (recorded as `own` when they verify: the
+  install records a verified file it cannot prove as `own`, so a pinned file
+  the owner replaced is used and kept) and anything else are left and
   listed; a model folder holding them is not replaced (the install stops
-  with an error naming them). Nothing is removed recursively, a folder only
-  when empty, and a failed removal is an error. Uninstall refuses, before
+  with an error naming them). Each entry is looked at again (kind, device,
+  inode, no link on the way) just before it is unlinked. Staging folders
+  are made exclusively under `.<model>.new-<pid><20 random digits>`, so
+  nothing already there is used or removed. Nothing is removed recursively,
+  a folder only when empty, and a failed removal is an error. Uninstall
+  refuses, before
   removing anything, if the support or model folder is a symbolic link or
   not an owned folder (the install's folder check, shared; the removal
   checks the same again where it removes).
@@ -5622,23 +5803,23 @@ identifier `scand-<hash>`), and its designated requirement is its own cdhash,
 so each build that changes the code is a new program to the privacy checks,
 which key Files and Folders grants on that requirement. Signing with an
 identity under a fixed identifier makes the requirement the identifier and
-the certificate, the same for every build. `scand install` therefore signs
-the installed programs when an identity is named or one called `scand local
-signing` exists (README, "Signing"); it never creates one. Whether local
-network privacy keeps its grant across an update signed with a self-signed
-identity, whose UUID changes with the code, was not tried (it would mean
-changing the owner's grants). No Info.plist is embedded: the prompt for a
-command-line agent shows the program's name.
+the certificate, the same for every build. `scand install` signs the whole
+bundle, inside out, ad hoc by default and with an identity when one is named
+or one called `scand local signing` exists (then with the hardened runtime;
+README, "Signing"); it never creates one. Whether local network privacy
+keeps its grant across an update signed with a self-signed identity, whose
+UUID changes with the code, was not tried (it would mean changing the
+owner's grants).
 
-The installed agent (`scand install`) starts `scand daemon` at login from a
-stable path below `~/Library/Application Support/scand/bin/`. The daemon
-checks that it can write the output directory when it starts, so the Desktop
-prompt comes at start-up, not after the first scan. Notifications are
-posted through `osascript` today, so they appear as coming from Script Editor
-and may need allowing there.
-
-Open question: whether posting notifications needs `scand` wrapped in a
-minimal app bundle.
+The login job starts `scand daemon` at login from the stable path
+`/Applications/Scand.app/Contents/MacOS/scand`; macOS shows the job as
+Scand's under Login Items & Extensions and says once that Scand can run in
+the background (the SMAppService trial asked for no approval, ad hoc or
+with a certificate). The daemon checks that it can write the output
+directory when it starts, so the Desktop prompt comes at start-up, not
+after the first scan. Notifications are posted through `osascript`, so they
+appear as coming from Script Editor and may need allowing there; native
+notifications from the bundle are a later decision.
 
 ## Testing (TDD)
 
@@ -5773,10 +5954,21 @@ first needs them:
   takes a numeric address.
 - The recovery worker's abandonment after the shutdown wait (a stop arrives
   and recovery does not end in time) has no direct test.
-- The LaunchAgent plist is written with mode 0600, and `scand install` runs
-  `launchctl bootout`, `enable` and `bootstrap gui/<uid>` and parses
-  `launchctl print`; the plist is checked with `plutil -lint`, but these
-  `launchctl` steps have run only against a fake, never against launchd.
+- `scand install` runs `launchctl bootout`, `open -g`, the main program's
+  `--register-service`, `--service-status` and `--unregister-service`,
+  `defaults delete`, signals the old window by its exact executable path,
+  and parses `launchctl print`; the property lists are checked with `plutil
+  -lint` and the signed bundle with `codesign --verify --strict --deep`, and
+  the window's exact-path quit and the verbs' time limit run against real
+  processes the tests start, but these steps, the main program's
+  registration and repair and the service's self-uninstall (its
+  unregistering and `launchctl bootout`) have run only against fakes and
+  scratch folders, never against launchd and `SMAppService` with the real
+  bundle. The trial kits proved each mechanism
+  separately; the job label equal to the bundle identifier, the
+  `ProgramArguments` beside `BundleProgram` and the unregistering from a
+  second process of the bundle (rather than the job itself) were not part
+  of them.
 - If `statvfs` fails, the free-space check passes and the scan goes on. Only a
   failed write ends it.
 

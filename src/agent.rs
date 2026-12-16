@@ -1,14 +1,25 @@
-//! The `LaunchAgent`'s property list: what launchd runs at login.
+//! The login job: what launchd runs at login, and its property list inside
+//! `Scand.app` ([`crate::bundle`]).
 //!
-//! A `LaunchAgent` is a per-user background program that launchd starts at
-//! login and keeps running (`DESIGN.md` "Components"). This module makes and
-//! writes (or removes) `~/Library/LaunchAgents/<label>.plist`; `scand
-//! install` ([`crate::install`]) loads it.
+//! A login job (a per-user `LaunchAgent`) is a background program that
+//! launchd starts at login and keeps running (`DESIGN.md` "Components"). Its
+//! property list is a member of the application bundle,
+//! `Contents/Library/LaunchAgents/com.rungie.scand.plist` ([`PLIST_NAME`]),
+//! and the app's main program registers it with `SMAppService` each time it
+//! opens (`bridge/scand-app`); nothing is written to
+//! `~/Library/LaunchAgents`. The bundle is shared by every account of the
+//! Mac and sealed by its signature, so the property list holds nothing of
+//! one account's: the program is named relative to the bundle
+//! (`BundleProgram`), and the log file as `~/…` ([`LOG_ARG`]), which the
+//! daemon expands with its own `HOME` (launchd expands nothing).
 //!
-//! # What the plist says
+//! # What the property list says
 //!
-//! * `ProgramArguments`: the installed `scand daemon --log-file <log>`.
-//! * `RunAtLoad`: start at login (and when loaded).
+//! * `Label` [`LABEL`], and `AssociatedBundleIdentifiers` the bundle's own
+//!   identifier, so that System Settings shows the job as Scand's.
+//! * `BundleProgram` `Contents/MacOS/scand`, and `ProgramArguments` `scand
+//!   daemon --log-file ~/Library/Logs/scand/scand.log`.
+//! * `RunAtLoad`: start at login (and when registered).
 //! * `KeepAlive` `{SuccessfulExit = false}`: start it again whenever it ends
 //!   other than by a clean stop (a crash, a signal, an error exit), at most
 //!   once every `ThrottleInterval` ([`THROTTLE_SECONDS`]); a clean stop
@@ -18,37 +29,26 @@
 //!   applies "light resource limits" that throttle CPU and I/O.
 //! * `LimitLoadToSessionType` `Aqua`: only in the owner's graphical login
 //!   session, where the Desktop and notifications are.
-//! * `ExitTimeOut`: the daemon's shutdown wait plus [`EXIT_MARGIN`] seconds,
-//!   so launchd does not kill a job that is still releasing the scanner.
+//! * `ExitTimeOut` [`EXIT_TIMEOUT`]: the longest shutdown wait the
+//!   configuration allows plus [`EXIT_MARGIN`] seconds, so launchd never
+//!   kills a job that is still releasing the scanner, whatever an account's
+//!   configuration says (the daemon ends as soon as it is done).
 //!
 //! No `StandardOutPath` or `StandardErrorPath`: the daemon opens the log
 //! file named by `--log-file` itself, owner only, as it starts
 //! ([`crate::daemon::logfile`]), so it is the file's one writer.
-//!
-//! # Refusals
-//!
-//! Every path written into the plist (the program, the config file, the log
-//! file, the plist) must be valid UTF-8 without control characters: such a
-//! path is refused, never altered. The plist is written to a uniquely named
-//! temporary file created exclusively, then renamed into place. The
-//! `LaunchAgents` and log directories must be owned by this user and not
-//! writable by group or others (the log directory is made owner only), and
-//! the log file must not be a symlink.
 
-use std::fs::{self, DirBuilder};
-use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::publish::{check_private_dir, create_private_file, current_uid, sync_dir};
+/// The login job's label. The bundle's identifier is the same text
+/// ([`crate::bundle::BUNDLE_ID`]): launchd's labels and bundle identifiers
+/// are separate names, and `SMAppService` finds the job by its property
+/// list's name ([`PLIST_NAME`]), not by its label.
+pub const LABEL: &str = "com.rungie.scand";
 
-/// The agent's label. The design names none; this is the reverse-DNS form of
-/// the project's namespace.
-pub const LABEL: &str = "com.hughescr.scand";
-
-/// Where the plist goes, below the home directory.
-pub const AGENTS_RELATIVE: &str = "Library/LaunchAgents";
+/// The property list's file name in the bundle's `Contents/Library/
+/// LaunchAgents`; the main program passes it to `SMAppService.agent`.
+pub const PLIST_NAME: &str = "com.rungie.scand.plist";
 
 /// Where the logs go, below the home directory.
 pub const LOGS_RELATIVE: &str = "Library/Logs/scand";
@@ -56,44 +56,22 @@ pub const LOGS_RELATIVE: &str = "Library/Logs/scand";
 /// The log file's name (standard output and standard error share it).
 pub const LOG_FILE: &str = "scand.log";
 
+/// The log file as the property list names it: below the home directory of
+/// whoever runs the job.
+pub const LOG_ARG: &str = "~/Library/Logs/scand/scand.log";
+
 /// What launchd's `ExitTimeOut` adds to the daemon's shutdown wait, in
 /// seconds.
 pub const EXIT_MARGIN: u64 = 30;
+
+/// launchd's `ExitTimeOut`, in seconds: the longest shutdown wait plus the
+/// margin.
+pub const EXIT_TIMEOUT: u64 = crate::config::MAX_SHUTDOWN_SECONDS + EXIT_MARGIN;
 
 /// The least time between two starts of the daemon, in seconds: a daemon
 /// that cannot start (a broken configuration) is tried again twice a
 /// minute, not continuously.
 pub const THROTTLE_SECONDS: u64 = 30;
-
-/// What the plist runs.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentSpec {
-    pub label: String,
-    /// The program: the installed `scand`.
-    pub exe: PathBuf,
-    /// `--config FILE`, if one was given.
-    pub config: Option<PathBuf>,
-    pub log_file: PathBuf,
-    /// launchd's `ExitTimeOut`, in seconds: how long it waits after SIGTERM.
-    pub exit_timeout: u64,
-}
-
-/// `text` as XML character data or an attribute-free string element. The
-/// text has passed [`usable_text`]: no control characters.
-fn escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            c => out.push(c),
-        }
-    }
-    out
-}
 
 /// A path as text, if it is UTF-8 without control characters.
 #[must_use]
@@ -116,35 +94,54 @@ pub fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
-/// The plist as XML text.
+/// The log folder below `home`.
 #[must_use]
-pub fn plist_xml(spec: &AgentSpec) -> String {
-    let mut args = vec![
-        spec.exe.to_string_lossy().into_owned(),
-        "daemon".to_owned(),
-        "--log-file".to_owned(),
-        spec.log_file.to_string_lossy().into_owned(),
-    ];
-    if let Some(config) = &spec.config {
-        args.push("--config".to_owned());
-        args.push(config.to_string_lossy().into_owned());
+pub fn log_dir(home: &Path) -> PathBuf {
+    home.join(LOGS_RELATIVE)
+}
+
+/// The log file below `home`.
+#[must_use]
+pub fn log_file(home: &Path) -> PathBuf {
+    log_dir(home).join(LOG_FILE)
+}
+
+/// `path` with a leading `~/` replaced by `home` (the property list's
+/// [`LOG_ARG`]); any other path as it is. `None` when it starts with `~/`
+/// and there is no home.
+#[must_use]
+pub fn expand_home(path: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    match path.strip_prefix("~") {
+        Ok(rest) => home.map(|home| home.join(rest)),
+        Err(_) => Some(path.to_path_buf()),
     }
-    let args: String = args.iter().fold(String::new(), |mut text, a| {
-        text.push_str("        <string>");
-        text.push_str(&escape(a));
-        text.push_str("</string>\n");
-        text
-    });
+}
+
+/// The property list, as XML text: it runs `program` (relative to the
+/// bundle, `Contents/MacOS/scand`), associated with the bundle `bundle_id`.
+/// Both are fixed names without characters that XML escapes.
+#[must_use]
+pub fn plist_xml(program: &str, bundle_id: &str) -> String {
+    let name = program.rsplit('/').next().unwrap_or(program);
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
          <plist version=\"1.0\">\n\
          <dict>\n\
          \x20   <key>Label</key>\n\
-         \x20   <string>{label}</string>\n\
+         \x20   <string>{LABEL}</string>\n\
+         \x20   <key>BundleProgram</key>\n\
+         \x20   <string>{program}</string>\n\
          \x20   <key>ProgramArguments</key>\n\
          \x20   <array>\n\
-         {args}\
+         \x20       <string>{name}</string>\n\
+         \x20       <string>daemon</string>\n\
+         \x20       <string>--log-file</string>\n\
+         \x20       <string>{LOG_ARG}</string>\n\
+         \x20   </array>\n\
+         \x20   <key>AssociatedBundleIdentifiers</key>\n\
+         \x20   <array>\n\
+         \x20       <string>{bundle_id}</string>\n\
          \x20   </array>\n\
          \x20   <key>RunAtLoad</key>\n\
          \x20   <true/>\n\
@@ -160,201 +157,11 @@ pub fn plist_xml(spec: &AgentSpec) -> String {
          \x20   <key>LimitLoadToSessionType</key>\n\
          \x20   <string>Aqua</string>\n\
          \x20   <key>ExitTimeOut</key>\n\
-         \x20   <integer>{timeout}</integer>\n\
+         \x20   <integer>{EXIT_TIMEOUT}</integer>\n\
          </dict>\n\
-         </plist>\n",
-        label = escape(&spec.label),
-        timeout = spec.exit_timeout,
+         </plist>\n"
     )
 }
 
-/// Where the agent's files go below a home directory.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Plan {
-    pub plist_path: PathBuf,
-    pub log_dir: PathBuf,
-}
-
-impl Plan {
-    /// The agent's files below `home`.
-    #[must_use]
-    pub fn below(home: &Path) -> Self {
-        Self {
-            plist_path: home.join(AGENTS_RELATIVE).join(format!("{LABEL}.plist")),
-            log_dir: home.join(LOGS_RELATIVE),
-        }
-    }
-
-    /// The log file.
-    #[must_use]
-    pub fn log_file(&self) -> PathBuf {
-        self.log_dir.join(LOG_FILE)
-    }
-
-    /// The plist that runs `exe` (and reads `config`, if given), checked: a
-    /// path that is not UTF-8 or holds a control character is refused.
-    ///
-    /// # Errors
-    /// [`AgentError::BadPath`], [`AgentError::NoExe`] for a relative program.
-    pub fn spec(
-        &self,
-        exe: &Path,
-        config: Option<&Path>,
-        shutdown_wait_secs: u64,
-    ) -> Result<AgentSpec, AgentError> {
-        if !exe.is_absolute() {
-            return Err(AgentError::NoExe(io::ErrorKind::InvalidInput));
-        }
-        let spec = AgentSpec {
-            label: LABEL.to_owned(),
-            exe: exe.to_path_buf(),
-            config: config.map(Path::to_path_buf),
-            log_file: self.log_file(),
-            exit_timeout: shutdown_wait_secs.saturating_add(EXIT_MARGIN),
-        };
-        for path in [
-            Some(spec.exe.as_path()),
-            spec.config.as_deref(),
-            Some(spec.log_file.as_path()),
-            Some(self.plist_path.as_path()),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if usable_text(path).is_none() {
-                return Err(AgentError::BadPath(path.to_path_buf()));
-            }
-        }
-        Ok(spec)
-    }
-}
-
-/// Why writing or removing the agent failed.
-#[derive(Debug)]
-pub enum AgentError {
-    /// The program's path is not absolute.
-    NoExe(io::ErrorKind),
-    /// A path is not valid UTF-8, or holds a control character.
-    BadPath(PathBuf),
-    /// A directory or file is not one this program may trust.
-    Untrusted {
-        path: PathBuf,
-        why: String,
-    },
-    Io {
-        path: PathBuf,
-        source: io::Error,
-    },
-}
-
-impl std::fmt::Display for AgentError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NoExe(kind) => write!(f, "the program's path is not usable ({kind})"),
-            Self::BadPath(path) => write!(
-                f,
-                "{}: the path is not UTF-8 or holds a control character; it is refused",
-                path.display()
-            ),
-            Self::Untrusted { path, why } => write!(f, "{}: refused: {why}", path.display()),
-            Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
-        }
-    }
-}
-
-impl std::error::Error for AgentError {}
-
-fn io_error(path: &Path, source: io::Error) -> AgentError {
-    AgentError::Io {
-        path: path.to_path_buf(),
-        source,
-    }
-}
-
-/// A trust check's error as an agent error.
-fn trust_error(path: &Path, e: io::Error) -> AgentError {
-    if e.kind() == io::ErrorKind::PermissionDenied {
-        AgentError::Untrusted {
-            path: path.to_path_buf(),
-            why: e.to_string(),
-        }
-    } else {
-        io_error(path, e)
-    }
-}
-
-/// Create the log directory and write the plist: whole, to a uniquely named
-/// temporary file created exclusively, then renamed over any older one.
-///
-/// # Errors
-/// [`AgentError`].
-pub fn write_plist(plan: &Plan, xml: &str) -> Result<(), AgentError> {
-    static SERIAL: AtomicU64 = AtomicU64::new(0);
-    let uid = current_uid();
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&plan.log_dir)
-        .map_err(|e| io_error(&plan.log_dir, e))?;
-    check_private_dir(&plan.log_dir, uid).map_err(|e| trust_error(&plan.log_dir, e))?;
-    // Owner only: the log names folders and files of this user's.
-    fs::set_permissions(&plan.log_dir, fs::Permissions::from_mode(0o700))
-        .map_err(|e| io_error(&plan.log_dir, e))?;
-    let log_file = plan.log_file();
-    match fs::symlink_metadata(&log_file) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(AgentError::Untrusted {
-                path: log_file,
-                why: "the log file is a symbolic link".to_owned(),
-            });
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(io_error(&log_file, e)),
-    }
-    let agents = plan
-        .plist_path
-        .parent()
-        .ok_or_else(|| io_error(&plan.plist_path, io::ErrorKind::InvalidInput.into()))?;
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o755)
-        .create(agents)
-        .map_err(|e| io_error(agents, e))?;
-    check_private_dir(agents, uid).map_err(|e| trust_error(agents, e))?;
-    let mut temp = plan.plist_path.clone().into_os_string();
-    temp.push(format!(
-        ".new-{}-{}",
-        std::process::id(),
-        SERIAL.fetch_add(1, Ordering::Relaxed)
-    ));
-    let temp = PathBuf::from(temp);
-    let written = create_private_file(&temp)
-        .and_then(|mut file| {
-            file.write_all(xml.as_bytes())?;
-            // launchd reads it as this user; others need not.
-            file.sync_all()
-        })
-        .and_then(|()| fs::rename(&temp, &plan.plist_path))
-        .and_then(|()| sync_dir(agents));
-    if let Err(e) = written {
-        let _ = fs::remove_file(&temp);
-        return Err(io_error(&plan.plist_path, e));
-    }
-    Ok(())
-}
-
-/// Remove the plist; `false` if there was none.
-///
-/// # Errors
-/// [`AgentError::Io`] when it is there and cannot be removed.
-pub fn remove_plist(plan: &Plan) -> Result<bool, AgentError> {
-    match fs::remove_file(&plan.plist_path) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(io_error(&plan.plist_path, e)),
-    }
-}
-
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

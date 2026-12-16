@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Teal scanned page</title>
+  <defs>
+    <linearGradient id="plate" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#18c6bb"/><stop offset="1" stop-color="#008e8b"/></linearGradient>
+    <linearGradient id="beam" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#ffcb43"/><stop offset="1" stop-color="#ff851d"/></linearGradient>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="180%"><feGaussianBlur stdDeviation="15"/></filter>
+    <filter id="glow" x="-20%" y="-200%" width="140%" height="500%"><feGaussianBlur stdDeviation="18"/></filter>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="190" fill="url(#plate)"/>
+  <path d="M321 233 Q321 209 345 209 H627 L715 297 V793 Q715 817 691 817 H345 Q321 817 321 793 Z" fill="#00564f" opacity=".28" filter="url(#shadow)"/>
+  <path d="M309 216 Q309 193 332 193 H613 L708 288 V775 Q708 798 685 798 H332 Q309 798 309 775 Z" fill="#fff"/>
+  <path d="M613 193 V268 Q613 288 633 288 H708 Z" fill="#c4dedc"/>
+  <g fill="#9dbfbe"><rect x="370" y="338" width="269" height="22" rx="11"/><rect x="370" y="385" width="209" height="22" rx="11"/><rect x="370" y="598" width="269" height="22" rx="11"/><rect x="370" y="645" width="225" height="22" rx="11"/><rect x="370" y="692" width="158" height="22" rx="11"/></g>
+  <rect x="242" y="458" width="532" height="52" rx="26" fill="#ffac24" opacity=".55" filter="url(#glow)"/>
+  <rect x="242" y="458" width="532" height="52" rx="26" fill="url(#beam)"/>
+  <rect x="268" y="467" width="480" height="8" rx="4" fill="#fff2b0" opacity=".9"/>
+</svg>

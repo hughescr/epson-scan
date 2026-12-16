@@ -1,9 +1,13 @@
-//! Builds the Swift programs of `scand`, each as a unit of its own
+//! Builds the three Swift programs of `scand`, each as a unit of its own
 //! (its own source, checks, deployment target and state), places each next
 //! to the executables of the active profile (`target/<profile>/<program>`,
-//! beside `target/<profile>/scand`). `scand`
+//! beside `target/<profile>/scand`), and copies the application icon there
+//! (`target/<profile>/Scand.icns`, from `assets/app-icon/Scand.icns`, which
+//! `assets/app-icon/make-icns.sh` makes from the artwork `scand.svg`; the
+//! build never needs that script's tools). `scand`
 //! runs a helper only from a fixed place relative to its own executable, so
-//! a `cargo build`, `cargo run` or `cargo test` binary finds it there.
+//! a `cargo build`, `cargo run` or `cargo test` binary finds it there, and
+//! `scand install` makes `Scand.app` from that folder (`src/bundle.rs`).
 //! Nothing is embedded in `scand`.
 //!
 //! * `scand-apple-name` (`bridge/apple-name`, see `src/namegen/apple.rs`)
@@ -11,26 +15,35 @@
 //!   name. The Foundation Models framework has no Objective-C interface,
 //!   hence Swift. It needs the macOS 27 SDK (Xcode 27 or its Command Line
 //!   Tools): it reads `LanguageModelError`, which older SDKs do not have. It
-//!   still runs on macOS 26.4 and later (its deployment target).
+//!   still runs on macOS 26.4 and later (its deployment target). In
+//!   `Scand.app` it sits beside `scand` in `Contents/MacOS`.
 //! * `scand-progress` (`bridge/scand-progress`, see
 //!   `src/progress/display.rs`) shows a job's progress in the menu bar
 //!   (`AppKit` and SF Symbols, hence Swift). It needs the macOS 15 SDK (Xcode
 //!   16 or later; the continuous symbol bounce) and runs on macOS 14 and
 //!   later (its deployment target; the bounce only from macOS 15). Here it
 //!   is placed as a plain executable, which the worker of a development
-//!   build finds beside itself.
+//!   build finds beside itself; in `Scand.app` it is the nested helper
+//!   application `Contents/Helpers/scand Progress.app`.
+//! * `scand-app` (`bridge/scand-app`) is `Scand.app`'s main program: its
+//!   window, and the registration of the login job with `SMAppService`. It
+//!   needs the macOS 14 SDK (Xcode 15 or later) and runs on macOS 14 and
+//!   later. Without it `scand install` cannot make the application and
+//!   stops, saying why.
 //!
 //! Building `scand` never fails because of a Swift program: if this is not a
 //! macOS build, if the program's skip variable is `1`
-//! (`SCAND_SKIP_APPLE_BRIDGE`, `SCAND_SKIP_PROGRESS_HELPER`), if there is no `swiftc`, if the SDK is older than the
+//! (`SCAND_SKIP_APPLE_BRIDGE`, `SCAND_SKIP_PROGRESS_HELPER`,
+//! `SCAND_SKIP_APP`), if there is no `swiftc`, if the SDK is older than the
 //! program needs, or if the Swift compilation fails, that program is not
 //! placed (an old one there is removed), a cargo warning says why (except
 //! for the deliberate skip), the others are built all the same, and the
 //! reason this build recorded is in the program's state variable
-//! (`SCAND_APPLE_BRIDGE`, `SCAND_PROGRESS_HELPER`: `built`,
+//! (`SCAND_APPLE_BRIDGE`, `SCAND_PROGRESS_HELPER`, `SCAND_APP`: `built`,
 //! `skipped`, `unsupported` or `failed`). Without its name helper `scand`
 //! reports the `apple` name model as unavailable; without its progress
-//! helper it scans with no menu bar item.
+//! helper it scans with no menu bar item. An icon that cannot be copied is a
+//! warning too (and no stale copy stays).
 //!
 //! A program is rebuilt when its source, this file, `SWIFTC`,
 //! `DEVELOPER_DIR`, `SDKROOT` or a skip variable change. A program deleted
@@ -96,6 +109,26 @@ const PROGRESS: Unit = Unit {
     consequence: "scans will show no menu bar item",
 };
 
+/// `scand-app`: `SMAppService.agent(plistName:)` needs macOS 13 and the
+/// SwiftUI-free `NSApplication` setup it uses is tested on macOS 14; it is
+/// built for macOS 14 with its SDK.
+const APP: Unit = Unit {
+    helper: "scand-app",
+    source: "bridge/scand-app/main.swift",
+    deployment_target: "14.0",
+    min_sdk_major: 14,
+    min_xcode: 15,
+    skip_var: "SCAND_SKIP_APP",
+    state_var: "SCAND_APP",
+    extra_args: &["-swift-version", "5"],
+    what: "Scand.app's main program",
+    consequence: "`scand install` cannot make Scand.app",
+};
+
+/// The application icon, copied beside the programs.
+const ICON: &str = "assets/app-icon/Scand.icns";
+const ICON_NAME: &str = "Scand.icns";
+
 /// Why a helper was not built.
 enum NotBuilt {
     /// Its skip variable is `1`: on purpose, no warning.
@@ -108,7 +141,8 @@ enum NotBuilt {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    for unit in [&APPLE_NAME, &PROGRESS] {
+    println!("cargo:rerun-if-changed={ICON}");
+    for unit in [&APPLE_NAME, &PROGRESS, &APP] {
         println!("cargo:rerun-if-changed={}", unit.source);
         println!("cargo:rerun-if-env-changed={}", unit.skip_var);
     }
@@ -120,9 +154,19 @@ fn main() {
     // OUT_DIR is <target>/<profile>/build/scand-<hash>/out: the executables
     // of the profile are three levels up.
     let profile_dir = out_dir.ancestors().nth(3).map(Path::to_path_buf);
-    for unit in [&APPLE_NAME, &PROGRESS] {
+    for unit in [&APPLE_NAME, &PROGRESS, &APP] {
         let state = build_unit(unit, &out_dir, profile_dir.as_deref());
         println!("cargo:rustc-env={}={state}", unit.state_var);
+    }
+    if let Some(dir) = &profile_dir {
+        let placed = dir.join(ICON_NAME);
+        if let Err(why) = place(ICON_NAME, Path::new(ICON), &placed, 0o644) {
+            let _ = fs::remove_file(&placed);
+            println!(
+                "cargo:warning=the application icon was not copied ({why}); `scand install` \
+                 cannot make Scand.app"
+            );
+        }
     }
 }
 

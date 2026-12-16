@@ -123,6 +123,7 @@ use crate::notify::{
 };
 use crate::scan::cli::check_out_dir;
 use crate::scan::name::local_now;
+use crate::selfwatch::{MacUninstaller, SelfWatch};
 use crate::vision::{self, health};
 
 /// Exit status of a wrong command line or configuration.
@@ -294,10 +295,23 @@ fn usage_error(err: &mut dyn Write, command: &str, message: &str, usage: &str) -
 
 /// Run `scand daemon`.
 pub fn run_daemon(args: &[OsString], env: &Env, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
-    let parsed = match parse_flags(args) {
+    let mut parsed = match parse_flags(args) {
         Ok(parsed) => parsed,
         Err(e) => return usage_error(err, "daemon", &e.to_string(), DAEMON_USAGE),
     };
+    // The login job's property list names the log `~/…` (launchd expands
+    // nothing): below this process's home.
+    if let Some(path) = &parsed.log_file {
+        let Some(expanded) = crate::agent::expand_home(path, env.home.as_deref()) else {
+            let _ = writeln!(
+                err,
+                "scand daemon: the log file {} names the home folder, and HOME is not set",
+                path.display()
+            );
+            return EXIT_FAILED;
+        };
+        parsed.log_file = Some(expanded);
+    }
     // The log file first, so that a configuration error is in it.
     if !parsed.print_config
         && let Some(path) = &parsed.log_file
@@ -343,7 +357,6 @@ fn start_discovery(config: &Config, err: &mut dyn Write) -> Option<Box<dyn Disco
 }
 
 /// Everything after the configuration is known: the daemon itself.
-#[allow(clippy::too_many_lines)] // the daemon's life, in order
 fn serve(args: &DaemonArgs, config: &Config, env: &Env, err: &mut dyn Write) -> u8 {
     let observe_only = args.observe_only;
     // What can be checked before anything starts: a Desktop permission
@@ -395,6 +408,76 @@ fn serve(args: &DaemonArgs, config: &Config, env: &Env, err: &mut dyn Write) -> 
     // A restart is never made once a stop was asked for (it would be lost
     // with the process image).
     health::refuse_restart_when(Arc::clone(&stop));
+    // A service run from Scand.app stops, and uninstalls itself, when the
+    // app is put in the Trash or deleted ([`crate::selfwatch`]); a
+    // development build is not in a bundle and never does.
+    let watch = match (&env.home, observe_only) {
+        (Some(home), false) => SelfWatch::start(
+            &env.exe,
+            &stop,
+            &dyn_log,
+            &crate::selfwatch::Gate::real(home, env.uid),
+        ),
+        _ => None,
+    };
+    let code = run_service(args, config, env, err, &stop, &log, &dyn_log);
+    match watch.as_ref().and_then(|w| w.verdict().map(|v| (w, v))) {
+        Some((watch, verdict)) => self_uninstall(watch, &verdict, config, env, &*dyn_log),
+        None => code,
+    }
+}
+
+/// After the stop the bundle's watch asked for: wait (within the shutdown
+/// wait) for the job worker to end, then the rest of the self-uninstall
+/// ([`crate::selfwatch::finish`]), holding the command lock it takes until
+/// the process exits; exit status 0. A worker that is not seen to end (the
+/// wait ran out, or its lease cannot be looked at) keeps the model files.
+fn self_uninstall(
+    watch: &SelfWatch,
+    verdict: &crate::selfwatch::Verdict,
+    config: &Config,
+    env: &Env,
+    log: &dyn Log,
+) -> u8 {
+    let worker_ended = crate::selfwatch::wait_for_worker(&config.spool_dir, config.shutdown_wait);
+    if !worker_ended {
+        log.line(
+            "self-uninstall: the job worker was not seen to end within the shutdown wait; it \
+             finishes on its own and leaves its pages in the spool, and the model files are kept",
+        );
+    }
+    let Some(home) = env.home.clone() else {
+        log.line("self-uninstall: HOME is not set; nothing is removed");
+        return 0;
+    };
+    log.line(&format!(
+        "self-uninstall: the service stopped because the app was {}",
+        verdict.name()
+    ));
+    let mut uninstaller = MacUninstaller { home, uid: env.uid };
+    let (_finished, held) =
+        crate::selfwatch::finish(&watch.bundle, &mut uninstaller, log, worker_ended);
+    // The command lock stays held until this process exits: the kernel lets
+    // it go then, never earlier.
+    std::mem::forget(held);
+    0
+}
+
+/// The daemon's life after its lock, stop flag and log are set up.
+#[allow(clippy::too_many_lines)] // the daemon's life, in order
+fn run_service(
+    args: &DaemonArgs,
+    config: &Config,
+    env: &Env,
+    err: &mut dyn Write,
+    stop: &Arc<AtomicBool>,
+    log: &Arc<WriterLog<io::Stderr>>,
+    dyn_log: &Arc<dyn Log>,
+) -> u8 {
+    let observe_only = args.observe_only;
+    let stop = Arc::clone(stop);
+    let log = Arc::clone(log);
+    let dyn_log = Arc::clone(dyn_log);
 
     // Jobs run in the job worker ([`super::worker`]). The first one starts
     // now: it checks Vision's model (repairing it by restarting itself) and

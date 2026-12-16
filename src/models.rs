@@ -73,6 +73,7 @@ use std::path::{Path, PathBuf};
 
 pub use fetch::{Curl, Fetch, FetchError, HUB, Sink, SinkError, curl_args};
 use folder::Entry;
+pub use folder::LockError;
 use manifest::{PinnedModel, pinned};
 pub use pin::{FIX, MODELS_RELATIVE, RECORD};
 
@@ -485,12 +486,12 @@ fn refer(
         (Ok(_), Err(cleanup)) => Err(ReferError::Dest(format!(
             "the new folder is in place, but the old one could not be removed: {cleanup}"
         ))),
-        (Ok(hows), Ok(left)) if left.is_empty() => Ok(hows),
-        (Ok(_), Ok(left)) => Err(ReferError::Dest(format!(
-            "the new folder is in place; the old one, now {}, still holds {} (not scand's, \
-             so it was left)",
+        (Ok(hows), Ok(done)) if done.left.is_empty() => Ok(hows),
+        (Ok(_), Ok(done)) => Err(ReferError::Dest(format!(
+            "the new folder is in place; the old one, now {}, still holds {} (not proven to be \
+             scand's, so it was left)",
             staging.display(),
-            left.join(", ")
+            done.left.join(", ")
         ))),
     }
 }
@@ -577,10 +578,17 @@ fn own_copy(
         .zip(identities)
         .map(|(f, identity)| {
             let path = dir.join(&f.path);
+            // scand's only while the record proves it: the recorded kind,
+            // identity (and a link's target); a file replaced by hand, or an
+            // entry of the earlier record format, is the owner's from now on
+            // (used, since it verified, and kept by an uninstall).
+            let proven = fs::symlink_metadata(&path).is_ok_and(|meta| {
+                folder::made_by_scand(dir, model, &f.path, &meta, record.as_ref())
+            });
             let link = fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink());
             let how = match folder::recorded_how(record.as_ref(), &f.path) {
-                Some(How::Link) if link => How::Link,
-                Some(How::Clone) if !link => How::Clone,
+                Some(How::Link) if link && proven => How::Link,
+                Some(How::Clone) if !link && proven => How::Clone,
                 _ => How::Own,
             };
             let target = (how == How::Link)
@@ -1401,6 +1409,17 @@ fn report_models(
 /// Another install or uninstall holds it ("another scand install or
 /// uninstall is running"), or its file cannot be opened.
 pub fn command_lock(home: &Path) -> Result<File, String> {
+    try_command_lock(home).map_err(LockError::into_message)
+}
+
+/// [`command_lock`], telling contention ([`LockError::Busy`]: an install or
+/// uninstall runs) from a lock that cannot be taken at all
+/// ([`LockError::Failed`]). The service's self-uninstall does nothing
+/// destructive in either case, and says which.
+///
+/// # Errors
+/// As above.
+pub fn try_command_lock(home: &Path) -> Result<File, LockError> {
     folder::take_lock(home, folder::COMMAND_LOCK_FILE)
 }
 
@@ -1435,17 +1454,22 @@ pub(crate) fn model_lock_free(home: &Path) -> bool {
 /// # Errors
 /// A folder is not scand's to change, or a removal failed.
 pub fn uninstall(home: &Path, dry_run: bool, out: &mut dyn Write) -> Result<(), String> {
-    uninstall_models(pinned(), home, dry_run, out)
+    uninstall_models(pinned(), home, dry_run, true, out)
 }
 
-fn uninstall_models(
+/// [`uninstall`] for the models `pinned` (the tests' own in the tests).
+/// `leftovers`: whether staging folders an earlier run left are cleaned too
+/// (the service's self-uninstall, which runs unattended, keeps them).
+pub(crate) fn uninstall_models(
     pinned: &[PinnedModel],
     home: &Path,
     dry_run: bool,
+    leftovers: bool,
     out: &mut dyn Write,
 ) -> Result<(), String> {
     let models = models_dir(home);
     let support = models.parent().unwrap_or(&models).to_path_buf();
+    crate::fsguard::no_link_components(&models)?;
     if !folder::owned_dir(&support)? || !folder::owned_dir(&models)? {
         return Ok(());
     }
@@ -1463,17 +1487,28 @@ fn uninstall_models(
         let meta = fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let model = pinned.iter().find(|m| m.name == name);
         let staging = folder::staging_of(&name, pinned);
-        let left = match (model, staging) {
+        let done = match (model, staging) {
             (Some(model), _) if meta.is_dir() => {
                 if dry_run {
-                    folder::not_scands(&path, model)?
+                    folder::Removal {
+                        removed: Vec::new(),
+                        left: folder::not_scands(&path, model)?,
+                    }
                 } else {
                     folder::remove_folder(&path, model)?
                 }
             }
+            (None, Some(_)) if folder::is_marked(&path) && !leftovers => {
+                kept.push(format!(
+                    "{} (a staging folder an earlier install left; `scand uninstall` removes \
+                     what in it is proven scand's)",
+                    path.display()
+                ));
+                continue;
+            }
             (None, Some(model)) if folder::is_marked(&path) => {
                 if dry_run {
-                    Vec::new()
+                    folder::Removal::default()
                 } else {
                     folder::remove_staging(&path, model)?
                 }
@@ -1483,19 +1518,28 @@ fn uninstall_models(
                 continue;
             }
         };
-        if model.is_some() {
+        if model.is_some() || !done.removed.is_empty() {
+            let what = if done.removed.is_empty() {
+                if dry_run {
+                    "what the record proves is scand's".to_owned()
+                } else {
+                    "nothing proven to be scand's".to_owned()
+                }
+            } else {
+                done.removed.join(", ")
+            };
             let _ = writeln!(
                 out,
-                "  removed {} (scand's clones and links; the files they came from are not \
-                 touched)",
+                "  removed from {}: {what} (scand's clones and links, and its record; the files \
+                 they came from are not touched)",
                 path.display()
             );
         }
-        if !left.is_empty() {
+        if !done.left.is_empty() {
             kept.push(format!(
-                "{} (files scand did not make: {})",
+                "{} (not proven to be scand's, so kept: {})",
                 path.display(),
-                left.join(", ")
+                done.left.join(", ")
             ));
         }
     }

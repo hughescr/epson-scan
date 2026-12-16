@@ -72,6 +72,7 @@ fn agent_command(args: &[OsString]) -> Option<u8> {
             "install" => scand::install::run_install,
             "uninstall" => scand::install::run_uninstall,
             "status" => scand::install::run_status,
+            "bundle" => scand::install::run_bundle,
             _ => return None,
         };
     let exe = match std::env::current_exe() {

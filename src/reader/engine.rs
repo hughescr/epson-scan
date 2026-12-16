@@ -100,7 +100,10 @@
 //! Parsing an `engine:` spec
 //! ([`parse_spec_with_engines`](super::parse_spec_with_engines)) finds the
 //! program in the engine directory (`--engine-dir`, `engine_dir`, which must
-//! be an absolute path, or the running executable's own directory), resolves it to its canonical path, and accepts it only if
+//! be an absolute path, or the running executable's own directory, its
+//! symbolic links resolved: in `Scand.app`, `Contents/MacOS`, also when the
+//! program was run through the command link), resolves it to its canonical
+//! path, and accepts it only if
 //! it is a regular, executable file owned by the user or by root and not
 //! writable by group or others, in a directory with the same ownership and
 //! permissions. The reader runs exactly that resolved path, with an
@@ -775,7 +778,10 @@ fn server_program(kind: EngineKind, dir: Option<&Path>) -> Result<PathBuf, SpecE
             ));
         }
         Some(dir) => dir.to_path_buf(),
+        // Beside the executable itself, its links resolved: the command
+        // link in a terminal leads into Scand.app, where the servers are.
         None => std::env::current_exe()
+            .and_then(fs::canonicalize)
             .ok()
             .and_then(|exe| exe.parent().map(Path::to_path_buf))
             .ok_or_else(|| SpecError::EngineProgram(PathBuf::from(kind.program())))?,

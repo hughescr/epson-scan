@@ -680,11 +680,19 @@ fn a_damaged_folder_is_replaced_in_one_step_from_a_good_copy() {
         put_files(&r.lm_studio(&m), &m, false);
     }
     r.run().unwrap();
-    // A clone changed in place (sizes still match).
+    // A clone changed in place (sizes still match): its identity is no
+    // longer the recorded one, so it is not proven scand's any more, and is
+    // neither removed nor replaced; the install says what to do.
     let entry = r.scand_dir(0).join("model.safetensors");
     let mut bytes = fs::read(&entry).unwrap();
     bytes[3] ^= 1;
-    fs::write(&entry, bytes).unwrap();
+    fs::write(&entry, &bytes).unwrap();
+    let why = r.run().unwrap_err();
+    assert!(why.contains("did not make (model.safetensors)"), "{why}");
+    assert_eq!(fs::read(&entry).unwrap(), bytes);
+    // A clone gone (the rest still proven scand's): repaired in one step.
+    fs::remove_file(&entry).unwrap();
+    r.out.clear();
     let outcomes = r.run().unwrap();
     assert!(
         matches!(
@@ -811,18 +819,23 @@ fn a_failure_to_make_scands_folder_stops_before_any_question_or_fetch() {
     assert!(why.contains("internal error"), "{why}");
     assert!(r.hub.calls.is_empty(), "fetched: {:?}", r.hub.calls);
 
-    // A staging folder that cannot be made (a file of that name, not
-    // scand's, is in the way).
+    // Something at the name an earlier version would have staged under (its
+    // process id): never removed or used; the staging folder's name is one
+    // no other process can predict, made exclusively.
     let mut r = rig();
     let alpha = r.models[0].clone();
     put_files(&r.lm_studio(&alpha), &alpha, false);
     fs::create_dir_all(models_dir(&r.home)).unwrap();
-    let blocker = folder::staging_dir(&models_dir(&r.home), "alpha");
-    fs::write(&blocker, b"not scand's").unwrap();
-    let why = r.run().unwrap_err();
-    assert!(why.contains(&blocker.display().to_string()), "{why}");
-    assert!(r.hub.calls.is_empty());
-    assert_eq!(fs::read(&blocker).unwrap(), b"not scand's");
+    let blocker = models_dir(&r.home).join(format!(".alpha.new-{}", std::process::id()));
+    fs::create_dir(&blocker).unwrap();
+    fs::write(blocker.join(".scand-staging"), b"").unwrap();
+    fs::write(blocker.join("config.json"), b"not scand's").unwrap();
+    r.run().unwrap();
+    r.assert_served(0);
+    assert_eq!(
+        fs::read(blocker.join("config.json")).unwrap(),
+        b"not scand's"
+    );
 }
 
 #[test]
@@ -1445,9 +1458,9 @@ fn uninstall_removes_only_scands_clones_and_links() {
     .unwrap();
     for rig in [&r, &r2] {
         let mut out = Vec::new();
-        uninstall_models(&rig.models, &rig.home, true, &mut out).unwrap();
+        uninstall_models(&rig.models, &rig.home, true, true, &mut out).unwrap();
         assert!(rig.scand_dir(0).exists(), "a dry run removes nothing");
-        uninstall_models(&rig.models, &rig.home, false, &mut out).unwrap();
+        uninstall_models(&rig.models, &rig.home, false, true, &mut out).unwrap();
         assert!(
             !models_dir(&rig.home).exists(),
             "{}",
@@ -1468,7 +1481,7 @@ fn uninstall_removes_only_scands_clones_and_links() {
     fs::create_dir_all(models_dir(&r3.home)).unwrap();
     std::os::unix::fs::symlink(r3.lm_studio(&alpha), r3.scand_dir(0)).unwrap();
     let mut out = Vec::new();
-    uninstall_models(&r3.models, &r3.home, false, &mut out).unwrap();
+    uninstall_models(&r3.models, &r3.home, false, true, &mut out).unwrap();
     assert!(
         String::from_utf8_lossy(&out).contains("not scand's"),
         "{}",
@@ -1476,6 +1489,130 @@ fn uninstall_removes_only_scands_clones_and_links() {
     );
     assert!(fs::symlink_metadata(r3.scand_dir(0)).is_ok());
     assert!(r3.lm_studio(&alpha).join("model.safetensors").is_file());
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // the four kinds of entry, each checked
+fn the_self_uninstall_removes_scands_entries_and_never_an_original() {
+    // The four kinds of entry: scand's own download (into the hub cache,
+    // then cloned), a clone of LM Studio's file, a link to LM Studio's file
+    // (no clone possible), and a file put in scand's folder by hand.
+    let mut r = rig();
+    let (alpha, beta) = (r.models[0].clone(), r.models[1].clone());
+    put_files(&r.lm_studio(&alpha), &alpha, false);
+    r.run().unwrap();
+    assert_eq!(r.record(1)["place"], "hub-cache", "{}", r.text());
+    let notes = r.scand_dir(0).join("notes.txt");
+    fs::write(&notes, b"mine").unwrap();
+    let mut linked = rig();
+    put_files(&linked.lm_studio(&alpha), &alpha, false);
+    linked
+        .run_with(
+            Download::No,
+            false,
+            Ops {
+                clone: no_clone,
+                shares: clone::shares_storage,
+            },
+        )
+        .unwrap();
+    let link = linked.scand_dir(0).join("model.safetensors");
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    // The originals, byte for byte, before.
+    let originals = |r: &Rig| -> Vec<(PathBuf, Vec<u8>)> {
+        let mut files: Vec<PathBuf> = alpha
+            .files
+            .iter()
+            .map(|f| r.lm_studio(&alpha).join(&f.path))
+            .collect();
+        files.extend(
+            beta.files
+                .iter()
+                .map(|f| hub::repo_dir(&r.cache(), &beta).join("blobs").join(&f.blob))
+                .filter(|p| p.exists()),
+        );
+        files
+            .into_iter()
+            .map(|p| {
+                let bytes = fs::read(&p).unwrap();
+                (p, bytes)
+            })
+            .collect()
+    };
+    // A real clone where this volume makes one (APFS): the entry scand made
+    // from LM Studio's copy is recorded as a clone, a file of its own.
+    let probe = r.home.join("clone-probe");
+    fs::write(&probe, b"probe").unwrap();
+    if clone::clone_file(&probe, &r.home.join("clone-probe-2")).is_ok() {
+        for f in ["config.json", "model.safetensors"] {
+            assert_eq!(r.record(0)["files"][f]["how"], "clone", "{f}");
+            let meta = fs::symlink_metadata(r.scand_dir(0).join(f)).unwrap();
+            assert!(meta.is_file(), "a clone is a regular file");
+        }
+        assert_eq!(r.record(1)["files"]["sub/weights.bin"]["how"], "clone");
+    }
+    assert_eq!(
+        linked.record(0)["files"]["model.safetensors"]["how"],
+        "link"
+    );
+    // The pinned files put in scand's folder by hand: the owner's.
+    let mut own = rig();
+    put_files(&own.scand_dir(0), &alpha, false);
+    own.run_with(Download::No, false, Ops::REAL).unwrap();
+    for f in ["config.json", "model.safetensors"] {
+        assert_eq!(own.record(0)["files"][f]["how"], "own", "{f}");
+    }
+    let before = [originals(&r), originals(&linked)];
+    assert_eq!(before[0].len(), 3, "LM Studio's two files and the download");
+    let mut said = Vec::new();
+    for rig in [&r, &linked, &own] {
+        let app = rig.home.join("Applications/Scand.app");
+        said.push(
+            crate::install::remove_after_self_uninstall_with(&rig.home, &app, &rig.models, true)
+                .unwrap(),
+        );
+    }
+    // scand's entries are gone, and said: the download's clone, the clones,
+    // the link.
+    assert!(!r.scand_dir(1).exists());
+    assert!(!r.scand_dir(0).join("config.json").exists());
+    assert!(!r.scand_dir(0).join("model.safetensors").exists());
+    assert!(!r.scand_dir(0).join(RECORD).exists());
+    assert!(fs::symlink_metadata(&link).is_err());
+    for removed in [
+        format!(
+            "removed from {}: {RECORD}, config.json, model.safetensors",
+            r.scand_dir(0).display()
+        ),
+        format!(
+            "removed from {}: {RECORD}, sub/weights.bin",
+            r.scand_dir(1).display()
+        ),
+    ] {
+        assert!(said[0].contains(&removed), "{removed}: {}", said[0]);
+    }
+    assert!(said[1].contains("model.safetensors"), "{}", said[1]);
+    // The hand-placed file stays, and so do the pinned files put there by
+    // hand, byte for byte, listed as kept.
+    assert_eq!(fs::read(&notes).unwrap(), b"mine");
+    assert!(said[0].contains("notes.txt"), "{}", said[0]);
+    own.assert_served(0);
+    assert!(
+        said[2].contains("config.json") && said[2].contains("kept"),
+        "{}",
+        said[2]
+    );
+    // Every original is byte-identical: LM Studio's files (cloned from, and
+    // linked to) and the download in the shared hub cache.
+    assert_eq!([originals(&r), originals(&linked)], before);
+    for (path, bytes) in before.iter().flatten() {
+        assert_eq!(&fs::read(path).unwrap(), bytes, "{}", path.display());
+    }
 }
 
 /// A file outside the home's scand folders that must survive.
@@ -1511,14 +1648,16 @@ fn uninstall_refuses_linked_scand_folders_and_removes_nothing() {
                 dry_run: false,
                 home: r.home.clone(),
                 launchd: false,
+                applications: r.home.join("Applications"),
                 lease_wait: std::time::Duration::from_millis(100),
+                real_home: None,
             };
             let mut sys = NoLaunchd;
             let why = crate::install::uninstall(&opts, &mut sys, &mut Vec::new()).unwrap_err();
             assert!(why.contains("symbolic link"), "{linked}: {why}");
             assert!(keep.exists() && keep_staging.exists(), "{linked} {purge}");
             // And the removal itself refuses too.
-            assert!(uninstall_models(&r.models, &r.home, false, &mut Vec::new()).is_err());
+            assert!(uninstall_models(&r.models, &r.home, false, true, &mut Vec::new()).is_err());
             assert!(keep.exists() && keep_staging.exists(), "{linked} {purge}");
         }
     }
@@ -1534,13 +1673,34 @@ impl crate::install::System for NoLaunchd {
     fn bootout(&mut self) -> Result<(), String> {
         unreachable!()
     }
-    fn bootstrap(&mut self, _: &Path) -> Result<(), String> {
+    fn quit_app(&mut self, _: &Path) -> Result<(), String> {
+        unreachable!()
+    }
+    fn open_app(&mut self, _: &Path) -> Result<(), String> {
+        unreachable!()
+    }
+    fn register(&mut self, _: &Path) -> Result<String, String> {
+        unreachable!()
+    }
+    fn registration(&mut self, _: &Path) -> Result<String, String> {
+        unreachable!()
+    }
+    fn unregister(&mut self, _: &Path) -> Result<(), String> {
+        unreachable!()
+    }
+    fn job_program(&mut self) -> Result<Option<PathBuf>, String> {
+        unreachable!()
+    }
+    fn forget_preferences(&mut self, _: &str) -> Result<(), String> {
         unreachable!()
     }
     fn identities(&mut self) -> Result<Vec<crate::install::Identity>, String> {
         Ok(Vec::new())
     }
-    fn sign(&mut self, _: &Path, _: &str, _: &str) -> Result<(), String> {
+    fn sign(&mut self, _: &Path, _: Option<&str>, _: &str) -> Result<(), String> {
+        unreachable!()
+    }
+    fn verify(&mut self, _: &Path) -> Result<(), String> {
         unreachable!()
     }
 }
@@ -1557,16 +1717,32 @@ fn uninstall_removes_what_is_scands_and_keeps_and_lists_the_rest() {
     // staging folder of scand's (marked) and one that is not (no marker).
     fs::write(r.scand_dir(0).join("notes.txt"), b"mine").unwrap();
     fs::create_dir_all(models.join("other")).unwrap();
+    // A staging folder an earlier run left after writing its record: its
+    // entries are proven and go. One left before its record: its entry
+    // proves nothing and stays (the marker goes).
     let stale = folder::make_staging(&models, &r.models[1]).unwrap();
     fs::create_dir_all(stale.join("sub")).unwrap();
     fs::write(stale.join("sub/weights.bin"), b"half").unwrap();
+    let recorded = folder::make_staging(&models, &r.models[1]).unwrap();
+    fs::create_dir_all(recorded.join("sub")).unwrap();
+    fs::write(recorded.join("sub/weights.bin"), b"made").unwrap();
+    let made = fs::metadata(recorded.join("sub/weights.bin")).unwrap();
+    let mut entry = pin::Identity::of(&made).to_json();
+    entry["how"] = json!("clone");
+    fs::write(
+        recorded.join(RECORD),
+        json!({"format": pin::RECORD_FORMAT, "files": {"sub/weights.bin": entry}}).to_string(),
+    )
+    .unwrap();
     let unmarked = models.join(".alpha.new-999999");
     fs::create_dir_all(&unmarked).unwrap();
     fs::write(unmarked.join("config.json"), b"?").unwrap();
     let mut out = Vec::new();
-    uninstall_models(&r.models, &r.home, false, &mut out).unwrap();
+    uninstall_models(&r.models, &r.home, false, true, &mut out).unwrap();
     let text = String::from_utf8_lossy(&out);
-    assert!(!stale.exists(), "{text}");
+    assert!(!recorded.exists(), "{text}");
+    assert_eq!(fs::read(stale.join("sub/weights.bin")).unwrap(), b"half");
+    assert!(!stale.join(".scand-staging").exists());
     assert!(!r.scand_dir(1).exists(), "{text}");
     assert_eq!(fs::read(r.scand_dir(0).join("notes.txt")).unwrap(), b"mine");
     assert!(
@@ -1575,7 +1751,7 @@ fn uninstall_removes_what_is_scands_and_keeps_and_lists_the_rest() {
     );
     assert!(!r.scand_dir(0).join(RECORD).exists());
     assert!(models.join("other").is_dir() && unmarked.join("config.json").exists());
-    for kept in ["notes.txt", "other", ".alpha.new-999999"] {
+    for kept in ["notes.txt", "other", ".alpha.new-999999", "sub/weights.bin"] {
         assert!(text.contains(kept), "{kept}: {text}");
     }
     // A clone the owner replaced with a file of their own is theirs.
@@ -1586,8 +1762,92 @@ fn uninstall_removes_what_is_scands_and_keeps_and_lists_the_rest() {
     let entry = r.scand_dir(0).join("config.json");
     fs::remove_file(&entry).unwrap();
     fs::write(&entry, content("alpha", "config.json", 300)).unwrap();
-    uninstall_models(&r.models, &r.home, false, &mut Vec::new()).unwrap();
+    uninstall_models(&r.models, &r.home, false, true, &mut Vec::new()).unwrap();
     assert!(entry.exists(), "not the inode scand made");
+    // The self-uninstall (no staging cleanup) keeps a staging folder whole.
+    let mut r = rig();
+    put_files(&r.lm_studio(&alpha), &alpha, false);
+    r.run().unwrap();
+    let left = folder::make_staging(&models_dir(&r.home), &alpha).unwrap();
+    let mut out = Vec::new();
+    uninstall_models(&r.models, &r.home, false, false, &mut out).unwrap();
+    assert!(left.join(".scand-staging").is_file());
+    assert!(String::from_utf8_lossy(&out).contains("staging folder"));
+}
+
+#[test]
+fn a_record_entry_without_a_proven_identity_never_removes_a_file() {
+    // The earlier record format (a bare word, no identity), an entry with
+    // an identity that does not match, a name that is not pinned, and a kind
+    // that differs from the record: each file is kept and listed.
+    let mut r = rig();
+    let alpha = r.models[0].clone();
+    put_files(&r.lm_studio(&alpha), &alpha, false);
+    r.run().unwrap();
+    let dir = r.scand_dir(0);
+    let mut record = r.record(0);
+    record["files"]["config.json"] = json!("clone");
+    record["files"]["model.safetensors"]["ino"] = json!(1);
+    record["files"]["extra.bin"] = json!({"how": "clone"});
+    fs::write(dir.join("extra.bin"), b"mine").unwrap();
+    fs::write(dir.join(RECORD), record.to_string()).unwrap();
+    let mut out = Vec::new();
+    uninstall_models(&r.models, &r.home, false, true, &mut out).unwrap();
+    let text = String::from_utf8_lossy(&out);
+    r.assert_served(0);
+    assert_eq!(fs::read(dir.join("extra.bin")).unwrap(), b"mine");
+    for kept in ["config.json", "model.safetensors", "extra.bin"] {
+        assert!(text.contains(kept), "{kept}: {text}");
+    }
+    // A link recorded as a clone (the kind differs): kept, never followed.
+    let mut r = rig();
+    put_files(&r.lm_studio(&alpha), &alpha, false);
+    r.run_with(
+        Download::No,
+        false,
+        Ops {
+            clone: no_clone,
+            shares: clone::shares_storage,
+        },
+    )
+    .unwrap();
+    let dir = r.scand_dir(0);
+    let mut record = r.record(0);
+    record["files"]["model.safetensors"]["how"] = json!("clone");
+    fs::write(dir.join(RECORD), record.to_string()).unwrap();
+    uninstall_models(&r.models, &r.home, false, true, &mut Vec::new()).unwrap();
+    assert!(
+        fs::symlink_metadata(dir.join("model.safetensors"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(r.lm_studio(&alpha).join("model.safetensors").is_file());
+}
+
+#[test]
+fn a_pinned_file_replaced_by_hand_is_recorded_as_the_owners_and_kept_on_uninstall() {
+    let mut r = rig();
+    let alpha = r.models[0].clone();
+    put_files(&r.lm_studio(&alpha), &alpha, false);
+    r.run().unwrap();
+    // The owner replaces scand's clone with a copy of the same bytes.
+    let entry = r.scand_dir(0).join("model.safetensors");
+    let bytes = fs::read(&entry).unwrap();
+    fs::remove_file(&entry).unwrap();
+    fs::write(&entry, &bytes).unwrap();
+    // The next install verifies it, uses it, and records it as the owner's,
+    // with its new identity (not as scand's clone).
+    r.run().unwrap();
+    r.assert_served(0);
+    assert_eq!(r.record(0)["files"]["model.safetensors"]["how"], "own");
+    assert_ne!(r.record(0)["files"]["config.json"]["how"], "own");
+    // An uninstall keeps it, and removes scand's own clone beside it.
+    let mut out = Vec::new();
+    uninstall_models(&r.models, &r.home, false, true, &mut out).unwrap();
+    assert_eq!(fs::read(&entry).unwrap(), bytes);
+    assert!(!r.scand_dir(0).join("config.json").exists());
+    assert!(String::from_utf8_lossy(&out).contains("model.safetensors"));
 }
 
 #[test]
@@ -1607,7 +1867,7 @@ fn install_and_uninstall_exclude_each_other() {
     let lock = crate::vision::cache::caches_root(&r.home)
         .join("scand")
         .join(folder::LOCK_FILE);
-    uninstall_models(&r.models, &r.home, false, &mut Vec::new()).unwrap();
+    uninstall_models(&r.models, &r.home, false, true, &mut Vec::new()).unwrap();
     assert!(lock.is_file());
 }
 

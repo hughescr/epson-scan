@@ -14,13 +14,23 @@
 //!   refused). The record ([`RECORD`]) holds those identities, which the
 //!   engines compare at load ([`super::pin`]).
 //! - **What scand removes.** Only what it can show is its own: an entry
-//!   that the record says is a clone scand made (a regular file with the
-//!   recorded device and inode) or a link scand made (a symbolic link with
-//!   the recorded target), the record itself and its temporary copies, and a
-//!   staging folder (`.<model>.new-<pid>`) that holds scand's marker
-//!   ([`MARKER`]). A file put there by hand, an unknown extra, a folder that
-//!   is a symbolic link: left in place and reported. Nothing is removed
-//!   recursively, and a folder is removed only when it is empty.
+//!   whose name is one of the model's pinned files and that the record
+//!   lists as a clone scand made (a regular file, never followed, with the
+//!   recorded identity: size, modification time, device and inode) or a
+//!   link scand made (a symbolic link with the recorded target, whose
+//!   target still has the recorded identity); the record itself and its
+//!   temporary copies; and in a staging folder an earlier run left
+//!   (`.<model>.new-<digits>`, holding scand's marker [`MARKER`]) the marker,
+//!   the record and what that record proves. A record entry of the earlier
+//!   format (no identity), a file replaced or put there by hand, an unknown
+//!   extra, a folder that is a symbolic link: left in place and reported.
+//!   Each entry is looked at again immediately before it is unlinked.
+//!   Nothing is removed recursively, and a folder is removed only when it is
+//!   empty. A staging folder is made exclusively under a name no other
+//!   process can predict, so nothing already there is ever taken for it.
+//! - **Install.** A file whose identity no longer matches the record (one
+//!   replaced by hand) is the owner's: if it verifies it is used, and the
+//!   record lists it as the owner's, which uninstall keeps.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -53,7 +63,29 @@ pub(crate) const COMMAND_LOCK_FILE: &str = ".scand-command.lock";
 /// # Errors
 /// Another install or uninstall holds it, or its file cannot be opened.
 pub(crate) fn lock(home: &Path) -> Result<File, String> {
-    take_lock(home, LOCK_FILE)
+    take_lock(home, LOCK_FILE).map_err(LockError::into_message)
+}
+
+/// Why a lock was not taken: another process holds it (contention), or it
+/// could not be taken at all (its file cannot be made or opened, `flock`
+/// failed otherwise). Only contention means that an install or uninstall
+/// runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LockError {
+    /// Another process holds it.
+    Busy(String),
+    /// It could not be taken (why).
+    Failed(String),
+}
+
+impl LockError {
+    /// The message, whichever it is.
+    #[must_use]
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Busy(why) | Self::Failed(why) => why,
+        }
+    }
 }
 
 /// Take the lock `name` in `home`'s `Library/Caches/scand/` (not waiting):
@@ -63,8 +95,9 @@ pub(crate) fn lock(home: &Path) -> Result<File, String> {
 /// another thread would otherwise hold it after it is let go).
 ///
 /// # Errors
-/// Another install or uninstall holds it, or its file cannot be opened.
-pub(crate) fn take_lock(home: &Path, name: &str) -> Result<File, String> {
+/// Another install or uninstall holds it ([`LockError::Busy`]), or it cannot
+/// be taken ([`LockError::Failed`]).
+pub(crate) fn take_lock(home: &Path, name: &str) -> Result<File, LockError> {
     let path = crate::vision::cache::caches_root(home)
         .join("scand")
         .join(name);
@@ -78,7 +111,7 @@ pub(crate) fn take_lock(home: &Path, name: &str) -> Result<File, String> {
                 std::ffi::OsStr::new("scand"),
                 std::ffi::OsStr::new(name),
             )
-            .map_err(|e| e.to_string())?,
+            .map_err(|e| LockError::Failed(e.to_string()))?,
         );
         let file = rustix::fs::open(
             &path,
@@ -89,21 +122,31 @@ pub(crate) fn take_lock(home: &Path, name: &str) -> Result<File, String> {
             rustix::fs::Mode::empty(),
         )
         .map(File::from)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-        if flock(&file, FlockOperation::NonBlockingLockExclusive).is_err() {
-            return Err(format!(
-                "another scand install or uninstall is running (it holds {}); wait for it to end",
-                path.display()
-            ));
+        .map_err(|e| LockError::Failed(format!("{}: {e}", path.display())))?;
+        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {}
+            Err(rustix::io::Errno::WOULDBLOCK) => {
+                return Err(LockError::Busy(format!(
+                    "another scand install or uninstall is running (it holds {}); wait for it \
+                     to end",
+                    path.display()
+                )));
+            }
+            Err(e) => {
+                return Err(LockError::Failed(format!(
+                    "{}: the lock cannot be taken: {e}",
+                    path.display()
+                )));
+            }
         }
         if still_named(&file, &path) {
             return Ok(file);
         }
     }
-    Err(format!(
+    Err(LockError::Failed(format!(
         "{}: the lock file keeps being replaced",
         path.display()
-    ))
+    )))
 }
 
 /// Whether `path` still names the open `file` (a lock file removed or
@@ -297,25 +340,39 @@ pub(crate) fn recorded_how(record: Option<&Value>, rel: &str) -> Option<How> {
         .and_then(How::from_key)
 }
 
-/// Whether the entry `rel` of `dir` (`meta`: its `lstat`) is a clone or a
-/// link that the record says scand made, and is still that clone or link.
-fn made_by_scand(dir: &Path, rel: &str, meta: &fs::Metadata, record: Option<&Value>) -> bool {
+/// Whether the record proves that the entry `rel` of `dir` is a clone or a
+/// link scand made, and that it is still exactly that clone or link (see
+/// the module documentation): `rel` is one of `model`'s pinned files, the
+/// record gives it an identity, and what is on disk is of the recorded kind
+/// with that identity (a clone: a regular file, never followed; a link: a
+/// symbolic link with the recorded target, whose target still has the
+/// recorded identity). An entry of the earlier record format (a bare word,
+/// no identity), a file replaced by hand, a different kind: not proven.
+pub(crate) fn made_by_scand(
+    dir: &Path,
+    model: &PinnedModel,
+    rel: &str,
+    meta: &fs::Metadata,
+    record: Option<&Value>,
+) -> bool {
     let Some(record) = record else {
         return false;
     };
+    if !model.files.iter().any(|f| f.path == rel) {
+        return false;
+    }
     let entry = &record["files"][rel];
-    match recorded_how(Some(record), rel) {
-        Some(How::Clone) => {
-            meta.is_file()
-                && (entry.is_string()
-                    || (entry["dev"].as_u64() == Some(meta.dev())
-                        && entry["ino"].as_u64() == Some(meta.ino())))
-        }
+    let Some(recorded) = Identity::from_json(entry) else {
+        return false;
+    };
+    match entry["how"].as_str().and_then(How::from_key) {
+        Some(How::Clone) => meta.file_type().is_file() && Identity::of(meta) == recorded,
         Some(How::Link) => {
+            let path = dir.join(rel);
             meta.file_type().is_symlink()
-                && (entry.is_string()
-                    || fs::read_link(dir.join(rel))
-                        .is_ok_and(|t| entry["target"] == t.to_string_lossy().as_ref()))
+                && fs::read_link(&path)
+                    .is_ok_and(|t| entry["target"].as_str() == Some(&*t.to_string_lossy()))
+                && fs::metadata(&path).is_ok_and(|m| m.is_file() && Identity::of(&m) == recorded)
         }
         Some(How::Own) | None => false,
     }
@@ -370,15 +427,41 @@ fn walk(dir: &Path, model: &PinnedModel) -> Result<Walked, String> {
     Ok((files, others))
 }
 
-/// Whether the entry `rel` of the published folder `dir` is scand's.
-fn owned_in_folder(dir: &Path, rel: &str, meta: &fs::Metadata, record: Option<&Value>) -> bool {
+/// Whether the entry `rel` of the published folder `dir` is scand's: its
+/// record (or a temporary copy of it), or an entry the record proves
+/// ([`made_by_scand`]).
+fn owned_in_folder(
+    dir: &Path,
+    model: &PinnedModel,
+    rel: &str,
+    meta: &fs::Metadata,
+    record: Option<&Value>,
+) -> bool {
     (rel == RECORD && meta.is_file())
         || (is_record_tmp(rel) && meta.is_file())
-        || made_by_scand(dir, rel, meta, record)
+        || made_by_scand(dir, model, rel, meta, record)
 }
 
-/// Whether the entry `rel` of a marked staging folder is scand's.
-fn owned_in_staging(model: &PinnedModel, rel: &str, meta: &fs::Metadata) -> bool {
+/// Whether the entry `rel` of a staging folder left by an earlier run (it
+/// holds scand's marker) is scand's: the marker, the record or a temporary
+/// copy of it, or an entry that the staging folder's own record proves
+/// ([`made_by_scand`]). An entry of a run that ended before its record was
+/// written proves nothing and stays.
+fn owned_in_leftover(
+    dir: &Path,
+    model: &PinnedModel,
+    rel: &str,
+    meta: &fs::Metadata,
+    record: Option<&Value>,
+) -> bool {
+    (meta.is_file() && (rel == RECORD || rel == MARKER || is_record_tmp(rel)))
+        || made_by_scand(dir, model, rel, meta, record)
+}
+
+/// Whether the entry `rel` of the staging folder this very run made
+/// (exclusively, under a name no other process can predict) is scand's: a
+/// file or link of a pinned name, the record, or the marker.
+fn owned_in_own_staging(model: &PinnedModel, rel: &str, meta: &fs::Metadata) -> bool {
     let plain = meta.is_file() || meta.file_type().is_symlink();
     plain
         && (rel == RECORD
@@ -398,16 +481,45 @@ pub(crate) fn not_scands(dir: &Path, model: &PinnedModel) -> Result<Vec<String>,
     let (files, others) = walk(dir, model)?;
     let mut left: Vec<String> = files
         .iter()
-        .filter(|(rel, meta)| !owned_in_folder(dir, rel, meta, record.as_ref()))
+        .filter(|(rel, meta)| !owned_in_folder(dir, model, rel, meta, record.as_ref()))
         .map(|(rel, _)| rel.clone())
         .collect();
     left.extend(others);
     Ok(left)
 }
 
+/// What a removal did: the entries removed and those left, relative to the
+/// folder.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Removal {
+    pub removed: Vec<String>,
+    pub left: Vec<String>,
+}
+
+/// Whether the entry `rel` of `dir` still is what was looked at (`meta`):
+/// the same kind, device and inode, and no folder on its way below `dir` is
+/// a link now. Asked again immediately before each removal.
+fn unchanged(dir: &Path, rel: &str, meta: &fs::Metadata) -> bool {
+    if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return false;
+    }
+    let mut at = dir.to_path_buf();
+    let parts: Vec<&str> = rel.split('/').collect();
+    for part in &parts[..parts.len().saturating_sub(1)] {
+        at.push(part);
+        if !fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir()) {
+            return false;
+        }
+    }
+    fs::symlink_metadata(dir.join(rel)).is_ok_and(|now| {
+        now.dev() == meta.dev() && now.ino() == meta.ino() && now.file_type() == meta.file_type()
+    })
+}
+
 /// Remove from `dir` the entries `owned` says are scand's, then the folders
-/// of pinned paths and `dir` itself if they are then empty. Returns what
-/// was left, relative to `dir`.
+/// of pinned paths and `dir` itself if they are then empty. Each entry is
+/// looked at again immediately before it is removed ([`unchanged`]); one
+/// that changed stays.
 ///
 /// # Errors
 /// A removal failed (other than the entry being gone already).
@@ -415,16 +527,22 @@ fn remove_owned(
     dir: &Path,
     model: &PinnedModel,
     owned: &dyn Fn(&str, &fs::Metadata) -> bool,
-) -> Result<Vec<String>, String> {
+) -> Result<Removal, String> {
     match fs::symlink_metadata(dir) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Removal::default()),
         Err(e) => return Err(format!("{}: {e}", dir.display())),
-        Ok(m) if !m.is_dir() => return Ok(vec![".".to_owned()]),
+        Ok(m) if !m.is_dir() => {
+            return Ok(Removal {
+                removed: Vec::new(),
+                left: vec![".".to_owned()],
+            });
+        }
         Ok(_) => {}
     }
     let (files, mut left) = walk(dir, model)?;
+    let mut removed = Vec::new();
     for (rel, meta) in &files {
-        if !owned(rel, meta) {
+        if !owned(rel, meta) || !unchanged(dir, rel, meta) {
             left.push(rel.clone());
             continue;
         }
@@ -433,7 +551,7 @@ fn remove_owned(
             Err(e) if e.kind() != io::ErrorKind::NotFound => {
                 return Err(format!("{}: {e}", path.display()));
             }
-            _ => {}
+            _ => removed.push(rel.clone()),
         }
     }
     let mut parents: Vec<&Path> = model
@@ -449,7 +567,8 @@ fn remove_owned(
     }
     remove_empty(dir)?;
     left.sort();
-    Ok(left)
+    removed.sort();
+    Ok(Removal { removed, left })
 }
 
 /// Remove the folder `dir` if it is empty (and a real folder).
@@ -475,20 +594,24 @@ pub(crate) fn remove_empty(dir: &Path) -> Result<(), String> {
 }
 
 /// Remove scand's entries from its published folder `dir` (see the module
-/// docs). Returns what was left.
+/// docs).
 ///
 /// # Errors
 /// As [`remove_owned`].
-pub(crate) fn remove_folder(dir: &Path, model: &PinnedModel) -> Result<Vec<String>, String> {
+pub(crate) fn remove_folder(dir: &Path, model: &PinnedModel) -> Result<Removal, String> {
     let record = read_record(dir);
     remove_owned(dir, model, &|rel, meta| {
-        owned_in_folder(dir, rel, meta, record.as_ref())
+        owned_in_folder(dir, model, rel, meta, record.as_ref())
     })
 }
 
-/// The staging folder of `name` for this process.
-pub(crate) fn staging_dir(models: &Path, name: &str) -> PathBuf {
-    models.join(format!(".{name}.new-{}", std::process::id()))
+/// A new staging folder's name for `name`: `.<name>.new-<digits>`, the
+/// digits this process's id followed by twenty random ones, so that no
+/// other process can predict it.
+fn staging_name(name: &str) -> Result<String, String> {
+    let hex = crate::fsguard::unpredictable()?;
+    let random = u64::from_str_radix(&hex, 16).map_err(|e| e.to_string())?;
+    Ok(format!(".{name}.new-{}{random:020}", std::process::id()))
 }
 
 /// The pinned model whose staging folder `file_name` is, if it has the
@@ -510,49 +633,48 @@ pub(crate) fn is_marked(dir: &Path) -> bool {
         && fs::symlink_metadata(dir.join(MARKER)).is_ok_and(|m| m.is_file())
 }
 
-/// Remove a staging folder that holds scand's marker: its pinned entries,
-/// record and marker, then the folder if it is then empty. Returns what was
-/// left; a folder without the marker is not touched (all of it is left).
+/// Remove a staging folder that an earlier run left (it holds scand's
+/// marker): its marker, its record, and the entries its record proves
+/// ([`owned_in_leftover`]), then the folder if it is then empty. A folder
+/// without the marker is not touched (all of it is left).
 ///
 /// # Errors
 /// As [`remove_owned`].
-pub(crate) fn remove_staging(dir: &Path, model: &PinnedModel) -> Result<Vec<String>, String> {
+pub(crate) fn remove_staging(dir: &Path, model: &PinnedModel) -> Result<Removal, String> {
     if !is_marked(dir) {
-        return Ok(vec![".".to_owned()]);
+        return Ok(Removal {
+            removed: Vec::new(),
+            left: vec![".".to_owned()],
+        });
     }
-    remove_owned(dir, model, &|rel, meta| owned_in_staging(model, rel, meta))
+    let record = read_record(dir);
+    remove_owned(dir, model, &|rel, meta| {
+        owned_in_leftover(dir, model, rel, meta, record.as_ref())
+    })
 }
 
 /// Remove the staging folder this run made (its marker may be gone
-/// already), as [`remove_staging`].
+/// already): what it holds of pinned names, its record and marker.
 ///
 /// # Errors
 /// As [`remove_owned`].
-pub(crate) fn remove_built(dir: &Path, model: &PinnedModel) -> Result<Vec<String>, String> {
+pub(crate) fn remove_built(dir: &Path, model: &PinnedModel) -> Result<Removal, String> {
     if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
-        return Ok(Vec::new());
+        return Ok(Removal::default());
     }
-    remove_owned(dir, model, &|rel, meta| owned_in_staging(model, rel, meta))
+    remove_owned(dir, model, &|rel, meta| {
+        owned_in_own_staging(model, rel, meta)
+    })
 }
 
-/// Make this run's staging folder for `model`, with its marker. A stale
-/// one of the same name (an earlier process with the same id) is removed
-/// first if it is scand's.
+/// Make this run's staging folder for `model`, with its marker: created
+/// exclusively under a name no other process can predict
+/// ([`staging_name`]); nothing that is already there is touched.
 ///
 /// # Errors
-/// It could not be made, or a folder of that name is not scand's.
+/// It could not be made.
 pub(crate) fn make_staging(models: &Path, model: &PinnedModel) -> Result<PathBuf, String> {
-    let staging = staging_dir(models, &model.name);
-    if fs::symlink_metadata(&staging).is_ok() {
-        let left = remove_staging(&staging, model)?;
-        if !left.is_empty() {
-            return Err(format!(
-                "{} is in the way and is not scand's ({}); move it away",
-                staging.display(),
-                left.join(", ")
-            ));
-        }
-    }
+    let staging = models.join(staging_name(&model.name)?);
     fs::DirBuilder::new()
         .mode(0o755)
         .create(&staging)

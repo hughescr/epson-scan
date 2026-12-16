@@ -29,8 +29,12 @@
 //! daemon`, is in [`daemon`]: it finds the scanner ([`discover`]), watches its
 //! feeder ([`escl`]), drives the trigger state machine and runs the scan job,
 //! finishes jobs left in the spool at start-up, and tells the owner
-//! ([`notify`]); its settings are in [`config`] and its `LaunchAgent` in
-//! [`agent`]. What the job worker observes of a job's progress, and the supervisor that shows it in the menu bar through
+//! ([`notify`]); its settings are in [`config`] and its login job in
+//! [`agent`]. Everything ships as one application bundle, `Scand.app`
+//! ([`bundle`]), which `scand install` makes and puts in `/Applications`
+//! ([`install`]); the service uninstalls itself when that bundle is put in
+//! the Trash or deleted ([`selfwatch`]). What the job worker observes of a
+//! job's progress, and the supervisor that shows it in the menu bar through
 //! the `scand-progress` helper, are in [`progress`].
 
 // Tests assert emptiness with `assert!(x.is_empty())`; comparing against an
@@ -40,6 +44,7 @@
 pub mod agent;
 pub mod blank;
 pub mod bleed;
+pub mod bundle;
 pub(crate) mod child_fds;
 pub mod config;
 pub mod correct;
@@ -48,6 +53,7 @@ pub mod discover;
 pub mod esci2;
 pub mod escl;
 pub mod filemeta;
+pub mod fsguard;
 pub mod imageio;
 pub mod install;
 pub mod layout;
@@ -59,10 +65,12 @@ pub mod orient;
 pub mod pageimage;
 pub mod pdf;
 pub mod pipeline;
+pub mod procinfo;
 pub mod progress;
 pub mod publish;
 pub mod reader;
 pub mod scan;
+pub mod selfwatch;
 pub mod spool;
 #[cfg(test)]
 pub(crate) mod testdir;
