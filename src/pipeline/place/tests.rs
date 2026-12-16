@@ -164,7 +164,7 @@ fn asked_to_a_faces_cleaned_page_has_the_other_faces_show_through_removed_on_its
     let cleaned = back.cleaned.as_ref().expect("the back's ghost is removed");
     assert_eq!(back.read_page(), cleaned.read.as_slice());
     let cleaned = &cleaned.read;
-    // The pages as scanned are those of a sheet placed without the
+    // The placed pages (`page`) are those of a sheet placed without the
     // removal, and the cleaned page has their geometry.
     assert_eq!(back.page, plain.back.as_ref().expect("placed").page);
     assert_eq!(placed.front.page, plain.front.page);
@@ -530,7 +530,7 @@ fn asked_not_to_clean_a_sheet_with_a_ghost_has_no_cleaned_page_and_no_removal_an
 #[test]
 fn a_sheet_whose_faces_differ_in_size_is_not_placed_so_nothing_of_it_is_lifted_or_judged() {
     // A small frame for the back: the plan cannot be made for the pair, so
-    // the sheet is not placed at all (the job reads it as scanned and
+    // the sheet is not placed at all (the job reads its files as they are and
     // reports the removal as not made).
     let front = frame(0.0, false);
     let small = {

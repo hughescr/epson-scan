@@ -957,8 +957,8 @@ pub struct AcquisitionArea {
     pub height: u32,
 }
 
-/// Parameters of the prototype's `PARA` payload: duplex ADF, skew
-/// correction, crop, 24-bit colour.
+/// Parameters of a `PARA` payload: duplex ADF, optional skew correction and
+/// crop, 24-bit colour.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParaParams {
     pub dpi: u32,
@@ -972,11 +972,11 @@ pub struct ParaParams {
     /// without it the scanner returns the whole acquisition area.
     pub crop: bool,
     /// Further four-byte codes for the `ADF` run, after `DPLX`, `SKEW` and
-    /// `CRP ` (diagnostic; each must pass [`check_adf_flag`]). Empty in
-    /// production.
+    /// `CRP ` (diagnostic; each must pass [`check_adf_flag`]). Empty unless
+    /// the configuration lists some.
     pub adf_flags: Vec<[u8; 4]>,
     /// Further whole tokens appended after `#ACQ` (diagnostic; must pass
-    /// [`check_para_extra`]). Empty in production.
+    /// [`check_para_extra`]). Empty unless the configuration gives some.
     pub extra: Vec<u8>,
 }
 

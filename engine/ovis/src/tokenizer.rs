@@ -1,6 +1,6 @@
 //! Detokeniser for the model's byte-level BPE vocabulary (decode only: the
-//! prompt is fixed ids, so no encoder is needed), plus the model card's
-//! output post-processing.
+//! prompt is fixed ids; the encoder that live proposals need is in
+//! `lookup-draft`), plus the model card's output post-processing.
 //!
 //! Decoding follows Hugging Face `tokenizers`' ByteLevel decoder: every
 //! character of a token maps back to one byte through the GPT-2

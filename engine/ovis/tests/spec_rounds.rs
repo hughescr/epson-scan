@@ -44,7 +44,8 @@
 //! 6 go from plain steps to rounds and back as pages finish and join (at 6
 //! rows a run ends on its first finish with 5 pages live): plain tokens.
 //!
-//! Needs the model in the LM Studio store and `ref/fixtures` (no reference dumps).
+//! Needs the model (`ovis_engine::default_model_dir`) and `ref/fixtures` (no
+//! reference dumps).
 
 use std::path::Path;
 use std::sync::Arc;

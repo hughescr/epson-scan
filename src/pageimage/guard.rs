@@ -490,7 +490,7 @@ impl Halved {
 
 /// The side of the squares in which [`registered`] measures how far the
 /// scan's red and blue lie off its green, in multiples of
-/// [`Settings::fringe`] (128 pixels at 300 dpi: lines of text in every
+/// [`Settings::fringe`] (192 pixels at 300 dpi: lines of text in every
 /// square of a text page).
 const REGISTER_TILE: usize = 64;
 

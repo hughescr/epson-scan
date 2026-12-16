@@ -200,7 +200,7 @@ fn a_reading_over_one_mebibyte_is_refused_not_scanned() {
 
 #[test]
 fn the_worst_inputs_for_a_scan_per_marker_take_linear_time() {
-    // Each of these made the old scans quadratic: a marker that looks for a
+    // Each of these would make a scan quadratic if a marker looked for a
     // partner to the end of the text, a million times over.
     let size = MAX_READING / 2;
     let inputs = [

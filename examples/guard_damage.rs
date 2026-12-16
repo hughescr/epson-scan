@@ -15,8 +15,8 @@
 //! pixels; the red marks drawn black; a line of yellow text removed; a
 //! faded receipt and a reverse-video heading blurred as a 100 dpi background
 //! would draw them; on the ruled-table pages (`rules_*`) the coloured rules
-//! and the mid-grey rule drawn in the text's black ink (as the encoder drew
-//! them before rules kept their own colour); every stencil inverted; the
+//! and the mid-grey rule drawn in the text's black ink (as they would look if
+//! ruled lines did not keep their own colour); every stencil inverted; the
 //! background shifted by 4 pixels. For each, one tab-separated row: the
 //! page, the case, the pixel guard's failing measures, and the reading
 //! check's counts (Vision's words on the damaged drawing against its words
@@ -639,8 +639,8 @@ fn main() -> ExitCode {
             blur_as_background(&mut d, w, (1500, 1700, 2270, 1790));
             cases.push(("reverse-video 9 pt line blurred", d));
         }
-        // Ruled lines drawn in the text's ink, as the encoder drew them
-        // before lines kept their own colour (the ruled-table pages,
+        // Ruled lines drawn in the text's ink, as they would look if lines
+        // did not keep their own colour (the ruled-table pages,
         // `rules_*`): the pixels of long runs across the page (at least 200
         // pixels) of a coloured ink, and of a mid-grey one, painted in the
         // black of the text.

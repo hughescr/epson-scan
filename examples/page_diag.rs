@@ -14,9 +14,9 @@
 //! `DIR`:
 //!
 //! - `summary.txt`: the page, the form and size, every measure of the
-//!   fidelity guard with its bound, the two colour measures also as they
-//!   were pixel by pixel on the scan as it is (before its fringes were
-//!   taken out), the failing measures (the names of the fallback line), the
+//!   fidelity guard with its bound, the two colour measures also taken pixel by
+//!   pixel on the scan as it is (`fringe` 0, its colour fringes left in),
+//!   the failing measures (the names of the fallback line), the
 //!   reading check's counts (words read the same at their place and only
 //!   near it, digit words read differently and not read, the digit strings
 //!   of the scan missing from the drawing and those of the drawing not on
@@ -479,8 +479,8 @@ fn run(args: &Args) -> Result<(), String> {
     let (composed, report, items) =
         objc2::rc::autoreleasepool(|_| pageimage::diagnose(&scan, &boxes, &layers, &params))?;
     let bounds = &params.bounds;
-    // The colour measures pixel by pixel, as before they were taken at the
-    // scale of a stroke, for comparison.
+    // The colour measures pixel by pixel (`fringe` 0), for comparison with
+    // the guard's, taken at the scale of a stroke.
     let pixel_scale = guard::check(
         &scan.rgbx,
         &guard::Drawing::Whole(&composed),

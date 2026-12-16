@@ -1,9 +1,8 @@
 //! Bonjour discovery with the `mdns-sd` crate.
 //!
-//! The design leaves the choice open between spawning `dns-sd` and a
-//! library. A pure-Rust browser was chosen: it needs no child process to
-//! start, parse and reap, its events are typed (no scraping of `dns-sd`
-//! output), and it can be fed canned data in tests.
+//! A pure-Rust browser: it needs no child process to start, parse and reap,
+//! its events are typed (no scraping of command output), and it can be fed
+//! canned data in tests.
 //!
 //! Only `_uscan._tcp` (eSCL) is browsed. The ESC/I-2 port is configuration,
 //! not something an announcement may steer (see the parent module).
@@ -213,8 +212,7 @@ impl MdnsDiscovery {
     /// Start browsing.
     ///
     /// # Errors
-    /// [`StartError`] if the mDNS daemon cannot start (no usable network
-    /// interface, or the Local Network permission was refused).
+    /// [`StartError`] if the mDNS daemon cannot start or cannot browse.
     pub fn start(name_match: &str) -> Result<Self, StartError> {
         let fail = |e: mdns_sd::Error| StartError(e.to_string());
         let daemon = ServiceDaemon::new().map_err(fail)?;

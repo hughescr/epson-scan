@@ -1,6 +1,6 @@
 //! Parity of the Rust/Metal engine against the mlx-vlm reference dumps.
 //!
-//! Needs the model in the LM Studio store and dumps from
+//! Needs the model (`ovis_engine::default_model_dir`) and dumps from
 //! `ref/ovis_ref.py dump ... --f32` (see ARCHITECTURE.md, "Reproduce").
 //! Without the dumps each test prints `SKIPPED:` with those instructions
 //! (`OVIS_REQUIRE_REF=1` makes that a failure); a missing model or a dump

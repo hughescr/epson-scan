@@ -149,7 +149,7 @@ impl std::fmt::Debug for Replay {
 }
 
 /// Proposals per round of live verify rounds ([`Live`]): of k = 2, 3 and 4,
-/// 3 decoded fastest at one and two pages (ARCHITECTURE.md section 3.7).
+/// 3 decoded fastest at one and two pages (ARCHITECTURE.md section 4.4).
 pub const LIVE_K: usize = 3;
 
 /// Most pages decoding together in live verify rounds ([`Live`]); with

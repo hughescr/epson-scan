@@ -6,8 +6,7 @@
 //! the lifted page, and the PDF's picture is made from it
 //! ([`crate::pipeline::place::CleanPage`]).
 //!
-//! The method is the one measured on 2026-12-14 on four sets of ten real
-//! sheets, whose "careful" output was approved:
+//! The method, in order:
 //!
 //! 1. **Registration** (`register`). The back is mirrored. A global shift
 //!    is searched on rasters reduced 8 times (12 reduced pixels each way);
@@ -36,10 +35,11 @@
 //!    by least squares over its usable paper (40 pixels in from the frame,
 //!    both papers over 170) away from its own ink (over a fifth of the
 //!    paper, or over 8 % where no print is near, and 3 pixels round it),
-//!    in three rounds (each later one away from where the last left more
-//!    than six noise deviations or a third of the paper). The predicted
-//!    ghost `P` is the fit less its intercept, in levels of the local
-//!    paper.
+//!    in three rounds (each later one away, and 2 pixels round it, from
+//!    where the last left more than six noise deviations, at least 4 % of
+//!    the paper, or where the face is over 30 % under its paper). The
+//!    predicted ghost `P` is the fit less its intercept, in levels of the
+//!    local paper.
 //! 4. **Careful lift** ([`careful_lift`]). With `D` the pixel's darkness
 //!    under its local paper: lifted by `min(1.5 P + 3, D)` only where
 //!    `P >= 1` and `D <= 1.5 P + 3 + 12`. Definite print (60 levels or
@@ -50,9 +50,7 @@
 //!    fit is no show-through (a strength, the weights' sum, of 0 or less or
 //!    over [`MAX_STRENGTH`], or any weight beyond it) is not lifted at all.
 //!    Where the other face is blank, its specks and crease are all the
-//!    fit has, and on the
-//!    real sets it fitted strengths of -0.58 to 9.8 there and lifted the
-//!    face's own print by up to 212 levels.
+//!    fit has, and a fit to them would lift the face's own print.
 //!
 //! The local paper level is the 80th percentile of the levels in (130,
 //! 253.5) of each square of 64 pixels, the median of the 3 x 3 squares
@@ -194,11 +192,11 @@ impl Map {
     }
 }
 
-/// The scanner's measured constants at `dpi` (the ES-C320W, 2026-12-14:
-/// across the feed +1.05 pixels at 300 dpi and +9.0 at 200, scale across
-/// +0.017 %, shear 0.0009 pixel a pixel; along the feed the middle of the
-/// per-sheet range, -6.5 pixels at 300 dpi and -4.5 at 200). Other
-/// resolutions were not measured: the 300 dpi offsets scaled.
+/// The scanner's measured constants at `dpi` (the ES-C320W: across the feed
+/// +1.05 pixels at 300 dpi and +9.0 at 200, scale across +0.017 %, shear
+/// 0.0009 pixel a pixel; along the feed the middle of the per-sheet range,
+/// -6.5 pixels at 300 dpi and -4.5 at 200). Other resolutions were not
+/// measured: the 300 dpi offsets scaled.
 #[must_use]
 pub fn constants(dpi: f64, (w, h): (usize, usize)) -> Map {
     let (a0, b0) = if (dpi - 200.0).abs() < 0.5 {

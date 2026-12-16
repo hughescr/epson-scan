@@ -264,7 +264,7 @@ fn lum(p: &[u8]) -> u8 {
     ((77 * u32::from(p[0]) + 150 * u32::from(p[1]) + 29 * u32::from(p[2]) + 128) >> 8) as u8
 }
 
-/// Rule B restated: the rows at the end of `image` (at most
+/// The padding rule restated: the rows at the end of `image` (at most
 /// [`PADDING_ROWS`] at 300 dpi) every pixel of which is at least
 /// [`PADDING_LUMA`].
 fn padding_of(image: &RgbaImage, dpi: f64) -> usize {
@@ -278,7 +278,7 @@ fn padding_of(image: &RgbaImage, dpi: f64) -> usize {
         .count()
 }
 
-/// Rule C restated: pixel `(x, y)` has the backing's colour (brightness 28
+/// The backing rule restated: pixel `(x, y)` has the backing's colour (brightness 28
 /// to 187, blue within -9 to +12 of green) and a 3 x 3 brightness range
 /// (clipped by the frame and by the padding, which starts at row `rows`)
 /// of at most [`BACKING_SMOOTH`] if red is 2 to 22 under green, or of at
@@ -315,7 +315,7 @@ fn is_backing(image: &RgbaImage, rows: usize, x: usize, y: usize) -> bool {
     range.1 - range.0 <= most
 }
 
-/// Row `y`'s runs of positively backing pixels at its ends (rule C): which
+/// Row `y`'s runs of positively backing pixels at its ends (the backing rule): which
 /// pixels lie in one.
 fn backing_at_ends(image: &RgbaImage, rows: usize, y: usize) -> Vec<bool> {
     let w = image.width() as usize;
@@ -328,8 +328,8 @@ fn backing_at_ends(image: &RgbaImage, rows: usize, y: usize) -> Vec<bool> {
     (0..w).map(|x| x < lead || x + trail >= w).collect()
 }
 
-/// Rule T restated: the transition pixels of `image` (at `dpi`, its
-/// padding found by rule B), `other` the other face. Within the
+/// The transition rule restated: the transition pixels of `image` (at `dpi`,
+/// its padding found by the padding rule), `other` the other face. Within the
 /// [`TRANSITION_ROWS`] rows (at 300 dpi) just above a padding: a pixel not
 /// in its row's backing at either end, whose column is in it in the row
 /// just above those rows, where `other` is in its padding or its row's
@@ -441,8 +441,8 @@ fn assert_marks_kept(r: &Run) -> usize {
     checked
 }
 
-// The review's reproductions: 300 dpi frames 2550 pixels wide, paper rows
-// at the top, the backing plate below, marks painted in grey levels.
+// Reproductions on 300 dpi frames 2550 pixels wide, paper rows at the top,
+// the backing plate below, marks painted in grey levels.
 
 const W: usize = 2550;
 const WHITE: [u8; 4] = [238, 238, 238, 255];
@@ -1065,13 +1065,12 @@ fn bad_inputs_are_errors() {
     );
 }
 
-// Review 3's reproductions.
+// Marks next to the paper's end and below it.
 
 #[test]
 fn marks_in_a_backing_row_below_the_paper_are_kept() {
     // The paper ends at row 3260 of 3300 on both faces; the marks sit in
-    // rows that are all backing but for them (the old "99 % backing, no
-    // observation" exception lost them all).
+    // rows that are all backing but for them.
     let cases: [(&str, Vec<Paint>); 6] = [
         (
             "split",
@@ -1127,8 +1126,7 @@ fn marks_in_a_backing_row_below_the_paper_are_kept() {
 
 #[test]
 fn marks_in_the_rows_next_to_the_paper_are_kept() {
-    // Rows just past the paper's end (the old "within two lines of paper"
-    // exception lost them).
+    // Rows just past the paper's end.
     let cases: [(&str, usize, usize, Vec<Paint>); 3] = [
         (
             "next row",
@@ -1592,7 +1590,8 @@ fn the_check_counts_every_content_pixel_outside_along_a_border() {
     assert_eq!(clean.pixels, 2000);
     assert_eq!((clean.not_backing, clean.window), (0, 0));
     assert!(clean.passes());
-    // A dark mark half a pixel outside, across what were two bins.
+    // A dark mark half a pixel outside, across a window boundary (the
+    // sliding window counts both pixels).
     let dark = check(&[(31, 90, [0, 0, 0, 255]), (32, 90, [0, 0, 0, 255])], 100);
     assert!(
         dark.window >= CHECK_WINDOW_COUNT && !dark.passes(),

@@ -1,10 +1,12 @@
-//! Searchable PDF output (Stage 1).
+//! Searchable PDF output.
 //!
 //! Each scanned page becomes one PDF page whose size is the image size at the
-//! scan resolution. The scanner's JPEG is embedded untouched as a `DCTDecode`
-//! image that fills the page, and the OCR text is drawn on top as invisible
-//! text (rendering mode 3) so that search and selection in a viewer land on the
-//! printed words.
+//! scan resolution. [`PdfWriter::add_page`] embeds the page's JPEG untouched
+//! as a `DCTDecode` image that fills the page, and the OCR text is drawn on
+//! top as invisible text (rendering mode 3) so that search and selection in a
+//! viewer land on the printed words. [`PdfWriter::add_picture_page`] and
+//! [`PdfWriter::add_layered_page`] write a re-encoded or layered picture
+//! ([`pageimage`]) in the same place, with the same text layer.
 //!
 //! A JPEG whose EXIF orientation tag is not 1 ([`crate::orient`]) is shown as
 //! the tag says, as Vision and the crop decoder show it: the page has the
@@ -17,7 +19,8 @@
 //!
 //! A page whose sheet scand placed itself ([`crate::geometry`]) is the
 //! rendered page's size, and [`PdfWriter::add_placed_page`] draws the
-//! scanner's JPEG on it, untouched, through the plan's map ([`Placement`])
+//! page's JPEG (the scanner's, or a cleaned page's picture) on it, untouched,
+//! through the plan's map ([`Placement`])
 //! composed with the page's upright turn, clipped to the page: the text
 //! layer is in the rendered page's pixels as shown, so it lines up.
 //!
@@ -186,9 +189,10 @@ impl Line {
     }
 }
 
-/// One page to add: the scanner's JPEG exactly as received (or the copy whose
-/// orientation tag turns it upright), its resolution, and the lines of text
-/// found on it, in the pixels of the image as its tag shows it.
+/// One page to add: a JPEG exactly as it is to be embedded (the scanner's as
+/// received, the copy whose orientation tag turns it upright, or a cleaned
+/// page's picture), its resolution, and the lines of text found on it, in the
+/// pixels of the image as its tag shows it.
 #[derive(Debug, Clone, Copy)]
 pub struct Page<'a> {
     /// The JPEG file bytes (embedded as-is; its EXIF orientation tag is
@@ -200,7 +204,7 @@ pub struct Page<'a> {
     pub lines: &'a [Line],
 }
 
-/// Where a scanner's JPEG goes on a page that [`crate::geometry`] made: the
+/// Where a page's JPEG goes on a page that [`crate::geometry`] made: the
 /// rendered page's size in pixels (before any upright turn) and the map
 /// from the JPEG's pixels, as its own orientation tag shows them (the
 /// frame the plan was made from), to the rendered page's
@@ -449,8 +453,7 @@ pub struct PdfWriter<W: Write> {
     /// What the document says about itself (see [`meta`]).
     metadata: Metadata,
     /// A JPEG 2000 image was written: the catalog says the document is PDF
-    /// 1.5 (`JPXDecode` is a 1.5 filter; the header stays 1.4 so that a
-    /// document of scans as received is as before).
+    /// 1.5 (`JPXDecode` is a 1.5 filter; the header stays 1.4).
     pdf_1_5: bool,
     /// Compress content streams ([`with_compressed_content`](Self::with_compressed_content)).
     compress_content: bool,
@@ -495,7 +498,7 @@ impl<W: Write> PdfWriter<W> {
 
     /// Set what the document says about itself, written by
     /// [`finish`](Self::finish). Without it the document is titled `Scan` and
-    /// dated now.
+    /// dated with the time [`PdfWriter::new`] ran.
     #[must_use]
     pub fn with_metadata(mut self, metadata: Metadata) -> Self {
         self.metadata = metadata;
@@ -503,8 +506,8 @@ impl<W: Write> PdfWriter<W> {
     }
 
     /// Compress each page's content stream (the drawing of its picture and
-    /// its invisible text) with Flate. Off by default: a document of scans
-    /// as received is written as it always was.
+    /// its invisible text) with Flate. Off by default: content streams are
+    /// then written uncompressed.
     #[must_use]
     pub fn with_compressed_content(mut self, compress: bool) -> Self {
         self.compress_content = compress;
@@ -570,7 +573,7 @@ impl<W: Write> PdfWriter<W> {
     ///
     /// A validation error ([`PdfError::Jpeg`], `Unsupported*`,
     /// [`PdfError::InvalidDpi`]) leaves the output untouched; [`PdfError::Io`]
-    /// means the output is now incomplete.
+    /// means the output is incomplete.
     pub fn add_page(&mut self, page: &Page<'_>) -> Result<PageReport, PdfError> {
         self.add_jpeg_page(page, None)
     }
@@ -578,7 +581,8 @@ impl<W: Write> PdfWriter<W> {
     /// Write one page whose sheet [`crate::geometry`] placed: the page is
     /// `placement`'s rendered page as `shown` (the orientation the page
     /// pipeline gave its rendered copy, [`crate::orient`]) shows it, and
-    /// `page.jpeg`, the scanner's JPEG, untouched, is drawn on it through
+    /// `page.jpeg`, the scanner's JPEG or a cleaned page's picture, untouched,
+    /// is drawn on it through
     /// the placement's map composed with that turn (and with the JPEG's own
     /// orientation tag), clipped to the page, over the placement's paper
     /// colour (so a part of the page the JPEG does not reach shows as on

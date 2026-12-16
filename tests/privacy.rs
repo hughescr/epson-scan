@@ -84,7 +84,7 @@ fn outcome(reader: &str, result: Result<String, ReadError>) -> ReadOutcome {
     }
 }
 
-/// A page whose words all carry [`SECRET`] material, read by readers that
+/// A page with [`SECRET`] material in some of its words, read by readers that
 /// replace one word, dispute another, fail with private diagnostics, and one
 /// that is garbage (dropped by the guardrail).
 fn busy_summary() -> scand::pipeline::PageSummary {
@@ -265,8 +265,9 @@ fn readme() -> String {
 #[test]
 fn the_readme_says_exactly_what_each_tiebreak_context_level_sends() {
     let readme = readme();
-    // The overstatement: `none` does not keep the text on the Mac, because
-    // the pictures of the disputed lines and the candidate readings still go.
+    // `none` does not keep the text on the Mac, because the pictures of the
+    // disputed lines and the candidate readings still go, so the README must
+    // not say it does.
     assert!(
         !readme.contains("or a local tier to keep the text on this machine"),
         "the README still promises that `none` keeps text on this machine"
@@ -317,7 +318,7 @@ fn the_readme_says_exactly_what_name_model_sends_and_to_whom() {
         assert!(readme.contains(needed), "the README lacks: {needed}");
     }
     // Only what the helper does is claimed, not what Apple's service does;
-    // and no rule that keeps numbers out of a name is claimed any more.
+    // and no rule that keeps numbers out of a name is claimed.
     for overclaim in [
         "nothing leaves the Mac",
         "so the text stays on this Mac",

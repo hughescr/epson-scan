@@ -56,7 +56,7 @@ use crate::reader::{ReadError, Reader, Scope, media_type};
 
 /// The image of one call.
 pub(super) enum Payload<'a> {
-    /// A page image as received from the scanner.
+    /// A page image as the run was given it.
     Page(&'a [u8]),
     /// A block crop, shared by every reader that reads that block.
     Crop(Arc<Crop>),
@@ -197,7 +197,7 @@ pub(super) struct Done {
     pub reader: usize,
     pub outcome: ReadOutcome,
     /// Whether the call read the page as shown upright ([`Payload::Shown`]):
-    /// a page that was turned after its readers got the file as scanned
+    /// a page that was turned after its readers got the file unturned
     /// keeps only these readings of the whole page.
     pub shown: bool,
 }

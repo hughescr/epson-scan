@@ -29,13 +29,8 @@
 //!
 //! The kernel is the one that reproduces the production thumbnail
 //! (`CoreGraphics`, [`crate::imageio::DecodedImage::thumbnail_gray`], of
-//! the page rendered by [`crate::geometry::render`]): on 18 real placed
-//! pages the mean absolute difference was 1.1 to 2.2 levels for
-//! Catmull-Rom (and Lanczos 2), 1.5 to 2.7 for an area mean. On the 110
-//! real sides of `examples/sheetblank.rs` the counted pixels are 0.92 to
-//! 1.21 times the production rule's on the 19 sides under 2000 and 0.96
-//! to 1.02 times on the others. An area mean of a bilinear page counted up
-//! to 28 % fewer, which would have dropped sides the rule keeps today.
+//! the page rendered by [`crate::geometry::render`]); `examples/sheetblank.rs`
+//! compares the counted pixels with the production rule's on real sides.
 //!
 //! # The causes, in order
 //!
@@ -81,25 +76,17 @@
 //! mark the ramp takes loses at most a pixel or so at the very edge, and
 //! any part of it further in is counted and returns the rest by the
 //! whole-mark rule. Lifting the backing alone gives exactly what flat paper
-//! would show, so a mark counted on flat paper stays counted.
-//!
-//! Measured (real folded sets, 2026-12-15): on the one sheet with backing
-//! inside the counted interior (fed skewed) the ramp's width is 2 to 4
-//! pixels at 300 dpi, the edge pixel up to 17 levels darker than the
-//! backing. A ramp taken wherever each pixel was at most 24 levels darker
-//! than the brightest before it also took a rule drawn in the first paper
-//! columns for the ramp (at 90 and 120 levels: wholly lost); demanding the
-//! rise keeps such a rule.
+//! would show, so a mark counted on flat paper stays counted. Demanding the
+//! rise keeps a rule drawn in the first paper columns from being taken for
+//! the ramp.
 //!
 //! # Backing at the top and bottom
 //!
-//! Backing is verified from the rows' ends only. Verifying it from the
-//! columns' ends too (where a column's run joined the rows' ends) changed
-//! no count on the real sets, and it took print hanging from a printed bar
-//! in the backing's colours at the page's top or bottom (a tab, a heading
-//! bar) for backing. A *lifted edge* (a curled corner or edge, paper bent
-//! off the glass) is not explained: a band 5 to 6 mm deep with plateaus at
-//! 90 to 177 levels cannot be told from print beside the edge.
+//! Backing is verified from the rows' ends only: print hanging from a
+//! printed bar in the backing's colours at the page's top or bottom (a tab,
+//! a heading bar) would pass for backing if columns' ends counted too. A
+//! *lifted edge* (a curled corner or edge, paper bent off the glass) is not
+//! explained: it cannot be told from print beside the edge.
 //!
 //! # Strokes
 //!
@@ -711,8 +698,8 @@ fn lifted(luma: &[u8], dark: &[u8], chosen: impl Fn(usize) -> bool + Sync) -> Ve
 pub const EDGE_RAMP_300: f64 = 5.0;
 
 /// The paper's edge ramp's rim lies within this many levels of the
-/// backing's last pixel (the shadowed rim measured up to 17 darker), and
-/// the ramp has reached the paper at this many levels under the paper's
+/// backing's last pixel (the paper's shadowed rim may be this much darker),
+/// and the ramp has reached the paper at this many levels under the paper's
 /// level.
 pub const EDGE_RAMP_NOISE: u8 = 24;
 
@@ -888,9 +875,7 @@ fn groups(points: &[(usize, usize)], w: usize, h: usize) -> Groups {
 pub const STROKE_DARK: f64 = 0.6;
 
 /// ... and one this long (mm, the longer side of its box) keeps the side
-/// whatever the area limit says. On the real sides judged blank the
-/// longest such group is 1.6 mm (2026-12-15, 16 sides); a tick of a few mm
-/// is longer.
+/// whatever the area limit says: a tick of a few mm is longer.
 pub const STROKE_MM: f64 = 3.0;
 
 /// The longest side (mm) of the boxes of the 8-connected groups of the

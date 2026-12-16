@@ -40,7 +40,7 @@
 //! `engine:ovis` reads so that its smallest print is that many pixels tall,
 //! and `--ovis-compact` crops each page to its ink and shrinks its blank
 //! bands ([`compact`](super::compact)); each works alone, both are off by
-//! default, and a page that cannot safely be reshaped is read as scanned.
+//! default, and a page that cannot safely be reshaped is read as it is.
 //! `--ovis-spec` (the default) has `engine:ovis` decode with speculative
 //! decoding, its server drafting from each page's text from Vision; the text
 //! is the same as without it. The server starts while Vision reads, and
@@ -149,8 +149,10 @@
 //!
 //! Before any page is read, Vision's compiled model is checked
 //! ([`vision::health`]); a damaged one is repaired by removing this program's
-//! model cache and restarting (the same command line runs again, at most
-//! three times). If it stays damaged the run refuses with exit status 7,
+//! model cache and restarting (the same command line runs again, within the
+//! limits of [`vision::health::MAX_ATTEMPTS`] cache removals and
+//! [`vision::health::MAX_RESTARTS`] restarts in a row). If it stays damaged
+//! the run refuses with exit status 7,
 //! unless `--allow-damaged-vision` is given: then it reads anyway and the
 //! summary ends with a warning.
 //!

@@ -306,7 +306,7 @@ fn a_hello_must_name_the_engine_the_protocol_and_the_model() {
 #[test]
 fn a_hello_lists_the_optional_options_the_server_accepts() {
     let hash = "fnv1a64:0000000000000001";
-    // A server from before the list: none, and its hello is still a hello.
+    // A hello without the list: no options, and it is still a hello.
     let old = hello("paddle", 1, hash);
     assert_eq!(hello_options(&old), Vec::<String>::new());
     assert!(check_hello(&old, EngineKind::Paddle, Some(hash), 48).is_ok());

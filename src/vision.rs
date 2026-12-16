@@ -24,11 +24,10 @@
 //!
 //! For several pages, [`recognize_pages`] runs a small fixed number of worker
 //! threads (default [`DEFAULT_WORKERS`]); each worker owns its own recognizer
-//! and returns results in input order. Measured throughput is about 4 to 5
-//! pages per second at best, so nothing more elaborate is built. Every read
-//! there has a time limit ([`watch`]): a read that hangs inside Vision is
-//! abandoned with its thread, made once more on a fresh recognizer, and
-//! after a second expiry is [`VisionError::TimedOut`].
+//! and returns results in input order. Every read there has a time limit
+//! ([`watch`]): a read that hangs inside Vision is abandoned with its
+//! thread, made once more on a fresh recognizer, and after a second expiry
+//! is [`VisionError::TimedOut`].
 //!
 //! [`TextRecognizer::new`] first runs the process's Vision self-check
 //! ([`health`]): Apple compiles its model once per executable name, some

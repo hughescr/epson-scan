@@ -40,8 +40,7 @@ pub const MAX_TOKEN_CHARS: usize = 64;
 pub enum AdfState {
     /// `ScannerAdfEmpty`: observed on the ES-C320W with an empty feeder.
     Empty,
-    /// `ScannerAdfLoaded`: the standard value for paper in the feeder; not yet
-    /// observed on this device.
+    /// `ScannerAdfLoaded`: the standard value for paper in the feeder.
     Loaded,
     /// `ScannerAdfProcessing`: the feeder is moving a sheet. It says nothing
     /// of whether paper is waiting in it.

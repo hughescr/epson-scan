@@ -163,9 +163,9 @@ fn the_image_instructions_keep_the_task_and_say_the_picture_is_data() {
         .unwrap()
         .0;
     assert!(task.contains(rules), "{task}");
-    // What the tuning on made-up pages added: the OCR text may miss words,
-    // the addressee is never the source, when the Source line stays empty,
-    // and no title in capitals.
+    // What the image instructions add: the OCR text may miss words, the
+    // addressee is never the source, when the Source line stays empty, and
+    // no title in capitals.
     assert!(task.contains("can miss words in logos"), "{task}");
     assert!(task.contains("addressed to"), "{task}");
     assert!(task.contains("Leave the Source line empty when"), "{task}");
@@ -502,7 +502,7 @@ fn a_text_only_request_names_no_picture_and_one_with_a_picture_names_its_path_an
     let bridge = ProcessBridge::with_program(path, Duration::from_secs(20));
     bridge.name(&TEXT_ONLY, None).unwrap();
     let sent: serde_json::Value = serde_json::from_slice(&fs::read(&seen).unwrap()).unwrap();
-    // Exactly the keys of a request from before pictures existed.
+    // Exactly the keys of a text-only request: none for a picture.
     let mut keys: Vec<&str> = sent
         .as_object()
         .unwrap()
@@ -554,8 +554,8 @@ fn assert_golden(name: &str, got: &[u8]) {
 #[test]
 fn the_text_only_naming_request_is_the_pinned_one_byte_for_byte() {
     let dir = Scratch::new("apple-golden-text");
-    // A helper built before pictures: every request with the picture falls
-    // back to the text alone.
+    // A helper without picture support: every request with the picture
+    // falls back to the text alone.
     let (path, seen) = recording(
         &dir,
         r#"{"title":"Title: Notice of New Terms\nSource: Harbor Lantern","context":8192,"tokens":9}"#,
@@ -593,7 +593,7 @@ fn an_answer_with_a_picture_counts_only_when_the_helper_says_it_attached_it() {
         image: Some(Path::new("/x.jpg")),
         ..TEXT_ONLY
     };
-    // A helper built before pictures: it ignores the picture and answers
+    // A helper without picture support: it ignores the picture and answers
     // from the text.
     for old in [
         r#"{"title":"Seen","context":8192,"tokens":9}"#,
@@ -636,7 +636,7 @@ fn the_check_says_whether_a_request_would_carry_the_picture() {
             r#"{"status":"available","context":8192,"image":false}"#,
             Some(false),
         ),
-        // A helper built before pictures does not say.
+        // A helper without picture support does not say.
         (r#"{"status":"available","context":8192}"#, None),
         (
             r#"{"status":"unavailable","reason":"modelNotReady","image":true}"#,

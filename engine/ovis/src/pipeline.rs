@@ -727,8 +727,8 @@ fn fail_grid(g: Grid, e: &Error, chunks: &[(Grid, Vec<usize>)], out: &mut [Optio
 }
 
 /// Convenience: loads the default model, reads `images`, drops the model.
-/// For repeated jobs keep an [`Engine`] instead (load is about 0.1 s plus
-/// kernel compilation).
+/// For repeated jobs keep an [`Engine`] instead (loading maps the weights
+/// and compiles the kernels).
 pub fn read_pages(images: &[&[u8]], opts: &ReadOptions) -> Vec<Result<String, Error>> {
     match Engine::load(&crate::default_model_dir()) {
         Ok(e) => e.read_pages(images, opts),

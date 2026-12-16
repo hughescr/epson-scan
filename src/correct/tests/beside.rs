@@ -3,7 +3,7 @@
 //! and the alignment pairs one piece with Vision's word and leaves the other
 //! as an insertion. Such a vote disputes but never supports a replacement.
 //! Every case goes through the pipeline's real decision function and is
-//! checked against the frozen reference.
+//! checked against the frozen reference (called `main` in the comments).
 
 use super::differential::Fate;
 use super::moved::{applied, fates};

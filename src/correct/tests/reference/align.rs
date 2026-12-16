@@ -1,8 +1,8 @@
-//! Frozen copy of `src/correct/align.rs` at `main` commit `2959238`, the
-//! reference the differential test compares against. Do not edit: it must
-//! stay what the code was before class-B readings existed. Module docs and
-//! the public helpers the reference does not use are left out; the code below
-//! is unchanged.
+//! Frozen reference copy of `src/correct/align.rs`, the reference the
+//! differential test compares against. Do not edit: it has no `align_lines`
+//! or `anchor` (no class-B readings).
+//! Module docs and the public helpers the reference does not use are left
+//! out; the code below is unchanged.
 
 use super::CorrectError;
 use std::ops::Range;

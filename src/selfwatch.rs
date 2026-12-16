@@ -459,7 +459,7 @@ impl Queue {
         let _ = self.change(fd, EventFlags::DELETE);
     }
 
-    /// Wait (at most `timeout`; `None`: for ever) for events; the names of
+    /// Wait (at most `timeout`; `None`: for ever) for events; the flags of
     /// those that came, with the descriptor each is on.
     fn wait(&self, timeout: Option<Duration>) -> io::Result<Vec<(i32, VnodeEvents)>> {
         let mut out: Vec<Event> = Vec::with_capacity(8);
@@ -490,8 +490,8 @@ impl Queue {
             .collect())
     }
 
-    /// Wait until `due`, collecting the events meanwhile (as words, through
-    /// `name`); `Err` if the queue fails.
+    /// Wait until `due`, passing each event that comes meanwhile (its
+    /// descriptor and flags) to `take`; `Err` if the queue fails.
     fn wait_until(&self, due: Instant, mut take: impl FnMut(i32, VnodeEvents)) -> io::Result<()> {
         while let Some(left) = due
             .checked_duration_since(Instant::now())

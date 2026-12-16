@@ -69,7 +69,8 @@
 //!    after the scanner was released, best effort, asked once per process;
 //!    never part of the `--record` transcript, and its failure changes
 //!    nothing about the job.
-//! 6. [`finish`]: blank sides, pipeline, publish.
+//! 6. [`finish`]: page placement, show-through removal, blank sides,
+//!    pipeline, publish.
 //!
 //! Standard output gets the published document's path and nothing else;
 //! standard error gets counts, indices, timings and paths, never document

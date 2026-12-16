@@ -97,7 +97,7 @@ fn a_child_that_outlasts_the_timeout_is_killed_and_reported() {
     assert!(started.elapsed() < Duration::from_secs(10));
 }
 
-// ---- the process group and the deadline (A4, A10, A11, A19) -----------------
+// ---- the process group and the deadline --------------------------------------
 
 /// Run `reader.read` on its own thread and give up waiting after `limit`, so
 /// that a reader that hangs fails the test instead of hanging it.
@@ -388,7 +388,7 @@ mod multi {
     #[test]
     fn the_single_image_read_still_sends_the_transcription_command() {
         // The multi-image script would refuse the transcription system prompt
-        // and the one-image shape; the original script accepts them.
+        // and the one-image shape; the single-image script accepts them.
         let text = super::reader("ok")
             .read(super::IMAGE, "image/jpeg")
             .unwrap_or_else(|e| panic!("{e}"));

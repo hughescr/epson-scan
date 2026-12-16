@@ -30,8 +30,8 @@
 //!
 //! They are chosen from the geometry of a legal-size page scanned at 300 dpi
 //! and shown to the detector at [`THUMB_SIDE`] pixels on the longer side (a
-//! third of the scan); they are **not yet tuned on real blank sides**, which
-//! `DESIGN.md` lists as an open question. Every choice leans toward keeping.
+//! third of the scan); they are **not tuned on real blank sides**. Every
+//! choice leans toward keeping.
 //!
 //! | Constant | Value | Reason |
 //! |---|---|---|

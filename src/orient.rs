@@ -44,10 +44,10 @@
 //! therefore recognised once more turned by 180° ([`recognize_upright`]);
 //! this second pass happens only on such pages.
 //!
-//! A turned page is recognised again, upright, rather than keeping the first
-//! pass's text with its geometry turned: Vision reads sideways and
-//! upside-down text a little worse than upright text (measured; see
-//! DESIGN.md).
+//! A turned page is recognised again, upright, from its turned copy, rather
+//! than keeping the first pass's text with its geometry turned. That second
+//! reading must itself find the page upright, or the turn is dropped
+//! ([`Action::Unconfirmed`]).
 //!
 //! Small skew is not corrected here; lines tilted by more than
 //! [`MAX_TILT_DEG`] from every right angle say nothing about the turn.

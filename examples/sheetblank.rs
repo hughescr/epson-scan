@@ -28,9 +28,11 @@
 //!   rendered by [`scand::geometry::render_edited`], through a lossless
 //!   PNG.
 //!
-//! `--blank` names the sides known to be blank: a `TRUTH` line then gives
-//! the wrong verdicts, the smallest remainder among the other sides and
-//! the largest among the blank ones. `--groups` adds, for every side whose
+//! A `TIME` line gives the median and largest milliseconds of the decision
+//! and the medians of its stages. `--blank` names the sides known to be
+//! blank: a `TRUTH` line then gives the wrong verdicts, the smallest
+//! remainder among the other sides and the largest among the blank ones.
+//! `--groups` adds, for every side whose
 //! remainder is under 5000, its remainder's 8-connected groups (`GROUPS`:
 //! how many, and the pixels in groups of 1, 2 to 4, 5 to 19 and 20 or
 //! more; a `GROUP` line for each of the ten largest: pixels, the box's

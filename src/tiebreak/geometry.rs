@@ -17,9 +17,10 @@
 //!   on that side;
 //! * if a box of another line still intersects the crop by more than a
 //!   **sliver** ([`SLIVER_FACTOR`] x the median line height, 10 % of a line,
-//!   on the smaller side of the intersection), the dispute is not sent: the
+//!   on the smaller side of the intersection), the crop is **crowded**: the
 //!   picture would show words of another line that the model could take for
-//!   the target's neighbours;
+//!   the target's neighbours. Without fading the dispute is not sent; with it
+//!   (the run's default) the crowding is faded, see "Crowded lines" below;
 //! * a target box that is degenerate (no area, a negative size, not finite),
 //!   mostly outside its line's box or mostly outside the page is not sent;
 //! * the picture never has a side longer than [`MAX_SIDE`] pixels, white band

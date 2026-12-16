@@ -5,15 +5,14 @@
 //! page as the job made it (the scan as received, the rendered page of a
 //! sheet the page geometry placed, [`crate::pipeline::place`], or that page
 //! with the other face's show-through removed), and the text layer is
-//! written from their words as before. Only the picture under the text
-//! changes. "The scan" below is that page.
+//! written from their words. Only the picture under the text depends on the
+//! level. "The scan" below is that page.
 //!
 //! # Levels
 //!
-//! - [`Level::Original`]: the scanner's JPEG, embedded untouched (the PDF is
-//!   byte for byte what it was before this module existed; on a placed page
-//!   it is drawn through the placement, and a picture is kept only when it
-//!   is smaller than that JPEG, [`Job::received`]). A page whose
+//! - [`Level::Original`]: the scanner's JPEG, embedded untouched (on a placed
+//!   page it is drawn through the placement, and a picture of another level
+//!   is kept only when it is smaller than that JPEG, [`Job::received`]). A page whose
 //!   show-through was removed has no untouched JPEG without it: its scan as
 //!   received is the cleaned page's picture, encoded no larger than the
 //!   scanner's JPEG ([`crate::pipeline::place::CleanPage::picture`]), while
@@ -66,8 +65,8 @@
 //! keeps the scan when its recompressed picture cannot be made or read back,
 //! when its picture would not be smaller than the scan, when the PDF writer
 //! would not take it, when the page alone needs more working memory than
-//! [`MEMORY_BUDGET`], when its encoder panicked, and when it is not yet done
-//! when the run is asked to stop.
+//! [`MEMORY_BUDGET`], when its encoder panicked, and when the run is asked to
+//! stop before the page is done.
 
 pub mod edge;
 pub mod g4;
@@ -1893,8 +1892,8 @@ fn repaired(
 /// The grid of [`repaired`], in page pixels at 300 dpi.
 pub const REPAIR_CELL: usize = 16;
 
-/// The levels of a page scanned in black and white and stored as a JPEG
-/// (an older archive's way): no colour, a light peak of paper and a dark
+/// The levels of a page scanned in black and white and stored as a JPEG:
+/// no colour, a light peak of paper and a dark
 /// peak of ink in the luminance, and few pixels between them (the JPEG's
 /// ringing at the edges): at most [`BITONAL_MID`] as many as are dark.
 /// `(ink, paper, threshold)`, the threshold halfway; `None` for any other

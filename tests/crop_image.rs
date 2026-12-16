@@ -450,8 +450,8 @@ fn masked_crops_fail_each_one_alone_and_an_undecodable_page_fails_all() {
     }
     let page = fixture("upright.jpg");
     let mask = runs(58..63, 40, 50);
-    // The review's rectangle: its bottom edge is past `u32::MAX`, and a run
-    // of the mask is in its first row.
+    // A rectangle whose bottom edge is past `u32::MAX`, with a run of the
+    // mask in its first row.
     let far = rect(0, u32::MAX, 1, 2);
     let edge = [Run {
         y: u32::MAX,

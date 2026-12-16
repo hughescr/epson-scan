@@ -103,7 +103,7 @@ fn two_readers_agreeing_on_another_star_count_than_vision_make_a_count_dispute()
     );
     let w = 1;
     assert_eq!(page.words[w], "***-**-5336");
-    // `main` replaced it.
+    // The frozen reference (`main`) replaces it.
     assert_eq!(c.reference[w], Fate::Replace("***-***-5336".into()));
     assert_eq!(c.current[w], Fate::CountDispute);
     let decision = &c.outcome.decisions[w];

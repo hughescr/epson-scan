@@ -305,7 +305,7 @@ fn dark_pixels_another_cause_explains_do_not_protect_but_marks_do() {
     assert!(marked.protected > 0, "{marked:?}");
     // Explained by another cause (lifted to paper, as the joint decision
     // lifts show-through): still none is crease, and the crease about them
-    // is no longer given back.
+    // is not given back.
     let lifted: Vec<u8> = fi
         .pixels()
         .iter()

@@ -2726,8 +2726,9 @@ fn another_app_with_scands_name_is_never_replaced_removed_or_run() {
 fn a_staging_name_already_there_is_never_touched_and_leftovers_are_removed_only_when_proven() {
     let mut r = rig();
     r.install(&r.options()).unwrap();
-    // Something at the name an earlier version staged under: kept as it
-    // is, through an update and through an "up to date" run.
+    // Something at a predictable staging name (the install's own names carry
+    // a random part too): kept as it is, through an update and through an
+    // "up to date" run.
     let predictable = r
         .layout
         .applications

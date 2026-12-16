@@ -1082,7 +1082,7 @@ fn the_real_log_writes_every_control_character_as_an_escape_so_a_message_stays_o
     assert!(!line.chars().any(char::is_control));
 }
 
-// ---- enrolment and the job's address (item 1) ---------------------------------------------------------------
+// ---- enrolment and the job's address ---------------------------------------------------------------------
 
 #[test]
 fn the_first_pin_is_logged_once_on_an_enrolled_line_with_fingerprint_and_address() {
@@ -1156,7 +1156,7 @@ fn a_withdrawn_announcement_clears_the_verified_address() {
     no_job_started(&run);
 }
 
-// ---- discovery churn (item 12) ----------------------------------------------------------------------------
+// ---- discovery churn ------------------------------------------------------------------------------------
 
 #[test]
 fn a_storm_of_announcements_forces_at_most_one_poll_a_second() {
@@ -1194,7 +1194,7 @@ fn the_next_poll_is_measured_from_the_end_of_a_slow_poll() {
     }
 }
 
-// ---- shutdown (item 13) ---------------------------------------------------------------------------------
+// ---- the job's log line -----------------------------------------------------------------------------------
 
 #[test]
 fn the_job_line_counts_the_sides_dropped_as_show_through_apart() {
@@ -1249,7 +1249,7 @@ fn a_deferred_job_with_paper_left_asks_only_to_empty_the_feeder() {
         .status(0, LOADED)
         .job(6, deferred())
         .run();
-    // The machine hears a failed job, as before: it blocks.
+    // The machine hears a failed job: it blocks.
     assert_eq!(
         run.sequence()[2],
         (
@@ -1419,8 +1419,8 @@ fn a_dispatch_suppressed_by_a_stop_is_no_failure() {
         }
     }
     // The stop arrives during the poll at the settle deadline: the machine
-    // still hears a failed job with paper left and blocks, as before, and the
-    // log says why no job started and has the trigger's notice line.
+    // still hears a failed job with paper left and blocks, and the log says
+    // why no job started and has the trigger's notice line.
     let run = Scenario::until(30)
         .timing(Timing {
             poll: s(1),
@@ -1890,7 +1890,7 @@ fn the_notifiers_log_every_notice_and_post_what_their_mode_shows() {
         drop(dyn_log);
         assert_eq!(calls.lock().unwrap().len(), posts, "{mode:?}");
         let text = String::from_utf8(Arc::try_unwrap(log).ok().unwrap().into_inner()).unwrap();
-        // The log notifier in every mode, as before.
+        // The log notifier writes both notices in every mode.
         assert_eq!(text.matches("notice: ").count(), 2, "{mode:?}: {text}");
     }
 }

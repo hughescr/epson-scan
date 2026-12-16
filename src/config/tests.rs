@@ -136,8 +136,8 @@ fn value_error(text: &str) -> (String, String) {
 
 #[test]
 fn a_blank_check_that_is_not_ocr_pixels_or_show_through_is_an_unknown_value() {
-    // In the file and on the command line alike; the removed
-    // `show-through-strict` and `show-through-reread` are such words.
+    // In the file and on the command line alike; `show-through-strict` and
+    // `show-through-reread` are such words.
     for word in ["show-through-strict", "show-through-reread", "eyes"] {
         let (key, why) = value_error(&format!(r#"{{"blank_check": "{word}"}}"#));
         assert_eq!(key, "blank_check");
@@ -236,7 +236,7 @@ fn the_page_geometry_and_paper_size_reach_the_job_and_print_back() {
         assert_eq!(printed.page_geometry.as_deref(), Some(geometry));
         assert_eq!(printed.paper_size.as_deref(), Some(paper));
     }
-    // The keys they replace are gone: a typo-safe file refuses them.
+    // These keys are not known: a file that names one is refused.
     for old in ["scanner_deskew", "scanner_crop", "scanner_scan_length"] {
         let dir = Scratch::new("cfg-old");
         let at = home(&dir);
@@ -900,8 +900,8 @@ fn notify_has_three_modes_progress_is_on_unless_turned_off_and_flags_win() {
 
 #[test]
 fn a_file_printed_by_an_earlier_version_keeps_its_notices_off() {
-    // Version 1.0 printed every key with `"notify": false`, which then meant
-    // the default; it now means no notices. It has no `progress`.
+    // Version 1.0 printed every key, `"notify": false` among them, and no
+    // `progress`: `false` means no notices, and an absent `progress` is on.
     let dir = Scratch::new("cfg-old-print");
     let home = home(&dir);
     let current = load(&flags(&[]), Some(&home)).unwrap();
@@ -1392,7 +1392,7 @@ fn the_name_model_none_turns_naming_off_and_prints_back() {
 fn an_explicit_null_name_model_still_means_none_and_only_a_missing_key_is_apple() {
     let dir = Scratch::new("cfg-namenull");
     let home = home(&dir);
-    // What `--print-config` wrote before `apple` was the default: "no model".
+    // An explicit null, as an older `--print-config` wrote it: "no model".
     let old = Config::resolve(
         Raw::from_json(r#"{"name_model": null}"#).unwrap(),
         Some(&home),
@@ -1419,8 +1419,8 @@ fn an_explicit_null_name_model_still_means_none_and_only_a_missing_key_is_apple(
 fn an_old_printed_config_round_trips_with_naming_off() {
     let dir = Scratch::new("cfg-oldprint");
     let home = home(&dir);
-    // The printed form of the defaults before `apple` became the default:
-    // `name_model` null, the deadline 30.
+    // A printed form of the defaults with `name_model` null and the deadline
+    // 30.
     let mut old: serde_json::Value = serde_json::from_str(
         &Config::resolve(Raw::default(), Some(&home))
             .unwrap()

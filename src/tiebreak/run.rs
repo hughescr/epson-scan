@@ -408,7 +408,8 @@ pub struct Report {
 }
 
 /// Settle the disputes of `pages` with `tiers` in order (see the
-/// [module docs](super)). `images[i]` is page `i`'s JPEG. Pages without a
+/// [module docs](super)). `images[i]` is page `i`'s JPEG, as the readers saw
+/// it (show-through removed). Pages without a
 /// [`TextLayer`](crate::pipeline::TextLayer) are skipped. A page's changes are
 /// applied to it as each tier finishes, and its summary gets the tier's
 /// counts ([`PageSummary::tiebreak`](crate::pipeline::PageSummary::tiebreak))

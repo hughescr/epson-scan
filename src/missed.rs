@@ -34,7 +34,7 @@
 //!      or (decided with the witness) the witness band's reading holds its
 //!      text next to a mask token: no other witness can admit it then.
 //!    - `script`: a letter of a script other than Latin on a page whose
-//!      pass-1 words have none (mirrored show-through reads as Cyrillic).
+//!      pass-1 words have none.
 //!    - `fragment`: a piece of an adjacent pass-1 word on its row (its letters
 //!      and digits a substring of that word's, equal included), or a box that
 //!      touches a pass-1 word with no gap.
@@ -156,9 +156,7 @@ pub const DUPLICATE_SHARE: f64 = 0.10;
 const CROP_EDGE: f64 = 0.1;
 
 /// The `ink` gate: the share of the box's pixels that are ink. Heavier boxes
-/// (bled or smeared print) are where the second pass misreads: on the
-/// synthetic measurement set, the words added with a fill of 0.45 to 0.60
-/// were 70 right and 11 wrong.
+/// (smeared print) are where the second pass misreads.
 pub const INK_FILL: std::ops::RangeInclusive<f64> = 0.03..=0.45;
 /// The `ink` gate: the least share of the box's columns with ink.
 pub const INK_COLUMNS: f64 = 0.35;
@@ -282,7 +280,7 @@ pub enum Skip {
     /// A pass-1 word's box has an edge that is not finite.
     Geometry,
     /// The page's ink went past the detection's limits
-    /// ([`detect::MAX_RUNS`] and kin), or the crop budget was not free.
+    /// ([`detect::MAX_RUNS`] and kin).
     Budget,
     /// The run was stopped.
     Stopped,

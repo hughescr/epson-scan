@@ -24,7 +24,7 @@
 //! - `--negative`: instead, the sheets cut into fold-free bands (between and
 //!   beside the folds found, at least 12 mm from each, at least 50 mm
 //!   tall), and the folds found in those: each one is a false fold.
-//! - `--inject`: instead, marks drawn on every low-ink side (under 2000
+//! - `--inject`: instead, marks drawn on every low-ink side (at most 2000
 //!   dark pixels) over each of its folds across the feed (lines along the
 //!   fold, a full-width rule, strokes crossing it, a tick, a signature-like
 //!   curve, a dash, a dot, printed dashed and dotted lines on the crease's

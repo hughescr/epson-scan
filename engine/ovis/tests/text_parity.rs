@@ -8,7 +8,7 @@
 //! End to end, a job of pages with different patch grids, decoded together,
 //! gives each page exactly the tokens it gets when read alone.
 //!
-//! Needs the model in the LM Studio store and the dumps from
+//! Needs the model (`ovis_engine::default_model_dir`) and the dumps from
 //! `ref/ovis_ref.py dump --f32` (ARCHITECTURE.md, "Reproduce"); without
 //! the dumps the parity tests print `SKIPPED:` with those instructions
 //! (`OVIS_REQUIRE_REF=1` makes that a failure). The attention-kernel and

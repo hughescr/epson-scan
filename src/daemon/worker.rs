@@ -7,11 +7,13 @@
 //! on the synthetic pages, a process that had read six pages stayed at about
 //! 85 MB of footprint 35 s after the last read (70 MB of `malloc` memory and
 //! the model's neural-engine buffers, against 4 MB before), and no Vision
-//! call gives it back. The local engines' servers hold about 1 GB of model
-//! each. So everything a job loads lives in a worker process of its own,
+//! call gives it back. The local engines' servers load about 1 GB of model
+//! each, and `ovis-serve` peaks at 5.6 to 5.9 GB during a job. So everything
+//! a job loads lives in a worker process of its own,
 //! the same `scand` executable run as `scand worker`, and is given back by
 //! ending that process: the daemon ([`super::process_jobs`]) starts the
-//! worker when a job starts, sends it every job while it lives, and ends it
+//! worker at its own start and again when a job comes after the worker was
+//! released, sends it every job while it lives, and ends it
 //! once no job has run for the idle time (`idle_unload_seconds`). The engine
 //! servers are the worker's children and end with it.
 //!
@@ -68,9 +70,8 @@
 //!
 //! A job that abandoned a Vision read (its thread is stuck in Vision) or
 //! whose model failed its check reports that it needs a fresh process, and
-//! the worker ends: the daemon then restarts itself (as it did before there
-//! was a worker), and its start-up worker repairs the model and finishes the
-//! job from the spool. The job's pages stay in the spool meanwhile.
+//! the worker ends: the daemon then restarts itself, and its start-up worker
+//! repairs the model and finishes the job from the spool. The job's pages stay in the spool meanwhile.
 //!
 //! # The lines
 //!
@@ -183,7 +184,7 @@ impl FromWorker {
                         "interrupted": spool.to_string_lossy(),
                         "restart": restart,
                     });
-                    // Only when set: a clean pause's line is as it was.
+                    // Only when set: a clean pause's line has no `failed`.
                     if *failed {
                         line["failed"] = Value::Bool(true);
                     }

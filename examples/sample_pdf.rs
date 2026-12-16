@@ -4,7 +4,7 @@
 //! sample_pdf OUT.pdf PAGE.jpg WORDS.json [PAGE.jpg WORDS.json ...]
 //! ```
 //!
-//! `WORDS.json` is the output of `vision-words.swift`
+//! `WORDS.json` holds the lines of Vision's words
 //! (`{"lines":[{"words":[{"text","x","y","w","h"}]}]}`). Each entry of
 //! `lines` becomes one [`Line`] whose baseline and text height are fitted to
 //! its word boxes with [`Line::from_boxes`]. Vision sometimes splits one
@@ -46,7 +46,7 @@ impl<W: Write> Write for Counting<W> {
     }
 }
 
-/// The word groups of a `vision-words.swift` file, one per Vision line.
+/// The word groups of a words file, one per Vision line.
 fn read_groups(path: &str) -> Result<Vec<Vec<Word>>, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let json: Value = serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
@@ -78,7 +78,7 @@ fn read_groups(path: &str) -> Result<Vec<Vec<Word>>, String> {
         .collect()
 }
 
-/// The lines of a `vision-words.swift` file, each fitted from its word boxes.
+/// The lines of a words file, each fitted from its word boxes.
 /// With `merge`, fragments of one printed row become one line
 /// ([`scand::pipeline::rows::merge_rows`]; the whole page counts as one
 /// layout block here). A group with no usable word box is dropped (with a

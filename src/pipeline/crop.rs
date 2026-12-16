@@ -12,7 +12,8 @@
 //! of that page's rectangles, it returns one lossless PNG per rectangle. The
 //! real one ([`ImageIoCutter`]) decodes the page once through `ImageIO` and cuts
 //! every block from that one decode ([`crate::imageio`]); the crops come from
-//! the original scanner JPEG at full resolution, never from a downscaled copy.
+//! the page's JPEG as the run was given it, at full resolution, never from a
+//! downscaled copy.
 //! A cutter that is asked for a page's rectangles in one call cannot decode the
 //! page per block. Tests pass a fake cutter.
 //!
@@ -46,7 +47,7 @@
 //!
 //! [`strips`] cuts a block's rectangle into full-width strips of a few text
 //! lines for the readers that ask for them ([`crate::reader::StripPolicy`]).
-//! It is pure code on the block's pixels as scanned, which come from
+//! It is pure code on the block's own pixels, unpainted, which come from
 //! [`Cutter::cut_gray`]; each strip is then cut with its block's mask,
 //! painted on the whole block (its [`MaskedRect::frame`]).
 
@@ -311,7 +312,7 @@ pub trait Cutter: Sync {
     /// with a [`PageShape`], return the page cut to its rows and columns and
     /// scaled to its size, as a PNG. `Ok(None)` if `decide` answers `None`
     /// (the page is sent as it is). The default cannot, and fails: the page
-    /// is then sent as scanned.
+    /// is then sent as it is.
     ///
     /// # Errors
     /// Why the page could not be decoded, cut or encoded.

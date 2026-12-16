@@ -595,7 +595,7 @@ fn a_scan_error_after_a_stop_during_the_scan_is_told_once_and_a_clean_pause_not_
             other @ JobEnd::Done(_) => panic!("{failed}: not interrupted: {other:?}"),
         };
         assert_eq!(got, failed);
-        // The spool is left for recovery as before, its sides stored.
+        // The spool is left for recovery, its sides stored.
         let manifest =
             Manifest::from_json(&fs::read_to_string(spool.join(MANIFEST_NAME)).unwrap()).unwrap();
         assert_eq!(
@@ -782,8 +782,9 @@ fn an_unreachable_scanner_fails_the_job_and_leaves_no_spool() {
 
 #[test]
 fn the_geometry_and_diagnostic_request_settings_reach_the_para_request() {
-    // The scanner's geometry: deskew, crop, paper-end detection as asked,
-    // 14 in. scand's (`mac`, on A4): the whole frame, 3508 rows, no `PEDT`
+    // The scanner's geometry (`scanner`): deskew, crop and paper-end
+    // detection as asked, over the 14 in. frame (4200 rows). Scand's
+    // geometry (`mac`, on A4): the whole frame, 3508 rows, no `PEDT`
     // whatever `scanner_adf_flags` lists.
     for (geometry, head, acq) in [
         (

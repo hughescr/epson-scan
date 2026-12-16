@@ -673,7 +673,7 @@ fn the_command_lines_take_the_page_input_options() {
         args.extend_from_slice(extra);
         scand::scan::cli::parse_args(&os(&args))
     };
-    // Neither option: pages as scanned.
+    // Neither option: pages are not reshaped.
     assert_eq!(process(&[]).unwrap().readers[0].page_policy(), None);
     assert_eq!(scan(&[]).unwrap().readers[0].page_policy(), None);
     // Each alone, and both.

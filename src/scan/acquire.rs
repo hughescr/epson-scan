@@ -5,8 +5,8 @@
 //! # Scan parameters
 //!
 //! `PARA` is built by the codec ([`build_para`](crate::esci2::token::build_para))
-//! from [`scan_params_extra`], which follows `DESIGN.md` "ESC/I-2 session",
-//! step 6: feeder, duplex; the scanner's skew correction and crop only with
+//! from [`scan_params_extra`] (`DESIGN.md` "ESC/I-2 session", step 6):
+//! feeder, duplex; the scanner's skew correction and crop only with
 //! `page_geometry` `scanner` ([`PageGeometry`]); 24-bit colour; the
 //! scanner's own JPEG at [`JPEG_QUALITY`] unless set; the given resolution
 //! for both axes; 1 MiB blocks; an acquisition area 8.5 in wide and as long
@@ -21,9 +21,8 @@
 //!
 //! # Status
 //!
-//! The design asks for a status check before the scan. The session's `scan`
-//! begins with `STAT` and refuses to start on any device error, so that is
-//! the one status check (a second `STAT` would only repeat it): a paper-empty
+//! The session's `scan` begins with `STAT` and refuses to start on any
+//! device error, so that is the scan's one status check: a paper-empty
 //! error before any page started is [`ScanEnd::EmptyFeeder`], and nothing
 //! (`PARA`, `TRDT`, `IMG `) is sent.
 //!
@@ -35,9 +34,10 @@
 //! `Session::close` itself (and reports a failure of that as a warning: the
 //! pages are safe). A scan the scanner cancelled is answered with `CAN `
 //! first (the session does that); a `CAN ` that failed is a warning, by
-//! category, and the release goes on. It never leaks the session: every exit drops it, and a
-//! dropped open session sends `FIN ` and unlock too. A refused lock sends
-//! nothing more, because the scanner then holds nothing of ours.
+//! category, and the release goes on. It never leaks the session: every exit
+//! drops it, and a dropped open session sends `FIN ` and unlock too. A
+//! refused lock sends nothing more, because the scanner then holds nothing of
+//! ours.
 
 use std::io::{Read, Write};
 
@@ -52,7 +52,7 @@ use crate::spool::{Phase, Spool};
 use crate::trigger::Feeder;
 
 /// The scanner JPEG quality unless `scanner_jpeg_quality` says otherwise:
-/// 50 (`DESIGN.md` measured q95 at about 4.1 MB a side at 300 dpi).
+/// 50 (the scanner's q95 is about 4.1 MB a side at 300 dpi).
 pub const JPEG_QUALITY: u16 = 50;
 
 /// The scanner JPEG qualities the scan request can carry (`#JPGdNNN`), which

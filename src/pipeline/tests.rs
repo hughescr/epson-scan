@@ -726,8 +726,9 @@ fn fragments_of_one_row_in_one_block_merge_into_one_line() {
 
 #[test]
 fn fragments_on_one_row_in_different_blocks_stay_separate_lines() {
-    // Gap 100 px: wider than the block limit (80 px), narrower than the old
-    // merge limit (3 x 40 = 120 px).
+    // Gap 100 px: wider than the block limit (80 px), narrower than the row
+    // merge limit (3 x 40 = 120 px, `rows::same_row`), which only applies
+    // inside a block.
     let left = fragment("PHILADELPHIA PA", 100.0, 500.0, 8.0);
     let right_x = left.bounds.x + left.bounds.width + 100.0;
     let right = fragment("0 19255", right_x, 500.0, 8.0);

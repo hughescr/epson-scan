@@ -253,7 +253,7 @@ fn a_server_that_is_not_there_is_a_transport_error() {
     ));
 }
 
-// ---- A9: strict replies ----------------------------------------------------
+// ---- strict replies --------------------------------------------------------
 
 fn read_reply(body: String) -> Result<String, ReadError> {
     let (base, stub) = serve("200 OK", Some(body));

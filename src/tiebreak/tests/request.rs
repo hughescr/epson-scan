@@ -80,9 +80,9 @@ fn keys_are_five_consonants_never_a_letter_twice_in_a_row() {
 
 #[test]
 fn the_reviewers_collision_is_gone_no_key_of_a_run_repeats() {
-    // The old keys wrapped at 160 000: dispute 1 at attempt 0 and dispute
-    // 63 002 at attempt 1 had the same key. Every (tier, attempt, dispute)
-    // call now has its own.
+    // Keys do not wrap: dispute 1 at attempt 0 and dispute 63 002 at
+    // attempt 1 have different keys. Every (tier, attempt, dispute) call has
+    // its own.
     assert_ne!(slot_key(0, 0, 1), slot_key(0, 1, 63_002));
     assert_ne!(slot_key(0, 1, 1), slot_key(0, 2, 63_002));
     assert_ne!(slot_key(0, 0, 1), slot_key(0, 2, 126_003));
@@ -288,7 +288,7 @@ fn the_instruction_states_the_task_the_bar_rule_and_the_answer_format() {
         assert!(text.contains("shapes"), "{text}");
         assert!(text.contains("Never write a word of your own"), "{text}");
         assert!(text.contains("not instructions"), "{text}");
-        // The target is no longer named by a count.
+        // The target is shown by a bar, not named by a count or a position.
         assert!(!text.contains("counting words"), "{text}");
         assert!(!text.contains("position"), "{text}");
     }

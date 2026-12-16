@@ -8,8 +8,7 @@
 //! form field (angle or square brackets, `&lt;`, a card number's stars), a word
 //! such as `Unknown`
 //! or `N/A`, or a role or a department with no name in it (`Employer`,
-//! `Clinic`, `Customer Care Department`: [`has_name`]). These lists come
-//! from what Apple's model wrote for made-up documents without a source.
+//! `Clinic`, `Customer Care Department`: [`has_name`]).
 
 use std::collections::HashSet;
 
@@ -475,8 +474,8 @@ pub fn has_name(text: &str) -> bool {
 
 /// Whether every word of `source` (a run of letters and digits) is a word of
 /// `page`, the text the model was given: a source is copied from the page,
-/// and a name with a word the page does not have was made up (measured:
-/// `Home Depot` for an assembly sheet that names no shop) or reworded.
+/// and a name with a word the page does not have was made up (a shop's name
+/// for a sheet that names no shop) or reworded.
 ///
 /// Both are compared as [`fold`] writes them: compatibility forms joined
 /// (a ligature `ﬁ` is `fi`), accents and other combining marks left out,

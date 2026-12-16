@@ -5,28 +5,23 @@
 //!
 //! # Failure rules
 //!
-//! `DESIGN.md` "Document flow", "Failure rules", as implemented:
+//! The failure rules of `DESIGN.md`, as implemented:
 //!
-//! * "**Scanned pages are never lost.** The spool stays until the PDF is
-//!   saved." The spool is deleted only after the PDF is published (and not
-//!   even then with `--keep-spool`); on every failure before that it is kept
-//!   and its path is printed. The one exception is a job in which no side was
-//!   ever completed: there are no pages to lose, so the empty spool is
-//!   removed (unless `--keep-spool`).
-//! * "**Jam mid-document.** Keep the pages scanned so far. A side whose
-//!   transfer did not finish (no `pen` page end) is left out. Whether to
-//!   build a PDF from the kept pages and mark it incomplete, or to hold them
-//!   and append the rescanned pages, is open." The design leaves this open;
-//!   this command builds the PDF from the completed sides and names it
-//!   `... (incomplete)` by default (`--on-failure publish-partial`), or with
-//!   `--on-failure keep-spool` publishes nothing and keeps the spool and its
-//!   manifest for a later resume (resume is not built). The same applies to a
-//!   device error, a cancel, a stall and a lost connection: they differ only
-//!   in what [`JobResult`] reports about the scanner.
-//! * "**Reader or hosted-model failure.** A failed reader call costs only
-//!   that reading ... A failed filename call falls back to the default name."
-//!   That is the pipeline's behaviour, and for the filename the rule of
-//!   "Names" below.
+//! * **Scanned pages are never lost.** The spool is deleted only after the
+//!   PDF is published (and not even then with `--keep-spool`); on every
+//!   failure before that it is kept and its path is printed. The one
+//!   exception is a job in which no side was ever completed: there are no
+//!   pages to lose, so the empty spool is removed (unless `--keep-spool`).
+//! * **Jam mid-document.** A side whose transfer did not finish (no `pen`
+//!   page end) is left out. By default (`--on-failure publish-partial`) the
+//!   PDF is built from the completed sides and named `... (incomplete)`; with
+//!   `--on-failure keep-spool` nothing is published and the spool and its
+//!   manifest are kept. The same applies to a device error, a cancel, a stall
+//!   and a lost connection: they differ only in what [`JobResult`] reports
+//!   about the scanner.
+//! * **Reader or hosted-model failure.** That is the pipeline's behaviour:
+//!   a failed reader call costs only that reading. A failed filename call
+//!   falls back to the default name ("Names" below).
 //!
 //! # Names
 //!
@@ -63,8 +58,8 @@
 //!
 //! # Page geometry
 //!
-//! With `page_geometry` `mac` (as the job's manifest records it; a job from
-//! before the setting is `scanner`), every sheet is first placed on its
+//! With `page_geometry` `mac` (as the job's manifest records it; a manifest
+//! without the key reads as `scanner`), every sheet is first placed on its
 //! page ([`crate::pipeline::place`], `Job::place_sheets`): from then on the
 //! blank check, Vision, the readers and the page pictures read the rendered
 //! page, and a page stored as received shows the scanner's JPEG drawn
@@ -126,8 +121,10 @@
 //! its sheet are the bytes the decision judged. One line per sheet (its
 //! folds and time, or why it could not be judged) and one per face (the
 //! breakdown, the production count and what kept or dropped it), numbers
-//! only. A sheet it cannot judge is judged side by side as below; its
-//! failure never drops a side.
+//! only. A sheet whose decision fails keeps both faces; a sheet with a face
+//! under two inches across (when the removal is asked for or the faces
+//! differ in size) is outside the decision's domain and is judged side by
+//! side as below.
 //!
 //! Every other side is judged by the pixel rule of [`crate::blank`]
 //! on a downscaled gray copy, on up to [`Settings::workers`] threads within a
@@ -1009,8 +1006,8 @@ impl Job<'_, '_> {
         }
     }
 
-    /// With `page_geometry` `mac` (as the job's manifest records it; a job
-    /// from before the setting is `scanner`): every sheet of the completed
+    /// With `page_geometry` `mac` (as the job's manifest records it; a
+    /// manifest without the key reads as `scanner`): every sheet of the completed
     /// sides placed on its page ([`place::place_sheets`]; the two faces of
     /// a sheet that pairs, [`crate::spool::sheet_pairs`], together, any
     /// other side alone), a few sheets at a time. One line per sheet:
@@ -1333,7 +1330,7 @@ impl Job<'_, '_> {
         if self.stopping() {
             return Ok(Checked::default());
         }
-        // The sides judged alone, as before the joint decision.
+        // The sides judged alone: those the sheet pass did not decide.
         let decided: Vec<usize> = joint_sheets
             .iter()
             .flat_map(|s| [s.front, s.back])

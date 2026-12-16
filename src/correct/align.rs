@@ -1,10 +1,10 @@
 //! Word-level alignment of a model reading against a span of Vision words.
 //!
-//! A port of the prototype's `align.ts` (`alignWords`, `charDistance`,
-//! `lineChangeRatio`, `tokens`), extended with merge and split operations,
-//! [`Aligner::align_lines`], which aligns against Vision lines taken in an
-//! order other than Vision's, and [`Aligner::anchor`], which finds where one
-//! block of Vision lines sits in a reading.
+//! [`Aligner::align`] aligns a reading end to end against a span of Vision
+//! words and has merge and split operations; [`Aligner::align_lines`] aligns
+//! against Vision lines taken in an order other than Vision's, and
+//! [`Aligner::anchor`] finds where one block of Vision lines sits in a
+//! reading.
 //!
 //! # Cost model
 //!
@@ -20,13 +20,11 @@
 //! A substitution therefore costs between 1 and 2, always less than the 4 of
 //! a delete plus an insert, and the more alike two words are the cheaper the
 //! substitution: "B-l" pairs with "B-1" (cost 1.33) rather than becoming a
-//! deletion and an insertion. Lengths and distances count `char`s (the
-//! prototype counted UTF-16 units, which only differs outside the Basic
-//! Multilingual Plane). Words are compared after trimming surrounding
-//! whitespace; nothing else is folded.
+//! deletion and an insertion. Lengths and distances count `char`s. Words are
+//! compared after trimming surrounding whitespace; nothing else is folded.
 //!
 //! When costs tie, the traceback prefers a pair (equal or substituted), then
-//! a Vision deletion, then a reading insertion, exactly as the prototype did.
+//! a Vision deletion, then a reading insertion.
 
 use super::CorrectError;
 use std::ops::Range;
@@ -102,8 +100,8 @@ pub fn char_distance(a: &str, b: &str) -> usize {
 
 /// Fraction of characters that differ between two texts, from 0 to 1.
 ///
-/// Kept from the prototype as a measuring utility. The guardrail in
-/// [`correct`](super::correct) works on words instead.
+/// A measuring utility; the guardrail in [`correct`](super::correct) works on
+/// words instead.
 #[must_use]
 pub fn line_change_ratio(a: &str, b: &str) -> f64 {
     let longest = a.chars().count().max(b.chars().count()).max(1);

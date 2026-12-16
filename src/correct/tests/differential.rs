@@ -1,7 +1,7 @@
 //! The differential test: the current [`correct_with_layout`] and
-//! [`decide_word`] against the frozen copy of `main`'s logic
-//! ([`super::reference`]), over generated pages and reading sets and over
-//! every counterexample the reviews of earlier designs found.
+//! [`decide_word`] against the frozen reference logic ([`super::reference`],
+//! called `main` in these comments), over generated pages and reading sets,
+//! among them small tables read in another order.
 //!
 //! What must hold, word by word, through the pipeline's real decision
 //! function:
@@ -32,7 +32,7 @@
 //! the one permitted divergence, asserted precisely: every case is also run
 //! through the same code with the rule off
 //! ([`correct_without_fill_rule`](crate::correct::correct_without_fill_rule),
-//! the behaviour before the rule), and the two outcomes must be equal
+//! the behaviour without the rule), and the two outcomes must be equal
 //! (readings set aside, class-B readings, insertions, regroups, every vote
 //! with its flags, every decision) except that a vote may be `Same` where
 //! the rule-off vote is a different text that [differs from Vision's word
@@ -188,7 +188,7 @@ pub(super) struct Compared {
     pub(super) reference: Vec<Fate>,
     /// The current code's.
     pub(super) current: Vec<Fate>,
-    /// The current code's with the fill-equal rule off (as before the rule).
+    /// The current code's with the fill-equal rule off.
     pub(super) parent: Vec<Fate>,
     /// Per word: a vote on it is `Same` by the fill-equal rule alone.
     pub(super) fill_same: Vec<bool>,

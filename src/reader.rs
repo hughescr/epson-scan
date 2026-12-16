@@ -1,17 +1,21 @@
-//! Readers: language models that transcribe an image blind.
+//! Readers: language models that transcribe an image on their own.
 //!
 //! A [`Reader`] gets the bytes of one image and returns its text as plain
-//! text, or an error. It never sees Apple Vision's text (see
-//! [`correct`](crate::correct): blind readings are the point). Readers are
-//! `Send + Sync` and are called from a bounded pool of threads (see
-//! [`pipeline`](crate::pipeline)); a reader that fails costs its own reading
-//! of that image and nothing else.
+//! text, or an error. What it returns is its own reading of the image, which
+//! [`correct`](crate::correct) compares with Apple Vision's. No reader's
+//! output depends on Vision's text: `engine:paddle` never sees it, and
+//! `engine:ovis` is given each page's Vision text only as a hint for
+//! speculative decoding ([`PageHint`]), which does not change its output.
+//! Readers are `Send + Sync` and are called from a bounded pool of threads
+//! (see [`pipeline`](crate::pipeline)); a reader that fails costs its own
+//! reading of that image and nothing else.
 //!
 //! # Scope
 //!
 //! Each reader has a [`Scope`], which says what one call reads:
 //!
-//! - `page`: the whole page image (the scanner's JPEG), one call per page.
+//! - `page`: the whole page image as the pipeline places it (with
+//!   show-through removed when the job removes it), one call per page.
 //! - `block`: a lossless crop of one layout block, one call per block, with
 //!   the reading anchored to that block's words only.
 //!
@@ -81,8 +85,8 @@ use std::time::{Duration, Instant};
 
 use endpoint::{Endpoint, EndpointError};
 
-/// How long one call may take before it is abandoned. Default for both
-/// readers.
+/// How long one call may take before it is abandoned. Default for every
+/// reader.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The shortest per-call timeout `--reader-timeout` accepts, in seconds.
@@ -475,7 +479,7 @@ pub struct StripPolicy {
 /// opt-in input policy of `engine:ovis`, see [`crate::pipeline::compact`]):
 /// the pipeline sends the reshaped page, which only the reading of the page
 /// is made from (a reading is plain text, so nothing maps back to the
-/// scan). A page the policy cannot safely reshape is sent as scanned.
+/// scan). A page the policy cannot safely reshape is sent unreshaped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PagePolicy {
     /// Crop the page to its ink and shrink its blank bands.
@@ -535,14 +539,14 @@ pub trait Reader: Send + Sync {
 
     /// Whether this batch reader of `block` scope reads strips of a block
     /// instead of the block (an opt-in input policy of `engine:paddle`).
-    /// `None` (the default): one item per block crop, as always.
+    /// `None` (the default): one item per block crop.
     fn strip_policy(&self) -> Option<StripPolicy> {
         None
     }
 
     /// Whether this batch reader of `page` scope wants its pages reshaped
     /// (an opt-in input policy of `engine:ovis`). `None` (the default): the
-    /// page is sent as scanned, and is queued before Vision answers (a
+    /// page is sent unreshaped, and is queued before Vision answers (a
     /// reader that [wants hints](Self::wants_hints) may then wait for them
     /// in its call).
     fn page_policy(&self) -> Option<PagePolicy> {
@@ -658,9 +662,10 @@ pub enum ReadError {
     /// The image for the call could not be made (a block crop that could not
     /// be cut); no call was sent.
     Image(String),
-    /// The server stopped before the model finished (`finish_reason` other
-    /// than `stop`, such as `length`): the text is cut off, so none of it is
-    /// used.
+    /// The model stopped before it finished: an OpenAI-compatible server
+    /// gave a `finish_reason` other than `stop` (such as `length`), or a
+    /// local engine reported the item as `truncated` (its token limit). The
+    /// text is cut off, so none of it is used and the item fails alone.
     Truncated(String),
     /// The reply is larger than the reader accepts, in bytes.
     TooLarge(u64),
@@ -749,7 +754,7 @@ impl Error for ReadError {}
 /// Why a reader spec could not be used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpecError {
-    /// Not `claude:`, `openai:` or `lmstudio:`.
+    /// Not `claude:`, `openai:`, `lmstudio:` or `engine:`.
     Unknown(String),
     /// The model (or, for `openai:`, the `#<model>` part) is missing.
     MissingModel(String),
@@ -1124,7 +1129,7 @@ pub fn parse_spec_with_engines(
 /// `lmstudio:ovisocr2-mlx`: an LM Studio model id is a name that LM Studio
 /// chose and cannot be traced to a model directory, so whether the two are
 /// the same weights is not knowable, and the family decides. Two
-/// OpenAI-compatible readers of one family are still allowed, as before.
+/// OpenAI-compatible readers of one family are allowed.
 ///
 /// # Errors
 /// [`SpecError::Duplicate`] naming the first repeated pair.

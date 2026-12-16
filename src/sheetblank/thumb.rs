@@ -6,12 +6,10 @@
 //! explained pixels lifted to paper) go through the same weights in one
 //! pass, so their thumbnails differ only where the frames do.
 //!
-//! Why this kernel: on 18 real placed pages (two folded sets) the
-//! thumbnail `CoreGraphics` makes for the blank rule
-//! ([`crate::imageio::DecodedImage::thumbnail_gray`]) differs from a
-//! Catmull-Rom downscale of the same page by 1.1 to 2.2 levels a pixel on
-//! average and has nearly the same dark pixels (for instance 1265 / 1239,
-//! 506 / 476, 16 / 12); an area mean differs by 1.5 to 2.7 levels.
+//! Why this kernel: it reproduces the thumbnail `CoreGraphics` makes for the
+//! production blank rule
+//! ([`crate::imageio::DecodedImage::thumbnail_gray`]), so the dark pixels
+//! counted here are nearly those the production rule counts.
 
 #![allow(
     clippy::cast_precision_loss,

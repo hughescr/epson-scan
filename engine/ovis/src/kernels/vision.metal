@@ -473,10 +473,8 @@ kernel void vit_attention(device const T* Q [[buffer(0)]],
     template [[host_name(NAME)]] kernel void vit_attention<T, QF, BK>(                         \
         device const T*, device const T*, device const T*, device float*, constant AttnParams&, \
         uint3, uint, ushort, ushort);
-// Measured on one page (31824 patches, M3 Max, f16), GPU s per block:
-// QF=1/BK=32 0.322, QF=2/BK=32 0.295, QF=2/BK=64 0.450, QF=1/BK=64 0.331;
-// MLX's fused bf16 attention on the same shape in the same window: 0.290.
-// f32 with QF=2 needs 34 KiB of threadgroup memory (limit 32 KiB).
+// f32 with QF=2 would need 34 KiB of threadgroup memory (limit 32 KiB), so
+// f32 uses QF=1; f16 uses QF=2.
 VIT_ATTENTION("vit_attention_f32", float, 1, 32)
 VIT_ATTENTION("vit_attention_f16", half, 2, 32)
 

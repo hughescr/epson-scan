@@ -1,7 +1,7 @@
 //! Where the time goes while pages are fed: the measurement behind the
 //! `timings: feeding` line of a job.
 //!
-//! The session wraps the caller's [`ScanSink`] in a [`FeedMeter`] for the
+//! The session wraps the caller's [`ScanSink`] in a `FeedMeter` for the
 //! length of a scan. Every `IMG ` poll costs a handful of `Instant::now()`
 //! calls and a few additions; nothing is allocated per poll and nothing is
 //! logged. A [`FeedStats`] comes out at the end, and its [`Display`] is the
@@ -23,8 +23,8 @@
 //! * **Storing**: the time inside every sink call, `side_started`, `data` and
 //!   `side_ended` alike. The `data` calls are made from inside the data read,
 //!   so they are taken out of the receive time and counted here.
-//! * **Idle**: the time inside the caller's idle hook (production: a 50 ms
-//!   sleep after a poll with no data).
+//! * **Idle**: the time inside the caller's idle hook (production: the
+//!   configured wait after a poll with no data, none by default).
 //! * **Wall**: from just before the first `IMG ` request to the moment the
 //!   polling loop exits, which is after the reply that ends the job (or the
 //!   error that ends it), so the idle waits and replies that follow the last

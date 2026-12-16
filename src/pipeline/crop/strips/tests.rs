@@ -246,9 +246,9 @@ fn a_dark_background_is_not_looked_at() {
 
 #[test]
 fn a_grey_stroke_across_the_gap_blocks_the_cut() {
-    // Level 220 on white: darker than the old margin of 40 saw (215), and
-    // darker than the margin of 16 (239). A stroke that crosses a gap and
-    // runs two rows beyond it is not a rule.
+    // Level 220 on white: darker than the margin of 16 below the background
+    // (239). A stroke that crosses a gap and runs two rows beyond it is not a
+    // rule.
     let (ink, height) = lines(8, 10);
     let crossing = |level: u8| {
         let mut gray = image(height as u32, &ink);
@@ -292,7 +292,7 @@ fn a_rule_that_a_mask_paints_in_part_is_no_rule_so_strips_are_planned_unpainted(
     // paints it. Painted, the rule is broken within a line of each gap that
     // a cut is tried in (before lines 4, 3 and 5) and is ink in the gaps:
     // the block would not be cut. This is why the pipeline plans the strips
-    // on the page as scanned and paints only the strips it cuts.
+    // on the page's own pixels and paints only the strips it cuts.
     let (ink, height) = lines(8, 10);
     let ruled = paint(&image(height as u32, &ink), 100..102, 0..height, 0);
     assert_eq!(plan(&ruled, &bands(&ink), 4, 99), [0..80, 80..height]);
@@ -342,8 +342,8 @@ fn stacked_stems_with_a_descender_are_text_not_a_rule() {
     for rows in &ink {
         gray = paint(&gray, 100..102, rows.clone(), 0);
     }
-    // The stems alone are half of the rows: by the old rule (a column inked
-    // in half the rows is a rule) the column was ignored.
+    // The stems alone are half of the rows, yet the column is no rule: a
+    // rule is inked without a break over the whole gap.
     let stems: usize = ink.iter().map(Range::len).sum();
     assert!(stems * 2 >= height);
     for k in 1..8 {

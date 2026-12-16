@@ -318,8 +318,7 @@ fn a_long_number_on_the_page_reaches_the_prompt_and_a_title_with_it_is_accepted(
     assert!(!seen[0].text.contains('#'), "{}", seen[0].text);
     assert!(!seen[0].system.contains("masked"), "{}", seen[0].system);
     // The escape of `<` and `>` is said in the user message only: said in the
-    // instructions too, Apple's model wrapped its answers in `&lt;` and `&gt;`
-    // for 5 of 77 made-up documents.
+    // instructions too, a model wraps its answers in `&lt;` and `&gt;`.
     assert!(!request::SYSTEM.contains("&lt;"));
     assert!(!request::SYSTEM_TASK.contains("&lt;"));
     assert!(request::USER_HEAD.contains("&lt;"));
@@ -339,7 +338,7 @@ fn the_instructions_allow_an_identifying_number_but_no_date() {
         ] {
             assert!(instructions.contains(needle), "{needle:?}");
         }
-        // ... no kind of number is forbidden any more ...
+        // ... no kind of number is forbidden ...
         assert!(!instructions.contains("identity numbers"), "{instructions}");
         assert!(!instructions.contains("account, policy"), "{instructions}");
         // ... and a date never is: the file name begins with one.
@@ -537,7 +536,7 @@ fn apples_two_lines_are_read_with_or_without_labels() {
             "Title: Change to Branch Hours\nSource: Northgate Federal Savings",
             pair("Change to Branch Hours", Some("Northgate Federal Savings")),
         ),
-        // Measured forms: no labels, trailing spaces, an empty source.
+        // Forms a model writes: no labels, trailing spaces, an empty source.
         (
             "Change to branch hours  \nNorthgate Federal Savings",
             pair("Change to branch hours", Some("Northgate Federal Savings")),
@@ -981,7 +980,7 @@ fn a_generic_titles_source_is_kept_and_the_log_line_says_generic() {
         "source: short form, 36 to 32 characters; title: 9 characters, generic"
     );
     // A title that is not generic, beside the same source: 45 characters,
-    // and the source is left out as before.
+    // and the source is left out.
     let reply = r#"{"title":"Savings Statement","source":"The Lakeshore Community Credit Union"}"#;
     let model = Scripted::answering(reply);
     let namer = model.namer();

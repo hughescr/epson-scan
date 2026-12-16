@@ -1,9 +1,8 @@
 //! Unit tests for the correction core.
 //!
-//! Groups: the aligner (a one-for-one port of the prototype's `align.test.ts`,
-//! then splits, merges, insertions, deletions), votes and decisions, the
-//! guardrail, input errors, and a property-style test with a hand-rolled
-//! deterministic generator.
+//! Groups: the aligner (basic alignments, then splits, merges, insertions,
+//! deletions), votes and decisions, the guardrail, input errors, and a
+//! property-style test with a hand-rolled deterministic generator.
 
 use super::*;
 use std::fmt;
@@ -69,7 +68,7 @@ fn cand(text: Option<&str>, sources: &[Source]) -> Candidate {
 
 const B1_LINE: &str = "Complete Template B-l to support the changes you made with";
 
-// ---- aligner: port of align.test.ts --------------------------------------
+// ---- aligner: basic alignments --------------------------------------------
 
 #[test]
 fn align_port_identical_lines_are_all_same() {

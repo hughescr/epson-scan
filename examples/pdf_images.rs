@@ -25,11 +25,13 @@
 //! (numbers only), then the run's summary line.
 //!
 //! Environment overrides of [`scand::pageimage::Params`]: `BG_DPI`, `BG_Q`,
-//! `INK_DPI`, `PIC_Q`, `RQ`, `HALO`, `K`, `RADIUS`, `FRINGE` (the guard's
+//! `INK_DPI`, `PIC_Q`, `INKS` (the most ink colours), `MERGE` (ink colours
+//! closer than this are one), `RQ`, `HALO`, `K`, `RADIUS`, `FRINGE` (the guard's
 //! colour scale; not in `PIPELINE` mode), `OUTSIDE` (a contrast, or
 //! `none`), `JPX=0` (JPEG only; not in `PIPELINE` mode), `EDGE` (a
 //! `--pdf-edges` setting, `sharp`, `soft` or `soft2`, or `soft8`; in
-//! `PIPELINE` mode too). `LEVELS` (default `layered,recompressed,original`).
+//! `PIPELINE` mode too). `WORKERS` (`PIPELINE` mode: reader calls in flight,
+//! 4 by default). `LEVELS` (default `layered,recompressed,original`).
 //! `REPORT=1` adds a last column, the guard's measures in full (every
 //! number as stored, for comparing two builds bit for bit).
 

@@ -17,11 +17,11 @@
 //!
 //! ```sh
 //! ./install.sh --home "$H" --no-download --no-sign
-//! S="$H/Library/Application Support/scand"
-//! mkdir -p "$H/m" && cp "$S/bin/scand" "$H/m/scandm" && cp "$S/bin/scand-apple-name" "$H/m/"
+//! A="$H/Applications/Scand.app/Contents/MacOS"
+//! mkdir -p "$H/m" && cp "$A/scand" "$H/m/scandm" && cp "$A/scand-apple-name" "$H/m/"
 //! HOME="$H" "$H/m/scandm" doctor --repair          # another name: its own Vision model
 //! cargo test --release --lib --no-run              # then run the test binary itself:
-//! HOME="$H" SCAND_MEASURE_BIN="$H/m/scandm" SCAND_MEASURE_ENGINES="$S/engines" \
+//! HOME="$H" SCAND_MEASURE_BIN="$H/m/scandm" SCAND_MEASURE_ENGINES="$A" \
 //! SCAND_MEASURE_PAGES="$DIR/pages" target/release/deps/scand-<hash> \
 //!     measure_idle_unloading --ignored --nocapture
 //! ```

@@ -3,7 +3,7 @@
 //! folder of raw scanner frames, judged by Apple Vision: numbers only.
 //!
 //! ```text
-//! clean_readers --input DIR [--dpi 300] [--set NAME] [--blank 3,18] [--out DIR] [--no-vision]
+//! clean_readers --input DIR [--dpi 300] [--set NAME] [--blank 3,18] [--out DIR] [--pages] [--no-vision]
 //! ```
 //!
 //! `DIR` holds `side-NNNN.jpg` frames as the scanner sent them (deskew and
@@ -31,9 +31,10 @@
 //! Per sheet a `SHEET` line: where its map came from and the milliseconds
 //! of the joint decision alone, of the decision with the removal, of the
 //! removal itself and of lifting, rendering and encoding the cleaned
-//! pages. With `--out DIR`, the lost words not matched to a ghost are cut
-//! (as scanned and cleaned) into `DIR`: they show the documents, so write
-//! them only to a private folder.
+//! pages. With `--out DIR`, the lost words not matched to a ghost and the
+//! gained words are cut (as scanned and cleaned) into `DIR`, and with
+//! `--pages` also each face's page as scanned and cleaned: they show the
+//! documents, so write them only to a private folder.
 //!
 //! Prints only numbers and the folder's name: nothing a page says.
 

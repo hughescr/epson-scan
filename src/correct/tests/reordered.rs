@@ -1,6 +1,6 @@
-//! Class-B readings: the cases the reviews of earlier designs found, each
-//! decided as `main` decides it or more conservatively, and what a class-B
-//! reading may do.
+//! Class-B readings: pages and reading sets that each must be decided as
+//! `main` (the frozen reference) decides them or more conservatively, and
+//! what a class-B reading may do.
 
 // Slices of one line or one block are what these tests mean.
 #![allow(clippy::single_range_in_vec_init)]
@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use super::differential::{Compared, Fate, Page, Scope, compare, reading};
 use super::*;
 
-/// One page and reading set from the reviews.
+/// One named page and reading set.
 struct Case {
     name: &'static str,
     /// `|` is a block break, `/` a line break.
@@ -526,7 +526,7 @@ fn the_tables_of_a_class_b_attempt_are_refused_before_anything_is_copied() {
     assert_eq!(ops, [Op::Same { v: 0, h: 0 }]);
 }
 
-// ---- the reviewer's inputs, through `decide_word` -----------------------------------
+// ---- more inputs, through `decide_word` -----------------------------------------------
 
 /// The words that end up changed or held by `c`'s decisions, and the words
 /// disputed: no word may be replaced, held or held as dissimilar in these.

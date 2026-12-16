@@ -532,7 +532,9 @@ mod tests {
         1003520.min(((w * h) as f64 * s * s).round() as usize).max(1)
     }
 
-    /// `smart_resize` before the `--scale` fix, for the no-override sweep.
+    /// `smart_resize` without the one-cell floor on the `max_pixels` cap and
+    /// with `min_pixels` applied only when the cap did not: the reference for
+    /// the no-override sweep.
     fn legacy_smart_resize(height: usize, width: usize, min_pixels: usize, max_pixels: usize) -> (usize, usize) {
         let f = FACTOR as f64;
         let (mut h, mut w) = (height as f64, width as f64);
@@ -560,8 +562,8 @@ mod tests {
 
     #[test]
     fn no_override_matches_legacy_wherever_legacy_was_valid() {
-        // Sizes 1..2000 step 7 plus extremes, at the model's bounds: the fix
-        // may only change results that had a zero side.
+        // Sizes 1..2000 step 7 plus extremes, at the model's bounds:
+        // `smart_resize` may differ only where the reference has a zero side.
         let sizes: Vec<usize> = (1..2000).step_by(7).chain([2545, 3328, 4000, 4096, 10000, 17000, 19000, 40000]).collect();
         let mut changed = 0;
         for &h in &sizes {
@@ -575,7 +577,7 @@ mod tests {
                 }
             }
         }
-        // 28 x 40000 and the like were zero-sided before; keep the sweep honest.
+        // 28 x 40000 and the like are zero-sided in the reference; keep the sweep honest.
         assert!(changed > 0);
     }
 
@@ -596,7 +598,7 @@ mod tests {
 
     #[test]
     fn ordinary_sizes_without_override_are_unchanged() {
-        // Captured from smart_resize before the --scale fix, with the model's bounds.
+        // Expected sizes at the model's bounds.
         let table = [
             ((28, 28), (336, 336)),
             ((30, 30), (336, 336)),
@@ -632,7 +634,7 @@ mod tests {
 
     #[test]
     fn scaled_crops_keep_whole_cells() {
-        // The 145x49 and 435x53 crops that panicked under --scale 0.5.
+        // Small crops (145x49 and 435x53) under --scale keep whole cells.
         for (h, w) in [(49, 145), (53, 435)] {
             for s in [0.5, 0.25] {
                 let (rh, rw) = smart_resize(h, w, 112896, scaled_max(h, w, s));
@@ -670,7 +672,7 @@ mod tests {
 
     #[test]
     fn scaled_crash_crops_preprocess() {
-        // The crops that panicked with `capacity overflow` at --scale 0.5.
+        // Small crops under --scale preprocess to whole-cell grids.
         let (a, b) = (flat(145, 49), flat(435, 53));
         for (img, want) in [(&a, Grid { gh: 14, gw: 42 }), (&b, Grid { gh: 10, gw: 70 })] {
             for s in [0.5, 0.25] {
@@ -902,7 +904,7 @@ mod tests {
     fn accepted_targets_never_exceed_max_pixels() {
         let model_max = 1003520;
         let mut checked = 0;
-        // Beyond about 1280:1 the one-cell floor used to push the target over the cap (28 x 40000: 1,059,968 px).
+        // Beyond about 1280:1 a one-cell floor on the short side would push the target over the cap.
         let far = [(28, 40_000), (30, 40_000), (1, 40_000), (20, 39_000), (28, 5600), (40, 8000), (200, 40_000), (6250, 40_000)];
         for (short, long) in extreme_sizes().into_iter().chain(far).chain([(15811, 15811)]) {
             for (h, w) in [(short, long), (long, short)] {

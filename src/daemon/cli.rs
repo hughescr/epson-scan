@@ -1,5 +1,5 @@
-//! The command `scand daemon` (`scand install`, which sets it up as a
-//! `LaunchAgent`, is in [`crate::install`]).
+//! The command `scand daemon` (`scand install`, which installs `Scand.app`
+//! and its login job, is in [`crate::install`]).
 //!
 //! ```text
 //! scand daemon [--config FILE] [--print-config] [--observe-only] [--duration SECS]
@@ -23,7 +23,7 @@
 //!              [--name-input image+text|text]
 //!              [--keep-spool] [--on-failure publish-partial|keep-spool]
 //!              [--blank-check show-through|ocr|pixels]
-//!              [--blank-threshold X] [--strict]
+//!              [--blank-threshold X] [--strict] [--allow-damaged-vision]
 //! ```
 //!
 //! The settings of `daemon` are those of `scand scan` and `scand process`

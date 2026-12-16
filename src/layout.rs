@@ -99,12 +99,11 @@
 //! - the reference block at the right is 503 px (11 `m`) from the address
 //!   fragment at the left.
 //!
-//! [`Options::vertical_gap_factor`] is the one default tuned away from the
-//! specified 1.0 to 0.8: at 1.0 the 43 px gap (0.98 `m`) joins the sender
-//! heading to the address line. Any value between 0.35 and 0.97 reproduces
-//! the page; 0.8 leaves room for looser line spacing (a 1.5 spaced paragraph
-//! has gaps of about 0.7 `m`) and for a few pixels of box noise. The other
-//! constants keep their specified values, which sit well inside the clusters.
+//! [`Options::vertical_gap_factor`] is 0.8 and not 1.0: at 1.0 the 43 px gap
+//! (0.98 `m`) joins the sender heading to the address line. Any value between
+//! 0.35 and 0.97 reproduces the page; 0.8 leaves room for looser line spacing
+//! (a 1.5 spaced paragraph has gaps of about 0.7 `m`) and for a few pixels of
+//! box noise. The other defaults sit well inside the clusters.
 //!
 //! # Known limits
 //!

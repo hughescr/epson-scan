@@ -3,8 +3,8 @@
 //! The steps, on the page's grey pixels ([`detect`]):
 //!
 //! 1. **Ink** is a pixel clearly darker than the mean of its neighbourhood
-//!    (a square window of 1.5 median line heights, at least 10 pixels, each
-//!    side): darker by more than 16 grey levels and below 225. The mean is a
+//!    (a square window reaching 1.5 median line heights, at least 10 pixels,
+//!    to each side of the pixel): darker by more than 16 grey levels and below 225. The mean is a
 //!    running box sum, one column of sums and one row at a time, so the page
 //!    needs no integral image.
 //! 2. **Rulings** are runs of ink at least 4 line heights (at least 60
@@ -27,8 +27,7 @@
 //!
 //! The line height is the median height of the pass-1 words taller than 4
 //! pixels, or the page height / 110 on a page without words, clamped to 12 to
-//! 120 pixels. The constants are those of the experiment that measured the
-//! second pass (`x-reread`, 362 synthetic pages).
+//! 120 pixels.
 //!
 //! [`detect`] also returns the page's ink with the rulings taken out, as one
 //! bit per pixel ([`InkMask`]), for the ink gate of [`super`].
@@ -156,7 +155,7 @@ impl Area {
         x >= self.x0 && x <= self.x1 && y >= self.y0 && y <= self.y1
     }
 
-    /// The experiment's overlap rule: the shared area is at least 30 % of the
+    /// The overlap rule of the stage: the shared area is at least 30 % of the
     /// smaller box, or either box's centre lies in the other.
     #[must_use]
     pub fn overlaps(&self, other: &Self) -> bool {

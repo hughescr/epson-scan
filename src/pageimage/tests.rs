@@ -1343,7 +1343,7 @@ fn the_reading_check_sends_a_misread_page_down_a_level_and_reads_it_again() {
         (Some(1), 1)
     );
     // Reads the layered page differently and cannot read the recompressed
-    // one (Vision read drawings before): the scan.
+    // one (it read the layered drawings, so it is not down): the scan.
     let unread_jpeg = |files: &[Vec<u8>], _: Option<&AtomicBool>| {
         files
             .iter()

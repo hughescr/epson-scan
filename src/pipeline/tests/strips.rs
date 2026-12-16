@@ -1,7 +1,7 @@
 //! Strips in the pipeline: a batch reader that asks for them
 //! ([`StripPolicy`]) reads each block as strips, one batch item each; the
 //! block's reading is the strips' readings in order; every other reader, and
-//! a run with no policy, is as it was. Fake readers and a fake cutter that
+//! a run with no policy, reads each block whole. Fake readers and a fake cutter that
 //! can read the pixels of the lines of [`two_columns`]; no model, no Vision.
 
 use super::batch::Shared;

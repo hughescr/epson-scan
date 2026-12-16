@@ -5,8 +5,9 @@
 //! the characters of a fill run is a `Same` vote (module docs of
 //! [`correct`](super), "Comparison rules"). Nothing is ever split, dropped,
 //! rewritten or deleted because of fill. The rest of the module (the run
-//! definition over words, [`parts`], [`is_fill`]) is the tokenisation
-//! `tools/panel` uses; the correction does not use it.
+//! definition over words, [`parts`], [`is_fill`]) is the tokenisation the
+//! tiebreaker's candidates, the missed-text check and `tools/panel` use; the
+//! correction does not use it.
 //!
 //! # Fill characters
 //!
@@ -248,8 +249,8 @@ impl Part {
 /// character of every word is in exactly one part, except the spaces inside
 /// a fill run that a word's own whitespace makes. A word with no fill run is
 /// one text part, the whole word; a word wholly inside a fill run has no
-/// text part. Linear in the characters. The panel's tokenisation; the
-/// correction does not use it.
+/// text part. Linear in the characters. Used by the tiebreaker and the panel,
+/// not by the correction.
 #[must_use]
 pub fn parts<S: AsRef<str>>(words: &[S]) -> Vec<Part> {
     // Every character as (word, byte offset, char), with a virtual space

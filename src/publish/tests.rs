@@ -294,7 +294,7 @@ fn a_fresh_private_dir_is_new_or_empty_and_owner_only() {
     assert!(create_fresh_private_dir(&dir.path("link")).is_err());
 }
 
-// ---- exactly-once publication (secfix item 5) and durability (item 6) -----------------------------
+// ---- exactly-once publication and durability -------------------------------------------------
 
 #[test]
 fn in_the_hard_link_fallback_a_successful_link_is_publication_even_if_the_old_name_stays() {

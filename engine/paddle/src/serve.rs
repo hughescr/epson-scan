@@ -45,9 +45,8 @@ pub struct Options {
 pub const MAX_MIN_PIXELS: u64 = 112_896;
 
 /// The optional request options this server accepts, listed in its hello as
-/// `options` (a server from before the list existed has none). A client that
-/// relies on one checks for it, so that an older server is not sent a request
-/// it would refuse.
+/// `options`. A client that relies on one checks for it, so that a server
+/// without it is not sent a request it would refuse.
 pub const HELLO_OPTIONS: &[&str] = &["min_pixels"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

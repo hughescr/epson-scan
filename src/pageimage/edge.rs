@@ -74,8 +74,7 @@ impl Coverage {
 
     /// The values packed `bits` to a sample, rows padded to whole bytes,
     /// most significant first (as a PDF image's samples), then coded with
-    /// Flate (zlib), best compression. (PNG predictors make these masks
-    /// larger, and eight bits a sample too: measured on four pages.)
+    /// Flate (zlib), best compression, with no PNG predictor.
     #[must_use]
     pub fn flate(&self) -> Vec<u8> {
         let bits = usize::from(self.bits());

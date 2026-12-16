@@ -5,7 +5,10 @@
 //! every later step cuts from is the page as shown with those words painted
 //! out (with the paper colour around them, as a block's neighbours are,
 //! [`mask::paint`]), so no reader is shown them and the missed-words stage
-//! does not find them again.
+//! does not find them again. A side with at least
+//! [`bleed::MIN_WORDS_FOR_SHOW_THROUGH`] such words at one consistent shift
+//! has the rest of the other side's faint print ([`bleed::ShowThrough`])
+//! painted out of that page too.
 //!
 //! Removal and paint agree. A page whose paint cannot be made (its runs over
 //! the mask budget, its pixels over the painter's limit or in a format that
@@ -96,7 +99,8 @@ impl Limits<'_> {
 /// One side of a sheet as the step sees it.
 #[derive(Clone, Copy)]
 pub struct SideInput<'a> {
-    /// The side's file as received: the frame the mirror is taken in.
+    /// The side's file as the run was given it: the frame the mirror is taken
+    /// in.
     pub file: &'a [u8],
     /// The bytes the run decodes for the page as shown: the file, or its
     /// turned copy ([`Recognition::bytes`]).
@@ -164,7 +168,7 @@ pub(super) struct Cleared {
     pub removed: Vec<Vec<vision::Rect>>,
 }
 
-/// Judge every sheet of `pairing` in the run (`images` as received,
+/// Judge every sheet of `pairing` in the run (`images` as the run was given them,
 /// `recognition` Vision's pages), remove the bleed-through from
 /// `recognition`'s pages and paint it out of the pages as shown.
 pub(super) fn clear<B: AsRef<[u8]> + Sync>(

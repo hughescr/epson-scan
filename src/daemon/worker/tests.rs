@@ -254,8 +254,7 @@ fn the_daemon_s_configuration_reaches_the_worker_exactly_as_resolved() {
 #[test]
 fn every_configuration_carries_the_keys_that_need_protocol_3() {
     // A default configuration, as the daemon sends it: `progress` and the
-    // `"failures"` word, which a worker of protocol 2 refuses. The protocol
-    // changed with them.
+    // `"failures"` word, which a worker of protocol 2 refuses.
     assert_eq!(PROTOCOL, 3);
     let config = Config::resolve(Raw::default(), Some(Path::new("/Users/Shared/someone"))).unwrap();
     let line = config_line(&config.to_json(), None);
@@ -344,8 +343,8 @@ fn a_clean_pause_keeps_its_line_and_only_a_failed_scan_says_so() {
     let clean = end(false).to_line();
     assert!(!clean.contains("failed"), "{clean}");
     assert!(end(true).to_line().contains(r#""failed":true"#));
-    // A line without the key (as a clean pause has always been written) is
-    // a clean pause.
+    // A line without the key (as a clean pause is written) is a clean
+    // pause.
     assert_eq!(
         FromWorker::parse(r#"{"type":"end","interrupted":"/s/j","restart":null}"#).unwrap(),
         end(false)

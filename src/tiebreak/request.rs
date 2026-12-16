@@ -1,22 +1,28 @@
 //! Planning and writing the tiebreak requests.
 //!
-//! [`plan`] groups a document's sendable disputes into requests: disputes
-//! with a digit in Vision's text or in any candidate (the digit rule, see
-//! [`candidates::is_digit_dispute`](super::candidates::is_digit_dispute)) go in
-//! their own requests, apart from the rest, whatever the context level, and
+//! [`plan`] groups a document's sendable disputes into runs that become
+//! requests: disputes with a digit in Vision's text or in any candidate (the
+//! digit rule, see
+//! [`candidates::is_digit_dispute`](super::candidates::is_digit_dispute)) go
+//! in their own runs, apart from the rest, whatever the context level, and
 //! count disputes (the candidates differ in how many times a character
-//! repeats) in requests of their own again, with their own instructions
+//! repeats) in runs of their own again, with their own instructions
 //! ([`count_instruction`]), no context text, the disputed runs of each
 //! candidate written out after it (`3 times "*"`), and an answer that states
 //! the count before the pick; each
-//! group is cut into requests of at most `chunk` disputes (never more than
+//! group is cut into runs of at most `chunk` disputes (never more than
 //! [`MAX_DISPUTES_PER_REQUEST`], 40, which is also the most images in one
-//! request) and at most `image_budget` bytes of pictures.
+//! request) and at most `image_budget` of the items' `image_bytes`. The
+//! caller decides the unit: the tiebreak run plans batches with an estimate
+//! of picture pixels and then splits each batch into requests by the encoded
+//! size of its pictures.
 //!
 //! [`render`] writes one request in two parts, the way the models take them:
 //!
-//! * the **system** part, [`instruction`]: the fixed instructions, the same
-//!   for every request of a level, with no page text in it;
+//! * the **system** part, [`instruction`] (or [`count_instruction`]): the
+//!   fixed instructions, the same for every request of a kind and level (a
+//!   sentence is added when a picture has faded neighbours), with no page text
+//!   in it;
 //! * the **user** part: a clearly delimited data section (`DOCUMENT TEXT` or
 //!   `PARAGRAPH n`, the text inside `<document-text>` or `<paragraph-text>`
 //!   tags), then the list of disputes, each with its key ([`Keys`]), its
@@ -353,7 +359,8 @@ pub struct Item {
     pub block: usize,
     /// The candidates, Vision's text first; at most 26.
     pub candidates: Vec<Option<String>>,
-    /// The size of the dispute's picture, in bytes.
+    /// The size of the dispute's picture, in bytes, or whatever estimate the
+    /// caller plans by ([`plan`]).
     pub image_bytes: usize,
     /// A count dispute: the candidates differ in how many times a character
     /// repeats ([`crate::correct::count`]).
@@ -456,11 +463,11 @@ impl Rendered {
     }
 }
 
-/// The requests for `items`: each a list of positions in `items`, the plain
+/// The runs for `items`: each a list of positions in `items`, the plain
 /// disputes first, then the digit disputes, then the count disputes
 /// ([`Item::kind`]), each group in the order of `items`, cut into runs of at
-/// most `chunk` disputes (at most 40) and at most `image_budget` bytes of
-/// pictures (a run always holds at least one dispute).
+/// most `chunk` disputes (at most 40) and at most `image_budget` of the
+/// items' `image_bytes` (a run always holds at least one dispute).
 #[must_use]
 pub fn plan(items: &[Item], chunk: usize, image_budget: usize) -> Vec<Vec<usize>> {
     let chunk = chunk.clamp(1, MAX_DISPUTES_PER_REQUEST);
@@ -490,9 +497,10 @@ pub fn plan(items: &[Item], chunk: usize, image_budget: usize) -> Vec<Vec<usize>
 const DIMMED: &str = " In some images, parts of other lines that come close to this line are \
 faded to light grey: they are not part of the line, ignore them.";
 
-/// The fixed instructions of every request: the system prompt. With no
-/// context text the paragraph about the text is replaced by one saying there
-/// is none; `dimmed` adds a sentence about faded neighbours.
+/// The fixed instructions of every request but a count request: the system
+/// prompt. With no context text (`with_text` false) the paragraph about the
+/// text is replaced by one saying there is none; `dimmed` adds a sentence
+/// about faded neighbours.
 #[must_use]
 pub fn instruction(with_text: bool, dimmed: bool) -> String {
     let [first, second] = KEY_EXAMPLES;

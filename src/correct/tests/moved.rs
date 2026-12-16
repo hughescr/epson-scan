@@ -2,7 +2,8 @@
 //! order passes the guardrail in Vision's order when few words differ, and
 //! two such readings "agree" on each other's cells. A moved text disputes
 //! but never supports a replacement. Every case goes through the pipeline's
-//! real decision function and is checked against the frozen reference.
+//! real decision function and is checked against the frozen reference (called
+//! `main` in the comments).
 
 use super::differential::{Compared, Fate, Page, Scope, compare, reading};
 use super::*;

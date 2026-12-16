@@ -40,8 +40,8 @@
 //! count, and a mark over the other side's print can be confirmed as
 //! show-through with it and painted out, after which the pixel rule does not
 //! see it; a mark that is no text is never read by Vision at all. Its limits
-//! are measured on the synthetic duplex set (`DESIGN.md`, Bleed-through,
-//! Blank backs of the synthetic set).
+//! are measured on the synthetic duplex set (`synth duplex`; see
+//! [`GUARD_LEVEL`] and [`GUARD_GROUP`]).
 //!
 //! [`may_be_show_through`] picks the sides worth judging before Vision or
 //! the bleed-through step is run on them: a side with ink darker than any
@@ -172,8 +172,7 @@ impl SideCheck {
 /// synthetic duplex set: of the levels 6 to 15, the one with the widest gap
 /// between the largest group on a blank back the rule would drop (24
 /// working pixels) and the smallest on a back with a mark of its own of 15
-/// grey levels or more (33); see `DESIGN.md`, Bleed-through, Blank backs
-/// of the synthetic set.
+/// grey levels or more (33).
 pub const GUARD_LEVEL: f32 = 9.0;
 
 /// The guard's size: a coherent group of at least this many working pixels

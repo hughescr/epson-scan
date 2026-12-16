@@ -242,8 +242,8 @@ fn a_token_beside_a_word_of_another_row_or_on_another_line_is_no_witness() {
 
 #[test]
 fn a_healthy_repetitive_reading_does_not_witness_words_without_their_neighbours() {
-    // The review's case: 401 `1` on a page without text-layer words, and an
-    // Ovis reading of 401 `1`: no candidate has a row neighbour.
+    // 401 `1` on a page without text-layer words, and an Ovis reading of
+    // 401 `1`: no candidate has a row neighbour.
     let many = reading(&vec!["1"; 401].join(" "));
     let candidates: Vec<Candidate> = (0..401_u32)
         .map(|i| {
@@ -426,8 +426,8 @@ fn a_paddle_block_reading_counts_in_its_block_by_the_plain_count() {
 
 #[test]
 fn a_failed_reading_of_the_holding_block_gives_no_paddle_witness() {
-    // The review's case: the block that holds the candidate failed, a
-    // distant block's healthy reading has the copy (beside the neighbour).
+    // The block that holds the candidate failed, a distant block's healthy
+    // reading has the copy (beside the neighbour).
     let near = Some(Area::of(0.0, 50.0, 400.0, 150.0));
     let far = Some(Area::of(0.0, 800.0, 400.0, 150.0));
     let words = [("Total", 0.0, 0)];

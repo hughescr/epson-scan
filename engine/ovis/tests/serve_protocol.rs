@@ -329,8 +329,8 @@ fn options_are_typed() {
 }
 
 /// Items with a hint: absent, empty, any UTF-8 up to the bound (escapes and
-/// all) reach the handler as sent, with or without `spec`; a request of an
-/// older client (no hint, no `spec`) is read as before.
+/// all) reach the handler as sent, with or without `spec`; a request with no
+/// hint and no `spec` reaches it with default options.
 #[test]
 fn item_hints_reach_the_handler_as_sent() {
     let at_bound = format!("{}é", "x".repeat(MAX_HINT_BYTES - 2));
@@ -343,7 +343,7 @@ fn item_hints_reach_the_handler_as_sent() {
         {"id": 3, "len": 1, "hint_text": at_bound},
     ]});
     let mut input = request(&header, &[b"a", b"b", b"c", b"d"]);
-    // The next request of an older client: no hint, no option.
+    // The next request: no hint, no option.
     input.extend(read_req(10, &[(0, b"e")], None));
     let mut seen: Vec<(u64, Options, Vec<Option<String>>)> = Vec::new();
     let mut out = Vec::new();

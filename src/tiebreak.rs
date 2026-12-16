@@ -22,8 +22,9 @@
 //!    printed line (the union of the line's word boxes), enlarged up to 4x
 //!    until the text is about 48 px high; for a count dispute the word and
 //!    one median line height on each side, enlarged up to 8x until the text
-//!    is about 96 px high. Never past 4000 px on a side, cut from the
-//!    original JPEG as a lossless grayscale PNG with a
+//!    is about 96 px high. Never past 4000 px on a side, cut from the page's
+//!    JPEG (the page as the readers saw it, with show-through removed) as a
+//!    lossless grayscale PNG with a
 //!    white band added under it that carries a black bar under the word in
 //!    question ([`Mark`](crate::imageio::Mark)). Vertical padding stops midway
 //!    to any other line that overlaps the picture's columns. Where another

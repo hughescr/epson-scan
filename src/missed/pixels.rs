@@ -5,7 +5,7 @@
 use super::detect::{Area, InkMask};
 
 /// The smallest side of a crop: a smaller crop is padded with its paper to
-/// this many pixels, centred, as the experiment did.
+/// this many pixels, centred.
 pub const MIN_CROP_SIDE: usize = 96;
 
 /// A page's grey levels, rows from the top, 255 white.

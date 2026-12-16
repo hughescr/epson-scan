@@ -26,9 +26,9 @@
 //! screen, and macOS may hold it back (Focus, a refused permission).
 //!
 //! What needs attention is decided from the typed job result
-//! ([`attention`]), never from the text of a notice. `DESIGN.md` notes that
-//! real notifications may need an app bundle; this is the `osascript`
-//! stand-in until then, and nothing here builds a bundle.
+//! ([`attention`]), never from the text of a notice. Notices are posted
+//! through `osascript`, not natively from the app bundle (`DESIGN.md`
+//! explains why), and nothing here builds a bundle.
 
 use std::io;
 use std::process::{Command, Stdio};

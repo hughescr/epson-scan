@@ -18,6 +18,11 @@
 //! not measured. A pair with a side Vision could not read is skipped; the
 //! failed reads and the skipped pairs are counted apart.
 //!
+//! The images are used as given: the removal of show-through from page
+//! pixels ([`scand::showthrough`]) and the joint decision on a duplex sheet
+//! ([`scand::sheetblank`]), which a run applies so that these steps read the
+//! cleaned page, are not run here.
+//!
 //! With `--truth`, each image has an `IMAGE.ink.png` beside it (written by
 //! `synth duplex`: per pixel 0 where the side's own print or mark is, 128
 //! where only the other side's print or mark is, 255 elsewhere) and an

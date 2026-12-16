@@ -3,8 +3,7 @@
 //! (leader dots, the underscores of a blank, a rule) votes `Same`. Every case
 //! goes through the pipeline's real decision function and every property of
 //! the differential test (`compare`), which holds the rule to be the only
-//! difference from the same code with the rule off (`Compared::parent`, the
-//! behaviour before the rule).
+//! difference from the same code with the rule off (`Compared::parent`).
 
 use super::differential::{Compared, Fate, Page};
 use super::moved::{applied, fates};
@@ -58,7 +57,7 @@ fn glued_leaders_of_different_lengths_are_the_same_word() {
         ],
     );
     all_kept(&page, &c);
-    // With the rule off they were count disputes over the dots.
+    // With the rule off these are count disputes over the dots.
     assert_eq!(c.parent[0], Fate::CountDispute);
     assert_eq!(c.parent[2], Fate::CountDispute);
 }
@@ -91,7 +90,8 @@ fn an_ellipsis_in_prose_is_the_same_word_and_a_missing_one_is_not() {
         ],
     );
     all_kept(&page, &c);
-    // `wait...` against `wait`: no fill run on one side, as before.
+    // `wait...` against `wait`: no fill run on one side, so the rule changes
+    // nothing.
     let (page, c) = fates(
         "and then... the lights went out",
         &[
@@ -121,8 +121,8 @@ fn a_reader_with_only_the_leader_s_length_different_confirms_vision() {
     assert_eq!(c.current[0], Fate::Dispute);
     assert_eq!(applied(&page, &c, 0), Applied::Dispute);
     parent_or_keep_or_dispute(&page, &c);
-    // With a longer leader the rule-off code made it a count dispute over
-    // the dots; now it is a plain dispute over the page number.
+    // With a longer leader the rule-off code makes it a count dispute over
+    // the dots; with the rule it is a plain dispute over the page number.
     let (page, c) = fates(
         "Appendix.....17 / Index 12",
         &[
@@ -134,7 +134,7 @@ fn a_reader_with_only_the_leader_s_length_different_confirms_vision() {
     assert_eq!(c.parent[0], Fate::CountDispute);
     assert_eq!(c.current[0], Fate::Dispute);
     parent_or_keep_or_dispute(&page, &c);
-    // Without that reader, the replacement is made as before.
+    // Without that reader, the rule changes nothing: the replacement is made.
     let (page, c) = fates(
         "Appendix.....17 / Index 12",
         &["Appendix.....12\nIndex 12", "Appendix.....12\nIndex 12"],
@@ -144,7 +144,7 @@ fn a_reader_with_only_the_leader_s_length_different_confirms_vision() {
 }
 
 /// As [`parent_or_keep`], but a replacement with the rule off may also be a
-/// dispute now, where a reader confirms Vision's word by the rule.
+/// dispute with the rule, where a reader confirms Vision's word by the rule.
 fn parent_or_keep_or_dispute(page: &Page, c: &Compared) {
     for (w, f) in c.current.iter().enumerate() {
         let confirmed = c.fill_same[w] && *f == Fate::Dispute;
@@ -176,7 +176,8 @@ fn a_count_beside_a_leader_is_still_a_count_dispute() {
     );
     assert_eq!(c.current[1], Fate::CountDispute);
     assert!(!c.fill_same[1]);
-    // `Contents..2` has two dots, no run: as before, a count dispute.
+    // `Contents..2` has two dots, no run: as with the rule off, a count
+    // dispute.
     assert_eq!(c.current[2], c.parent[2]);
     assert_eq!(c.current[2], Fate::CountDispute);
     parent_or_keep(&page, &c);
@@ -215,7 +216,7 @@ fn dashes_between_letters_or_digits_are_separators() {
         unchanged(&page, &c);
         assert_eq!(c.current[0], Fate::CountDispute, "{vision}");
     }
-    // A changed digit after a separator is decided as before.
+    // A changed digit after a separator is decided as with the rule off.
     let (page, c) = fates("A---12", &["A---13", "A---13"]);
     unchanged(&page, &c);
 }
@@ -251,12 +252,11 @@ fn two_dots_against_a_run_and_mixed_families_are_unchanged() {
     }
 }
 
-/// The cases the review of the earlier design (fill runs set aside before
-/// alignment) demonstrated, each with Vision's text and two or three
-/// readings: every word's fate is the one before the rule, or `Keep`, or a
+/// Probe cases for the rule, each with Vision's text and two or three
+/// readings: every word's fate is the one with the rule off, or `Keep`, or a
 /// dispute where a reader confirms Vision's word.
 const REVIEW_PROBES: &[(&str, &[&str])] = &[
-    // A partial `Missing` became a shorter replacement.
+    // A partial `Missing` must not become a shorter replacement.
     (
         "Description.....12",
         &["Description", "Description ......."],
@@ -265,7 +265,7 @@ const REVIEW_PROBES: &[(&str, &[&str])] = &[
         "Description.....12.....confirmed",
         &["Description confirmed", "Description........confirmed"],
     ),
-    // Folding hid a count dispute in another piece.
+    // A count dispute in another piece of the word stays visible.
     ("T0tal.....100", &["Total ... 1000", "Total ...... 1000"]),
     // ... and a confirming reader.
     (
@@ -277,10 +277,10 @@ const REVIEW_PROBES: &[(&str, &[&str])] = &[
         &["Totol ... 100", "Totol ..... 100", "Total ... 101"],
     ),
     ("Description.....7", &["Description 4", "Description 4"]),
-    // Edge equivalence hid `.12` against `12`, `-5` against `5`.
+    // `.12` against `12` and `-5` against `5` are differences.
     ("Total.....1.50", &["Total .1.50", "Total 1.50"]),
     ("Balance ... -5", &["Balance ... 5", "Balance ... 5"]),
-    // Bullets in the fill list broke mask protection.
+    // Bullets mask digits and are never fill.
     (
         "Card \u{2022}\u{2022}\u{2022}\u{2022}1234",
         &[
@@ -295,7 +295,7 @@ const REVIEW_PROBES: &[(&str, &[&str])] = &[
     // Dashes in an identifier.
     ("A---B", &["A----B", "A----B"]),
     ("A---12", &["A---13", "A---13"]),
-    // Dropping fill shrank the guardrail's denominator.
+    // Fill words count in the guardrail's denominator.
     (
         "Title A .... 12 / Title B .... 21",
         &["Title A 21 Title B 12", "Title A 21 Title B 12"],
@@ -327,7 +327,7 @@ const REVIEW_PROBES: &[(&str, &[&str])] = &[
             "Mark -5 10-21 2024-01-04 ISBN-978-0-11-000222-4 555-1312 x--y caf\u{e9}\u{2014}\u{65e5}",
         ],
     ),
-    // Fill-length disagreement rewrote Vision's fill.
+    // Fill-length disagreement never rewrites Vision's fill.
     (
         "Pr\u{e9}face\u{2026}\u{ff11}\u{ff12} / \u{e9}\u{2e3b}\u{7532} / \u{97f3}\u{2025}.\u{6a02} / A===B / A~~~B / \u{2022} \u{2022} \u{2022} / 10 - - - 20",
         &[
@@ -379,12 +379,12 @@ fn the_review_s_probes_make_no_new_replacement_and_delete_nothing() {
 
 #[test]
 fn the_review_s_page_number_searches_make_no_cross_replacement() {
-    // The review searched tables of contents whose readers drop the leaders
-    // and take the lines in other orders, some with only some titles or
-    // numbers read, for a page number replaced by another line's (`12` by
-    // `13`), and for readings moved from class B into class A by leaders
-    // that no longer counted. `compare` holds every case to the rule-off
-    // code's outcome (class B readings included) but for fill-equal votes.
+    // Tables of contents whose readers drop the leaders and take the lines
+    // in other orders, some with only some titles or numbers read: no page
+    // number is replaced by another line's (`12` by `13`), and no reading
+    // moves from class B into class A because its leaders do not count.
+    // `compare` holds every case to the rule-off code's outcome (class B
+    // readings included) but for fill-equal votes.
     let numbers = ["12", "13", "13", "14"];
     for titles in [["A", "B", "A", "B"], ["A", "B", "C", "D"]] {
         for glue in [false, true] {
@@ -428,7 +428,7 @@ fn the_review_s_page_number_searches_make_no_cross_replacement() {
         }
     }
     // Leaders that differ only in length leave the class of a re-ordered
-    // reading as it was.
+    // reading as it is with the rule off.
     for dotted in [".....", "..........", "\u{2026}"] {
         let vision =
             "First.....12 | Second.....13 | Target ... 100 Anchor ... Final Extra | More notes";
@@ -437,7 +437,7 @@ fn the_review_s_page_number_searches_make_no_cross_replacement() {
         );
         let (page, c) = fates(vision, &[&text, &text]);
         parent_or_keep_or_dispute(&page, &c);
-        // `100` is decided as before the rule: the leaders' lengths count
+        // `100` is decided as with the rule off: the leaders' lengths count
         // toward the guardrail as any difference does.
         let at = page.words.iter().position(|w| w == "100").unwrap();
         assert_eq!(c.current[at], c.parent[at], "{dotted}: {:?}", c.current);
@@ -446,8 +446,8 @@ fn the_review_s_page_number_searches_make_no_cross_replacement() {
 
 #[test]
 fn a_page_of_many_glued_leaders_is_corrected_as_before() {
-    // The earlier design cut every word into pieces, doubling the alignment
-    // table past its limit; the rule cuts nothing.
+    // The rule cuts no word into pieces, so the alignment table stays within
+    // its limit.
     let words = vec!["a...b"; 3000];
     let text = words.join(" ");
     let r = Reading::new("r", &text, 0..words.len());
@@ -487,8 +487,8 @@ fn a_class_b_reading_whose_word_differs_only_in_fill_votes_same() {
         );
     }
     all_kept(&page, &c);
-    // With the rule off the cell's vote was a text that no replacement
-    // could use, or none.
+    // With the rule off the cell's vote is a text that no replacement can
+    // use, or none.
     assert!(c.fill_same[1]);
 }
 
@@ -496,7 +496,7 @@ fn a_class_b_reading_whose_word_differs_only_in_fill_votes_same() {
 fn a_reading_whose_leaders_all_differ_is_still_set_aside_by_the_guardrail() {
     // The guardrail counts the words as they are: a reader whose every
     // leader differs in length from Vision's differs in every word, and is
-    // set aside as before the rule (a known limit, DESIGN.md).
+    // set aside as with the rule off (a known limit, DESIGN.md).
     let vision = "Preface.....1 / Contents.....3 / Index.....9";
     let (page, c) = fates(
         vision,

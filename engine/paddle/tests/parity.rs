@@ -233,9 +233,9 @@ fn api_read_crops() {
     }
 }
 
-/// `--scale` on small crops (145x49 and 435x53 used to panic with `capacity
-/// overflow`) reads like the unscaled crop; a crop outside the source limits
-/// and absurd bounds fail alone, as image errors.
+/// `--scale` on small crops (145x49 and 435x53) reads like the unscaled crop;
+/// a crop outside the source limits and absurd bounds fail alone, as image
+/// errors.
 #[test]
 fn api_small_crops_and_unusable_sizes() {
     use paddle_engine::api::{Crop, CropImage, ReadError, ReadOptions};

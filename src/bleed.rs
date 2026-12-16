@@ -36,7 +36,7 @@
 //! because it is the source of the other side's own bleed-through is darker
 //! than its mirror image, not fainter. Without the other side nothing is
 //! judged: faintness alone cannot tell bleed-through from light print (see
-//! `DESIGN.md`, Bleed-through, for how the thresholds were set).
+//! `DESIGN.md`, Bleed-through of the other side).
 //!
 //! What the rule cannot tell apart: faint print on one side that is an
 //! exact, proportionally fainter mirror copy of the other side's print at

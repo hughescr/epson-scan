@@ -621,8 +621,8 @@ impl<T: Read + Write> Session<T> {
     ///
     /// `idle` is called when an `IMG ` reply has no data and the job is not
     /// done, before polling again; production passes a sleep of the configured
-    /// wait (`scan::acquire::sleep_for`, [`IDLE_POLL`] by default), tests
-    /// pass a counter.
+    /// wait (`scan::acquire::sleep_for`; none by default), tests pass a
+    /// counter.
     ///
     /// # Side attribution
     ///

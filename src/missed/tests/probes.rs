@@ -1,7 +1,6 @@
-//! The independent review's probes of `--recover-missed`, each kept as a
-//! regression test: a page of known ink, a second Vision pass that returns
-//! chosen words at chosen places in each crop, and a witness that returns a
-//! chosen reading.
+//! Probes of `--recover-missed`, each a regression test: a page of known
+//! ink, a second Vision pass that returns chosen words at chosen places in
+//! each crop, and a witness that returns a chosen reading.
 
 use std::cell::RefCell;
 
@@ -190,8 +189,8 @@ fn outcome(page: &vision::Page, image: &GrayImage, paddle: Option<&dyn Reader>) 
 const W: usize = 350;
 const H: usize = 230;
 
-/// The review's page: a pass-1 word `Mossy`, and unread ink at
-/// (120, 105), 54 x 24.
+/// A probe page: a pass-1 word `Mossy`, and unread ink at (120, 105),
+/// 54 x 24.
 fn mossy() -> (Vec<u8>, Vec<Spec>) {
     let mut gray = vec![255; W * H];
     strokes(&mut gray, W, (30, 20, 65, 24));
@@ -471,9 +470,9 @@ fn an_added_word_joins_a_line_only_at_its_own_place_across() {
 
 #[test]
 fn added_lines_keep_their_order_down_the_page() {
-    // The measured 1099-DIV page: two added lines under the page's first
-    // line, the lower one starting left of the upper one (no shared
-    // columns). The page's own lines keep their places.
+    // Two added lines under the page's first line, the lower one starting
+    // left of the upper one (no shared columns). The page's own lines keep
+    // their places.
     let first = pdf::Line::from_boxes(vec![pdf::Word::new("CORRECTED", 192.0, 386.0, 330.0, 54.0)])
         .unwrap();
     let last =

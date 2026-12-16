@@ -5,8 +5,7 @@ use super::{
 
 #[test]
 fn what_the_model_wrote_for_no_source_is_a_placeholder() {
-    // Each of these was an answer of Apple's model for a made-up page that
-    // names no source, or of the same form.
+    // The forms in which a model answers for a page that names no source.
     for answer in [
         "&lt;Company Name&gt;",
         "<Company Name>",

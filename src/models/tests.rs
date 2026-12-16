@@ -819,9 +819,9 @@ fn a_failure_to_make_scands_folder_stops_before_any_question_or_fetch() {
     assert!(why.contains("internal error"), "{why}");
     assert!(r.hub.calls.is_empty(), "fetched: {:?}", r.hub.calls);
 
-    // Something at the name an earlier version would have staged under (its
-    // process id): never removed or used; the staging folder's name is one
-    // no other process can predict, made exclusively.
+    // Something at a name made from this process's id: never removed or
+    // used; the staging folder's name is one no other process can predict,
+    // made exclusively.
     let mut r = rig();
     let alpha = r.models[0].clone();
     put_files(&r.lm_studio(&alpha), &alpha, false);

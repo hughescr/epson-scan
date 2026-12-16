@@ -58,11 +58,12 @@ pub struct ReadOptions {
     /// Run the vision work of the next batch during the decode of the current one.
     pub overlap: bool,
     pub decode: DecodeOpts,
-    /// Override the model's `min_pixels` / `max_pixels` (experiments only; the
-    /// defaults are the model's preprocessor values, which the reference uses).
+    /// Override the model's `min_pixels` / `max_pixels` (the defaults are the
+    /// model's preprocessor values, which the reference uses; `paddle-serve`
+    /// passes a request's `min_pixels`, `paddle-read` both).
     pub min_pixels: Option<usize>,
     pub max_pixels: Option<usize>,
-    /// Experiments only: cap each crop at `scale^2` of its own pixel count
+    /// Cap each crop at `scale^2` of its own pixel count
     /// (e.g. 2/3 renders 300 dpi text as if scanned at 200 dpi). `min_pixels`
     /// still applies after the cap, so small crops keep the size they get
     /// with no scale (at least `min_pixels`, whole 28 px cells).

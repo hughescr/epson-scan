@@ -315,7 +315,7 @@ fn min_pixels_is_an_optional_integer_option() {
         };
         r.options
     };
-    // Absent: the model's floor; the old requests are unchanged.
+    // Absent: the model's floor.
     assert_eq!(one(Some(json!({"pixel_scale": 0.5}))).min_pixels, None);
     assert_eq!(one(Some(json!({"min_pixels": 56448}))), Options { pixel_scale: None, min_pixels: Some(56448) });
     assert_eq!(one(Some(json!({"pixel_scale": 0.5, "min_pixels": 1}))), Options { pixel_scale: Some(0.5), min_pixels: Some(1) });

@@ -411,7 +411,7 @@ fn a_page_with_no_words_left_after_the_bleed_through_step_is_not_sent_to_the_pag
     let prepared = prepare_with(&images, || four, &readers, &options, &cutter).unwrap();
     assert!(words(&prepared[1]).is_empty());
     assert_eq!(words(&prepared[3]), ["real"]);
-    // One batch call of the other three pages (the fronts as scanned, the
+    // One batch call of the other three pages (the fronts as given, the
     // second back as painted); the pool read the same three.
     assert_eq!(*batch_log.lock().unwrap(), [vec![1, 1, PAINTED]]);
     assert_eq!(*reshape_log.lock().unwrap(), [vec![1, 1, PAINTED]]);

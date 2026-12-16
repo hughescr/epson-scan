@@ -4,14 +4,14 @@
 //! Judging a side decodes the whole scan before it is thumbnailed (`ImageIO`
 //! decodes the original, `imageio::DecodedImage::decode`), and the spool
 //! takes sides of up to 250 megapixels: eight such sides judged at once
-//! would hold about 8 GB of pixels where the serial check held one. So a side
+//! would hold about 8 GB of pixels. So a side
 //! is admitted to the judging threads only while the decode memory of the
 //! admitted sides, estimated from each side's header, stays within
 //! [`DECODE_BUDGET`], and the encoded bytes of the admitted sides within
 //! [`ENCODED_BUDGET`]; a side over either budget alone is admitted when
-//! nothing else is, and nothing else is admitted beside it. The decode and
-//! the thumbnail are those of the serial check, so the verdicts are the same,
-//! and they are put back in side order. The joint decision of a sheet not
+//! nothing else is, and nothing else is admitted beside it. The verdicts do
+//! not depend on the number of threads, and they are put back in side
+//! order. The joint decision of a sheet not
 //! placed (`joint::judge_pairs`) is admitted the same way
 //! ([`judge_with`]), a sheet as one item weighed by both its frames'
 //! decodes, their RGBA copies and the decision's working planes.
@@ -32,8 +32,8 @@ use crate::spool::{MAX_PIXELS, SideRecord};
 /// are all judged at once; so are eight turned legal sides (690 MB). A side
 /// at the spool's 250-megapixel limit takes 1 GB, nearly all of the budget
 /// (only sides under 74 MB of decode go beside it), and turned (2 GB) it is
-/// judged alone, as the serial check judged every side. The worst case is
-/// so about 1 GiB, or one side over it, instead of `--workers` such sides.
+/// judged alone. The worst case is so about 1 GiB, or one side over it,
+/// instead of `--workers` such sides.
 pub(super) const DECODE_BUDGET: u64 = 1 << 30;
 
 /// The encoded bytes of the sides read from the spool and not yet judged,

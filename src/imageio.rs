@@ -1,7 +1,7 @@
 //! Decode a page image once and cut lossless crops from it (`ImageIO` and
 //! `CoreGraphics` through the `objc2` crates; macOS only).
 //!
-//! [`DecodedImage::decode`] decodes the scanner's JPEG to pixels one time, at
+//! [`DecodedImage::decode`] decodes a page's JPEG to pixels one time, at
 //! full resolution (`kCGImageSourceShouldCacheImmediately`, so the decode
 //! happens there and not inside the first crop). The pixels are the page as
 //! shown: a file whose EXIF orientation tag is not 1 is decoded and its

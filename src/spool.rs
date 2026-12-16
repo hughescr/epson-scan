@@ -24,16 +24,14 @@
 //!   (`open`, or the terminal `held`, `all-blank`, `published`), how many
 //!   processing attempts have not ended, the chosen base name and its source
 //!   (`base_name`, `name_source`: `explicit`, `model` or `default`, and for a
-//!   model's name the document's source it named, `document_source`, read
-//!   from `name_sender` in a manifest written before the key was renamed;
-//!   recorded before anything is staged, optional so that a version 2
-//!   manifest written before these fields existed still reads; a `scand`
-//!   from before `document_source` ignores that key, so a job it finishes is
-//!   published under the title alone, without the source), the scanner's make and model
+//!   model's name the document's source it named, `document_source`, which
+//!   is also read from the key `name_sender`; recorded before anything is
+//!   staged, and optional: a manifest without them reads as having no
+//!   name), the scanner's make and model
 //!   as it reported them (`scanner`, optional), the publish intent (the name
 //!   about to be taken and the PDF's SHA-256 and length), the published path,
 //!   and per side its index, sheet, face (`front` or `back`), byte length,
-//!   `complete` and `blank`. Apart from a base name, source and paths that a
+//!   `complete`, `blank` and `show_through`. Apart from a base name, source and paths that a
 //!   model wrote from the first page (`name_source` `model`), it holds counts and
 //!   kinds only, never text from a page. A side's file name is never stored:
 //!   it is derived from its index.
@@ -455,8 +453,7 @@ pub struct JobParams {
     pub area: [u32; 4],
     /// Who places each sheet on its page (`page_geometry`): processing
     /// runs [`crate::geometry`] only for [`PageGeometry::Mac`]. A manifest
-    /// written before the key existed reads as [`PageGeometry::Scanner`],
-    /// as such a job was processed.
+    /// without the key reads as [`PageGeometry::Scanner`].
     pub page_geometry: PageGeometry,
     /// The paper size the sheets are placed on with [`PageGeometry::Mac`]
     /// (`paper_size`; Letter when the manifest has none).
@@ -512,8 +509,8 @@ pub struct SideRecord {
     /// The side was dropped as blank.
     pub blank: bool,
     /// It was dropped as blank apart from the other side of its sheet
-    /// showing through (`blank` is set too). Absent from a manifest written
-    /// before the field existed, and read there as `false`.
+    /// showing through (`blank` is set too). An absent flag reads as
+    /// `false`.
     pub show_through: bool,
 }
 
@@ -617,8 +614,7 @@ pub struct Manifest {
     /// Processing attempts begun and not (yet) ended.
     pub attempts: u32,
     /// The chosen base name and where it came from, once it is chosen
-    /// (`base_name` and `name_source`; optional, so a version 2 manifest
-    /// written before they existed still reads, as `None`).
+    /// (`base_name` and `name_source`; optional, read as `None` when absent).
     pub name: Option<RecordedName>,
     /// The scanner's make and model as the scanner reported them
     /// (`scanner`; optional): the file's `kMDItemWhereFroms`. Learned after
@@ -684,8 +680,7 @@ impl Manifest {
                     "face": match s.face { Side::A => "front", Side::B => "back" },
                     "bytes": s.bytes,
                     "complete": s.complete,
-                    // Always written: a scand from before `show_through`
-                    // requires it.
+                    // Always written.
                     "blank": s.blank,
                 });
                 // Written only when set, to keep the record small (the
@@ -841,9 +836,9 @@ impl Manifest {
     }
 }
 
-/// The manifest key of the document's source as written before it was
-/// called the source: read when [`DOCUMENT_SOURCE`] is absent, so that a job
-/// spooled by an earlier `scand` keeps its source; never written.
+/// The older manifest key of the document's source: read when
+/// [`DOCUMENT_SOURCE`] is absent, so that a job spooled by an earlier `scand`
+/// keeps its source; never written.
 const OLD_DOCUMENT_SOURCE: &str = "name_sender";
 
 /// The manifest key of the document's source (the organisation or person a
@@ -944,9 +939,8 @@ fn number<T: TryFrom<u64>>(v: &Value, key: &str) -> Result<T, SpoolError> {
         .ok_or_else(|| bad(&format!("{key} is missing or not a number")))
 }
 
-/// The manifest's `params`. A manifest from before page geometry has no
-/// `page_geometry` (such a job is processed as it was then, as
-/// [`PageGeometry::Scanner`]) and no `paper_size` (Letter).
+/// The manifest's `params`. A manifest without `page_geometry` reads as
+/// [`PageGeometry::Scanner`], and one without `paper_size` as Letter.
 fn params_from_json(params: &Value) -> Result<JobParams, SpoolError> {
     let area = params.get("area").ok_or_else(|| bad("no area"))?;
     Ok(JobParams {

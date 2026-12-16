@@ -13,8 +13,8 @@
 //!   description, `<Source> - <Title>`, or `<Title>` without a source (see
 //!   [`crate::namegen`]; the job asks it, not this module);
 //! * otherwise whatever the [`NameSuggester`] extension point returns for the
-//!   first page's text (today [`NoSuggestion`], which returns nothing), as the
-//!   description;
+//!   first page's text (the production suggester is [`NoSuggestion`], which
+//!   returns nothing), as the description;
 //! * otherwise there is no description and the file is `YYYY-MM-DD Scan.pdf`.
 //!
 //! A document built from the sides scanned before a failure gets
@@ -466,8 +466,9 @@ pub fn pdf_file_name(base: &str, incomplete: bool) -> String {
     format!("{base}{}{EXTENSION}", suffix(incomplete, 0))
 }
 
-/// **Extension point for model-generated names (a later task).** Given the
-/// text of the document's first page, return a description or nothing. A
+/// **Extension point for a description from the first page's text.** Given
+/// the text of the document's first page, return a description or nothing.
+/// The model-written names ([`crate::namegen`]) do not go through it. A
 /// description that [`validate_name`] refuses is ignored and the document has
 /// none. The text is document content: an implementation that sends it
 /// anywhere is bound by the privacy settings of `DESIGN.md`.

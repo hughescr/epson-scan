@@ -1,5 +1,5 @@
 //! `scand daemon`: notices the scanner, watches its feeder, and runs the scan
-//! job at the right moment (`DESIGN.md` "Goal", "Trigger").
+//! job at the right moment (`DESIGN.md` "Components", "Trigger").
 //!
 //! * [`Daemon`] is the loop. It is pure in the sense that every outside thing
 //!   is injected: a [`Clock`], a [`Discovery`] source, a [`StatusSource`], a

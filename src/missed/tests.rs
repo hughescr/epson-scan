@@ -495,7 +495,7 @@ fn reads_agree_only_one_to_one_on_equal_text_at_overlapping_boxes() {
     );
 
     // One enlarged word over two plain words of its text vouches for
-    // neither (the reviewer's "one doubled detection votes twice").
+    // neither (one enlarged detection does not vote twice).
     let wide = Read {
         area: Area::of(0.0, 10.0, 110.0, 20.0),
         ..read("False", 0.0)
@@ -650,7 +650,7 @@ fn reads_that_disagree_give_no_candidate() {
 
 #[test]
 fn faint_print_is_a_ghost() {
-    // Show-through: the block is far lighter than the page's text.
+    // Faint print: the block is far lighter than the page's text.
     let (sheet, page) = page_with_missed_block(190);
     let outcome = finish(plan(&page, Some(&sheet.image()), None, reread_quillwort));
     assert_eq!(outcome.report.added, 0);
@@ -853,8 +853,7 @@ fn without_a_witness_or_with_one_that_reads_otherwise_risky_words_go() {
     assert_eq!(stopped.calls.load(Ordering::SeqCst), 0);
     assert_eq!(added_after(plans), none);
 
-    // The library order without the witness step: finish alone drops them
-    // (the reviewer's "public finish without witness").
+    // Without the witness step: `finish` alone drops them.
     let plans = empty_page_plans(reread_quillwort);
     assert_eq!(added_after(plans), none);
 }

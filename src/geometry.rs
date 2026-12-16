@@ -73,8 +73,7 @@
 //!    Letter, A4 or Legal ([`StandardSize`]); otherwise none. A caller may
 //!    name the class instead. A frame longer than the class by more than
 //!    [`SIZE_TOLERANCE_MM`] (a Letter sheet in a 14 in window) gets no
-//!    class: the natural page keeps the whole frame, and an empty tail is
-//!    for a later stage to drop.
+//!    class: the natural page keeps the whole frame, empty tail included.
 //! 6. **Contain.** For every row of each face outside the padding, the
 //!    outer corners of its first and last content pixel (not a transition
 //!    pixel), turned by the angle, must lie inside the exact standard
@@ -95,8 +94,8 @@
 //!    exactly when the map is a whole-pixel shift); the same matrix can
 //!    place the scanner's untouched JPEG in a PDF. Page pixels with no
 //!    source pixel are filled with the paper's colour; nothing else is
-//!    painted. [`FaceMask`] marks, for analysis only (a blank check,
-//!    readers), the pixels positively backing on this face at either end
+//!    painted. [`FaceMask`] marks, for analysis only (the joint blank check,
+//!    [`crate::sheetblank`]), the pixels positively backing on this face at either end
 //!    of their row where the other face is backing too (a transition pixel
 //!    is not). The ends of columns are not read: print hanging from a
 //!    strip of backing-coloured print at the page's top or bottom (a tab,
@@ -115,28 +114,15 @@
 //! size ([`GeometryError::FrameMismatch`]) and a plan whose page or maps
 //! are not usable.
 //!
-//! # Measured (`examples/page_geometry.rs`, 2026-12-15)
+//! # Measured (`examples/page_geometry.rs`)
 //!
-//! 50 real Letter sides at 300 dpi (ten flat sheets at quality 50, fifteen
-//! folded in three sets) and 20 at 200 dpi: every side an exact Letter page
-//! containing everything it shows, no fallback, no paper-bright or content
-//! pixel outside the page. Reduction, median / 90th percentile / worst:
-//!
-//! | Set | Sides | Reduction % |
-//! |---|---|---|
-//! | flat (quality 50) | 20 | 0.31 / 0.62 / 0.79 |
-//! | folded A | 10 | 0.78 / 1.91 / 1.91 |
-//! | folded B | 10 | 0.28 / 0.80 / 0.80 |
-//! | folded C | 10 | 0.70 / 3.78 / 3.78 |
-//!
-//! None at 200 dpi, whose tilts all measure under [`MIN_TILT_DEG`]. Eight
-//! folded sides (four sheets) are reduced by more than 1 % (1.02 to
-//! 3.78 %): on three sheets the front's last frame rows are near-white but
-//! not padding (a pixel darker than [`PADDING_LUMA`] in each), so they have
-//! no transition and their corner binds the width with the paper's edge at
-//! the frame's border; on the fourth the length binds on such a row under
-//! the paper. About 4 to 16 ms to plan a sheet and 14 to 17 ms (median by
-//! set) to render a side.
+//! Real Letter sheets: every side an exact Letter page containing
+//! everything it shows, no whole-frame fallback, and no pixel that is not
+//! scanner backing outside the page. The reduction of the sides at 300 dpi
+//! (41 sides) has median 0.50 %, 90th percentile 0.80 % and worst 3.78 %,
+//! on a folded sheet that fed skewed; on never-folded sheets the worst is
+//! 0.79 %. At 200 dpi (10 sides) there is none, since every tilt measures
+//! under [`MIN_TILT_DEG`].
 //!
 //! # Coordinates
 //!
@@ -152,17 +138,17 @@
 //!
 //! | Constant | Value | Source |
 //! |---|---|---|
-//! | [`PAPER_BRIGHT`], [`PAPER_RUN`] | 188, 5 px | the backing's brightest measured strip is 168 (geometry rethink, round 2) |
+//! | [`PAPER_BRIGHT`], [`PAPER_RUN`] | 188, 5 px | the backing's brightest measured strip is 168 |
 //! | [`BACKING_SMOOTH`] | 32 | the backing's 3 x 3 brightness range on real sides (see the constant) |
 //! | [`FAINT_TINT_SMOOTH`], faint tint | 10; red -1 to +2 of green, brightness 80 to 140 | the backing far outside the paper on real sides (median brightness 105 to 124 by set): 0.01 to 0.8 % of its pixels of range 10 or less have red -1 to +2 of green, 2 pixels more; inside the paper 99 % of such pixels are darker than 80 or lighter than 140 (see the constant) |
-//! | [`PADDING_LUMA`], [`PADDING_ROWS`] | 246, 24 rows at 300 dpi | paper is about 238; on real sides one sensor appends 0 to 12 such rows at 300 dpi and 0 to 10 at 200 dpi, none at the frame's start (review 3) |
+//! | [`PADDING_LUMA`], [`PADDING_ROWS`] | 246, 24 rows at 300 dpi | paper is about 238; on real sides one sensor appends 0 to 12 such rows at 300 dpi and 0 to 10 at 200 dpi, none at the frame's start |
 //! | [`TRANSITION_ROWS`] | 6 at 300 dpi | the backing's blend into the padding on real sides spans a few rows (issue #4) |
 //! | [`EDGE_PX`] | 6 at 300 dpi | the paper's blurred edge and its compression ringing |
 //! | [`MIN_TILT_DEG`], [`MAX_TILT_DEG`] | 0.1, 3 | issue #4: correct tilts of about 0.1 to 3 degrees |
 //! | [`FACE_AGREEMENT_DEG`] | 0.15 | the two faces' side-edge angles differed by at most 0.08 degrees on real pairs |
 //! | [`SIZE_TOLERANCE_MM`] | 4 | issue #4 review, "Standard sizes (rule)" |
 //! | [`CHECK_WINDOW_PX`], [`CHECK_WINDOW_COUNT`] | 32 at 300 dpi, 2 | a guard: by construction no content lands outside |
-//! | [`MIN_SCALE`] | 0.95 | containing the whole frame needed at most 4.1 % reduction on 50 real sides; more means something besides the sheet, which keeps its natural size |
+//! | [`MIN_SCALE`] | 0.95 | containing the whole frame needed at most 3.78 % reduction on the real sides measured; more means something besides the sheet, which keeps its natural size |
 //! | [`StandardSize`] | Letter 215.9 x 279.4, A4 210 x 297, Legal 215.9 x 355.6 mm | ANSI/ASME Y14.1 and ISO 216 |
 //!
 //! Lengths in pixels are at 300 dpi and scale with the resolution.

@@ -8,7 +8,7 @@
 //! only) is in [`vision`]. The pure grouping of a page's lines into blocks in
 //! reading order, for the PDF text layer and for cutting correction regions,
 //! is in [`layout`]. The language-model readers that transcribe a page image
-//! blind, whole pages or cropped blocks, are in [`reader`]; the `ImageIO` wrapper
+//! independently of Vision, whole pages or cropped blocks, are in [`reader`]; the `ImageIO` wrapper
 //! that decodes a page and cuts the crops is in [`imageio`]. How each page is
 //! brought upright (its file's orientation tag, and a turn that the direction
 //! of its text calls for) is in [`orient`]. The end-to-end run from page JPEGs to a corrected
@@ -16,8 +16,8 @@
 //! optional stage that adds words Vision missed (`--recover-missed`) is in
 //! [`missed`], and the rule that removes the words that are the other side of
 //! the sheet showing through the paper (`--bleed-through`) is in [`bleed`].
-//! How each page's picture is stored in the PDF (layered, re-encoded or as
-//! scanned, with the fidelity guard) is in [`pageimage`]. How
+//! How each page's picture is stored in the PDF (layered, re-encoded or the
+//! scanner's JPEG as received, with the fidelity guard) is in [`pageimage`]. How
 //! output files are staged and published without replacing anything is in
 //! [`publish`]. The step that asks a larger hosted model to settle the words
 //! the readers disputed is in [`tiebreak`]. The model-written document name,

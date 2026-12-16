@@ -247,7 +247,7 @@ impl Dirs {
     }
 }
 
-// ---- the checks before any decode (item 2) ------------------------------------------------------------
+// ---- the checks before any decode ------------------------------------------------------------
 
 #[test]
 fn a_side_whose_frame_is_over_the_pixel_limits_fails_the_job_before_any_decode_or_vision() {
@@ -363,7 +363,7 @@ fn the_feeding_timings_line_is_said_when_the_first_side_failed_after_data_but_be
     assert!(!line.contains("sides"), "{line}");
     assert!(!ran.stderr.contains("scanned 0 sides"), "{}", ran.stderr);
 
-    // A scan that fed nothing says nothing, as before.
+    // A scan that fed nothing says nothing.
     let d = dirs();
     let spool = spool_with(&d.scratch, &[], false);
     let acquired = Acquired {
@@ -1016,7 +1016,7 @@ fn the_own_mark_guard_still_keeps_a_back_the_joint_decision_calls_blank() {
     // The guard's sheet 600 px high: the joint decision judges it and
     // calls the back blank (its strokes, 40 levels under the paper, are
     // lighter than the pixel rule's 80 %, as is the show-through); the
-    // show-through check that the per-side path ran keeps it for them.
+    // show-through check's own-mark guard keeps it for them.
     let ran = run_jointly_with_a_second_line(40, BlankCheck::ShowThrough);
     assert!(
         ran.stderr
@@ -1044,7 +1044,7 @@ fn the_own_mark_guard_still_keeps_a_back_the_joint_decision_calls_blank() {
 #[test]
 fn a_jointly_blank_back_whose_words_are_all_show_through_is_dropped_as_before() {
     // Bare paper under the second line: the show-through check confirms
-    // the words and the guard finds nothing, as on the per-side path.
+    // the words and the guard finds nothing, as for a face judged alone.
     let ran = run_jointly_with_a_second_line(0, BlankCheck::ShowThrough);
     assert_eq!(ran.result.show_through_dropped, [2], "{}", ran.stderr);
     assert!(
@@ -1775,9 +1775,9 @@ fn a_generous_threshold_drops_a_sparse_page_when_vision_agrees() {
 
 #[test]
 fn a_generous_threshold_with_pixels_only_does_drop_the_sparse_page() {
-    // Why the default is far lower, and why `--blank-check ocr` is the
-    // default: the pixel rule alone, loosened, drops a page with a line of
-    // text.
+    // Why the default threshold is far lower, and why the default
+    // `--blank-check` asks Vision as well: the pixel rule alone, loosened,
+    // drops a page with a line of text.
     let d = dirs();
     let spool = spool_with(&d.scratch, &[TEXT_A, TEXT_B], false);
     let mut s = settings(&d.out);
@@ -3585,7 +3585,7 @@ fn a_sheet_the_page_geometry_cannot_place_is_processed_as_scanned() {
 
 #[test]
 fn a_job_from_before_page_geometry_is_processed_as_the_scanner_placed_it() {
-    // The manifest of an older job has no `page_geometry`: `scanner`.
+    // A manifest without `page_geometry` reads as `scanner`.
     let d = dirs();
     let vision = FakeVision::standard();
     let spool = spool_with(&d.scratch, &[TEXT_A], false);

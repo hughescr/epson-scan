@@ -16,12 +16,17 @@
 //!    also given each line's word range and each block's line range
 //!    ([`Layout::line_ranges`]), to find another order of the lines for a
 //!    reading that does not follow this one.
-//! 3. **Readers** transcribe blind ([`crate::reader`]) at their [`Scope`]. A `page`
+//! 3. **Readers** transcribe ([`crate::reader`]) at their [`Scope`]. No reader
+//!    changes its text because of Vision's: `engine:ovis` is sent Vision's
+//!    text only as a drafting hint for speculative decoding
+//!    ([`Reader::wants_hints`]), which never changes its output, and
+//!    `engine:paddle` never sees it. A `page`
 //!    reader gets the whole page image, concurrently with Vision (except as
 //!    step 1 says). A `block`
 //!    reader gets one lossless crop per layout block ([`crop`]): the block's
 //!    bounds plus a margin of half the page's median line height, cut from the
-//!    original JPEG at full resolution, all of a page's crops from one decode.
+//!    page's JPEG as the run was given it, at full resolution, all of a page's
+//!    crops from one decode.
 //!    Every call of both kinds goes through one pool of [`Options::workers`]
 //!    threads (see [`prepare`]), except the calls of a reader that takes
 //!    whole-document batches ([`Reader::batch_limit`], the local model
@@ -84,7 +89,7 @@
 //!      ASCII digit is replaced only if at least two readers agree on the
 //!      replacement; otherwise it is *held* (Vision's word is kept and it is
 //!      reported). [`correct::correct`] itself replaces only on agreement of
-//!      two or more readings, so today the rule never holds anything back
+//!      two or more readings, so the rule never holds anything back
 //!      and with fewer than two readers no word is replaced at all; the rule
 //!      is checked here anyway so it stays true if that rule is relaxed.
 //!    - **Regroups and insertions** are not applied, as [`correct`]'s docs
@@ -1925,7 +1930,7 @@ fn plan_strips(
         .collect();
     let mut grays: Vec<Option<GrayImage>> = vec![None; blocks.wanted.len()];
     if !cuttable.is_empty() {
-        // The plan is made on the page as scanned, not on the painted crop:
+        // The plan is made on the page's own pixels, not on the painted crop:
         // painting can break a table rule that the planner ignores as a rule
         // only while it is unbroken, and painted pixels are a guess of who
         // owns them. A neighbour's ink in a gap makes the planner keep that
@@ -2031,7 +2036,7 @@ fn cut_crops(
 /// against its batch limit, the crop budget and the batch's deadline like
 /// any other crop), and the block's reading is made from their readings by
 /// the lane ([`lane::Part`]). Every other reader gets the block's one crop,
-/// as ever. The page is decoded once for the blocks' pixels (only if a
+/// whole. The page is decoded once for the blocks' pixels (only if a
 /// block could be cut) and once for all the crops. Every block that was sent
 /// to a strip reader is added to `notes` with the number of strips it was sent
 /// as (1: whole); a block whose crops could not be cut is not.
@@ -2259,7 +2264,7 @@ fn hint_for(
 /// ([`crate::orient`]).
 struct Upright<'r> {
     /// The bytes the cutter decodes for each page that was not painted
-    /// ([`Recognition::bytes`]): the file as received, or the copy whose
+    /// ([`Recognition::bytes`]): the file the run was given, or the copy whose
     /// orientation tag turns it upright.
     files: Vec<&'r [u8]>,
     /// The page as shown with its bleed-through painted out ([`sheets`]),
@@ -3208,8 +3213,8 @@ where
         // cannot delay or time out a correction's, and the readers' batches
         // are the same as in a run without it). Then the stage's plans.
         let readers_done = Instant::now();
-        // A stop set by now came while the readers worked: the serial stage,
-        // which started here, would have planned no page.
+        // A stop set by now came while the readers worked: the stage then
+        // plans no page and reads no band.
         lane_done.open(LaneEnd::Drained {
             stopped: stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::SeqCst)),
         });
@@ -3235,7 +3240,7 @@ where
             None => Vec::new(),
         };
         // The readings of a page that was queued before Vision answered and
-        // was turned since are of the page as scanned: the page's readings
+        // was turned since are of the page before its turn: the page's readings
         // as shown replace them (and had its hint: `shown_hints`). The
         // superseded requests still run (nothing takes back an item already
         // queued); only their readings are dropped here.
@@ -3364,7 +3369,7 @@ struct MissedSchedule<'a> {
     lane_done: &'a Latch,
 }
 
-/// The missed-words stage's schedule: the serial stage's, call for call.
+/// The missed-words stage's schedule.
 ///
 /// Page by page, in page order: a page Vision failed on gets `None`; before
 /// a page Vision read, the bands waiting for the witness are all read
@@ -3374,20 +3379,20 @@ struct MissedSchedule<'a> {
 /// bands; the first page whose crop read did not answer in time ends the
 /// stage for the document ([`abandon`]); and after the page, the waiting
 /// bands are read in whole witness batches once there are a batch of them.
-/// At the end every band still waiting is read. So the witness requests are
-/// exactly the serial stage's: the same bands, in the same order, cut at the
-/// same batch boundaries, and every page plans with the same room.
+/// At the end every band still waiting is read. So the witness requests
+/// depend only on the pages and the budget, not on when the planning runs:
+/// the same bands, in the same order, cut at the same batch boundaries, and
+/// every page plans with the same room.
 ///
 /// The planning runs beside the readers until the first witness request:
 /// there it waits until every reader call of the run has returned
 /// (`lane_done`), so a witness call never runs beside a reader's, and the
-/// rest of the stage runs after the readers, as the serial stage did. It
-/// also waits there before it ends (or abandons), and what it learns of the
-/// readers' end decides the result as it would have the serial stage's,
-/// which started only then: if the run unwinds, nothing is read and the
-/// plans are given up (empty); if the stop flag was set while the readers
-/// worked, every page Vision read is skipped as stopped and nothing is read,
-/// whatever the planning did beside the readers.
+/// rest of the stage runs after the readers. It also waits there before it
+/// ends (or abandons), and what it learns of the readers' end decides the
+/// result: if the run unwinds, nothing is read and the plans are given up
+/// (empty); if the stop flag was set while the readers worked, every page
+/// Vision read is skipped as stopped and nothing is read, whatever the
+/// planning did beside the readers.
 fn schedule_missed(
     pages: &[Result<vision::Page, VisionError>],
     plan_one: &mut PlanPage<'_>,
@@ -3417,7 +3422,7 @@ fn schedule_missed(
             LaneEnd::Cancelled => Err(Vec::new()),
         }
     };
-    // A witness call as the serial stage made it, once the lane is done.
+    // A witness call, made only once the lane is done.
     let read = |plans: &mut Vec<Option<missed::Plan>>,
                 times: &mut MissedTimes,
                 witness: Option<(&dyn Reader, usize)>,
@@ -3493,7 +3498,7 @@ fn schedule_missed(
     (plans, times)
 }
 
-/// The serial stage's result when the stop flag was set before it started:
+/// The stage's result when the stop flag was set while the readers worked:
 /// every page Vision read skipped as stopped, nothing read.
 fn stopped_stage(pages: &[Result<vision::Page, VisionError>]) -> Vec<Option<missed::Plan>> {
     pages
@@ -3575,7 +3580,7 @@ fn queue_pages<'a, B: AsRef<[u8]>>(
 }
 
 /// The whole page `page` as a page reader is sent it once Vision has
-/// answered: its file as received (`original`), or the page as shown
+/// answered: its file as the run was given it (`original`), or the page as shown
 /// ([`Cutter::shown_page`]) for a page whose file is not shown as stored or
 /// that was turned or painted ([`Upright::shown`]). Making the page as shown
 /// decodes it (a painted page is already made): its working bytes (from its
@@ -3946,8 +3951,9 @@ where
 /// as received ([`Stored::Original`], or the replacement of a picture the
 /// writer refused), that JPEG is drawn untouched through the placement
 /// composed with the page's upright turn ([`PdfWriter::add_placed_page`]);
-/// every other picture is made from `images[i]`. A placement the writer refuses (a validation error:
-/// nothing of it was written) is replaced by the rendered page, and the
+/// every other picture is made from `images[i]`. A placement the writer
+/// refuses (a validation error: nothing of it was written) is replaced by the
+/// rendered page, and the
 /// page's report says so ([`PageReport::picture_replaced`]). An empty
 /// `originals` places no page.
 ///
@@ -3984,7 +3990,8 @@ where
     }
     let whole = |error| PipelineError::Pdf { page: None, error };
     // Content streams are compressed when any picture is re-encoded; a
-    // document of scans as received is written as it always was.
+    // document whose pictures are all stored as received keeps its content
+    // streams uncompressed.
     let compress = stored.iter().any(|s| *s != Stored::Original);
     let mut writer = PdfWriter::new(out)
         .map_err(whole)?

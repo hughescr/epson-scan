@@ -1,4 +1,4 @@
-// scand-app: the main program of Scand.app (GitHub issue #2, build step 4).
+// scand-app: the main program of Scand.app.
 //
 // A normal application (a Dock icon while it is open) with ONE static window:
 // how scanning works, the paper path, how to uninstall, that the app may be

@@ -387,7 +387,7 @@ fn a_side_that_was_renamed_but_not_recorded_is_found_again() {
     }
 }
 
-// ---- the job's own record decides (item 9) ----------------------------------------------------------------
+// ---- the job's own record decides ---------------------------------------------------------------------------
 
 #[test]
 fn a_job_is_published_to_its_recorded_folder_under_its_recorded_name() {
@@ -477,7 +477,7 @@ fn manual_held_and_all_blank_jobs_are_untouched_and_listed_once_by_path() {
     }
 }
 
-// ---- left alone: unreadable, untrusted, inconsistent (items 3, 4) --------------------------------------------
+// ---- left alone: unreadable, untrusted, inconsistent ------------------------------------------------------------
 
 #[test]
 fn a_torn_manifest_is_left_in_place_and_reported_by_path_only() {
@@ -749,7 +749,7 @@ fn a_stop_between_jobs_leaves_the_rest_for_the_next_start() {
     assert!(env.out_names().is_empty());
 }
 
-// ---- exactly-once publication: crashes at the named points (item 5) ------------------------------------
+// ---- exactly-once publication: crashes at the named points ----------------------------------------------
 
 #[test]
 fn a_crash_after_the_intent_and_before_the_pdf_is_visible_publishes_once_on_restart() {
@@ -851,9 +851,8 @@ fn an_output_folder_that_cannot_be_flushed_keeps_the_spool_and_the_restart_makes
     fault::reset();
     fault::fail_at(Point::SyncOutDir, 0);
     let first = env.run();
-    // Taken before the reset. This test failed now and then under the whole
-    // suite's load and never alone; every assertion below prints all of
-    // this, so the next failure says which step and what state.
+    // Taken before the reset. Every assertion below prints all of this, so a
+    // failure says which step and what state.
     let trace = fault::trace();
     fault::reset();
     let state = |stage: &str, again: Option<&(Report, Vec<Notice>, Vec<String>)>| {

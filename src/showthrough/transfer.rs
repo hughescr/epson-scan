@@ -99,11 +99,8 @@ impl Fit {
 }
 
 /// The largest strength of show-through, and the largest weight of any
-/// one blur either way. A fit beyond it is not a ghost: on the real sets
-/// (2026-12-14/15, 51 sheets) every face whose other face has print fitted
-/// a strength of 0.007 to 0.094 with no weight over 0.19; the faces whose
-/// other face is blank fitted -0.58 to 9.8, with weights up to 13, and
-/// lifted their own print by up to 212 levels.
+/// one blur either way. A fit beyond it is not a ghost: where the other face
+/// is blank, the fit has only that face's specks and crease to go on.
 pub const MAX_STRENGTH: f64 = 0.25;
 
 /// Normal equations of one band.

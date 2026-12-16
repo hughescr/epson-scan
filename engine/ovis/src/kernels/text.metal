@@ -313,7 +313,7 @@ kernel void gdn_step_dec(device const float* mix [[buffer(0)]],
     UNROLL for (uint e = 0; e < 32; ++e) st[e] = s[e];
 }
 
-// Speculative verify rounds (developer option, text.rs `Text::verify_round`):
+// Speculative verify rounds (text.rs `Text::verify_round`):
 // copies of gdn_conv_dec and gdn_step_dec that load a row's conv window or
 // recurrent state from slot rs[r].x and store it to slot rs[r].y (a state
 // bank: a pseudo-slot past the KV slots). The arithmetic is gdn_conv_dec's and
@@ -781,9 +781,7 @@ kernel void attn_dec_combine(device const float* part [[buffer(0)]],
 // threadgroup (grid y = row blocks of 8). Each simdgroup owns 4 outputs; a
 // lane covers 8 consecutive k per 256-wide step; f32 dequantisation and
 // accumulation, then simd_sum. A row's result does not depend on the other
-// rows in its block. Requires K % 256 == 0 and N % 8 == 0. (Staging the
-// activations in threadgroup memory with 8 simdgroups per threadgroup was
-// measured 2x slower: too few threadgroups for N = 1024, plus barriers.)
+// rows in its block. Requires K % 256 == 0 and N % 8 == 0.
 
 struct QmvParams { uint N, K, B; uint ldx, ldy, ldr; uint epi; uint nparts; };
 

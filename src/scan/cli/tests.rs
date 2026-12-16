@@ -160,7 +160,7 @@ fn the_page_geometry_and_paper_size_flags_are_checked_and_kept() {
         let message = error(&["h", flag, value]);
         assert!(message.contains(flag), "{flag} {value}: {message}");
     }
-    // The flags they replace are gone.
+    // There are no separate deskew, crop or length flags: unknown options.
     for old in [
         "--no-scanner-deskew",
         "--no-scanner-crop",
@@ -431,7 +431,7 @@ fn blank_check_and_on_failure_take_their_words_only() {
         BlankCheck::ShowThrough
     );
     assert!(error(&["h", "--blank-check", "vision"]).contains("ocr, pixels or show-through"));
-    // The removed modes are unknown values like any other.
+    // These are not modes: unknown values like any other.
     for removed in ["show-through-strict", "show-through-reread"] {
         let message = error(&["h", "--blank-check", removed]);
         assert!(

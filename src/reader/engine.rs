@@ -27,8 +27,8 @@
 //! so the engine plans its own batches across all of them
 //! ([`Reader::request_limit`]). That trades a larger failure domain (a
 //! request that fails as a whole fails every crop in it), a longer deadline
-//! before a hung server is noticed, and a lane order that is no longer first
-//! in, first out across readers for throughput; it is not
+//! before a hung server is noticed, and a lane order that is not first
+//! in, first out across readers, for throughput; it is not
 //! failure-equivalent to the default. Its reply
 //! (`{"type":"result","id":..,"items":[..]}`) has one
 //! entry per item, matched by id, with exactly one of `text` (a string) and
@@ -41,12 +41,14 @@
 //! way and nothing is left behind by a crash. `engine/*/ARCHITECTURE.md` has
 //! the whole protocol. The request's `options` hold `pixel_scale` (a
 //! resolution cap), `max_pixels` (`ovis`), and for `paddle` the optional
-//! `min_pixels` (its input floor), sent only when below the model's own, so a
-//! default request is the request protocol 1 always had. The server's hello
-//! lists the optional options it accepts (`options`; none in a server from
-//! before `min_pixels`): a reader with a floor below the model's own refuses a
-//! server that does not list `min_pixels` ([`ReadError::EngineTooOld`]) before
-//! any request is sent, and a default reader ignores the list.
+//! `min_pixels` (its input floor), sent only when below the model's own. For
+//! `ovis` with speculative decoding they also hold `spec`, and each page's
+//! hint goes in its item as `hint_text` ([`PageHint`]). The server's hello
+//! lists the optional options it accepts (`options`, empty if absent): a
+//! reader with a floor below the model's own refuses a server that does not
+//! list `min_pixels` ([`ReadError::EngineTooOld`]) before any request is
+//! sent, a reader asking for speculative decoding sends `spec` and the hints
+//! only to a server that lists `spec`, and a default reader ignores the list.
 //!
 //! # Strips
 //!
@@ -64,7 +66,7 @@
 //! pixels tall at the model's input, and sent on the exact grid the server
 //! would resize it to (so the server does not resize it again). The request
 //! is otherwise the same, `max_pixels` included. A page that cannot safely be
-//! reshaped is sent as scanned. See [`crate::pipeline::compact`].
+//! reshaped is sent unreshaped. See [`crate::pipeline::compact`].
 //!
 //! # Failure
 //!
@@ -149,7 +151,7 @@ pub const PROTOCOL: u64 = 1;
 
 /// The default resolution cap of `engine:paddle`, in dots per inch: a crop of
 /// a scan above it is scaled down by the engine to this resolution
-/// (`paddle_max_dpi`, `--paddle-max-dpi`). Provisional.
+/// (`paddle_max_dpi`, `--paddle-max-dpi`).
 pub const DEFAULT_PADDLE_MAX_DPI: u32 = 200;
 
 /// The smallest `paddle_max_dpi` accepted.
@@ -187,7 +189,7 @@ pub const MAX_PADDLE_STRIP_LINES: u32 = 6;
 
 /// The default pixel budget of one `engine:ovis` page: a larger page is
 /// scaled down by the engine to about this many pixels, 2048 x 2048
-/// (`ovis_max_pixels`, `--ovis-max-pixels`). Provisional.
+/// (`ovis_max_pixels`, `--ovis-max-pixels`).
 pub const DEFAULT_OVIS_MAX_PIXELS: u64 = 2048 * 2048;
 
 /// The smallest `ovis_max_pixels` accepted (the engine's own minimum).
@@ -213,7 +215,7 @@ pub const DEFAULT_OVIS_COMPACT: bool = false;
 /// speculative decoding with each page's Vision text as a hint, unless
 /// `--no-ovis-spec` or `ovis_spec: false` turns it off). The readings are
 /// the same either way; on the synthetic pages, documents of 1 to 10 pages
-/// ran 1.06 to 1.28 times faster (`engine/ovis/ARCHITECTURE.md`, 3.7).
+/// ran 1.05 to 1.28 times faster (`engine/ovis/ARCHITECTURE.md`, 4.4).
 pub const DEFAULT_OVIS_SPEC: bool = true;
 
 /// `--ovis-spec` (on) or `--no-ovis-spec` (off) given as `flag` when the
@@ -434,10 +436,9 @@ impl EngineKind {
     /// document's items to the engine as they are made: 48 crops for
     /// `PaddleOCR-VL` (about what its 8 GiB memory budget holds at once, so
     /// the first batch of a document starts early), 64 pages for `OvisOCR2`
-    /// (it decodes at most 16 pages at a time whatever the batch, about 4 GB
-    /// of decode memory for 16 pages of 2048 x 2048, and gives a finished
-    /// page's row to the next page of the batch, so a larger batch keeps its
-    /// rows full for longer).
+    /// (it decodes at most 16 pages at a time whatever the batch, within a
+    /// KV cache budget, and gives a finished page's row to the next page of
+    /// the batch, so a larger batch keeps its rows full for longer).
     #[must_use]
     pub fn batch_limit(self) -> usize {
         match self {
@@ -1207,8 +1208,7 @@ pub(crate) fn check_hello_for_requests(
 }
 
 /// The optional request options a server's hello lists (its `options` array
-/// of names): empty for a hello without one, which is what a server from
-/// before `min_pixels` sends.
+/// of names): empty for a hello without one.
 pub(crate) fn hello_options(hello: &Value) -> Vec<String> {
     hello
         .get("options")
@@ -1862,7 +1862,7 @@ impl EngineReader {
                     options.insert("pixel_scale".to_owned(), json!(scale));
                 }
                 // The model's own floor is the server's default: it is left
-                // out, so a request is what it always was.
+                // out.
                 if self.sends_min_pixels() {
                     options.insert("min_pixels".to_owned(), json!(self.paddle_min_pixels));
                 }

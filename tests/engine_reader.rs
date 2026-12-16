@@ -188,8 +188,9 @@ fn fake_server(engine: &str, model: &Path) -> ExitCode {
         "model": {"dir": model.to_string_lossy(), "hash": hash},
         "limits": limits,
     });
-    // A server from before `min_pixels` has no `options` list; one that
-    // takes speculative decoding lists `spec` (mode `spec`, else it echoes).
+    // A hello with no `options` list (mode `old-hello`) offers no optional
+    // option; one that takes speculative decoding lists `spec` (mode `spec`);
+    // any other mode lists `min_pixels` only.
     if mode == "spec" {
         hello["options"] = json!(["min_pixels", "spec"]);
     } else if mode != "old-hello" {
@@ -1292,7 +1293,7 @@ fn a_stop_while_waiting_for_the_gpu_fails_the_items_without_a_request() {
         assert!(took < Duration::from_secs(1), "{took:?}");
     });
     assert_eq!(waiting.count("ovis start"), 0);
-    // Without a stop it reads as ever once the GPU is free.
+    // Without a stop it reads normally once the GPU is free.
     assert_eq!(other.read_batch(&items(&[b"x"])), ok(&["x"]));
 }
 
@@ -1577,7 +1578,8 @@ fn the_same_engine_or_model_twice_is_one_voice() {
     assert!(!duplicate(&paddle, &ovis));
     assert!(!duplicate(&paddle, "lmstudio:ovisocr2-mlx"));
     assert!(!duplicate(&ovis, "claude:haiku"));
-    // Two LM Studio readers of one family stay as they were.
+    // The family decides only against an engine reader: two LM Studio
+    // readers of one family are allowed.
     let (a, b) = ("lmstudio:paddleocr-vl-1.8", "lmstudio:paddleocr-vl-1.5");
     assert!(!duplicate(a, b));
 }
@@ -1782,8 +1784,8 @@ fn one_request_per_engine_per_document_chunk() {
 }
 
 /// What the server saw of a document with no strip options: the request
-/// header exactly as written and the images in it. This is the request the
-/// reader sent before the strip options existed.
+/// header exactly as written and the images in it (whole block crops, and
+/// the resolution cap as the only option).
 fn default_options_send_the_requests_of_before() {
     let f = Fixture::new("echo");
     let readers: Vec<Box<dyn Reader>> = vec![Box::new(f.reader(EngineKind::Paddle))];
@@ -1798,7 +1800,7 @@ fn default_options_send_the_requests_of_before() {
         .iter()
         .filter_map(|l| l.strip_prefix("paddle header "))
         .collect();
-    // Captured from the reader before the strip options were added.
+    // The header exactly as the reader writes it by default.
     let golden = "{\"id\":0,\"items\":[{\"id\":0,\"len\":6},{\"id\":1,\"len\":6}],\
                   \"options\":{\"pixel_scale\":0.6666666666666666},\"type\":\"read\"}";
     assert_eq!(headers, [golden]);
@@ -1810,8 +1812,8 @@ fn default_options_send_the_requests_of_before() {
 }
 
 /// The same for the page reader: with no page input option, the request is
-/// the header and the page bytes that `engine:ovis` sent before the options
-/// existed, and the cutter is never asked to reshape anything.
+/// the plain header (the page cap as the only option) and the page bytes as
+/// given, and the cutter is never asked to reshape anything.
 fn default_options_send_the_ovis_requests_of_before() {
     let f = Fixture::new("echo");
     let readers: Vec<Box<dyn Reader>> = vec![Box::new(f.reader(EngineKind::Ovis))];
@@ -1823,7 +1825,7 @@ fn default_options_send_the_ovis_requests_of_before() {
         .iter()
         .filter_map(|l| l.strip_prefix("ovis header "))
         .collect();
-    // Captured from the reader before the page input options were added.
+    // The header exactly as the reader writes it by default.
     let golden = "{\"id\":0,\"items\":[{\"id\":0,\"len\":4}],\
                   \"options\":{\"max_pixels\":4194304},\"type\":\"read\"}";
     assert_eq!(headers, [golden]);
@@ -1863,8 +1865,8 @@ impl Cutter for ReshapeCutter {
 }
 
 /// With a page input option the engine is sent the reshaped page and the
-/// same options as ever (`max_pixels` is the reader's own), and each option
-/// works alone.
+/// same options as without one (`max_pixels` is the reader's own), and each
+/// option works alone.
 fn each_page_input_option_alone_sends_a_reshaped_page() {
     for (compact, glyph_px) in [(true, 0), (false, 16), (true, 16)] {
         let f = Fixture::new("echo");
@@ -1943,7 +1945,7 @@ fn logged_soon(f: &Fixture, prefix: &str) -> bool {
 /// (handed to the engine before Vision answers): with `ovis_spec` its
 /// server starts while Vision reads, and the request goes once Vision has
 /// answered, with the page's text as its hint; without it the request goes
-/// while Vision reads, as ever.
+/// while Vision reads.
 fn an_upright_page_waits_for_vision_only_for_its_hint() {
     for spec in [true, false] {
         let f = Fixture::new("spec");
@@ -1988,8 +1990,8 @@ fn an_upright_page_waits_for_vision_only_for_its_hint() {
     }
 }
 
-/// A page the cutter cannot reshape is read as scanned, with the request of
-/// before, and the summary says so.
+/// A page the cutter cannot reshape is read unreshaped, with the plain
+/// request, and the summary says it was left as scanned.
 fn a_page_that_cannot_be_reshaped_is_sent_as_scanned() {
     let f = Fixture::new("echo");
     let reader = f.reader(EngineKind::Ovis).with_ovis_compact(true);
@@ -2200,7 +2202,7 @@ fn the_input_floor_is_sent_only_below_the_models_own() {
         hint: None,
     };
     // The model's own floor is the server's default: not sent, so the
-    // request is the old one.
+    // request holds the resolution cap only.
     let default = f.reader(EngineKind::Paddle).with_paddle_min_pixels(112_896);
     assert_eq!(default.read_batch(&[at(300.0)]).len(), 1);
     // Lower floors are, with and without the resolution cap.
@@ -2400,7 +2402,7 @@ fn a_stop_ends_the_wait_for_hints_without_a_request() {
     assert_eq!(f.count("ovis start"), 1);
     assert_eq!(f.count("ovis request"), 0);
     assert!(!hint.is_settled(), "a stop settles no cell");
-    // The next document reads as ever, on the same server.
+    // The next document reads normally, on the same server.
     assert!(hint.close());
     assert_eq!(reader.read_batch(&batch), ok(&["a", "b"]));
     assert_eq!(f.count("ovis start"), 1);
@@ -2667,7 +2669,8 @@ fn a_split_batch_waits_only_for_the_request_whose_pages_lack_their_hints() {
 
 /// A reader that does not want hints never waits for a cell that is not
 /// settled: `ovis` without `ovis_spec`, `ovis` to a server that does not
-/// offer `spec` (an older one, or one started with `--no-spec`), `paddle`.
+/// offer `spec` (its hello has no `options` list, or the server was started
+/// with `--no-spec`), `paddle`.
 fn a_reader_that_wants_no_hints_never_waits_for_one() {
     for (kind, mode, spec) in [
         (EngineKind::Ovis, "spec", false),
@@ -2696,11 +2699,12 @@ fn a_reader_that_wants_no_hints_never_waits_for_one() {
     }
 }
 
-/// Without `ovis_spec`, or to a server that does not list `spec` (an older
-/// one, or one started with `--no-spec`), the request is the plain one: no
-/// `spec`, no `hint_text`. Once a server has left `spec` out of its hello
-/// the reader no longer wants hints (none are made for the rest of the
-/// run), and a hint it was given is released all the same.
+/// Without `ovis_spec`, or to a server that does not list `spec` (its hello
+/// has no `options` list, or the server was started with `--no-spec`), the
+/// request is the plain one: no `spec`, no `hint_text`. Once a server has
+/// left `spec` out of its hello the reader does not want hints (none are
+/// made for the rest of the run), and a hint it was given is released all
+/// the same.
 fn plain_requests_carry_no_spec_and_no_hints() {
     for (mode, spec) in [("spec", false), ("echo", true), ("old-hello", true)] {
         let hint = scand::reader::PageHint::new();

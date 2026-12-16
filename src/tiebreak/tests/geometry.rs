@@ -344,9 +344,9 @@ fn boxed(text: &str, bounds: vision::Rect) -> vision::Line {
 
 #[test]
 fn a_crowding_box_inside_the_halo_of_the_line_s_own_words_is_refused_not_left_unfaded() {
-    // The reviewer's case: "note", a small line just under "alpha", lies
-    // wholly within the halo kept clear around alpha. Fading would leave
-    // all of it in plain view (it once gave a picture with nothing faded).
+    // "note", a small line just under "alpha", lies wholly within the halo
+    // kept clear around alpha. Fading would leave all of it in plain view,
+    // so the picture is refused.
     let alpha = vision::Word {
         text: "alpha".to_owned(),
         bounds: rect(100.0, 100.0, 80.0, 40.0),

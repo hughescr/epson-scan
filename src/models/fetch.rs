@@ -166,9 +166,9 @@ fn signal_flags() -> &'static (Arc<AtomicBool>, Arc<AtomicBool>) {
         let interrupted = Arc::new(AtomicBool::new(false));
         let idle = Arc::new(AtomicBool::new(true));
         for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
-            // Without the handlers, a signal ends the program as before
-            // (curl, in the same process group, gets SIGINT from the
-            // terminal too).
+            // Outside a fetch the default action stays: a signal ends the
+            // program (curl, in the same process group, gets SIGINT from
+            // the terminal too).
             let _ = signal_hook::flag::register_conditional_default(signal, Arc::clone(&idle));
             let _ = signal_hook::flag::register(signal, Arc::clone(&interrupted));
         }

@@ -440,8 +440,8 @@ fn a_word_one_reader_skipped_is_asked_as_the_word_or_nothing_when_lone_omissions
 
 #[test]
 fn a_lone_omission_of_a_digit_word_is_never_asked_even_when_lone_omissions_are_on() {
-    // The reviewer's case: one reader left 4521 out, and a tiebreaker that
-    // answers "nothing" to everything would have removed it.
+    // One reader left 4521 out: a tiebreaker that answers "nothing" to
+    // everything would remove it, so the word is never asked.
     for options in [
         Options::default(),
         Options {
@@ -549,7 +549,7 @@ fn a_word_that_two_readers_read_differently_is_no_lone_omission() {
         "gamma",
         &[alt(None, &["r1"]), alt(Some("gamma"), &["r2"])]
     ));
-    // Two readers read nothing: the existing rule offers "nothing" already.
+    // Two readers read nothing: "nothing" is already a candidate.
     assert!(!lone_omission("gamma", &[alt(None, &["r1", "r2"])]));
     // A reader read another text: that is an ordinary dispute.
     assert!(!lone_omission(
@@ -807,7 +807,7 @@ fn an_answer_for_a_key_that_was_not_asked_resolves_nothing() {
 // ---- invalid answers: retries -----------------------------------------------------
 
 /// A reply keyed by image numbers ("1", "2", ...) instead of the keys: the
-/// fault of the measured runs, where a model numbered its answers by image.
+/// fault of a model that numbers its answers by image.
 fn by_image(seen: &Seen, letter: &str) -> String {
     let body: Vec<String> = (1..=keys_of(&seen.text).len())
         .map(|i| format!("\"{i}\": \"{letter}\""))
@@ -898,8 +898,8 @@ fn disputes_still_invalid_after_a_retry_are_asked_in_two_halves_then_left_unreso
 
 #[test]
 fn an_earlier_reply_replayed_for_a_retry_is_invalid() {
-    // The reviewer's case: the first reply answers dispute 1 and leaves out
-    // dispute 2; the tiebreaker sends the same reply again for the retry.
+    // The first reply answers dispute 1 and leaves out dispute 2; the
+    // tiebreaker sends the same reply again for the retry.
     // The retry's key for dispute 2 is new, so the old reply names a key
     // the retry never asked: wholly invalid, and nothing it says is applied.
     let first_reply = Arc::new(Mutex::new(None::<String>));

@@ -14,6 +14,11 @@
 #                              mlx_vlm.generate and batch_generate timings.
 #   asterisks IMAGE            print only the shapes of masked-number patterns
 #                              (e.g. "3-2-4") in the output, never the text.
+#   lmstudio IMAGE... --out FILE  time LM Studio's local server.
+#   sweep IMAGE... --out FILE  resolution sweep over --max-pixels-list.
+#   sdpa                       time MLX's fused attention on the ViT shape.
+#   crossdecode IMAGE...       decode the engine's visual tokens with mlx-vlm's
+#                              text decoder and compare with the reference.
 #
 # Run outside the macOS command sandbox (Metal is unavailable inside it).
 import argparse
@@ -459,7 +464,7 @@ def cmd_sdpa(args):
 def cmd_crossdecode(args):
     """Feeds the Rust engine's visual tokens into mlx-vlm's text decoder and
     compares the greedy tokens with the reference run (end-to-end check of the
-    engine's vision slice before the engine has its own decoder)."""
+    engine's vision slice against the reference decoder)."""
     model, processor, _ = load_model()
     prompt_text = render_prompt(processor)
     for path in args.images:

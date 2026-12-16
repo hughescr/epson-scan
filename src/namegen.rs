@@ -187,15 +187,14 @@ pub const MAX_TIMEOUT_SECS: u64 = 300;
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The default deadline of naming a document with Apple's model (the default
-/// model), all its requests together: a healthy request took 0.7 to 2.4 s on
-/// 45 made-up first pages, so this is six times the slowest, and half the
-/// reader deadline; a hung model service holds a job up for at most this
-/// long, and then not again for [`COOL_OFF`].
+/// model), all its requests together: half the reader deadline, many times
+/// what a healthy request takes; a hung model service holds a job up for at
+/// most this long, and then not again for [`COOL_OFF`].
 pub const APPLE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// A later request to Apple's model (the second attempt, the shortening
 /// request) is not made when less than this is left of the naming deadline:
-/// a healthy request takes 0.7 s at the least. The best name so far is used
+/// a request is not worth making in less. The best name so far is used
 /// instead (the mechanical cut of a long title, or the default name).
 pub const MIN_CALL: Duration = Duration::from_secs(1);
 
@@ -445,11 +444,9 @@ impl NameInput {
 
     /// What the setting `mode` (`--name-input`, config `name_input`) gives:
     /// `mode` for the naming request, and the text alone for the shortening
-    /// request. Measured on 53 made-up first pages whose titles were made
-    /// too long on purpose (49 shortening requests): without the picture
-    /// the model's shorter title was used 43 times (6 cut mechanically) in
-    /// 0.8 s a request; with it, 37 times (12 cut, 11 of them for an answer
-    /// the checks refused) in 1.1 s, and the titles were no better.
+    /// request: without the picture the model's shorter title was used more
+    /// often and the request was quicker, and the titles were no better
+    /// (`DESIGN.md`, "Model-written names").
     #[must_use]
     pub fn from_setting(mode: InputMode) -> Self {
         Self {
@@ -489,7 +486,8 @@ pub enum ImageFallback {
     /// ([`BridgeError::Refused`], [`BridgeError::Language`]).
     Refused,
     /// The helper answered without saying that it attached the picture
-    /// ([`BridgeError::ImageNotAttached`]: one built before pictures).
+    /// ([`BridgeError::ImageNotAttached`]: a helper that does not take
+    /// pictures).
     NotAttached,
 }
 
@@ -563,11 +561,9 @@ pub struct Named {
     /// The source (the person or organisation it comes from or was issued
     /// by), whole, in a shorter form or cut ([`source::place`]): the source,
     /// the separator and the title are within the soft room, or with a
-    /// generic title within [`crate::scan::name::generic_room`]. Not yet
-    /// fitted to
-    /// the file name
-    /// ([`crate::scan::name::fit`]). `None` when the model named no usable
-    /// source or it does not fit beside the title.
+    /// generic title within [`crate::scan::name::generic_room`]; fitting it
+    /// to the file name is [`crate::scan::name::fit`]'s job. `None` when the
+    /// model named no usable source or it does not fit beside the title.
     pub source: Option<String>,
 }
 

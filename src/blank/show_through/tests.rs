@@ -139,8 +139,8 @@ fn a_relation_that_cannot_be_measured_keeps_the_side() {
 #[test]
 fn a_removed_word_whose_place_was_not_all_painted_keeps_the_side() {
     // One word removed and painted; another confirmed whose place could not
-    // all be painted, so the step kept it (no longer removed) and counted
-    // it. The side is not judged, though the rest of the page would pass.
+    // all be painted, so the step kept it (not removed) and counted it.
+    // The side is not judged, though the rest of the page would pass.
     let mut partly = result(&[true, false], true, None);
     partly.report.kept_unpainted = 1;
     let check = check_side(&partly, unasked, never);

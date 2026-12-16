@@ -50,11 +50,10 @@
 //! asks for a plain text answer of at most 96 tokens under Apple's default
 //! guardrails, with greedy sampling (the same text gives the same name): for
 //! naming, a title line and a source line. A plain answer, not a
-//! guided-generation schema: on made-up pages the schema was refused where
-//! plain text was not, under either guardrail setting, for a title alone and
-//! for a title and a source (DESIGN.md, "Model-written names"). The
-//! instructions are the system role, the page text is in the prompt. The
-//! answer goes through the same cleaning and checks as every other model's.
+//! guided-generation schema, which the guardrails refused more often
+//! (`DESIGN.md`, "Model-written names"). The instructions are the system
+//! role, the page text is in the prompt. The answer goes through the same
+//! cleaning and checks as every other model's.
 //!
 //! A request may also name a picture of the first page ([`Request::image`],
 //! `--name-input image+text`): a JPEG or PNG file the job wrote, whose path
@@ -69,7 +68,7 @@
 //! ([`BridgeError::ImageUnsupported`]); a file it cannot read is
 //! `image_unreadable`. The namer then asks again with the text alone. A
 //! successful answer to a request with a picture says `"image":true`; one
-//! without it (a helper built before pictures, which ignores the picture) is
+//! without it (a helper without picture support, which ignores the picture) is
 //! [`BridgeError::ImageNotAttached`], and the namer asks again with the text
 //! alone as well. `check` says `"image":true` when the helper attaches
 //! pictures and the model takes them ([`ProcessBridge::takes_pictures`]).
@@ -336,7 +335,7 @@ pub enum BridgeError {
     /// whose path is not UTF-8.
     ImageUnreadable,
     /// The request carried a picture and the helper answered without saying
-    /// that it attached it (`"image":true`): a helper built before pictures
+    /// that it attached it (`"image":true`): a helper without picture support
     /// ignores the picture and answers from the text, so the answer cannot
     /// count as one with the picture.
     ImageNotAttached,
@@ -387,8 +386,7 @@ pub struct Request<'a> {
     /// A JPEG or PNG of the first page that the helper reads, scales down to
     /// [`IMAGE_MAX_PIXELS`](super::request::IMAGE_MAX_PIXELS) on its longer
     /// side (as its orientation tag shows it) and attaches after the prompt
-    /// text; `None` for a text-only request, which is the same request as
-    /// before pictures existed.
+    /// text; `None` for a text-only request.
     pub image: Option<&'a Path>,
     /// The fixed instructions (the system role).
     pub instructions: &'a str,
@@ -425,7 +423,7 @@ pub struct Answer {
     pub title: String,
     /// The context window, in tokens.
     pub context_tokens: u64,
-    /// The measured size of the prompt, instructions and schema, in tokens.
+    /// The measured size of the prompt, instructions included, in tokens.
     pub prompt_tokens: u64,
     /// The text was shortened to fit.
     pub cut: bool,
@@ -753,8 +751,7 @@ impl Bridge for ProcessBridge {
             "tail": request.tail,
             "budget": request.budget,
         });
-        // Only a request with a picture names one: a text-only request is
-        // the same object as before pictures existed.
+        // Only a request with a picture names one.
         if let Some(image) = request.image {
             let path = image.to_str().ok_or(BridgeError::ImageUnreadable)?;
             input["image"] = json!(path);
@@ -763,7 +760,7 @@ impl Bridge for ProcessBridge {
         let input = input.to_string();
         let reply = self.exchange(&["name"], input.as_bytes(), stop, request.deadline)?;
         let answer = parse_name(&reply, self.timeout)?;
-        // A helper built before pictures reads the keys it knows, ignores
+        // A helper without picture support reads the keys it knows, ignores
         // the picture and answers from the text: only an answer that says
         // the picture was attached counts as one with it.
         if request.image.is_some() && !attached(&reply) {
@@ -783,8 +780,8 @@ impl ProcessBridge {
     /// Whether a request with a picture can be answered with it here: `Some(true)`
     /// when the helper says that it attaches pictures and that the model takes
     /// them, `Some(false)` when it says the model does not, `None` when the
-    /// model is not available or the helper does not say (one built before
-    /// pictures). It asks the helper `check` only, which sends no page text.
+    /// model is not available or the helper does not say (one without picture
+    /// support). It asks the helper `check` only, which sends no page text.
     /// For a run that must not count a text answer as one with the picture
     /// (the comparison tool, `examples/name_compare.rs`).
     #[must_use]

@@ -339,9 +339,7 @@ impl Text {
             let xo = r0 * inp * 2;
             let yo = r0 * out * 2;
             let r = res.unwrap_or(y);
-            // One output row per simdgroup. Measured: 2-4 rows per simdgroup
-            // (shared x loads) made decode slower (0.66 s vs 0.41 s on the
-            // test page), because k/v projections then get too few threadgroups.
+            // One output row per simdgroup.
             b.dispatch(
                 &format!("qmv{mr}_1"),
                 &[Arg::Buf(x, xo), Arg::Buf(&w.buf, 0), Arg::Buf(y, yo), Arg::Buf(r, yo), Arg::Bytes(pod_bytes(&a))],
@@ -573,7 +571,8 @@ impl Text {
         let (mut nch, mut part_o, mut part_ml) = scratch(&seqs)?;
         loop {
             // A sequence about to write past its reserved slots gets a larger
-            // region (doubled, at most the cap) before the step.
+            // region (doubled, at least 32 slots more, at most the cap) before
+            // the step.
             let mut grew = false;
             for s in seqs.iter_mut().filter(|s| !s.done) {
                 let fed = s.tokens.len() - 1;

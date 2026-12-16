@@ -8,8 +8,9 @@
 //! read whole at the pixel budget. Two independent options ask for this
 //! ([`PagePolicy`]): `compact` crops and shrinks, `glyph_px` scales. Both are
 //! off by default, and a page that cannot safely be reshaped is sent as
-//! scanned. The reading that comes back is plain text, read against Vision's
-//! words by their order alone, so nothing maps back to the scan.
+//! scanned (the page as the run reads it, not reshaped). The reading that
+//! comes back is plain text, read against Vision's words by their order
+//! alone, so nothing maps back to the page.
 //!
 //! This module is pure: [`plan`] takes the page's colour pixels and Vision's
 //! reading of it and returns either a [`Plan`] (the kept rows and columns,
@@ -70,7 +71,8 @@
 //! that would come out the size the server gives it is sent as scanned.
 //!
 //! Ink is a pixel that differs from the local paper: scanner edge shadows and
-//! show-through from the other side are not handled, and a mark that differs
+//! any show-through still on the page (the run's show-through removal did not
+//! run, or left it) are not handled, and a mark that differs
 //! from its tile's paper by less than 16 levels in every channel and that
 //! Vision did not see is not ink.
 

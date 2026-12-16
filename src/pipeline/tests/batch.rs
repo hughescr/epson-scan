@@ -52,7 +52,7 @@ struct Batcher {
     before: Option<Box<dyn Fn() + Send + Sync>>,
     /// The strips the reader asks for (`None`: whole blocks).
     strips: Option<StripPolicy>,
-    /// The page reshaping the reader asks for (`None`: pages as scanned).
+    /// The page reshaping the reader asks for (`None`: pages as they are).
     pub(super) page_policy: Option<PagePolicy>,
     /// The most items of a joined call (`None`: its batch limit).
     request: Option<usize>,
@@ -1222,7 +1222,7 @@ fn a_page_the_cutter_cannot_reshape_is_read_as_scanned_and_says_so() {
 
     assert_eq!(*engine.batches.lock().unwrap(), [2]);
     for (p, page) in pages.iter().enumerate() {
-        // The page as scanned: its own first byte.
+        // The page as it is, not reshaped: its own first byte.
         assert_eq!(
             page.readings[0].result.as_deref(),
             Ok(format!("pg:{}", p + 1).as_str())
@@ -1327,7 +1327,7 @@ fn with_a_policy_pages_wait_for_vision() {
 
 #[test]
 fn only_a_page_reader_is_reshaped() {
-    // A block reader that asks for reshaped pages gets its crops as ever.
+    // A block reader that asks for reshaped pages gets its crops whole.
     let gate = Arc::new(Gate::default());
     let mut engine = Batcher::new("bk", Scope::Block, 4, &gate);
     engine.page_policy = Some(compacting());

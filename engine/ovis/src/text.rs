@@ -1604,7 +1604,7 @@ impl Text {
         Ok((g, t0.elapsed().as_secs_f64()))
     }
 
-    // ----- speculative verify rounds (developer option) --------------------
+    // ----- speculative verify rounds ----------------------------------------
 
     /// One verify round of speculative decoding, as one synchronous command
     /// buffer: every strip's inputs are fed at consecutive positions of its

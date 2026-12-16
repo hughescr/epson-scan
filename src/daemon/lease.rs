@@ -4,7 +4,7 @@
 //! * [`DAEMON_LOCK`]: held by a `scand daemon` (not `--observe-only`) for
 //!   as long as it runs. A second daemon on the same spool refuses to start,
 //!   and `scand install` refuses to start the service while a daemon that is
-//!   not the agent's holds it. The holder writes its process id into the
+//!   not the login job's holds it. The holder writes its process id into the
 //!   file, and the file's modification time is when that daemon started.
 //! * [`WORKER_LEASE`]: held by a job worker while it works: from before a
 //!   job connects to the scanner until the job's end is sent, and around

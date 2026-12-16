@@ -1,6 +1,6 @@
 //! A minimal JPEG frame-header reader.
 //!
-//! The PDF writer embeds scanner JPEGs untouched (`DCTDecode`), so all it needs
+//! The PDF writer embeds a page's JPEG untouched (`DCTDecode`), so all it needs
 //! from the file is the image size and the component count. This parser walks
 //! the marker segments up to the first start-of-frame (SOF) marker and never
 //! decodes entropy-coded data. It never panics: every length is checked

@@ -33,8 +33,8 @@
 //! pixel 25 % under that face's paper): what the removal leaves for the
 //! blank rule, and whether it is ghost.
 //!
-//! With `--reference DIR` (`side-NNNN-cG.png`, the measuring program's
-//! careful output of 2026-12-14): `FIDELITY` per side, the cleaned luma
+//! With `--reference DIR` (`side-NNNN-cG.png`, the output of the approved
+//! reference removal): `FIDELITY` per side, the cleaned luma
 //! (`round(luma + lift)`, luma `0.299 r + 0.587 g + 0.114 b`) against the
 //! reference: largest and mean difference, pixels differing at all and by
 //! more than one level.

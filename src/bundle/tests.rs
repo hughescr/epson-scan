@@ -192,7 +192,7 @@ fn the_property_lists_name_the_programs_the_identifiers_and_the_icon() {
         Some("com.rungie.scand")
     );
     assert_eq!(plist_string(&text, "NoSuchKey"), None);
-    // No identifier of the earlier namespace anywhere.
+    // Identifiers use `com.rungie.`: no member mentions `hughescr`.
     for rel in tree(&app) {
         let path = app.join(&rel);
         if path.is_file() {

@@ -1,9 +1,10 @@
-//! Frozen copy of `main`'s correction and decision logic (commit `2959238`):
-//! `correct()` with its types from `src/correct.rs`, and `is_similar`,
-//! `Applied` and `apply_decision` from `src/pipeline.rs`. The differential
-//! test runs it next to the current code. Do not edit: it must stay what the
-//! code was before class-B readings existed. Docs are shortened; the code is
-//! unchanged apart from reading [`Reading`]'s fields through its accessors.
+//! Frozen reference copy of the correction and decision logic (called `main`
+//! in the tests' comments): `correct()` with its types from `src/correct.rs`,
+//! and `is_similar`, `Applied` and `apply_decision` from `src/pipeline.rs`.
+//! The differential test runs it next to the current code. Do not edit: it
+//! has no class-B readings, count rule, moved or beside-insertion votes or
+//! fill-equal rule. Docs are shortened; the code is unchanged apart from
+//! reading [`Reading`]'s fields through its accessors.
 
 #![allow(dead_code)]
 

@@ -1,7 +1,8 @@
-//! Per-phase timings of the engine slice (preprocess, vision encoder, visual
-//! embedding) next to the mlx-vlm baseline.
+//! Per-phase timings of the engine (preprocess, vision encoder, visual
+//! embedding; with `--profile-text` also text prefill and decode) next to the
+//! mlx-vlm baseline.
 //!
-//! Usage: bench [--pages N] [--runs R] [--profile] [--profile-text] [--attn-sweep [--context L]] [--max-tokens T] [--max-pixels P] [--mlx bench_mlx.json] IMAGE...
+//! Usage: bench [--pages N] [--runs R] [--profile] [--profile-text] [--attn-sweep [--context L]] [--max-tokens T] [--max-pixels P] [--precision f32|mixed] [--mlx bench_mlx.json] [--dump-vision DIR] IMAGE...
 //! Pages cycle through the given images; all must resize to one grid
 //! (`--max-pixels`, default the card's 2880^2).
 //! `--max-tokens T` sizes the decode slots of `--profile-text` and

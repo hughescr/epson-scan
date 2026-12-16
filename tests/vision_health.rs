@@ -23,7 +23,7 @@ fn a_sound_model_reads_every_probe_exactly_and_a_recheck_changes_nothing_on_disk
     assert!(first.failed().is_empty(), "{:?}", first.failed());
 
     // Reading with the loaded model does not touch the cache files: the
-    // daemon's "changed since the last check" stat stays quiet.
+    // job worker's "changed since the last check" stat stays quiet.
     let before = fingerprint();
     let again = recheck();
     assert_eq!(again.status, Status::Sound);

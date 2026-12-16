@@ -28,7 +28,7 @@
 //! on is not sent at all ([`super::Run::wordless`]).
 //!
 //! Once the run's stop flag is set no further page is started: a page that
-//! was not started is handed to the lane as scanned, which fails it as
+//! was not started is handed to the lane as its file, which fails it as
 //! stopped without reading it, and has no note.
 //!
 //! The reading of a page is plain text that is aligned to Vision's words by

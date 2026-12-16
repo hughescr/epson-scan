@@ -1,12 +1,15 @@
 //! Text-correction core: merge language-model readings into Vision's words.
 //!
 //! Apple Vision reads a scanned page into words with exact positions but
-//! sometimes wrong characters ("B-l" for "B-1"). A language model then reads
-//! images of the page *blind* (it never sees Vision's text) and returns plain
-//! text with no positions. Every part of the page is read at least twice by
-//! independent requests, for example once as a whole page and once as
-//! overlapping bands. This module merges those readings: positions always come
-//! from Vision, and a word's text changes only where the evidence supports it.
+//! sometimes wrong characters ("B-l" for "B-1"). Language-model readers read
+//! images of the page (cleaned of show-through) and return plain text with no
+//! positions: `engine:ovis` reads the whole page, `engine:paddle` a crop of
+//! each layout block. A reading does not depend on Vision's text:
+//! `engine:paddle` never sees it, and `engine:ovis` receives it at most as a
+//! hint for speculative decoding, which does not change its output. A word's
+//! text can change only when two or more such readings agree on it. This
+//! module merges those readings: positions always come from Vision, and a
+//! word's text changes only where the evidence supports it.
 //!
 //! It is pure logic: no I/O, no model calls, no clocks. One call to
 //! [`correct_with_layout`] (or [`correct`], which knows no lines) takes a
@@ -20,7 +23,8 @@
 //!    [`Aligner`] docs). The alignment is by word sequence, so the reading's
 //!    line breaks are irrelevant; [`Reading::new`] splits on any whitespace.
 //! 2. **Guardrail.** A reading that differs from Vision in more than
-//!    [`Params::max_change_fraction`] of its words fails. A reading that
+//!    [`Params::max_change_fraction`] of its words (and in more than
+//!    [`Params::min_changed_words`] words) fails. A reading that
 //!    passes is *class A* ([`Class::InOrder`]). One that fails is looked at
 //!    once more in its own order of Vision's lines (see Classes); if it
 //!    passes there it is *class B* ([`Class::Reordered`], listed in
@@ -33,25 +37,24 @@
 //!    dispute. Only class-A votes can make a replacement: exactly one
 //!    distinct different text with two or more class-A votes, two of them
 //!    neither *moved* nor *beside an insertion* (see Decision rules), no
-//!    `Same` vote of either class, and
-//!    no two of the word's texts differing only in a count of repeated
-//!    characters ([`count`]). Reading words that
+//!    `Same` vote of either class, and no two of the word's texts differing
+//!    only in a count of repeated characters ([`count`]). Reading words that
 //!    no Vision word matches in a class-A alignment are listed in
 //!    [`Outcome::insertions`] and are never placed.
 //!
-//! # Anchoring a band reading to Vision's words
+//! # Anchoring a partial reading to Vision's words
 //!
-//! A band reading covers only part of the page, so it is aligned against only
-//! the matching part of Vision's words. The caller knows which Vision words
-//! fall inside the band's image area (the words are numbered in Vision's own
-//! order) and passes that range as the reading's `span`. The alignment is
-//! anchored at both ends of the span: the reading's first word is expected at
-//! or near the span's first word, its last near the span's last. Choose the
-//! span from words wholly inside the band, and give both Vision and the model
-//! the same reading order; words the band cuts in half show up as `Missing`
-//! votes or insertions and push the reading toward the guardrail. A reading of
-//! the whole page uses `0..vision.len()`. Words outside every reading's span
-//! get no votes and are kept.
+//! A reading of a crop (a layout block) covers only part of the page, so it is
+//! aligned against only the matching part of Vision's words. The caller knows
+//! which Vision words fall inside the crop's image area (the words are
+//! numbered in Vision's own order) and passes that range as the reading's
+//! `span`. The alignment is anchored at both ends of the span: the reading's
+//! first word is expected at or near the span's first word, its last near the
+//! span's last. Choose the span from words wholly inside the crop, and give
+//! both Vision and the model the same reading order; words the crop cuts in
+//! half show up as `Missing` votes or insertions and push the reading toward
+//! the guardrail. A reading of the whole page uses `0..vision.len()`. Words
+//! outside every reading's span get no votes and are kept.
 //!
 //! Alignment is by word order, so a reading that interleaves two columns of
 //! text that Vision lists one after the other fails the guardrail in
@@ -121,8 +124,8 @@
 //!   [`pipeline::decide_word`](crate::pipeline::decide_word) before the
 //!   tiebreaker. A re-ordered reading's text can reach the PDF only if the
 //!   tiebreaker, looking at the image, picks it. Re-ordered readings can
-//!   therefore cause extra tiebreaker requests (word crops sent to the
-//!   configured hosted tier).
+//!   therefore cause extra tiebreaker requests (pictures of the word's line
+//!   sent to the configured tiebreaker tier).
 //! - A re-ordered reading's pairing is a text alignment, not confirmation of
 //!   the printed cell: its `Same` can veto a valid fix (the same text in
 //!   another cell still counts as agreeing with Vision's word), and its
@@ -174,20 +177,17 @@
 //!
 //! # Guardrail
 //!
-//! The fraction is `(Vision words not matched + reading words not matched) /
-//! max(Vision words, reading words)` over the span, counting substitutions,
-//! deletions, and insertions; regroups do not count. A reading fails when the
-//! fraction is strictly greater than the threshold (default 30 %)
-//! **and** more than [`Params::min_changed_words`] (default 2) words differ:
-//! one good fix in a three-word heading is 33 %, and the percentage alone
-//! would throw it away.
-//! The prototype only applied this when Vision's line confidence was above
-//! 0.8. Measurement showed Vision's confidence is always exactly 1.0 at the
-//! accurate recognition setting, so the confidence carries no information and
-//! is not an input here.
+//! The fraction is `(substitutions + deletions + insertions) / max(Vision
+//! words, reading words)` over the span, each counting one; regroups do not
+//! count. A reading with no words over a span that has some always fails.
+//! Otherwise a reading fails when the fraction is strictly greater than the
+//! threshold (default 30 %) **and** more than [`Params::min_changed_words`]
+//! (default 2) words differ: one good fix in a three-word heading is 33 %, and
+//! the percentage alone would throw it away. Vision's per-line confidence is
+//! not an input here: it does not predict misreads.
 //!
 //! The threshold applies to the whole reading, so very short spans make it
-//! coarse: one fix in a three-word span is 33 %. Pass bands of at least a few
+//! coarse: one fix in a three-word span is 33 %. Pass spans of at least a few
 //! lines.
 //!
 //! # Decision rules
@@ -332,7 +332,8 @@ pub struct Params {
     /// substitution, a deletion or an insertion each count one), however
     /// large the fraction: in a heading of three words one good correction
     /// is 33 %, and the percentage alone would throw it away. Default 2; 0
-    /// is the fraction alone. A reading with no words is always discarded.
+    /// is the fraction alone. A reading with no words over a span that has
+    /// some is always discarded.
     pub min_changed_words: usize,
 }
 
@@ -356,10 +357,11 @@ pub struct Reading {
 impl Reading {
     /// A reading from the model's plain text.
     ///
-    /// `source` labels the request for reports (for example `"whole page"` or
-    /// `"band 2"`). `text` is split into words on any whitespace, so its line
-    /// breaks do not matter. `span` is the range of Vision word indices the
-    /// reading covers (see the module docs on anchoring).
+    /// `source` labels the request for reports (for example a reader's name,
+    /// or its name and a block number). `text` is split into words on any
+    /// whitespace, so its line breaks do not matter. `span` is the range of
+    /// Vision word indices the reading covers (see the module docs on
+    /// anchoring).
     #[must_use]
     pub fn new(source: impl Into<String>, text: &str, span: Range<usize>) -> Self {
         Self {
@@ -692,9 +694,8 @@ pub fn correct_with_layout<S: AsRef<str>>(
 }
 
 /// [`correct_with_layout`] without the fill-equal rule (module docs,
-/// "Comparison rules"): every substitution votes its different text, as
-/// before the rule. For the differential test, which holds the rule to be
-/// the only difference.
+/// "Comparison rules"): every substitution votes its different text. For the
+/// differential test, which holds the rule to be the only difference.
 #[cfg(test)]
 pub(crate) fn correct_without_fill_rule<S: AsRef<str>>(
     vision: &[S],

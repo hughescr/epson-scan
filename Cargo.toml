@@ -45,17 +45,18 @@ base64 = "0.23"
 # Small blocking HTTP client for the OpenAI-compatible reader (local server,
 # plain HTTP). No TLS, compression or JSON features: nothing leaves the Mac.
 ureq = { version = "3", default-features = false }
-# Safe bindings to two POSIX calls that std lacks, so the crate stays free of
-# `unsafe`: signalling a whole process group (the Claude reader kills the CLI
-# and every descendant on a deadline, the engine readers their servers) and a
-# rename that refuses to replace an
-# existing file (`renameat_with` with `NOREPLACE`, macOS `RENAME_EXCL`; the
-# publish step never overwrites), the engine servers' process groups
-# (`waitid` with `WNOWAIT`, so a group is never signalled after its leader
-# is reaped), and `poll` on an engine server's stdin, which is written
+# Safe bindings to POSIX calls that std lacks, so the code that uses them needs
+# no `unsafe`: signalling a whole process group (the Claude reader kills the
+# CLI and every descendant on a deadline, the engine readers their servers);
+# `waitid` with `WNOWAIT` on a group's leader, so a group is never signalled
+# after its leader is reaped; a rename that refuses to replace an existing
+# file (`renameat_with` with `NOREPLACE`, macOS `RENAME_EXCL`; the publish
+# step never overwrites); `poll` on an engine server's stdin, which is written
 # without blocking so that a batch's one deadline also covers the write;
-# and `dup2` onto standard output and error, so that the daemon's log file
-# is rotated without a lost line (src/daemon/logfile.rs).
+# `kqueue` for the service's watch on its own application bundle
+# (src/selfwatch.rs); and `dup2` onto
+# standard output and error, so that the daemon's log file is rotated without
+# a lost line (src/daemon/logfile.rs).
 # Only the `fs`, `process`, `event` and `stdio` modules (feature flags of the
 # same crate; no further dependency).
 rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process", "event", "stdio"] }

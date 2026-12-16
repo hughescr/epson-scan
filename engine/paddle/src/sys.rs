@@ -2,8 +2,9 @@
 //! compute wrapper over objc2-metal. Everything above this module is safe Rust.
 //!
 //! Wrapper shape follows erisinky's `metal.rs` (GPL-3.0-or-later,
-//! https://github.com/Eriskii/erisinky): one device, one queue, pipelines by
-//! kernel name, buffers in shared storage, zero-copy weight buffer over mmap.
+//! https://github.com/Eriskii/erisinky): one device, command queues (a main
+//! and a second one), pipelines by kernel name, buffers in shared storage,
+//! zero-copy weight buffer over mmap.
 
 use crate::profile::{CbRecord, Level, Record, Span};
 use objc2::rc::Retained;
@@ -400,8 +401,9 @@ pub fn write_buf<T: Copy>(b: &Buf, offset: usize, data: &[T]) {
     }
 }
 
-/// One command buffer with one serial compute encoder. Dispatches run in
-/// order with implicit hazard tracking between them.
+/// One command buffer with one compute encoder: serial (dispatches run in
+/// order with implicit hazard tracking between them) or, from `begin_on`
+/// with `concurrent`, concurrent (see `Batch::barrier`).
 pub struct Batch<'g> {
     cb: CmdBuf,
     /// None under kernel-level profiling (one pass per dispatch).

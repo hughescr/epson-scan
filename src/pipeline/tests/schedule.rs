@@ -1,14 +1,14 @@
-//! The missed-words stage's schedule against the serial stage's.
+//! The missed-words stage's schedule against a serial reference.
 //!
-//! [`serial_stage`] is the stage as it ran before it planned beside the
-//! readers (`recover_missed` at f5e0cc0), frozen: the same code, with the
-//! page's grey pixels and `missed::plan_page` behind `plan_one`. Both are
-//! driven by the same made-up plans and the same fake witness, and must
-//! make the same witness requests (membership, order, batch boundaries) and
-//! leave the same reports, gates, admissions and boxes, at the budget's
-//! exact quarter, half and full-batch thresholds, with valid empty pages,
-//! budget-skipped pages, pages Vision failed on, a failed band request, and
-//! a stop or a crop timeout after an earlier band read.
+//! [`serial_stage`] is the reference: the stage run after every reader call
+//! has returned, with the page's grey pixels and `missed::plan_page` behind
+//! `plan_one`. Both are driven by the same made-up plans and the same fake
+//! witness, and must make the same witness requests (membership, order,
+//! batch boundaries) and leave the same reports, gates, admissions and
+//! boxes, at the budget's exact quarter, half and full-batch thresholds,
+//! with valid empty pages, budget-skipped pages, pages Vision failed on, a
+//! failed band request, and a stop or a crop timeout after an earlier band
+//! read.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -18,12 +18,12 @@ use crate::missed::pixels::InkShare;
 use crate::missed::{self, Band, Candidate, Known, Plan, Report, Skip};
 use crate::reader::BatchItem;
 
-// ---- the serial stage, frozen ---------------------------------------------------
+// ---- the serial reference -------------------------------------------------------
 
-/// The serial stage's `recover_missed`, as it was: run after every reader
-/// call had returned, holding the whole crop budget (free by then, so its
-/// reservation always succeeded and is left out), with `plan_one` where it
-/// cut the page's grey pixels and called `missed::plan_page`.
+/// The serial reference of `recover_missed`: run after every reader call has
+/// returned, holding the whole crop budget (free by then, so its reservation
+/// always succeeds and is left out), with `plan_one` where it cuts the page's
+/// grey pixels and calls `missed::plan_page`.
 fn serial_stage(
     pages: &[Result<vision::Page, VisionError>],
     plan_one: &mut PlanPage<'_>,
@@ -79,7 +79,7 @@ fn serial_stage(
     plans
 }
 
-/// The serial stage's `abandon`, as it was.
+/// The serial reference of `abandon`.
 fn serial_abandon(
     mut plans: Vec<Option<missed::Plan>>,
     pages: &[Result<vision::Page, VisionError>],

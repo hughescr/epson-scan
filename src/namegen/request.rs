@@ -20,9 +20,8 @@ pub const MAX_CHARS: usize = 2000;
 
 /// The most tokens of the whole prompt to Apple's model (instructions, page
 /// text and wrapping, as the model counts them): half its 8,192-token window,
-/// which leaves room for the answer and keeps a request near 4 s on this Mac
-/// (1.2 s plus about 0.8 ms a token, measured). A typical first page comes to
-/// about 850; a longer text is cut from its end by the helper.
+/// which leaves room for the answer and keeps a request short. A longer text
+/// is cut from its end by the helper.
 pub const TOKEN_BUDGET: u64 = 4096;
 
 /// The most characters of one page sent to Apple's model: more than the
@@ -48,12 +47,7 @@ page, read by OCR, inside <page-text> tags."
 
 /// The first paragraph of the task: what the title is. The examples hold
 /// no placeholder in angle brackets: the model copied such placeholders
-/// into its answers. The word limit was chosen from seven wordings of the
-/// length (8, 5 or 4 words, about 30 characters, a short file name, a
-/// heading not copied whole): the model writes about as long a title
-/// whatever it is told, the five that named 30 characters made a card
-/// statement `Statement closing date`, and 4 words left every made-up test
-/// page identified (`DESIGN.md`, "Short names, measured").
+/// into its answers. The length is limited in words (4), not in characters.
 macro_rules! title_rules {
     () => {
         "The title says what the document is, on its own, in at most 4 words: the most \
@@ -126,11 +120,9 @@ other text."
 /// The fixed instructions for Apple's model, which answers in plain text: two
 /// lines, the title and the source
 /// ([`title::parse_lines`](super::title::parse_lines)). A plain answer
-/// rather than guided generation (a `@Generable` structure of the two): on
-/// the same made-up pages guided generation was refused for 8 of 174 first
-/// pages (pharmacy receipts, medical bills, a cemetery form) where plain
-/// text was refused for none, and took 15% longer (DESIGN.md, "Model-written
-/// names").
+/// rather than guided generation (a `@Generable` structure of the two),
+/// which Apple's guardrails refused more often and which took longer
+/// (`DESIGN.md`, "Model-written names").
 pub const SYSTEM_TASK: &str = concat!(
     intro!(),
     " Answer with exactly two lines and nothing else:\nTitle: what the document is\nSource: who \
@@ -177,11 +169,9 @@ impl std::str::FromStr for InputMode {
 
 /// The longer side, in pixels, of the first page's picture as Apple's model
 /// is given it: the helper scales the image down to it before it attaches
-/// it. Measured on made-up 2550 by 3300 pixel pages: the framework scales
-/// every picture to its own size, so an image costs the same 147 tokens and
-/// about 1 s from about 700 pixels up to the full scan (less below, where
-/// the model misread more); 1,024 is above that size and keeps the decode
-/// small (0.03 s).
+/// it. The framework scales every picture to its own size, so a larger one
+/// costs no fewer tokens; 1,024 is above that size and keeps the decode
+/// small (`DESIGN.md`, "Model-written names").
 pub const IMAGE_MAX_PIXELS: u32 = 1024;
 
 /// The fixed instructions for Apple's model when it is also given the
@@ -189,14 +179,10 @@ pub const IMAGE_MAX_PIXELS: u32 = 1024;
 /// told what the picture and the text are each good for (the OCR text may
 /// misread or miss words, the picture is small), that the words in the
 /// picture are data too, who is never the source and when the Source line
-/// stays empty, and never to write the title in capitals. Chosen from nine
-/// variants on 53 made-up first pages (letters, forms, receipts,
-/// statements, handwriting, logo-only sources, faded and skewed scans): with
-/// the picture after the text ([`USER_TAIL_IMAGE`]) it gave a correct
-/// title for 45, an acceptable one for 6, the right source for 48 and no
-/// title in capitals, against 44, 7, 45 and 2 for the first variant tried,
-/// with the picture before the text (`DESIGN.md`, "Model-written names"). The comparison tool
-/// (`examples/name_compare.rs`) can replace them from a file; `scand`
+/// stays empty, and never to write the title in capitals. The picture comes
+/// after the text ([`USER_TAIL_IMAGE`]). Chosen by comparing variants on
+/// made-up first pages (`DESIGN.md`, "Model-written names"). The comparison
+/// tool (`examples/name_compare.rs`) can replace them from a file; `scand`
 /// cannot.
 pub const SYSTEM_TASK_IMAGE: &str = concat!(
     "You name scanned documents. The user message holds a picture of a document's first page \
@@ -364,12 +350,10 @@ pub fn shorten_to(room: usize, long: &str) -> usize {
 /// text is sent again. It assumes nothing about the title's parts (a
 /// source, a kind of document): only that it names a document in a file
 /// name. A word limit and the starting length (in the prompt) keep the
-/// answer nearer the limit, as measured. It asks to keep the words that
-/// tell the document apart and to drop the words many documents share:
-/// asked only to keep "what matters most for identifying the document", the
-/// model kept the generic words of a long heading (`Notice of Decision` for
-/// a decision on a workers' compensation claim, `Notice of Public Hearing`
-/// for one on water and sewer rates; `DESIGN.md`, "Model-written names").
+/// answer nearer the limit. It asks to keep the words that tell the document
+/// apart and to drop the words many documents share: asked only to keep
+/// "what matters most for identifying the document", the model kept the
+/// generic words of a long heading (`DESIGN.md`, "Model-written names").
 /// `most` is the characters it asks for ([`shorten_to`]).
 #[must_use]
 pub fn shorten_task(most: usize) -> String {

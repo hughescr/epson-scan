@@ -366,14 +366,13 @@ fn the_manifest_records_the_job_its_destination_policy_and_every_side() {
         assert_eq!(side.get("file"), None, "no file name is stored");
         assert_eq!(side["bytes"], bytes);
         assert_eq!(side["complete"], true);
-        // `blank` is always written (a scand from before `show_through`
-        // requires it); `show_through` only when set.
+        // `blank` is always written; `show_through` only when set.
         assert_eq!(side["blank"], false);
         assert_eq!(side.get("show_through"), None, "false is left out");
     }
     assert_eq!(&Manifest::from_json(&text).unwrap(), spool.manifest());
-    // A manifest written before the show-through flag existed has no such
-    // key, and reads as without it; an explicit `false` reads the same.
+    // A manifest without the show-through key reads as without the flag; an
+    // explicit `false` reads the same.
     let mut explicit: Value = serde_json::from_str(&text).unwrap();
     for side in explicit["sides"].as_array_mut().unwrap() {
         side["show_through"] = false.into();
@@ -787,8 +786,7 @@ fn the_document_source_is_written_under_its_name_and_read_under_the_old_one_too(
         Value::from("Willow Bend Homeowners Association")
     );
     assert!(doc.get("name_sender").is_none(), "{doc}");
-    // A manifest written before the key was renamed: its `name_sender` is
-    // the source.
+    // The older key `name_sender` is read as the source.
     let mut old = doc.clone();
     let object = old.as_object_mut().unwrap();
     let kept = object.remove("document_source").unwrap();
@@ -838,8 +836,8 @@ fn the_recorded_name_round_trips_and_an_older_manifest_without_it_still_reads() 
     assert_eq!(read_manifest(&scratch).name, Some(name));
     let text = fs::read_to_string(job_dir(&scratch).join(MANIFEST_NAME)).unwrap();
     let mut doc: Value = serde_json::from_str(&text).unwrap();
-    // A version 2 manifest from before the fields existed: no keys at all;
-    // and one from before the source: the name reads without one.
+    // A manifest with none of the name keys has no name; one without the
+    // source reads the name without one.
     let mut no_source = doc.clone();
     no_source.as_object_mut().unwrap().remove("document_source");
     assert_eq!(
@@ -1050,7 +1048,7 @@ fn the_completeness_check_agrees_with_the_pipelines_on_random_streams() {
     }
 }
 
-// ---- limits (item 2) ---------------------------------------------------------------------
+// ---- limits ---------------------------------------------------------------------
 
 fn limit_of(error: &io::Error) -> LimitError {
     LimitError::from_io(error).cloned().expect("a limit error")
@@ -1288,7 +1286,7 @@ fn the_page_geometry_is_recorded_and_an_older_manifest_reads_as_scanner() {
     let text = spool.manifest().to_json();
     let back = Manifest::from_json(&text).unwrap();
     assert_eq!(back.params, params);
-    // A manifest written before the keys existed: processed as it was then.
+    // A manifest without the keys: page geometry `scanner`, Letter paper.
     let mut doc: Value = serde_json::from_str(&text).unwrap();
     let p = doc["params"].as_object_mut().unwrap();
     p.remove("page_geometry");
@@ -1301,7 +1299,7 @@ fn the_page_geometry_is_recorded_and_an_older_manifest_reads_as_scanner() {
     assert!(Manifest::from_json(&doc.to_string()).is_err());
 }
 
-// ---- opening a job an earlier run left behind (items 3 and 4) -----------------------------
+// ---- opening a job an earlier run left behind -----------------------------
 
 #[test]
 fn a_job_directory_can_be_opened_again_with_its_manifest_and_sides() {

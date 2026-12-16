@@ -8,8 +8,14 @@
 //!       batch; --lines: one crop per line box; --whole: the page as one crop
 //!   common options: --pages N (the crops N times in one batch),
 //!       --max-new N (default 512), --vision-only, --scale X (cap each crop
-//!       at X^2 of its pixels, as ReadOptions::pixel_scale)
+//!       at X^2 of its pixels, as ReadOptions::pixel_scale), --serial,
+//!       --unfused, --reserve N (KV slots reserved per crop, default max-new)
 //!   bench gemm [M]: the vision GEMM shapes alone
+//!   bench qmv [M]: the decode GEMV kernel variants on each decoder shape,
+//!       checked bitwise against the one-output-per-simdgroup kernel
+//!   bench layout LAYOUT.txt: the grouped blocks of a layout file
+//!   bench decode-diff IMAGE PILLOW.rgb: this engine's image decode against
+//!       Pillow's RGB bytes
 //! Profiling (see src/profile.rs): PADDLE_PROFILE=cb records the
 //! command-buffer timeline; PADDLE_PROFILE=1 also times every dispatch in its
 //! own pass. The report is per page (per copy of the crops), warm-up

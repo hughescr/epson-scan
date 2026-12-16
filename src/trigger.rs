@@ -359,7 +359,7 @@ mod tests {
         );
     }
 
-    // ---- Other gaps chosen by the implementer ----
+    // ---- Other cases the table does not list ----
 
     #[test]
     fn gap_feeder_loaded_while_settling_keeps_timer() {

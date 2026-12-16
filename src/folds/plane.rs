@@ -93,8 +93,8 @@ pub(crate) struct Profiles {
 /// Every other column of a section is enough for its row quantile.
 const PROFILE_STRIDE: usize = 2;
 
-/// The quantile of a row segment the profiles take (0.75: three quarters of
-/// the segment are at or under it).
+/// The quantile of a row segment the profiles take (0.9: nine tenths of the
+/// segment are at or under it).
 pub(crate) const PROFILE_QUANTILE: f64 = 0.9;
 
 impl Profiles {

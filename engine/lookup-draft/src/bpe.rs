@@ -25,10 +25,10 @@ pub struct Bpe {
     merges: HashMap<(u32, u32), (u32, u32)>,
 }
 
-/// Per thread: the ids of each pre-token already encoded. It only saves
-/// work (an id list is the same whether cached or not), so it may be
-/// cleared at any time ([`bound_cache`]). Pre-tokens are page text: its
-/// [`Debug`] form shows only their count.
+/// The ids of each pre-token already encoded. It only saves work (an id
+/// list is the same whether cached or not), so it may be cleared at any
+/// time ([`bound_cache`]). Pre-tokens are page text: its [`Debug`] form
+/// shows only their count.
 #[derive(Clone, Default)]
 pub struct Cache(HashMap<Vec<u8>, Vec<u32>>);
 
