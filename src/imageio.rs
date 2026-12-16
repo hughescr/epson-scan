@@ -45,7 +45,7 @@ use std::ops::Range;
 
 use objc2_core_foundation::{
     CFBoolean, CFData, CFDictionary, CFMutableData, CFNumber, CFRetained, CFString, CFType,
-    CGPoint, CGRect, CGSize, kCFBooleanFalse, kCFBooleanTrue,
+    CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGBitmapContextGetBytesPerRow,
@@ -645,6 +645,38 @@ fn number(properties: &CFDictionary, name: &str) -> Option<i64> {
     value.downcast_ref::<CFNumber>()?.as_i64()
 }
 
+/// `ImageIO`'s option key that chooses its hardware-accelerated decoder.
+/// It is not in the public headers; `ImageIO` exports it under this name and
+/// takes the name as its value.
+const USE_HARDWARE_ACCELERATION: &str = "kCGImageSourceUseHardwareAcceleration";
+
+/// The options [`DecodedImage::decode`] creates its image with. An upright
+/// image (`up`) is decoded at once into `ImageIO`'s cache; a tagged one is
+/// decoded straight into the buffer it is turned from. Either is decoded in
+/// software ([`USE_HARDWARE_ACCELERATION`] false): where the hardware
+/// decoder is available `ImageIO` uses it by default, and it gives other
+/// pixels for the same JPEG than the software decoder, which is what a
+/// process without it (a sandboxed one) gets. Every measurement of a page,
+/// the blank decision's dropping of sides among them, must be the same for
+/// the same file, so the decoder is not left to what the process can reach.
+/// The option holds only on a source whose properties have not been read.
+fn decode_options(up: bool) -> CFRetained<CFDictionary<CFString, CFBoolean>> {
+    // SAFETY: the keys are the documented `ImageIO` constants, live
+    // `CFString`s.
+    let cache = unsafe {
+        if up {
+            kCGImageSourceShouldCacheImmediately
+        } else {
+            kCGImageSourceShouldCache
+        }
+    };
+    let hardware = CFString::from_static_str(USE_HARDWARE_ACCELERATION);
+    CFDictionary::from_slices(
+        &[cache, &hardware],
+        &[CFBoolean::new(up), CFBoolean::new(false)],
+    )
+}
+
 /// A colour image: 8-bit red, green, blue and an unused fourth byte per
 /// pixel, row by row from the top. This is the layout `CoreGraphics` draws
 /// RGB into (`kCGImageAlphaNoneSkipLast`); the fourth byte is not an alpha.
@@ -688,6 +720,11 @@ impl RgbaImage {
     #[must_use]
     pub fn pixels(&self) -> &[u8] {
         &self.pixels
+    }
+
+    /// The pixels to change in place (the size stays).
+    pub fn pixels_mut(&mut self) -> &mut [u8] {
+        &mut self.pixels
     }
 
     /// The pixels, given up.
@@ -846,7 +883,9 @@ impl DecodedImage {
     /// second: the turn holds two full-size buffers at most. Its pixels keep
     /// the image's own colour space and 8-bit grey or colour format where
     /// the image has one of those ([`paint_channels`](Self::paint_channels)),
-    /// and are converted to 8-bit device RGB otherwise.
+    /// and are converted to 8-bit device RGB otherwise. The decoder is
+    /// `ImageIO`'s software one in every process ([`decode_options`]), so
+    /// the same bytes give the same pixels.
     ///
     /// # Errors
     /// [`ImageError::Empty`] for no bytes, [`ImageError::Undecodable`] if
@@ -856,30 +895,25 @@ impl DecodedImage {
         if bytes.is_empty() {
             return Err(ImageError::Empty);
         }
+        let data = CFData::from_bytes(bytes);
+        // The orientation is read from a source of its own: a source whose
+        // properties were read before its image was made decodes with the
+        // hardware decoder whatever the image's options say.
         // SAFETY: `options` is `None`; the data ref is a live `CFData` we just
         // made, and the source retains what it needs from it.
-        let source = unsafe { CGImageSource::with_data(&CFData::from_bytes(bytes), None) }
-            .ok_or(ImageError::Undecodable)?;
+        let header =
+            unsafe { CGImageSource::with_data(&data, None) }.ok_or(ImageError::Undecodable)?;
         // SAFETY: index 0 of a live source; `options` is `None`.
-        let orientation = unsafe { source.properties_at_index(0, None) }
+        let orientation = unsafe { header.properties_at_index(0, None) }
             .and_then(|p| number(&p, "Orientation"))
             .and_then(|n| u32::try_from(n).ok())
             .and_then(Orientation::from_tag)
             .unwrap_or_default();
-        // An upright image is decoded at once into ImageIO's cache; a tagged
-        // one is decoded straight into the buffer it is turned from.
-        // SAFETY: the keys are the documented `ImageIO` constants, live
-        // `CFString`s; the values live `CFBoolean`s.
-        let (key, value) = unsafe {
-            if orientation.is_up() {
-                (kCGImageSourceShouldCacheImmediately, kCFBooleanTrue)
-            } else {
-                (kCGImageSourceShouldCache, kCFBooleanFalse)
-            }
-        };
-        let value: &CFBoolean = value.ok_or(ImageError::Undecodable)?;
-        let options: CFRetained<CFDictionary<CFString, CFBoolean>> =
-            CFDictionary::from_slices(&[key], &[value]);
+        drop(header);
+        // SAFETY: as for `header`.
+        let source =
+            unsafe { CGImageSource::with_data(&data, None) }.ok_or(ImageError::Undecodable)?;
+        let options = decode_options(orientation.is_up());
         // SAFETY: index 0 of a live source; `options` is a dictionary of the
         // documented key and value types (generics erased to what the
         // function takes).
@@ -1590,6 +1624,77 @@ fn encode(image: &CGImage, uti: &'static str, quality: Option<f64>) -> Result<Ve
         return Err(ImageError::Encode);
     }
     Ok(data.to_vec())
+}
+
+#[cfg(test)]
+mod decode_tests {
+    use super::*;
+
+    #[test]
+    fn a_page_is_decoded_in_software_whatever_its_orientation() {
+        let hardware = CFString::from_static_str(USE_HARDWARE_ACCELERATION);
+        for up in [true, false] {
+            let options = decode_options(up);
+            // SAFETY: the documented `ImageIO` constants, live `CFString`s.
+            let cache = unsafe {
+                if up {
+                    kCGImageSourceShouldCacheImmediately
+                } else {
+                    kCGImageSourceShouldCache
+                }
+            };
+            assert_eq!(options.len(), 2);
+            assert_eq!(options.get(&hardware).map(|v| v.as_bool()), Some(false));
+            assert_eq!(options.get(cache).map(|v| v.as_bool()), Some(up));
+        }
+    }
+
+    /// A page decodes to the software decoder's pixels. Where `ImageIO`'s
+    /// hardware decoder can be reached (a test run outside a sandbox), it
+    /// gives other pixels for this JPEG, and the test fails if the page
+    /// were decoded with it; in a sandbox both are the software decoder.
+    #[test]
+    fn a_jpeg_decodes_to_the_software_decoders_pixels() {
+        // A Letter page at 300 dpi: `ImageIO` picks its decoder by the
+        // image as well as by the options.
+        let (width, height) = (2550_u32, 3300_u32);
+        let mut seed = 1_u32;
+        let mut pixels = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                let noise = u8::try_from((seed >> 16) & 31).unwrap();
+                let ink = if (x / 7 + y / 11) % 5 == 0 { 120 } else { 0 };
+                let v = 200_u8.saturating_sub(noise).saturating_sub(ink);
+                pixels.extend_from_slice(&[v, v.saturating_add(10), v, u8::MAX]);
+            }
+        }
+        let jpeg = jpeg_of_pixels(&pixels, width, height, 4, 0.5).unwrap();
+        objc2::rc::autoreleasepool(|_| {
+            // SAFETY: `options` is `None`; a live `CFData` made here.
+            let source =
+                unsafe { CGImageSource::with_data(&CFData::from_bytes(&jpeg), None) }.unwrap();
+            let hardware = CFString::from_static_str("kCGImageSourceUseHardwareAcceleration");
+            // SAFETY: the documented `ImageIO` constant, a live `CFString`.
+            let cache = unsafe { kCGImageSourceShouldCacheImmediately };
+            let options: CFRetained<CFDictionary<CFString, CFBoolean>> = CFDictionary::from_slices(
+                &[cache, &hardware],
+                &[CFBoolean::new(true), CFBoolean::new(false)],
+            );
+            // SAFETY: index 0 of a live source; `options` maps documented
+            // key types to booleans.
+            let image = unsafe { source.image_at_index(0, Some(options.as_opaque())) }.unwrap();
+            let software = DecodedImage {
+                image,
+                width,
+                height,
+            }
+            .rgba()
+            .unwrap();
+            let decoded = DecodedImage::decode(&jpeg).unwrap().rgba().unwrap();
+            assert!(decoded == software, "the page was not decoded in software");
+        });
+    }
 }
 
 #[cfg(test)]
